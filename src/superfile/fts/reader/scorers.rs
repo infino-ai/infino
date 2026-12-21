@@ -7048,5 +7048,18 @@ mod tests {
             reused.block_tables.cached_blocks() > 0,
             "the common term's table was cached"
         );
+        // The same reader keeping only its blob's metadata, as a table keeping
+        // only metadata between queries keeps it: no block table, no norms.
+        let stripped = reused.without_query_data();
+        assert_eq!(stripped.block_tables.cached_blocks(), 0);
+        assert!(
+            reused.query_data_bytes() > 0,
+            "the reused reader loaded data"
+        );
+        assert_eq!(
+            stripped.query_data_bytes(),
+            0,
+            "the stripped reader keeps none"
+        );
     }
 }

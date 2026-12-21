@@ -15,27 +15,32 @@
 //! - doc-id maps a query can do without take at most half of it; when a new one would not fit, the
 //!   files keeping the least recently used ones that no query holds leave the cache to make room;
 //! - kept doc-id map pages have a total of their own, within what kept maps leave of the budget:
-//!   a page is refused when memory is short or that total is full, never for file metadata.
+//!   a page is refused when memory is short or that total is full, never for file metadata;
+//! - decoded statistics groups are not counted in it: a section keeps every group it decodes
+//!   until the process's memory passes the line short of memory starts at, and none past it. Past
+//!   it, copies of the runs read out of them are kept instead, within a quarter of the budget.
 
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::{
     any::Any,
     cmp::Reverse,
+    pin::pin,
     ptr,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
         atomic::{AtomicU64, Ordering},
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
     time::{Duration, Instant},
 };
 
+use tokio::sync::Notify;
 use tracing::debug;
 
 use crate::{
-    memory::{process_limit, recent_anon_rss_bytes},
+    memory::{hand_back_freed, process_limit, recent_anon_rss_bytes, recent_anon_rss_reading},
     runtime_metrics::rss::total_memory_bytes,
     superfile::SuperfileReader,
     supertable::{
@@ -47,6 +52,14 @@ use crate::{
 /// Share of the process memory limit (else of the machine's memory) the cache may keep as decoded
 /// metadata. The rest is for the queries themselves.
 const HEAP_BUDGET_PERCENT: u64 = 25;
+
+/// Statistics runs kept past the group line take at most 1/[`RUN_CAP_DIVISOR`] of the budget
+/// ([`HeapBudget::keep_run`]).
+const RUN_CAP_DIVISOR: u64 = 4;
+
+/// A run is kept only when it is at most 1/[`RUN_MAX_DIVISOR`] of the runs' cap, so a few large
+/// runs cannot take it all.
+const RUN_MAX_DIVISOR: u64 = 10;
 
 /// When held files fill the budget, the unheld files kept are a quarter of it: the files small
 /// statements just used stay, rather than leave and reopen at every statement end.
@@ -81,6 +94,14 @@ fn map_share(budget: u64) -> u64 {
 /// a burst of statements cannot pile up memory that is gone from the cache but not yet freed.
 const FREE_QUEUE_BATCHES: usize = 2;
 
+/// How long after it frees a batch the freeing thread calls `give_back` (see [`FreeQueue`]).
+/// Batches freed in that time share the call.
+const GIVE_BACK_AFTER: Duration = Duration::from_millis(100);
+
+/// The least time between two calls of `give_back`: each takes pages that running queries would use
+/// again, and on glibc holds up their allocations.
+const GIVE_BACK_EVERY: Duration = Duration::from_secs(1);
+
 /// The freeing thread's name, as a stack dump shows it.
 const FREE_THREAD_NAME: &str = "infino-cache-free";
 
@@ -90,12 +111,16 @@ const FREE_THREAD_NAME: &str = "infino-cache-free";
 struct FreeQueue {
     /// The thread's end of the queue, started on first use; `None` if the thread could not start.
     sender: OnceLock<Option<SyncSender<Box<dyn Any + Send>>>>,
+    /// Called after batches are freed. The process's own queue gives the memory back to the OS,
+    /// only while the process is short of it ([`give_back_if_short`]).
+    give_back: fn(),
 }
 
 impl FreeQueue {
-    const fn new() -> Self {
+    const fn new(give_back: fn()) -> Self {
         Self {
             sender: OnceLock::new(),
+            give_back,
         }
     }
 
@@ -107,10 +132,11 @@ impl FreeQueue {
             return;
         }
         let sender = self.sender.get_or_init(|| {
-            let (sender, batches) = sync_channel::<Box<dyn Any + Send>>(FREE_QUEUE_BATCHES);
+            let (sender, batches) = sync_channel(FREE_QUEUE_BATCHES);
+            let give_back = self.give_back;
             thread::Builder::new()
                 .name(FREE_THREAD_NAME.into())
-                .spawn(move || batches.iter().for_each(drop))
+                .spawn(move || free_batches(&batches, GIVE_BACK_AFTER, give_back))
                 .ok()
                 .map(|_| sender)
         });
@@ -122,11 +148,44 @@ impl FreeQueue {
 }
 
 /// The process's freeing thread.
-static FREE: FreeQueue = FreeQueue::new();
+static FREE: FreeQueue = FreeQueue::new(|| {
+    give_back_if_short(&PROCESS, || {
+        hand_back_freed();
+    })
+});
 
-/// Free `released` on the process's freeing thread (see [`FreeQueue::free`]).
-pub(crate) fn free_elsewhere<T: Any + Send>(released: Vec<T>) {
-    FREE.free(released);
+/// Free each batch as it comes, and call `give_back` `after` that, once for all the batches freed
+/// by then, and no sooner than [`GIVE_BACK_EVERY`] after the last call. Runs for as
+/// long as the queue has a sender, which for the process's own is until it exits.
+fn free_batches(batches: &Receiver<Box<dyn Any + Send>>, after: Duration, give_back: impl Fn()) {
+    let mut next = Instant::now();
+    while let Ok(batch) = batches.recv() {
+        drop(batch);
+        let due = next.max(Instant::now() + after);
+        // Past `due` no batch is taken, even one already waiting, or a steady stream of them would
+        // put the call off for good.
+        while let Some(left) = due.checked_duration_since(Instant::now())
+            && let Ok(batch) = batches.recv_timeout(left)
+        {
+            drop(batch);
+        }
+        give_back();
+        next = Instant::now() + GIVE_BACK_EVERY;
+    }
+}
+
+/// Call `give_back` if the process is short of memory.
+fn give_back_if_short(budget: &HeapBudget, give_back: impl FnOnce()) {
+    if budget.short_of_memory() {
+        give_back();
+    }
+}
+
+test_visible! {
+    /// Free `released` on the process's freeing thread (see [`FreeQueue::free`]).
+    fn free_elsewhere<T: Any + Send>(released: Vec<T>) {
+        FREE.free(released);
+    }
 }
 
 /// The process's budget. Each test builds its own, so tests never share a total.
@@ -299,6 +358,26 @@ impl Drop for HeapReservation {
     }
 }
 
+/// Room a streamed prune's run holds statistics groups in ([`HeapBudget::read_room`]), given back
+/// when it drops.
+pub(crate) struct ReadRoom {
+    budget: &'static HeapBudget,
+    bytes: u64,
+}
+
+impl Drop for ReadRoom {
+    fn drop(&mut self) {
+        let mut held = self
+            .budget
+            .read_rooms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *held = held.saturating_sub(self.bytes);
+        drop(held);
+        self.budget.read_room_freed.notify_waiters();
+    }
+}
+
 /// A total of reserved bytes, and the caches whose files may leave to keep it under budget.
 #[derive(Debug)]
 pub(crate) struct HeapBudget {
@@ -322,12 +401,64 @@ pub(crate) struct HeapBudget {
     /// When a walk for idle maps last found too little to free, and how much it needed; see
     /// [`FUTILE_MAP_WALK_BACKOFF`].
     futile_map_walk: Mutex<Option<(Instant, u64)>>,
+    /// The statistics group and run bytes kept since the last memory reading, which it does not
+    /// show (see [`Self::keeps_group`]).
+    kept_since_reading: Mutex<KeptSinceReading>,
+    /// The statistics runs' bytes kept past the group line ([`Self::keep_run`]).
+    runs: AtomicU64,
+    /// Bytes of statistics groups the streamed prunes' runs hold now ([`ReadRoom`]).
+    read_rooms: Mutex<u64>,
+    /// Woken when a run's room is given back.
+    read_room_freed: Notify,
     /// A test's own budget, in place of the process's.
     #[cfg(test)]
     fixed: Option<Option<u64>>,
     /// A test's own answer to whether the process is short of memory.
     #[cfg(test)]
     short: AtomicBool,
+    /// A test's own answer to whether the process is past the group line.
+    #[cfg(test)]
+    past_line: AtomicBool,
+    /// A test's own answer to whether the process is past the group line plus the runs' cap, so
+    /// no run is kept either.
+    #[cfg(test)]
+    past_run_line: AtomicBool,
+    /// A test's own memory limit, anonymous resident bytes and when they were read, in place of
+    /// the process's, through the production line math ([`Self::set_memory_reading`]).
+    #[cfg(test)]
+    memory_reading: Mutex<Option<(u64, Instant, u64)>>,
+    /// A test's decoded statistics group bytes alive now, kept or not, and their peak.
+    #[cfg(test)]
+    decoded: Mutex<(u64, u64)>,
+}
+
+/// A statistics run's bytes counted in its budget's runs total until this drops (see
+/// [`HeapBudget::keep_run`]).
+#[derive(Debug)]
+pub(crate) struct RunCharge {
+    budget: &'static HeapBudget,
+    bytes: u64,
+}
+
+impl Drop for RunCharge {
+    fn drop(&mut self) {
+        // Saturating: each charge gives back once, but a miscount must not wrap.
+        let _ = self
+            .budget
+            .runs
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |runs| {
+                Some(runs.saturating_sub(self.bytes))
+            });
+    }
+}
+
+/// Statistics group bytes kept since a memory reading (see [`HeapBudget::keeps_group`]).
+#[derive(Debug)]
+struct KeptSinceReading {
+    /// When the reading they are counted from was taken.
+    reading: Option<Instant>,
+    /// The bytes kept since.
+    bytes: u64,
 }
 
 impl HeapBudget {
@@ -341,10 +472,25 @@ impl HeapBudget {
             pass: Mutex::new(()),
             next_walk: AtomicU64::new(0),
             futile_map_walk: Mutex::new(None),
+            kept_since_reading: Mutex::new(KeptSinceReading {
+                reading: None,
+                bytes: 0,
+            }),
+            runs: AtomicU64::new(0),
+            read_rooms: Mutex::new(0),
+            read_room_freed: Notify::const_new(),
             #[cfg(test)]
             fixed: None,
             #[cfg(test)]
             short: AtomicBool::new(true),
+            #[cfg(test)]
+            past_line: AtomicBool::new(false),
+            #[cfg(test)]
+            past_run_line: AtomicBool::new(false),
+            #[cfg(test)]
+            memory_reading: Mutex::new(None),
+            #[cfg(test)]
+            decoded: Mutex::new((0, 0)),
         }
     }
 
@@ -374,6 +520,240 @@ impl HeapBudget {
     #[cfg(test)]
     pub(crate) fn set_short_of_memory(&self, short: bool) {
         self.short.store(short, Ordering::Release);
+    }
+
+    /// Make this test budget see the process as past the group line, or not: it is not until set.
+    #[cfg(test)]
+    pub(crate) fn set_past_group_line(&self, past: bool) {
+        self.past_line.store(past, Ordering::Release);
+    }
+
+    /// Make this test budget see the process as past the group line and the runs' cap above it,
+    /// so neither a group nor a run is kept, or not: it is not until set.
+    #[cfg(test)]
+    pub(crate) fn set_past_run_line(&self, past: bool) {
+        self.past_line.store(past, Ordering::Release);
+        self.past_run_line.store(past, Ordering::Release);
+    }
+
+    /// Make this test budget read its memory as a `limit` and `anon` resident bytes, through the
+    /// production line math, as one reading that stays until the next call: what is kept after
+    /// it counts on top, as between two of the process's readings.
+    #[cfg(test)]
+    pub(crate) fn set_memory_reading(&self, limit: u64, anon: u64) {
+        *self
+            .memory_reading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((limit, Instant::now(), anon));
+    }
+
+    /// Count `bytes` of a statistics group just decoded, until [`Self::uncount_decoded`].
+    #[cfg(test)]
+    pub(crate) fn count_decoded(&self, bytes: u64) {
+        let mut decoded = self.decoded.lock().unwrap_or_else(PoisonError::into_inner);
+        decoded.0 += bytes;
+        decoded.1 = decoded.1.max(decoded.0);
+    }
+
+    /// Stop counting `bytes` of a decoded statistics group that dropped.
+    #[cfg(test)]
+    pub(crate) fn uncount_decoded(&self, bytes: u64) {
+        let mut decoded = self.decoded.lock().unwrap_or_else(PoisonError::into_inner);
+        decoded.0 = decoded.0.saturating_sub(bytes);
+    }
+
+    /// The most decoded statistics group bytes alive at once since the last reset.
+    #[cfg(test)]
+    pub(crate) fn peak_decoded_bytes(&self) -> u64 {
+        self.decoded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+    }
+
+    /// Start the peak again from the bytes alive now.
+    #[cfg(test)]
+    pub(crate) fn reset_peak_decoded_bytes(&self) {
+        let mut decoded = self.decoded.lock().unwrap_or_else(PoisonError::into_inner);
+        decoded.1 = decoded.0;
+    }
+
+    /// Whether the process is past the group line: its anonymous resident memory, with the
+    /// statistics groups kept since it was read, above the line [`Self::short_of_memory`] draws,
+    /// the limit less the budget. Never with no budget, limit or reading.
+    pub(crate) fn past_group_line(&self) -> bool {
+        !self.under_group_line(0)
+    }
+
+    /// Whether a statistics group of `bytes` just decoded is kept: while the process is not past
+    /// the group line ([`Self::past_group_line`]). A kept group counts on top of the memory
+    /// reading until a new one is taken, which shows it: so between two readings, keeps stop at
+    /// the line rather than running on unseen.
+    pub(crate) fn keeps_group(&self, bytes: u64) -> bool {
+        self.under_group_line(bytes)
+    }
+
+    /// Count `bytes` of a statistics run copied out of a group not kept, past the group line,
+    /// until the returned charge drops: `None`, and the run is not kept, unless
+    ///  - it is at most 1/[`RUN_MAX_DIVISOR`] of the runs' cap, 1/[`RUN_CAP_DIVISOR`] of the
+    ///    budget;
+    ///  - the runs kept stay within the cap with it;
+    ///  - the process, with what was kept since the memory reading, stays within the group line
+    ///    plus the cap: if other memory grows, runs stop being kept.
+    ///
+    /// So kept runs never take the process past the line by more than the cap.
+    pub(crate) fn keep_run(&'static self, bytes: u64) -> Option<RunCharge> {
+        let cap = self.budget()? / RUN_CAP_DIVISOR;
+        if bytes > cap / RUN_MAX_DIVISOR
+            || self.runs.load(Ordering::Acquire).saturating_add(bytes) > cap
+            || !self.under_line_by(bytes, cap, true)
+        {
+            return None;
+        }
+        self.runs
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |runs| {
+                runs.checked_add(bytes).filter(|&total| total <= cap)
+            })
+            .ok()?;
+        Some(RunCharge {
+            budget: self,
+            bytes,
+        })
+    }
+
+    /// Whether [`Self::keep_run`] would keep `bytes` now. Counts nothing.
+    pub(crate) fn may_keep_run(&self, bytes: u64) -> bool {
+        let Some(cap) = self.budget().map(|budget| budget / RUN_CAP_DIVISOR) else {
+            return false;
+        };
+        bytes <= cap / RUN_MAX_DIVISOR
+            && self.runs.load(Ordering::Acquire).saturating_add(bytes) <= cap
+            && self.under_line_by(bytes, cap, false)
+    }
+
+    /// The statistics runs' bytes kept now.
+    pub(crate) fn run_bytes(&self) -> u64 {
+        self.runs.load(Ordering::Acquire)
+    }
+
+    /// Whether the process stays at or under the group line with `bytes` more, counting what was
+    /// kept since the memory reading; if so, they are counted as kept.
+    fn under_group_line(&self, bytes: u64) -> bool {
+        self.under_line_by(bytes, 0, true)
+    }
+
+    /// Whether the process stays at or under the group line plus `over` with `bytes` more,
+    /// counting what was kept since the memory reading; if so and `count`, they are counted as
+    /// kept. Always, with no budget, limit or reading.
+    fn under_line_by(&self, bytes: u64, over: u64, count: bool) -> bool {
+        // A test budget with no reading of its own: past either line only as the test set.
+        #[cfg(test)]
+        if self.fixed.is_some()
+            && self
+                .memory_reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        {
+            let past = if over > 0 {
+                &self.past_run_line
+            } else {
+                &self.past_line
+            };
+            return !past.load(Ordering::Acquire);
+        }
+        let Some(budget) = self.budget() else {
+            return true;
+        };
+        let Some((limit, reading, anon)) = self.line_reading() else {
+            return true;
+        };
+        let line = limit.saturating_sub(budget).saturating_add(over);
+        let mut kept = self
+            .kept_since_reading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Only a later reading shows what was kept: one taken before the
+        // stored one shows less.
+        if kept.reading.is_none_or(|at| reading > at) {
+            *kept = KeptSinceReading {
+                reading: Some(reading),
+                bytes: 0,
+            };
+        }
+        if anon.saturating_add(kept.bytes).saturating_add(bytes) > line {
+            return false;
+        }
+        if count {
+            kept.bytes += bytes;
+        }
+        true
+    }
+
+    /// What the streamed prunes' runs may hold of statistics groups at once across the process:
+    /// the memory above the group line, the budget, never none. `None` when no limit or reading
+    /// is known.
+    fn read_share(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.fixed.is_some()
+            && self
+                .memory_reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        {
+            return None;
+        }
+        self.line_reading()?;
+        Some(self.budget()?.max(1))
+    }
+
+    /// Wait for room to hold `bytes` of statistics groups for a streamed prune's run, until the
+    /// returned room drops: runs across the process hold no more than [`Self::read_share`] at
+    /// once, so many cores' runs cannot carry the process past the group line together. A run
+    /// larger than the share takes all of it. No limit known, no wait. A caller must not wait for
+    /// room while it holds some, or it waits on itself: nothing a run awaits takes room.
+    pub(crate) async fn read_room(&'static self, bytes: u64) -> ReadRoom {
+        loop {
+            let freed = self.read_room_freed.notified();
+            let mut freed = pin!(freed);
+            freed.as_mut().enable();
+            {
+                let Some(share) = self.read_share() else {
+                    return ReadRoom {
+                        budget: self,
+                        bytes: 0,
+                    };
+                };
+                let bytes = bytes.min(share);
+                let mut held = self
+                    .read_rooms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *held == 0 || *held + bytes <= share {
+                    *held += bytes;
+                    return ReadRoom {
+                        budget: self,
+                        bytes,
+                    };
+                }
+            }
+            freed.await;
+        }
+    }
+
+    /// The memory limit, and the process's anonymous resident bytes with when they were read.
+    fn line_reading(&self) -> Option<(u64, Instant, u64)> {
+        #[cfg(test)]
+        if let Some(reading) = *self
+            .memory_reading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return Some(reading);
+        }
+        let (reading, anon) = recent_anon_rss_reading()?;
+        Some((memory_limit()?, reading, anon))
     }
 
     /// Whether the process is short of memory for cached metadata: anonymous resident memory
@@ -495,8 +875,9 @@ impl HeapBudget {
     }
 
     /// [`Self::release_over_budget`] for a scan that just opened a file while its earlier files
-    /// leave use as their streams end. It walks only once [`MID_STATEMENT_STEP_DIVISOR`] of the
-    /// budget more is counted since the last walk.
+    /// leave use as their streams end, or a download that just landed and counted its file. It
+    /// walks only once [`MID_STATEMENT_STEP_DIVISOR`] of the budget more is counted since the last
+    /// walk.
     pub(crate) fn release_over_budget_if_due(&self) {
         let Some(budget) = self.budget() else { return };
         if self.sql_bytes() < self.next_walk.load(Ordering::Acquire) {
@@ -754,16 +1135,28 @@ impl DiskCacheStore {
             .get_or_init(|| self.heap_budget().reserve(0))
             .add(bytes);
     }
+
+    /// Count `reader`'s footer as it stands now, with or without its page index, if it grew since
+    /// its last count: a scan that loads the page index after counts what that adds.
+    pub(crate) fn count_footer(&self, uri: &SuperfileUri, reader: &Arc<SuperfileReader>) {
+        let indexed = reader.loaded_parquet_metadata_with_page_index().is_some();
+        let grown = reader.footer_charge(reader.footer_heap_bytes(), indexed);
+        if grown > 0 {
+            self.charge_heap(uri, reader, grown);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
+        any::Any,
+        cell::RefCell,
         fs, mem,
         sync::{
             Arc, Barrier, Mutex, Weak,
-            atomic::{AtomicU64, Ordering},
-            mpsc::{Receiver, Sender, channel},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+            mpsc::{Receiver, Sender, channel, sync_channel},
         },
         thread,
         time::{Duration, Instant},
@@ -783,8 +1176,9 @@ mod tests {
             reader_cache::disk::{
                 DiskCacheStore, EntryAccounting, Residency,
                 heap::{
-                    CachedSessions, FREE_THREAD_NAME, FUTILE_MAP_WALK_BACKOFF, FreeQueue,
-                    HeapBudget, HeapReservation, UNHELD_FLOOR_DIVISOR, leaves_too_little_room,
+                    CachedSessions, FREE_QUEUE_BATCHES, FREE_THREAD_NAME, FUTILE_MAP_WALK_BACKOFF,
+                    FreeQueue, HeapBudget, HeapReservation, RunCharge, UNHELD_FLOOR_DIVISOR,
+                    free_batches, give_back_if_short, leaves_too_little_room,
                 },
                 sources,
                 test_support::*,
@@ -792,6 +1186,14 @@ mod tests {
         },
     };
 
+    /// The memory limit of the read-room test.
+    const READ_ROOM_LIMIT: u64 = 1 << 30;
+    /// Runs of its size that fit in the read share together.
+    const READ_ROOM_RUNS_AT_ONCE: u64 = 2;
+    /// Runs it starts at once.
+    const READ_ROOM_RUNS: usize = 8;
+    /// How long each run reads, so they overlap.
+    const READ_ROOM_READ: Duration = Duration::from_millis(20);
     /// Bytes each test entry counts against the budget.
     const ENTRY_BYTES: u64 = 100;
     /// Map keeps issued at once in the burst test.
@@ -938,6 +1340,45 @@ mod tests {
         let (dir, store) = store_with_budget(Some(2 * maps * map));
         store.heap_budget().set_short_of_memory(false);
         (dir, store, superfile, map)
+    }
+
+    /// Streamed prunes' runs hold no more statistics groups at once than the read share, however
+    /// many start together, and a run larger than the share runs alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prune_runs_hold_no_more_than_the_read_share_at_once() {
+        let budget = HeapBudget::with_budget(Some(READ_ROOM_LIMIT / 4));
+        budget.set_memory_reading(READ_ROOM_LIMIT, 0);
+        let share = budget.read_share().expect("a limit");
+        let run = share / READ_ROOM_RUNS_AT_ONCE;
+        let held = Arc::new(AtomicU64::new(0));
+        let peak = Arc::new(AtomicU64::new(0));
+        let reads: Vec<_> = (0..READ_ROOM_RUNS)
+            .map(|at| {
+                let (held, peak) = (Arc::clone(&held), Arc::clone(&peak));
+                // The last run is larger than the share.
+                let bytes = if at + 1 == READ_ROOM_RUNS {
+                    share * 2
+                } else {
+                    run
+                };
+                tokio::spawn(async move {
+                    let room = budget.read_room(bytes).await;
+                    let now = held.fetch_add(bytes, Ordering::AcqRel) + bytes;
+                    peak.fetch_max(now, Ordering::AcqRel);
+                    sleep(READ_ROOM_READ).await;
+                    held.fetch_sub(bytes, Ordering::AcqRel);
+                    drop(room);
+                })
+            })
+            .collect();
+        for read in reads {
+            read.await.expect("run");
+        }
+        assert_eq!(
+            peak.load(Ordering::Acquire),
+            share * 2,
+            "runs of the share's size fit together, and the large one alone"
+        );
     }
 
     #[tokio::test]
@@ -1390,7 +1831,7 @@ mod tests {
         //  - the drop then runs on the freeing thread.
         // This test pins that no query waits for freeing what the cache let go. Its own queue, so
         // other tests' batches cannot fill it and make the caller free this one.
-        static QUEUE: FreeQueue = FreeQueue::new();
+        static QUEUE: FreeQueue = FreeQueue::new(|| {});
         let (go, wait) = channel();
         let (ran_on, report) = channel();
         QUEUE.free(vec![Freed { go: wait, ran_on }]);
@@ -1401,6 +1842,98 @@ mod tests {
         go.send(()).expect("let it go");
         let name = report.recv_timeout(FREE_DEADLINE).expect("dropped");
         assert_eq!(name.as_deref(), Some(FREE_THREAD_NAME));
+    }
+
+    #[test]
+    fn batches_freed_together_are_given_back_once() {
+        // Two batches waiting, and no sender left, so the loop ends once it has freed both. The
+        // wait is far longer than the test, so a paused thread cannot split them.
+        const NEVER_DUE: Duration = Duration::from_secs(3600);
+        // This test pins that a burst of releases is given back once, after all of it is freed.
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let freed = Arc::new(AtomicUsize::new(0));
+        let (sender, batches) = sync_channel::<Box<dyn Any + Send>>(FREE_QUEUE_BATCHES);
+        for _ in 0..FREE_QUEUE_BATCHES {
+            sender
+                .send(Box::new(Counted(Arc::clone(&freed))))
+                .expect("room in the queue");
+        }
+        drop(sender);
+        let given_back = RefCell::new(Vec::new());
+        free_batches(&batches, NEVER_DUE, || {
+            given_back.borrow_mut().push(freed.load(Ordering::Acquire));
+        });
+        assert_eq!(*given_back.borrow(), [FREE_QUEUE_BATCHES], "once, for both");
+    }
+
+    #[test]
+    fn giving_back_waits_for_more_batches_and_keeps_its_pace() {
+        // One batch freed, and another once the first is given back.
+        //  - the first is given back no sooner than 100 ms after it is freed;
+        //  - the second no sooner than 1 s after that.
+        // This test pins how often the allocator is purged. Only least times are checked, so a
+        // paused thread cannot fail it.
+        const LEAST_WAIT: Duration = Duration::from_millis(100);
+        const LEAST_GAP: Duration = Duration::from_secs(1);
+        static GIVEN_BACK: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+        static QUEUE: FreeQueue =
+            FreeQueue::new(|| GIVEN_BACK.lock().expect("times").push(Instant::now()));
+        let free_one = |calls: usize| {
+            let queued = Instant::now();
+            QUEUE.free(vec![0u8]);
+            let deadline = queued + FREE_DEADLINE;
+            while GIVEN_BACK.lock().expect("times").len() < calls {
+                assert!(Instant::now() < deadline, "freed, and never given back");
+                thread::sleep(CLOCK_STEP);
+            }
+            queued
+        };
+        let queued = free_one(1);
+        free_one(2);
+        let times = GIVEN_BACK.lock().expect("times");
+        assert!(times[0] - queued >= LEAST_WAIT);
+        assert!(times[1] - times[0] >= LEAST_GAP);
+    }
+
+    #[test]
+    fn memory_is_given_back_only_when_short_of_it() {
+        // This test pins that with memory to spare, freed pages stay with the allocator for reuse.
+        let budget = HeapBudget::with_budget(Some(0));
+        for short in [false, true] {
+            budget.set_short_of_memory(short);
+            let mut given_back = false;
+            give_back_if_short(budget, || given_back = true);
+            assert_eq!(given_back, short);
+        }
+    }
+
+    #[test]
+    fn a_steady_stream_of_batches_does_not_put_giving_back_off() {
+        // Each batch is queued before the one ahead of it is freed, for several times the delay.
+        // This test pins that memory goes back during a run of releases, not only after it.
+        static GIVEN_BACK: AtomicUsize = AtomicUsize::new(0);
+        static QUEUE: FreeQueue = FreeQueue::new(|| {
+            GIVEN_BACK.fetch_add(1, Ordering::AcqRel);
+        });
+        struct Slow;
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                thread::sleep(CLOCK_STEP);
+            }
+        }
+        let deadline = Instant::now() + FREE_DEADLINE;
+        while GIVEN_BACK.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "put off while batches kept coming"
+            );
+            QUEUE.free(vec![Slow]);
+        }
     }
 
     #[test]
@@ -1896,5 +2429,45 @@ mod tests {
             2,
             "the two past the cap come back to the pass"
         );
+    }
+
+    /// Runs past the group line are kept within a quarter of the budget, none
+    /// over a tenth of that, and a run let go gives its bytes back.
+    #[test]
+    fn runs_are_kept_within_their_cap() {
+        let budget = HeapBudget::with_budget(Some(4_000));
+        budget.set_short_of_memory(false);
+        assert!(budget.keep_run(101).is_none(), "over a tenth of the cap");
+        let kept: Vec<RunCharge> = (0..10)
+            .map(|_| budget.keep_run(100).expect("within the cap"))
+            .collect();
+        assert_eq!(budget.run_bytes(), 1_000);
+        assert!(budget.keep_run(1).is_none(), "the cap is full");
+        drop(kept);
+        assert_eq!(budget.run_bytes(), 0);
+        assert!(
+            HeapBudget::with_budget(None).keep_run(1).is_none(),
+            "no budget"
+        );
+    }
+
+    /// A run is kept only while the process, with what was kept since the
+    /// reading, stays within the group line plus the runs' cap: memory used
+    /// elsewhere stops runs being kept.
+    #[test]
+    fn runs_stop_when_memory_reaches_the_line_plus_the_cap() {
+        let budget = HeapBudget::with_budget(Some(4_000));
+        budget.set_short_of_memory(false);
+        // Line at 6,000, plus the cap of 1,000.
+        budget.set_memory_reading(10_000, 6_950);
+        assert!(budget.keep_run(100).is_none(), "near the limit");
+        budget.set_memory_reading(10_000, 6_800);
+        let first = budget.keep_run(100).expect("room for two");
+        let second = budget.keep_run(100).expect("room for two");
+        assert!(
+            budget.keep_run(100).is_none(),
+            "the two kept count on the reading"
+        );
+        drop((first, second));
     }
 }

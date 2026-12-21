@@ -14,14 +14,21 @@
 //!
 //! A superfile whose rows span a few buckets, over a range-indexed column, is
 //! counted here too: its selection's rows, from the index, split by the range
-//! index's rows of each bucket but the largest, which holds the rest. No
-//! column is read for it either.
+//! index's rows of each bucket but the one whose rows the index spends the most
+//! bytes on, which holds the rest. No column is read for it either, and the
+//! range index's rows are read beside the selection's postings, not after them:
+//! the buckets come from the file's statistics, so the count's own task for
+//! each file it keeps reads them on the reader it opened for the selection, and
+//! splits the file's rows as soon as both are in. A spanning file is read so
+//! even when its selection turns out empty: a round saved for a few reads that
+//! may go unused.
 //!
 //! The covered-aggregate rewrite plans the grouping as a sum, by bucket, over
 //! this table's rows (one per bucket of the superfiles it counts) and the
 //! truncated rows of a scan of the other superfiles.
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -39,6 +46,7 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use futures::future::try_join_all;
+use parquet::file::statistics::Statistics as ParquetStatistics;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -47,15 +55,23 @@ use crate::{
     supertable::{
         SuperfileEntry,
         error::QueryError,
-        query::{exec::common::take_file_columns, provider::SupertableProvider},
+        manifest::ManifestSnapshot,
+        query::{
+            exec::common::{file_adapter, take_file_columns},
+            provider::{RowsWork, SupertableProvider},
+        },
         schema::FieldId,
     },
-    utils::join::try_join_bounded,
 };
 
 /// Most buckets a superfile may span and still be counted from the index ([`Truncation::spans`]):
-/// each but the largest is a read of the range index. A file spanning more is scanned.
+/// each but one is a read of the range index. A file spanning more is scanned.
 pub(crate) const MAX_SPANNED_BUCKETS: i64 = 16;
+
+/// Most of a spanning superfile's rows the row groups straddling a bucket's start may hold, one
+/// in this many, for the file to be split by its row groups' statistics: their values are read,
+/// and past a quarter of the column that read is no saving over the range index's.
+const ROW_GROUP_SPLIT_DIVISOR: u64 = 4;
 
 /// The column holding each bucket's start.
 pub(crate) const TIME_BUCKET: &str = "__time_bucket";
@@ -170,7 +186,7 @@ impl Truncation {
     /// when they are from two to [`MAX_SPANNED_BUCKETS`]: it holds no NULL there, and its lowest
     /// and highest values truncate to buckets that far apart. `None` otherwise, or when the
     /// statistics cannot say.
-    pub(crate) fn spans(&self, entry: &SuperfileEntry, field: FieldId) -> Option<Vec<i64>> {
+    pub(crate) fn spans(&self, entry: &SuperfileEntry, field: FieldId) -> Option<Spanned> {
         let stats = entry.scalar_stats.column(field)?;
         if stats.null_count() != Some(0) {
             return None;
@@ -184,9 +200,10 @@ impl Truncation {
         if !(2..=MAX_SPANNED_BUCKETS).contains(&spanned) {
             return None;
         }
-        (0..spanned)
+        let buckets: Vec<i64> = (0..spanned)
             .map(|at| low.checked_add(at * self.length))
-            .collect()
+            .collect::<Option<_>>()?;
+        Some(Spanned { buckets })
     }
 
     /// The keys of `bucket`'s values in a range index over the column: the
@@ -198,6 +215,67 @@ impl Truncation {
     }
 }
 
+/// Each row group's lowest and highest values of the `name` column of `reader`'s superfile, from
+/// its footer, as integers in the column's unit: `None` unless the file stores the column as the
+/// table names and types it, as a top-level 64-bit integer (a timestamp's physical type), and
+/// every row group records exact bounds and no NULL.
+fn row_group_bounds(
+    manifest: &ManifestSnapshot,
+    reader: &SuperfileReader,
+    name: &str,
+) -> Option<Vec<(i64, i64)>> {
+    if file_adapter(manifest, reader).is_some() {
+        return None;
+    }
+    let metadata = reader.parquet_metadata();
+    let schema = metadata.file_metadata().schema_descr();
+    let leaf =
+        (0..schema.num_columns()).find(|&leaf| schema.column(leaf).path().parts() == [name])?;
+    metadata
+        .row_groups()
+        .iter()
+        .map(|row_group| match row_group.column(leaf).statistics()? {
+            statistics @ ParquetStatistics::Int64(bounds)
+                if statistics.null_count_opt() == Some(0)
+                    && statistics.min_is_exact()
+                    && statistics.max_is_exact() =>
+            {
+                Some((*bounds.min_opt()?, *bounds.max_opt()?))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A superfile whose rows span buckets ([`Truncation::spans`]).
+#[derive(Debug)]
+pub(crate) struct Spanned {
+    /// The buckets its rows fall in, ascending.
+    buckets: Vec<i64>,
+}
+
+/// The rows of each bucket of a spanning superfile, read beside its selection; `None` for a file
+/// neither split can serve, whose selected rows' values are read instead.
+type BucketRows = Option<SplitRows>;
+
+/// How a spanning superfile's rows are split by bucket.
+#[derive(Debug)]
+enum SplitRows {
+    /// By its row groups' statistics: the rows of each row group whose lowest and highest values
+    /// share a bucket, in `buckets`' order, and the bucket of each row of the row groups that
+    /// straddle one, in row order.
+    RowGroups {
+        known: Vec<RoaringBitmap>,
+        straddling: Vec<(u32, i64)>,
+    },
+    /// By the range index: the rows of each bucket but one, the rest, in `buckets`' order with
+    /// the rest's left `None`, and which bucket is the rest.
+    Range {
+        rest: usize,
+        rows: Vec<Option<RoaringBitmap>>,
+    },
+}
+
 /// A table of one row per bucket of the superfiles it counts, each with its
 /// rows of the selection.
 #[derive(Debug)]
@@ -206,14 +284,25 @@ pub(crate) struct TimeBuckets {
     table: SupertableProvider,
     /// Each counted superfile's bucket.
     buckets: HashMap<Uuid, i64>,
-    /// Each counted superfile whose rows span buckets, with its buckets, ascending.
-    spanned: HashMap<Uuid, Vec<i64>>,
-    /// The truncated column: its name, id and type.
-    column: (String, FieldId, DataType),
-    truncation: Truncation,
+    /// How each counted superfile whose rows span buckets is split, shared with the count's
+    /// tasks.
+    split: Arc<BucketSplit>,
     /// The `WHERE`'s conjuncts, every one answered exactly by the scan.
     filters: Vec<Expr>,
     schema: SchemaRef,
+}
+
+/// The split of each spanning file a count by time bucket keeps ([`RowsWork`]): its bucket rows
+/// read beside its selection, then its rows counted by bucket.
+#[derive(Debug)]
+struct BucketSplit {
+    /// The table the spanning files' values are read from, when they have no range index.
+    table: SupertableProvider,
+    /// Each counted superfile whose rows span buckets.
+    spanned: HashMap<Uuid, Spanned>,
+    /// The truncated column: its name, id and type.
+    column: (String, FieldId, DataType),
+    truncation: Truncation,
 }
 
 impl TimeBuckets {
@@ -223,7 +312,7 @@ impl TimeBuckets {
     pub(crate) fn new(
         table: SupertableProvider,
         buckets: HashMap<Uuid, i64>,
-        spanned: HashMap<Uuid, Vec<i64>>,
+        spanned: HashMap<Uuid, Spanned>,
         column: (String, FieldId, DataType),
         truncation: Truncation,
         filters: Vec<Expr>,
@@ -233,88 +322,208 @@ impl TimeBuckets {
             Field::new(TIME_BUCKET, bucket_type, false),
             Field::new(TIME_BUCKET_COUNT, DataType::Int64, false),
         ]));
-        Self {
-            table,
-            buckets,
+        let split = Arc::new(BucketSplit {
+            table: table.sibling(),
             spanned,
             column,
             truncation,
+        });
+        Self {
+            table,
+            buckets,
+            split,
             filters,
             schema,
         }
     }
 }
 
-impl TimeBuckets {
+impl BucketSplit {
+    /// The rows of each of `spanned`'s buckets in `reader`'s superfile, with nothing the
+    /// selection reads awaited, so the count runs this beside the selection rather than after it:
+    /// by the row groups' statistics where they put most rows in one bucket each
+    /// ([`Self::row_group_rows`]), otherwise by the range index ([`Self::range_index_rows`]).
+    async fn bucket_rows(
+        &self,
+        reader: &Arc<SuperfileReader>,
+        spanned: &Spanned,
+    ) -> DfResult<BucketRows> {
+        if let Some(split) = self.row_group_rows(reader, spanned).await? {
+            return Ok(Some(split));
+        }
+        self.range_index_rows(reader, spanned).await
+    }
+
+    /// The rows of each of `spanned`'s buckets in `reader`'s superfile from its footer: a row
+    /// group whose lowest and highest values share a bucket holds rows of that bucket alone, read
+    /// from nothing; only the values of the row groups that straddle a bucket's start are read.
+    /// A table clustered in time, as a log is, has about one such row group per bucket boundary,
+    /// so a file is split for a few hundred kilobytes where its range index would read rows of
+    /// every bucket but one.
+    ///
+    /// `None` when the footer cannot say (a column stored under another name or type, a row group
+    /// without exact statistics, or one holding a NULL), or when the straddling row groups hold
+    /// more than one row in [`ROW_GROUP_SPLIT_DIVISOR`] of the file: reading that much of the
+    /// column is then no saving.
+    async fn row_group_rows(
+        &self,
+        reader: &Arc<SuperfileReader>,
+        spanned: &Spanned,
+    ) -> DfResult<BucketRows> {
+        let manifest = self.table.manifest();
+        let Some(bounds) = row_group_bounds(manifest.as_ref(), reader, &self.column.0) else {
+            return Ok(None);
+        };
+        let metadata = reader.parquet_metadata();
+        let mut known = vec![RoaringBitmap::new(); spanned.buckets.len()];
+        let mut straddling = RoaringBitmap::new();
+        let mut start: u32 = 0;
+        for (row_group, (min, max)) in metadata.row_groups().iter().zip(bounds) {
+            let Some(end) = u32::try_from(row_group.num_rows())
+                .ok()
+                .and_then(|rows| start.checked_add(rows))
+            else {
+                return Ok(None);
+            };
+            let (low, high) = (self.truncation.bucket(min), self.truncation.bucket(max));
+            match low.filter(|low| Some(*low) == high) {
+                Some(bucket) => match spanned.buckets.binary_search(&bucket) {
+                    Ok(at) => {
+                        known[at].insert_range(start..end);
+                    }
+                    // A row group outside the file's own bounds: the footer and the statistics
+                    // disagree, so neither is trusted.
+                    Err(_) => return Ok(None),
+                },
+                None => {
+                    straddling.insert_range(start..end);
+                }
+            }
+            start = end;
+        }
+        if straddling.len().saturating_mul(ROW_GROUP_SPLIT_DIVISOR) > u64::from(start) {
+            return Ok(None);
+        }
+        let buckets = match straddling.is_empty() {
+            true => Vec::new(),
+            false => self.row_buckets(reader, &straddling).await?,
+        };
+        Ok(Some(SplitRows::RowGroups {
+            known,
+            straddling: straddling.iter().zip(buckets).collect(),
+        }))
+    }
+
+    /// The range index's rows of each of `spanned`'s buckets but the rest, the bucket whose rows
+    /// the index spends the most bytes on (the earliest of a tie), so the costliest is the one not
+    /// read: from `reader`, its directory read, then every other bucket read at once. `None` for
+    /// a file without the column's range index.
+    async fn range_index_rows(
+        &self,
+        reader: &Arc<SuperfileReader>,
+        spanned: &Spanned,
+    ) -> DfResult<BucketRows> {
+        let (_, field, data_type) = &self.column;
+        let keys: Vec<(u64, u64)> = spanned
+            .buckets
+            .iter()
+            .map(|&bucket| self.truncation.keys(bucket))
+            .collect();
+        let Some(spent) = reader
+            .range_block_bytes(*field, data_type, &keys)
+            .await
+            .map_err(QueryError::from)?
+        else {
+            return Ok(None);
+        };
+        let rest = (0..spent.len())
+            .max_by_key(|&at| (spent[at], Reverse(at)))
+            .ok_or_else(|| DataFusionError::Internal("a spanning file has buckets".into()))?;
+        let pool = &self.table.manifest().options.reader_pool;
+        let rows = try_join_all(keys.iter().enumerate().map(|(at, &(lo, hi))| async move {
+            if at == rest {
+                return Ok(Some(None));
+            }
+            reader
+                .range_rows(*field, data_type, lo, hi, Some(pool))
+                .await
+                .map(|rows| rows.map(Some))
+        }))
+        .await
+        .map_err(QueryError::from)?;
+        // A bucket the file has no range index for: none of them is read from the index.
+        Ok(rows
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .map(|rows| SplitRows::Range { rest, rows }))
+    }
+
     /// The live `rows` of `reader`'s superfile (a selection, its deleted rows left out), by
-    /// bucket of `buckets`, which every row of the file falls in. Each bucket but the one the
-    /// range index puts the most rows in counts the rows the index puts in it; that one holds
-    /// the rest. A file without the column's range index has its rows' values read instead.
+    /// bucket of `spanned`, which every row of the file falls in. Split by row groups, each
+    /// bucket counts the rows it holds of the row groups wholly in it, and each straddling row
+    /// counts in its own bucket; split by the range index, each bucket but the rest counts the
+    /// rows of `in_buckets` it holds, and the rest holds the others. A file neither serves has
+    /// its rows' values read instead.
     async fn split(
         &self,
-        table: &SupertableProvider,
         reader: &Arc<SuperfileReader>,
         rows: &RoaringBitmap,
-        buckets: &[i64],
+        spanned: &Spanned,
+        in_buckets: BucketRows,
     ) -> DfResult<Vec<(i64, u64)>> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let (name, field, data_type) = &self.column;
-        let keys: Vec<(u64, u64)> = buckets
-            .iter()
-            .map(|&bucket| self.truncation.keys(bucket))
-            .collect();
-        // Each bucket's count from the index's directory and the blocks it cuts, all at once.
-        let held = try_join_all(
-            keys.iter()
-                .map(|&(lo, hi)| reader.range_count(*field, data_type, lo, hi)),
-        )
-        .await
-        .map_err(QueryError::from)?;
-        let Some(held) = held.into_iter().collect::<Option<Vec<u64>>>() else {
-            return self.split_by_values(table, reader, rows, name).await;
+        let (rest, in_buckets) = match in_buckets {
+            None => return self.split_by_values(reader, rows).await,
+            Some(SplitRows::RowGroups { known, straddling }) => {
+                let mut counts: HashMap<i64, u64> = spanned
+                    .buckets
+                    .iter()
+                    .zip(&known)
+                    .map(|(&bucket, in_bucket)| (bucket, rows.intersection_len(in_bucket)))
+                    .collect();
+                for (row, bucket) in straddling {
+                    if rows.contains(row) {
+                        *counts.entry(bucket).or_default() += 1;
+                    }
+                }
+                return Ok(counts.into_iter().collect());
+            }
+            Some(SplitRows::Range { rest, rows }) => (rest, rows),
         };
-        let largest = (0..held.len())
-            .max_by_key(|&at| held[at])
-            .expect("a spanning file has buckets");
-        let pool = &table.manifest().options.reader_pool;
-        // Every bucket's rows but the largest's, at once too.
-        let in_buckets = try_join_all(keys.iter().enumerate().map(|(at, &(lo, hi))| async move {
-            match at == largest {
-                true => Ok(None),
-                false => reader
-                    .range_rows(*field, data_type, lo, hi, Some(pool))
-                    .await
-                    .map(|rows| Some(rows.ok_or(at))),
-            }
-        }))
-        .await
-        .map_err(QueryError::from)?;
-        let mut counts = vec![0u64; buckets.len()];
-        for (at, in_bucket) in in_buckets.into_iter().enumerate() {
-            match in_bucket {
-                None => {}
-                Some(Ok(in_bucket)) => counts[at] = rows.intersection_len(&in_bucket),
-                // The file has no range index over the column after all.
-                Some(Err(_)) => return self.split_by_values(table, reader, rows, name).await,
-            }
-        }
+        let mut counts: Vec<u64> = in_buckets
+            .iter()
+            .map(|in_bucket| in_bucket.as_ref().map_or(0, |b| rows.intersection_len(b)))
+            .collect();
         let others: u64 = counts.iter().sum();
-        counts[largest] = rows.len().checked_sub(others).ok_or_else(|| {
+        counts[rest] = rows.len().checked_sub(others).ok_or_else(|| {
             DataFusionError::Internal("a spanning file's buckets hold more rows than it".into())
         })?;
-        Ok(buckets.iter().copied().zip(counts).collect())
+        Ok(spanned.buckets.iter().copied().zip(counts).collect())
     }
 
-    /// [`Self::split`] by `rows`' values of the column `name`, read from the file.
+    /// [`Self::split`] by `rows`' values of the column, read from the file.
     async fn split_by_values(
         &self,
-        table: &SupertableProvider,
         reader: &Arc<SuperfileReader>,
         rows: &RoaringBitmap,
-        name: &str,
     ) -> DfResult<Vec<(i64, u64)>> {
+        let mut counts: HashMap<i64, u64> = HashMap::new();
+        for bucket in self.row_buckets(reader, rows).await? {
+            *counts.entry(bucket).or_default() += 1;
+        }
+        Ok(counts.into_iter().collect())
+    }
+
+    /// The bucket of each of `rows`, in row order, from their values of the column read from
+    /// `reader`'s superfile.
+    async fn row_buckets(
+        &self,
+        reader: &Arc<SuperfileReader>,
+        rows: &RoaringBitmap,
+    ) -> DfResult<Vec<i64>> {
+        let (table, name) = (&self.table, self.column.0.as_str());
         let column_schema = Arc::new(table.schema().project(&[table.schema().index_of(name)?])?);
         let batch = take_file_columns(
             table.manifest().as_ref(),
@@ -330,16 +539,45 @@ impl TimeBuckets {
             .as_any()
             .downcast_ref::<Int64Array>()
             .ok_or_else(|| DataFusionError::Internal("timestamps read as integers".into()))?;
-        let mut counts: HashMap<i64, u64> = HashMap::new();
-        for value in values.iter() {
-            let bucket = value
-                .and_then(|value| self.truncation.bucket(value))
-                .ok_or_else(|| {
-                    DataFusionError::Internal("a spanning file's row has no bucket".into())
-                })?;
-            *counts.entry(bucket).or_default() += 1;
+        values
+            .iter()
+            .map(|value| {
+                value
+                    .and_then(|value| self.truncation.bucket(value))
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("a spanning file's row has no bucket".into())
+                    })
+            })
+            .collect()
+    }
+}
+
+impl RowsWork for BucketSplit {
+    type Beside = BucketRows;
+    type Out = Vec<(i64, u64)>;
+
+    async fn beside(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+        reader: &Arc<SuperfileReader>,
+    ) -> DfResult<BucketRows> {
+        match self.spanned.get(&entry.superfile_id) {
+            Some(spanned) => self.bucket_rows(reader, spanned).await,
+            None => Ok(None),
         }
-        Ok(counts.into_iter().collect())
+    }
+
+    async fn finish(
+        &self,
+        entry: &Arc<SuperfileEntry>,
+        reader: &Arc<SuperfileReader>,
+        rows: RoaringBitmap,
+        beside: BucketRows,
+    ) -> DfResult<Vec<(i64, u64)>> {
+        let spanned = self.spanned.get(&entry.superfile_id).ok_or_else(|| {
+            DataFusionError::Internal("a split file does not span buckets".into())
+        })?;
+        self.split(reader, &rows, spanned, beside).await
     }
 }
 
@@ -363,22 +601,26 @@ impl TableProvider for TimeBuckets {
         // Each superfile's deleted rows as the first read found them, for the
         // whole count.
         let table = self.table.reading_tombstones_once();
-        let spanning: HashSet<Uuid> = self.spanned.keys().copied().collect();
+        let spanning: HashSet<Uuid> = self.split.spanned.keys().copied().collect();
+        // Each spanning file is split within the count's own task for it: its bucket rows read
+        // beside its selection, on the same reader, then its rows split, so the files are pruned
+        // and opened once and only each file's counts are kept.
         let per_file = table
-            .exact_counts_by_file(&self.filters, state.config().batch_size(), &spanning)
+            .exact_counts_by_file(
+                &self.filters,
+                state.config().batch_size(),
+                spanning,
+                Arc::clone(&self.split),
+            )
             .await?;
         let mut totals: HashMap<i64, u64> = HashMap::new();
-        // The spanning files are split concurrently, `superfiles_in_flight` at a time as the
-        // count's own per-file work is: each split is a read or two of the file's range index, a
-        // round trip to a cold store, and none depends on another. A file's own reads are bounded
-        // by `MAX_SPANNED_BUCKETS`.
-        let mut spanning = Vec::new();
         for file in per_file {
-            if let Some(buckets) = self.spanned.get(&file.superfile) {
-                let (reader, rows) = file.rows.ok_or_else(|| {
-                    DataFusionError::Internal("a spanning file's count came without rows".into())
-                })?;
-                spanning.push((reader, rows, buckets));
+            if let Some(split) = file.out {
+                for (bucket, rows) in split {
+                    if rows > 0 {
+                        *totals.entry(bucket).or_default() += rows;
+                    }
+                }
                 continue;
             }
             let bucket = self.buckets.get(&file.superfile).ok_or_else(|| {
@@ -388,22 +630,10 @@ impl TableProvider for TimeBuckets {
                 *totals.entry(*bucket).or_default() += file.count;
             }
         }
-        let in_flight = table.manifest().options.superfiles_in_flight;
-        let table = &table;
-        let splits: Vec<_> = spanning
-            .iter()
-            .map(|(reader, rows, buckets)| self.split(table, reader, rows, buckets))
-            .collect();
-        let splits = try_join_bounded(splits, in_flight).await?;
-        for (bucket, rows) in splits.into_iter().flatten() {
-            if rows > 0 {
-                *totals.entry(bucket).or_default() += rows;
-            }
-        }
         let (starts, counts): (Vec<i64>, Vec<u64>) = totals.into_iter().unzip();
         let starts: ArrayRef = Arc::new(Int64Array::from(starts));
         let starts = cast(
-            &cast(&starts, &self.truncation.data_type)?,
+            &cast(&starts, &self.split.truncation.data_type)?,
             self.schema.field(0).data_type(),
         )?;
         let counts = counts
@@ -420,5 +650,189 @@ impl TableProvider for TimeBuckets {
             projection.cloned(),
         )?;
         Ok(exec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use arrow::compute::cast;
+    use arrow_array::{Array, Int64Array, LargeStringArray, RecordBatch, TimestampNanosecondArray};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use tempfile::TempDir;
+
+    use crate::{
+        storage::{LocalFsStorageProvider, StorageProvider},
+        superfile::builder::FtsConfig,
+        supertable::{KeepBetweenQueries, Supertable, SupertableOptions},
+        test_helpers::slow_storage::SlowStorage,
+    };
+
+    /// Rows in each file.
+    const ROWS: i64 = 40_000;
+    /// The time between a file's rows: a millisecond, so a file spans 40 seconds and a minute
+    /// holds far more rows than a row group.
+    const STEP_NANOS: i64 = MILLISECOND_NANOS;
+    /// Nanoseconds in a millisecond, a second and a minute.
+    const MILLISECOND_NANOS: i64 = 1_000_000;
+    const SECOND_NANOS: i64 = 1_000_000_000;
+    const MINUTE_NANOS: i64 = 60 * SECOND_NANOS;
+    /// The first file's first row, 42.25 seconds into minute 0, so the file spans minutes 0 and 1
+    /// and minute 1's start falls inside a row group (its 35th) rather than on its edge.
+    const CLUSTERED_START: i64 = 42 * SECOND_NANOS + 250 * MILLISECOND_NANOS;
+    /// Rows per row group of the table split by its row groups: half a second of rows, so one
+    /// row group of the file's eighty holds minute 1's start.
+    const SMALL_ROW_GROUP_ROWS: usize = 500;
+    /// What makes the second file's times unclustered: row `r` lies at the `r * SCATTER % ROWS`th
+    /// step, a permutation, as `SCATTER` and `ROWS` share no factor.
+    const SCATTER: i64 = 7_919;
+    /// How many times less the minute count reads where its row groups split the file than where
+    /// it is one row group, split by the range index: one row group's times against the range
+    /// index's rows of one minute, tens of thousands.
+    const RANGE_INDEX_READ_RATIO: u64 = 4;
+
+    fn schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]))
+    }
+
+    /// A table over logged storage of one file of ROWS rows in time order from CLUSTERED_START,
+    /// and, with `scattered`, a second of the same times out of order; `ts` range-indexed, `body`
+    /// full-text, `error` every third row. Row groups of `row_group_rows`, or the builder's.
+    fn table(
+        dir: &TempDir,
+        row_group_rows: Option<usize>,
+        scattered: bool,
+    ) -> (Supertable, Arc<SlowStorage>) {
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let logged = SlowStorage::wrap(local, Duration::ZERO);
+        let mut options = SupertableOptions::new(schema(), vec![FtsConfig::new("body")], vec![])
+            .expect("options")
+            .with_storage(Arc::clone(&logged) as Arc<dyn StorageProvider>)
+            .with_range_indexes(&["ts".to_string()])
+            .with_keep_between_queries(KeepBetweenQueries::Metadata);
+        options.row_group_size = row_group_rows;
+        let st = Supertable::create(options).expect("create");
+        let files: &[fn(i64) -> i64] = match scattered {
+            false => &[|row| row],
+            true => &[|row| row, |row| row * SCATTER % ROWS],
+        };
+        for step_of in files {
+            let ts: Vec<i64> = (0..ROWS)
+                .map(|row| CLUSTERED_START + step_of(row) * STEP_NANOS)
+                .collect();
+            let bodies: Vec<String> = (0..ROWS)
+                .map(|row| match row % 3 {
+                    0 => format!("error r{row}"),
+                    _ => format!("ok r{row}"),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                schema(),
+                vec![
+                    Arc::new(TimestampNanosecondArray::from(ts)),
+                    Arc::new(LargeStringArray::from(
+                        bodies.iter().map(String::as_str).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch");
+            let mut writer = st.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        (st, logged)
+    }
+
+    /// The minute counts of `error`, as `(minute start, count)`: from the index with `ts`, or
+    /// from a scan with an expression of it no index answers.
+    fn minute_counts(st: &Supertable, minute_of: &str) -> Vec<(i64, i64)> {
+        let sql = format!(
+            "SELECT date_trunc('minute', {minute_of}) AS m, count(*) AS c FROM supertable \
+             WHERE text_match(body, 'error') GROUP BY m ORDER BY m"
+        );
+        let reader = st.reader().expect("reader");
+        reader
+            .query_sql(&sql)
+            .expect("sql")
+            .iter()
+            .flat_map(|batch| {
+                let minutes = cast(batch.column(0), &DataType::Int64).expect("cast");
+                let minutes = minutes
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("minutes")
+                    .clone();
+                let counts = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("counts")
+                    .clone();
+                (0..batch.num_rows())
+                    .map(|i| (minutes.value(i), counts.value(i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The superfile bytes a second minute count reads, once the first has opened the files.
+    fn superfile_bytes_of_count(st: &Supertable, logged: &SlowStorage) -> u64 {
+        minute_counts(st, "ts");
+        let mark = logged.log_mark();
+        minute_counts(st, "ts");
+        logged
+            .reads_of_since("seg-", mark)
+            .iter()
+            .map(|(_, range)| range.as_ref().map_or(0, |r| r.end - r.start))
+            .sum()
+    }
+
+    /// A count by minute splits a file clustered in time by its row groups' statistics, reading
+    /// the times of the row groups across a minute's start only, and falls back to the range
+    /// index for a file whose times are out of order.
+    #[test]
+    fn a_count_by_minute_splits_a_clustered_file_by_its_row_groups() {
+        // Tables of the same rows, every file spanning minutes 0 and 1:
+        //  - of small row groups, one file in time order: the counts equal the scan's, and a
+        //    count reads under one RANGE_INDEX_READ_RATIO-th of what it reads with each file one
+        //    row group, which the range index splits;
+        //  - of small row groups, a second file of the same times out of order, nearly every row
+        //    group across minute 1's start, which the range index splits: the counts still
+        //    equal the scan's.
+        // This test pins the row-group split to the rows' own minutes and to reading less than
+        // the range index would.
+        let (small_dir, whole_dir, mixed_dir) = (
+            TempDir::new().expect("dir"),
+            TempDir::new().expect("dir"),
+            TempDir::new().expect("dir"),
+        );
+        let (small, small_log) = table(&small_dir, Some(SMALL_ROW_GROUP_ROWS), false);
+        let (whole, whole_log) = table(&whole_dir, None, false);
+        let want = minute_counts(&small, "ts + INTERVAL '0' SECOND");
+        assert_eq!(
+            want.iter().map(|(m, _)| *m).collect::<Vec<_>>(),
+            vec![0, MINUTE_NANOS],
+            "guard: the file spans two minutes"
+        );
+        assert_eq!(minute_counts(&small, "ts"), want);
+        assert_eq!(minute_counts(&whole, "ts"), want);
+        let (split, ranged) = (
+            superfile_bytes_of_count(&small, &small_log),
+            superfile_bytes_of_count(&whole, &whole_log),
+        );
+        assert!(
+            split.saturating_mul(RANGE_INDEX_READ_RATIO) < ranged,
+            "row groups read {split} bytes, the range index {ranged}"
+        );
+        let (mixed, _) = table(&mixed_dir, Some(SMALL_ROW_GROUP_ROWS), true);
+        assert_eq!(
+            minute_counts(&mixed, "ts"),
+            minute_counts(&mixed, "ts + INTERVAL '0' SECOND")
+        );
     }
 }

@@ -36,7 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rayon::prelude::*;
+use rayon::{current_num_threads, prelude::*};
 
 // Re-exported for the drain caller (`writer.rs`), which owns the coarse
 // router across the batch loop and so must name these types.
@@ -179,7 +179,7 @@ const SPLIT_SELF_TUNE_K_STEP: f64 = 1.5;
 /// Cap on how far the self-tuning split may raise `k` above the cap-minimum
 /// `⌈rows/cap⌉`. Bounds the extra children (and the retry cost) when even a fine
 /// split can't reach the fidelity target (near-degenerate / one-giant-blob).
-const SPLIT_SELF_TUNE_K_MAX_FACTOR: usize = 4;
+pub(crate) const SPLIT_SELF_TUNE_K_MAX_FACTOR: usize = 4;
 /// Primary cell assignment plus the row's replica-candidate cells.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BoundaryAssignment {
@@ -1057,6 +1057,23 @@ const RERANK_LAW_EST_BINS: usize = 4096;
 const WIDTH_LAW_SAMPLE_SEED: u64 = 0x51ED_CA1B;
 /// Rows decoded per chunk while scoring a spilled cell.
 const WIDTH_LAW_SCORE_CHUNK: usize = 1024;
+/// Chunks of a spilled cell read ahead per thread of the pool that scores
+/// them: each read wave holds this many chunks per thread, so a thread that
+/// finishes early takes another chunk rather than waiting on the wave's
+/// slowest one.
+const WIDTH_LAW_SCORE_CHUNKS_PER_THREAD: usize = 2;
+
+/// Most rows of a spilled cell of `n_rows` rows that
+/// [`WidthLawCalibration::score_cell`] holds decoded at once on a pool of
+/// `threads` threads: one read wave.
+pub(crate) fn width_law_wave_rows(n_rows: usize, threads: usize) -> usize {
+    n_rows.min(
+        threads
+            .max(1)
+            .saturating_mul(WIDTH_LAW_SCORE_CHUNKS_PER_THREAD)
+            .saturating_mul(WIDTH_LAW_SCORE_CHUNK),
+    )
+}
 /// Length past which a query's exact top-k accumulator is compacted (dedup by
 /// stable id, truncate to [`WIDTH_LAW_MAX_K`]). Merging appends a cell's
 /// candidates and compacts only here, so a compaction always admits at least
@@ -1851,6 +1868,89 @@ fn add_elapsed(total: &mut Duration, start: Option<Instant>) {
     }
 }
 
+/// One thread's share of a read wave in [`WidthLawCalibration::score_cell`]:
+/// what [`ScoreSink`] accumulates for the chunks that thread scored, with
+/// the scratch it scores them in.
+struct ChunkScore {
+    partial: Vec<Vec<(f32, u32, i128, f32)>>,
+    hist_local: HashMap<usize, Vec<u64>>,
+    profile: ScoreProfile,
+    scratch: Vec<f32>,
+}
+
+impl ChunkScore {
+    fn empty(n_queries: usize, dim: usize) -> Self {
+        Self {
+            partial: vec![Vec::new(); n_queries],
+            hist_local: HashMap::new(),
+            profile: ScoreProfile::default(),
+            scratch: vec![0f32; dim],
+        }
+    }
+
+    /// Score `rows` of `cell` into this accumulator, as the single pass does
+    /// chunk after chunk. The drain never calibrates the router fanout (no
+    /// `FanoutScoreCtx`), so the prefix partials stay empty.
+    fn score(
+        &mut self,
+        calibration: &WidthLawCalibration,
+        frozen: &WidthLawQueries,
+        cell: u32,
+        rows: &[MaterializedIvfRow],
+        members: &[usize],
+    ) {
+        let mut prefix_partial: Vec<Vec<PrefixCand>> = Vec::new();
+        let mut sink = ScoreSink {
+            partial: &mut self.partial,
+            hist_local: &mut self.hist_local,
+            prefix_partial: &mut prefix_partial,
+            profile: &mut self.profile,
+        };
+        calibration.score_slice(
+            frozen,
+            cell,
+            rows,
+            members,
+            &mut self.scratch,
+            &mut sink,
+            None,
+        );
+    }
+
+    /// Add `other`'s candidates, counts and time into this accumulator.
+    fn absorb(&mut self, other: Self) {
+        fold_candidates(&mut self.partial, other.partial);
+        for (qi, delta) in other.hist_local {
+            add_counts(self.hist_local.entry(qi).or_default(), delta);
+        }
+        self.profile.estimate += other.profile.estimate;
+        self.profile.exact += other.profile.exact;
+        self.profile.trim += other.profile.trim;
+    }
+}
+
+/// Fold per-query candidates `from` into `into`, keeping each query's best
+/// [`WIDTH_LAW_MAX_K`] by the total order a single pass keeps them in, so the
+/// result does not depend on how the rows were split up.
+fn fold_candidates(into: &mut [Vec<(f32, u32, i128, f32)>], from: Vec<Vec<(f32, u32, i128, f32)>>) {
+    for (acc, cand) in into.iter_mut().zip(from) {
+        acc.extend(cand);
+        truncate_ascending(acc, WIDTH_LAW_MAX_K);
+    }
+}
+
+/// Add histogram `delta` into `slot`, bin by bin; an empty `slot` (a query no
+/// row has been binned for yet) takes `delta` as it is.
+fn add_counts(slot: &mut Vec<u64>, delta: Vec<u64>) {
+    if slot.is_empty() {
+        *slot = delta;
+    } else {
+        for (a, b) in slot.iter_mut().zip(delta) {
+            *a = a.saturating_add(b);
+        }
+    }
+}
+
 /// The mutable per-cell accumulators [`WidthLawCalibration::score_slice`]
 /// appends into: the width/rerank candidate partials, the estimate-histogram
 /// deltas, and (only when the fanout is being calibrated) the prefix-pool
@@ -2020,7 +2120,21 @@ impl WidthLawCalibration {
     /// Score every row of one spilled cell against the frozen queries and
     /// merge into the per-query candidate lists. Safe to call from the
     /// pack fan-out workers; the merge takes one lock per cell. Returns
-    /// where the time went, for the caller's trace.
+    /// where the time went, for the caller's trace: with the
+    /// `detailed-tracing` clock on, each phase's time is summed over the
+    /// threads that scored the cell's chunks.
+    ///
+    /// The cell's chunks are scored in parallel on the current rayon pool
+    /// (the drain's pool, from its fan-out workers). Every row costs one
+    /// exact distance per frozen query, so a cell of millions of rows scored
+    /// on one thread held the drain on one core while the rest of its pool
+    /// sat idle. Each thread scores the chunks it takes into accumulators of
+    /// its own, and those are combined (see [`fold_candidates`]): each
+    /// query's best [`WIDTH_LAW_MAX_K`] candidates by the same total order a
+    /// single pass keeps, with histogram counts added, so the result is the
+    /// one a single pass produces. A wave holds its decoded chunks
+    /// ([`width_law_wave_rows`]) and one accumulator per thread; the
+    /// drain's cell build cost counts the chunks.
     pub(crate) fn score_cell(
         &self,
         cell: u32,
@@ -2036,37 +2150,63 @@ impl WidthLawCalibration {
         if n_queries == 0 {
             return Ok(profile);
         }
-        let mut partial: Vec<Vec<(f32, u32, i128, f32)>> = vec![Vec::new(); n_queries];
+        // The cell's candidates and counts, from every wave.
+        let mut cell_score = ChunkScore::empty(n_queries, 0);
         let members = self.pool_members(cell);
         profile.pool_queries = members.len();
-        let mut hist_local: HashMap<usize, Vec<u64>> = HashMap::new();
-        // The drain never calibrates the router fanout (no `FanoutScoreCtx`),
-        // so the prefix partials stay empty here.
-        let mut prefix_partial: Vec<Vec<PrefixCand>> = Vec::new();
+        let wave = current_num_threads().max(1) * WIDTH_LAW_SCORE_CHUNKS_PER_THREAD;
         let mut reader = spill.reader()?;
         let mut remaining = spill.n_rows();
-        let mut scratch = vec![0f32; self.dim];
         while remaining > 0 {
             let read_t0 = profile_clock();
-            let chunk = reader.next_chunk(WIDTH_LAW_SCORE_CHUNK.min(remaining))?;
+            let mut chunks = Vec::with_capacity(wave);
+            while chunks.len() < wave && remaining > 0 {
+                let chunk = reader.next_chunk(WIDTH_LAW_SCORE_CHUNK.min(remaining))?;
+                if chunk.is_empty() {
+                    return Err(BuildError::Store(format!(
+                        "width-law score of cell {cell}: spill ended with {remaining} of {} rows unread",
+                        spill.n_rows()
+                    )));
+                }
+                remaining -= chunk.len();
+                chunks.push(chunk);
+            }
             add_elapsed(&mut profile.read, read_t0);
-            remaining -= chunk.len();
-            let mut sink = ScoreSink {
-                partial: &mut partial,
-                hist_local: &mut hist_local,
-                prefix_partial: &mut prefix_partial,
-                profile: &mut profile,
-            };
-            self.score_slice(
-                frozen,
-                cell,
-                &chunk,
-                &members,
-                &mut scratch,
-                &mut sink,
-                None,
-            );
+            // Each split job rayon makes scores its chunks into one
+            // accumulator of its own (one per job, not one per thread: a wave
+            // can hold up to one per chunk), each holding every frozen
+            // query's candidates until its slice cuts them back; the jobs'
+            // accumulators are combined pairwise.
+            let wave_score = chunks
+                .par_iter()
+                .fold(
+                    || ChunkScore::empty(n_queries, self.dim),
+                    |mut score, chunk| {
+                        score.score(self, frozen, cell, chunk, &members);
+                        score
+                    },
+                )
+                .reduce(
+                    || ChunkScore::empty(n_queries, self.dim),
+                    |mut left, right| {
+                        left.absorb(right);
+                        left
+                    },
+                );
+            drop(chunks);
+            let fold_t0 = profile_clock();
+            cell_score.absorb(wave_score);
+            add_elapsed(&mut profile.trim, fold_t0);
         }
+        let ChunkScore {
+            partial,
+            hist_local,
+            profile: scored,
+            ..
+        } = cell_score;
+        profile.estimate += scored.estimate;
+        profile.exact += scored.exact;
+        profile.trim += scored.trim;
         let merge_t0 = profile_clock();
         self.merge_partial(partial, hist_local, None);
         add_elapsed(&mut profile.merge, merge_t0);
@@ -2332,14 +2472,7 @@ impl WidthLawCalibration {
         if !hist_local.is_empty() {
             let mut hist = rl.hist.lock().unwrap_or_else(PoisonError::into_inner);
             for (qi, delta) in hist_local {
-                let slot = &mut hist[qi];
-                if slot.is_empty() {
-                    *slot = delta;
-                } else {
-                    for (a, b) in slot.iter_mut().zip(delta) {
-                        *a = a.saturating_add(b);
-                    }
-                }
+                add_counts(&mut hist[qi], delta);
             }
         }
     }
@@ -2492,14 +2625,7 @@ impl WidthLawCalibration {
         {
             let mut hist = rl.hist.lock().unwrap_or_else(PoisonError::into_inner);
             for (qi, delta) in hist_local {
-                let slot = &mut hist[qi];
-                if slot.is_empty() {
-                    *slot = delta;
-                } else {
-                    for (a, b) in slot.iter_mut().zip(delta) {
-                        *a = a.saturating_add(b);
-                    }
-                }
+                add_counts(&mut hist[qi], delta);
             }
         }
     }
@@ -3360,10 +3486,150 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use rayon::ThreadPoolBuilder;
     use tempfile::tempdir;
 
     use super::*;
     use crate::superfile::vector::spill::MaterializedRowSpillWriter;
+
+    /// A grid of `n_cells` cells of `rows_per_cell` rows whose centroids
+    /// point along rotating axis pairs, so `rank_cells` gives every query a
+    /// non-trivial cell order.
+    fn axis_grid(n_cells: usize, dim: usize, rows_per_cell: usize) -> ClusterCentroids {
+        let mut cents = vec![0f32; n_cells * dim];
+        for c in 0..n_cells {
+            cents[c * dim + c] = 1.0;
+            cents[c * dim + (c + 1) % dim] = 0.5;
+        }
+        ClusterCentroids::from_fp32(
+            n_cells as u32,
+            dim as u32,
+            &cents,
+            vec![rows_per_cell as u32; n_cells],
+        )
+    }
+
+    /// A materialized row of `cell` whose codes and 1-bit code vary with
+    /// `seed`; `dim` must be a multiple of 8 (one code byte per 8 dims).
+    fn calibration_row(dim: usize, stable_id: i128, cell: u32, seed: u32) -> MaterializedIvfRow {
+        let codes: Vec<u8> = (0..dim)
+            .map(|d| ((seed.wrapping_mul(131).wrapping_add(d as u32 * 17)) % 200 + 20) as u8)
+            .collect();
+        MaterializedIvfRow {
+            local_doc_id: stable_id as u32,
+            stable_id,
+            cluster: cell,
+            // A varied byte gives varied estimates.
+            rabitq_code: vec![(seed % 251) as u8; dim / 8],
+            encoded: EncodedCellRow {
+                stable_id,
+                rerank_codec: RerankCodec::Sq8FixedResidual,
+                scale: Arc::from(vec![1.0f32; dim]),
+                offset: Arc::from(vec![0.0f32; dim]),
+                codes,
+                residuals: vec![0u8; dim],
+                norm_sq: Some(1.0),
+            },
+        }
+    }
+
+    /// Each query's candidates in `cal`, in one order.
+    fn sorted_tops(cal: &WidthLawCalibration) -> Vec<Vec<(f32, u32, i128, f32)>> {
+        cal.tops
+            .lock()
+            .expect("tops")
+            .iter()
+            .map(|tops| {
+                let mut cands = tops.cands.clone();
+                cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                cands
+            })
+            .collect()
+    }
+
+    /// Each query's 1-bit estimate histogram in `cal`.
+    fn estimate_hists(cal: &WidthLawCalibration) -> Vec<Vec<u64>> {
+        cal.rerank
+            .as_ref()
+            .expect("rerank observation")
+            .hist
+            .lock()
+            .expect("hist")
+            .clone()
+    }
+
+    /// The drain's spilled scorer reads a cell in waves of chunks and scores
+    /// each wave's chunks in parallel. A cell spanning several waves, ending
+    /// in a short chunk, with more rows than any query keeps, must leave
+    /// exactly the candidates and estimate histograms the in-memory single
+    /// pass leaves.
+    #[test]
+    fn a_cell_scored_in_parallel_chunks_matches_a_single_pass() {
+        const DIM: usize = 8;
+        const N_CELLS: usize = 4;
+        const POOL_THREADS: usize = 3;
+        /// Rows past the waves' whole chunks, so the last chunk is short.
+        const SHORT_CHUNK_ROWS: usize = 17;
+        /// Two read waves on the pool above, then a short chunk.
+        const ROWS: usize =
+            WIDTH_LAW_SCORE_CHUNK * POOL_THREADS * WIDTH_LAW_SCORE_CHUNKS_PER_THREAD * 2
+                + SHORT_CHUNK_ROWS;
+        const { assert!(ROWS > WIDTH_LAW_MAX_K) };
+
+        let grid = axis_grid(N_CELLS, DIM, ROWS);
+        let query_rows: Vec<MaterializedIvfRow> = (0..6)
+            .map(|q| {
+                calibration_row(
+                    DIM,
+                    (900_000 + q) as i128,
+                    (q % N_CELLS) as u32,
+                    (7 + q * 1000) as u32,
+                )
+            })
+            .collect();
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(POOL_THREADS)
+            .build()
+            .expect("pool");
+        for metric in [Metric::Cosine, Metric::L2Sq, Metric::NegDot] {
+            let build = || {
+                let mut cal = WidthLawCalibration::new(DIM, metric, shipped_target_recall());
+                for qr in &query_rows {
+                    cal.offer(qr);
+                }
+                cal.freeze(&grid, 0x1234_5678, RERANK_LAW_POOL_CELLS);
+                cal
+            };
+            let single = build();
+            // A cell some query pools, so the 1-bit estimate branch runs.
+            let cell = (0..N_CELLS as u32)
+                .find(|&c| !single.pool_members(c).is_empty())
+                .expect("a pooled cell");
+            let rows: Vec<MaterializedIvfRow> = (0..ROWS)
+                .map(|i| calibration_row(DIM, (i + 1) as i128, cell, (i * 7 + 3) as u32))
+                .collect();
+            single
+                .score_rows(cell, &rows, None)
+                .expect("single-pass score_rows");
+
+            let parallel = build();
+            let directory = tempdir().expect("tempdir");
+            let mut writer =
+                MaterializedRowSpillWriter::create(directory.path(), cell, DIM, DIM / 8)
+                    .expect("spill writer");
+            for row in &rows {
+                writer.append(row).expect("spill row");
+            }
+            let spill = writer.finish().expect("finish spill");
+            pool.install(|| parallel.score_cell(cell, &spill))
+                .expect("score_cell");
+
+            assert_eq!(sorted_tops(&single), sorted_tops(&parallel), "{metric:?}");
+            let hists = estimate_hists(&single);
+            assert!(hists.iter().any(|h| !h.is_empty()), "{metric:?}");
+            assert_eq!(hists, estimate_hists(&parallel), "{metric:?}");
+        }
+    }
 
     /// Every stage crosses at the target itself — no padded per-stage
     /// variant, no derived second constant. Pins that the shipped
@@ -3552,43 +3818,9 @@ mod tests {
         const ROWS_PER_CELL: usize = 30; // 120 rows << WIDTH_LAW_SHORTLIST_CAP
         const { assert!(N_CELLS * ROWS_PER_CELL < WIDTH_LAW_SHORTLIST_CAP) };
 
-        // A grid whose centroids point along rotating axis pairs, so
-        // `rank_cells` gives every query a non-trivial cell order.
-        let mut cents = vec![0f32; N_CELLS * DIM];
-        for c in 0..N_CELLS {
-            cents[c * DIM + c] = 1.0;
-            cents[c * DIM + (c + 1) % DIM] = 0.5;
-        }
-        let grid = ClusterCentroids::from_fp32(
-            N_CELLS as u32,
-            DIM as u32,
-            &cents,
-            vec![ROWS_PER_CELL as u32; N_CELLS],
-        );
-
-        let scale: Arc<[f32]> = Arc::from(vec![1.0f32; DIM]);
-        let offset: Arc<[f32]> = Arc::from(vec![0.0f32; DIM]);
-        let make_row = |stable_id: i128, cell: u32, seed: u32| {
-            let codes: Vec<u8> = (0..DIM)
-                .map(|d| ((seed.wrapping_mul(131).wrapping_add(d as u32 * 17)) % 200 + 20) as u8)
-                .collect();
-            MaterializedIvfRow {
-                local_doc_id: stable_id as u32,
-                stable_id,
-                cluster: cell,
-                // code_bytes = DIM/8 = 1; a varied byte gives varied estimates.
-                rabitq_code: vec![(seed % 251) as u8],
-                encoded: EncodedCellRow {
-                    stable_id,
-                    rerank_codec: RerankCodec::Sq8FixedResidual,
-                    scale: Arc::clone(&scale),
-                    offset: Arc::clone(&offset),
-                    codes,
-                    residuals: vec![0u8; DIM],
-                    norm_sq: Some(1.0),
-                },
-            }
-        };
+        let grid = axis_grid(N_CELLS, DIM, ROWS_PER_CELL);
+        let make_row =
+            |stable_id: i128, cell: u32, seed: u32| calibration_row(DIM, stable_id, cell, seed);
 
         // Scored rows, grouped by cell; distinct ids from the query ids below.
         let per_cell: Vec<(u32, Vec<MaterializedIvfRow>)> = (0..N_CELLS)

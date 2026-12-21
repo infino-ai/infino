@@ -208,7 +208,34 @@ persisted table these do not sit in the entry: each manifest part has a
 summaries section beside it (one content-addressed object holding every
 superfile's statistics, one Arrow batch per column type, with a
 directory from column to its rows), and an entry holds its row of that
-section. The loader writes each section into the table's metadata disk
+section. A column that holds one value in every row of a superfile
+(null throughout, or one value and no nulls) has no row there: the
+entry records the column's id under that value, and the column's
+statistics are rebuilt from the value and the superfile's row count. A
+writer records a column this way only when the rebuilt statistics equal
+the ones it computed from the column, so they always read the same as
+the row would have; a column they cannot match keeps its row. A float
+column always keeps its row: a float has no exact value table to show
+it holds one value, and the scan reads float bounds from the section.
+A nullable column no row of a superfile sets is not stored in it at
+all, and had no row before either; on a wide table the saving is the
+columns false, true or one value throughout, most of a sparse table's
+flags. The column itself stays in
+the superfile with its values like any other, so any Parquet reader
+reads the file as before. A part also writes each distinct physical
+schema once, and its entries point at theirs, so a part of many
+superfiles of one wide schema holds and decodes that schema once.
+
+Every part is written at part major 4, whether or not it records a
+constant column: an engine of an older major would find no statistics
+for those columns and answer a count over one from the other
+superfiles alone, so it refuses the part instead. A deployment that has
+committed with this format cannot be rolled back to an engine of part
+major 3; such an engine reads nothing of a table it has committed to.
+Upgrade every reader before any writer: a reader still on part major 3
+cannot load a table once one writer on major 4 has committed to it.
+
+The loader writes each section into the table's metadata disk
 cache, and a handle keeps only the section's header (the part id, the
 superfile ids, the directory and the group table): a query decodes the
 columns it asks about, reading the type group a column sits in back
@@ -263,6 +290,43 @@ that the token was never there. A table whose writes carry no token
 never records one: its list stays at major 4, byte for byte, and older
 engines keep reading it. Once retention has dropped every token, the
 list returns to major 4.
+
+A third kind of token, a fence, names a writer: a scope, an epoch, and a
+sequence number. A writer that commits a fence of a higher epoch than
+the one the table holds for its scope takes the scope over. From that
+commit on, every commit under the earlier epoch is refused, so a writer
+that was replaced but is still running (a paused process, a partitioned
+node) can no longer land rows. The takeover also settles that writer's
+updates and deletes still in flight: an update whose new rows already
+landed has its old rows retired, and any other plan of the earlier
+epoch is dropped rather than replayed. A delete checks its fence before
+and after each round of tombstone writes; one cut off between the two
+settles the bits it wrote and fails as fenced.
+
+An update under any token (a key, a sequence or a fence) publishes its
+replacement rows before it lands the tombstone bits that retire its old
+rows; an update with no token lands those bits first, unstamped, and its
+append publishes the rows and the stamps together. The tokened order is
+needed because such an update's append can still be refused after its
+WAL is written: fenced by a takeover, or superseded by another attempt
+that recorded the token. Its WAL is then dropped, and tombstone bits,
+written straight into each superfile's sidecar, cannot be taken back or
+told apart from a later writer's. Publishing first means a dropped update
+has landed nothing. The cost is a short window, between the append and
+the stamp, in which a read can see an old row beside its replacement.
+
+A list that holds a fence is written at major 6, which an engine that
+knows only major 5 refuses: such an engine would rewrite the list
+without the fences and let the replaced writer commit again. A fence at
+epoch zero expires like any token, but a fence above epoch zero never
+expires, since dropping it would let the writer it replaced back in. So
+once a fence above epoch zero commits, the table stays at major 6 for
+good. The same holds once an update or delete is planned under any
+token: its WAL carries the token, and an engine that does not know WAL
+tokens would replay an update plan that a retry had superseded, landing
+its rows twice. The first such plan on a table first commits a mark in
+the list, which keeps it at major 6. A table whose writers pass no fence
+and whose updates and deletes carry no token stays at major 5 or 4.
 - **Full-text summary.** Per text column, the lexicographic range of
 its terms and the length statistics BM25 scores with. Which superfiles
 hold a given term is not recorded here: that is the table-level term

@@ -17,24 +17,37 @@
 //! something into it ([`SuperfileReader::watch_loads`]), and again each time
 //! it is handed out, so a query that loads a doc map into every superfile it
 //! reads is charged for each map as it lands. Past the bound, or when the
-//! budget refuses the charge, the least recently used readers are dropped; a
-//! caller holding one keeps it alive until it is done, and a load into a
-//! dropped reader does not keep it again.
+//! budget refuses the charge, the least recently used readers first give up
+//! what queries loaded into them from their files' data, keeping their files'
+//! metadata ([`SuperfileReader::without_query_data`]), and only then are
+//! dropped whole. The metadata is what saves a later read its round trips: a
+//! reader dropped whole is opened again, its footer read again, before
+//! anything else of the file can be read, while the data is what any query
+//! reading the file reads anyway. A caller holding a reader keeps it, with
+//! what it loaded, alive until it is done, and a load into a reader no longer
+//! kept does not keep it again.
 
 use std::{
     collections::{BTreeMap, HashMap},
+    mem,
     sync::{Arc, Mutex, PoisonError, Weak},
+    time::Instant,
 };
 
 use crate::{
-    memory::{ConnectionMemoryBudget, Reclaim, Reservation},
+    memory::{ConnectionMemoryBudget, KeptMemory, Reclaim, Reservation},
     superfile::SuperfileReader,
     supertable::manifest::SuperfileUri,
 };
 
 /// Most bytes one table's kept readers hold, by
-/// [`SuperfileReader::held_bytes`].
-pub(super) const KEPT_LAZY_MAX_BYTES: usize = 256 << 20;
+/// [`SuperfileReader::held_bytes`]. A reader stripped to what describes its
+/// file (footer, page index, dictionary and id directories) holds a few
+/// megabytes at a large file's scale: a gigabyte keeps that much for a few
+/// hundred files, so a table of that many reads none of it again between
+/// queries. What queries load past it goes first, and the connection's memory
+/// budget still reclaims the readers under pressure.
+pub(super) const KEPT_LAZY_MAX_BYTES: usize = 1 << 30;
 
 /// One table's kept lazy readers.
 pub(super) struct KeptLazyReaders {
@@ -45,6 +58,9 @@ pub(super) struct KeptLazyReaders {
 
 #[derive(Default)]
 struct State {
+    /// The readers' holder, which a reader kept in place of another watches
+    /// for loads ([`watch`]).
+    holder: Weak<KeptLazyReaders>,
     readers: HashMap<SuperfileUri, Kept>,
     /// The kept readers by when each was last used, oldest first.
     recency: BTreeMap<u64, SuperfileUri>,
@@ -52,8 +68,20 @@ struct State {
     clock: u64,
     /// Sum of the kept readers' weights.
     bytes: usize,
+    /// When a reader was last kept or handed out.
+    last_used: Option<Instant>,
     /// The budget the readers are charged to, once the table attached one.
     budget: Option<Arc<ConnectionMemoryBudget>>,
+}
+
+/// What shedding the readers' memory let go of ([`State::drop_oldest_to`]),
+/// held until the caller frees it.
+#[derive(Default)]
+struct LetGo {
+    /// Readers replaced by ones holding only their files' metadata.
+    replaced: Vec<Arc<SuperfileReader>>,
+    /// Readers no longer kept.
+    dropped: Vec<Kept>,
 }
 
 struct Kept {
@@ -68,11 +96,14 @@ struct Kept {
 
 impl KeptLazyReaders {
     /// Readers holding at most `max_bytes` together.
-    pub(super) fn new(max_bytes: usize) -> Self {
-        Self {
+    pub(super) fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new_cyclic(|holder| Self {
             max_bytes,
-            state: Mutex::new(State::default()),
-        }
+            state: Mutex::new(State {
+                holder: holder.clone(),
+                ..State::default()
+            }),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -152,15 +183,8 @@ impl KeptLazyReaders {
         }
         state.reweigh(&uri, reader.held_bytes(), self.max_bytes);
         if state.readers.contains_key(&uri) {
-            // Weak both ways: the reader must not keep its holder alive, nor
-            // the listener the reader.
-            let holder = Arc::downgrade(self);
-            let loaded_into = Arc::downgrade(&reader);
-            reader.watch_loads(Arc::new(move || {
-                if let Some(holder) = holder.upgrade() {
-                    holder.loaded(&uri, &loaded_into);
-                }
-            }));
+            drop(state);
+            watch(Arc::downgrade(self), uri, &reader);
         }
         reader
     }
@@ -178,6 +202,32 @@ impl KeptLazyReaders {
         }
         let bytes = kept.reader.held_bytes();
         state.reweigh(uri, bytes, self.max_bytes);
+    }
+
+    /// Swap every kept reader holding something a query loaded from its
+    /// file's data for one holding only the file's metadata
+    /// ([`SuperfileReader::without_query_data`]), weighed again, so nothing a
+    /// query loaded into a reader reaches the next. A reader holding no such
+    /// data, as after a query that never read its file, stays as it is. A
+    /// caller still holding a replaced reader keeps it until it is done; its
+    /// later loads land in it, not in the reader kept now.
+    pub(super) fn keep_only_metadata(&self) {
+        let uris: Vec<SuperfileUri> = self.state().readers.keys().copied().collect();
+        for uri in uris {
+            let replaced = self.state().keep_metadata_of(&uri);
+            // The old reader drops outside the lock.
+            drop(replaced);
+        }
+    }
+
+    /// The kept readers, for a test that looks at what they hold.
+    #[cfg(test)]
+    pub(super) fn readers(&self) -> Vec<Arc<SuperfileReader>> {
+        self.state()
+            .readers
+            .values()
+            .map(|kept| Arc::clone(&kept.reader))
+            .collect()
     }
 
     /// Drop the reader kept for `uri`, if any.
@@ -198,9 +248,22 @@ impl KeptLazyReaders {
     }
 }
 
+/// Weigh `reader`, kept for `uri` by `holder`, again after each load into it.
+fn watch(holder: Weak<KeptLazyReaders>, uri: SuperfileUri, reader: &Arc<SuperfileReader>) {
+    // Weak both ways: the reader must not keep its holder alive, nor the
+    // listener the reader.
+    let loaded_into = Arc::downgrade(reader);
+    reader.watch_loads(Arc::new(move || {
+        if let Some(holder) = holder.upgrade() {
+            holder.loaded(&uri, &loaded_into);
+        }
+    }));
+}
+
 impl State {
     fn tick(&mut self) -> u64 {
         self.clock += 1;
+        self.last_used = Some(Instant::now());
         self.clock
     }
 
@@ -215,44 +278,128 @@ impl State {
     }
 
     /// Set `uri`'s weight to `bytes`, charging the difference to the budget,
-    /// then drop the least recently used readers until the rest fit
-    /// `max_bytes`. A reader that alone outweighs the bound, or whose growth
-    /// the budget refuses, is dropped itself.
+    /// then shed the least recently used readers' memory until the readers
+    /// fit `max_bytes` ([`Self::drop_oldest_to`]). A reader whose growth the
+    /// budget refuses, or that alone outweighs the bound, keeps its file's
+    /// metadata alone, or is dropped itself when that does not fit either.
     fn reweigh(&mut self, uri: &SuperfileUri, bytes: usize, max_bytes: usize) {
-        let Some(kept) = self.readers.get_mut(uri) else {
+        if !self.readers.contains_key(uri) {
             return;
+        }
+        // The readers replaced below drop here, as a dropped one does.
+        if !self.set_weight(uri, bytes) && self.keep_metadata_of(uri).is_none() {
+            self.drop_reader(uri);
+        }
+        let outweighs = |state: &Self| {
+            state
+                .readers
+                .get(uri)
+                .is_some_and(|kept| kept.bytes > max_bytes)
+        };
+        if outweighs(self) {
+            drop(self.keep_metadata_of(uri));
+            if outweighs(self) {
+                self.drop_reader(uri);
+            }
+        }
+        drop(self.drop_oldest_to(max_bytes));
+    }
+
+    /// Set `uri`'s weight to `bytes`, charging the difference to the budget.
+    /// `false`, changing nothing, when the budget refuses the growth.
+    fn set_weight(&mut self, uri: &SuperfileUri, bytes: usize) -> bool {
+        let Some(kept) = self.readers.get_mut(uri) else {
+            return true;
         };
         let before = kept.bytes;
         if bytes > before {
             if let Some(charge) = kept.charge.as_mut()
                 && charge.try_grow_without_reclaim(bytes - before).is_err()
             {
-                self.drop_reader(uri);
-                return;
+                return false;
             }
         } else if let Some(charge) = kept.charge.as_mut() {
             charge.shrink(before - bytes);
         }
         kept.bytes = bytes;
         self.bytes = self.bytes - before + bytes;
-        if bytes > max_bytes {
-            self.drop_reader(uri);
-            return;
+        true
+    }
+
+    /// Keep, for `uri`, a reader of its file holding only the file's
+    /// metadata ([`SuperfileReader::without_query_data`]) in place of the one
+    /// kept, weighed again and watched for loads; when the budget refuses
+    /// even that, the reader is dropped. Returns the replaced reader, for the
+    /// caller to free; `None`, changing nothing, when no reader is kept for
+    /// `uri` or it holds nothing a query loaded from the file's data.
+    fn keep_metadata_of(&mut self, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
+        let kept = self.readers.get_mut(uri)?;
+        if kept.reader.query_data_bytes() == 0 {
+            return None;
         }
-        while self.bytes > max_bytes {
-            let Some((_, oldest)) = self.recency.first_key_value().map(|(t, u)| (*t, *u)) else {
+        let fresh = Arc::new(kept.reader.without_query_data());
+        let replaced = mem::replace(&mut kept.reader, Arc::clone(&fresh));
+        if self.set_weight(uri, fresh.held_bytes()) {
+            watch(self.holder.clone(), *uri, &fresh);
+        } else {
+            self.drop_reader(uri);
+        }
+        Some(replaced)
+    }
+
+    /// Shed the least recently used readers' memory until the readers weigh
+    /// at most `target`: first what queries loaded into them from their
+    /// files' data, oldest first, then, if that is not enough, the oldest
+    /// readers whole. Hands back what it let go, to be freed outside the lock
+    /// where the caller can.
+    fn drop_oldest_to(&mut self, target: usize) -> LetGo {
+        let mut let_go = LetGo::default();
+        let oldest_first: Vec<SuperfileUri> = self.recency.values().copied().collect();
+        for uri in oldest_first {
+            if self.bytes <= target {
+                break;
+            }
+            let_go.replaced.extend(self.keep_metadata_of(&uri));
+        }
+        while self.bytes > target {
+            let Some(oldest) = self.recency.first_key_value().map(|(_, uri)| *uri) else {
                 break;
             };
-            self.drop_reader(&oldest);
+            let_go.dropped.extend(self.take_reader(&oldest));
         }
+        let_go
     }
 
     /// Stop keeping `uri`'s reader, giving its charge back.
     fn drop_reader(&mut self, uri: &SuperfileUri) {
-        if let Some(kept) = self.readers.remove(uri) {
-            self.recency.remove(&kept.used);
-            self.bytes -= kept.bytes;
-        }
+        drop(self.take_reader(uri));
+    }
+
+    fn take_reader(&mut self, uri: &SuperfileUri) -> Option<Kept> {
+        let kept = self.readers.remove(uri)?;
+        self.recency.remove(&kept.used);
+        self.bytes -= kept.bytes;
+        Some(kept)
+    }
+}
+
+impl KeptMemory for KeptLazyReaders {
+    fn kept_bytes(&self) -> usize {
+        self.state().bytes
+    }
+
+    fn last_used(&self) -> Option<Instant> {
+        self.state().last_used
+    }
+
+    fn release_oldest(&self, bytes: usize) {
+        let dropped = {
+            let mut state = self.state();
+            let target = state.bytes.saturating_sub(bytes);
+            state.drop_oldest_to(target)
+        };
+        // Freed outside the lock.
+        drop(dropped);
     }
 }
 

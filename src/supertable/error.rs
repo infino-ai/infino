@@ -27,6 +27,7 @@ use crate::{
     },
     supertable::{
         ManifestLoadError,
+        idempotency::{TokenRefused, TokenReused},
         manifest::{encoding::BoundRowsError, part, summaries, term_index::TermIndexError},
         schema::error::SchemaError,
     },
@@ -105,8 +106,8 @@ pub enum BuildError {
     },
 
     #[error(
-        "vector column {column:?} contains null entries at row offsets {first_nulls:?}; \
-         null vectors are not permitted in v1"
+        "vector column {column:?} has null lanes inside a vector at value offsets \
+         {first_nulls:?}; a vector is whole or null"
     )]
     VectorColumnHasNulls {
         column: String,
@@ -159,10 +160,10 @@ pub enum BuildError {
     Store(String),
 
     /// The build's temp files have no room right now in the table's disk
-    /// budget. Nothing is wrong with the table, so maintenance skips the
-    /// step for now rather than failing; the message says what stopped and
-    /// what it needed. A full disk is not this: it is a [`Self::Store`]
-    /// error.
+    /// budget, or, for a merge, on the scratch disk. Nothing is wrong with
+    /// the table, so maintenance skips the step for now rather than failing;
+    /// the message says what stopped and what it needed. A drain stopped by
+    /// a full disk is not this: it is a [`Self::Store`] error.
     #[error("{0}")]
     ScratchFull(String),
 
@@ -187,6 +188,14 @@ pub enum BuildError {
     /// published. Routes to `InfinoError::AlreadyExists`.
     #[error("{0}")]
     IdempotencyTokenReused(String),
+
+    /// The table holds a later epoch for the fence scope of this write's
+    /// token: another writer took the scope over (see
+    /// `IdempotencyToken::Fence`). Nothing is published, and every later
+    /// write under that epoch is refused the same way. Routes to
+    /// `InfinoError::Fenced`.
+    #[error("fenced: {0}")]
+    Fenced(String),
 
     /// The table was dropped and purged while this handle was open, so the
     /// commit had no pointer to fence against. Carried as its own variant
@@ -253,8 +262,15 @@ impl BuildError {
             BuildError::TableGone => BuildError::TableGone,
             BuildError::WriteContention => BuildError::WriteContention,
             BuildError::SupertableInUse => BuildError::SupertableInUse,
+            BuildError::Fenced(message) => BuildError::Fenced(message.clone()),
             other => BuildError::Store(other.to_string()),
         }
+    }
+
+    /// True when the commit was refused because another writer took this
+    /// writer's fence scope over.
+    pub(crate) fn is_fenced(&self) -> bool {
+        matches!(self, BuildError::Fenced(_))
     }
 
     /// The over-budget message if this is a budget refusal, else `None`.
@@ -337,9 +353,18 @@ impl From<ReadError> for BuildError {
     }
 }
 
-impl From<crate::supertable::idempotency::TokenReused> for BuildError {
-    fn from(e: crate::supertable::idempotency::TokenReused) -> Self {
+impl From<TokenReused> for BuildError {
+    fn from(e: TokenReused) -> Self {
         BuildError::IdempotencyTokenReused(e.to_string())
+    }
+}
+
+impl From<TokenRefused> for BuildError {
+    fn from(e: TokenRefused) -> Self {
+        match e {
+            TokenRefused::Reused(reused) => BuildError::from(reused),
+            TokenRefused::Fenced(fenced) => BuildError::Fenced(fenced.to_string()),
+        }
     }
 }
 
@@ -359,8 +384,11 @@ impl From<CommitError> for BuildError {
             // The commit's own refusals, which say what to do; a stringified
             // `Build` would read as a backend fault.
             CommitError::Build(
-                inner @ (BuildError::IdempotencyTokenReused(_) | BuildError::Unsupported(_)),
+                inner @ (BuildError::IdempotencyTokenReused(_)
+                | BuildError::Unsupported(_)
+                | BuildError::Fenced(_)),
             ) => inner,
+            CommitError::Fenced(message) => BuildError::Fenced(message),
             other if other.is_conflict() => BuildError::WriteContention,
             other if other.is_permission_denied() => {
                 BuildError::PermissionDenied(other.to_string())
@@ -425,15 +453,51 @@ pub enum CommitError {
     #[error("the table's schema moved from {expected} to {current} under this commit")]
     SchemaMoved { expected: u32, current: u32 },
 
+    /// The table holds a later epoch for the fence scope of the commit's
+    /// token: another writer took the scope over. Not retryable.
+    #[error("fenced: {0}")]
+    Fenced(String),
+
+    /// The commit carries an update's replacement rows, and the table
+    /// already records the update's token from another commit: another
+    /// attempt of the update, which published its own rows, or a later
+    /// number of the token's scope, by which its writer gave the update up.
+    /// Nothing is published; the update's WAL is dropped unless its rows
+    /// are found in the table after all.
+    #[error("superseded: {0}")]
+    Superseded(String),
+
     /// The commit trained the table's vector cell grid, and the table has
     /// one now: another writer's first batch published first. The commit's
     /// rows are placed in cells of its own grid, so it is rebuilt against
     /// the table's.
     #[error("the table gained its vector cell grid under this commit")]
     GridMoved,
+
+    /// A sweep on this handle deleted an object the commit names, after the commit wrote it or
+    /// found it stored. Nothing is published; the next attempt writes it again. Kept apart from a
+    /// lost race so a log can tell a sweep from writers starving each other.
+    #[error("a sweep deleted {uri}, which this commit names; nothing was published")]
+    SweptObject { uri: String },
 }
 
 impl CommitError {
+    /// True when the commit was refused because another writer took this
+    /// writer's fence scope over.
+    pub(crate) fn is_fenced(&self) -> bool {
+        match self {
+            CommitError::Fenced(_) => true,
+            CommitError::Build(b) => b.is_fenced(),
+            _ => false,
+        }
+    }
+
+    /// True when the commit carried an update's replacement rows that
+    /// another attempt of the update already published.
+    pub(crate) fn is_superseded(&self) -> bool {
+        matches!(self, CommitError::Superseded(_))
+    }
+
     /// True when the commit failed because a concurrent writer won the
     /// pointer / part CAS, so reissuing against fresh state can succeed.
     ///
@@ -442,11 +506,13 @@ impl CommitError {
     /// both shapes are classified together.
     pub(crate) fn is_conflict(&self) -> bool {
         match self {
-            // All three are a race lost to another writer with nothing published.
+            // A race lost with nothing published: to another writer, or to a sweep, after which
+            // the next attempt writes the swept object again.
             CommitError::WriteContentionExhausted
             | CommitError::InputsChanged { .. }
             | CommitError::SchemaMoved { .. }
-            | CommitError::GridMoved => true,
+            | CommitError::GridMoved
+            | CommitError::SweptObject { .. } => true,
             CommitError::Storage(e) => e.is_conflict(),
             CommitError::Build(b) => b.is_conflict(),
             _ => false,
@@ -660,8 +726,9 @@ pub enum OptimizeError {
     Build(String),
     /// A superfile to compact is in a format this engine does not read: a
     /// full-text index older than the oldest version it reads, or one under a
-    /// removed analyzer. The message says how to bring it forward; retrying
-    /// cannot help.
+    /// removed analyzer; or the handle loads manifest parts on demand, and
+    /// compaction plans from every part. The message says which and what to
+    /// do; retrying cannot help.
     #[error("unsupported: {0}")]
     Unsupported(String),
     /// Committing the compaction to the manifest failed.
@@ -795,7 +862,9 @@ pub(crate) enum CompactionError {
     Build(String),
 
     /// An input superfile is in a format this engine does not read (see
-    /// [`QueryError::Unsupported`]); the message says how to fix it.
+    /// [`QueryError::Unsupported`]), or the handle loads manifest parts on
+    /// demand and so cannot plan from every superfile; the message says how
+    /// to fix it.
     #[error("{0}")]
     Unsupported(String),
 
@@ -811,9 +880,9 @@ pub(crate) enum CompactionError {
     #[error("compaction batch dropped: {0}")]
     BatchDropped(String),
 
-    /// The merge's temp files have no room in the table's disk budget right
-    /// now (see [`BuildError::ScratchFull`]). The job is skipped for this
-    /// pass; it is not a failed merge.
+    /// The merge's temp files have no room in the table's disk budget or on
+    /// the scratch disk right now (see [`BuildError::ScratchFull`]). The job
+    /// is skipped for this pass; it is not a failed merge.
     #[error("{0}")]
     ScratchFull(String),
 
@@ -1147,6 +1216,56 @@ mod tests {
             }),
             QueryError::Parquet(_)
         ));
+    }
+
+    /// A vector read error with the cell and the superfile it came from in
+    /// front is classified as it is without them, and its message names both:
+    /// a failed fetch, a part that does not parse, a codec misuse, a budget
+    /// refusal and refused credentials alike.
+    #[test]
+    fn a_vector_read_error_keeps_its_class_under_its_context() {
+        let cases: Vec<(VectorError, fn(&QueryError) -> bool)> = vec![
+            (
+                VectorError::LazySource(LazyByteSourceError::Storage(
+                    StorageError::PermissionDenied { uri: "u".into() },
+                )),
+                |e| matches!(e, QueryError::PermissionDenied(_)),
+            ),
+            (
+                VectorError::LazySource(LazyByteSourceError::ShortRead {
+                    start: 0,
+                    requested: 8,
+                    got: 4,
+                }),
+                |e| matches!(e, QueryError::Parquet(_)),
+            ),
+            (
+                VectorError::Read(ReadError::ChecksumMismatch {
+                    section: "vec/subsection",
+                    column: String::new(),
+                }),
+                |e| matches!(e, QueryError::Parquet(_)),
+            ),
+            (
+                VectorError::Read(ReadError::WrongCodecPath("fp32 only".into())),
+                |e| matches!(e, QueryError::Internal(_)),
+            ),
+            (VectorError::OverBudget("gate".into()), |e| {
+                matches!(e, QueryError::OverBudget(_))
+            }),
+        ];
+        for (error, is_its_class) in cases {
+            let rendered = error.to_string();
+            let error = QueryError::from(error.within("cell 7").within("superfile f"));
+            assert!(is_its_class(&error), "{rendered}: classified as {error:?}");
+            if !matches!(error, QueryError::OverBudget(_)) {
+                let message = error.to_string();
+                assert!(
+                    message.contains("superfile f: cell 7: "),
+                    "names where: {message}"
+                );
+            }
+        }
     }
 
     /// A superfile read carries its storage error inside an `io::Error`, whose

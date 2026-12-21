@@ -140,5 +140,5 @@ and single-file reader/builder) and
 cross-superfile query and manifest layer).
 
 For how the Rust crate, Node, and Python package versions relate (the
-`major.minor` lockstep, independent patches, pre-1.0 policy), see
+`major.minor` lockstep, independent patches, what a breaking change bumps), see
 [`docs/versioning.md`](docs/versioning.md).

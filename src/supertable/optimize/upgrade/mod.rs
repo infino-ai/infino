@@ -46,6 +46,7 @@ use crate::{
         query::dispatch::open_reader,
         reader_cache::ReadIntent,
         writer::pending_drain_sources,
+        schema::FieldId,
     },
 };
 
@@ -62,6 +63,14 @@ const REWRITES_PER_TERM_INDEX_REFRESH: usize = 16;
 /// bound is on requests in flight rather than on memory: enough to hide
 /// object-storage latency without a burst of opens per table.
 const SUPERFILES_ASSESSED_AT_ONCE: usize = 8;
+
+/// Why a handle that loads manifest parts on demand does not assess or
+/// upgrade: both plan from every superfile the table lists, which it does not
+/// hold.
+pub(super) const UPGRADE_NEEDS_EVERY_PART: &str = "the format upgrade assesses every superfile \
+     the table lists, and this handle loads manifest parts on demand; optimize from a connection \
+     that loads the whole manifest (the default), or turn the upgrade step off \
+     (`OptimizeSteps::upgrade_format`)";
 
 /// One superfile that is behind, with what a job needs to rewrite it.
 #[derive(Debug, Clone)]
@@ -80,6 +89,11 @@ pub(crate) struct StaleSuperfile {
     /// The file has rows but no packed `_id` sidecar: none at all, or the
     /// raw `i128` layout, which readers never serve hits from.
     pub(crate) id_sidecar_unpacked: bool,
+    /// The table keeps the flag index and this file holds none: written
+    /// before the table had a boolean column, or by an engine without the
+    /// index. Its flags are read from its rows until a rewrite derives
+    /// the index from them.
+    pub(crate) lacks_flag_index: bool,
 }
 
 /// Where a superfile's footer says its blobs sit, judged against the file
@@ -119,6 +133,7 @@ impl StaleSuperfile {
         n_docs: u64,
         reader: &SuperfileReader,
         has_duplicated_region_keys: bool,
+        lacks_flag_index: bool,
     ) -> Self {
         let fts = reader.fts().map(|f| f.staleness()).unwrap_or_default();
         Self {
@@ -130,18 +145,26 @@ impl StaleSuperfile {
             // A supertable's `_id` is always Decimal128, so only a file with
             // no rows has no sidecar once a rewrite has run.
             id_sidecar_unpacked: n_docs > 0 && !reader.id_sidecar_is_packed(),
+            lacks_flag_index,
         }
     }
 
     /// Whether a rewrite would change anything: the FTS container or the
-    /// `_id` sidecar is behind, or the footer stores a stale duplicate.
+    /// `_id` sidecar is behind, the footer stores a stale duplicate, or the
+    /// flag index is missing.
     pub(crate) fn needs_rewrite(&self) -> bool {
-        self.fts.needs_rewrite() || self.has_duplicated_region_keys || self.id_sidecar_unpacked
+        self.fts.needs_rewrite()
+            || self.has_duplicated_region_keys
+            || self.id_sidecar_unpacked
+            || self.lacks_flag_index
     }
 
     /// Whether this file is behind on anything an upgrade repairs.
     pub(crate) fn is_current(&self) -> bool {
-        self.fts.is_current() && !self.has_duplicated_region_keys && !self.id_sidecar_unpacked
+        self.fts.is_current()
+            && !self.has_duplicated_region_keys
+            && !self.id_sidecar_unpacked
+            && !self.lacks_flag_index
     }
 
     /// Columns a rewrite cannot repair, because their text was never
@@ -339,8 +362,15 @@ impl Supertable {
     /// never reads a body.
     ///
     /// Returns what it found against one snapshot, so a caller reports
-    /// every count against the same point in time.
+    /// every count against the same point in time. Refused on a handle that
+    /// loads manifest parts on demand, whose snapshot lists only some of the
+    /// table: it would report too few stale superfiles and repair too few.
     pub(crate) async fn stale_superfiles(&self) -> Result<Assessment, CompactionError> {
+        if self.inner().options.loads_parts_on_demand() {
+            return Err(CompactionError::Unsupported(
+                UPGRADE_NEEDS_EVERY_PART.to_string(),
+            ));
+        }
         let manifest = self.inner().manifest.load_full();
         let store = manifest.options.store.clone();
         let disk_cache = manifest.options.disk_cache.clone();
@@ -349,6 +379,7 @@ impl Supertable {
         };
 
         let entries = manifest.get_all_superfiles();
+        let keeps_flags = manifest.keeps_flag_index();
         let mut stale = Vec::new();
         let mut inconsistent_footers = Vec::new();
         for batch in entries.chunks(SUPERFILES_ASSESSED_AT_ONCE) {
@@ -388,6 +419,7 @@ impl Supertable {
                     entry.n_docs,
                     &reader,
                     has_duplicated_region_keys,
+                    keeps_flags && !entry.fts_summary.contains_key(&FieldId::FLAGS),
                 );
                 if !assessed.is_current() {
                     stale.push(assessed);
@@ -1023,6 +1055,42 @@ mod tests {
         );
     }
 
+    /// A handle that loads manifest parts on demand does not hold every superfile to assess, so it
+    /// would find nothing behind: its status and an optimize that upgrades are refused, before any
+    /// step runs. The same stale table, fully loaded, has files to upgrade.
+    #[test]
+    fn a_handle_that_loads_parts_on_demand_refuses_to_assess_or_upgrade() {
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&old_format_fts_fixture(), dir.path());
+        let (_storage, lazy) =
+            open_old_format_fts_fixture(dir.path(), |o| o.with_eager_load_threshold(0));
+        let upgrade_only = OptimizeOptions::default().with_steps(OptimizeSteps {
+            drain_hidden_cells: false,
+            compact: false,
+            ..OptimizeSteps::default()
+        });
+        let refused = |result: Result<(), OptimizeError>| match result {
+            Err(OptimizeError::Unsupported(reason)) => reason.contains("on demand"),
+            _ => false,
+        };
+        assert!(
+            refused(lazy.optimize_status(&upgrade_only).map(drop)),
+            "status"
+        );
+        assert!(refused(lazy.optimize(&upgrade_only)), "optimize");
+        drop(lazy);
+
+        let (_storage, eager) = open_old_format_fts_fixture(dir.path(), |o| o);
+        assert!(
+            eager
+                .optimize_status(&upgrade_only)
+                .expect("status")
+                .needing_upgrade
+                > 0,
+            "the table is behind and nothing was rewritten"
+        );
+    }
+
     /// Without re-analysis, a table whose terms alone are behind has nothing
     /// to upgrade, rather than a rewrite that would repeat forever.
     #[test]
@@ -1066,6 +1134,7 @@ mod tests {
             fts,
             has_duplicated_region_keys: false,
             id_sidecar_unpacked: false,
+            lacks_flag_index: false,
         }
     }
 

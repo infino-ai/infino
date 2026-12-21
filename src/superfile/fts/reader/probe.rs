@@ -37,7 +37,7 @@ use crate::{
 /// instead of its header and then its covering blocks: on an object store
 /// this many bytes stream in well under one request's round trip, so the
 /// second request costs more than the bytes the whole read adds.
-const PROBE_WHOLE_TERM_MAX_BYTES: usize = 512 * 1024;
+pub(super) const PROBE_WHOLE_TERM_MAX_BYTES: usize = 512 * 1024;
 
 fn malformed(what: &str) -> FtsError {
     FtsError::Read(ReadError::Malformed(format!("term probe: {what}")))
@@ -188,13 +188,8 @@ impl FtsReader {
             let len = len.min(postings_length);
             let range = base..base + len;
             async move {
-                self.source
-                    .get_ranges_parallel_async(from_ref(&range))
-                    .await
-                    .map_err(|e| FtsError::RangeFetch {
-                        what: "fts/postings term probe head",
-                        source: e,
-                    })?
+                self.fetch_kept(from_ref(&range), "fts/postings term probe head", false)
+                    .await?
                     .pop()
                     .ok_or_else(|| malformed("head read"))
             }
@@ -233,16 +228,8 @@ impl FtsReader {
             })
             .collect();
         wanted.dedup();
-        // Blocks follow the skip table back to back.
-        let skip_end = TermMeta::head_len(meta.num_blocks, positional);
-        let mut starts = Vec::with_capacity(meta.num_blocks + 1);
-        let mut at = skip_end;
-        for i in 0..meta.num_blocks {
-            starts.push(at);
-            at += meta.block_len(&head, i);
-        }
-        starts.push(at);
-        if at > postings_length {
+        let starts = meta.block_offsets(&head, positional);
+        if starts[meta.num_blocks] > postings_length {
             return Err(malformed("blocks past the term range"));
         }
         // Read whole, the term's blocks are slices of what was read.
@@ -419,7 +406,7 @@ impl ProbedBlock {
 /// The occurrences of a phrase in one document: the first member's
 /// positions from which every member sits at its offset. `runs` are the
 /// members' ascending positions there.
-fn phrase_occurrences(runs: &[&[u32]], offsets: &[u32]) -> u32 {
+pub(super) fn phrase_occurrences(runs: &[&[u32]], offsets: &[u32]) -> u32 {
     let Some(first) = runs.first() else {
         return 0;
     };

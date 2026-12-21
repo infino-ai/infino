@@ -15,6 +15,7 @@ pub(crate) mod upgrade;
 use std::time::Instant;
 
 use compact::max_merge_input_bytes;
+use upgrade::UPGRADE_NEEDS_EVERY_PART;
 
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
@@ -26,6 +27,41 @@ use crate::{
         wal::gc::GcError as WalGcError,
     },
 };
+
+/// Why compaction refuses a handle that loads manifest parts on demand.
+const COMPACTION_NEEDS_EVERY_PART: &str = "compaction plans from every superfile the table lists, \
+     and this handle loads manifest parts on demand; compact from a connection that loads the \
+     whole manifest (the default), or turn the compact step off (`OptimizeSteps::compact`)";
+
+/// Why the adjacency step is refused on a handle that loads manifest parts on
+/// demand: it builds from every superfile the table lists, and would drop or
+/// half-build the index from the ones the handle holds.
+#[cfg(feature = "graph-index")]
+const ADJACENCY_NEEDS_EVERY_PART: &str = "the adjacency index builds from every superfile the \
+     table lists, and this handle loads manifest parts on demand; refresh it from a connection \
+     that loads the whole manifest (the default), or turn the adjacency step off \
+     (`OptimizeSteps::refresh_adjacency_spec`)";
+
+/// The reason `opts` cannot run on a handle that loads manifest parts on
+/// demand, if one of its steps plans from every superfile the table lists.
+/// A compaction pass plans its merges, retries a lost swap and settles type
+/// conversions from the handle's resident superfiles, which on such a handle
+/// are only the ones its own commits listed, and every refresh within the pass
+/// resets them: it would merge nothing, or commit state decided from part of
+/// the table.
+fn step_planning_from_every_part(opts: &OptimizeOptions) -> Option<&'static str> {
+    if opts.steps.compact {
+        return Some(COMPACTION_NEEDS_EVERY_PART);
+    }
+    if opts.steps.upgrade_format {
+        return Some(UPGRADE_NEEDS_EVERY_PART);
+    }
+    #[cfg(feature = "graph-index")]
+    if opts.adjacency.is_some() && opts.steps.refresh_adjacency_spec {
+        return Some(ADJACENCY_NEEDS_EVERY_PART);
+    }
+    None
+}
 
 impl Supertable {
     /// Merge small or underfilled superfiles into larger ones, rewrite every
@@ -47,10 +83,12 @@ impl Supertable {
         )
     )]
     pub fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
-        // Optimize phase timers ([optphase]); gated, off by default. A measuring
-        // stick for compaction scaling — see DiagnosticsSettings.
-        let phase_timers = crate::config::global().diagnostics.optimize_phase_timers;
-        let mut __t = Instant::now();
+        // Refused before any step, so nothing runs half way.
+        if self.inner().options.loads_parts_on_demand()
+            && let Some(reason) = step_planning_from_every_part(opts)
+        {
+            return Err(OptimizeError::Unsupported(reason.to_string()));
+        }
         // The edge columns are checked against the schema first: a wrong
         // spec is the caller's error, and it fails here with nothing
         // committed rather than after the compaction below.
@@ -65,6 +103,22 @@ impl Supertable {
         self.ensure_fresh_strong()
             .map_err(|e| OptimizeError::Refresh(e.to_string()))?;
 
+        // Gc runs whether or not the steps before it succeed: a table whose
+        // merges keep failing still loses the files nothing reads, rather
+        // than grow with every commit until they succeed. The first error is
+        // the one returned.
+        let maintained = self.optimize_before_gc(opts);
+        let collected = self.optimize_gc(opts);
+        maintained.and(collected)
+    }
+
+    /// The steps of [`Self::optimize`] before gc: drain, compact, and the
+    /// caches and indexes built over the result.
+    fn optimize_before_gc(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
+        // Optimize phase timers ([optphase]); gated, off by default. A measuring
+        // stick for compaction scaling — see DiagnosticsSettings.
+        let phase_timers = crate::config::global().diagnostics.optimize_phase_timers;
+        let mut __t = Instant::now();
         if opts.steps.drain_hidden_cells {
             match self.drain_hidden_vector_cells_sync() {
                 Ok(()) => {}
@@ -95,8 +149,8 @@ impl Supertable {
         }
 
         // A superfile the upgrade cannot rewrite is reported once the steps
-        // below have run: the table is as readable as before, and gc and the
-        // WAL sweep must not wait on a file that may never be rewritten.
+        // below have run: the table is as readable as before, and the indexes
+        // built over it must not wait on a file that may never be rewritten.
         let mut upgrade_failure = None;
         if opts.steps.upgrade_format {
             match self.upgrade_format(opts) {
@@ -149,7 +203,12 @@ impl Supertable {
                  later optimize republishes"
             );
         }
+        upgrade_failure.map_or(Ok(()), Err)
+    }
 
+    /// The gc steps of [`Self::optimize`]: the storage sweep, then the WAL
+    /// sweep.
+    fn optimize_gc(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
         if opts.steps.gc {
             match self.gc(opts.gc.safety_gap) {
                 Ok(_) | Err(GcError::NoStorage) => {}
@@ -162,6 +221,6 @@ impl Supertable {
                 Err(e) => return Err(OptimizeError::WalGc(e)),
             }
         }
-        upgrade_failure.map_or(Ok(()), Err)
+        Ok(())
     }
 }

@@ -82,8 +82,8 @@ use std::{
     time::Instant,
 };
 
-use arrow_array::ArrayRef;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, new_empty_array};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     catalog::TableProvider,
     common::{
@@ -113,8 +113,8 @@ use crate::{
     supertable::{
         error::QueryError,
         manifest::{
-            ManifestSnapshot, SuperfileEntry, add_sum_arrays, list::ScalarValueCounts,
-            load_section_groups, load_section_groups_blocking,
+            ManifestSnapshot, SectionWalkHold, SuperfileEntry, add_sum_arrays,
+            list::ScalarValueCounts, warm_section_groups, warm_section_groups_blocking,
         },
         query::{
             deleted_stats::{
@@ -123,11 +123,11 @@ use crate::{
             },
             fts::TermCounts,
             group_counts::GROUP_COUNTS_COUNT,
-            provider::{CountedRange, SupertableProvider},
+            provider::{CountedRange, SupertableProvider, flag_shape},
             range_counts::RangeBucket,
             skip::{ColumnTypeGuard, file_lacks_column},
             sql::term_counts_batch,
-            time_buckets::{TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
+            time_buckets::{Spanned, TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
             value_count_carry::{counts_of, counts_without, take_off},
         },
         schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
@@ -291,21 +291,19 @@ pub(crate) async fn prepare_aggregate_inputs(
     read_value_frequencies(plan).await?;
     let mut sources: Vec<Arc<dyn TableSource>> = Vec::new();
     let mut aggregated: Vec<Arc<dyn TableSource>> = Vec::new();
-    // The columns the plan groups by alone, and the `keyword` columns of the
-    // tables it reads: term counts can answer only a grouping of one of
+    // The columns the plan groups by alone, and the tables it reads: term
+    // counts can answer only a grouping of a `keyword` column of one of
     // those, so only such a plan pays for the dry run below.
     let mut grouped: Vec<String> = Vec::new();
-    let mut keywords: Vec<(SupertableProvider, String)> = Vec::new();
+    let mut scanned: Vec<Arc<dyn TableSource>> = Vec::new();
     plan.apply_with_subqueries(|node| {
         if let Some(column) = single_grouped_column(node) {
             grouped.push(column.to_string());
         }
         if let LogicalPlan::TableScan(scan) = node
-            && let Some(provider) = supertable_provider(&scan.source)
+            && supertable_provider(&scan.source).is_some()
         {
-            for column in keyword_columns(provider.manifest()) {
-                keywords.push((provider.share(), column));
-            }
+            scanned.push(Arc::clone(&scan.source));
         }
         if let LogicalPlan::Aggregate(agg) = node
             && let Some(scan) = aggregated_scan(agg)
@@ -321,12 +319,18 @@ pub(crate) async fn prepare_aggregate_inputs(
     })
     .map_err(QueryError::DataFusion)?;
     // The dry run costs about what a small grouping does, so it runs for
-    // term counts only when a grouped `keyword` column would read them.
+    // term counts only when a grouped `keyword` column would read them. Only
+    // the grouped columns are looked up: a wide table holds hundreds of
+    // `keyword` columns, and a plan groups by one at most.
     let mut over_keywords = false;
-    for (provider, column) in &keywords {
-        if grouped.contains(column) && term_counts_wanted(provider, column).await {
-            over_keywords = true;
-            break;
+    'tables: for provider in scanned.iter().filter_map(supertable_provider) {
+        for column in &grouped {
+            if is_keyword_column(provider.manifest(), column)
+                && term_counts_wanted(provider, column).await
+            {
+                over_keywords = true;
+                break 'tables;
+            }
         }
     }
     try_join_all(
@@ -396,19 +400,29 @@ pub(crate) async fn prepare_aggregate_inputs(
 /// For each table `plan` reads, how many rows hold the `keyword` values its
 /// filters compare to, read from the term index before the plan is
 /// optimized: the pushdown decides by them whether an equality is read from
-/// the postings (see [`SupertableProvider::read_value_frequencies`]).
+/// the postings (see [`SupertableProvider::read_value_frequencies`]). The
+/// values the statistics list for each `keyword` column the plan groups by,
+/// which a grouped count looks up, go in the same lookups.
 async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
     let mut providers: Vec<SupertableProvider> = Vec::new();
     let mut filters: Vec<Expr> = Vec::new();
+    let mut grouped: HashSet<String> = HashSet::new();
     plan.apply_with_subqueries(|node| {
         match node {
+            LogicalPlan::Aggregate(aggregate) => {
+                for expr in &aggregate.group_expr {
+                    if let Expr::Column(column) = expr {
+                        grouped.insert(column.name.clone());
+                    }
+                }
+            }
             LogicalPlan::Filter(filter) => {
                 filters.extend(split_conjunction(&filter.predicate).into_iter().cloned());
             }
             LogicalPlan::TableScan(scan) => {
                 filters.extend(scan.filters.iter().cloned());
                 if let Some(provider) = supertable_provider(&scan.source)
-                    && !keyword_columns(provider.manifest()).is_empty()
+                    && provider.manifest().table_schema().has_keyword_column()
                 {
                     providers.push(provider.share());
                 }
@@ -421,13 +435,44 @@ async fn read_value_frequencies(plan: &LogicalPlan) -> Result<(), QueryError> {
     if filters.is_empty() {
         return Ok(());
     }
-    join_all(
-        providers
-            .iter()
-            .map(|provider| provider.read_value_frequencies(&filters)),
-    )
+    join_all(providers.iter().map(|provider| {
+        let also = grouped_values(provider, &grouped);
+        let filters = &filters;
+        async move { provider.read_value_frequencies(filters, &also).await }
+    }))
     .await;
     Ok(())
+}
+
+/// Each of `grouped` that is a `keyword` column of `provider`, with the values its statistics
+/// list, when they are few enough for a grouped count to look them up
+/// ([`GROUP_POSTINGS_MAX_VALUES`]).
+fn grouped_values(
+    provider: &SupertableProvider,
+    grouped: &HashSet<String>,
+) -> Vec<(String, Vec<String>)> {
+    let mut keyword: Vec<&String> = grouped
+        .iter()
+        .filter(|column| is_keyword_column(provider.manifest(), column))
+        .collect();
+    keyword.sort_unstable();
+    keyword
+        .into_iter()
+        .filter_map(|column| {
+            let counts = provider.exact_value_counts(column)?;
+            let values = counts
+                .entries()
+                .iter()
+                .filter_map(|(value, _)| match value {
+                    ScalarValue::Utf8(Some(s))
+                    | ScalarValue::LargeUtf8(Some(s))
+                    | ScalarValue::Utf8View(Some(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<String>>();
+            (values.len() <= GROUP_POSTINGS_MAX_VALUES).then_some((column.clone(), values))
+        })
+        .collect()
 }
 
 /// A `keyword` column's live value counts read from its term index before
@@ -480,26 +525,13 @@ async fn keep_term_counts(provider: &SupertableProvider, state: &SessionState, c
 /// (see [`term_counts_worth_reading`]).
 async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool {
     value_counts_from_statistics(provider, column).is_none()
-        && term_counts_worth_reading(provider.manifest(), column).await
+        && term_counts_worth_reading(provider.manifest(), column)
 }
 
 /// Whether `column` is indexed by the `keyword` analyzer, which holds each
-/// whole value as one term. Read from the column's analyzer, as
-/// [`keyword_columns`] reads every column's.
+/// whole value as one term. Read from the column's analyzer, found by name.
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
     manifest.table_schema().fts_analyzer_for(column) == Some(Analyzer::Keyword)
-}
-
-/// The `keyword` columns of `manifest`'s table, read from each column's
-/// analyzer in one pass: this runs on every statement, and looking each
-/// column up by name costs time in the square of a wide table's columns.
-fn keyword_columns(manifest: &ManifestSnapshot) -> Vec<String> {
-    manifest
-        .fts_configs()
-        .into_iter()
-        .filter(|config| config.analyzer == Analyzer::Keyword)
-        .map(|config| config.column)
-        .collect()
 }
 
 /// The one column `node` groups by, as the statement is written, before
@@ -705,11 +737,14 @@ fn try_rewrite_wanting(
     // literal row directly. This handles SUM/AVG as well as COUNT/MIN/MAX
     // and avoids invoking the provider's Parquet scan at all. Otherwise only
     // the superfiles they don't answer for are scanned. So is an aggregate
-    // under a filter that changes none of its outputs.
-    if let Some((scan, whole, filter)) = whole_table_input(agg, &kinds) {
-        let Some(provider) = provider_of(scan) else {
-            return Ok(None);
-        };
+    // under a filter that changes none of its outputs, the scan's own
+    // filters included when each holds for every row. A scan whose filters
+    // an index answers exactly keeps fewer rows than the statistics describe:
+    // it is left to the filtered shapes below, which count flag filters the
+    // scan applies itself ([`peel_flag_scan`]).
+    if let Some((scan, whole, filter)) = whole_table_input(agg, &kinds)
+        && let Some(provider) = provider_of(scan)
+    {
         // One read of each superfile's deleted rows for the statement: the
         // statistics and the residual scan see the same ones.
         let provider = &provider.reading_tombstones_once();
@@ -726,12 +761,16 @@ fn try_rewrite_wanting(
     }
 
     // Input shape: Filter over TableScan (a pure-column Projection in
-    // between is looked through).
-    let (predicate, scan) = match peel_input(agg.input.as_ref()) {
-        Some(found) => found,
-        None => return Ok(None),
+    // between is looked through), or a scan that applies its flag filters
+    // itself ([`peel_flag_scan`]).
+    let (predicate, scan, provider) = match peel_input(agg.input.as_ref()) {
+        Some((predicate, scan)) => (predicate, scan, provider_of(scan)),
+        None => match peel_flag_scan(agg.input.as_ref()) {
+            Some((predicate, scan)) => (predicate, scan, provider_beside_filters(scan)),
+            None => return Ok(None),
+        },
     };
-    let Some(provider) = provider_of(scan) else {
+    let Some(provider) = provider else {
         return Ok(None);
     };
     let predicate = without_implied_not_null(&predicate);
@@ -1110,8 +1149,24 @@ fn answer_from_statistics(
         })
         .collect::<Option<_>>()?;
     let mut candidates: Vec<Answered> = Vec::new();
+    // The range's column, to classify each superfile, a part's statistics
+    // groups at a time (see `SectionWalkHold`). None for the id column,
+    // which the entry's id bounds classify.
+    let range_read: Vec<FieldId> = range
+        .filter(|(range, id_column)| range.column != *id_column)
+        .and_then(|(range, _)| manifest.field_id(&range.column))
+        .into_iter()
+        .collect();
+    // The columns the aggregates read, only for superfiles the range covers:
+    // a disjoint or boundary one is skipped or scanned.
+    let read: Vec<FieldId> = columns.iter().flatten().map(|column| column.id).collect();
+    let mut range_walk = SectionWalkHold::default();
+    let mut walk = SectionWalkHold::default();
     for entry in superfiles {
         if let Some((range, id_column)) = range {
+            if !range_read.is_empty() {
+                range_walk.enter(entry, &range_read);
+            }
             match classify(manifest, entry, id_column, range) {
                 Class::Disjoint => {
                     split.skip();
@@ -1123,6 +1178,9 @@ fn answer_from_statistics(
                 }
                 Class::Covered => {}
             }
+        }
+        if !read.is_empty() {
+            walk.enter(entry, &read);
         }
         let Ok(deleted) = provider.deleted_rows(entry.superfile_id, Instant::now()) else {
             split.scan(ScanReason::DeletesUnknown, entry);
@@ -1818,12 +1876,26 @@ fn rewrite_grouped_count_from_value_counts(
         }
         // Named and qualified exactly as the aggregate's output, which may be
         // the plan's root: the schema a rule leaves must be the one it found.
-        let columns = (1..=aggregate.schema.fields().len())
-            .map(|index| col(format!("column{index}")))
-            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            aggregate
+                .schema
+                .field(0)
+                .as_ref()
+                .clone()
+                .with_name(GROUP_VALUE),
+            aggregate
+                .schema
+                .field(1)
+                .as_ref()
+                .clone()
+                .with_name(GROUP_COUNT),
+        ]));
         return Ok(Some(
-            LogicalPlanBuilder::values_with_schema(rows, &aggregate.schema)?
-                .project(as_output(&aggregate.schema, columns))?
+            LogicalPlanBuilder::from(groups_plan(rows, schema)?)
+                .project(as_output(
+                    &aggregate.schema,
+                    vec![col(GROUP_VALUE), col(GROUP_COUNT)],
+                ))?
                 .build()?,
         ));
     }
@@ -2054,16 +2126,19 @@ fn rewrite_time_bucket_count(aggregate: &Aggregate) -> DfResult<Option<LogicalPl
         .get(&column.name)
         .is_some_and(|(id, data_type)| *id == field_id && data_type == field.data_type());
     let mut counted: HashMap<Uuid, i64> = HashMap::new();
-    let mut spanned: HashMap<Uuid, Vec<i64>> = HashMap::new();
+    let mut spanned: HashMap<Uuid, Spanned> = HashMap::new();
     let mut scanned: HashSet<Uuid> = HashSet::new();
+    // A part's statistics groups at a time (see `SectionWalkHold`).
+    let mut walk = SectionWalkHold::default();
     for entry in files {
+        walk.enter(entry, &[field_id]);
         if let Some(bucket) = truncation.single_bucket(entry, field_id) {
             counted.insert(entry.superfile_id, bucket);
-        } else if let Some(buckets) = range_indexed
+        } else if let Some(spans) = range_indexed
             .then(|| truncation.spans(entry, field_id))
             .flatten()
         {
-            spanned.insert(entry.superfile_id, buckets);
+            spanned.insert(entry.superfile_id, spans);
         } else {
             scanned.insert(entry.superfile_id);
         }
@@ -2202,30 +2277,69 @@ pub(super) fn grouping_from_terms(
     Ok(Some(plan))
 }
 
-/// One row of `(value, count)` per value of `counts`, cast to the grouping
-/// column's `group_type`, and one for the null group when `nulls` rows are
-/// null; why not, when one does not fit.
+/// One `(value, count)` per value of `counts`, cast to the grouping column's
+/// `group_type`, and one for the null group when `nulls` rows are null; why
+/// not, when one does not fit.
 fn group_rows(
     counts: &Counts,
     nulls: u64,
     group_type: &DataType,
-) -> Result<Vec<Vec<Expr>>, &'static str> {
+) -> Result<Vec<(ScalarValue, i64)>, &'static str> {
     let mut rows = Vec::with_capacity(counts.len() + 1);
     for (value, count) in counts.iter() {
         let count = i64::try_from(count).map_err(|_| "a count overflows")?;
         let value = value
             .cast_to(group_type)
             .map_err(|_| "a value does not cast to the column's type")?;
-        rows.push(vec![lit(value), lit(count)]);
+        rows.push((value, count));
     }
     if nulls > 0 {
         let (Ok(nulls), Ok(null)) = (i64::try_from(nulls), ScalarValue::try_from(group_type))
         else {
             return Err("the null group does not fit");
         };
-        rows.push(vec![lit(null), lit(nulls)]);
+        rows.push((null, nulls));
     }
     Ok(rows)
+}
+
+/// A scan of `rows`, the groups answered from statistics, as one batch of
+/// `schema`: the group's value, then its count. A batch in a memory table,
+/// not a `VALUES` list of literals: the optimizer rewrites every expression
+/// of a plan on each of its passes, so a column of a thousand values as
+/// literals cost several milliseconds a statement, more than scanning a
+/// small table's rows.
+fn groups_plan(rows: Vec<(ScalarValue, i64)>, schema: SchemaRef) -> DfResult<LogicalPlan> {
+    let (values, counts): (Vec<ScalarValue>, Vec<i64>) = rows.into_iter().unzip();
+    let values = if values.is_empty() {
+        new_empty_array(schema.field(0).data_type())
+    } else {
+        ScalarValue::iter_to_array(values)?
+    };
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![values, Arc::new(Int64Array::from(counts)) as ArrayRef],
+    )?;
+    let table = MemTable::try_new(schema, vec![vec![batch]])?;
+    LogicalPlanBuilder::scan(
+        STATISTICS_GROUPS_TABLE,
+        provider_as_source(Arc::new(table) as Arc<dyn TableProvider>),
+        None,
+    )?
+    .build()
+}
+
+/// The relation [`groups_plan`] scans.
+pub(crate) const STATISTICS_GROUPS_TABLE: &str = "__statistics_groups";
+
+/// Whether an `EXPLAIN`'s text reads a table: a `TableScan` of any relation
+/// but the groups answered from statistics ([`groups_plan`]), which hold no
+/// row of the table.
+#[cfg(test)]
+pub(crate) fn reads_a_table(explained: &str) -> bool {
+    explained
+        .lines()
+        .any(|line| line.contains("TableScan") && !line.contains(STATISTICS_GROUPS_TABLE))
 }
 
 /// The grouped count over the `restricted` scan of `scan`'s superfiles,
@@ -2237,7 +2351,7 @@ fn union_with_scanned_groups(
     restricted: SupertableProvider,
     group_column: &Column,
     nulls_filtered: bool,
-    rows: Vec<Vec<Expr>>,
+    rows: Vec<(ScalarValue, i64)>,
 ) -> DfResult<LogicalPlan> {
     let mut scanned = LogicalPlanBuilder::scan(
         scan.table_name.clone(),
@@ -2258,18 +2372,16 @@ fn union_with_scanned_groups(
     let groups = if rows.is_empty() {
         LogicalPlanBuilder::from(scanned)
     } else {
-        let schema = Arc::new(DFSchema::from_unqualified_fields(
+        let schema = Arc::new(Schema::new(
             scanned
                 .schema()
                 .fields()
                 .iter()
                 .map(|field| field.as_ref().clone())
-                .collect::<Vec<_>>()
-                .into(),
-            HashMap::new(),
-        )?);
+                .collect::<Vec<_>>(),
+        ));
         // A union is named by its first input.
-        let answered = LogicalPlanBuilder::values_with_schema(rows, &schema)?.build()?;
+        let answered = groups_plan(rows, schema)?;
         LogicalPlanBuilder::from(scanned).union(answered)?
     };
     // A group's sum is never null: a group has at least one row. The
@@ -2348,14 +2460,17 @@ fn split_value_counts(
     let id = stats_column.id;
     // The null counts and value counts are read in place; their groups are
     // read and decoded off the runtime's queue first, as a scan's are.
-    load_section_groups_blocking(superfiles, &[id]);
+    warm_section_groups_blocking(superfiles, &[id]);
     let mut counts_split = CountsSplit {
         id,
         split,
         changes: Vec::new(),
         nulls: 0,
     };
+    // A part's groups at a time: the warm-up holds none.
+    let mut walk = SectionWalkHold::default();
     for entry in superfiles {
+        walk.enter(entry, &[id]);
         let Ok(deleted) = provider.deleted_rows(entry.superfile_id, Instant::now()) else {
             counts_split.split.scan(ScanReason::DeletesUnknown, entry);
             continue;
@@ -2442,10 +2557,14 @@ fn answered_counts(
     let mut counts = total
         .and_then(|total| counts_without(&total, &split.scanned, *id))
         .or_else(|| counts_of(&split.answered, *id))?;
+    // A part's statistics groups at a time (see `SectionWalkHold`), read only
+    // where a superfile's whole table comes off.
+    let mut walk = SectionWalkHold::default();
     for (entry, change) in split.answered.iter().zip(changes) {
         match change {
             CountsChange::Unchanged => {}
             CountsChange::All => {
+                walk.enter(entry, &[*id]);
                 let stored = entry.scalar_stats.column(*id)?.value_counts()?;
                 counts = take_off(counts, stored.entries().iter().map(|(v, n)| (v, *n)))?;
             }
@@ -2508,7 +2627,7 @@ pub(crate) async fn term_count_inputs(
         return None;
     }
     let stats_column = StatsColumn::new(manifest, column)?;
-    load_section_groups(superfiles, &[stats_column.id]).await;
+    warm_section_groups(superfiles, &[stats_column.id]).await;
     let mut requests = Vec::new();
     let mut inputs = term_count_pass(provider, superfiles, &stats_column, &mut requests)?;
     if !requests.is_empty() {
@@ -2529,14 +2648,13 @@ pub(crate) async fn term_count_inputs(
 /// `value_counts` and the covered-aggregate rewrite each ask before taking
 /// the term path. `false` when the manifest is not fully loaded or does not
 /// know the column.
-pub(crate) async fn term_counts_worth_reading(manifest: &ManifestSnapshot, column: &str) -> bool {
+pub(crate) fn term_counts_worth_reading(manifest: &ManifestSnapshot, column: &str) -> bool {
     let Some(superfiles) = manifest.complete_flat_superfiles() else {
         return false;
     };
     let Some(id) = manifest.field_id(column) else {
         return false;
     };
-    load_section_groups(superfiles, &[id]).await;
     let pays = term_counts_pay(superfiles, id);
     if !pays {
         debug!(column, "term counts not read: too few rows per value");
@@ -2593,7 +2711,10 @@ fn term_count_pass(
         nulls: 0,
         deleted_rows: Vec::with_capacity(superfiles.len()),
     };
+    // A part's statistics groups at a time (see `SectionWalkHold`).
+    let mut walk = SectionWalkHold::default();
     for entry in superfiles {
+        walk.enter(entry, &[column.id]);
         let deleted = provider
             .deleted_rows(entry.superfile_id, Instant::now())
             .ok()?;
@@ -2926,6 +3047,26 @@ fn peel_input(input: &LogicalPlan) -> Option<(Expr, &TableScan)> {
     Some((predicate.clone(), scan))
 }
 
+/// A table scan that applies its own filters, each a flag tested on its own
+/// ([`flag_shape`]), with nothing left above it: the shape a flag filter
+/// takes once the provider pushes it down exact, so the planner leaves no
+/// `Filter`. The provider pushes a flag filter down inexact today, so it
+/// keeps its `Filter` and comes through [`peel_input`] instead. The filters
+/// are still what the flag's statistics count, so their conjunction is
+/// returned beside the scan; a residual scan applies it again as a filter.
+/// `None` for a scan with no filters or with any other kind.
+fn peel_flag_scan(input: &LogicalPlan) -> Option<(Expr, &TableScan)> {
+    let scan = peel_unfiltered_scan(input)?;
+    if !scan
+        .filters
+        .iter()
+        .all(|filter| flag_shape(filter).is_some())
+    {
+        return None;
+    }
+    Some((conjunction(scan.filters.iter().cloned())?, scan))
+}
+
 /// Peel an unfiltered aggregate input down to its table scan, looking through
 /// the same pure-column projection admitted by [`peel_input`].
 fn peel_unfiltered_scan(input: &LogicalPlan) -> Option<&TableScan> {
@@ -2967,20 +3108,24 @@ fn peel_not_null_filter<'a>(input: &'a LogicalPlan, column: &str) -> Option<&'a 
 /// counting provider (this rule's own range count) is refused for the same
 /// reason.
 fn provider_of(scan: &TableScan) -> Option<&SupertableProvider> {
+    provider_beside_filters(scan).filter(|provider| !provider.has_exact_filter(&scan.filters))
+}
+
+/// [`provider_of`] without its refusal of a scan's exact filters, for a
+/// rewrite that answers those filters itself ([`peel_flag_scan`]).
+fn provider_beside_filters(scan: &TableScan) -> Option<&SupertableProvider> {
     // DataFusion 54 dropped `as_any` for an `Any` supertrait; downcast through
     // its provided `downcast_ref` (auto-derefs the `Arc`).
     let source = scan.source.downcast_ref::<DefaultTableSource>()?;
     let provider = source.table_provider.downcast_ref::<SupertableProvider>()?;
-    (!provider.is_segment_restricted()
-        && !provider.has_exact_filter(&scan.filters)
-        && !provider.is_counting())
-    .then_some(provider)
+    (!provider.is_segment_restricted() && !provider.is_counting()).then_some(provider)
 }
 
 /// Strictly extract a single-column range from the predicate: a
 /// conjunction whose every leaf is `col <op> literal` (or `literal
 /// <op> col`) over ONE shared column, ops in `> >= < <= =` /
-/// `BETWEEN`. Any other leaf → `None` (the rewrite must see the whole
+/// `BETWEEN`, or a column tested on its own ([`flag_shape`]: `= true` or
+/// `= false`). Any other leaf → `None` (the rewrite must see the whole
 /// predicate or nothing).
 fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
     let mut leaves: Vec<(String, Operator, ScalarValue)> = Vec::new();
@@ -3031,6 +3176,21 @@ fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
 }
 
 fn collect_range_leaves(expr: &Expr, out: &mut Vec<(String, Operator, ScalarValue)>) -> Option<()> {
+    // A column tested on its own is the equality it means in a filter
+    // (`flag` is `flag = true`, `NOT flag` is `flag = false`), which the
+    // planner has already simplified away. Nothing here checks the column is
+    // boolean (`COUNT(*) FILTER (WHERE n)` is not cast, and a filter also
+    // takes a null or dictionary-of-boolean column); the leaf only classifies
+    // files on the column's statistics, which for any other type never
+    // compare with a boolean, so such a file is scanned, not counted.
+    if let Some((column, value)) = flag_shape(expr) {
+        out.push((
+            column.name.clone(),
+            Operator::Eq,
+            ScalarValue::Boolean(Some(value)),
+        ));
+        return Some(());
+    }
     match expr {
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
             collect_range_leaves(&binary.left, out)?;
@@ -3096,7 +3256,7 @@ fn classify(
             .field_id(&range.column)
             .and_then(|id| entry.scalar_stats.column(id));
         (
-            stats.and_then(|stats| {
+            stats.as_ref().and_then(|stats| {
                 let (mn, mx) = stats.min_max_values()?;
                 (!mn.is_null() && !mx.is_null()).then_some((mn, mx))
             }),
@@ -3195,6 +3355,7 @@ mod tests {
             superfile::vector::layout::VectorLayout, supertable::manifest::SuperfileEntry,
         };
         let entry = SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,

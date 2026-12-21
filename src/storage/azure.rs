@@ -23,8 +23,8 @@ use object_store::{
 };
 
 use super::{
-    ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names, counting,
-    etag_meta, io_counters, logical_list_key, options::apply, retry,
+    ContentPut, ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names,
+    counting, etag_meta, io_counters, logical_list_key, options::apply, retry,
 };
 use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
 
@@ -436,6 +436,7 @@ impl StorageProvider for AzureStorageProvider {
         let out = retry::read_body(
             uri,
             retry::Hedging::reads(&self.meter, &self.read_latency),
+            None,
             || async {
                 let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
                 Ok(retry::Response::new(result, move |e| translate(uri, e)))
@@ -470,6 +471,7 @@ impl StorageProvider for AzureStorageProvider {
         let out = retry::read_whole(
             uri,
             retry::Hedging::reads(&self.meter, &self.read_latency),
+            None,
             || async {
                 let options = GetOptions {
                     if_none_match: Some(etag.to_string()),
@@ -588,6 +590,14 @@ impl StorageProvider for AzureStorageProvider {
             self.meter.record_put(n);
         }
         out
+    }
+
+    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<ContentPut, StorageError> {
+        let path = self.path(uri)?;
+        retry::put_content(&*self.store, &path, bytes, &self.meter, |e| {
+            translate(uri, e)
+        })
+        .await
     }
 
     async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {

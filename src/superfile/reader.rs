@@ -29,7 +29,7 @@ use std::{
     str,
     sync::{
         Arc, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -84,7 +84,7 @@ use crate::{
             reader::{
                 self as fts_reader, BoolMode, ClauseLists, ContainsRows, FetchedTermMemo,
                 FtsReader, MatchWork, OrCursorSet, PreparedClauses, QueryDict, ScoringView,
-                TermPattern,
+                TermPattern, kept_ranges::KeptRangesHandle,
             },
             tokenize::{Phrase, Tokenizer},
             word_pattern::WordPattern,
@@ -141,6 +141,20 @@ pub(crate) fn vector_layout_from_kv(kv_map: &HashMap<String, String>) -> VectorL
         .get(kv::VEC_LAYOUT)
         .and_then(|s| VectorLayout::from_kv_value(s))
         .unwrap_or(VectorLayout::Ivf)
+}
+
+/// Whether the key-values describe a cell-packed file none of whose rows
+/// has a vector: the vector columns are declared, the packed cell list is
+/// recorded and empty, and there is no vector blob. Said outright by the
+/// file, so a blob lost from any other file still reads as malformed.
+pub(crate) fn packed_without_vectors(kv_map: &HashMap<String, String>) -> bool {
+    vector_layout_from_kv(kv_map) == VectorLayout::MultiCellIvf
+        && kv_map.contains_key(kv::VEC_COLUMNS)
+        && kv_map
+            .get(kv::VEC_CELLS)
+            .is_some_and(|cells| cells.trim() == "[]")
+        && !kv_map.contains_key(kv::VEC_OFFSET)
+        && !kv_map.contains_key(kv::VEC_LENGTH)
 }
 
 /// Per-open knobs for [`SuperfileReader::open_with`]. Defaults to
@@ -230,7 +244,7 @@ enum Footer {
     Lazy(Arc<ParquetMetaData>),
     /// The whole file is resident: the footer metadata with its Arrow schema
     /// resolved, for the synchronous decodes (`take_by_local_doc_ids`,
-    /// `record_batches`, `read_row_group`), so they never re-parse it. Once
+    /// `record_batches_of`, `read_row_group`), so they never re-parse it. Once
     /// it carries the page index, a `RowSelection` there skips whole pages.
     Resident(ArrowReaderMetadata),
 }
@@ -280,8 +294,12 @@ pub struct SuperfileReader {
     /// What a table scan reads off this file's footer on every statement, worked out by the first
     /// scan that asks ([`Self::scan_shape`]) and kept while the reader stays cached.
     scan_shape: OnceLock<Arc<ScanShape>>,
-    /// Whether a cache has counted what this reader keeps decoded ([`Self::first_heap_count`]).
-    heap_counted: AtomicBool,
+    /// The footer bytes a cache has counted for this reader: the most any count measured
+    /// ([`Self::footer_charge`]).
+    footer_counted: AtomicU64,
+    /// Whether that count measured the footer with its page index, after which a scan, which
+    /// measures that, asks no more.
+    footer_counted_indexed: AtomicBool,
     /// Whether a cache has counted the scan footer this reader keeps
     /// ([`Self::first_scan_footer_heap_count`]).
     scan_footer_heap_counted: AtomicBool,
@@ -297,6 +315,9 @@ pub struct SuperfileReader {
     schema: Arc<Schema>,
     id_column: String,
     n_docs: u64,
+    /// Whether the file is cell-packed with no row holding a vector
+    /// ([`packed_without_vectors`]), read off its footer at open.
+    packed_without_vectors: bool,
     fts: Option<FtsReader>,
     /// The most recently derived scored FTS view, kept so a query that
     /// scores against anything other than what the file baked in does
@@ -331,6 +352,11 @@ pub struct SuperfileReader {
     /// read from the headers on the first read in `_id` order and kept for
     /// the reader's life ([`id_blocks`](Self::id_blocks)): 40 bytes a block.
     id_blocks: OnceCell<Arc<IdBlocks>>,
+    /// The packed sidecar's directory, where each block lies, fetched on the first read of
+    /// sidecar blocks, or by [`prewarm_id_directory`](Self::prewarm_id_directory) beside a
+    /// search, and kept for the reader's life: a lazy reader's byte source keeps nothing, so a
+    /// directory read ahead and not kept is read again, a round trip after the search.
+    id_directory: OnceCell<Bytes>,
     /// Where the range index region sits, when the superfile carries one
     /// (`superfile::range`): absent on a table with no range-indexed column
     /// and on superfiles written before the region existed.
@@ -963,7 +989,7 @@ impl SuperfileReader {
         // misconfigurations fail fast (and don't trigger a
         // wasted range GET).
         let vec_present = all_present(&kv_map, kv::VEC_KEYS);
-        if !vec_present && any_present(&kv_map, kv::VEC_KEYS) {
+        if !vec_present && any_present(&kv_map, kv::VEC_KEYS) && !packed_without_vectors(&kv_map) {
             return Err(ReadError::MalformedKv(
                 "partial inf.vec.* keys present".into(),
             ));
@@ -1033,12 +1059,14 @@ impl SuperfileReader {
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
             scan_shape: OnceLock::new(),
-            heap_counted: AtomicBool::new(false),
+            footer_counted: AtomicU64::new(0),
+            footer_counted_indexed: AtomicBool::new(false),
             scan_footer_heap_counted: AtomicBool::new(false),
             source: Some(source),
             schema,
             id_column,
             n_docs,
+            packed_without_vectors: packed_without_vectors(&kv_map),
             fts,
             scored_fts: RwLock::new(None),
             vec,
@@ -1050,6 +1078,7 @@ impl SuperfileReader {
             id_blocks: OnceCell::new(),
             range_region,
             range_directory: OnceCell::new(),
+            id_directory: OnceCell::new(),
             resident_hole: None,
             loads: LoadWatch::default(),
         })
@@ -1071,7 +1100,34 @@ impl SuperfileReader {
     pub fn open_with(bytes: Bytes, opts: OpenOptions) -> Result<Self, ReadError> {
         // 1. Read all KV metadata via the footer module.
         let kv_map = footer::read_kv_metadata(&bytes)?;
+        Self::open_resident(bytes, kv_map, opts, |bytes| {
+            ArrowReaderMetadata::load(bytes, ArrowReaderOptions::new())
+                .map_err(|e| ReadError::Footer(footer::FooterError::Parquet(e)))
+        })
+    }
 
+    /// [`Self::open_with`] over `bytes` whose footer `parquet` another reader of the same file
+    /// already decoded (see [`Self::parquet_metadata`]): the footer is shared, not parsed again,
+    /// and neither is its page index when that one loaded it. The tail of `bytes` is still
+    /// checked, so a copy with a damaged footer is refused.
+    pub(crate) fn open_with_footer(
+        bytes: Bytes,
+        parquet: Arc<ParquetMetaData>,
+        opts: OpenOptions,
+    ) -> Result<Self, ReadError> {
+        footer::footer_range(&bytes).map_err(ReadError::Footer)?;
+        let kv_map = footer::extract_kv_map(&parquet).map_err(ReadError::Footer)?;
+        Self::open_resident(bytes, kv_map, opts, |_| resolve_arrow(parquet))
+    }
+
+    /// The eager open after its key-value metadata is read; `parse_footer` gives the parsed footer
+    /// once the keys check out.
+    fn open_resident(
+        bytes: Bytes,
+        kv_map: footer::KvMap,
+        opts: OpenOptions,
+        parse_footer: impl FnOnce(&Bytes) -> Result<ArrowReaderMetadata, ReadError>,
+    ) -> Result<Self, ReadError> {
         // 2. Validate required keys + format version.
         for k in kv::REQUIRED {
             if !kv_map.contains_key(*k) {
@@ -1118,8 +1174,7 @@ impl SuperfileReader {
         //    on first use instead, from these same resident bytes, so the
         //    paths that need it see identical metadata and pay no I/O for
         //    it either way.
-        let arrow_meta = ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new())
-            .map_err(|e| ReadError::Footer(footer::FooterError::Parquet(e)))?;
+        let arrow_meta = parse_footer(&bytes)?;
         let schema = arrow_meta.schema().clone();
 
         // 4. If FTS keys present, slice + open FtsReader.
@@ -1161,7 +1216,7 @@ impl SuperfileReader {
                     },
                 )?)
             }
-        } else if any_present(&kv_map, kv::VEC_KEYS) {
+        } else if any_present(&kv_map, kv::VEC_KEYS) && !packed_without_vectors(&kv_map) {
             return Err(ReadError::MalformedKv(
                 "partial inf.vec.* keys present".into(),
             ));
@@ -1192,12 +1247,14 @@ impl SuperfileReader {
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
             scan_shape: OnceLock::new(),
-            heap_counted: AtomicBool::new(false),
+            footer_counted: AtomicU64::new(0),
+            footer_counted_indexed: AtomicBool::new(false),
             scan_footer_heap_counted: AtomicBool::new(false),
             source: None,
             schema,
             id_column,
             n_docs,
+            packed_without_vectors: packed_without_vectors(&kv_map),
             fts,
             scored_fts: RwLock::new(None),
             vec,
@@ -1206,6 +1263,7 @@ impl SuperfileReader {
             id_blocks: OnceCell::new(),
             range_region,
             range_directory: OnceCell::new(),
+            id_directory: OnceCell::new(),
             resident_hole: None,
             loads: LoadWatch::default(),
         })
@@ -1216,7 +1274,8 @@ impl SuperfileReader {
     /// it), the scan's own copy when it is a separate parse, and what reads
     /// have loaded since open: the FTS doc-id map, norms and block tables,
     /// the scored view's decode tables, the vector columns' parsed quantizer
-    /// and norms, and the range directory. Grows as reads load more, so a
+    /// and norms, the range directory, and the id sidecar's directory and
+    /// block bounds. Grows as reads load more, so a
     /// holder that keeps the reader watches its loads ([`Self::watch_loads`])
     /// and weighs it again as each lands.
     ///
@@ -1275,6 +1334,16 @@ impl SuperfileReader {
                 .range_directory
                 .get()
                 .map_or(0, |directory| directory.held_bytes())
+            + self.id_directory.get().map_or(0, Bytes::len)
+            + self.id_blocks_bytes()
+    }
+
+    /// Heap bytes of the id sidecar's block bounds and orders, once read
+    /// ([`Self::id_blocks`]).
+    fn id_blocks_bytes(&self) -> usize {
+        self.id_blocks.get().map_or(0, |blocks| {
+            blocks.bounds.len() * (size_of::<(i128, i128)>() + 2 * size_of::<u32>())
+        })
     }
 
     /// Call `listener` after each read that loads something this reader
@@ -1293,6 +1362,123 @@ impl SuperfileReader {
         if let Some(vec) = &self.vec {
             vec.watch_loads(&listener);
         }
+    }
+
+    /// Keep the postings and positions this file's full-text reads fetch in
+    /// `kept`, its table's kept ranges, and serve later reads from there.
+    pub(crate) fn keep_ranges_in(&self, kept: KeptRangesHandle) {
+        if let Some(fts) = &self.fts {
+            fts.keep_ranges_in(kept);
+        }
+    }
+
+    /// A reader of the same file holding only what describes it: the parsed
+    /// footer with its page index, what a scan derived from them, the
+    /// open's buffers (the file's tail and the index headers and directories
+    /// read at open), the full-text dictionaries' block indexes, the vector
+    /// columns' open-time structures, and the directories of the id sidecar
+    /// and the range index. Nothing a read loaded from the file's data comes
+    /// along: the doc-id map and its pages, norms, block tables, side
+    /// dictionaries, the scored view, the id sidecar's block bounds, the
+    /// vector norms, transposed codes and stashed id region. For a table
+    /// that keeps only metadata between queries
+    /// ([`KeepBetweenQueries::Metadata`](crate::supertable::KeepBetweenQueries)):
+    /// the next query reads those again. A caller still holding this reader
+    /// keeps what it loaded until it lets go; nothing it loads from now on
+    /// reaches the new one.
+    pub(crate) fn without_query_data(&self) -> Self {
+        // Flag before footer, as `loaded_parquet_metadata_with_page_index` reads them: a load
+        // stores the indexed footer before it sets the flag, so a flag copied set comes with
+        // an indexed footer.
+        let page_index_loaded = self.page_index_loaded.clone();
+        let footer = ArcSwap::new(self.footer.load_full());
+        Self {
+            bytes: self.bytes.clone(),
+            footer,
+            page_index_loaded,
+            scan_footer: self.scan_footer.clone(),
+            scan_shape: self.scan_shape.clone(),
+            footer_counted: AtomicU64::new(0),
+            footer_counted_indexed: AtomicBool::new(false),
+            scan_footer_heap_counted: AtomicBool::new(false),
+            source: self.source.clone(),
+            schema: Arc::clone(&self.schema),
+            id_column: self.id_column.clone(),
+            n_docs: self.n_docs,
+            packed_without_vectors: self.packed_without_vectors,
+            fts: self.fts.as_ref().map(FtsReader::without_query_data),
+            scored_fts: RwLock::new(None),
+            vec: self.vec.as_ref().map(VectorReader::without_query_data),
+            id_sidecar: self.id_sidecar,
+            id_sidecar_broken: AtomicBool::new(self.id_sidecar_broken.load(Ordering::Relaxed)),
+            id_blocks: OnceCell::new(),
+            id_directory: self.id_directory.clone(),
+            range_region: self.range_region,
+            range_directory: self.range_directory.clone(),
+            resident_hole: self.resident_hole,
+            loads: LoadWatch::default(),
+        }
+    }
+
+    /// What reads have loaded into this reader from the file's data, which
+    /// [`Self::without_query_data`] leaves out, in bytes; a cache it does not
+    /// weigh counts as a byte when it holds anything. Zero for a reader no
+    /// query has loaded data into, which need not be replaced.
+    pub(crate) fn query_data_bytes(&self) -> usize {
+        let scored = self
+            .scored_fts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |(_, view)| view.held_bytes().max(1));
+        // A cache holding anything counts as a byte at least.
+        let id_blocks = if self.id_blocks.get().is_some() {
+            self.id_blocks_bytes().max(1)
+        } else {
+            0
+        };
+        scored
+            + id_blocks
+            + self.fts.as_ref().map_or(0, FtsReader::query_data_bytes)
+            + self.vec.as_ref().map_or(0, VectorReader::query_data_bytes)
+    }
+
+    /// Where in the file the metadata this reader keeps after reads loaded it
+    /// lies, by what it is: the term dictionary's index and the range index's
+    /// directory, once loaded. For a test that a table keeping only metadata
+    /// does not read them again.
+    #[cfg(test)]
+    pub(crate) fn kept_metadata_ranges(&self) -> Vec<(&'static str, Range<u64>)> {
+        let mut ranges = Vec::new();
+        let fts_offset = self
+            .parquet_metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .and_then(|kvs| kvs.iter().find(|kv| kv.key == kv::FTS_OFFSET))
+            .and_then(|kv| kv.value.as_deref()?.parse::<u64>().ok());
+        if let (Some(fts), Some(offset)) = (&self.fts, fts_offset)
+            && let Some(index) = fts.kept_dict_index_range()
+        {
+            ranges.push((
+                "dictionary index",
+                offset + index.start as u64..offset + index.end as u64,
+            ));
+        }
+        if let Some(loc) = self.range_region
+            && self.range_directory.initialized()
+        {
+            ranges.push((
+                "range directory",
+                loc.offset..loc.offset + loc.directory_len,
+            ));
+        }
+        ranges
+    }
+
+    /// Whether this file is cell-packed with no row holding a vector
+    /// ([`packed_without_vectors`]): it has no vector blob by design.
+    pub(crate) fn is_packed_without_vectors(&self) -> bool {
+        self.packed_without_vectors
     }
 
     /// The file's footer metadata: the parse made at open, or the
@@ -1378,16 +1564,22 @@ impl SuperfileReader {
     /// from this superfile alone, its footer and its own manifest entry,
     /// and a superfile's entry never changes, so every caller passes the
     /// same `derive`. Concurrent first callers may each derive one; the
-    /// first stored is kept and returned to all of them.
+    /// first stored is kept and returned to all of them. One derived from
+    /// statistics that could not all be read (`keepable` false after it) is
+    /// returned, not kept.
     pub(crate) fn scan_footer<E>(
         &self,
         indexed: Arc<ParquetMetaData>,
         derive: impl FnOnce(Arc<ParquetMetaData>) -> Result<Arc<ParquetMetaData>, E>,
+        keepable: impl FnOnce() -> bool,
     ) -> Result<Arc<ParquetMetaData>, E> {
         if let Some(footer) = self.scan_footer.get() {
             return Ok(Arc::clone(footer));
         }
         let derived = derive(indexed)?;
+        if !keepable() {
+            return Ok(derived);
+        }
         let kept = Arc::clone(self.scan_footer.get_or_init(|| Arc::clone(&derived)));
         if Arc::ptr_eq(&kept, &derived) {
             self.loads.loaded();
@@ -1395,15 +1587,31 @@ impl SuperfileReader {
         Ok(kept)
     }
 
-    /// True for the first caller only: the one that should count what this reader keeps decoded
-    /// against a cache's budget. Later callers pay one load.
-    pub(crate) fn first_heap_count(&self) -> bool {
-        !self.heap_counted.load(Ordering::Acquire)
-            && !self.heap_counted.swap(true, Ordering::AcqRel)
+    /// What its parsed footer holds on the heap, measured as a scan measures it
+    /// (`ScanShape::footer_bytes`), so either counts the same file the same. The Arrow schema is
+    /// counted on neither: a fraction of the footer on a wide table.
+    pub(crate) fn footer_heap_bytes(&self) -> u64 {
+        self.footer.load().parquet().memory_size() as u64
     }
 
-    /// [`Self::first_heap_count`] for the scan footer this reader keeps, which a later statement
-    /// may derive after the first one counted the parsed footer.
+    /// The bytes more to count for this reader's footer, measured now at `bytes`: what it grew by
+    /// since the most any count measured, so a page index loaded after a first count is counted
+    /// too. `indexed` says the footer measured holds its page index.
+    pub(crate) fn footer_charge(&self, bytes: u64, indexed: bool) -> u64 {
+        if indexed {
+            self.footer_counted_indexed.store(true, Ordering::Release);
+        }
+        bytes.saturating_sub(self.footer_counted.fetch_max(bytes, Ordering::AcqRel))
+    }
+
+    /// Whether a count measured this reader's footer with its page index: a scan, which measures
+    /// that, then pays this one load per file.
+    pub(crate) fn footer_counted_indexed(&self) -> bool {
+        self.footer_counted_indexed.load(Ordering::Acquire)
+    }
+
+    /// True for the first caller only, for the scan footer this reader keeps, which a later
+    /// statement may derive after the first one counted the parsed footer.
     pub(crate) fn first_scan_footer_heap_count(&self) -> bool {
         !self.scan_footer_heap_counted.load(Ordering::Acquire)
             && !self.scan_footer_heap_counted.swap(true, Ordering::AcqRel)
@@ -1680,13 +1888,13 @@ impl SuperfileReader {
     }
     /// Returns a record batch containing all documents with all columns.
     /// Test-only: joining the batches overflows a `Utf8` column past 2 GiB,
-    /// so production code reads with `record_batches`.
+    /// so production code reads with `record_batches_of`.
     #[cfg(test)]
     pub fn get_record_batch(
         &self,
         deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
     ) -> Result<RecordBatch, ReadError> {
-        let reader = self.record_batches(deleted_docs_bitmap)?;
+        let reader = self.record_batches_of(deleted_docs_bitmap, None)?;
         let read_schema = reader.schema();
         let batches = reader
             .collect::<Result<Vec<_>, _>>()
@@ -1698,21 +1906,33 @@ impl SuperfileReader {
     }
 
     /// All documents (minus `deleted_docs_bitmap`) with all columns, one
-    /// decoded batch at a time. The batches are never joined, so a string column past 2 GiB, more than
-    /// one `Utf8` array's 32-bit offsets can hold, still reads.
-    pub(crate) fn record_batches(
-        &self,
-        deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
-    ) -> Result<ParquetRecordBatchReader, ReadError> {
-        self.record_batches_of(deleted_docs_bitmap, None)
-    }
-
-    /// [`Self::record_batches`], `batch_rows` rows to a batch, or the
-    /// Parquet reader's default when `None`.
+    /// decoded batch at a time, `batch_rows` rows to a batch or the Parquet
+    /// reader's default when `None`. The batches are never joined, so a
+    /// string column past 2 GiB, more than one `Utf8` array's 32-bit offsets
+    /// can hold, still reads.
     pub(crate) fn record_batches_of(
         &self,
         deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
         batch_rows: Option<usize>,
+    ) -> Result<ParquetRecordBatchReader, ReadError> {
+        self.record_batches_projected(deleted_docs_bitmap, batch_rows, None)
+    }
+
+    /// All documents, only the top-level columns named in `columns` that the
+    /// body holds, in file order: the others are never decoded. A name the
+    /// body lacks is left out of the batches.
+    pub(crate) fn column_record_batches(
+        &self,
+        columns: &[&str],
+    ) -> Result<ParquetRecordBatchReader, ReadError> {
+        self.record_batches_projected(None, None, Some(columns))
+    }
+
+    fn record_batches_projected(
+        &self,
+        deleted_docs_bitmap: Option<Arc<RoaringBitmap>>,
+        batch_rows: Option<usize>,
+        columns: Option<&[&str]>,
     ) -> Result<ParquetRecordBatchReader, ReadError> {
         let bytes = self
             .bytes
@@ -1730,6 +1950,14 @@ impl SuperfileReader {
             ParquetRecordBatchReaderBuilder::new_with_metadata(bytes.clone(), arrow_meta);
         if let Some(rows) = batch_rows {
             builder = builder.with_batch_size(rows.max(1));
+        }
+        if let Some(columns) = columns {
+            let roots: Vec<usize> = columns
+                .iter()
+                .filter_map(|name| builder.schema().index_of(name).ok())
+                .collect();
+            let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+            builder = builder.with_projection(mask);
         }
         if let Some(plan) = plan {
             let row_groups = plan.row_group_indexes();
@@ -1872,7 +2100,9 @@ impl SuperfileReader {
         if !loc.packed || self.id_sidecar_broken.load(Ordering::Relaxed) {
             return None;
         }
-        self.id_blocks
+        let mut read_here = false;
+        let blocks = self
+            .id_blocks
             .get_or_try_init(|| async {
                 let sidecar = match self.resident_id_sidecar() {
                     Some(sidecar) => sidecar,
@@ -1887,7 +2117,10 @@ impl SuperfileReader {
                         })
                     });
                 match bounds {
-                    Ok(bounds) => Ok(Arc::new(IdBlocks::new(bounds))),
+                    Ok(bounds) => {
+                        read_here = true;
+                        Ok(Arc::new(IdBlocks::new(bounds)))
+                    }
                     Err(what) => {
                         self.mark_id_sidecar_broken();
                         Err(ReadError::MalformedKv(what))
@@ -1896,7 +2129,12 @@ impl SuperfileReader {
             })
             .await
             .ok()
-            .cloned()
+            .cloned();
+        // Reported once the cell holds the bounds, so the listener weighs them.
+        if read_here {
+            self.loads.loaded();
+        }
+        blocks
     }
 
     /// Record that this superfile's sidecar does not decode, so later reads
@@ -2110,6 +2348,36 @@ impl SuperfileReader {
         .map_err(|_| ReadError::TaskDropped("range index rows"))?
         .map_err(ReadError::Malformed)?;
         Ok(Some(rows))
+    }
+
+    /// How many bytes of the range index over `field` each `(lo, hi)` key interval's rows lie in:
+    /// what [`Self::range_rows`] would read for it. From the index's directory alone, read once
+    /// and kept, so asking costs no read the rows would not. `None` when the superfile does not
+    /// range-index the column with keys of `data_type`.
+    pub(crate) async fn range_block_bytes(
+        &self,
+        field: FieldId,
+        data_type: &DataType,
+        intervals: &[(u64, u64)],
+    ) -> Result<Option<Vec<usize>>, ReadError> {
+        let Some((directory, field_id)) = self.range_column(field, data_type).await? else {
+            return Ok(None);
+        };
+        if self.range_region.is_none() {
+            return Ok(None);
+        }
+        let Some(column) = directory.column(field_id) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            intervals
+                .iter()
+                .map(|&(lo, hi)| {
+                    let span = column.span_of(column.blocks_in(lo, hi));
+                    usize::try_from(span.end.saturating_sub(span.start)).unwrap_or(usize::MAX)
+                })
+                .collect(),
+        ))
     }
 
     /// The `k` rows whose keys lie lowest (or, with `descending`,
@@ -2331,6 +2599,14 @@ impl SuperfileReader {
             .counts(ranges, &boundary)
             .map(Some)
             .map_err(ReadError::Malformed)
+    }
+
+    /// Tell the source this reader reads through that it is about to decode rows (see
+    /// [`LazyByteSource::decoding_rows`]). A reader of resident bytes has nothing to download.
+    pub(crate) fn decoding_rows(&self) {
+        if let Some(source) = &self.source {
+            source.decoding_rows();
+        }
     }
 
     /// A [`LazyByteSource`] over the **entire** superfile, regardless of
@@ -2718,9 +2994,8 @@ impl SuperfileReader {
         let fetch = |what: &'static str| {
             move |source: LazyByteSourceError| ReadError::RangeFetch { what, source }
         };
-        let dir_len = (ids::directory_len(n_docs) as u64).min(loc.len);
-        let dir_bytes = source
-            .range(loc.offset, dir_len)
+        let dir_bytes = self
+            .id_directory_bytes(loc)
             .await
             .map_err(fetch("stable-id sidecar directory fetch"))?;
         let malformed = |what: String| {
@@ -2805,8 +3080,8 @@ impl SuperfileReader {
         self.id_array(ids).map(Some)
     }
 
-    /// Read the packed sidecar's directory into the byte source's cache, so a
-    /// later [`Self::ids_from_sidecar_blocks`] costs one round trip for its
+    /// Read the packed sidecar's directory and keep it, so a later
+    /// [`Self::ids_from_sidecar_blocks`] costs one round trip for its
     /// blocks. Nothing to do without a packed sidecar; a failed read is left
     /// to that later read to report.
     pub(crate) async fn prewarm_id_directory(&self) {
@@ -2819,8 +3094,33 @@ impl SuperfileReader {
         if !loc.packed || self.bytes.is_some() {
             return;
         }
-        let dir_len = (ids::directory_len(self.n_docs as usize) as u64).min(loc.len);
-        let _ = self.byte_source().range(loc.offset, dir_len).await;
+        let _ = self.id_directory_bytes(loc).await;
+    }
+
+    /// The packed sidecar at `loc`'s directory: kept from the first read, which fetches it.
+    async fn id_directory_bytes(
+        &self,
+        loc: IdSidecarLocation,
+    ) -> Result<Bytes, LazyByteSourceError> {
+        if let Some(kept) = self.id_directory.get() {
+            return Ok(kept.clone());
+        }
+        let mut read_here = false;
+        let kept = self
+            .id_directory
+            .get_or_try_init(|| async {
+                let dir_len = (ids::directory_len(self.n_docs as usize) as u64).min(loc.len);
+                let bytes = self.byte_source().range(loc.offset, dir_len).await?;
+                read_here = true;
+                Ok::<_, LazyByteSourceError>(bytes)
+            })
+            .await?
+            .clone();
+        // Reported once the cell holds the directory, so the listener weighs it.
+        if read_here {
+            self.loads.loaded();
+        }
+        Ok(kept)
     }
 
     /// The `_id` column over `ids`, typed as the table declares it.
@@ -3313,6 +3613,7 @@ impl SuperfileReader {
     /// For each of `terms`, the rows of `column` that hold the term as one
     /// of their tokens under `analyzer`, from the postings alone: every row
     /// proven, none doubtful. Delegates to [`FtsReader::term_rows`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn term_rows(
         &self,
         column: &str,
@@ -3321,12 +3622,13 @@ impl SuperfileReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
         space: SetSpace,
+        pool: Option<&ThreadPool>,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .term_rows(column, analyzer, terms, prefetched, dict, space)
+            .term_rows(column, analyzer, terms, prefetched, dict, space, pool)
             .await?)
     }
 
@@ -4592,7 +4894,11 @@ fn schema_heap_bytes(schema: &Schema) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, thread};
+    use std::{
+        collections::HashSet,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
 
     use arrow::compute::cast;
     use arrow_array::{Decimal128Array, Int64Array, LargeStringArray, RecordBatch};
@@ -5091,6 +5397,58 @@ mod tests {
                 .expect("read")
                 .is_none(),
             "a sidecar found broken is not read again"
+        );
+    }
+
+    /// A lazy reader keeps the sidecar directory it read ahead: resolving rows' `_id` after it
+    /// reads only their blocks, and the kept directory counts in what the reader holds.
+    #[tokio::test]
+    async fn a_prewarmed_id_directory_is_kept_for_the_block_read() {
+        // A lazily opened superfile with a packed sidecar, its reads counted:
+        //  - prewarming the directory is one read, and the reader then holds more;
+        //  - resolving a row's `_id` then is one read, its block's, and right;
+        //  - a second prewarm reads nothing.
+        // This test pins the directory read beside a search being the one the resolve uses.
+        let (bytes, ids) = build_shuffled_id_superfile();
+        let source = Superfile::new(bytes, false);
+        let src: Arc<dyn LazyByteSource> = Arc::clone(&source) as _;
+        let lazy = Arc::new(SuperfileReader::open_lazy(src).await.expect("open_lazy"));
+        let held_before = lazy.held_bytes();
+        let weighed = Arc::new(AtomicUsize::new(0));
+        let listener: LoadListener = {
+            let (reader, weighed) = (Arc::downgrade(&lazy), Arc::clone(&weighed));
+            Arc::new(move || {
+                let held = reader.upgrade().expect("the test holds it").held_bytes();
+                weighed.store(held, Ordering::SeqCst);
+            })
+        };
+        lazy.watch_loads(listener);
+        source.clear();
+        lazy.prewarm_id_directory().await;
+        assert_eq!(source.reads().len(), 1, "the directory, once");
+        assert!(lazy.held_bytes() > held_before, "the directory is kept");
+        assert_eq!(
+            weighed.load(Ordering::SeqCst),
+            lazy.held_bytes(),
+            "the load was reported with the directory kept"
+        );
+        source.clear();
+        let got = lazy
+            .ids_from_sidecar_blocks(&[5], 0)
+            .await
+            .expect("read")
+            .expect("a packed sidecar serves");
+        let got = got
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .expect("decimal ids");
+        assert_eq!(got.value(0), ids[5]);
+        assert_eq!(source.reads().len(), 1, "the row's block alone");
+        source.clear();
+        lazy.prewarm_id_directory().await;
+        assert!(
+            source.reads().is_empty(),
+            "a kept directory is not read again"
         );
     }
 
@@ -6180,6 +6538,24 @@ mod tests {
             sidecar.ids(&[last + 1]),
             Err(ReadError::DocIdOutOfRange { .. })
         ));
+    }
+
+    /// A lazy reader keeping only its file's metadata keeps the id sidecar's
+    /// directory, and not the block bounds it read from the whole sidecar.
+    #[tokio::test]
+    async fn a_reader_keeping_only_metadata_drops_the_id_block_bounds() {
+        let (bytes, _) = build_shuffled_id_superfile();
+        let lazy = lazy_shuffled_id_reader(bytes).await;
+        lazy.prewarm_id_directory().await;
+        assert!(lazy.id_blocks().await.is_some(), "the sidecar is packed");
+        assert!(lazy.query_data_bytes() > 0, "the bounds are kept");
+        let stripped = lazy.without_query_data();
+        assert_eq!(stripped.query_data_bytes(), 0);
+        assert_eq!(
+            stripped.id_directory.get(),
+            lazy.id_directory.get(),
+            "the directory stays"
+        );
     }
 
     /// A sidecar that does not decode on the cold path is marked broken, and
