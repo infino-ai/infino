@@ -39,6 +39,7 @@ pub(crate) mod heads;
 pub mod hierarchical_iter;
 pub(crate) mod id_order;
 pub(crate) mod join_build_size;
+pub(crate) mod json_aggregate_presence;
 pub(crate) mod json_functions;
 pub(crate) mod json_index;
 pub(crate) mod json_paths_scan;

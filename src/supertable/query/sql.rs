@@ -118,6 +118,7 @@ use crate::{
                 match_exec::{MatchTopK, register_match},
                 vector_exec::register_vector_search,
             },
+            json_aggregate_presence::AggregatePathPresence,
             json_functions::register_json_functions,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
             range_counts::RangeBucket,
@@ -649,6 +650,9 @@ pub(crate) fn sql_session_context(
     // of the rules below and of the next pass's filter pushdown.
     ctx.add_optimizer_rule(Arc::new(WordDistanceRewrite));
     ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
+    // An aggregate of a JSON value that skips its nulls reads only the rows
+    // holding the value's path, filtered ahead of the next pass's pushdown.
+    ctx.add_optimizer_rule(Arc::new(AggregatePathPresence));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
     ctx.add_optimizer_rule(Arc::new(MatchTopK));
     // Each `text_match` call split by the analyzer of the column it reads,

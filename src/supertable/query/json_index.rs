@@ -16,11 +16,14 @@
 //! | `json_get_str(col, k...) IS NOT NULL` | the path exists |
 //! | `text_match(json_get_str(col, k...), 'q' [, mode])` | the query's words in a string at the path |
 //!
-//! A superfile is also skipped by a predicate that holds only where a JSON
-//! function reads a value, when its blooms lack the path: a comparison
-//! (`=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`) of `json_get_int`,
-//! `json_get_float`, `json_get_bool` or `json_get_str` with a literal,
-//! `IS NOT NULL` of one, or `json_get_bool` alone or under `NOT`.
+//! A predicate that holds only where a JSON function reads a value is looked
+//! up as the path's presence: a comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`,
+//! `BETWEEN`) of `json_get_int`, `json_get_float`, `json_get_bool` or
+//! `json_get_str` with a literal, `IS NOT NULL` of one, or `json_get_bool`
+//! alone or under `NOT`. A superfile whose blooms lack the path is skipped,
+//! and where few of a superfile's rows hold the path, the function runs on
+//! those rows alone; where most do, the scan's selectivity gate reads every
+//! row instead.
 //!
 //! Each path argument must be a string literal (a key) or a non-negative
 //! integer literal (an array position, looked up as any element). Every
@@ -352,10 +355,10 @@ pub(crate) fn json_leaf(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<Candi
 /// [`JSON_GET_UDFS`] with a literal, `IS NOT NULL` of one, or
 /// `json_get_bool` alone or under `NOT`. `None` for any other expression.
 ///
-/// Only a superfile is skipped by it, one whose blooms lack the path: a
-/// path most rows hold would cost a row lookup and save little, while the
-/// typed column's statistics already bound the row groups it reads.
-fn value_presence(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<CandidatePlan> {
+/// It skips a superfile whose blooms lack the path, and selects the rows
+/// holding the path in one where few do: a path the superfile did not type
+/// is then parsed on those rows only.
+pub(crate) fn value_presence(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<CandidatePlan> {
     let call = match expr {
         Expr::ScalarFunction(_) => cols.call(expr, JSON_GET_BOOL_UDF)?,
         Expr::Not(inner) => cols.call(inner, JSON_GET_BOOL_UDF)?,
@@ -484,6 +487,22 @@ fn text_match_leaf(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<CandidateP
             .chain([escaped])
             .collect(),
     ))
+}
+
+/// Whether `expr`, or the one expression a cast wraps, reads a value at a
+/// literal path of a `json_path` column with one of [`JSON_GET_UDFS`].
+pub(crate) fn reads_path_value(
+    expr: &Expr,
+    fts: &HashSet<&str>,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> bool {
+    JsonColumns {
+        fts,
+        resolve,
+        field_id: &|_| None,
+    }
+    .value_call(expr)
+    .is_some()
 }
 
 /// The manifest prune leaves of every JSON lookup among the conjuncts of

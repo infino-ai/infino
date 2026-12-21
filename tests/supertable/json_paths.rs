@@ -101,10 +101,15 @@ fn rows(first: i64) -> RecordBatch {
     .expect("batch")
 }
 
+/// The `json_path` index on `doc`.
+fn json_path_index() -> FtsField {
+    FtsField::new("doc").analyzer("json_path")
+}
+
 /// The plain and typed tables, each written as [`FILES`] superfiles of the
 /// same rows.
 fn create(db: &Connection) {
-    let fts = || FtsField::new("doc").analyzer("json_path");
+    let fts = json_path_index;
     let plain = db
         .create_table("plain", schema(), IndexSpec::new().fts(fts()))
         .expect("create plain");
@@ -270,6 +275,10 @@ fn typed_paths_on_a_column_they_cannot_apply_to_are_refused() {
 /// are one key.
 const DIFF_KEYS: [&str; 6] = ["a", "b", "c", "x.y", "k[0]", "o"];
 
+/// A key few differential documents hold: one in [`RARE_IN`].
+const RARE: &str = "r";
+const RARE_IN: u32 = 40;
+
 /// A value whose type leans by `family`, so each superfile types a key its
 /// own way: integers in one, strings in another, floats in a third, booleans
 /// in a fourth. Every family also writes every other type now and then.
@@ -304,8 +313,9 @@ fn diff_value(rng: &mut StdRng, family: u64, depth: u32) -> String {
     }
 }
 
-/// A document of the differential table: an object over [`DIFF_KEYS`], now
-/// and then with a key repeated, text that stops parsing, or no document.
+/// A document of the differential table: an object over [`DIFF_KEYS`], in
+/// one of [`RARE_IN`] with the rare key [`RARE`] too, now and then with a key
+/// repeated, text that stops parsing, or no document.
 fn diff_doc(rng: &mut StdRng, family: u64) -> Option<String> {
     match rng.random_range(0..60) {
         0 => return None,
@@ -318,6 +328,9 @@ fn diff_doc(rng: &mut StdRng, family: u64) -> Option<String> {
         if rng.random_range(0..10) < 8 {
             members.push(format!(r#""{key}":{}"#, diff_value(rng, family, 1)));
         }
+    }
+    if rng.random_range(0..RARE_IN) == 0 {
+        members.push(format!(r#""{RARE}":{}"#, diff_value(rng, family, 0)));
     }
     Some(format!("{{{}}}", members.join(",")))
 }
@@ -346,8 +359,10 @@ fn diff_rows(file: u64) -> RecordBatch {
 }
 
 /// The differential tables: `plain` stores no typed paths, `few` types three
-/// paths per superfile and parses the rest, `all` types every path.
-const DIFF_TABLES: [&str; 3] = ["plain", "few", "all"];
+/// paths per superfile and parses the rest, `all` types every path. The
+/// `indexed` ones also index the column with `json_path`, which looks up the
+/// rows holding a path: `indexed` types no path, `indexed_few` types three.
+const DIFF_TABLES: [&str; 5] = ["plain", "few", "all", "indexed", "indexed_few"];
 
 fn create_diff(db: &Connection) {
     for (table, spec) in [
@@ -357,6 +372,13 @@ fn create_diff(db: &Connection) {
             IndexSpec::new().json_paths(JsonPaths::new("doc").cap(3)),
         ),
         ("all", IndexSpec::new().json_paths("doc")),
+        ("indexed", IndexSpec::new().fts(json_path_index())),
+        (
+            "indexed_few",
+            IndexSpec::new()
+                .fts(json_path_index())
+                .json_paths(JsonPaths::new("doc").cap(3)),
+        ),
     ] {
         let t = db.create_table(table, schema(), spec).expect("create");
         for file in 0..DIFF_FILES {
@@ -366,9 +388,10 @@ fn create_diff(db: &Connection) {
 }
 
 /// The key arguments of each path the differential queries read: every
-/// top-level key, both nested keys, and a path no document holds.
-const DIFF_PATHS: [&str; 9] = [
-    "'a'", "'b'", "'c'", "'x.y'", "'k[0]'", "'o', 'x'", "'o', 'y'", "'o'", "'zz'",
+/// top-level key, both nested keys, the rare key, and a path no document
+/// holds.
+const DIFF_PATHS: [&str; 10] = [
+    "'a'", "'b'", "'c'", "'x.y'", "'k[0]'", "'o', 'x'", "'o', 'y'", "'o'", "'r'", "'zz'",
 ];
 
 /// Every query of the differential test: each JSON function on each path as
@@ -452,7 +475,7 @@ fn assert_diff_answers(db: &Connection, when: &str) {
     let queries = diff_queries();
     for query in &queries {
         let want = cells(db, query, "plain");
-        for table in ["few", "all"] {
+        for table in &DIFF_TABLES[1..] {
             let got = cells(db, query, table);
             let same = got.len() == want.len()
                 && got.iter().zip(&want).all(|(g, w)| {
@@ -522,4 +545,129 @@ fn a_filter_on_a_typed_column_computes_its_call_in_the_scan() {
     };
     assert!(above("plain"), "parsed above the scan");
     assert!(!above("all"), "computed in the scan");
+}
+
+/// Rows in each superfile of the rare-path tables.
+const PADDED_ROWS: i64 = 2_000;
+/// Superfiles each rare-path table is written as.
+const PADDED_FILES: i64 = 3;
+
+/// Superfile `file` of the rare-path tables: documents carrying a kilobyte
+/// of text that does not compress, so a scan of them is worth narrowing to
+/// a few rows, one in [`RARE_IN`] holding [`RARE`] as well.
+fn padded_rows(file: i64) -> RecordBatch {
+    let mut rng = StdRng::seed_from_u64(0x7061_6464 ^ file as u64);
+    let first = file * PADDED_ROWS;
+    let docs = (0..PADDED_ROWS)
+        .map(|_| {
+            let pad: String = (0..1_024)
+                .map(|_| char::from(b'a' + rng.random_range(0..26_u8)))
+                .collect();
+            let rare = match rng.random_range(0..RARE_IN) {
+                0 => format!(r#","{RARE}":{}"#, rng.random_range(-50_i64..50)),
+                _ => String::new(),
+            };
+            Some(format!(
+                r#"{{"pad":"{pad}","n":{}{rare}}}"#,
+                rng.random_range(0..9)
+            ))
+        })
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(first..first + PADDED_ROWS)),
+            Arc::new(LargeStringArray::from(docs)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// The rows the scan of `query` on `table` read: its `output_rows` in the
+/// analyzed plan, which DataFusion prints as `24` or `1.00 K`.
+fn scan_rows(db: &Connection, query: &str, table: &str) -> f64 {
+    let plan = answer(db, &format!("EXPLAIN ANALYZE {query}"), table);
+    let scan = &plan[plan.find("DataSourceExec").expect("the plan has a scan")..];
+    let count = &scan[scan.find("output_rows=").expect("the scan counts its rows") + 12..];
+    let count = &count[..count.find([',', ']']).expect("the count ends")];
+    let (number, scale) = match count.split_once(' ') {
+        Some((number, "K")) => (number, 1e3),
+        _ => (count, 1.0),
+    };
+    number.parse::<f64>().expect("a row count") * scale
+}
+
+/// A comparison or an aggregate of a value at a path few rows hold reads only
+/// the rows holding it when the column is indexed with `json_path`, whether
+/// the superfiles type the path or parse it; without the index, it reads
+/// every row. Each answers the same either way.
+#[test]
+fn a_value_at_a_rare_path_reads_only_the_rows_holding_it() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    for (table, spec) in [
+        ("plain", IndexSpec::new()),
+        ("indexed", IndexSpec::new().fts(json_path_index())),
+        (
+            "typed",
+            IndexSpec::new()
+                .fts(json_path_index())
+                .json_paths(JsonPaths::new("doc")),
+        ),
+    ] {
+        let t = db.create_table(table, schema(), spec).expect("create");
+        for file in 0..PADDED_FILES {
+            t.append(&padded_rows(file), None).expect("append");
+        }
+    }
+    let holding = cells(
+        &db,
+        "SELECT count(*) FROM {t} WHERE json_contains(doc, 'r')",
+        "plain",
+    )[0][0]
+        .parse::<f64>()
+        .expect("a count");
+    let rows = (PADDED_ROWS * PADDED_FILES) as f64;
+    assert!(
+        holding > 0.0 && holding * 10.0 < rows,
+        "{holding} rows hold the rare path"
+    );
+    for query in [
+        "SELECT count(*) AS c FROM {t} WHERE json_get_int(doc, 'r') > 0",
+        "SELECT count(*) AS c FROM {t} WHERE json_get_float(doc, 'r') BETWEEN -10 AND 10",
+        "SELECT avg(json_get_int(doc, 'r')) AS a, max(json_get_int(doc, 'r')) AS m FROM {t}",
+        "SELECT count(json_get_str(doc, 'r')) AS c FROM {t}",
+    ] {
+        let want = cells(&db, query, "plain");
+        assert_eq!(
+            scan_rows(&db, query, "plain"),
+            rows,
+            "{query} without the index"
+        );
+        for table in ["indexed", "typed"] {
+            assert_eq!(cells(&db, query, table), want, "{query} on {table}");
+            let read = scan_rows(&db, query, table);
+            assert!(read <= holding, "{query} on {table} read {read} rows");
+        }
+    }
+    // The filter reads the value the aggregate does: the call runs once a row.
+    let plan = answer(
+        &db,
+        "EXPLAIN SELECT avg(json_get_int(doc, 'r')) AS a FROM {t}",
+        "indexed",
+    );
+    let computed = plan
+        .lines()
+        .filter(|line| !line.contains("DataSourceExec") && line.contains("Exec"))
+        .map(|line| line.matches("json_get_int(").count())
+        .sum::<usize>();
+    assert_eq!(computed, 1, "{plan}");
+    // An aggregate a NULL value counts in, or one per group, reads every row.
+    for query in [
+        "SELECT count(*) AS c, max(json_get_int(doc, 'r')) AS m FROM {t}",
+        "SELECT json_get_int(doc, 'n') AS n, max(json_get_int(doc, 'r')) AS m \
+         FROM {t} GROUP BY n",
+    ] {
+        assert_eq!(scan_rows(&db, query, "indexed"), rows, "{query}");
+    }
 }

@@ -191,7 +191,7 @@ use crate::{
                 memos_from_plan_locations, memos_from_plan_locations_except, plan_locations_for,
             },
             group_counts::GroupCounts,
-            json_index::json_prune_leaves,
+            json_index::{json_prune_leaves, reads_path_value},
             nan_bounds::{float_columns, without_nan_blind_bounds},
             prune::{PruneLeaf, select_superfiles_with},
             range_counts::{RangeBucket, RangeCounts},
@@ -1725,6 +1725,16 @@ impl SupertableProvider {
             &|col| manifest.try_fts_tokenizer_for(col),
             &|col| manifest.field_id(col),
         )
+    }
+
+    /// Whether `expr` reads a value at a literal path of a column this table
+    /// indexes with `json_path`, so the path's presence bounds the rows
+    /// where it is not NULL.
+    pub(crate) fn reads_indexed_json_value(&self, expr: &Expr) -> bool {
+        let manifest = &self.manifest;
+        reads_path_value(expr, &self.fts_cols_set(), &|col| {
+            manifest.try_fts_tokenizer_for(col)
+        })
     }
 
     /// The set of FTS-indexed column names — used by the candidate
