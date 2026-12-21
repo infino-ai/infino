@@ -468,12 +468,12 @@ pub struct ManifestSnapshot {
     /// successor snapshots share the set, as they share
     /// `derived_length_totals`.
     inline_rollups_fit: Arc<DashSet<PartId>>,
-    /// The superfile ids of each part this snapshot has seen, in the part's
-    /// order, kept after the part itself is let go. A refresh takes a part it
-    /// has seen from the flat view, instead of loading it again, when the
-    /// part's content hash and these ids still match. Only an eager refresh
-    /// reads them.
-    part_members: Arc<PartMembers>,
+    /// The superfile ids of each part a commit let go, in the part's order:
+    /// written only by `update` for a decoded part it does not carry forward,
+    /// and kept while that part stays let go. A refresh takes such a part from
+    /// the flat view, instead of loading it again, when the part's content
+    /// hash and these ids still match.
+    let_go_members: Arc<PartMembers>,
 }
 
 /// Part id to the ids of the superfiles that part holds, in its order.
@@ -567,7 +567,7 @@ impl ManifestSnapshot {
                 stamped_schema: None,
                 derived_length_totals: Default::default(),
                 inline_rollups_fit: Default::default(),
-                part_members: Default::default(),
+                let_go_members: Default::default(),
             }
         } else {
             Self {
@@ -581,7 +581,7 @@ impl ManifestSnapshot {
                 stamped_schema: None,
                 derived_length_totals: Default::default(),
                 inline_rollups_fit: Default::default(),
-                part_members: Default::default(),
+                let_go_members: Default::default(),
             }
         }
     }
@@ -608,7 +608,7 @@ impl ManifestSnapshot {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         }
     }
 
@@ -630,7 +630,7 @@ impl ManifestSnapshot {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         }
     }
 
@@ -688,7 +688,7 @@ impl ManifestSnapshot {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         }
     }
 
@@ -774,7 +774,7 @@ impl ManifestSnapshot {
             stamped_schema: Some(schema),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -1363,13 +1363,13 @@ impl ManifestSnapshot {
         let mut all_superfiles: Vec<Arc<SuperfileEntry>> = Vec::new();
         // What the current manifest knows of the parts this list still names
         // stays known; the branches below add the parts they read.
-        let mut part_members: PartMembers = current_manifest
+        let mut let_go_members: PartMembers = current_manifest
             .as_ref()
             .map(|cur| {
                 list.parts
                     .iter()
                     .filter_map(|e| {
-                        let members = cur.part_members.get(&e.part_id)?;
+                        let members = cur.let_go_members.get(&e.part_id)?;
                         Some((e.part_id, Arc::clone(members)))
                     })
                     .collect()
@@ -1472,6 +1472,11 @@ impl ManifestSnapshot {
             // never changes under its id (a rewrite mints a new one), so
             // nothing is loaded again. Only a part this handle has never
             // seen is loaded (eagerly), or left for a read to load (lazily).
+            // A record stands for a part only while its content hash, its
+            // length and its ids match and its statistics read; otherwise the
+            // part is loaded. Only a commit lets a part go, and a handle that
+            // commits loads the full form, so a part taken this way has the
+            // form a load would give it.
             let threshold = options.eager_load_threshold_parts as usize;
             let eager = list.parts.len() <= threshold;
             let flat = eager
@@ -1492,7 +1497,7 @@ impl ManifestSnapshot {
                     continue;
                 }
                 let inherited = flat.and_then(|flat| {
-                    let members = current_manifest.part_members.get(&entry.part_id)?;
+                    let members = current_manifest.let_go_members.get(&entry.part_id)?;
                     let offsets = offsets.get_or_insert_with(|| {
                         flat_offsets(current_manifest.get_all_list_entries())
                     });
@@ -1530,8 +1535,8 @@ impl ManifestSnapshot {
                 let loaded = load_parts_bounded(load_futs).await;
                 for (pid, result) in missing_part_ids.iter().zip(loaded) {
                     let part = result?;
-                    // What it holds now, over whatever was recorded before.
-                    part_members.insert(*pid, members_of(&part));
+                    // Held decoded now; only a part let go keeps a record.
+                    let_go_members.remove(pid);
                     let cell = OnceCell::new();
                     cell.set(part).expect("fresh cell");
                     parts.insert(*pid, Arc::new(cell));
@@ -1546,9 +1551,6 @@ impl ManifestSnapshot {
                         .value()
                         .get()
                         .expect("eager-fetched or inherited decoded; must be set");
-                    part_members
-                        .entry(entry.part_id)
-                        .or_insert_with(|| members_of(part));
                     all_superfiles.extend(part.superfiles.iter().cloned());
                 }
             } else {
@@ -1579,7 +1581,6 @@ impl ManifestSnapshot {
                 let loaded = load_parts_bounded(load_futs).await;
                 for (pid, result) in part_ids.iter().zip(loaded) {
                     let part = result?;
-                    part_members.insert(*pid, members_of(&part));
                     all_superfiles.extend(part.superfiles.iter().cloned());
                     let cell = OnceCell::new();
                     cell.set(part).expect("fresh OnceCell");
@@ -1668,7 +1669,7 @@ impl ManifestSnapshot {
                 .as_ref()
                 .map(|cur| Arc::clone(&cur.inline_rollups_fit))
                 .unwrap_or_default(),
-            part_members: Arc::new(part_members),
+            let_go_members: Arc::new(let_go_members),
         };
 
         record("parts", new_manifest.parts.len() as u64);
@@ -1755,7 +1756,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }))
     }
 
@@ -2261,7 +2262,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2313,7 +2314,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2555,7 +2556,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2598,7 +2599,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2658,7 +2659,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2683,7 +2684,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2709,7 +2710,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2735,7 +2736,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2766,7 +2767,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2791,7 +2792,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2861,7 +2862,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2900,7 +2901,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::clone(&self.part_members),
+            let_go_members: Arc::clone(&self.let_go_members),
         })
     }
 
@@ -3958,21 +3959,27 @@ impl ManifestSnapshot {
                 .collect(),
             false => live_part_ids.clone(),
         };
-        let parts = DashMap::new();
-        for kv in self.parts.iter() {
-            if live_part_ids.contains(kv.key()) && carry_forward.contains(kv.key()) {
-                parts.insert(*kv.key(), kv.value().clone());
-            }
-        }
-        let mut part_members: PartMembers = self
-            .part_members
+        let mut let_go_members: PartMembers = self
+            .let_go_members
             .iter()
             .filter(|(id, _)| live_part_ids.contains(id))
             .map(|(id, members)| (*id, Arc::clone(members)))
             .collect();
+        let parts = DashMap::new();
+        for kv in self.parts.iter() {
+            if !live_part_ids.contains(kv.key()) {
+                continue;
+            }
+            if carry_forward.contains(kv.key()) {
+                parts.insert(*kv.key(), kv.value().clone());
+            } else if let Some(part) = kv.value().get() {
+                // Let go here, so what it holds is kept for a refresh to
+                // take it from the flat view.
+                let_go_members.insert(*kv.key(), members_of(part));
+            }
+        }
         for part in parts_to_write.iter() {
             let part = part.part.clone();
-            part_members.insert(part.part_id, members_of(&part));
             parts.insert(
                 part.part_id,
                 Arc::new(OnceCell::new_with(Some(Arc::new(part)))),
@@ -3990,7 +3997,7 @@ impl ManifestSnapshot {
             stamped_schema: None,
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
-            part_members: Arc::new(part_members),
+            let_go_members: Arc::new(let_go_members),
         };
 
         Ok((new_manifest, parts_to_write))
@@ -9448,7 +9455,7 @@ mod tests {
                 stamped_schema: None,
                 derived_length_totals: Default::default(),
                 inline_rollups_fit: Default::default(),
-                part_members: Default::default(),
+                let_go_members: Default::default(),
             }
         }
 
@@ -9560,7 +9567,7 @@ mod tests {
                 stamped_schema: None,
                 derived_length_totals: Default::default(),
                 inline_rollups_fit: Default::default(),
-                part_members: Default::default(),
+                let_go_members: Default::default(),
             };
             assert_eq!(before.parts.len(), n_parts, "all parts start resident");
 
@@ -10404,7 +10411,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         };
         let dbg = format!("{m:?}");
         assert!(dbg.contains("n_parts: 1"), "{dbg}");
@@ -10581,7 +10588,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         })
     }
 
@@ -10778,7 +10785,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Remove every superfile from part A only → A is emptied, B untouched.
@@ -12260,7 +12267,7 @@ mod tests {
         assert_eq!(faults.fired(), 0, "the groups read by range");
     }
 
-    /// A refresh loads again a part it has seen when a statistics group of
+    /// A refresh loads again a part a commit let go when a statistics group of
     /// that part failed to read, as a fresh open would, rather than keep its
     /// entries from the flat view without their statistics. A part whose
     /// statistics read stays taken from the flat view.
@@ -13450,7 +13457,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts) = old_manifest
@@ -13630,7 +13637,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Add new entry to the SAME partition (not a new/cold partition)
@@ -13796,7 +13803,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Commit one new superfile. Keep `new_entry` around — the second
@@ -14020,7 +14027,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Add 1 new superfile to same partition (2 + 1 = 3, within target)
@@ -14136,7 +14143,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Add 2 new superfiles to same partition (2 + 2 = 4, exceeds target of 2)
@@ -14281,7 +14288,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // 2 + 1 = 3 superfiles — far under the 10_000 count target, so only
@@ -14429,7 +14436,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Add one new entry for the partition
@@ -14584,7 +14591,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let new_entries = vec![make_new_entry_hinted(50, 0), make_new_entry_hinted(80, 1)];
@@ -14746,7 +14753,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Only touch partition A
@@ -14952,7 +14959,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let new_entries = vec![make_new_entry_hinted(75, 0), make_new_entry_hinted(90, 1)];
@@ -15145,7 +15152,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts) = old_manifest
@@ -15258,7 +15265,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let sf_new = make_new_entry(75);
@@ -15408,7 +15415,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts) = old_manifest
@@ -15567,7 +15574,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts_to_write) = old_manifest
@@ -15694,7 +15701,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts) = old_manifest
@@ -15797,7 +15804,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // sf_ghost was never added to any part; its superfile_id won't match anything
@@ -15944,7 +15951,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts_to_write) = old_manifest
@@ -16047,7 +16054,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
-            part_members: Default::default(),
+            let_go_members: Default::default(),
         }
     }
 
@@ -16320,13 +16327,13 @@ mod tests {
             .collect()
     }
 
-    /// A refresh takes a part it has seen from the flat view only when the
+    /// A refresh takes a part a commit let go from the flat view only when the
     /// view can stand for it. Here one part's recorded superfile ids do not
     /// match the view, another's entries carry no statistics, as after a
     /// section that failed to read, a third is held under other bytes than
     /// the list names, and a fourth's record lists fewer superfiles than the
-    /// part holds: all four are loaded again, their records are rewritten
-    /// from what they hold, and the handle ends with what a fresh open reads.
+    /// part holds: all four are loaded again, held decoded without a record,
+    /// and the handle ends with what a fresh open reads.
     #[test]
     fn a_refresh_loads_a_seen_part_again_when_the_flat_view_cannot_stand_for_it() {
         // Opened with statistics, or without and read in later, as the
@@ -16355,12 +16362,12 @@ mod tests {
             assert!(let_go.len() >= 4, "a commit lets older parts go");
             let (mismatched, unread, rehashed, short) =
                 (let_go[0], let_go[1], let_go[2], let_go[3]);
-            let unread_ids = Arc::clone(&held.part_members[&unread]);
+            let unread_ids = Arc::clone(&held.let_go_members[&unread]);
             let mut edited = held.with_next_manifest_id_floor(0);
-            let mut members = (*edited.part_members).clone();
+            let mut members = (*edited.let_go_members).clone();
             members.insert(mismatched, Arc::from([Uuid::new_v4()]));
             members.insert(short, Arc::from(Vec::new()));
-            edited.part_members = Arc::new(members);
+            edited.let_go_members = Arc::new(members);
             let list = edited.list.as_mut().expect("a stored list");
             let other_bytes = list.parts.last().expect("a part").content_hash;
             for part in &mut list.parts {
@@ -16385,13 +16392,13 @@ mod tests {
                 .expect("refresh");
             let refreshed = st.inner().manifest.load_full();
             for part in [mismatched, unread, rehashed, short] {
-                let loaded = refreshed.get_cached_part_by_id(&part).unwrap_or_else(|| {
-                    panic!("upgraded={upgraded}: part {part:?} is loaded again")
-                });
-                assert_eq!(
-                    refreshed.part_members[&part],
-                    members_of(&loaded),
-                    "upgraded={upgraded}: part {part:?}'s record is rewritten"
+                assert!(
+                    refreshed.get_cached_part_by_id(&part).is_some(),
+                    "upgraded={upgraded}: part {part:?} is loaded again"
+                );
+                assert!(
+                    !refreshed.let_go_members.contains_key(&part),
+                    "upgraded={upgraded}: part {part:?} is held, so its record is dropped"
                 );
             }
             assert!(
@@ -16407,6 +16414,82 @@ mod tests {
                 ids_in_order(&fresh.inner().manifest.load())
             );
         }
+    }
+
+    /// The parts `held` let go, after asserting that exactly they are
+    /// recorded, each with the superfile ids it holds in the flat view.
+    fn recorded_let_go_parts(held: &ManifestSnapshot, step: &str) -> HashSet<PartId> {
+        let let_go: HashSet<PartId> = held
+            .get_all_list_entries()
+            .iter()
+            .map(|e| e.part_id)
+            .filter(|id| held.get_cached_part_by_id(id).is_none())
+            .collect();
+        assert_eq!(
+            held.let_go_members.keys().copied().collect::<HashSet<_>>(),
+            let_go,
+            "{step}: exactly the parts let go are recorded"
+        );
+        let flat = held.get_all_superfiles();
+        for (part, (start, entry)) in flat_offsets(held.get_all_list_entries()) {
+            if let Some(members) = held.let_go_members.get(&part) {
+                let ids = flat[start..start + entry.n_superfiles as usize]
+                    .iter()
+                    .map(|e| e.superfile_id);
+                assert!(
+                    ids.eq(members.iter().copied()),
+                    "{step}: {part:?} records what it held"
+                );
+            }
+        }
+        let_go
+    }
+
+    /// A part's superfile ids are recorded only when a commit lets the part
+    /// go, from what it held, and the record stays through refreshes and the
+    /// handle's later commits. A handle that only reads keeps every part
+    /// decoded and records nothing, before a refresh or after one.
+    #[test]
+    fn a_part_is_recorded_only_when_a_commit_lets_it_go() {
+        let dir = TempDir::new().expect("tempdir");
+        let writer = Supertable::create(part_per_commit(&dir)).expect("create");
+        for i in 0..LET_GO_COMMITS {
+            commit_titles(&writer, &[&format!("title {i}")]);
+        }
+        let first = recorded_let_go_parts(&writer.inner().manifest.load_full(), "after commits");
+        assert!(!first.is_empty(), "a commit lets older parts go");
+
+        let reader = Supertable::open(part_per_commit(&dir)).expect("open");
+        let opened = reader.inner().manifest.load_full();
+        assert!(
+            opened.let_go_members.is_empty(),
+            "a handle that only reads records nothing"
+        );
+        assert_eq!(opened.get_num_parts_loaded(), opened.get_num_parts());
+
+        let other = Supertable::open(part_per_commit(&dir)).expect("open");
+        let runtime = test_runtime();
+        commit_titles(&other, &["from the other writer"]);
+        runtime.block_on(writer.inner().refresh()).expect("refresh");
+        recorded_let_go_parts(&writer.inner().manifest.load_full(), "after a refresh");
+        commit_titles(&writer, &["its own commit"]);
+        recorded_let_go_parts(&writer.inner().manifest.load_full(), "after its own commit");
+        commit_titles(&other, &["again from the other writer"]);
+        runtime.block_on(writer.inner().refresh()).expect("refresh");
+        let last = recorded_let_go_parts(
+            &writer.inner().manifest.load_full(),
+            "after another refresh",
+        );
+        assert!(
+            first.is_subset(&last),
+            "the parts let go first stay recorded"
+        );
+
+        runtime.block_on(reader.inner().refresh()).expect("refresh");
+        assert!(
+            reader.inner().manifest.load().let_go_members.is_empty(),
+            "a handle that only reads records nothing after a refresh"
+        );
     }
 
     fn ids(manifest: &ManifestSnapshot) -> HashSet<Uuid> {
