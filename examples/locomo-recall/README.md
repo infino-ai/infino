@@ -75,13 +75,14 @@ which would point at the embedding instead.
 ### Baseline & the CI floor
 
 Current baseline on the committed fixture (conv-26, all 197 scored questions,
-`text-embedding-3-small` 1536d): hybrid **recall@10 ≈ 0.72**, vector **0.71**,
-keyword **0.51**.
+`text-embedding-3-small` 1536d), as reported by the `LOCOMO recall test` CI job
+on `main` in December 2026: hybrid **recall@10 ≈ 0.733**, vector **0.677**,
+keyword **0.552**.
 
 Because hybrid jitters ~0.4pt run-to-run (see the determinism caveat), the CI
 tripwire (the `LOCOMO recall test` job in `.github/workflows/ci.yml`) sizes its floor as a **tolerance
 band below baseline**, not an exact value — currently `--fail-under=0.68`, a few
-points under 0.72 and well above the jitter. That catches a real ranking/fusion
+points under the hybrid baseline and well above the jitter. That catches a real ranking/fusion
 regression while absorbing the tie-break noise. Tighten it once hybrid
 tie-breaking is made deterministic (a secondary sort on `_id` in the fusion step).
 
@@ -98,6 +99,6 @@ By default it embeds the whole conversation (all ~199 conv-26 questions); pass
 `--questions=<n>` to cap it for a quick test fixture.
 
 Defaults to `text-embedding-3-small` (1536d); override with `EMBED_MODEL` /
-`EMBED_DIM`. The fixture is plain JSON and runs ~15 MB at 1536d — readable in a
+`EMBED_DIM`. The fixture is plain JSON and runs ~18 MB at 1536d, readable in a
 `git diff` but chunky; compressing it with the `zstd` dep the crate already
 carries is a sensible follow-up before committing.

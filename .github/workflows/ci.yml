@@ -159,7 +159,7 @@ jobs:
       RUSTFLAGS: ""
     strategy:
       fail-fast: false
-      # Native host build (no cross-compile); one abi3 wheel each, CPython >= 3.9.
+      # Native host build (no cross-compile); one abi3 wheel each, CPython >= 3.10.
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
     steps:
@@ -189,6 +189,17 @@ jobs:
           uv venv /tmp/uv-smoke
           uv pip install --python /tmp/uv-smoke infino-python/dist/*.whl pytest pyarrow pandas duckdb
           /tmp/uv-smoke/bin/python -m pytest infino-python/tests/ -v
+      # The same abi3 wheel on the oldest and newest supported CPython; uv
+      # fetches each interpreter itself. Platform-independent, so run once.
+      - name: Smoke-test wheel on Python 3.10 and 3.14
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          for py in 3.10 3.14; do
+            uv venv --python "$py" "/tmp/uv-$py"
+            uv pip install --python "/tmp/uv-$py" infino-python/dist/*.whl pytest pyarrow pandas duckdb
+            "/tmp/uv-$py/bin/python" -m pytest infino-python/tests/ -q
+          done
       # mypy --strict over the stubs; platform-independent, so run once.
       - name: Type-check stubs
         if: matrix.os == 'ubuntu-latest'
