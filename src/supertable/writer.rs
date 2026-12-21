@@ -8052,6 +8052,61 @@ async fn recorded_drain_starts_over(
     .await
 }
 
+/// Every superfile `manifest` lists, each once, hydrating its parts: a
+/// cold-open manifest's flat view may be empty.
+async fn drain_sources_listed(
+    manifest: &ManifestSnapshot,
+) -> Result<Vec<Arc<SuperfileEntry>>, BuildError> {
+    Ok(listed_once(
+        manifest
+            .get_all_superfiles_loaded()
+            .await
+            .map_err(|e| BuildError::Store(e.to_string()))?,
+        |entry| entry.superfile_id,
+    )
+    .collect())
+}
+
+/// The user superfiles a recorded drain reads, in its order, looked up in
+/// `listed` (the user table's superfiles now), or the ids of those `listed`
+/// no longer holds as the drain recorded them: gone, or at another uri or
+/// version.
+///
+/// A drain commits its cells and marks its sources drained in one commit at
+/// its end, so a recorded drain has committed nothing, and a source that has
+/// left the table can never be read: resuming would fail on every attempt,
+/// and since a pass drains before it merges, the table would never merge
+/// again. The caller starts a new drain over what the table lists instead,
+/// which drains the rows of a source that was merged into another superfile
+/// where they now are.
+fn recorded_drain_sources(
+    listed: &[Arc<SuperfileEntry>],
+    recorded: &[DrainCheckpointSource],
+) -> Result<Vec<Arc<SuperfileEntry>>, Vec<String>> {
+    let by_id: HashMap<String, &Arc<SuperfileEntry>> = listed
+        .iter()
+        .map(|entry| (entry.superfile_id.to_string(), entry))
+        .collect();
+    let mut found = Vec::with_capacity(recorded.len());
+    let mut gone = Vec::new();
+    for source in recorded {
+        match by_id.get(&source.superfile_id) {
+            Some(entry)
+                if entry.uri.0.to_string() == source.uri
+                    && entry.birth_version == source.birth_version =>
+            {
+                found.push(Arc::clone(entry));
+            }
+            _ => gone.push(source.superfile_id.clone()),
+        }
+    }
+    if gone.is_empty() {
+        Ok(found)
+    } else {
+        Err(gone)
+    }
+}
+
 /// [`recorded_drain_starts_over`] against the batch limit `batch_limit`.
 async fn recorded_drain_starts_over_within(
     options: &SupertableOptions,
@@ -8590,20 +8645,13 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
     // A batch holds at most `vector.drain_batch_superfiles` superfiles (`0` =
     // skip, `-1` = no count) and at most the rows the memory budget holds
     // (see [`drain_batch_limit`]).
-    let user_manifest = user_inner.manifest.load_full();
+    let mut user_manifest = user_inner.manifest.load_full();
     // A cold-open user manifest is parts-backed and may have an empty flat
     // view. Drain must hydrate the authoritative user parts; reading only
     // `get_all_superfiles()` silently turns drain into a no-op after reopen.
     // Each superfile once: the per-batch row dedupe below can't see a copy
     // listed in another batch.
-    let sources: Vec<Arc<SuperfileEntry>> = listed_once(
-        user_manifest
-            .get_all_superfiles_loaded()
-            .await
-            .map_err(|e| BuildError::Store(e.to_string()))?,
-        |entry| entry.superfile_id,
-    )
-    .collect();
+    let mut sources = drain_sources_listed(&user_manifest).await?;
     if sources.is_empty() {
         return Ok(());
     }
@@ -8634,6 +8682,9 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
     let user_strategy = user_manifest.get_partition_strategy();
     let current_options_hash =
         options_hash::compute_options_hash(user_inner.options.as_ref(), &user_strategy).to_hex();
+    // The recorded drain this pass gave up on, if any: its pending state
+    // stays recorded until a new drain's checkpoint or a settle replaces it.
+    let mut abandoned: Option<String> = None;
     let resumed = if let Some(remote_state) = load_drain_remote_checkpoint(&hidden_inner).await? {
         // The recorded shard count, not this process's writer pool width,
         // decides the shards: the width follows the machine, and a drain
@@ -8658,8 +8709,11 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             .filter(|source| drained.contains(source.birth_version))
             .count();
         if n_drained == remote_state.checkpoint.sources.len() {
-            let scratch = drain_scratch_dir(&user_inner.options, &remote_state.checkpoint.epoch_id);
-            DrainScratch::remove_folder(&user_inner.options, scratch);
+            for folder in
+                drain_spill_folders(&user_inner.options, &remote_state.checkpoint.epoch_id)
+            {
+                DrainScratch::remove_folder(&user_inner.options, folder);
+            }
             refresh_slow_vector_state(&hidden_inner, false).await?;
             schedule_background_storage_reclaim(Arc::clone(&hidden_inner));
             return Ok(());
@@ -8670,44 +8724,45 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             ));
         }
 
-        let source_by_id: HashMap<String, Arc<SuperfileEntry>> = sources
-            .iter()
-            .map(|entry| (entry.superfile_id.to_string(), Arc::clone(entry)))
-            .collect();
-        let mut selected = Vec::with_capacity(remote_state.checkpoint.sources.len());
-        for source in &remote_state.checkpoint.sources {
-            let entry = source_by_id.get(&source.superfile_id).ok_or_else(|| {
-                BuildError::Store(format!(
-                    "drain checkpoint source {} is missing from the user manifest",
-                    source.superfile_id
-                ))
-            })?;
-            if entry.uri.0.to_string() != source.uri || entry.birth_version != source.birth_version
-            {
-                return Err(BuildError::Store(format!(
-                    "drain checkpoint source {} no longer matches the user manifest",
-                    source.superfile_id
-                )));
-            }
-            selected.push(Arc::clone(entry));
+        let mut recorded = recorded_drain_sources(&sources, &remote_state.checkpoint.sources);
+        if recorded.is_err() {
+            // This process's view of the user table may be older than the
+            // drain, recorded by another process over superfiles committed
+            // since. Only the table as it stands now can say a source is gone.
+            let user_storage = user_inner
+                .options
+                .storage
+                .clone()
+                .ok_or_else(|| BuildError::Store("drain requires user storage".into()))?;
+            refresh_inner_state_async(&user_inner, &user_storage)
+                .await
+                .map_err(BuildError::from)?;
+            user_manifest = user_inner.manifest.load_full();
+            sources = drain_sources_listed(&user_manifest).await?;
+            recorded = recorded_drain_sources(&sources, &remote_state.checkpoint.sources);
         }
-        if recorded_drain_starts_over(
-            &user_inner.options,
-            &column,
-            &remote_state.checkpoint,
-            &selected,
-        )
-        .await?
-        {
-            // What the epoch spilled goes with it: nothing resumes from it,
-            // and the disk it holds is what the smaller drain needs.
-            for folder in
-                drain_spill_folders(&user_inner.options, &remote_state.checkpoint.epoch_id)
-            {
-                DrainScratch::remove_folder(&user_inner.options, folder);
+        let resumable = match recorded {
+            Ok(selected) => {
+                let starts_over = recorded_drain_starts_over(
+                    &user_inner.options,
+                    &column,
+                    &remote_state.checkpoint,
+                    &selected,
+                )
+                .await?;
+                (!starts_over).then_some(selected)
             }
-            None
-        } else {
+            Err(gone) => {
+                warn!(
+                    epoch_id = %remote_state.checkpoint.epoch_id,
+                    recorded_superfiles = remote_state.checkpoint.sources.len(),
+                    gone = ?gone,
+                    "[supertable drain] the recorded drain reads superfiles the user table no longer lists as it recorded them; starting a new drain"
+                );
+                None
+            }
+        };
+        if let Some(selected) = resumable {
             // The recorded layout, not the current `drain_batch_superfiles`,
             // decides the batches: batch size is a tuning knob outside the
             // options hash, and the epoch already committed to these batches.
@@ -8726,6 +8781,19 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 ));
             }
             Some((batches, remote_state))
+        } else {
+            // What the epoch spilled goes with it: nothing resumes from it,
+            // and the disk it holds is what the new drain needs. Its uploaded
+            // shards were never committed: the new drain's checkpoint, or the
+            // settle below when there is nothing to drain, replaces the
+            // pending state that pins them, and gc collects them.
+            for folder in
+                drain_spill_folders(&user_inner.options, &remote_state.checkpoint.epoch_id)
+            {
+                DrainScratch::remove_folder(&user_inner.options, folder);
+            }
+            abandoned = Some(remote_state.checkpoint.epoch_id.clone());
+            None
         }
     } else {
         None
@@ -8743,6 +8811,17 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 "[supertable drain] nothing to drain: all {} user superfile(s) already drained",
                 sources.len()
             );
+            if let Some(epoch_id) = abandoned {
+                // No new checkpoint replaces the abandoned one: settle without
+                // it, or every pass finds it again and keeps its sources out of
+                // merges and its uploaded shards pinned.
+                info!(
+                    %epoch_id,
+                    "[supertable drain] clearing the abandoned drain; nothing is left to drain"
+                );
+                refresh_slow_vector_state(&hidden_inner, false).await?;
+                schedule_background_storage_reclaim(Arc::clone(&hidden_inner));
+            }
             return Ok(());
         }
         selected.sort_unstable_by(|left, right| {
@@ -21375,6 +21454,268 @@ mod tests {
                 .is_none(),
             "settled slow-CAS state contains no pending drain"
         );
+    }
+
+    /// The rows the hidden index holds, over every cell it lists.
+    async fn hidden_rows(hidden: &Supertable) -> u64 {
+        hidden
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_superfiles_loaded()
+            .await
+            .expect("hidden superfiles")
+            .iter()
+            .map(|entry| entry.n_docs)
+            .sum()
+    }
+
+    /// A table of `commits` commits of [`COMMIT_AS_DRAIN_TEST_ROWS`] rows each,
+    /// drained one superfile per batch.
+    fn drain_test_table(directory: &TempDir, commits: usize) -> Supertable {
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let options = options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+            .with_storage(storage)
+            .with_writer_pool(writer_pool_with(2))
+            .with_drain_batch_superfiles(1);
+        let table = Supertable::create(options).expect("create");
+        for _ in 0..commits {
+            append_drain_test_commit(&table);
+        }
+        table
+    }
+
+    fn append_drain_test_commit(table: &Supertable) {
+        let mut writer = table.writer().expect("writer");
+        writer
+            .append(&build_axis_vector_batch(
+                COMMIT_AS_DRAIN_TEST_ROWS,
+                COMMIT_AS_DRAIN_TEST_DIM,
+            ))
+            .expect("append");
+        writer.commit().expect("commit");
+    }
+
+    /// Records the drain on `hidden` as reading a superfile the user table
+    /// does not list, in place of its first source, and returns the drain.
+    async fn record_a_gone_source(hidden: &Supertable) -> DrainRemoteState {
+        let mut recorded = load_drain_remote_checkpoint(hidden.inner())
+            .await
+            .expect("load checkpoint")
+            .expect("a drain is recorded");
+        recorded.checkpoint.sources[0].superfile_id = Uuid::new_v4().to_string();
+        save_drain_remote_checkpoint(hidden.inner(), &mut recorded)
+            .await
+            .expect("record the gone source");
+        recorded
+    }
+
+    /// A recorded drain one of whose sources the user table no longer lists
+    /// (merged away by a build that did not keep a drain's sources out of
+    /// merges) starts a new drain over what the table lists, rather than
+    /// fail on every pass: a pass drains before it merges, so the failure
+    /// also kept the table from ever merging again. The new drain covers a
+    /// commit the recorded one did not, so it is a different epoch, and the
+    /// recorded epoch's spill is removed; every row lands once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recorded_drain_whose_source_left_the_table_starts_over() {
+        let directory = TempDir::new().expect("tempdir");
+        let table = drain_test_table(&directory, 2);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        inject_drain_test_failure(epoch_id.clone(), DrainTestFailurePhase::AfterBatch, 1);
+        let first = drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await;
+        assert!(first.is_err(), "first drain must stop at the failpoint");
+        record_a_gone_source(&hidden).await;
+        let abandoned_spill = drain_scratch_dir(&table.inner().options, &epoch_id);
+        assert!(
+            abandoned_spill.exists(),
+            "the recorded drain spilled before it stopped"
+        );
+
+        append_drain_test_commit(&table);
+        let (_, new_epoch) = current_drain_epoch(&table).await;
+        assert_ne!(new_epoch, epoch_id, "the new drain is another epoch");
+        drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await
+        .expect("a drain whose source left the table starts over and finishes");
+        assert!(
+            !abandoned_spill.exists(),
+            "the abandoned drain's spill is removed"
+        );
+        assert!(
+            load_drain_remote_checkpoint(hidden.inner())
+                .await
+                .expect("load settled slow state")
+                .is_none(),
+            "no drain is left recorded"
+        );
+        let drained = hidden.inner().manifest.load_full().get_drained_ranges();
+        let listed = table
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_superfiles_loaded()
+            .await
+            .expect("user superfiles");
+        assert!(
+            listed
+                .iter()
+                .all(|entry| drained.contains(entry.birth_version)),
+            "every superfile the table lists is drained"
+        );
+        assert_eq!(
+            hidden_rows(&hidden).await,
+            3 * COMMIT_AS_DRAIN_TEST_ROWS as u64,
+            "every row lands in the hidden cells exactly once"
+        );
+    }
+
+    /// A recorded drain that had uploaded a shard before it stopped, and
+    /// whose source then left the table: the new drain lands every row once,
+    /// not the abandoned shard's rows as well, and once it settles the
+    /// abandoned shard is no longer pinned, so gc collects it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_drain_with_an_uploaded_shard_is_not_counted_and_is_collected() {
+        let directory = TempDir::new().expect("tempdir");
+        let table = drain_test_table(&directory, 2);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        inject_drain_test_failure(epoch_id, DrainTestFailurePhase::AfterShard, 1);
+        let first = drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await;
+        assert!(first.is_err(), "first drain must stop after one shard");
+        let recorded = record_a_gone_source(&hidden).await;
+        assert!(
+            !recorded.checkpoint.completed_shards.is_empty(),
+            "the abandoned drain uploaded a shard"
+        );
+        let abandoned_shard = recorded.entries[0].uri.storage_path();
+
+        drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await
+        .expect("the new drain finishes");
+        assert_eq!(
+            hidden_rows(&hidden).await,
+            2 * COMMIT_AS_DRAIN_TEST_ROWS as u64,
+            "every row lands once, and none from the abandoned shard"
+        );
+        hidden
+            .gc_async(Duration::ZERO)
+            .await
+            .expect("gc after the new drain");
+        assert!(
+            hidden
+                .options()
+                .storage
+                .as_ref()
+                .expect("hidden storage")
+                .head(&abandoned_shard)
+                .await
+                .is_err(),
+            "the abandoned shard is no longer pinned, and gc collects it"
+        );
+    }
+
+    /// A recorded drain whose only undrained source left the table, with
+    /// nothing else to drain: the pass clears the recorded drain instead of
+    /// finding it again on every pass, which would keep its sources out of
+    /// merges and its uploads pinned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_drain_with_nothing_left_to_drain_is_cleared() {
+        let directory = TempDir::new().expect("tempdir");
+        let table = drain_test_table(&directory, 1);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        inject_drain_test_failure(epoch_id, DrainTestFailurePhase::AfterBatch, 1);
+        let first = drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await;
+        assert!(first.is_err(), "first drain must stop at the failpoint");
+        let mut stale = load_drain_remote_checkpoint(hidden.inner())
+            .await
+            .expect("load checkpoint")
+            .expect("a drain is recorded");
+        // Drain the table in full, then record the stopped drain again over a
+        // superfile the table does not list, at a version not drained.
+        drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await
+        .expect("the stopped drain resumes and finishes");
+        stale.checkpoint.sources[0].superfile_id = Uuid::new_v4().to_string();
+        stale.checkpoint.sources[0].birth_version = u64::MAX / 2;
+        save_drain_remote_checkpoint(hidden.inner(), &mut stale)
+            .await
+            .expect("record the gone source");
+        assert!(
+            !pending_drain_sources(hidden.inner())
+                .await
+                .expect("pending sources")
+                .is_empty()
+        );
+
+        drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await
+        .expect("a pass with nothing to drain");
+        assert!(
+            load_drain_remote_checkpoint(hidden.inner())
+                .await
+                .expect("load settled slow state")
+                .is_none(),
+            "the abandoned drain is cleared"
+        );
+        assert!(
+            pending_drain_sources(hidden.inner())
+                .await
+                .expect("pending sources")
+                .is_empty(),
+            "no source is held out of merges"
+        );
+        assert_eq!(hidden_rows(&hidden).await, COMMIT_AS_DRAIN_TEST_ROWS as u64);
+    }
+
+    #[test]
+    fn recorded_drain_sources_names_every_source_the_table_no_longer_lists_as_recorded() {
+        let listed = vec![drain_source(1, 1, 10), drain_source(2, 2, 10)];
+        let as_recorded = |entry: &Arc<SuperfileEntry>| drain_checkpoint_source(entry);
+        let both = vec![as_recorded(&listed[0]), as_recorded(&listed[1])];
+        let found = recorded_drain_sources(&listed, &both).expect("both listed");
+        assert_eq!(
+            found
+                .iter()
+                .map(|entry| entry.superfile_id)
+                .collect::<Vec<_>>(),
+            vec![listed[0].superfile_id, listed[1].superfile_id],
+            "in the recorded order"
+        );
+
+        let mut moved = as_recorded(&listed[1]);
+        moved.birth_version += 1;
+        let gone_source = as_recorded(&drain_source(3, 3, 10));
+        let gone = recorded_drain_sources(
+            &listed,
+            &[as_recorded(&listed[0]), moved.clone(), gone_source.clone()],
+        )
+        .expect_err("two are not listed as recorded");
+        assert_eq!(gone, vec![moved.superfile_id, gone_source.superfile_id]);
     }
 
     /// A source with `rows` rows committed at `birth_version`.

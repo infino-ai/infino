@@ -48,6 +48,7 @@ use std::{
     future::Future,
     io,
     iter::repeat_n,
+    mem,
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -75,6 +76,7 @@ use futures::{StreamExt, TryStreamExt, future::try_join_all, stream};
 use level_head::decode_segment;
 pub(crate) use level_head::{BucketMaxTf, LevelBlock, LevelRef};
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use rustc_hash::FxHashSet;
 use tempfile::TempDir;
 use thiserror::Error;
 pub(crate) use tier::{BLOCK_ENTRIES, ColumnScoring, TierChunkRef, TierDirectory, TierEntry};
@@ -871,17 +873,50 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
     }
 }
 
-/// The runs of `keys[i]` for each of `wanted` in a whole slice's `bytes`.
-fn runs_in(
-    bytes: &[u8],
-    keys: &[Vec<u8>],
-    wanted: &[usize],
-) -> Result<Vec<(usize, Option<Run>)>, TermIndexError> {
-    let slice = Slice::open(bytes)?;
-    wanted
-        .iter()
-        .map(|&i| Ok((i, slice.run(&keys[i])?)))
-        .collect()
+/// Words [`TermIndex::matching_costs_more`] looks up first; each later step takes twice as many, so
+/// a long list still takes few rounds of reads.
+const COUNTED_WORDS_AT_FIRST: usize = 256;
+
+/// Terms looked up in one slice from which the lookup runs on the pool: that many take tens of
+/// microseconds, more than the hop to a pool thread and back.
+const POOLED_LOOKUP_MIN_TERMS: usize = 128;
+
+/// The runs of `keys[i]` for each of `wanted`, by ascending key, in a whole slice's `bytes`. A
+/// term the slice lacks is left out.
+async fn runs_in(
+    bytes: Bytes,
+    keys: &Arc<Vec<Vec<u8>>>,
+    wanted: Vec<usize>,
+    pool: Option<&ThreadPool>,
+) -> Result<Vec<(usize, Run)>, TermIndexError> {
+    let look_up = |bytes: &[u8], keys: &[Vec<u8>], wanted: Vec<usize>| {
+        let asked = wanted.iter().map(|&i| keys[i].as_slice());
+        let runs = Slice::open(bytes)?.runs_ascending(asked)?;
+        Ok(wanted
+            .into_iter()
+            .zip(runs)
+            .filter_map(|(i, run)| Some((i, run?)))
+            .collect())
+    };
+    if wanted.len() < POOLED_LOOKUP_MIN_TERMS {
+        return look_up(&bytes, keys, wanted);
+    }
+    let keys = Arc::clone(keys);
+    run_on_pool(pool, "term-index lookup", move || {
+        look_up(&bytes, &keys, wanted)
+    })
+    .await
+    .map_err(|e| TermIndexError::Build(e.to_string()))?
+}
+
+/// The terms one batched lookup wants of a slice.
+struct WantedOfSlice {
+    /// The position of the slice's layer in the root.
+    layer: usize,
+    tier_object: Option<ContentHash>,
+    span: SliceSpan,
+    /// Indexes of the terms, by ascending key.
+    terms: Vec<usize>,
 }
 
 /// Limits on what one batched lookup has in flight: slice bytes, requests
@@ -3499,6 +3534,8 @@ pub(crate) struct TermIndex {
     /// Requests each batched lookup has in flight at most; see
     /// [`SLICE_REQUESTS_AT_ONCE`].
     requests_at_once: usize,
+    /// Where long lookups decode slices; `None` is the global pool.
+    lookup_pool: Option<Arc<ThreadPool>>,
     /// The first object of this index a read found gone from storage. Objects
     /// are content-addressed and never rewritten, so one gone stays gone: the
     /// index cannot answer for what it routes through that object, and the
@@ -3663,7 +3700,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> Resident<K, V> {
 /// Whether the term index can answer `leaf`: a non-empty term list or a
 /// UTF-8 prefix on a column the table has, or an `OR` whose every branch
 /// holds such a leaf. A branch without one could match anywhere.
-fn routable(leaf: &PruneLeaf, snapshot: &ManifestSnapshot) -> bool {
+pub(crate) fn routable(leaf: &PruneLeaf, snapshot: &ManifestSnapshot) -> bool {
     match leaf {
         PruneLeaf::TermPresence { column, terms, .. } => {
             !terms.is_empty() && snapshot.field_id(column).is_some()
@@ -3694,17 +3731,22 @@ fn term_leaf<'a>(
 }
 
 /// `sets` joined under `mode`: their union for `Or`, their intersection
-/// for `And`. Empty when there are no sets.
-fn combine<'a>(sets: impl IntoIterator<Item = &'a HashSet<Uuid>>, mode: BoolMode) -> HashSet<Uuid> {
+/// for `And`. Empty when there are no sets. A superfile listed twice may post
+/// a term at one listing only, so an `And` of ordinals can miss it: only an
+/// estimate takes one; pruning intersects ids ([`TermIndex::holders`]).
+fn combine<'a>(
+    sets: impl IntoIterator<Item = &'a FxHashSet<u32>>,
+    mode: BoolMode,
+) -> FxHashSet<u32> {
+    let mut sets: Vec<_> = sets.into_iter().collect();
+    // An intersection is no larger than its smallest set.
+    sets.sort_unstable_by_key(|set| set.len());
     let mut sets = sets.into_iter();
-    let Some(first) = sets.next() else {
-        return HashSet::new();
-    };
-    let mut out = first.clone();
+    let mut out = sets.next().cloned().unwrap_or_default();
     for set in sets {
         match mode {
             BoolMode::Or => out.extend(set),
-            BoolMode::And => out.retain(|id| set.contains(id)),
+            BoolMode::And => out.retain(|ordinal| set.contains(ordinal)),
         }
     }
     out
@@ -3740,9 +3782,21 @@ impl TermIndex {
             promote,
             fetch_budget_bytes: SLICE_FETCH_BUDGET_BYTES,
             requests_at_once: SLICE_REQUESTS_AT_ONCE,
+            lookup_pool: None,
             missing: Arc::default(),
             gone: GoneObjects::default(),
         }
+    }
+
+    /// The layers a lookup of one term may read.
+    pub(crate) fn layers(&self) -> usize {
+        self.root.layers.len()
+    }
+
+    /// This index decoding long lookups on `pool`.
+    pub(crate) fn with_lookup_pool(mut self, pool: Arc<ThreadPool>) -> Self {
+        self.lookup_pool = Some(pool);
+        self
     }
 
     /// The first object of this index a read found gone from storage.
@@ -3929,13 +3983,13 @@ impl TermIndex {
                     let mut kept: Option<HashSet<Uuid>> = None;
                     for leaf in branch {
                         let routed = match term_leaf(leaf, snapshot) {
-                            Some((column, terms, mode)) => Some(combine(
-                                terms.iter().map(|term| {
+                            Some((column, terms, mode)) => {
+                                let found = terms.iter().map(|term| {
                                     sets.get(&column.term_key(term))
                                         .expect("every branch term was looked up")
-                                }),
-                                mode,
-                            )),
+                                });
+                                Some(self.holders(found, mode))
+                            }
                             None => Box::pin(self.route_leaf(leaf, snapshot)).await?,
                         };
                         let Some(routed) = routed else {
@@ -3972,29 +4026,66 @@ impl TermIndex {
         terms: &[&str],
         mode: BoolMode,
     ) -> Result<HashSet<Uuid>, TermIndexError> {
-        Ok(combine(&self.term_sets(column, terms).await?, mode))
+        let sets = self.term_sets(column, terms).await?;
+        Ok(self.holders(&sets, mode))
     }
 
-    /// For each of `terms` in `column`, in order, the superfiles that hold
-    /// it. Ordinals that no longer resolve are skipped.
+    /// The superfiles `sets` of ordinals allow under `mode`. An `And` intersects
+    /// superfile ids, not ordinals, as a superfile listed twice may post a term
+    /// at only one of its listings.
+    fn holders<'a>(
+        &self,
+        sets: impl IntoIterator<Item = &'a FxHashSet<u32>>,
+        mode: BoolMode,
+    ) -> HashSet<Uuid> {
+        match mode {
+            BoolMode::Or => self.superfile_ids(combine(sets, mode)),
+            BoolMode::And => {
+                let mut sets: Vec<_> = sets.into_iter().collect();
+                // An intersection is no larger than its smallest set.
+                sets.sort_unstable_by_key(|set| set.len());
+                let mut sets = sets.into_iter();
+                let mut out = sets
+                    .next()
+                    .map(|set| self.superfile_ids(set.clone()))
+                    .unwrap_or_default();
+                for set in sets {
+                    if out.is_empty() {
+                        break;
+                    }
+                    let ids = self.superfile_ids(set.clone());
+                    out.retain(|id| ids.contains(id));
+                }
+                out
+            }
+        }
+    }
+
+    /// The superfiles `ordinals` name. Those that no longer resolve are
+    /// skipped.
+    fn superfile_ids(&self, ordinals: FxHashSet<u32>) -> HashSet<Uuid> {
+        ordinals
+            .into_iter()
+            .filter_map(|ordinal| self.superfile_id(ordinal))
+            .collect()
+    }
+
+    /// For each of `terms` in `column`, in order, the ordinals of the
+    /// superfiles that hold it.
     async fn term_sets(
         &self,
         column: FieldId,
         terms: &[&str],
-    ) -> Result<Vec<HashSet<Uuid>>, TermIndexError> {
+    ) -> Result<Vec<FxHashSet<u32>>, TermIndexError> {
         Ok(self
             .runs_many(column, terms)
             .await?
             .iter()
-            .map(|runs| {
-                postings_of(runs)
-                    .filter_map(|p| self.superfile_id(p.superfile))
-                    .collect()
-            })
+            .map(|runs| postings_of(runs).map(|p| p.superfile).collect())
             .collect())
     }
 
-    /// The superfiles holding each term that the term leaves of `branches`
+    /// The ordinals of the superfiles holding each term that the term leaves of `branches`
     /// name, keyed by term key: one [`Self::runs_many`] per column, so the
     /// slice reads of every branch go out together. Leaves nested inside a
     /// branch's own `OR` are left to that `OR`.
@@ -4002,7 +4093,7 @@ impl TermIndex {
         &self,
         branches: &[Vec<PruneLeaf>],
         snapshot: &ManifestSnapshot,
-    ) -> Result<HashMap<Vec<u8>, HashSet<Uuid>>, TermIndexError> {
+    ) -> Result<HashMap<Vec<u8>, FxHashSet<u32>>, TermIndexError> {
         let mut by_column: BTreeMap<FieldId, BTreeSet<&str>> = BTreeMap::new();
         for (column, terms, _) in branches
             .iter()
@@ -4549,10 +4640,10 @@ impl TermIndex {
         &self,
         hash: &ContentHash,
         span: SliceSpan,
-        keys: &[Vec<u8>],
-        wanted: &[usize],
+        keys: &Arc<Vec<Vec<u8>>>,
+        wanted: Vec<usize>,
         budget: &FetchBudget,
-    ) -> Result<Vec<(usize, Option<Run>)>, TermIndexError> {
+    ) -> Result<Vec<(usize, Run)>, TermIndexError> {
         let (resident, read_whole) = {
             let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
             (
@@ -4561,10 +4652,13 @@ impl TermIndex {
             )
         };
         if let Some(ResidentSlice::Whole(bytes)) = &resident {
-            return runs_in(bytes, keys, wanted);
+            return runs_in(bytes.clone(), keys, wanted, self.lookup_pool.as_deref()).await;
         }
-        if let Some(found) = self.walked_runs(hash, keys, wanted) {
-            return Ok(found);
+        if let Some(found) = self.walked_runs(hash, keys, &wanted) {
+            return Ok(found
+                .into_iter()
+                .filter_map(|(i, run)| Some((i, run?)))
+                .collect());
         }
         let small = self.is_small(span.len);
         if let Some(index_end) = span.index_end
@@ -4584,11 +4678,11 @@ impl TermIndex {
                 .is_some();
             let (ranged, reused) = match &resident {
                 Some(ResidentSlice::Index(index)) => (
-                    self.ranged_runs(hash, index, keys, wanted, budget).await,
+                    self.ranged_runs(hash, index, keys, &wanted, budget).await,
                     !preloaded,
                 ),
                 _ => (
-                    self.first_read_runs(hash, span.len, index_end, keys, wanted, budget)
+                    self.first_read_runs(hash, span.len, index_end, keys, &wanted, budget)
                         .await,
                     false,
                 ),
@@ -4603,7 +4697,10 @@ impl TermIndex {
                             .remove(hash);
                     }
                     self.promote_slice(hash, span.len, reused);
-                    return Ok(runs);
+                    return Ok(runs
+                        .into_iter()
+                        .filter_map(|(i, run)| Some((i, run?)))
+                        .collect());
                 }
                 Err(error @ (TermIndexError::Malformed(_) | TermIndexError::HashMismatch)) => {
                     warn!(
@@ -4622,7 +4719,7 @@ impl TermIndex {
             }
         }
         let (bytes, _decoding) = self.whole_slice(hash, span.len, budget).await?;
-        runs_in(&bytes, keys, wanted)
+        runs_in(bytes, keys, wanted, self.lookup_pool.as_deref()).await
     }
 
     /// [`Self::slice_runs`] for checked slice `hash` with nothing resident:
@@ -4817,10 +4914,8 @@ impl TermIndex {
             self.read_merged(hash, &block_ranges, budget, |k, bytes| {
                 let (b, _, terms) = &blocks[k];
                 let block = index.block(*b, bytes)?;
-                terms
-                    .iter()
-                    .map(|&i| Ok((i, block.run_range(&keys[i])?)))
-                    .collect::<Result<Vec<_>, TermIndexError>>()
+                let runs = block.run_ranges(terms.iter().map(|&i| keys[i].as_slice()))?;
+                Ok(terms.iter().copied().zip(runs).collect::<Vec<_>>())
             }),
             self.read_merged(hash, &spans, budget, |_, bytes| {
                 Ok(Bytes::copy_from_slice(bytes))
@@ -4833,10 +4928,12 @@ impl TermIndex {
                 out.push((i, None));
                 continue;
             };
-            let within = spans
-                .iter()
-                .zip(&span_bytes)
-                .find(|(span, _)| span.start <= range.start && range.end <= span.end);
+            // Blocks ascend, and so do the runs of their terms.
+            let at = spans.partition_point(|span| span.start <= range.start);
+            let within = at
+                .checked_sub(1)
+                .map(|at| (&spans[at], &span_bytes[at]))
+                .filter(|(span, _)| range.end <= span.end);
             match within {
                 Some((span, bytes)) => {
                     let at = (range.start - span.start) as usize..(range.end - span.start) as usize;
@@ -5159,84 +5256,77 @@ impl TermIndex {
             let mut resident = self.runs.lock().expect("resident runs lock");
             keys.iter().map(|k| resident.get(k)).collect()
         };
-        // Per missing term, the slices that can hold it in layer order,
-        // each with its tier object; per distinct slice, the missing terms
-        // it can hold.
-        let mut wanted: Vec<(usize, Vec<(ContentHash, u32)>)> = Vec::new();
-        // Keyed by the slice and its layer's base: two layers whose content
-        // is the same relative to their bases share one object, and each
-        // layer's run of it names different superfiles.
-        let mut by_slice: HashMap<
-            (ContentHash, u32),
-            (Option<ContentHash>, SliceSpan, Vec<usize>),
-        > = HashMap::new();
-        for (i, key) in keys.iter().enumerate() {
-            if out[i].is_some() {
-                continue;
+        // Per distinct slice, its layer's position and the missing terms it can hold. Keyed by
+        // the slice and its layer's base: two layers whose content is the same relative to their
+        // bases share one object, and each layer's run of it names different superfiles.
+        let mut by_slice: HashMap<(ContentHash, u32), WantedOfSlice> = HashMap::new();
+        // By key, so each slice is read in one pass over its terms.
+        let mut missing: Vec<usize> = (0..keys.len()).filter(|&i| out[i].is_none()).collect();
+        missing.sort_unstable_by(|&a, &b| keys[a].cmp(&keys[b]));
+        for &i in &missing {
+            for (layer, base, r) in self.root.based_slices_for_key(&keys[i]) {
+                let of_slice =
+                    by_slice
+                        .entry((r.content_hash, base))
+                        .or_insert_with(|| WantedOfSlice {
+                            layer,
+                            tier_object: r.tier,
+                            span: SliceSpan::of(r),
+                            terms: Vec::new(),
+                        });
+                if of_slice.terms.last() != Some(&i) {
+                    of_slice.terms.push(i);
+                }
             }
-            let mut hashes = Vec::new();
-            for (base, r) in self.root.based_slices_for_key(key) {
-                by_slice
-                    .entry((r.content_hash, base))
-                    .or_insert_with(|| (r.tier, SliceSpan::of(r), Vec::new()))
-                    .2
-                    .push(i);
-                hashes.push((r.content_hash, base));
-            }
-            wanted.push((i, hashes));
         }
-        if wanted.is_empty() {
+        if missing.is_empty() {
             // Every term was resident: nothing to fetch, decode or cache.
             return Ok(out
                 .into_iter()
                 .map(|run| run.expect("every term was resident"))
                 .collect());
         }
-        let keys = &keys;
+        let keys = &Arc::new(keys);
         let budget = &FetchBudget::new(self.fetch_budget_bytes, self.requests_at_once);
-        let mut decoded: HashMap<(usize, ContentHash, u32), SliceRun> = stream::iter(by_slice)
-            .map(
-                |((hash, base), (tier_object, span, terms_here))| async move {
-                    let runs = self
-                        .slice_runs(&hash, span, keys, &terms_here, budget)
-                        .await?;
-                    let mut found = Vec::new();
-                    for (i, run) in runs {
-                        if let Some(mut run) = run {
-                            rebase_run(&mut run, base);
-                            let chunked = run.tier.as_ref().is_some_and(|t| !t.chunks.is_empty());
-                            if chunked && tier_object.is_none() {
-                                return Err(TermIndexError::Malformed(
-                                    "a run has tier chunks but its slice names no tier object"
-                                        .into(),
-                                ));
-                            }
-                            found.push((
-                                (i, hash, base),
-                                SliceRun {
-                                    tier_object,
-                                    run,
-                                    base,
-                                },
-                            ));
-                        }
+        let mut found: Vec<(usize, Vec<(usize, SliceRun)>)> = stream::iter(by_slice)
+            .map(|((hash, base), wanted)| async move {
+                let WantedOfSlice {
+                    layer,
+                    tier_object,
+                    span,
+                    terms,
+                } = wanted;
+                let runs = self.slice_runs(&hash, span, keys, terms, budget).await?;
+                let mut found = Vec::with_capacity(runs.len());
+                for (i, mut run) in runs {
+                    rebase_run(&mut run, base);
+                    let chunked = run.tier.as_ref().is_some_and(|t| !t.chunks.is_empty());
+                    if chunked && tier_object.is_none() {
+                        return Err(TermIndexError::Malformed(
+                            "a run has tier chunks but its slice names no tier object".into(),
+                        ));
                     }
-                    Ok::<_, TermIndexError>(found)
-                },
-            )
-            .buffer_unordered(SLICE_LOOKUP_CONCURRENCY)
-            .try_fold(HashMap::new(), |mut acc, found| async move {
-                acc.extend(found);
-                Ok(acc)
+                    let run = SliceRun {
+                        tier_object,
+                        run,
+                        base,
+                    };
+                    found.push((i, run));
+                }
+                Ok::<_, TermIndexError>((layer, found))
             })
+            .buffer_unordered(SLICE_LOOKUP_CONCURRENCY)
+            .try_collect()
             .await?;
+        // Slices in layer order leave each term's runs in layer order.
+        found.sort_unstable_by_key(|(layer, _)| *layer);
+        let mut runs_of: Vec<Vec<SliceRun>> = keys.iter().map(|_| Vec::new()).collect();
+        for (i, run) in found.into_iter().flat_map(|(_, found)| found) {
+            runs_of[i].push(run);
+        }
         let mut resident = self.runs.lock().expect("resident runs lock");
-        for (i, hashes) in wanted {
-            let runs: Vec<SliceRun> = hashes
-                .into_iter()
-                .filter_map(|(hash, base)| decoded.remove(&(i, hash, base)))
-                .collect();
-            let runs = Arc::new(runs);
+        for i in missing {
+            let runs = Arc::new(mem::take(&mut runs_of[i]));
             resident.insert(keys[i].clone(), Arc::clone(&runs));
             out[i] = Some(runs);
         }
@@ -5244,6 +5334,70 @@ impl TermIndex {
             .into_iter()
             .map(|run| run.expect("every term resolved above"))
             .collect())
+    }
+
+    /// Whether `costs_more(lookups, pairs)` holds once at least `min_holders` of `among` may hold
+    /// one of `values`, each the words a row must hold. Pairs are projected from the values looked
+    /// up so far, so a high guess can only send the values to a scan.
+    pub(crate) async fn matching_costs_more(
+        &self,
+        column: FieldId,
+        values: &[&[String]],
+        among: &[Arc<SuperfileEntry>],
+        min_holders: usize,
+        costs_more: impl Fn(u64, u64) -> bool,
+    ) -> Result<bool, TermIndexError> {
+        let words: BTreeSet<&str> = values
+            .iter()
+            .flat_map(|v| v.iter().map(String::as_str))
+            .collect();
+        let lookups = words
+            .iter()
+            .map(|word| {
+                self.root
+                    .based_slices_for_key(&column.term_key(word))
+                    .count() as u64
+            })
+            .sum();
+        let among: HashSet<Uuid> = among.iter().map(|entry| entry.superfile_id).collect();
+        let mut files_of: HashMap<&str, FxHashSet<u32>> = HashMap::new();
+        let mut holders: FxHashSet<u32> = FxHashSet::default();
+        let total_words: usize = values.iter().map(|value| value.len()).sum();
+        let (mut seen_words, mut at_once, mut rest) = (0, COUNTED_WORDS_AT_FIRST, values);
+        while !rest.is_empty() {
+            let mut words = 0;
+            let taken = rest.iter().take_while(|value| {
+                let under = words < at_once;
+                words += value.len();
+                under
+            });
+            let (values, after) = rest.split_at(taken.count());
+            seen_words += values.iter().map(|value| value.len()).sum::<usize>();
+            let asked: BTreeSet<&str> = values
+                .iter()
+                .flat_map(|value| value.iter().map(String::as_str))
+                .filter(|word| !files_of.contains_key(word))
+                .collect();
+            let asked: Vec<&str> = asked.into_iter().collect();
+            let sets = self.term_sets(column, &asked).await?;
+            files_of.extend(asked.into_iter().zip(sets));
+            for value in values {
+                let files = value.iter().map(|word| &files_of[word.as_str()]);
+                holders.extend(combine(files, BoolMode::And).into_iter().filter(|&file| {
+                    self.superfile_id(file)
+                        .is_some_and(|id| among.contains(&id))
+                }));
+            }
+            let project = |count: u64| count.saturating_mul(total_words as u64) / seen_words as u64;
+            if holders.len() >= min_holders {
+                let read = |files: &FxHashSet<u32>| files.intersection(&holders).count() as u64;
+                if costs_more(lookups, project(files_of.values().map(read).sum())) {
+                    return Ok(true);
+                }
+            }
+            (rest, at_once) = (after, at_once * 2);
+        }
+        Ok(false)
     }
 
     /// The chunks of one term's tier — each its parsed directory and every
@@ -5695,7 +5849,7 @@ mod tests {
             },
             optimize::compact::max_merge_input_bytes,
             query::{
-                candidate::CandidatePlan,
+                candidate::{BranchesByWord, CandidatePlan, TermMemos},
                 fts::{IndexedSuperfile, plan_locations_for},
                 prune::select_superfiles,
             },
@@ -7145,6 +7299,50 @@ mod tests {
             (got - expected).abs() <= expected * 1e-5,
             "ceiling {got}, expected {expected}"
         );
+    }
+
+    #[test]
+    fn a_superfile_listed_twice_holds_terms_posted_at_different_listings() {
+        let (_dir, storage, st) = fresh_table();
+        commit_layer(&st, 0);
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let reader = st.reader().expect("reader");
+        let e = Arc::clone(&reader.manifest().get_all_superfiles()[0]);
+        let (fox, quick) = (title_id().term_key("fox"), title_id().term_key("quick"));
+        let slice = format::encode_legacy_slice(&[
+            (fox.clone(), vec![(0, 1, 1.0, Location::None)]),
+            (quick.clone(), vec![(1, 1, 1.0, Location::None)]),
+        ]);
+        let hash = ContentHash::of(&slice);
+        rt.block_on(put_content_addressed(
+            storage.as_ref(),
+            "slice",
+            slice.clone(),
+        ))
+        .expect("slice stored");
+        let root = Root {
+            superfiles: vec![e.superfile_id, e.superfile_id],
+            id_mins: vec![e.id_min, e.id_min],
+            layers: vec![Layer {
+                base: 0,
+                ordinals: None,
+                slices: vec![format::SliceRef {
+                    first_key: fox,
+                    last_key: quick,
+                    content_hash: hash,
+                    tier: None,
+                    len: 0,
+                    index_end: 0,
+                }],
+            }],
+        };
+        let root = Root::decode(&format::encode_legacy_root(&root, &[slice.len() as u64]))
+            .expect("a legacy root decodes");
+        let index = TermIndex::new(root, String::new(), Arc::clone(&storage), None);
+        let held = rt
+            .block_on(index.route(title_id(), &["quick", "fox"], BoolMode::And))
+            .expect("routed");
+        assert!(held.contains(&e.superfile_id), "both terms are in the file");
     }
 
     #[test]
@@ -9991,7 +10189,7 @@ mod tests {
         use crate::{
             superfile::SuperfileReader,
             supertable::query::{
-                candidate::{CandidatePlan, TermMemos},
+                candidate::CandidatePlan,
                 fts::{memos_from_plan_locations, plan_locations_for},
             },
         };
@@ -10143,16 +10341,19 @@ mod tests {
         assert!(forms.iter().any(|l| matches!(l, Location::Inline { .. })));
         // `s0d001` is not in `plan`, so the index was never asked about it.
         let unasked = title(&["alpha", "s0d001"]);
+        let plan = Arc::new(plan);
+        let branches = BranchesByWord::new(&plan, &locations);
         let (mut matched, mut unindexed) = (0u64, 0usize);
         for e in &entries {
             let bytes = fs::read(dir.path().join(e.uri.storage_path())).expect("superfile bytes");
             let sf = SuperfileReader::open(Bytes::from(bytes)).expect("open");
-            let located = Some(IndexedSuperfile {
+            let here = IndexedSuperfile {
                 locations: &locations,
                 superfile: e.superfile_id,
-            });
+            };
+            let located = Some(here);
             let estimate = |plan: &CandidatePlan, located| {
-                rt.block_on(plan.estimate(&sf, None, located, &QueryDict::default()))
+                rt.block_on(plan.estimate(&sf, None, located, &QueryDict::default(), u64::MAX))
                     .expect("estimate")
             };
             let (from_dict, dict_work) = estimate(&plan, None);
@@ -10176,6 +10377,22 @@ mod tests {
                     );
                 }
             }
+            // Narrowed to the branches the superfile may match, the plan finds the same rows. An
+            // `OR` left with `most` branches bounds nothing, so it admits more.
+            let rows = |plan: &CandidatePlan| {
+                rt.block_on(plan.evaluate(&sf, None, &TermMemos::new(), &QueryDict::default()))
+                    .expect("evaluate")
+                    .0
+                    .expect("bounded")
+            };
+            let narrowed = |most| plan.for_superfile(&branches, here, most);
+            assert_eq!(rows(&narrowed(u64::MAX)), rows(&plan));
+            assert!(rows(&plan).is_subset(&rows(&narrowed(1))));
+            assert_eq!(
+                *narrowed(u64::MAX) != *plan,
+                index.is_indexed(&e.superfile_id),
+                "only an indexed superfile drops the branch of an absent word"
+            );
             let (fallback, fallback_work) = estimate(&unasked, located);
             assert_eq!(fallback, estimate(&unasked, None).0);
             assert!(
@@ -13004,7 +13221,7 @@ mod tests {
         // superfiles.
         let (local, root, terms, _store) = two_layer_checked_index().await;
         let key = fid("body").term_key(&terms[0]);
-        let (_, slice) = root.based_slices_for_key(&key).next().expect("a slice");
+        let (_, _, slice) = root.based_slices_for_key(&key).next().expect("a slice");
         let uri = slice_uri(&slice.content_hash);
         let (sound, _) = local.get(&uri).await.expect("slice");
         let header = SliceHeader::decode(&sound).expect("header");

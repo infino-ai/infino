@@ -122,6 +122,7 @@ use crate::{
                 fields_exec::Bm25FieldsTable, fts_exec::Bm25Table, hybrid_exec::HybridSearchTable,
                 match_exec::MatchTable, metered_exec::MeteredExec, vector_exec::VectorSearchTable,
             },
+            provider::dictionary_walk_pays,
             read_ahead::BUDGET_SHARE_PERCENT,
             superfile_reader::superfile_reader,
             vector::row_id_from_manifest_entry,
@@ -476,7 +477,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                 (anon, limit) = passing(limit) => {
                     let excess = anon - limit;
                     let tolerance = tolerance(limit);
-                    let outweighed = running.0.is_outweighed(excess);
+                    let outweighed = running.0.is_outweighed(excess, tolerance);
                     if is_spared(&running.0, outweighed, excess, tolerance) {
                         continue;
                     }
@@ -499,7 +500,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     if let Some(anon) = over
                         && !is_spared(
                             &running.0,
-                            running.0.is_outweighed(anon - limit),
+                            running.0.is_outweighed(anon - limit, tolerance),
                             anon - limit,
                             tolerance,
                         )
@@ -861,13 +862,75 @@ impl SupertableReader {
     }
 }
 
+/// The most hits a search checks against a `LIKE` before it may walk dictionaries instead. A word
+/// one hit in a hundred holds fills a `k` of 10 within it. It is under 16 times the second round of
+/// 160, so a search with no match by then stops there.
+const BEFORE_WALK_MAX_HITS: usize = 2_500;
+
+/// What a ranked text search narrows by. A `LIKE` that takes a walk of whole dictionaries is left
+/// out of `first`: checking the text of the search's own rows is cheaper when a common word fills
+/// `k` early, or when the search matches few rows.
+pub(crate) struct SearchPlans {
+    pub(crate) first: CandidatePlan,
+    /// The plan with those walks, for a search that comes back short. `None` when there are none.
+    walked: Option<CandidatePlan>,
+}
+
+impl SearchPlans {
+    /// `defers` is whether the caller checks the predicate on the rows themselves when the search
+    /// comes back short; without that the index alone bounds the search, so every walk is taken.
+    pub(crate) fn new(manifest: &ManifestSnapshot, filters: &[Expr], defers: bool) -> Self {
+        let plan = candidate_plan_for_filters(manifest, filters);
+        if !defers {
+            return Self {
+                first: plan,
+                walked: None,
+            };
+        }
+        let first = plan.without_dictionary_walks(&|_| true);
+        Self {
+            walked: (plan != first).then_some(plan),
+            first,
+        }
+    }
+
+    /// The most hits a round of the first search asks for. A walk left to take ends it sooner.
+    pub(crate) fn ceiling(&self, reader: &SupertableReader, k: usize) -> usize {
+        let ceiling = fill_ceiling(reader, k);
+        match self.walked {
+            Some(_) => ceiling.min(BEFORE_WALK_MAX_HITS.max(k)),
+            None => ceiling,
+        }
+    }
+
+    /// Whether a walk was left out of `first`.
+    pub(crate) fn defers_walk(&self) -> bool {
+        self.walked.is_some()
+    }
+
+    /// The plan to narrow by once the search came back short, its terms matching `matched`: the
+    /// walks that cost less than reading the text of those rows. `None` when no walk does.
+    pub(crate) fn walk_for(
+        &self,
+        manifest: &ManifestSnapshot,
+        matched: &CandidateScope,
+    ) -> Option<CandidatePlan> {
+        let rows = matched.n_rows();
+        let plan = self
+            .walked
+            .as_ref()?
+            .without_dictionary_walks(&|column| !dictionary_walk_pays(manifest, column, rows));
+        (plan != self.first).then_some(plan)
+    }
+}
+
 /// Lower a search table function's pushed-down `WHERE` filters to the
 /// candidate plan its kernel ranks within: a token-match superset over
 /// the FTS-indexed columns and a range superset over the range-indexed
 /// ones, [`Unbounded`](CandidatePlan::Unbounded) when no filter is
-/// index-resolvable. One lowering for all three search functions, so a
-/// predicate bounds `vector_search`, `bm25_search` and `hybrid_search`
-/// identically.
+/// index-resolvable. One lowering for all three search functions; each
+/// then leaves out the dictionary walks that do not pay for it where it can
+/// check its own rows instead.
 pub(crate) fn candidate_plan_for_filters(
     manifest: &ManifestSnapshot,
     filters: &[Expr],
@@ -886,6 +949,24 @@ pub(crate) fn candidate_plan_for_filters(
         &|col| manifest.try_fts_tokenizer_for(col),
         &|col| manifest.field_id(col),
     )
+}
+
+/// [`candidate_plan_for_filters`], without the walks of a whole dictionary that cost more than
+/// reading the column's text when the search `checks_rows` of its `WHERE` itself ([`RowCheck`]):
+/// those conjuncts are then checked on its own rows. A `WHERE` it cannot check, as one on `score`,
+/// keeps every walk, so the plan alone bounds the rows it ranks.
+pub(crate) fn candidate_plan_where_walks_pay(
+    manifest: &ManifestSnapshot,
+    filters: &[Expr],
+    checks_rows: bool,
+) -> CandidatePlan {
+    let plan = candidate_plan_for_filters(manifest, filters);
+    match checks_rows {
+        true => {
+            plan.without_dictionary_walks(&|column| !dictionary_walk_pays(manifest, column, None))
+        }
+        false => plan,
+    }
 }
 
 /// The exact `WHERE` a search table function was handed, ready to run
@@ -6035,8 +6116,8 @@ mod tests {
             releases: AtomicUsize::new(0),
         });
         crate::memory::register_kept(&cache);
-        let anon = status_anon_rss_bytes().expect("the process reads its memory");
-        let limit = anon / 2;
+        // The process stays over this whatever the tests beside this one free.
+        let limit = 1;
         let statement = StatementMemory::start();
         let task_ctx = shared_io_runtime().block_on(
             Arc::clone(&statement).scope(async { metered(Arc::new(TaskContext::default())) }),

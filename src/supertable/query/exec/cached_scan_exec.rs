@@ -2898,9 +2898,9 @@ mod tests {
 
     /// Rows in each superfile of the narrowed table, one row group each.
     const NARROWED_ROWS: i64 = 5_000;
-    /// Rows of the first superfile holding `x`: few enough for the index to
-    /// select them, and far fewer than half the row group.
-    const SPARSE: i64 = 100;
+    /// Rows of the first superfile holding `x`: under 1% of it, few enough for
+    /// the index to select them.
+    const SPARSE: i64 = 40;
     /// Rows of the second superfile holding `x`: more than half of it, so
     /// the index does not select them and the superfile is read whole.
     const DENSE: i64 = 3_000;
