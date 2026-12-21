@@ -668,7 +668,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_burst_of_blocking_work_leaves_few_threads_behind() {
-        let runtime = build_query_runtime(BURST_THREAD_NAME);
+        let runtime = build_query_runtime(BURST_THREAD_NAME, false);
         let all_running = Arc::new(Barrier::new(BURST + 1));
         for _ in 0..BURST {
             let all_running = Arc::clone(&all_running);
