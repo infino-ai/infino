@@ -66,10 +66,10 @@
 //! found by `json_contains`, but not its value terms. A node nested past
 //! [`MAX_DEPTH`] keeps its presence and nothing below it is read, and a term
 //! longer than [`MAX_TERM_BYTES`] is not written. Each node left without its
-//! terms this way, and a document whose object or array stops parsing part
-//! way, emits [`UNINDEXED_TERM`] once: its frequency in a document counts the
-//! document's unindexed nodes, and its document frequency in a superfile the
-//! documents that have any. (A document that is not an object or an array
+//! terms this way, each object that names a key twice (see below), and a
+//! document whose object or array stops parsing part way, emits
+//! [`UNINDEXED_TERM`] once: its frequency in a document counts these, and its
+//! document frequency in a superfile the documents that have any. (A document that is not an object or an array
 //! has no path a JSON function can step into, and gets no path term at all.)
 //! Every lookup the SQL scan makes on the column is `term OR UNINDEXED_TERM`,
 //! so such a document is always a candidate and the function filter above
@@ -90,9 +90,17 @@
 //! The document is read with `jiter`, the parser the JSON functions read it
 //! with, so a string is indexed as exactly the value `json_get_str` returns.
 //! Where that function stops at the first of two equal keys, both are
-//! indexed: the index only has to hold every row the function can match.
+//! indexed, and the object is counted as unindexed: a path below the second
+//! key is indexed but not found by the function, so the document must be
+//! read for it.
 
-use std::{any::Any, borrow::Cow, str::from_utf8};
+use std::{
+    any::Any,
+    borrow::Cow,
+    collections::HashSet,
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
+    str::from_utf8,
+};
 
 use jiter::{Jiter, JiterError, Peek};
 use unicode_segmentation::UnicodeSegmentation;
@@ -435,6 +443,14 @@ pub(crate) fn string_head(value: &str) -> &str {
     &value[..end]
 }
 
+/// Whether `value` is the head of no longer string, so a string term with
+/// its head holds exactly the strings equal to it. A longer string's head
+/// ends on the last character boundary at or before [`STRING_HEAD_BYTES`],
+/// at most three bytes short of it.
+pub(crate) fn string_is_its_head(value: &str) -> bool {
+    value.len() + QUOTED_CHAR_BYTES - 1 <= STRING_HEAD_BYTES
+}
+
 /// The term of the string `value` at `path`.
 pub(crate) fn string_term(path: &str, value: &str) -> String {
     let mut term = term_head(path, KIND_STRING);
@@ -518,6 +534,11 @@ pub(crate) trait FlattenVisitor {
     /// The text stops parsing part way through an object or array: the
     /// nodes before the break were reported, and none after it.
     fn broken(&mut self);
+
+    /// An object at `path` names a key twice. The JSON functions read the
+    /// first and never step into the second, which was reported all the
+    /// same: its nodes' paths hold rows no function call finds.
+    fn repeated_key(&mut self, path: &str);
 }
 
 /// Walk every node below the root of `text`, in document order, reporting
@@ -552,6 +573,38 @@ impl From<JiterError> for Broken {
     }
 }
 
+/// Keys an object's walk keeps in a list before it moves them to a set: a
+/// short list is searched faster than a set is hashed into, and a set keeps
+/// a wide object's walk linear in its keys.
+const LISTED_KEYS: usize = 16;
+
+/// The keys of one object read so far, by hash: two equal keys hash alike,
+/// and two different keys that collide only cost a repeat reported where
+/// there is none, which makes the document's rows checked, never missed.
+#[derive(Default)]
+struct SeenKeys {
+    listed: Vec<u64>,
+    hashed: Option<HashSet<u64>>,
+}
+
+impl SeenKeys {
+    /// Add `key`: `false` when the object already named it.
+    fn insert(&mut self, key: &str) -> bool {
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(key);
+        if let Some(hashed) = &mut self.hashed {
+            return hashed.insert(hash);
+        }
+        if self.listed.contains(&hash) {
+            return false;
+        }
+        self.listed.push(hash);
+        if self.listed.len() > LISTED_KEYS {
+            self.hashed = Some(self.listed.drain(..).collect());
+        }
+        true
+    }
+}
+
 /// The state of one document's walk: the path of the node being read and
 /// the nodes read so far.
 struct Walk<'v, V> {
@@ -565,8 +618,16 @@ impl<V: FlattenVisitor> Walk<'_, V> {
     fn children(&mut self, jiter: &mut Jiter<'_>, peek: Peek, depth: usize) -> Result<(), Broken> {
         let base = self.path.len();
         if peek == Peek::Object {
+            // One repeat is reported per object; past it the keys are not
+            // tracked.
+            let mut seen = SeenKeys::default();
+            let mut repeated = false;
             let mut key = jiter.known_object()?;
             while let Some(k) = key {
+                if !repeated && !seen.insert(k) {
+                    self.visitor.repeated_key(&self.path);
+                    repeated = true;
+                }
                 push_key(&mut self.path, k);
                 let child = jiter.peek()?;
                 self.node(jiter, child, depth + 1)?;
@@ -729,6 +790,10 @@ impl<F: FnMut(&str)> FlattenVisitor for TermEmitter<F> {
     }
 
     fn broken(&mut self) {
+        self.unindexed();
+    }
+
+    fn repeated_key(&mut self, _path: &str) {
         self.unindexed();
     }
 }
@@ -991,6 +1056,39 @@ mod tests {
 
         let long_key = format!(r#"{{"{}":1}}"#, "k".repeat(MAX_TERM_BYTES));
         assert_eq!(paths(&long_key), vec![UNINDEXED_TERM.to_owned()]);
+    }
+
+    #[test]
+    fn an_object_naming_a_key_twice_is_marked() {
+        // Both values are indexed, and the document is marked once per
+        // object that repeats a key, however often it repeats one.
+        let twice = paths(r#"{"a":1,"a":{"b":2},"a":3,"c":{"d":1,"d":2}}"#);
+        assert!(twice.contains(&exists_term(".a")));
+        assert!(twice.contains(&exists_term(".a.b")));
+        assert_eq!(twice.iter().filter(|t| *t == UNINDEXED_TERM).count(), 2);
+        // The same key in two objects, or in an array's elements, is no repeat.
+        for doc in [
+            r#"{"a":{"k":1},"b":{"k":2}}"#,
+            r#"[{"k":1},{"k":2}]"#,
+            r#"{"k":{"k":{"k":1}}}"#,
+        ] {
+            assert!(!paths(doc).contains(&UNINDEXED_TERM.to_owned()), "{doc}");
+        }
+        // Past the listed keys, a repeat is still found, and a wide object
+        // of distinct keys has none.
+        let wide = |repeat: bool| {
+            let mut keys: Vec<String> = (0..LISTED_KEYS * 4)
+                .map(|k| format!(r#""k{k}":0"#))
+                .collect();
+            if repeat {
+                keys.push(r#""k3":1"#.to_owned());
+            }
+            format!("{{{}}}", keys.join(","))
+        };
+        assert!(paths(&wide(true)).contains(&UNINDEXED_TERM.to_owned()));
+        assert!(!paths(&wide(false)).contains(&UNINDEXED_TERM.to_owned()));
+        // Keys equal once decoded are one key.
+        assert!(paths(r#"{"a":1,"\u0061":2}"#).contains(&UNINDEXED_TERM.to_owned()));
     }
 
     #[test]

@@ -22,6 +22,19 @@
 //! The scan reports these filters `Inexact`, so the function itself still
 //! runs above the scan on the rows looked up, and a query returns exactly
 //! the rows it returns without the index.
+//!
+//! On a path of keys only, three shapes are answered exactly instead
+//! ([`exact_json`]): `json_contains`, a `json_get_str` equality or list of
+//! values no longer than a string's head less a character, and a prefix
+//! `LIKE`. A presence term is written for every node, of any kind, and a
+//! string term for every string, under exactly the keys the function steps
+//! through, so a row holding the term holds the path or the value, and a
+//! row without it does not, unless the index left the row partly unread.
+//! Those rows, the ones holding [`UNINDEXED_TERM`], are checked against
+//! their text, and the rest need no function above the scan: a count of
+//! them reads no JSON. A row with no string at the path makes
+//! `json_get_str` NULL, which a `NOT` of the comparison does not keep, so
+//! those two are never negated by the index (see [`LeafKind::negates`]).
 
 use std::{collections::HashSet, sync::Arc};
 
@@ -39,13 +52,15 @@ use crate::{
         analysis::Analyzer,
         json_path::{
             JSON_PATH_TOKENIZER, PathStep, PrefixLookup, UNINDEXED_TERM, encode_path, escaped_term,
-            exists_term, string_prefix, string_term,
+            exists_term, string_is_its_head, string_prefix, string_term,
         },
         tokenize::Tokenizer,
     },
     supertable::{
         query::{
-            candidate::{CandidatePlan, LikeToken, like_prefix},
+            candidate::{
+                CandidatePlan, ExactContains, ExactFilter, LeafKind, LikeToken, like_prefix,
+            },
             prune::PruneLeaf,
             text_match::{TextMatchMode, text_match_parts},
         },
@@ -71,6 +86,9 @@ pub(crate) struct JsonColumns<'a, 'b> {
 struct JsonPathRef<'e> {
     column: &'e str,
     path: String,
+    /// Whether every step is a key: no array position, which the index
+    /// reads as any element.
+    keys_only: bool,
 }
 
 impl JsonColumns<'_, '_> {
@@ -99,6 +117,7 @@ impl JsonColumns<'_, '_> {
         Some(JsonPathRef {
             column: &column.name,
             path: encode_path(&steps),
+            keys_only: steps.iter().all(|step| matches!(step, PathStep::Key(_))),
         })
     }
 
@@ -151,6 +170,100 @@ fn string_literal(expr: &Expr) -> Option<&str> {
         ) => Some(s),
         _ => None,
     }
+}
+
+/// `expr` as an exact filter on a `json_path` column, when it is one of
+/// the shapes the index answers exactly on a path of keys (see the module
+/// docs): `json_contains`, a string equality or list, and a prefix `LIKE`.
+/// `None` for anything else, and for a path with an array position, which
+/// the index reads as any element, a superset of the rows.
+pub(crate) fn exact_json(
+    expr: &Expr,
+    fts: &HashSet<&str>,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> Option<ExactFilter> {
+    let cols = JsonColumns {
+        fts,
+        resolve,
+        field_id: &|_| None,
+    };
+
+    let leaf = |call: &JsonPathRef<'_>, needle: String, kind: LeafKind| {
+        ExactFilter::Contains(ExactContains {
+            column: call.column.to_owned(),
+            needle,
+            kind,
+            flag: None,
+        })
+    };
+    // A string term is the value itself only when no longer string has the
+    // same head.
+    let value = |call: &JsonPathRef<'_>, value: &str| {
+        string_is_its_head(value)
+            .then(|| leaf(call, string_term(&call.path, value), LeafKind::JsonValue))
+    };
+    match expr {
+        Expr::ScalarFunction(_) => {
+            let call = keys_call(&cols, expr, JSON_CONTAINS_UDF)?;
+            Some(leaf(&call, exists_term(&call.path), LeafKind::JsonPath))
+        }
+        Expr::BinaryExpr(be) if be.op == Operator::Eq => {
+            let (call, literal) = match (be.left.as_ref(), be.right.as_ref()) {
+                (call, Expr::Literal(..)) => (call, be.right.as_ref()),
+                (Expr::Literal(..), call) => (call, be.left.as_ref()),
+                _ => return None,
+            };
+            let call = keys_call(&cols, call, JSON_GET_STR_UDF)?;
+            value(&call, string_literal(literal)?)
+        }
+        Expr::InList(InList {
+            expr,
+            list,
+            negated: false,
+        }) => {
+            let call = keys_call(&cols, expr, JSON_GET_STR_UDF)?;
+            let mut values = list
+                .iter()
+                .map(|item| value(&call, string_literal(item)?))
+                .collect::<Option<Vec<ExactFilter>>>()?;
+            match values.len() {
+                1 => values.pop(),
+                _ => Some(ExactFilter::Or(values)),
+            }
+        }
+        Expr::Like(Like {
+            negated: false,
+            expr,
+            pattern,
+            escape_char,
+            case_insensitive: false,
+        }) => {
+            let call = keys_call(&cols, expr, JSON_GET_STR_UDF)?;
+            let (literal, open) = like_prefix(string_literal(pattern)?, *escape_char)?;
+            if !open {
+                return value(&call, &literal);
+            }
+            // A string starts with a prefix of at most a head's length
+            // exactly when its head does: the head is the longest prefix of
+            // at most that length ending on a character boundary, and the
+            // prefix ends on one.
+            match string_prefix(&call.path, &literal) {
+                PrefixLookup::Prefix(head) => Some(leaf(&call, head, LeafKind::JsonPrefix)),
+                PrefixLookup::Exact(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `expr` as a call of `name` on a `json_path` column with a path of keys
+/// only.
+fn keys_call<'e>(
+    cols: &JsonColumns<'_, '_>,
+    expr: &'e Expr,
+    name: &str,
+) -> Option<JsonPathRef<'e>> {
+    cols.call(expr, name).filter(|call| call.keys_only)
 }
 
 /// `expr` lowered to a lookup on a `json_path` column's index, or `None`
@@ -323,7 +436,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        superfile::fts::{json_path::JsonPathTokenizer, tokenize::StandardTokenizer},
+        superfile::fts::{
+            json_path::{JsonPathTokenizer, STRING_HEAD_BYTES},
+            tokenize::StandardTokenizer,
+        },
         supertable::query::text_match::TextMatchFunc,
     };
 
@@ -378,6 +494,88 @@ mod tests {
     /// `text_match(subject, query, mode)`.
     fn text_match(subject: Expr, query: &str, mode: &str) -> Expr {
         ScalarUDF::from(TextMatchFunc::new()).call(vec![subject, lit(query), lit(mode)])
+    }
+
+    /// The exact filter `expr` is on a table with [`DOC`] and [`TEXT`].
+    fn exact(expr: &Expr) -> Option<ExactFilter> {
+        let fts = HashSet::from([DOC, TEXT]);
+        let resolve = |column: &str| -> Option<Arc<dyn Tokenizer>> {
+            match column {
+                DOC => Some(Arc::new(JsonPathTokenizer)),
+                TEXT => Some(Arc::new(StandardTokenizer)),
+                _ => None,
+            }
+        };
+        exact_json(expr, &fts, &resolve)
+    }
+
+    /// The exact leaf of `needle`, of `kind`, on [`DOC`].
+    fn doc_leaf(needle: String, kind: LeafKind) -> ExactFilter {
+        ExactFilter::Contains(ExactContains {
+            column: DOC.to_owned(),
+            needle,
+            kind,
+            flag: None,
+        })
+    }
+
+    #[test]
+    fn presence_of_a_key_path_is_exact() {
+        let contains = json_contains_udf().call(vec![col(DOC), lit("user"), lit("name")]);
+        assert_eq!(
+            exact(&contains),
+            Some(doc_leaf(exists_term(&name_path()), LeafKind::JsonPath))
+        );
+        // An array position reads as any element: a superset, not exact.
+        let element = json_contains_udf().call(vec![col(DOC), lit("tags"), lit(0_i64)]);
+        assert_eq!(exact(&element), None);
+        // Nor is a column of another analyzer, a path read off a column, or
+        // another function.
+        let standard = json_contains_udf().call(vec![col(TEXT), lit("user")]);
+        assert_eq!(exact(&standard), None);
+        let computed = json_contains_udf().call(vec![col(DOC), col(TEXT)]);
+        assert_eq!(exact(&computed), None);
+        assert_eq!(exact(&name_of(DOC)), None);
+    }
+
+    #[test]
+    fn a_string_comparison_on_a_key_path_is_exact() {
+        let gold = || doc_leaf(string_term(&name_path(), "gold"), LeafKind::JsonValue);
+        assert_eq!(exact(&name_of(DOC).eq(lit("gold"))), Some(gold()));
+        assert_eq!(exact(&lit("gold").eq(name_of(DOC))), Some(gold()));
+        assert_eq!(
+            exact(&name_of(DOC).in_list(vec![lit("gold"), lit("tin")], false)),
+            Some(ExactFilter::Or(vec![
+                gold(),
+                doc_leaf(string_term(&name_path(), "tin"), LeafKind::JsonValue),
+            ]))
+        );
+        // `LIKE` with no wildcard is an equality; with a trailing `%`, the
+        // strings starting with the literal.
+        assert_eq!(exact(&name_of(DOC).like(lit("gold"))), Some(gold()));
+        let PrefixLookup::Prefix(head) = string_prefix(&name_path(), "go") else {
+            panic!("a short prefix walks the dictionary");
+        };
+        assert_eq!(
+            exact(&name_of(DOC).like(lit("go%"))),
+            Some(doc_leaf(head, LeafKind::JsonPrefix))
+        );
+        // A value as long as a longer string's head may be that head, and a
+        // prefix longer than a head is not one: both stay a superset.
+        let at_head = "x".repeat(STRING_HEAD_BYTES - 3);
+        assert_eq!(exact(&name_of(DOC).eq(lit(at_head.as_str()))), None);
+        let shorter = "x".repeat(STRING_HEAD_BYTES - 4);
+        assert!(exact(&name_of(DOC).eq(lit(shorter.as_str()))).is_some());
+        let past_head = format!("{}%", "x".repeat(STRING_HEAD_BYTES + 1));
+        assert_eq!(exact(&name_of(DOC).like(lit(past_head.as_str()))), None);
+        // Case-insensitive, a wildcard inside, an array position, or a list
+        // holding one long value: not exact.
+        assert_eq!(exact(&name_of(DOC).ilike(lit("go%"))), None);
+        assert_eq!(exact(&name_of(DOC).like(lit("g%d"))), None);
+        let element = json_get_str_udf().call(vec![col(DOC), lit("tags"), lit(0_i64)]);
+        assert_eq!(exact(&element.eq(lit("red"))), None);
+        let list = name_of(DOC).in_list(vec![lit("gold"), lit(at_head.as_str())], false);
+        assert_eq!(exact(&list), None);
     }
 
     #[test]

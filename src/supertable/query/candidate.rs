@@ -161,7 +161,7 @@ use crate::{
         manifest::{SuperfileEntry, SuperfileUri},
         query::{
             fts::{IndexedSuperfile, PlanLocations, memos_for_plan},
-            json_index::{JsonColumns, json_leaf},
+            json_index::{JsonColumns, exact_json, json_leaf},
             prune::PruneLeaf,
             text_match::{TextMatchCall, TextMatchMode, TextQuery, text_match_call},
             word_distance::word_within_call,
@@ -2104,6 +2104,14 @@ pub(crate) struct ExactContains {
 pub(crate) enum LeafKind {
     /// The term `needle` itself (`text_match`, a `keyword` equality).
     Term,
+    /// The path presence term `needle` of a `json_path` column
+    /// (`json_contains` on a path of keys, see `json_index::exact_json`):
+    /// its rows are proven, apart from those holding the column's unindexed
+    /// marker, which are doubtful.
+    JsonPath,
+    /// The string term `needle` of a `json_path` column (a `json_get_str`
+    /// equality on a path of keys), read as [`Self::JsonPath`] is.
+    JsonValue,
     /// Every term containing `needle` (`ILIKE '%needle%'`).
     Contains,
     /// Every term containing `needle`, as `lower()` spells it
@@ -2115,6 +2123,18 @@ pub(crate) enum LeafKind {
     /// Every term holding a word within an edit distance of a target, `needle` spelling both
     /// (`__word_within(column, target, max_edits)`, see `FuzzyWord`).
     Fuzzy,
+    /// Every string term of a `json_path` column starting with `needle` (a `json_get_str` prefix
+    /// `LIKE` on a path of keys), read as [`Self::JsonPath`] is.
+    JsonPrefix,
+}
+
+impl LeafKind {
+    /// Whether a `NOT` of the leaf's predicate keeps exactly the rows the leaf's do not. A
+    /// `json_get_str` comparison is NULL on a row with no string at its path, and a `NOT` keeps
+    /// no such row, so its leaves are never negated.
+    pub(crate) fn negates(self) -> bool {
+        !matches!(self, LeafKind::JsonValue | LeafKind::JsonPrefix)
+    }
 }
 
 impl ExactContains {
@@ -2790,6 +2810,7 @@ pub(crate) fn exact_filter(
             .or_else(|| exact_flag(filter, flag_id))
             .or_else(|| exact_keyword_equality(filter, resolve))
             .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains))
+            .or_else(|| exact_json(filter, fts_cols, resolve))
             .or_else(|| exact_word_pattern(filter, resolve).map(ExactFilter::Contains))
             .or_else(|| exact_word_within(filter, resolve).map(ExactFilter::Contains)),
     }

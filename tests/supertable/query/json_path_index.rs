@@ -155,7 +155,9 @@ fn document(i: usize) -> Option<String> {
             format!(r#"{{"tier":"gold","deep":{open}"bottom"{close}}}"#)
         }
         11 => format!(r#"{{"user":{{"email":"100%_off@{email}","name":"ünïcode wörd {name}"}}}}"#),
-        12 => format!(r#"{{"tier":"{tier}","tier":"dup"}}"#),
+        12 => format!(
+            r#"{{"tier":"{tier}","tier":"dup","twice":1,"twice":{{"inner":true}},"deep":{{"k":1,"k":{{"z":0}}}}}}"#
+        ),
         13 => format!(
             r#"{{"tags":[],"user":{{}},"n":"{i}","esc":"caf\u00e9 {tier}","note":"due\nalice\tsmith","mark":"{JOINING_FIRST}ab {tier}"}}"#
         ),
@@ -185,6 +187,25 @@ fn predicates() -> Vec<String> {
         "json_contains({c}, 'missing')".to_owned(),
         "json_contains({c}, 'deep', 'd', 'd')".to_owned(),
         "json_contains({c}, 0)".to_owned(),
+        // A key named twice: the function reads the first, so nothing below
+        // the second is found.
+        "json_contains({c}, 'twice')".to_owned(),
+        "json_contains({c}, 'twice', 'inner')".to_owned(),
+        "json_contains({c}, 'deep', 'k', 'z')".to_owned(),
+        "json_contains({c}, 'flag')".to_owned(),
+        "json_contains({c}, 'user', 'name') AND NOT json_contains({c}, 'tags')".to_owned(),
+        "json_contains({c}, 'tier') OR json_contains({c}, 'twice', 'inner')".to_owned(),
+        // A `NOT` of a string comparison keeps no row without a string at
+        // the path, where the comparison is NULL.
+        "json_contains({c}, 'user') AND NOT json_get_str({c}, 'tier') = 'gold'".to_owned(),
+        "json_contains({c}, 'user') AND json_get_str({c}, 'user', 'email') NOT LIKE 'ops@%'"
+            .to_owned(),
+        "json_contains({c}, 'user') AND json_get_str({c}, 'tier') NOT IN ('gold', 'silver')"
+            .to_owned(),
+        "json_get_str({c}, 'user', 'email') LIKE 'ops@%' AND json_get_str({c}, 'tier') = 'gold'"
+            .to_owned(),
+        "json_get_str({c}, 'user', 'name') IN ('carol', 'alice capped') OR json_contains({c}, 'twice')"
+            .to_owned(),
         "json_get_str({c}, 'tier') = 'gold'".to_owned(),
         "json_get_str({c}, arrow_cast('tier', 'LargeUtf8')) = arrow_cast('gold', 'Utf8View')"
             .to_owned(),
@@ -326,6 +347,93 @@ fn every_pushed_down_predicate_returns_the_unindexed_rows() {
     }
     // The fixture is only a test if most predicates match something.
     assert!(nonempty > predicates().len() * 3 / 4, "{nonempty}");
+}
+
+/// How many rows `predicate` keeps on `column`.
+fn count(db: &Connection, predicate: &str, column: &str) -> i64 {
+    let sql = format!(
+        "SELECT count(*) FROM {TABLE} WHERE {}",
+        predicate.replace("{c}", column)
+    );
+    let batches = db.query_sql(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let counts = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count is Int64");
+    counts.value(0)
+}
+
+/// The physical plan of `sql`, as `EXPLAIN` prints it.
+fn physical_plan(db: &Connection, sql: &str) -> String {
+    let batches = db
+        .query_sql(&format!("EXPLAIN {sql}"))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut plan = String::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            let kind = array_value_to_string(batch.column(0), row).expect("plan type");
+            if kind == "physical_plan" {
+                plan.push_str(&array_value_to_string(batch.column(1), row).expect("plan"));
+            }
+        }
+    }
+    plan
+}
+
+#[test]
+fn a_count_of_a_pushed_down_predicate_is_the_unindexed_count() {
+    let (_dir, db) = seeded();
+    for predicate in predicates() {
+        let want = count(&db, &predicate, RAW);
+        for column in [JSON, JSON_POSITIONED] {
+            assert_eq!(
+                count(&db, &predicate, column),
+                want,
+                "{predicate} on {column}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_key_path_needs_no_function_above_the_scan() {
+    let (_dir, db) = seeded();
+    // A path of keys is answered by the index: the function is not run above
+    // the scan.
+    for predicate in [
+        "json_contains({c}, 'user', 'email')",
+        "NOT json_contains({c}, 'tier') AND json_contains({c}, 'user')",
+        "json_get_str({c}, 'tier') = 'gold'",
+        "json_get_str({c}, 'tier') IN ('gold', 'silver')",
+        "json_get_str({c}, 'user', 'email') LIKE 'ops@%'",
+        "json_get_str({c}, 'user', 'email') LIKE 'ops@x.com'",
+    ] {
+        let sql = format!(
+            "SELECT count(*) FROM {TABLE} WHERE {}",
+            predicate.replace("{c}", JSON)
+        );
+        let plan = physical_plan(&db, &sql);
+        assert!(
+            !plan.contains("json_contains") && !plan.contains("json_get_str"),
+            "{predicate}:\n{plan}"
+        );
+    }
+    // An array position is read as any element, a superset, and a `NOT` of
+    // a string comparison keeps no row without the string: the function
+    // still runs above the scan.
+    for predicate in [
+        "json_contains({c}, 'tags', 0)",
+        "json_get_str({c}, 'tags', 0, 'name') = 'zed'",
+        "json_contains({c}, 'user') AND NOT json_get_str({c}, 'tier') = 'gold'",
+    ] {
+        let sql = format!(
+            "SELECT count(*) FROM {TABLE} WHERE {}",
+            predicate.replace("{c}", JSON)
+        );
+        let plan = physical_plan(&db, &sql);
+        assert!(plan.contains("json_"), "{predicate}:\n{plan}");
+    }
 }
 
 #[test]

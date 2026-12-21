@@ -142,7 +142,10 @@ use crate::{
         fts::{
             fuzzy_term::FuzzyTerm,
             fuzzy_word::FuzzyWord,
-            reader::{BoolMode, ContainsRows, MatchWork, POOL_MIN_POSTING_MASS, QueryDict},
+            json_path::UNINDEXED_TERM,
+            reader::{
+                BoolMode, ContainsRows, MatchWork, POOL_MIN_POSTING_MASS, QueryDict, TermPattern,
+            },
             tokenize::{STANDARD_TOKENIZER, Tokenizer, unique_tokens},
             word_pattern::WordPattern,
         },
@@ -1917,8 +1920,10 @@ impl SupertableProvider {
             .filter_map(|(at, filter)| {
                 let inner = negated_inner(filter)?;
                 match self.exact_conjunct(&inner, fts_cols)? {
-                    (tree, true) => Some((at, tree)),
-                    (_, false) => None,
+                    (tree, true) if tree.leaves().iter().all(|leaf| leaf.kind.negates()) => {
+                        Some((at, tree))
+                    }
+                    _ => None,
                 }
             })
             .collect();
@@ -2410,6 +2415,52 @@ impl SupertableProvider {
     /// column's own, `standard` for a `text_match` and `keyword` for an
     /// equality (see [`ExactFilter`]). A leaf is built only on a column the
     /// table indexes; `standard`, the function's analyzer, otherwise.
+    /// The rows of each group of `terms` of a `json_path` column in one superfile, for an exact
+    /// leaf (see [`LeafKind::JsonPath`]): the rows holding any term of the group, those holding
+    /// the column's unindexed marker doubtful and the rest proven. One result per group.
+    #[allow(clippy::too_many_arguments)]
+    async fn json_rows(
+        &self,
+        reader: &SuperfileReader,
+        file_column: &str,
+        column: &str,
+        terms: &[Vec<&str>],
+        memos: &TermMemos,
+        dict: &QueryDict,
+        space: SetSpace,
+    ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
+        // Every group's terms, then the marker, in one read.
+        let mut flat: Vec<&str> = terms.iter().flatten().copied().collect();
+        flat.push(UNINDEXED_TERM);
+        let (mut rows, work) = reader
+            .term_rows(
+                file_column,
+                self.whole_term_analyzer(column),
+                &flat,
+                memos.get(column).map(Arc::as_ref),
+                dict,
+                space,
+                Some(&self.manifest.options.reader_pool),
+            )
+            .await?;
+        let unread = rows.pop().map(|rows| rows.proven).unwrap_or_default();
+        let mut rows = rows.into_iter();
+        let grouped = terms
+            .iter()
+            .map(|group| {
+                let held = rows
+                    .by_ref()
+                    .take(group.len())
+                    .fold(RoaringBitmap::new(), |held, rows| held | rows.proven);
+                ContainsRows {
+                    proven: held - &unread,
+                    doubtful: unread.clone(),
+                }
+            })
+            .collect();
+        Ok((grouped, work))
+    }
+
     fn whole_term_analyzer(&self, column: &str) -> &'static str {
         self.manifest
             .try_fts_tokenizer_for(column)
@@ -2676,6 +2727,63 @@ impl SupertableProvider {
                             Some(pool),
                         )
                         .await
+                }
+                Some(file_column) if matches!(kind, LeafKind::JsonPath | LeafKind::JsonValue) => {
+                    let terms: Vec<Vec<&str>> =
+                        needles.iter().map(|needle| vec![*needle]).collect();
+                    self.json_rows(reader, file_column, column, &terms, memos, &dict, space)
+                        .await
+                }
+                Some(file_column) if kind == LeafKind::JsonPrefix => {
+                    // Each prefix's strings, from the dictionary; past
+                    // [`JSON_PREFIX_MAX_TERMS`] of them, every live row is
+                    // checked against its text instead.
+                    let patterns: Vec<TermPattern<'_>> = needles
+                        .iter()
+                        .map(|needle| TermPattern::Prefix(needle))
+                        .collect();
+                    let expanded = reader
+                        .expand_terms(
+                            file_column,
+                            &patterns,
+                            false,
+                            JSON_PREFIX_MAX_TERMS,
+                            false,
+                            Some(pool),
+                            &dict,
+                        )
+                        .await;
+                    match expanded {
+                        Ok((expansions, expand_work)) => {
+                            work.merge(expand_work);
+                            match expansions.into_iter().collect::<Option<Vec<Vec<String>>>>() {
+                                Some(expansions) => {
+                                    let terms: Vec<Vec<&str>> = expansions
+                                        .iter()
+                                        .map(|terms| terms.iter().map(String::as_str).collect())
+                                        .collect();
+                                    self.json_rows(
+                                        reader,
+                                        file_column,
+                                        column,
+                                        &terms,
+                                        memos,
+                                        &dict,
+                                        space,
+                                    )
+                                    .await
+                                }
+                                None => Ok((
+                                    vec![
+                                        every_live_row_doubtful(reader, tombstones);
+                                        needles.len()
+                                    ],
+                                    MatchWork::default(),
+                                )),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 Some(file_column)
                     if matches!(kind, LeafKind::Contains | LeafKind::LowerContains) =>
@@ -5547,6 +5655,10 @@ fn waves_by_best_key(
     }
     waves
 }
+
+/// Most string terms a `json_path` prefix leaf reads the rows of in one superfile; past them,
+/// the superfile's live rows are checked against their text instead.
+const JSON_PREFIX_MAX_TERMS: usize = 1 << 16;
 
 /// Most live rows a top-k scan's selection may hold for the scan to read their sort column
 /// alone and keep the first rows itself (see [`SupertableProvider::selected_top_k_rows`]):
