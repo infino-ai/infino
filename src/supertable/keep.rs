@@ -81,6 +81,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "options", Holds("SupertableOptions")),
     c("SupertableInner", "manifest", Holds("ManifestSnapshot")),
     c("SupertableInner", "statistics_loading", NotACache),
+    c("SupertableInner", "recalibrations_refused", NotACache),
+    c("SupertableInner", "recalibration_owed", NotACache),
     c("SupertableInner", "writer_slot", NotACache),
     c("SupertableInner", "append_queue", NotACache),
     c("SupertableInner", "compaction_outstanding", NotACache),
@@ -151,6 +153,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "last_pointer_check", NotACache),
     c("SupertableInner", "last_pointer_etag", NotACache),
     c("SupertableInner", "superseded", NotACache),
+    c("SupertableInner", "reclaim_fence", NotACache),
     c(
         "SupertableInner",
         "live_superfiles",
@@ -204,6 +207,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableOptions", "term_head_depth", NotACache),
     c("SupertableOptions", "tier_merge_gate", NotACache),
     c("SupertableOptions", "term_index", NotACache),
+    c("SupertableOptions", "block_scoring_min_rows", NotACache),
     c("SupertableOptions", "superfiles_in_flight", NotACache),
     c("SupertableOptions", "memory_budget_bytes", NotACache),
     c("SupertableOptions", "connection_memory_budget", NotACache),
@@ -242,6 +246,13 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("which files' id sidecars failed their checks"),
     ),
     c("SupertableOptions", "row_group_size", NotACache),
+    c("SupertableOptions", "streams_cell_splits", NotACache),
+    c(
+        "SupertableOptions",
+        "streamed_split_max_open_files",
+        NotACache,
+    ),
+    c("SupertableOptions", "writes_without_flag_index", NotACache),
     c(
         "SupertableOptions",
         "user_centroid_cache",
@@ -329,6 +340,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("ManifestPartLoader", "open_blob_budget", NotACache),
     c("ManifestPartLoader", "term_index", Holds("TermIndex")),
     c("ManifestPartLoader", "tier_chunks", Holds("TierChunks")),
+    // The names of term-index objects reads found gone: what keeps reads working, not data.
+    c("ManifestPartLoader", "term_index_gone", NotACache),
     c("ManifestPartLoader", "legacy", NotACache),
     c("ManifestPartLoader", "statistics", NotACache),
     c("ManifestPartLoader", "keep", NotACache),
@@ -357,6 +370,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "runs",
         Metadata("directory runs of the manifest's statistics"),
     ),
+    c("SummariesSection", "passing_runs", NotACache),
+    c("SummariesSection", "line_asks", NotACache),
     c(
         "GroupCell",
         "decoded",
@@ -364,7 +379,15 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c("GroupCell", "passing", NotACache),
     c("GroupCell", "defect", NotACache),
+    c(
+        "GroupCell",
+        "slices",
+        Metadata("block hashes and layout of a statistics group of the manifest"),
+    ),
     c("GroupCell", "decodes", NotACache),
+    c("GroupCell", "learns", NotACache),
+    c("GroupCell", "slice_reads", NotACache),
+    c("GroupCell", "slice_bytes", NotACache),
     c("GroupCell", "reading", NotACache),
     c("GroupCell", "read_failed", NotACache),
     c("GroupCell", "retry_after", NotACache),
@@ -414,6 +437,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "searchable",
         Metadata("whether each value table of the manifest can be searched"),
     ),
+    c("Group", "_sliced", NotACache),
     c("Group", "_live", NotACache),
     // The term index.
     c("TermIndex", "root", Metadata("the term index's root")),
@@ -430,6 +454,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Bypassed("comes with the disk cache, which is refused"),
     ),
     c("TermIndex", "tier_chunks", Holds("TierChunks")),
+    // The handle's record of term-index objects reads found gone; see `ManifestPartLoader`.
+    c("TermIndex", "gone", NotACache),
     c(
         "TermIndex",
         "runs",
@@ -446,6 +472,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c("TermIndex", "fetch_budget_bytes", NotACache),
     c("TermIndex", "requests_at_once", NotACache),
+    c("TermIndex", "missing", NotACache),
     c(
         "TierChunks",
         "resident",
@@ -480,6 +507,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "preloaded",
         Metadata("which block indexes an open read ahead"),
     ),
+    c(
+        "TierChunks",
+        "prefix_walks",
+        Dropped("prefix walks read by range: terms' entries; emptied"),
+    ),
     // A kept superfile reader.
     c("SuperfileReader", "bytes", NotACache),
     c(
@@ -502,7 +534,8 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "scan_shape",
         Metadata("what a scan reads off the footer, derived from it alone"),
     ),
-    c("SuperfileReader", "heap_counted", NotACache),
+    c("SuperfileReader", "footer_counted", NotACache),
+    c("SuperfileReader", "footer_counted_indexed", NotACache),
     c("SuperfileReader", "scan_footer_heap_counted", NotACache),
     c(
         "SuperfileReader",
@@ -512,6 +545,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SuperfileReader", "schema", NotACache),
     c("SuperfileReader", "id_column", NotACache),
     c("SuperfileReader", "n_docs", NotACache),
+    c("SuperfileReader", "packed_without_vectors", NotACache),
     c("SuperfileReader", "fts", Holds("FtsReader")),
     c(
         "SuperfileReader",

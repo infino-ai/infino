@@ -40,9 +40,7 @@ use tokio::sync::Notify;
 use tracing::debug;
 
 use crate::{
-    memory::{
-        give_back_freed_memory, process_limit, recent_anon_rss_bytes, recent_anon_rss_reading,
-    },
+    memory::{hand_back_freed, process_limit, recent_anon_rss_bytes, recent_anon_rss_reading},
     runtime_metrics::rss::total_memory_bytes,
     superfile::SuperfileReader,
     supertable::{
@@ -100,8 +98,8 @@ const FREE_QUEUE_BATCHES: usize = 2;
 /// Batches freed in that time share the call.
 const GIVE_BACK_AFTER: Duration = Duration::from_millis(100);
 
-/// The least time between two calls of `give_back`, as long as mimalloc itself keeps freed pages: a
-/// purge takes pages that running queries would use again.
+/// The least time between two calls of `give_back`: each takes pages that running queries would use
+/// again, and on glibc holds up their allocations.
 const GIVE_BACK_EVERY: Duration = Duration::from_secs(1);
 
 /// The freeing thread's name, as a stack dump shows it.
@@ -150,7 +148,11 @@ impl FreeQueue {
 }
 
 /// The process's freeing thread.
-static FREE: FreeQueue = FreeQueue::new(|| give_back_if_short(&PROCESS, give_back_freed_memory));
+static FREE: FreeQueue = FreeQueue::new(|| {
+    give_back_if_short(&PROCESS, || {
+        hand_back_freed();
+    })
+});
 
 /// Free each batch as it comes, and call `give_back` `after` that, once for all the batches freed
 /// by then, and no sooner than [`GIVE_BACK_EVERY`] after the last call. Runs for as
@@ -873,8 +875,9 @@ impl HeapBudget {
     }
 
     /// [`Self::release_over_budget`] for a scan that just opened a file while its earlier files
-    /// leave use as their streams end. It walks only once [`MID_STATEMENT_STEP_DIVISOR`] of the
-    /// budget more is counted since the last walk.
+    /// leave use as their streams end, or a download that just landed and counted its file. It
+    /// walks only once [`MID_STATEMENT_STEP_DIVISOR`] of the budget more is counted since the last
+    /// walk.
     pub(crate) fn release_over_budget_if_due(&self) {
         let Some(budget) = self.budget() else { return };
         if self.sql_bytes() < self.next_walk.load(Ordering::Acquire) {
@@ -1131,6 +1134,16 @@ impl DiskCacheStore {
             .heap
             .get_or_init(|| self.heap_budget().reserve(0))
             .add(bytes);
+    }
+
+    /// Count `reader`'s footer as it stands now, with or without its page index, if it grew since
+    /// its last count: a scan that loads the page index after counts what that adds.
+    pub(crate) fn count_footer(&self, uri: &SuperfileUri, reader: &Arc<SuperfileReader>) {
+        let indexed = reader.loaded_parquet_metadata_with_page_index().is_some();
+        let grown = reader.footer_charge(reader.footer_heap_bytes(), indexed);
+        if grown > 0 {
+            self.charge_heap(uri, reader, grown);
+        }
     }
 }
 

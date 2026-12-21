@@ -5,6 +5,7 @@
 //! across the submodules below; this file only wires them together and
 //! re-exports the surface callers reach as `fts::reader::*`.
 
+mod block_norms;
 mod bounds;
 mod core;
 mod count;
@@ -32,6 +33,7 @@ pub(crate) mod work_counts;
 
 pub use core::*;
 
+pub(crate) use block_norms::{PostingsAt, TermsJoin};
 #[cfg(test)]
 pub(crate) use count::TermIndexFact;
 #[cfg(any(test, feature = "test-helpers"))]

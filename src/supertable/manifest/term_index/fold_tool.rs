@@ -194,7 +194,11 @@ fn fold_timing() {
     let dropped = ordinals.iter().filter(|o| o.is_none()).count();
     let new_superfiles: Vec<_> = manifest.superfiles.iter().map(|e| e.superfile_id).collect();
     let policy = BuildPolicy {
-        scoring_by_ordinal: Arc::new(scoring_by_ordinal(&manifest, &new_superfiles)),
+        scoring_by_ordinal: Arc::new(scoring_by_ordinal(
+            &manifest,
+            manifest.get_all_superfiles(),
+            &new_superfiles,
+        )),
         merge_ranges: n_ranges,
         scratch_root: Some(scratch.join(OUT_DIR)),
         ..manifest.options.term_index_build_policy()

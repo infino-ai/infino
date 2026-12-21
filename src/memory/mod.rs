@@ -134,14 +134,18 @@ mod statement;
 pub(crate) mod stop;
 
 pub(crate) use datafusion_pool::{SqlSpill, budgeted_session_context};
-pub(crate) use kept::{KeptMemory, kept_covers, register_kept, release_kept};
+pub(crate) use kept::{KeptMemory, kept_covers, register_kept, release_could_cover, release_kept};
+#[cfg(test)]
+pub(crate) use resident::HandBack;
 pub(crate) use resident::{
-    give_back_freed_memory, hand_back_freed, over_process_limit, process_limit,
-    process_limit_exceeded, process_over_limit, process_over_limit_after_hand_back,
-    recent_anon_rss_bytes, recent_anon_rss_reading, stopped_lately, tolerance,
+    LONGEST_REST, ROOM_WAIT, hand_back_freed, hand_back_freed_everywhere, handed_back_since,
+    over_process_limit, over_process_limit_while_draining, process_limit, process_limit_exceeded,
+    process_over_limit, process_over_limit_after_hand_back, recent_anon_rss_bytes,
+    recent_anon_rss_reading, stopped_lately, tolerance,
 };
 pub(crate) use statement::{
     StatementMemory, a_running_statement_accounts_for, collect_unless_stopped, metered,
+    stopped_statements_hold,
 };
 
 test_visible! {
@@ -611,6 +615,12 @@ impl ConnectionMemoryBudget {
     /// Bytes currently reserved.
     pub(crate) fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// `percent` of the limit, in bytes: the most a holder kept to that share
+    /// could reserve with nothing else held. `None` for a measure-only budget.
+    pub(crate) fn share_of_limit(&self, percent: usize) -> Option<usize> {
+        self.limit.map(|limit| limit.saturating_mul(percent) / 100)
     }
 
     /// Bytes still free under the ceiling, or `None` for a measure-only budget.
