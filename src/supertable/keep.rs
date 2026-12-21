@@ -160,6 +160,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("the manifest's superfiles, as a set"),
     ),
     c("SupertableInner", "pointer_vanished", NotACache),
+    c("SupertableInner", "commit_contention", NotACache),
     c("SupertableInner", "unowned_hits_warned", NotACache),
     c("SupertableInner", "unfinished_wals", NotACache),
     c(

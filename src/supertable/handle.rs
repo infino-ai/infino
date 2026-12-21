@@ -93,7 +93,7 @@ use crate::{
             recovery::{RecoveryError, RecoveryReport, scan_and_recover, settle_scope_fenced_off},
             unfinished::UnfinishedWals,
         },
-        writer::{AppendQueue, WriterSlot, builder_options_of},
+        writer::{AppendQueue, CommitContention, WriterSlot, builder_options_of},
     },
     utils::trace::{CloseOut, TableRole, record},
 };
@@ -546,6 +546,8 @@ pub(super) struct SupertableInner {
     /// and purged elsewhere. Latched: the handle can only be discarded, and
     /// `Connection::open_table` checks this before serving it from cache.
     pub(super) pointer_vanished: OnceLock<()>,
+    /// Whether this handle's commits lost a race recently; see [`CommitContention`].
+    pub(super) commit_contention: CommitContention,
     /// Set the first time a vector search through this handle leaves out
     /// hits whose `_id` no user superfile owns. A table that holds such
     /// rows reaches them on many searches, so the warning is said once per
@@ -2864,6 +2866,7 @@ async fn build_handle(
         reclaim_fence: Arc::default(),
         live_superfiles: Mutex::default(),
         pointer_vanished: OnceLock::new(),
+        commit_contention: CommitContention::default(),
         unowned_hits_warned: OnceLock::new(),
         unfinished_wals: UnfinishedWals::default(),
         hidden_deleted_cache: Mutex::new(None),
