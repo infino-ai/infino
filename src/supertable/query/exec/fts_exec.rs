@@ -507,7 +507,10 @@ impl ExecutionPlan for Bm25Exec {
             // best rows as the search reaches them.
             let mut matched = reader.match_scope(&column, text, *mode, scope).await?;
             if let Some(walked) = plans.walk_for(reader.manifest(), &matched) {
-                let scope = reader.rank_scope(&filters, &walked).await?;
+                let superfiles = reader
+                    .superfiles_a_where_may_match(&filters, &walked)
+                    .await?;
+                let scope = reader.rank_scope_over(superfiles, &walked).await?;
                 let widened = call
                     .rows(Some(&scope), true, fill_ceiling(&reader, k))
                     .await?;

@@ -4654,8 +4654,11 @@ impl TermIndex {
         if let Some(ResidentSlice::Whole(bytes)) = &resident {
             return runs_in(bytes.clone(), keys, wanted, self.lookup_pool.as_deref()).await;
         }
-        if let Some(found) = self.walked_runs(hash, keys, wanted) {
-            return Ok(found);
+        if let Some(found) = self.walked_runs(hash, keys, &wanted) {
+            return Ok(found
+                .into_iter()
+                .filter_map(|(i, run)| Some((i, run?)))
+                .collect());
         }
         let small = self.is_small(span.len);
         if let Some(index_end) = span.index_end
