@@ -42,3 +42,9 @@ filter = '''
   | test(=commit::vector_geometry::a_vector_commit_splits_by_its_bytes_capped_by_the_pool)
 '''
 priority = 50
+
+# A stack overflow is deterministic for a given build, so a retry would only
+# repeat the abort.
+[[profile.default.overrides]]
+filter = 'binary(sync_calls_on_a_worker_stack)'
+retries = 0

@@ -289,9 +289,11 @@ test-remote:
 
 # Tracing lane. `detailed-tracing` is off in the default gates, which only
 # compile it, so the spans a search exports and the span on a whole-object
-# storage read are tested here.
+# storage read are tested here. Its wrappers deepen every call's stack, so
+# the sync calls are checked against the stack budget here as well.
 test-tracing:
 	cargo test --features test-helpers,graph-index,metering,detailed-tracing --test search_spans
+	cargo test --features test-helpers,graph-index,metering,detailed-tracing --test sync_calls_on_a_worker_stack
 	cargo test --features test-helpers,graph-index,metering,detailed-tracing --lib storage::local_fs::tests::get_span::
 
 # Feature-off lane. The shipped library has no `graph-index`, and every

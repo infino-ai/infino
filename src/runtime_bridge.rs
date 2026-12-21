@@ -92,14 +92,18 @@ const COLLECT_WAKE_HOLD: Duration = Duration::from_millis(2);
 /// How long the waking thread gives a round's tasks to run before it counts who has collected.
 const COLLECT_ROUND_GAP: Duration = Duration::from_millis(6);
 
-/// Raised to ask every query worker for one forced collect of its own heap.
-static COLLECT_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// One runtime's asks for a forced collect of its workers' heaps, and the count of answers.
+pub(crate) struct CollectAsks {
+    /// Raised to ask every worker for one forced collect of its own heap.
+    epoch: AtomicU64,
+    /// The workers that collected since the epoch was last raised.
+    collected: AtomicUsize,
+    /// Set while an ask's wake rounds run.
+    waking: AtomicBool,
+}
 
-/// The query workers that collected since the epoch was last raised.
-static COLLECTED: AtomicUsize = AtomicUsize::new(0);
-
-/// Set while an ask's wake rounds run.
-static WAKING: AtomicBool = AtomicBool::new(false);
+/// The asks to the shared query runtime's workers.
+static QUERY_WORKER_ASKS: CollectAsks = CollectAsks::new();
 
 /// Longest a test waits for an ask's wake rounds to end: far longer than all of them take.
 #[cfg(all(test, not(miri), feature = "mimalloc"))]
@@ -119,11 +123,7 @@ pub(crate) fn asking_for_collects_alone() -> MutexGuard<'static, ()> {
 /// taken as covered by one under way.
 #[cfg(all(test, not(miri), feature = "mimalloc"))]
 pub(crate) fn collects_asked() -> u64 {
-    let deadline = Instant::now() + ROUNDS_END_WITHIN;
-    while WAKING.load(Ordering::Acquire) && Instant::now() < deadline {
-        thread::sleep(COLLECT_WAKE_HOLD);
-    }
-    COLLECT_EPOCH.load(Ordering::Acquire)
+    QUERY_WORKER_ASKS.asked()
 }
 
 /// Drive `fut` to completion from a sync context. Uses the ambient
@@ -448,7 +448,10 @@ where
 static SHARED_IO_RUNTIME: OnceLock<Arc<runtime::Runtime>> = OnceLock::new();
 
 pub(crate) fn shared_io_runtime() -> Arc<runtime::Runtime> {
-    Arc::clone(SHARED_IO_RUNTIME.get_or_init(|| build_query_runtime("infino-io", true)))
+    Arc::clone(
+        SHARED_IO_RUNTIME
+            .get_or_init(|| build_query_runtime("infino-io", Some(&QUERY_WORKER_ASKS))),
+    )
 }
 
 /// Shared multi-thread runtime for driving the sync query API's async I/O.
@@ -459,9 +462,12 @@ pub(crate) fn shared_io_runtime() -> Arc<runtime::Runtime> {
 /// the CPU count so a cold query's per-superfile fan-out overlaps instead
 /// of serializing.
 ///
-/// `collects_when_asked` gives its workers the hooks [`collect_on_query_workers`] counts on: only
-/// the shared runtime's, so the count is of its workers alone.
-fn build_query_runtime(thread_name: &str, collects_when_asked: bool) -> Arc<runtime::Runtime> {
+/// `asks` gives its workers the hooks that answer them: each runtime its own, so a count is of
+/// its workers alone.
+fn build_query_runtime(
+    thread_name: &str,
+    asks: Option<&'static CollectAsks>,
+) -> Arc<runtime::Runtime> {
     let workers = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(FALLBACK_QUERY_RUNTIME_WORKERS);
@@ -472,10 +478,10 @@ fn build_query_runtime(thread_name: &str, collects_when_asked: bool) -> Arc<runt
         .thread_keep_alive(IDLE_THREAD_KEEP_ALIVE)
         .enable_all()
         .thread_name(thread_name);
-    if collects_when_asked {
+    if let Some(asks) = asks {
         builder
-            .on_thread_park(collect_if_asked)
-            .on_thread_unpark(collect_if_asked);
+            .on_thread_park(|| asks.collect_if_asked())
+            .on_thread_unpark(|| asks.collect_if_asked());
     }
     Arc::new(builder.build().expect(
         "invariant: tokio Runtime build only fails on \
@@ -522,57 +528,81 @@ pub(crate) fn held_pool() -> (ThreadPool, mpsc::Sender<()>) {
 /// the previous ask in between counts twice and the rounds can end one worker early: that worker
 /// collects when it next parks.
 pub(crate) fn collect_on_query_workers() {
-    if !HANDS_BACK_PER_THREAD {
-        return;
+    if let Some(runtime) = SHARED_IO_RUNTIME.get() {
+        QUERY_WORKER_ASKS.ask(runtime);
     }
-    let Some(runtime) = SHARED_IO_RUNTIME.get().cloned() else {
-        return;
-    };
-    if WAKING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    COLLECTED.store(0, Ordering::Release);
-    COLLECT_EPOCH.fetch_add(1, Ordering::AcqRel);
-    let workers = runtime.metrics().num_workers();
-    let waker = Arc::clone(&runtime);
-    drop(runtime.spawn_blocking(move || {
-        let mut reached = COLLECTED.load(Ordering::Acquire);
-        for _ in 0..COLLECT_WAKE_ROUNDS {
-            if reached >= workers {
-                break;
-            }
-            for _ in 0..workers {
-                drop(waker.spawn(async {
-                    collect_if_asked();
-                    thread::sleep(COLLECT_WAKE_HOLD);
-                }));
-            }
-            thread::sleep(COLLECT_ROUND_GAP);
-            let now = COLLECTED.load(Ordering::Acquire);
-            if now == reached {
-                break;
-            }
-            reached = now;
-        }
-        if reached < workers {
-            debug!(
-                reached,
-                workers, "a forced collect did not reach every query worker"
-            );
-        }
-        WAKING.store(false, Ordering::Release);
-    }));
 }
 
-/// One forced collect of this worker's heap if [`collect_on_query_workers`] asked since its last.
-fn collect_if_asked() {
-    thread_local!(static SEEN: Cell<u64> = const { Cell::new(0) });
-    let epoch = COLLECT_EPOCH.load(Ordering::Acquire);
-    if SEEN.replace(epoch) == epoch {
-        return;
+impl CollectAsks {
+    const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            collected: AtomicUsize::new(0),
+            waking: AtomicBool::new(false),
+        }
     }
-    collect_this_thread();
-    COLLECTED.fetch_add(1, Ordering::AcqRel);
+
+    /// Ask every worker of `runtime`, whose hooks answer these asks, for one forced collect: see
+    /// [`collect_on_query_workers`].
+    fn ask(&'static self, runtime: &Arc<runtime::Runtime>) {
+        if !HANDS_BACK_PER_THREAD || self.waking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.collected.store(0, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let workers = runtime.metrics().num_workers();
+        let waker = Arc::clone(runtime);
+        drop(runtime.spawn_blocking(move || {
+            let mut reached = self.collected.load(Ordering::Acquire);
+            for _ in 0..COLLECT_WAKE_ROUNDS {
+                if reached >= workers {
+                    break;
+                }
+                for _ in 0..workers {
+                    drop(waker.spawn(async move {
+                        self.collect_if_asked();
+                        thread::sleep(COLLECT_WAKE_HOLD);
+                    }));
+                }
+                thread::sleep(COLLECT_ROUND_GAP);
+                let now = self.collected.load(Ordering::Acquire);
+                if now == reached {
+                    break;
+                }
+                reached = now;
+            }
+            if reached < workers {
+                debug!(
+                    reached,
+                    workers, "a forced collect did not reach every query worker"
+                );
+            }
+            self.waking.store(false, Ordering::Release);
+        }));
+    }
+
+    /// One forced collect of this worker's heap if asked since its last. A worker thread serves
+    /// one runtime, so one epoch per thread is enough.
+    fn collect_if_asked(&self) {
+        thread_local!(static SEEN: Cell<u64> = const { Cell::new(0) });
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if SEEN.replace(epoch) == epoch {
+            return;
+        }
+        collect_this_thread();
+        self.collected.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The asks raised so far, read once no ask's rounds run, so the next ask is not taken as
+    /// covered by one under way.
+    #[cfg(all(test, not(miri), feature = "mimalloc"))]
+    fn asked(&self) -> u64 {
+        let deadline = Instant::now() + ROUNDS_END_WITHIN;
+        while self.waking.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(COLLECT_WAKE_HOLD);
+        }
+        self.epoch.load(Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]
@@ -606,30 +636,34 @@ mod tests {
     const SHRINKS_WITHIN: Duration = Duration::from_secs(5);
 
     /// An ask for a forced collect reaches every query worker, the parked ones too, and its rounds
-    /// end. The workers are parked before it asks, so only the ask can wake them, and tests that
-    /// ask take turns, so every collect counted is this ask's.
+    /// end. The runtime is the test's own, built as the shared one is, so no other test's task can
+    /// hold one of its workers in a long poll, and its workers are parked before it asks, so only
+    /// the ask can wake them.
     #[cfg(all(not(miri), feature = "mimalloc"))]
     #[test]
     fn a_forced_collect_reaches_every_query_worker() {
-        let _asking = asking_for_collects_alone();
-        let runtime = shared_io_runtime();
+        static ASKS: CollectAsks = CollectAsks::new();
+        let runtime = build_query_runtime("collect-test", Some(&ASKS));
         let workers = runtime.metrics().num_workers();
         runtime.block_on(async {});
-        let asked = collects_asked();
+        let asked = ASKS.asked();
         thread::sleep(BESIDE_WAITS / 50);
-        collect_on_query_workers();
-        assert!(collects_asked() > asked, "the ask was raised");
-        assert!(!WAKING.load(Ordering::Acquire), "the wake rounds ended");
+        ASKS.ask(&runtime);
+        assert!(ASKS.asked() > asked, "the ask was raised");
+        assert!(
+            !ASKS.waking.load(Ordering::Acquire),
+            "the wake rounds ended"
+        );
         let deadline = Instant::now() + BESIDE_WAITS;
         // The rounds end once one reaches no new worker; a worker busy meanwhile collects when it
         // next parks, and the last round's tasks still wake the parked ones.
-        while COLLECTED.load(Ordering::Acquire) < workers && Instant::now() < deadline {
+        while ASKS.collected.load(Ordering::Acquire) < workers && Instant::now() < deadline {
             thread::sleep(COLLECT_WAKE_HOLD);
         }
         assert!(
-            COLLECTED.load(Ordering::Acquire) >= workers,
+            ASKS.collected.load(Ordering::Acquire) >= workers,
             "{} of {workers} workers collected",
-            COLLECTED.load(Ordering::Acquire)
+            ASKS.collected.load(Ordering::Acquire)
         );
     }
 
@@ -670,7 +704,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_burst_of_blocking_work_leaves_few_threads_behind() {
-        let runtime = build_query_runtime(BURST_THREAD_NAME, false);
+        let runtime = build_query_runtime(BURST_THREAD_NAME, None);
         // Each task holds its thread until released, so the burst needs a thread per task. The
         // release is a flag, not a barrier, so a burst that falls short fails instead of hanging.
         let (running, released) = (
@@ -811,7 +845,7 @@ mod tests {
     /// to make the nested `block_on` legal.
     #[test]
     fn bridge_on_runtime_drives_on_the_passed_runtime() {
-        let owned = build_query_runtime("bridge-test", false);
+        let owned = build_query_runtime("bridge-test", None);
         let owned_id = format!("{:?}", owned.handle().id());
 
         // No ambient runtime: drives on the passed runtime.
@@ -824,7 +858,7 @@ mod tests {
         // Ambient multi-thread runtime present: the drive must STILL land on
         // the passed runtime — under the old ambient-preferring behavior this
         // assertion fails with the ambient's id.
-        let ambient = build_query_runtime("bridge-test-ambient", false);
+        let ambient = build_query_runtime("bridge-test-ambient", None);
         let owned_for_task = Arc::clone(&owned);
         let seen = ambient.block_on(async move {
             tokio::spawn(async move {
