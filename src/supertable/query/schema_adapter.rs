@@ -16,9 +16,12 @@
 //!
 //! [`FileSchemaMap`]: crate::supertable::schema::map::FileSchemaMap
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{Field, SchemaRef};
 use datafusion::{
     common::{
         Result, ScalarValue,
@@ -67,28 +70,29 @@ impl TableExprAdapterFactory {
 }
 
 impl TableNames {
-    /// The file column of `physical` holding the table column `name`, by
-    /// name and type, as [`FileSchemaMap`] resolves it: the id column, else
-    /// the first table column so named, held by the first file column with
-    /// its field id (a column written before ids by its legacy name).
-    /// `None` when the table has no such column or the file predates it.
-    ///
-    /// One column at a time: an adapter rewrites the few columns an
-    /// expression reads, and resolving every column of a wide table for
-    /// each file a statement opens cost more than planning the statement.
+    /// The id of the table column `name`, as [`FileSchemaMap`] resolves it:
+    /// the id column, else the table column so named. `None` when the table
+    /// has no such column.
     ///
     /// [`FileSchemaMap`]: crate::supertable::schema::map::FileSchemaMap
-    fn stored<'a>(&self, physical: &'a SchemaRef, name: &str) -> Option<(&'a str, &'a DataType)> {
-        let id = if name == self.id_column {
-            FieldId::ID_COLUMN
+    fn id_of(&self, name: &str) -> Option<FieldId> {
+        if name == self.id_column {
+            Some(FieldId::ID_COLUMN)
         } else {
-            self.table.fields().iter().find(|f| f.name == name)?.id
-        };
-        physical
-            .fields()
-            .iter()
-            .find(|f| field_id_of(f).or_else(|| self.legacy.resolve(f.name())) == Some(id))
-            .map(|f| (f.name().as_str(), f.data_type()))
+            self.table.id_of(name)
+        }
+    }
+
+    /// Where each field id first sits in `physical`: a field's stamped id, or
+    /// for a file written before ids the id its creation name resolves to.
+    fn locate(&self, physical: &SchemaRef) -> HashMap<FieldId, usize> {
+        let mut at = HashMap::with_capacity(physical.fields().len());
+        for (index, field) in physical.fields().iter().enumerate() {
+            if let Some(id) = field_id_of(field).or_else(|| self.legacy.resolve(field.name())) {
+                at.entry(id).or_insert(index);
+            }
+        }
+        at
     }
 }
 
@@ -102,6 +106,7 @@ impl PhysicalExprAdapterFactory for TableExprAdapterFactory {
             logical: logical_file_schema,
             physical: physical_file_schema,
             names: Arc::clone(&self.names),
+            located: OnceLock::new(),
         }))
     }
 }
@@ -113,6 +118,10 @@ struct TableExprAdapter {
     logical: SchemaRef,
     physical: SchemaRef,
     names: Arc<TableNames>,
+    /// Where each field id sits in `physical`, built when the first column
+    /// is looked up. A statement over a wide table reads many columns of
+    /// every file, so each lookup is one hash probe, not a scan of the file.
+    located: OnceLock<HashMap<FieldId, usize>>,
 }
 
 impl PhysicalExprAdapter for TableExprAdapter {
@@ -128,17 +137,42 @@ impl PhysicalExprAdapter for TableExprAdapter {
 }
 
 impl TableExprAdapter {
+    /// The file column holding the table column `name`, and where it sits:
+    /// the one [`FileSchemaMap`] resolves it to. `None` when the table has no
+    /// such column or the file predates it.
+    ///
+    /// [`FileSchemaMap`]: crate::supertable::schema::map::FileSchemaMap
+    fn stored(&self, name: &str) -> Option<(usize, &Field)> {
+        let id = self.names.id_of(name)?;
+        let located = self
+            .located
+            .get_or_init(|| self.names.locate(&self.physical));
+        let at = *located.get(&id)?;
+        Some((at, self.physical.field(at)))
+    }
+
+    /// The plan's field for `column`: the one at the column's index when its
+    /// name matches, as it does for every column the plan built, else by name.
+    fn logical_field(&self, column: &Column) -> Option<&Field> {
+        match self.logical.fields().get(column.index()) {
+            Some(field) if field.name() == column.name() => Some(field),
+            _ => self
+                .logical
+                .column_with_name(column.name())
+                .map(|(_, field)| field),
+        }
+    }
+
     fn rewrite_column(
         &self,
         expr: Arc<dyn PhysicalExpr>,
         column: &Column,
     ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
         // A column the plan does not know is not the table's to resolve.
-        let Some((_, logical_field)) = self.logical.column_with_name(column.name()) else {
+        let Some(logical_field) = self.logical_field(column) else {
             return Ok(Transformed::no(expr));
         };
-        let Some((stored_name, stored_type)) = self.names.stored(&self.physical, column.name())
-        else {
+        let Some((at, stored)) = self.stored(column.name()) else {
             if !logical_field.is_nullable() {
                 return Err(DataFusionError::Execution(format!(
                     "column `{}` is not nullable but the file does not hold it",
@@ -151,8 +185,8 @@ impl TableExprAdapter {
                 Some(FieldMetadata::from(logical_field)),
             ))));
         };
-        let resolved = Column::new_with_schema(stored_name, self.physical.as_ref())?;
-        if stored_type == logical_field.data_type() {
+        let resolved = Column::new(stored.name(), at);
+        if stored.data_type() == logical_field.data_type() {
             if resolved.index() == column.index() && resolved.name() == column.name() {
                 return Ok(Transformed::no(expr));
             }
@@ -171,7 +205,9 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     use super::*;
-    use crate::supertable::schema::{FieldId, with_field_id};
+    use crate::supertable::schema::{
+        FieldId, PhysicalKind, PhysicalSchema, map::FileSchemaMap, with_field_id,
+    };
 
     fn table() -> Arc<TableSchema> {
         Arc::new(TableSchema::from_user_schema(&Schema::new(vec![
@@ -236,6 +272,28 @@ mod tests {
         assert!(adapter.rewrite(Arc::new(Column::new("_id", 0))).is_err());
     }
 
+    /// A column whose index points at another field of the plan is found by
+    /// name, and resolves as it does at its own index.
+    #[test]
+    fn a_column_resolves_the_same_whatever_its_index() {
+        let physical: SchemaRef = Arc::new(Schema::new(vec![
+            stamped("_id", 0, DataType::Decimal128(38, 0)),
+            stamped("points", 2, DataType::Int64),
+        ]));
+        let adapter = factory().create(logical(), physical).expect("adapter");
+        for index in [2, 0, 9] {
+            let score = adapter
+                .rewrite(Arc::new(Column::new("score", index)))
+                .expect("rewrite");
+            let score = score.downcast_ref::<Column>().expect("column");
+            assert_eq!(
+                (score.name(), score.index()),
+                ("points", 1),
+                "index {index}"
+            );
+        }
+    }
+
     #[test]
     fn a_column_in_another_type_is_cast_with_the_engine_kernel() {
         let physical: SchemaRef = Arc::new(Schema::new(vec![
@@ -253,5 +311,61 @@ mod tests {
             cast.cast_options().safe,
             "a value that does not fit is null, not an error"
         );
+    }
+
+    /// A table column is found in a file where [`FileSchemaMap`] finds it,
+    /// for every shape of file the adapter meets: ids stamped, written before
+    /// ids, renamed, missing a column, a column in another type, and two file
+    /// columns holding one id (the first wins).
+    #[test]
+    fn a_column_is_found_where_the_file_schema_map_finds_it() {
+        let id = || stamped("_id", 0, DataType::Decimal128(38, 0));
+        let files: [Vec<Field>; 6] = [
+            vec![
+                id(),
+                stamped("title", 1, DataType::LargeUtf8),
+                stamped("score", 2, DataType::Int64),
+            ],
+            vec![
+                Field::new("_id", DataType::Decimal128(38, 0), true),
+                Field::new("title", DataType::LargeUtf8, true),
+                Field::new("score", DataType::Int64, true),
+            ],
+            vec![id(), stamped("points", 2, DataType::Int64)],
+            vec![id()],
+            vec![id(), stamped("score", 2, DataType::Int32)],
+            vec![
+                id(),
+                stamped("score", 2, DataType::Int64),
+                stamped("again", 2, DataType::Int64),
+            ],
+        ];
+        let table = table();
+        let legacy = LegacyNames::new(Arc::clone(&table), "_id");
+        for fields in files {
+            let physical: SchemaRef = Arc::new(Schema::new(fields));
+            let map = FileSchemaMap::new(
+                &table,
+                "_id",
+                &PhysicalSchema::of_stored_schema(&physical).resolved(&legacy),
+            );
+            let adapter = TableExprAdapter {
+                logical: logical(),
+                physical: Arc::clone(&physical),
+                names: Arc::clone(&factory().names),
+                located: OnceLock::new(),
+            };
+            for name in ["_id", "title", "score", "nothing"] {
+                let expected = map
+                    .resolve(name)
+                    .and_then(|resolution| resolution.physical.as_ref())
+                    .filter(|column| column.kind == PhysicalKind::Stored)
+                    .map(|column| (column.name.clone(), column.data_type.clone()));
+                let found = adapter
+                    .stored(name)
+                    .map(|(_, field)| (field.name().clone(), field.data_type().clone()));
+                assert_eq!(found, expected, "`{name}` in {physical:?}");
+            }
+        }
     }
 }
