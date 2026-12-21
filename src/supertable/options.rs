@@ -1752,6 +1752,16 @@ impl SupertableOptions {
         self
     }
 
+    /// Store typed JSON paths for `columns` (each a name and the most paths
+    /// a superfile types) in the schema the table is created with, which
+    /// the table's first manifest records as its schema document.
+    pub(crate) fn with_json_paths(mut self, columns: &[(String, usize)]) -> Self {
+        if !columns.is_empty() {
+            self.table_schema = Arc::new((*self.table_schema).clone().with_json_paths(columns));
+        }
+        self
+    }
+
     /// Range-index `columns` in the schema the table is created with, which
     /// the table's first manifest records as its schema document.
     pub(crate) fn with_range_indexes(mut self, columns: &[String]) -> Self {
@@ -1807,7 +1817,8 @@ pub(crate) fn builder_options_for(
     .with_vector_layout(options.vector_layout)
     .with_schema_id(schema.schema_id())
     .with_field_ids_outside_schema(outside_schema)
-    .with_range_columns(schema.range_columns());
+    .with_range_columns(schema.range_columns())
+    .with_json_paths(schema.json_paths_columns());
     // A table with a disk cache keeps its build's temporary files beside it.
     let builder = match &options.disk_cache {
         Some(_) => builder.with_scratch(options.scratch_dir()),

@@ -324,7 +324,6 @@ pub(crate) fn encode_path(steps: &[PathStep<'_>]) -> String {
 
 /// The steps of an encoded path, a key as `Some` and an array step as
 /// `None`; `None` for text [`encode_path`] does not write.
-#[cfg(any(test, feature = "test-helpers"))]
 pub fn decode_path(path: &str) -> Option<Vec<Option<String>>> {
     let mut steps = Vec::new();
     let mut chars = path.chars();

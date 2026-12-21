@@ -64,7 +64,7 @@ use tempfile::NamedTempFile;
 use crate::{
     config::scratch_root,
     runtime_metrics::ingest::offset_window,
-    superfile::{LazyByteSource, LazyByteSourceError, format::kv},
+    superfile::{LazyByteSource, LazyByteSourceError, format::kv, json_paths::PathsRegion},
     utils::names::positions_by_name,
 };
 
@@ -137,6 +137,10 @@ pub struct ParquetLayout {
     pub ids_length: u64,
     pub range_offset: u64,
     pub range_length: u64,
+    /// Absolute byte offset of the typed JSON paths region (0 if absent).
+    pub paths_offset: u64,
+    /// Byte length of the typed JSON paths region (0 if absent).
+    pub paths_length: u64,
 }
 
 /// The range index region a splice writes after the id sidecar: its bytes
@@ -219,6 +223,15 @@ pub struct EncodedBody {
 }
 
 impl EncodedBody {
+    /// The rows of each of the body's row groups, in file order.
+    pub(crate) fn row_group_rows(&self) -> Vec<usize> {
+        self.metadata
+            .row_groups()
+            .iter()
+            .map(|rg| rg.num_rows() as usize)
+            .collect()
+    }
+
     /// The body's row groups to read back, before the splice: a fresh
     /// handle on the scratch file, which holds every column chunk at the
     /// offset the metadata records, and that metadata.
@@ -1600,6 +1613,7 @@ pub fn splice_index_blobs(
         Cursor::new(ids_blob),
         ids_blob.len() as u64,
         RangeStream::none(),
+        PathsRegion::none(),
         extra_kv,
         &mut bytes,
     )?;
@@ -1627,6 +1641,7 @@ pub(crate) fn splice_index_streams_to<W, F, V, I, R>(
     ids_blob: I,
     ids_length: u64,
     range: RangeStream<R>,
+    paths: PathsRegion,
     extra_kv: &[(String, String)],
     output: W,
 ) -> Result<ParquetLayout, FooterError>
@@ -1653,6 +1668,7 @@ where
         ids_blob,
         ids_length,
         range,
+        paths,
         extra_kv,
         output,
     )
@@ -1681,6 +1697,7 @@ pub(crate) fn splice_carried_body_to<W, B, F, V, I, R>(
     mut ids_blob: I,
     ids_length: u64,
     mut range: RangeStream<R>,
+    mut paths: PathsRegion,
     extra_kv: &[(String, String)],
     mut output: W,
 ) -> Result<ParquetLayout, FooterError>
@@ -1736,6 +1753,16 @@ where
         let copied = io::copy(&mut range.region, &mut output)?;
         if copied != range.length {
             return Err(FooterError::Malformed("range index stream length mismatch"));
+        }
+        offset
+    } else {
+        0
+    };
+    let paths_offset = if paths.length > 0 {
+        let offset = output.written;
+        let copied = io::copy(&mut paths.region, &mut output)?;
+        if copied != paths.length {
+            return Err(FooterError::Malformed("typed paths stream length mismatch"));
         }
         offset
     } else {
@@ -1802,6 +1829,15 @@ where
             kvs.push(KeyValue::new(key.to_string(), Some(value.to_string())));
         }
     }
+    if paths.length > 0 {
+        for (key, value) in [
+            (kv::PATHS_OFFSET, paths_offset),
+            (kv::PATHS_LENGTH, paths.length),
+            (kv::PATHS_DIRECTORY_LENGTH, paths.directory_length),
+        ] {
+            kvs.push(KeyValue::new(key.to_string(), Some(value.to_string())));
+        }
+    }
     let new_fm = FileMetaData::new(
         old_fm.version(),
         old_fm.num_rows(),
@@ -1830,6 +1866,8 @@ where
         ids_length,
         range_offset,
         range_length: range.length,
+        paths_offset,
+        paths_length: paths.length,
     })
 }
 
@@ -1957,12 +1995,13 @@ pub(crate) struct BlobRegions {
     pub(crate) vec: Option<BlobRegion>,
     pub(crate) ids: Option<BlobRegion>,
     pub(crate) range: Option<BlobRegion>,
+    pub(crate) paths: Option<BlobRegion>,
 }
 
 impl BlobRegions {
     /// Whether every region ends inside a `file_len`-byte file.
     pub(crate) fn fit_within(&self, file_len: u64) -> bool {
-        [self.fts, self.vec, self.ids, self.range]
+        [self.fts, self.vec, self.ids, self.range, self.paths]
             .into_iter()
             .flatten()
             .all(|(at, len)| at.checked_add(len).is_some_and(|end| end <= file_len))
@@ -2006,6 +2045,7 @@ pub(crate) fn resolved_regions(metadata: &ParquetMetaData) -> Option<BlobRegions
         vec: region(kv::VEC_OFFSET, kv::VEC_LENGTH)?,
         ids: region(kv::IDS_OFFSET, kv::IDS_LENGTH)?,
         range: region(kv::RANGE_OFFSET, kv::RANGE_LENGTH)?,
+        paths: region(kv::PATHS_OFFSET, kv::PATHS_LENGTH)?,
     })
 }
 
@@ -2226,6 +2266,7 @@ mod tests {
             Cursor::new(&[][..]),
             0,
             RangeStream::none(),
+            PathsRegion::none(),
             &[(kv::N_DOCS.to_string(), "3".to_string())],
             &mut out,
         )

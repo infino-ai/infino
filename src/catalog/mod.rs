@@ -75,7 +75,7 @@ use datafusion::{
 use described::DescribedTable;
 use futures::{StreamExt, TryStreamExt, stream};
 pub(crate) use index_spec::DEFAULT_ROT_SEED;
-pub use index_spec::{FtsField, IndexSpec};
+pub use index_spec::{FtsField, IndexSpec, JsonPaths};
 use manifest::{
     CatalogBody, TableEntry, VectorEntry, commit_catalog, read_catalog, schema_from_ipc,
     schema_to_ipc,
@@ -564,6 +564,22 @@ impl Connection {
         indexes
             .check_ranges(&schema)
             .map_err(|e| e.with_context("create_table", Some(name)))?;
+        indexes
+            .check_json_paths(&schema)
+            .map_err(|e| e.with_context("create_table", Some(name)))?;
+        // The hosted service's table declaration has no typed JSON paths
+        // yet: refuse them rather than create a table without them.
+        if indexes.has_json_paths()
+            && !matches!(
+                self.inner.store,
+                CatalogStore::Memory(_) | CatalogStore::Storage { .. }
+            )
+        {
+            return Err(InfinoError::Unsupported(
+                "typed JSON paths need a local or storage-backed connection".to_string(),
+            )
+            .with_context("create_table", Some(name)));
+        }
         let (fts_cfg, vec_cfg) = indexes.to_configs();
         // A companion is a table on storage beside this one; a catalog with
         // no storage, or one forwarding to a hosted service, has nowhere to
@@ -587,6 +603,7 @@ impl Connection {
                 )
                 .map_err(|e| e.with_context("create_table", Some(name)))?
                 .with_range_indexes(indexes.range_columns())
+                .with_json_paths(&indexes.json_paths_columns())
                 .with_keep_between_queries(self.inner.options.keep_between_queries);
                 let handle = SupertableHandle::create(opts)
                     .map_err(|e| InfinoError::from(e).with_context("create_table", Some(name)))?;
@@ -693,7 +710,8 @@ impl Connection {
                     config::global(),
                 )
                 .map_err(|e| e.with_context("create_table", Some(name)))?
-                .with_range_indexes(indexes.range_columns());
+                .with_range_indexes(indexes.range_columns())
+                .with_json_paths(&indexes.json_paths_columns());
                 if let Some((cache, manifest_cache)) = disk_cache {
                     opts = opts
                         .with_disk_cache(cache)

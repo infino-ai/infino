@@ -37,6 +37,8 @@ pub(crate) mod id_space;
 pub mod ids;
 #[cfg(not(feature = "test-helpers"))]
 pub(crate) mod ids;
+pub(crate) mod json_paths;
+pub(crate) mod json_values;
 pub mod lazy_source;
 pub(crate) mod load_watch;
 pub(crate) mod range;

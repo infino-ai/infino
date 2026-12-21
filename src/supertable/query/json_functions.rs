@@ -49,7 +49,8 @@ use datafusion_functions_json::udfs::{
     json_contains_udf, json_get_array_udf, json_get_bool_udf, json_get_float_udf, json_get_int_udf,
     json_get_json_udf, json_get_str_udf, json_length_udf, json_object_keys_udf,
 };
-use jiter::{Jiter, NumberAny, NumberInt, Peek};
+
+use crate::superfile::json_values::{ReadValue, Step, find, read_float, read_int};
 
 /// Register the JSON functions a session offers on `ctx`.
 pub(crate) fn register_json_functions(ctx: &SessionContext) {
@@ -185,69 +186,6 @@ fn is_union(data_type: &DataType) -> bool {
     }
 }
 
-/// Reads the number at the JSON parser's position, given what it peeked.
-type ReadNumber<N> = fn(&mut Jiter<'_>, Peek) -> Option<N>;
-
-/// An `i64`: an integer that fits, or a string that parses as one.
-fn read_int(jiter: &mut Jiter<'_>, peek: Peek) -> Option<i64> {
-    match peek {
-        Peek::String => jiter.known_str().ok()?.parse().ok(),
-        // Every other peek, `Minus` included, starts a number.
-        Peek::Null
-        | Peek::True
-        | Peek::False
-        | Peek::Infinity
-        | Peek::NaN
-        | Peek::Array
-        | Peek::Object => None,
-        _ => match jiter.known_int(peek).ok()? {
-            NumberInt::Int(value) => Some(value),
-            // The parser hands back a big integer for some values that fit.
-            NumberInt::BigInt(value) => i64::try_from(value).ok(),
-        },
-    }
-}
-
-/// An `f64`: any number, or a string that parses as one.
-fn read_float(jiter: &mut Jiter<'_>, peek: Peek) -> Option<f64> {
-    match peek {
-        Peek::String => jiter.known_str().ok()?.parse().ok(),
-        // Every other peek, `Minus` included, starts a number.
-        Peek::Null
-        | Peek::True
-        | Peek::False
-        | Peek::Infinity
-        | Peek::NaN
-        | Peek::Array
-        | Peek::Object => None,
-        _ => match jiter.known_number(peek).ok()? {
-            NumberAny::Float(value) => Some(value),
-            NumberAny::Int(value) => Some(value.into()),
-        },
-    }
-}
-
-/// One step of a path: an object key or an array position.
-#[derive(Debug, Clone, Copy)]
-enum Step<'a> {
-    Key(&'a str),
-    Index(usize),
-    /// A null or negative step, which no document has.
-    Nowhere,
-}
-
-impl From<i64> for Step<'_> {
-    fn from(index: i64) -> Self {
-        usize::try_from(index).map_or(Step::Nowhere, Step::Index)
-    }
-}
-
-impl From<u64> for Step<'_> {
-    fn from(index: u64) -> Self {
-        usize::try_from(index).map_or(Step::Nowhere, Step::Index)
-    }
-}
-
 /// The path arguments of a call.
 enum PathArgs<'a> {
     /// Literal steps, the same for every row.
@@ -356,7 +294,7 @@ impl<'a> Documents<'a> {
 fn invoke<T: ArrowPrimitiveType>(
     name: &str,
     args: &[ColumnarValue],
-    read: ReadNumber<T::Native>,
+    read: ReadValue<T::Native>,
 ) -> DfResult<ColumnarValue> {
     let Some((json, path)) = args.split_first() else {
         return exec_err!("expected at least one argument");
@@ -408,7 +346,7 @@ fn same_path<T: ArrowPrimitiveType>(
     name: &str,
     json: &ArrayRef,
     steps: &[Step<'_>],
-    read: ReadNumber<T::Native>,
+    read: ReadValue<T::Native>,
 ) -> DfResult<ArrayRef> {
     if let DataType::Dictionary(..) = json.data_type() {
         // Read each distinct document once, then spread the results by key.
@@ -428,7 +366,7 @@ fn same_path<T: ArrowPrimitiveType>(
 fn per_row<'a, T: ArrowPrimitiveType>(
     document: impl Fn(usize) -> Option<&'a str>,
     steps: &ArrayRef,
-    read: ReadNumber<T::Native>,
+    read: ReadValue<T::Native>,
 ) -> ArrayRef {
     let mut builder = PrimitiveBuilder::<T>::with_capacity(steps.len());
     for row in 0..steps.len() {
@@ -438,36 +376,6 @@ fn per_row<'a, T: ArrowPrimitiveType>(
         builder.append_option(value);
     }
     Arc::new(builder.finish())
-}
-
-/// The number at `steps` in `json`, or `None` where the path is missing, the
-/// value is not a number, or `json` is not JSON. Of two equal keys in one
-/// object, the first is read.
-fn find<N>(json: &str, steps: &[Step<'_>], read: ReadNumber<N>) -> Option<N> {
-    let mut jiter = Jiter::new(json.as_bytes());
-    let mut peek = jiter.peek().ok()?;
-    for step in steps {
-        match (step, peek) {
-            (Step::Key(key), Peek::Object) => {
-                let mut next = jiter.known_object().ok()??;
-                while next != *key {
-                    jiter.next_skip().ok()?;
-                    next = jiter.next_key().ok()??;
-                }
-                peek = jiter.peek().ok()?;
-            }
-            (Step::Index(index), Peek::Array) => {
-                let mut item = jiter.known_array().ok()??;
-                for _ in 0..*index {
-                    jiter.known_skip(item).ok()?;
-                    item = jiter.array_step().ok()??;
-                }
-                peek = item;
-            }
-            _ => return None,
-        }
-    }
-    read(&mut jiter, peek)
 }
 
 #[cfg(test)]
