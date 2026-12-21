@@ -77,7 +77,9 @@
 //! An entry is: `varint shared | varint suffix_length | suffix |
 //! varint rows_present | u8 type (0: not typed, else a [`Kind`]) |
 //! [varint leaf] |` then the four functions' statistics, int, float, bool,
-//! str, each `u8 answer | varint nonnull |` and, when `nonnull > 0`:
+//! str, each `u8 answer | varint nonnull |` and, when `nonnull > 0`, the
+//! bounds below; and last `varint text_rows | varint text_words`, the path's
+//! words as a field ([`TextCounts`]):
 //!
 //! | function | bounds |
 //! | --- | --- |
@@ -115,15 +117,16 @@ use parquet::{
     file::{metadata::KeyValue, properties::WriterProperties},
 };
 
-#[cfg(test)]
-use crate::utils::varint::read_u64_varint;
 use crate::{
     superfile::{
         format::{checksum::crc32c, u32_le_at, u64_le_at},
-        fts::json_path::{FlattenVisitor, JsonNode, decode_path, flatten},
-        json_values::{Step, Values, find, node_values, read_values},
+        fts::{
+            json_path::{FlattenVisitor, JsonNode, PathStep, decode_path, encode_path, flatten},
+            tokenize::StandardTokenizer,
+        },
+        json_values::{Step, Values, field_texts, find, node_values, read_values},
     },
-    utils::varint::push_u64_varint,
+    utils::varint::{push_u64_varint, read_u64_varint},
 };
 
 /// 8-byte magic at the start of the region: `INF` + `PTH` + `01`. The
@@ -132,7 +135,7 @@ use crate::{
 pub(crate) const MAGIC: &[u8; 8] = b"INFPTH01";
 
 /// The region version this engine writes and reads.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// The semantics of the stored values: what each function returns for each
 /// value ([`json_values`](crate::superfile::json_values)). Bumped whenever a function changes what it
@@ -189,7 +192,6 @@ impl Kind {
     /// In the order a tie between two functions is broken.
     pub(crate) const ALL: [Kind; 4] = [Kind::Int, Kind::Float, Kind::Bool, Kind::Str];
 
-    #[cfg(test)]
     fn from_tag(tag: u8) -> Option<Self> {
         Some(match tag {
             1 => Kind::Int,
@@ -357,6 +359,8 @@ pub(crate) struct PathEntry {
     pub(crate) path: String,
     /// Rows in which the walk reports a node at the path.
     pub(crate) rows_present: u64,
+    /// The path's words as a field.
+    pub(crate) text: TextCounts,
     /// The path's type and its column's index in the typed Parquet file;
     /// `None` for a path that is not typed.
     pub(crate) typed: Option<(Kind, u32)>,
@@ -441,6 +445,32 @@ struct PathStats {
     /// Rows whose float reading is not their integer reading cast to
     /// `Float64`, bit for bit (both null counts as equal).
     float_not_int: u64,
+    text: TextCounts,
+}
+
+/// A path's words as a field: the texts a ranked search on the field scores
+/// ([`field_texts`]), counted the way a text column's index counts its
+/// rows' words for BM25.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TextCounts {
+    /// Rows whose text at the path has at least one word.
+    pub(crate) rows: u64,
+    /// Those rows' words, summed.
+    pub(crate) words: u64,
+}
+
+/// How many words `text` holds, by the tokenizer the path index takes a
+/// document's words with.
+pub(crate) fn word_count(text: &str) -> u64 {
+    let mut n = 0u64;
+    StandardTokenizer.tokenize_each_inline(text, |_| n += 1);
+    n
+}
+
+/// A field's keys as its encoded path.
+pub(crate) fn key_path(keys: &[impl AsRef<str>]) -> String {
+    let steps: Vec<PathStep<'_>> = keys.iter().map(|key| PathStep::Key(key.as_ref())).collect();
+    encode_path(&steps)
 }
 
 impl PathStats {
@@ -560,6 +590,7 @@ impl PathStats {
             field_id,
             path,
             rows_present: self.rows_present,
+            text: self.text,
             typed,
             int: Stats {
                 answer: int_answer,
@@ -615,8 +646,8 @@ fn is_key_path(path: &str) -> bool {
     true
 }
 
-/// The lookup steps of an encoded key path.
-fn key_steps(path: &str) -> Option<Vec<String>> {
+/// A path's keys, outermost first; `None` for a path with an array step.
+pub(crate) fn key_steps(path: &str) -> Option<Vec<String>> {
     decode_path(path)?.into_iter().collect()
 }
 
@@ -860,15 +891,45 @@ impl ColumnPass {
                 stats.rows_present += 1;
                 stats.add(&values);
             }
+        } else {
+            self.irregular_rows += 1;
+            let text = text.unwrap_or_default();
+            for path in row.distinct_paths() {
+                let values = find_values(text, path);
+                let stats = self.stats(path);
+                stats.rows_present += 1;
+                stats.add(&values);
+            }
+        }
+        self.add_words(text, row);
+    }
+
+    /// Count the words of each field of `text` ([`field_texts`]) at a path
+    /// the walk reported in `row`, so every path counted is one the
+    /// dictionary lists.
+    fn add_words(&mut self, text: Option<&str>, row: &Row) {
+        let Some(text) = text else {
+            return;
+        };
+        if row.nodes.is_empty() {
             return;
         }
-        self.irregular_rows += 1;
-        let text = text.unwrap_or_default();
-        for path in row.distinct_paths() {
-            let values = find_values(text, path);
-            let stats = self.stats(path);
-            stats.rows_present += 1;
-            stats.add(&values);
+        let Some(fields) = field_texts(text) else {
+            return;
+        };
+        let reported: HashSet<&str> = row.distinct_paths().into_iter().collect();
+        for (keys, field) in fields {
+            let words = word_count(&field);
+            if words == 0 {
+                continue;
+            }
+            let path = key_path(keys.as_slice());
+            if !reported.contains(path.as_str()) {
+                continue;
+            }
+            let counts = &mut self.stats(&path).text;
+            counts.rows += 1;
+            counts.words += words;
         }
     }
 }
@@ -1172,6 +1233,7 @@ where
                 Some(&leaf) => {
                     let mut exact = leaf_stats[leaf].clone();
                     exact.rows_present = stats.rows_present;
+                    exact.text = stats.text;
                     exact.entry(
                         column.field_id,
                         path.into(),
@@ -1225,7 +1287,6 @@ fn zigzag(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
-#[cfg(test)]
 fn unzigzag(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
@@ -1280,6 +1341,8 @@ fn push_entry(out: &mut Vec<u8>, previous: &[u8], entry: &PathEntry) {
         push_u64_varint(out, b.max.len() as u64);
         out.extend_from_slice(b.max.as_bytes());
     }
+    push_u64_varint(out, entry.text.rows);
+    push_u64_varint(out, entry.text.words);
 }
 
 /// The directory and the blocks for `entries`, sorted by key.
@@ -1360,9 +1423,7 @@ fn encode(totals: &[ColumnTotals], entries: &[PathEntry], typed_length: u64) -> 
 #[error("typed JSON paths region: {0}")]
 pub(crate) struct Malformed(&'static str);
 
-/// One block's place in the region. Only the region's own tests look a
-/// path up by its block yet: a scan reads the typed columns' statistics.
-#[cfg_attr(not(test), allow(dead_code))]
+/// One block's place in the region.
 #[derive(Debug, Clone)]
 struct BlockRef {
     offset: u64,
@@ -1373,7 +1434,6 @@ struct BlockRef {
 }
 
 /// A region's directory, decoded: enough to find any path's block.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct PathsDirectory {
     pub(crate) revision: u32,
@@ -1458,13 +1518,11 @@ impl PathsDirectory {
         })
     }
 
-    #[cfg(test)]
     /// The totals of the column with `field_id`.
     pub(crate) fn column(&self, field_id: u32) -> Option<&ColumnTotals> {
         self.columns.iter().find(|c| c.field_id == field_id)
     }
 
-    #[cfg(test)]
     /// The range of the region a path of `field_id` would be in, if any:
     /// its block's bytes, which [`PathsDirectory::find_in_block`] reads.
     pub(crate) fn block_of(&self, field_id: u32, path: &str) -> Option<Range<u64>> {
@@ -1477,7 +1535,6 @@ impl PathsDirectory {
         Some(b.offset..b.offset + u64::from(b.length))
     }
 
-    #[cfg(test)]
     /// The entry for `path` of `field_id` in `block`, the bytes
     /// [`PathsDirectory::block_of`] located.
     pub(crate) fn find_in_block(
@@ -1487,7 +1544,7 @@ impl PathsDirectory {
         path: &str,
     ) -> Result<Option<PathEntry>, Malformed> {
         let key = key(field_id, path);
-        let Some(b) = self.block_by_bytes(block, &key) else {
+        let Some(b) = self.block_by_bytes(block, &key)? else {
             return Ok(None);
         };
         Ok(decode_block(block, b.entries)?
@@ -1495,14 +1552,21 @@ impl PathsDirectory {
             .find(|e| e.field_id == field_id && e.path == path))
     }
 
-    #[cfg(test)]
-    fn block_by_bytes(&self, block: &[u8], key: &[u8]) -> Option<&BlockRef> {
-        let i = self
+    /// The block `key` would be in, checked against `block`'s bytes; `None`
+    /// when `key` sorts before every block.
+    fn block_by_bytes(&self, block: &[u8], key: &[u8]) -> Result<Option<&BlockRef>, Malformed> {
+        let Some(i) = self
             .blocks
             .partition_point(|b| b.first_key.as_slice() <= key)
-            .checked_sub(1)?;
+            .checked_sub(1)
+        else {
+            return Ok(None);
+        };
         let b = &self.blocks[i];
-        (b.length as usize == block.len() && crc32c(block) == b.crc).then_some(b)
+        if b.length as usize != block.len() || crc32c(block) != b.crc {
+            return Err(Malformed("block checksum mismatch"));
+        }
+        Ok(Some(b))
     }
 
     #[cfg(test)]
@@ -1524,7 +1588,6 @@ impl PathsDirectory {
 }
 
 /// Decode the `n` entries of one block.
-#[cfg(test)]
 fn decode_block(bytes: &[u8], n: u32) -> Result<Vec<PathEntry>, Malformed> {
     let bad = Malformed("block entry cut short");
     let mut at = 0usize;
@@ -1626,10 +1689,15 @@ fn decode_block(bytes: &[u8], n: u32) -> Result<Vec<PathEntry>, Malformed> {
         } else {
             None
         };
+        let text = TextCounts {
+            rows: varint(&mut at)?,
+            words: varint(&mut at)?,
+        };
         out.push(PathEntry {
             field_id,
             path,
             rows_present,
+            text,
             typed,
             int: Stats {
                 answer: int_answer,

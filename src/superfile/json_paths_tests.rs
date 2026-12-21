@@ -41,7 +41,7 @@ use crate::{
         builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
         format::{footer::read_kv_metadata, kv},
         fts::json_path::MAX_DEPTH,
-        json_values::{read_bool, read_float, read_int, read_str},
+        json_values::{field_text, field_texts, read_bool, read_float, read_int, read_str},
     },
     supertable::query::json_functions::register_json_functions,
 };
@@ -819,4 +819,59 @@ fn a_superfile_carries_the_region_beside_its_body() {
         *by_kind.entry(entry.typed.expect("typed").0).or_default() += 1;
     }
     assert_eq!(by_kind.values().sum::<usize>(), built.typed.len());
+}
+
+#[test]
+fn a_field_reads_as_the_text_a_column_of_its_values_would_hold() {
+    let text = |json: &str, keys: &[&str]| field_text(json, keys);
+    assert_eq!(
+        text(r#"{"a":{"b":"x \"y\""}}"#, &["a", "b"]),
+        Some(r#"x "y""#.into())
+    );
+    assert_eq!(text(r#"{"a":-1.50e3}"#, &["a"]), Some("-1.50e3".into()));
+    assert_eq!(text(r#"{"a":true}"#, &["a"]), Some("true".into()));
+    assert_eq!(text(r#"{"a":null}"#, &["a"]), None);
+    assert_eq!(text(r#"{"a":{"b":1}}"#, &["a"]), None);
+    assert_eq!(
+        text(r#"{"a":["p q",null,3,false]}"#, &["a"]),
+        Some("p q\n3\nfalse".into())
+    );
+    assert_eq!(
+        text(r#"{"a":[[1,2],"x"]}"#, &["a"]),
+        Some(r#"[[1,2],"x"]"#.into())
+    );
+    assert_eq!(
+        text(r#"{"a":"first","a":"second"}"#, &["a"]),
+        Some("first".into())
+    );
+    assert_eq!(text(r#"{"a":"x"}"#, &["b"]), None);
+    assert_eq!(text(r#"["a"]"#, &["a"]), None);
+    assert_eq!(text(r#"{"a":"x""#, &["a"]), None);
+    let all = field_texts(r#"{"a":"x","b":{"c":"y z"},"d":[1]}"#).expect("well-formed");
+    let keys: Vec<Vec<String>> = all.iter().map(|(keys, _)| keys.clone()).collect();
+    assert_eq!(
+        keys,
+        vec![
+            vec!["a".to_string()],
+            vec!["b".into(), "c".into()],
+            vec!["d".into()]
+        ]
+    );
+}
+
+#[test]
+fn a_path_counts_the_rows_and_words_of_its_text() {
+    let docs = vec![
+        Some(r#"{"a":"one two three","n":1}"#.to_string()),
+        Some(r#"{"a":"four"}"#.to_string()),
+        Some(r#"{"a":""}"#.to_string()),
+        Some(r#"{"a":["five six","seven"]}"#.to_string()),
+        Some(r#"{"a":null}"#.to_string()),
+        Some(r#"{"b":{"c":"eight nine"}}"#.to_string()),
+        None,
+    ];
+    let built = check(&docs, &[docs.len()], 16, true);
+    assert_eq!(built.entry(".a").text, TextCounts { rows: 3, words: 7 });
+    assert_eq!(built.entry(".b.c").text, TextCounts { rows: 1, words: 2 });
+    assert_eq!(built.entry(".n").text, TextCounts { rows: 1, words: 1 });
 }

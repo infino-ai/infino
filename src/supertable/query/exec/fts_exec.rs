@@ -86,6 +86,7 @@ use crate::{
                 output_schema_with_score, scope_to_call, top_k_statistics, traced_tvf,
                 widening_ended_short,
             },
+            json_field::JsonField,
         },
     },
     utils::trace::detail_span,
@@ -482,6 +483,16 @@ impl ExecutionPlan for Bm25Exec {
                 output_schema: &output_schema,
                 projection: projection.as_deref(),
             };
+            // A JSON field's search ranks within the scope and checks the
+            // predicate on every row it ranks, so one round fills `k`.
+            if let (Some(scope), Some(check), Bm25Query::Terms { query: text, mode }) =
+                (scope.as_ref(), check.as_ref(), &query)
+                && JsonField::resolve(reader.manifest(), &column)?.is_some()
+            {
+                return call
+                    .checked_rows(scope, Arc::clone(check), text, *mode)
+                    .await;
+            }
             // Widen within the scope first, up to the fill's ceiling: the
             // rounds stop as soon as `k` of the kernel's best pass the
             // predicate, which for a predicate most top-ranked rows satisfy

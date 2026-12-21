@@ -813,3 +813,273 @@ fn min_max_and_count_on_a_typed_path_read_no_rows() {
         );
     }
 }
+
+// A field of a JSON column searched by name (`doc.answer.comment`) answers
+// as a text column holding the field's text would: the same rows, the same
+// BM25 scores and the same order, through every search function, and
+// through deletes and a merge.
+
+/// Words the generated fields draw from; the first few are common, the
+/// last rare.
+const FIELD_WORDS: [&str; 8] = [
+    "alpha", "beta", "gamma", "delta", "omega", "sigma", "kappa", "rare",
+];
+/// Rows per file of the field tables.
+const FIELD_ROWS_PER_FILE: i64 = 400;
+/// Files of the field tables.
+const FIELD_FILES: i64 = 3;
+/// A `k` past every match: the whole ranking is compared.
+const ALL: usize = 100_000;
+/// Decimal places scores are compared at.
+const SCORE_PLACES: i32 = 4;
+
+/// Some words from [`FIELD_WORDS`], common ones more often.
+fn some_words(rng: &mut StdRng, at_most: usize) -> Vec<&'static str> {
+    let n = rng.random_range(0..=at_most);
+    (0..n)
+        .map(|_| {
+            let skewed = rng.random_range(0..FIELD_WORDS.len() * FIELD_WORDS.len());
+            FIELD_WORDS[skewed.isqrt()]
+        })
+        .collect()
+}
+
+/// A row: its JSON document, and the text a column of `answer.comment` and
+/// one of `title` would hold.
+struct FieldRow {
+    doc: Option<String>,
+    comment: Option<String>,
+    title: Option<String>,
+}
+
+fn field_row(rng: &mut StdRng) -> FieldRow {
+    if rng.random_range(0..40) == 0 {
+        return FieldRow {
+            doc: None,
+            comment: None,
+            title: None,
+        };
+    }
+    let words = some_words(rng, 6);
+    // The comment in each shape a field takes: a string (sometimes with
+    // escapes), a list of strings, a number, null, or nothing.
+    let (json, comment) = match rng.random_range(0..10) {
+        0 => (None, None),
+        1 => (Some("null".to_string()), None),
+        2 => (Some("42".to_string()), Some("42".to_string())),
+        3 => {
+            let (a, b) = words.split_at(words.len() / 2);
+            let (a, b) = (a.join(" "), b.join(" "));
+            (
+                Some(format!(r#"["{a}",null,"{b}"]"#)),
+                Some(format!("{a}\n{b}")),
+            )
+        }
+        4 => {
+            let text = words.join(" ");
+            (
+                Some(format!(r#""say \"{text}\" caf\u00e9""#)),
+                Some(format!("say \"{text}\" café")),
+            )
+        }
+        _ => {
+            let text = words.join(" ");
+            (Some(format!(r#""{text}""#)), Some(text))
+        }
+    };
+    let title = some_words(rng, 3).join(" ");
+    // Words elsewhere in the document, so the document's words are not the
+    // field's.
+    let other = some_words(rng, 8).join(" ");
+    let mut doc = format!(r#"{{"title":"{title}","other":"{other}","answer":{{"#);
+    if let Some(json) = &json {
+        doc.push_str(&format!(r#""comment":{json},"#));
+    }
+    doc.push_str(r#""n":1}}"#);
+    FieldRow {
+        doc: Some(doc),
+        comment,
+        title: Some(title),
+    }
+}
+
+fn field_schemas() -> (Arc<Schema>, Arc<Schema>) {
+    let json = Arc::new(Schema::new(vec![
+        Field::new("seq", DataType::Int64, false),
+        Field::new("doc", DataType::LargeUtf8, true),
+    ]));
+    let promoted = Arc::new(Schema::new(vec![
+        Field::new("seq", DataType::Int64, false),
+        Field::new("comment", DataType::LargeUtf8, true),
+        Field::new("title", DataType::LargeUtf8, true),
+    ]));
+    (json, promoted)
+}
+
+/// `fielded` holds the documents in a JSON column; `promoted` holds the two
+/// fields' texts as text columns.
+fn create_field_tables(db: &Connection) {
+    let (json, promoted) = field_schemas();
+    let fielded = db
+        .create_table(
+            "fielded",
+            Arc::clone(&json),
+            IndexSpec::new()
+                .fts(json_path_index())
+                .json_paths(JsonPaths::new("doc").cap(CAP)),
+        )
+        .expect("create fielded");
+    let columns = db
+        .create_table(
+            "promoted",
+            Arc::clone(&promoted),
+            IndexSpec::new()
+                .fts(FtsField::new("comment"))
+                .fts(FtsField::new("title")),
+        )
+        .expect("create promoted");
+    let mut rng = StdRng::seed_from_u64(7);
+    for file in 0..FIELD_FILES {
+        let seqs: Vec<i64> =
+            (file * FIELD_ROWS_PER_FILE..(file + 1) * FIELD_ROWS_PER_FILE).collect();
+        let rows: Vec<FieldRow> = seqs.iter().map(|_| field_row(&mut rng)).collect();
+        let text = |pick: fn(&FieldRow) -> Option<String>| {
+            Arc::new(LargeStringArray::from(
+                rows.iter().map(pick).collect::<Vec<_>>(),
+            ))
+        };
+        let seq = Arc::new(Int64Array::from(seqs.clone()));
+        fielded
+            .append(
+                &RecordBatch::try_new(
+                    Arc::clone(&json),
+                    vec![seq.clone(), text(|r| r.doc.clone())],
+                )
+                .expect("json batch"),
+                None,
+            )
+            .expect("append fielded");
+        columns
+            .append(
+                &RecordBatch::try_new(
+                    Arc::clone(&promoted),
+                    vec![seq, text(|r| r.comment.clone()), text(|r| r.title.clone())],
+                )
+                .expect("promoted batch"),
+                None,
+            )
+            .expect("append promoted");
+    }
+}
+
+/// A search statement over `{t}`, with `{comment}` and `{title}` naming the
+/// table's comment and title.
+const FIELD_SEARCHES: &[&str] = &[
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'rare kappa', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha beta', {all}, 'and') ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', '+gamma delta', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', '\"alpha beta\"', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha -beta', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'say caf\u{e9} 42', {all}) ORDER BY s DESC, seq",
+    "SELECT round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha omega', 10)",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha omega', 10) WHERE seq % 3 = 0 ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search_prefix('{t}', '{comment}', 'ka', {all}) ORDER BY s DESC, seq",
+    r#"SELECT seq, round(score, {p}) AS s FROM bm25_search_fields('{t}', '[{"query": "alpha sigma", "fields": ["{comment}", "{title}"]}]', {all}) ORDER BY s DESC, seq"#,
+    "SELECT seq FROM token_match('{t}', '{comment}', 'alpha beta') ORDER BY seq",
+    "SELECT seq FROM token_match('{t}', '{comment}', '+alpha -beta') ORDER BY seq",
+    "SELECT count(*) AS c FROM token_match('{t}', '{comment}', 'rare')",
+    "SELECT seq FROM token_match('{t}', '{comment}', 'omega') WHERE seq < 500 ORDER BY seq",
+    "SELECT seq FROM exact_match('{t}', '{comment}', 'alpha') ORDER BY seq",
+    "SELECT seq FROM exact_match('{t}', '{comment}', '42') ORDER BY seq",
+];
+
+fn field_answer(db: &Connection, search: &str, table: &str) -> String {
+    let (comment, title) = match table {
+        "fielded" => ("doc.answer.comment", "doc.title"),
+        _ => ("comment", "title"),
+    };
+    let sql = search
+        .replace("{t}", table)
+        .replace("{comment}", comment)
+        .replace("{title}", title)
+        .replace("{p}", &SCORE_PLACES.to_string())
+        .replace("{all}", &ALL.to_string());
+    let batches = db.query_sql(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    pretty_format_batches(&batches).expect("format").to_string()
+}
+
+fn assert_fields_answer_as_columns(db: &Connection, when: &str) {
+    for search in FIELD_SEARCHES {
+        let fielded = field_answer(db, search, "fielded");
+        assert_eq!(
+            fielded,
+            field_answer(db, search, "promoted"),
+            "{when}: {search}"
+        );
+        assert!(
+            fielded.lines().count() > 4,
+            "{when}: {search} matched no row, so it compares nothing"
+        );
+    }
+}
+
+#[test]
+fn a_json_field_searches_as_a_column_of_its_text() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    create_field_tables(&db);
+    assert_fields_answer_as_columns(&db, "as loaded");
+
+    for table in ["fielded", "promoted"] {
+        db.open_table(table)
+            .expect("open")
+            .delete(col("seq").lt(lit(150_i64)))
+            .expect("delete");
+    }
+    assert_fields_answer_as_columns(&db, "after a delete");
+
+    for table in ["fielded", "promoted"] {
+        db.open_table(table)
+            .expect("open")
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                target_superfile_size_mb: 1,
+                min_fill_percent: 1,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+    }
+    assert_fields_answer_as_columns(&db, "after a merge");
+}
+
+#[test]
+fn a_json_field_search_refuses_what_it_cannot_answer() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    create_field_tables(&db);
+    let refused = |sql: &str, says: &str| {
+        let error = db.query_sql(sql).expect_err(sql).to_string();
+        assert!(error.contains(says), "{sql}: {error}");
+    };
+    refused(
+        "SELECT seq FROM bm25_search('fielded', 'doc.answer.comment', 'alph~1', 5)",
+        "fuzzy",
+    );
+    refused(
+        "SELECT seq FROM bm25_search('fielded', 'doc.answer.comment', '\"alpha beta\"~2', 5)",
+        "slop",
+    );
+    refused(
+        "SELECT seq FROM bm25_search('fielded', 'doc.answer.comment', '-alpha', 5)",
+        "negat",
+    );
+    refused(
+        "SELECT seq FROM bm25_search('fielded', 'doc.answer[]', 'alpha', 5)",
+        "array step",
+    );
+    // A field no row holds matches nothing.
+    let none = db
+        .query_sql("SELECT seq FROM bm25_search('fielded', 'doc.nowhere', 'alpha', 5)")
+        .expect("search a field no row holds");
+    assert_eq!(none.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+}

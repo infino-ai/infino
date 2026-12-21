@@ -112,7 +112,7 @@ use uuid::Uuid;
 const RANGED_KERNEL_POOL_MIN_TERMS: usize = OR_WINDOW_MIN_TERMS;
 
 /// The error a match's column take fails with once its consumer has gone.
-const MATCH_COLUMNS_CLOSED: &str = "token_match columns: the consumer stopped reading";
+pub(crate) const MATCH_COLUMNS_CLOSED: &str = "token_match columns: the consumer stopped reading";
 
 pub use crate::superfile::fts::reader::BoolMode;
 #[cfg(feature = "detailed-tracing")]
@@ -158,6 +158,7 @@ use crate::{
                 take_file_columns, take_rows_byte_source,
             },
             heads,
+            json_field::{FieldMatch, JsonField},
             match_order::MatchOrder,
             provider::{holds_no_postings, prune_leaves_for_filters},
             prune::{PruneLeaf, select_superfiles},
@@ -720,7 +721,8 @@ impl UnrankedNegatives {
 /// Rejection message for a query with negated terms but no positive
 /// anchor (e.g. `-foo`). Shared by the scored and unranked FTS paths so
 /// both reject the case identically.
-const NEGATION_ONLY_QUERY_MSG: &str = "only negated terms; at least one positive term is required";
+pub(crate) const NEGATION_ONLY_QUERY_MSG: &str =
+    "only negated terms; at least one positive term is required";
 
 /// Message for a ranked query with a required fuzzy term (`+word~N`, or
 /// `word~N` under `'and'`) beside another required or optional clause, which
@@ -1998,6 +2000,22 @@ impl SupertableReader {
             Self::validate_bm25_params(p)?;
         }
         let manifest = self.manifest();
+        // A name that is a JSON column followed by a path of keys ranks that
+        // field of the column as a column of its own.
+        if let Some(field) = JsonField::resolve(manifest, column)? {
+            return self
+                .bm25_field_search(
+                    field,
+                    query,
+                    k,
+                    mode,
+                    bm25_params,
+                    scope,
+                    check,
+                    exact_count,
+                )
+                .await;
+        }
         let column_owned = column.to_owned();
 
         // Resolve the query tokenizer, which doubles as the column's
@@ -2274,7 +2292,7 @@ impl SupertableReader {
     /// still probes every superfile the terms may live in, so idf stays
     /// table-wide and a scoped query ranks on the same scale as an
     /// unscoped one.
-    async fn select_scored(
+    pub(crate) async fn select_scored(
         &self,
         column: &str,
         leaf: &PruneLeaf,
@@ -4302,6 +4320,9 @@ impl SupertableReader {
             return Ok(Vec::new());
         }
         let manifest = self.manifest();
+        if let Some(field) = JsonField::resolve(manifest, column)? {
+            return self.bm25_field_prefix(field, prefix, k).await;
+        }
         // As in `bm25_search_async`: a prefix query over a column with no
         // full-text index would otherwise fail deep in the scan with an opaque
         // missing-metadata error. Reject up front, naming the searchable set.
@@ -4348,7 +4369,7 @@ impl SupertableReader {
     /// the superfiles in `kept`, deduplicated and in byte order: from the
     /// term index for the superfiles it covers, from the dictionaries of
     /// the rest.
-    async fn expand_prefix(
+    pub(crate) async fn expand_prefix(
         &self,
         column: &str,
         prefix_leaf: &PruneLeaf,
@@ -4812,6 +4833,16 @@ impl SupertableReader {
         filters: &[Expr],
         order: Option<&Arc<MatchOrder>>,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
+        // A JSON field matches through its column's path index and its rows'
+        // text; `filters` and `order` only narrow the walk, and the
+        // statement applies both above the match.
+        if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            let query = FieldMatch::Tokens {
+                query: query.to_owned(),
+                mode,
+            };
+            return self.field_match_hits(field, query, stamp_stable_ids).await;
+        }
         let Some((units, kernel)) = self.match_kernel(column, query, mode, filters).await? else {
             return Ok(Vec::new());
         };
@@ -4878,6 +4909,13 @@ impl SupertableReader {
         filters: &[Expr],
         out: Sender<DfResult<RecordBatch>>,
     ) -> Result<usize, QueryError> {
+        if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            let query = FieldMatch::Tokens {
+                query: query.to_owned(),
+                mode,
+            };
+            return self.field_match_columns(field, query, names, out).await;
+        }
         let Some((units, kernel)) = self.match_kernel(column, query, mode, filters).await? else {
             return Ok(0);
         };
@@ -5046,6 +5084,9 @@ impl SupertableReader {
         mode: BoolMode,
         scope: &RankScope,
     ) -> Result<CandidateScope, QueryError> {
+        if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            return self.field_match_scope(field, query, mode, scope).await;
+        }
         let Some((units, kernel)) = self.match_kernel(column, query, mode, &[]).await? else {
             return Ok(CandidateScope::empty());
         };
@@ -5259,6 +5300,13 @@ impl SupertableReader {
         query: &str,
         mode: BoolMode,
     ) -> Result<u64, QueryError> {
+        if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            let query = FieldMatch::Tokens {
+                query: query.to_owned(),
+                mode,
+            };
+            return self.field_match_count(field, query).await;
+        }
         let (match_set, negatives, kept) = self.parse_and_prune(column, query, mode, &[]).await?;
         if kept.is_empty() {
             return Ok(0);
@@ -5464,6 +5512,14 @@ impl SupertableReader {
         order: Option<&Arc<MatchOrder>>,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         let manifest = self.manifest();
+        // A JSON field's value is its text at the path, read from the rows
+        // its column's path index names.
+        if let Some(field) = JsonField::resolve(manifest, column)? {
+            let value = FieldMatch::Exact {
+                value: value.to_owned(),
+            };
+            return self.field_match_hits(field, value, true).await;
+        }
         // `exact_match` prunes through the column's own term dictionary, so
         // a column with no full-text index has nothing to prune with.
         let Some(tokenizer) = manifest.try_fts_tokenizer_for(column) else {

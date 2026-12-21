@@ -1713,6 +1713,51 @@ impl SuperfileReader {
         self.paths_region.is_some()
     }
 
+    /// The words of the field at the key path `path` of the JSON column
+    /// `field_id`, from the superfile's path dictionary
+    /// ([`json_paths::TextCounts`]). `None` when the superfile keeps no
+    /// dictionary for the column; zero counts when it keeps one that does
+    /// not list the path. A dictionary that cannot be read is an error.
+    pub(crate) async fn json_field_words(
+        &self,
+        field_id: u32,
+        path: &str,
+    ) -> Result<Option<json_paths::TextCounts>, ReadError> {
+        let Some(loc) = self.paths_region else {
+            return Ok(None);
+        };
+        let fetch = |source| ReadError::RangeFetch {
+            what: "JSON path dictionary fetch",
+            source,
+        };
+        let malformed = |error: json_paths::Malformed| ReadError::Malformed(error.to_string());
+        let source = self.byte_source();
+        let head = source
+            .range(loc.offset, loc.directory_len)
+            .await
+            .map_err(fetch)?;
+        let directory = PathsDirectory::parse(&head).map_err(malformed)?;
+        if directory.column(field_id).is_none() {
+            return Ok(None);
+        }
+        let Some(block) = directory.block_of(field_id, path) else {
+            return Ok(Some(json_paths::TextCounts::default()));
+        };
+        if block.end > loc.len {
+            return Err(ReadError::Malformed(
+                "a JSON path dictionary block past its region".to_owned(),
+            ));
+        }
+        let bytes = source
+            .range(loc.offset + block.start, block.end - block.start)
+            .await
+            .map_err(fetch)?;
+        let entry = directory
+            .find_in_block(&bytes, field_id, path)
+            .map_err(malformed)?;
+        Ok(Some(entry.map(|entry| entry.text).unwrap_or_default()))
+    }
+
     /// The footer a table's scans of this superfile prune by: `derive`
     /// applied to `indexed`, the page-indexed footer
     /// ([`Self::parquet_metadata_with_page_index`]), on the first call, and

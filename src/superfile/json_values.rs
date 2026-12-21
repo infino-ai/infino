@@ -20,9 +20,11 @@
 //! | `true`, `false` | null | null | itself | null |
 //! | null, object, array | null | null | null | null |
 
+use std::collections::HashSet;
+
 use jiter::{Jiter, NumberAny, NumberInt, Peek};
 
-use crate::superfile::fts::json_path::JsonNode;
+use crate::superfile::fts::json_path::{JsonNode, MAX_DEPTH};
 
 /// Reads the value at the JSON parser's position, given what it peeked.
 pub(crate) type ReadValue<N> = fn(&mut Jiter<'_>, Peek) -> Option<N>;
@@ -214,4 +216,154 @@ pub(crate) fn find<N>(json: &str, steps: &[Step<'_>], read: ReadValue<N>) -> Opt
         }
     }
     read(&mut jiter, peek)
+}
+
+// ---------------------------------------------------------------------------
+// A field's text
+// ---------------------------------------------------------------------------
+
+/// A field's value as one text: what a ranked search on a JSON field scores,
+/// and what the field's word counts in a superfile's path dictionary count.
+///
+/// A field is a key path of a document, keys only. Its text is:
+///
+/// | value | text |
+/// | --- | --- |
+/// | string | the string, unescaped |
+/// | number | the number as written |
+/// | `true`, `false` | `true`, `false` |
+/// | array of scalars | its items' texts, one to a line, nulls left out |
+/// | array holding an array or an object | the array as written |
+/// | null, object | none: an object's keys are fields of their own |
+///
+/// A document that is not well-formed JSON has no field texts at all, and of
+/// two equal keys in one object only the first is read, as the JSON
+/// functions read it. A field of more than [`MAX_DEPTH`] keys is past the
+/// depth the path index reads, and is not a field.
+fn read_field_text(jiter: &mut Jiter<'_>, peek: Peek) -> Result<Option<String>, ()> {
+    Ok(match peek {
+        Peek::Null => {
+            jiter.known_null().map_err(drop)?;
+            None
+        }
+        Peek::True | Peek::False => Some(jiter.known_bool(peek).map_err(drop)?.to_string()),
+        Peek::String => Some(jiter.known_str().map_err(drop)?.to_owned()),
+        Peek::Object => {
+            jiter.known_skip(peek).map_err(drop)?;
+            None
+        }
+        Peek::Array => {
+            let start = jiter.current_index();
+            let mut items: Vec<String> = Vec::new();
+            let mut nested = false;
+            let mut next = jiter.known_array().map_err(drop)?;
+            while let Some(item) = next {
+                match item {
+                    Peek::Array | Peek::Object => {
+                        nested = true;
+                        jiter.known_skip(item).map_err(drop)?;
+                    }
+                    _ if nested => jiter.known_skip(item).map_err(drop)?,
+                    Peek::Null => jiter.known_null().map_err(drop)?,
+                    Peek::String => items.push(jiter.known_str().map_err(drop)?.to_owned()),
+                    Peek::True | Peek::False => {
+                        items.push(jiter.known_bool(item).map_err(drop)?.to_string())
+                    }
+                    _ => items.push(number_text(jiter, item)?),
+                }
+                next = jiter.array_step().map_err(drop)?;
+            }
+            if nested {
+                Some(written(jiter, start)?)
+            } else {
+                Some(items.join("\n"))
+            }
+        }
+        // Every other peek, a minus sign included, starts a number.
+        _ => Some(number_text(jiter, peek)?),
+    })
+}
+
+/// The text from `start` to the parser's position, as written.
+fn written(jiter: &Jiter<'_>, start: usize) -> Result<String, ()> {
+    std::str::from_utf8(jiter.slice_to_current(start))
+        .map(str::to_owned)
+        .map_err(drop)
+}
+
+/// The number at the parser's position, as written.
+fn number_text(jiter: &mut Jiter<'_>, peek: Peek) -> Result<String, ()> {
+    let start = jiter.current_index();
+    jiter.known_skip(peek).map_err(drop)?;
+    written(jiter, start)
+}
+
+/// Walk the members of the object the parser stands at, under `keys`, and
+/// every object below them: `each` gets each field's keys and text. `want`
+/// says whether a field under the given keys is wanted at all; a member
+/// that leads to none is skipped unread, though still parsed.
+fn walk_object(
+    jiter: &mut Jiter<'_>,
+    keys: &mut Vec<String>,
+    want: &dyn Fn(&[String]) -> bool,
+    each: &mut dyn FnMut(&[String], String),
+) -> Result<(), ()> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut key = jiter.known_object().map_err(drop)?.map(str::to_owned);
+    while let Some(name) = key {
+        let peek = jiter.peek().map_err(drop)?;
+        let first = seen.insert(name.clone());
+        keys.push(name);
+        if !first || keys.len() > MAX_DEPTH || !want(keys.as_slice()) {
+            jiter.known_skip(peek).map_err(drop)?;
+        } else if peek == Peek::Object {
+            walk_object(jiter, keys, want, each)?;
+        } else if let Some(text) = read_field_text(jiter, peek)? {
+            each(keys.as_slice(), text);
+        }
+        keys.pop();
+        key = jiter.next_key().map_err(drop)?.map(str::to_owned);
+    }
+    Ok(())
+}
+
+/// Every field of `json` with its text ([`read_field_text`]), in document
+/// order; `None` when `json` is not well-formed JSON. A document that is not
+/// an object has no fields.
+pub(crate) fn field_texts(json: &str) -> Option<Vec<(Vec<String>, String)>> {
+    let mut out = Vec::new();
+    walk_fields(json, &|_| true, &mut |keys, text| {
+        out.push((keys.to_vec(), text))
+    })?;
+    Some(out)
+}
+
+/// The text of the field at `keys` in `json` ([`read_field_text`]); `None`
+/// when the field has none or `json` is not well-formed JSON.
+pub(crate) fn field_text(json: &str, keys: &[&str]) -> Option<String> {
+    let mut found = None;
+    let want = |at: &[String]| at.len() <= keys.len() && at.iter().zip(keys).all(|(a, b)| a == b);
+    walk_fields(json, &want, &mut |at, text| {
+        if at.len() == keys.len() {
+            found = Some(text);
+        }
+    })?;
+    found
+}
+
+/// Walk `json`'s fields; `None` when it is not well-formed JSON, a value
+/// after the document's own included.
+fn walk_fields(
+    json: &str,
+    want: &dyn Fn(&[String]) -> bool,
+    each: &mut dyn FnMut(&[String], String),
+) -> Option<()> {
+    let mut jiter = Jiter::new(json.as_bytes());
+    let peek = jiter.peek().ok()?;
+    if peek == Peek::Object {
+        walk_object(&mut jiter, &mut Vec::new(), want, each).ok()?;
+    } else {
+        jiter.known_skip(peek).ok()?;
+    }
+    jiter.finish().ok()
 }
