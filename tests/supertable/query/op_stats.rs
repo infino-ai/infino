@@ -939,14 +939,10 @@ fn the_reader_level_sql_surface_reports_materialized_rows() {
 /// Rows in the SQL fixture.
 const SQL_ROWS: usize = 64;
 
-/// A second connection on [`sql_fixture`]'s catalog in `dir` that answers
-/// `information_schema` (off by default).
+/// A second connection on [`sql_fixture`]'s catalog in `dir`, with no table
+/// open, so a describe reads storage rather than answering from a live handle.
 fn describing(dir: &TempDir) -> Connection {
-    connect_with(
-        dir.path().to_str().expect("utf-8 path"),
-        ConnectOptions::new().with_information_schema(true),
-    )
-    .expect("connect")
+    connect(dir.path().to_str().expect("utf-8 path")).expect("connect")
 }
 
 /// A storage-backed catalog connection with one FTS-indexed table whose

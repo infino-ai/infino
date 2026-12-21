@@ -387,7 +387,8 @@ pub(crate) struct KeptTables {
     pub(crate) statistics: bool,
     pub(crate) declared_types: bool,
     /// Whether the statement reads `information_schema`, directly or through
-    /// a `SHOW` statement the planner rewrites into it.
+    /// a `SHOW` statement the planner rewrites into it. Never true in a kept
+    /// entry: such a statement is planned afresh each time.
     pub(crate) describes_catalog: bool,
     /// The columns the statement may name, when it can only read those
     /// (see [`NamedColumns`]); `None` when it may read every column.

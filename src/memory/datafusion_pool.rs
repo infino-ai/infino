@@ -275,11 +275,9 @@ pub(crate) fn budgeted_session_context(
     config.options_mut().execution.parquet.pushdown_filters = false;
 
     // Expose the `information_schema` virtual tables (`tables`, `columns`, …)
-    // so schema-introspection queries can plan and run: `SHOW TABLES`,
-    // `SHOW COLUMNS`, and `SELECT ... FROM information_schema.columns`.
-    // Whether a connection answers them is its own switch
-    // (`ConnectOptions::with_information_schema`), checked before planning.
-    // The provider is synthesized lazily from the registered catalog, so it
+    // so schema-introspection queries plan and run: `SHOW TABLES`,
+    // `SHOW COLUMNS`, and `SELECT ... FROM information_schema.columns`. The
+    // provider is synthesized lazily from the registered catalog, so it
     // reflects exactly the tables registered into the session.
     config.options_mut().catalog.information_schema = true;
 
