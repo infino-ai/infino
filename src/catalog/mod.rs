@@ -164,7 +164,10 @@ use crate::{
     supertable::{
         Supertable as SupertableHandle,
         gc::RECLAIM_CONCURRENCY,
-        manifest::{ManifestLoadError, ManifestSnapshot, disk_cache::MetadataDiskCache},
+        manifest::{
+            ManifestLoadError, ManifestSnapshot, commit::POINTER_PATH,
+            disk_cache::MetadataDiskCache,
+        },
         options::SupertableOptions,
         query::{
             covered_agg::prepare_aggregate_inputs,
@@ -1234,9 +1237,11 @@ impl Connection {
     /// object store's own delete semantics (deleting a missing key is not an
     /// error), which the whole engine is built on.
     ///
-    /// Unregistering is always logical and O(1): the `name → location`
-    /// entry leaves the catalog, and readers pinned to a pre-drop
-    /// snapshot keep working. `purge` additionally deletes the table's
+    /// Unregistering is O(1): the `name → location` entry leaves the
+    /// catalog and the table's pointer is deleted, so a connection elsewhere
+    /// that has the table open stops serving it at its next pointer check.
+    /// Readers pinned to a pre-drop snapshot keep working. `purge`
+    /// additionally deletes the table's
     /// storage subtree (its unique per-creation location) after the
     /// catalog commit — the name is gone first, so a crash mid-purge
     /// can only leave unreferenced orphans, never a half-deleted live
@@ -1302,28 +1307,43 @@ impl Connection {
                     &shared_io_runtime(),
                 )
                 .map_err(|e| e.with_context("drop_table", Some(name)))?;
-                if let (true, Some(location)) = (purge, location) {
-                    // Delete everything under the table's unique
-                    // location. Listing is component-aware, so a sibling
-                    // location sharing a string prefix never matches;
-                    // deletes are idempotent, so re-running after a
-                    // partial failure converges. At most
-                    // `RECLAIM_CONCURRENCY` in flight, as GC deletes: a
-                    // table can hold many thousands of objects, and dialing
-                    // a connection for each at once crowds the client.
-                    bridge_on_runtime(
-                        async {
-                            let objects = root.list_with_prefix(&location).await?;
-                            stream::iter(&objects)
-                                .map(|uri| root.delete(uri))
-                                .buffer_unordered(RECLAIM_CONCURRENCY)
-                                .try_collect::<()>()
-                                .await?;
-                            Ok::<(), StorageError>(())
-                        },
-                        &shared_io_runtime(),
-                    )
-                    .map_err(|e| InfinoError::from(e).with_context("drop_table", Some(name)))?;
+                match (purge, location) {
+                    (true, Some(location)) => {
+                        // Delete everything under the table's unique
+                        // location. Listing is component-aware, so a sibling
+                        // location sharing a string prefix never matches;
+                        // deletes are idempotent, so re-running after a
+                        // partial failure converges. At most
+                        // `RECLAIM_CONCURRENCY` in flight, as GC deletes: a
+                        // table can hold many thousands of objects, and dialing
+                        // a connection for each at once crowds the client.
+                        bridge_on_runtime(
+                            async {
+                                let objects = root.list_with_prefix(&location).await?;
+                                stream::iter(&objects)
+                                    .map(|uri| root.delete(uri))
+                                    .buffer_unordered(RECLAIM_CONCURRENCY)
+                                    .try_collect::<()>()
+                                    .await?;
+                                Ok::<(), StorageError>(())
+                            },
+                            &shared_io_runtime(),
+                        )
+                        .map_err(|e| InfinoError::from(e).with_context("drop_table", Some(name)))?;
+                    }
+                    // Without purge every file of the table stays but its
+                    // pointer. Another connection that has the table open
+                    // checks that pointer, and its absence is how it learns
+                    // the table was dropped and opens whatever the catalog
+                    // names now.
+                    (false, Some(location)) => {
+                        bridge_on_runtime(
+                            root.delete(&format!("{location}/{POINTER_PATH}")),
+                            &shared_io_runtime(),
+                        )
+                        .map_err(|e| InfinoError::from(e).with_context("drop_table", Some(name)))?;
+                    }
+                    (_, None) => {}
                 }
                 // The table's local disk cache goes with it: its bytes belong
                 // to a generation nothing will read again. Under the gate, so
@@ -5584,6 +5604,24 @@ mod tests {
         found
     }
 
+    /// Superfiles under `root`, recursively.
+    fn superfile_count(root: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(root) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .map(|path| {
+                if path.is_dir() {
+                    superfile_count(&path)
+                } else {
+                    usize::from(path.to_string_lossy().ends_with(".sf.parquet"))
+                }
+            })
+            .sum()
+    }
+
     /// Two connections over one storage root, the shape of a database served by
     /// more than one process. One drops and purges a table; the other has it warm
     /// in its per-process handle cache, which the drop never reaches, and must
@@ -5641,6 +5679,82 @@ mod tests {
         assert!(
             msg.contains("docs") && !msg.contains(".sf.parquet"),
             "expected a missing-table error naming docs, got {err:?}"
+        );
+    }
+
+    /// Two connections over one storage root. One drops a table without purging
+    /// it and creates a new table under the same name; the other has the old
+    /// table warm, and must open the table the catalog now names.
+    #[test]
+    fn a_table_re_created_under_its_name_is_served_from_a_peer_connections_warm_handle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let strong = || ConnectOptions::new().with_read_consistency(Consistency::Strong);
+        let writer = connect_with(&uri, strong()).expect("connect writer");
+        let peer = connect_with(&uri, strong()).expect("connect peer");
+
+        writer
+            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create_table")
+            .append(&build_title_batch(&["the quick brown fox"]), None)
+            .expect("append");
+        assert_eq!(count_rows(&peer, "docs"), 1, "peer reads the seeded row");
+
+        writer
+            .drop_table("docs", false)
+            .expect("drop without purge");
+        writer
+            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("re-create")
+            .append(&build_title_batch(&["a lazy dog", "a sleepy cat"]), None)
+            .expect("append to the new table");
+
+        // The first use finds the pointer gone; the next one opens anew.
+        let _ = peer.query_sql("SELECT COUNT(*) FROM docs");
+        assert_eq!(
+            count_rows(&peer, "docs"),
+            2,
+            "peer reads the re-created table, not the dropped one"
+        );
+    }
+
+    /// A table another connection drops without purging is no longer served
+    /// from a warm handle, and every file of it but its pointer is kept.
+    #[test]
+    fn a_table_dropped_elsewhere_without_purge_is_not_served() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let strong = || ConnectOptions::new().with_read_consistency(Consistency::Strong);
+        let writer = connect_with(&uri, strong()).expect("connect writer");
+        let peer = connect_with(&uri, strong()).expect("connect peer");
+        writer
+            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create_table")
+            .append(&build_title_batch(&["the quick brown fox"]), None)
+            .expect("append");
+        assert_eq!(count_rows(&peer, "docs"), 1, "peer reads the seeded row");
+        let pointers = pointer_files(dir.path()).len();
+        let superfiles = superfile_count(dir.path());
+        assert!(superfiles > 0, "the table has superfiles to keep");
+
+        writer
+            .drop_table("docs", false)
+            .expect("drop without purge");
+
+        let _ = peer.query_sql("SELECT COUNT(*) FROM docs");
+        let err = peer
+            .open_table("docs")
+            .expect_err("the dropped table must not open");
+        assert!(matches!(err, InfinoError::NotFound(_)), "got {err:?}");
+        assert_eq!(
+            pointer_files(dir.path()).len(),
+            pointers - 1,
+            "the table's pointer is deleted"
+        );
+        assert_eq!(
+            superfile_count(dir.path()),
+            superfiles,
+            "its superfiles are kept"
         );
     }
 
