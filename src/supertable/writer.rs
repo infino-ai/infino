@@ -18259,6 +18259,14 @@ pub(crate) async fn try_commit_attempt(
     outcome
 }
 
+/// Records a lost race under `at`, the pointer read that found it, when `e` is the contention
+/// error.
+fn note_lost(e: &SupertableCommitError, at: &'static str) {
+    if matches!(e, SupertableCommitError::WriteContentionExhausted) {
+        record("lost", at);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn commit_attempt(
     storage: Arc<dyn StorageProvider>,
@@ -18335,6 +18343,8 @@ async fn commit_attempt(
     };
     let ((written, upload_took), (prev_etag, prior_root)) = tokio::join!(upload, reads);
     written?;
+    // An attempt whose first read already lost skips the update and its part reads.
+    let prev_etag = prev_etag.inspect_err(|e| note_lost(e, "pointer_check"))?;
     // 2. The manifest update runs only once the reads are back. On a handle
     //    whose summaries are not loaded it reads them with a nested blocking
     //    bridge on this thread; a read still pending beside it could wake
@@ -18365,12 +18375,18 @@ async fn commit_attempt(
     ))
     .await;
     // A purge during the uploads deletes the parts an update on a lazily loaded handle reads, so a
-    // failed update reports the pointer's state first: a purged table refuses as purged.
+    // failed update reports the pointer's state again (the first read was checked above): a
+    // purged table refuses as purged. Any failure rereads it: on a base a peer has moved, the
+    // retry is what the caller needs.
     let (mut new_manifest, parts_to_write) = match updated {
         Ok(updated) => updated,
         Err(e) => {
-            prev_etag?;
-            get_current_manifest_etag(&storage, Arc::clone(&current_manifest)).await?;
+            get_current_manifest_etag(&storage, Arc::clone(&current_manifest))
+                .await
+                .inspect_err(|read| {
+                    note_lost(read, "pointer_recheck");
+                    debug!(update_error = ?e, "the pointer reread replaces the update's error");
+                })?;
             return Err(e.into());
         }
     };
@@ -18383,19 +18399,10 @@ async fn commit_attempt(
     //     under its prefix. Otherwise a short upload, such as one document's, skips the read. The
     //     swap still fences on the etag read beside the uploads. Awaited alone, after the
     //     update's bridge, so no other pending read can wake this thread during it.
-    let prev_etag = prev_etag.inspect_err(|e| {
-        if matches!(e, SupertableCommitError::WriteContentionExhausted) {
-            record("lost", "pointer_check");
-        }
-    })?;
     if recheck_pointer || upload_took >= REREAD_POINTER_AFTER {
         get_current_manifest_etag(&storage, Arc::clone(&current_manifest))
             .await
-            .inspect_err(|e| {
-                if matches!(e, SupertableCommitError::WriteContentionExhausted) {
-                    record("lost", "pointer_recheck");
-                }
-            })?;
+            .inspect_err(|e| note_lost(e, "pointer_recheck"))?;
     }
 
     // 2a. Name any already-written sidecar in this same successor; a later
@@ -32129,6 +32136,7 @@ mod pointer_reread_tests {
             committed.load(Ordering::SeqCst),
             "the peer committed mid-upload"
         );
+        assert!(contention.recent(), "the lost attempt marks the handle");
         assert!(
             matches!(err, SupertableCommitError::WriteContentionExhausted),
             "{err:?}"
@@ -32155,6 +32163,46 @@ mod pointer_reread_tests {
         assert!(!contention.recent(), "every commit after the loss has won");
         contention.note(&Ok(()));
         assert!(!contention.recent());
+    }
+
+    /// An attempt whose first pointer read already lost returns before its manifest update, so a
+    /// lazily opened handle reads no part for it.
+    #[test]
+    fn an_attempt_on_a_stale_base_skips_the_update() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, false);
+        let st = table(&storage);
+        let lazy = lazily_opened(&storage);
+        commit_titles(&st, &["peer"]);
+        let part_read = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&part_read);
+        storage.during_update(move || seen.store(true, Ordering::SeqCst));
+
+        let err = attempt_adding(&lazy, &[fp_entry(1)], &CommitContention::default())
+            .expect_err("the base is stale");
+        assert!(
+            matches!(err, SupertableCommitError::WriteContentionExhausted),
+            "{err:?}"
+        );
+        assert!(
+            !part_read.load(Ordering::SeqCst),
+            "the update read a manifest part after the first read lost"
+        );
+    }
+
+    /// A winning attempt on a handle that lost a race counts one commit off the mark.
+    #[test]
+    fn a_winning_attempt_counts_one_off_a_lost_race() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, false);
+        let st = table(&storage);
+        let contention = CommitContention::default();
+        contention.note::<()>(&Err(SupertableCommitError::WriteContentionExhausted));
+        attempt(&st, &contention).expect("the attempt publishes");
+        assert_eq!(
+            contention.commits_left.load(Ordering::Relaxed),
+            RECHECK_COMMITS_AFTER_LOSS - 1
+        );
     }
 
     /// A short upload, one document's, reads the pointer once.
