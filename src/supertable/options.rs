@@ -797,11 +797,13 @@ pub struct SupertableOptions {
     /// [`CommitError::WriteContentionExhausted`](crate::supertable::CommitError::WriteContentionExhausted).
     /// Each retry refreshes the in-memory state from storage and
     /// rebuilds the commit on top, after a jittered exponential backoff
-    /// (10 ms, doubling to about 640 ms). A race lost to a writer that
-    /// published since the last lost race is not counted, since the table
-    /// made progress. A commit that keeps losing to publishing writers
-    /// still stops after 256 attempts in all, about 2.7 minutes of
-    /// backoff. Default `10`.
+    /// (10 ms, doubling to about 640 ms). In an append's commit, a race lost
+    /// to a writer that published since the last lost race is not counted,
+    /// since the table made progress. Up to this many races lost to a
+    /// manifest list already at the id (a writer still publishing, or one
+    /// that crashed) are not counted between two publishes either. A commit
+    /// that keeps losing to publishing writers still stops after 256 attempts
+    /// in all, about 2.7 minutes of backoff. Default `10`.
     pub max_commit_retries: u32,
     /// How long the table remembers an idempotency token after the commit
     /// that recorded it. Past it the token's entry is dropped when the next
