@@ -1,0 +1,122 @@
+{
+  "format_version": "4.0",
+  "manifest_id": 10,
+  "options_hash": "blake3:c9e7fc9e3f52b5067babce99a7c27fc003888033cfc8becd882788e24da5242c",
+  "schema": {
+    "fields": [
+      {
+        "id": 1,
+        "index": {
+          "analyzer": "standard",
+          "b": 0.75,
+          "k1": 1.2000000476837158,
+          "kind": "fts",
+          "positions": true,
+          "stored": true
+        },
+        "name": "body",
+        "nullable": false,
+        "type": "large_utf8"
+      },
+      {
+        "id": 2,
+        "index": {
+          "analyzer": "standard",
+          "b": 0.75,
+          "k1": 1.2000000476837158,
+          "kind": "fts",
+          "positions": false,
+          "stemmer": "english",
+          "stopwords": "english",
+          "stored": true
+        },
+        "name": "title",
+        "nullable": false,
+        "type": "large_utf8"
+      }
+    ],
+    "last_field_id": 2,
+    "max_depth": 20,
+    "max_fields": 10000,
+    "schema_id": 1,
+    "tombstoned": []
+  },
+  "id_column": "_id",
+  "commit_token": "fe311b02-5d48-4405-bc4b-1cb86ffebc8e",
+  "vector_index_storage_prefix": null,
+  "deleted_user_ids_inline_b64": null,
+  "slow_vector_state_uri": null,
+  "slow_vector_state_content_hash": null,
+  "term_index_uri": "term-index/root-dd0716ff50270ada358b861d91cca7046f6824919e02dc9b6fd0068292e24f2f.bin",
+  "term_index_content_hash": "blake3:dd0716ff50270ada358b861d91cca7046f6824919e02dc9b6fd0068292e24f2f",
+  "term_index_complete": true,
+  "partition_strategy": {
+    "kind": "ingestion_time",
+    "granularity_secs": 86400
+  },
+  "global_vector_index": null,
+  "drained_ranges": [],
+  "parts": [
+    {
+      "part_id": "e03cae9c-9e57-4fcc-adc3-41b07f23e930",
+      "uri": "manifest-parts/part-4a32440670dc5510a6ac9cf0f83591626bfa8ee18422bc4231e70b79a13ebebc.avro.zst",
+      "n_superfiles": 5,
+      "size_bytes_compressed": 332383,
+      "size_bytes_uncompressed": 332383,
+      "content_hash": "blake3:4a32440670dc5510a6ac9cf0f83591626bfa8ee18422bc4231e70b79a13ebebc",
+      "routing_uri": "manifest-parts/part-4a32440670dc5510a6ac9cf0f83591626bfa8ee18422bc4231e70b79a13ebebc.avro.zst",
+      "routing_content_hash": "blake3:4a32440670dc5510a6ac9cf0f83591626bfa8ee18422bc4231e70b79a13ebebc",
+      "id_range": [
+        "33153090926943869672019508330496",
+        "33153093620469860949560704107495"
+      ],
+      "scalar_stats_agg": {},
+      "scalar_stats_agg_ipc": "/////2gCAAAQAAAAAAAKAAwACgAJAAQACgAAABAAAAAAAQQACAAIAAAABAAIAAAABAAAAAsAAAAEAgAAxAEAAJABAABgAQAANAEAAAABAADUAAAAqAAAAHQAAAA8AAAABAAAADj+//8QAAAAFAAAAAAAAQIQAAAAIv7//0AAAAAAAAAADwAAADQyOTQ5NjcyOTVfX21heABs/v//EAAAABQAAAAAAAECEAAAAFb+//9AAAAAAAAAAA8AAAA0Mjk0OTY3Mjk1X19taW4AoP7//xAAAAAUAAAAAAABAhAAAACK/v//QAAAAAAAAAAIAAAAMl9fbnVsbHMAAAAA0P7//xQAAAAMAAAAAAABFAwAAAAAAAAAWP///wYAAAAyX19tYXgAAPj+//8UAAAADAAAAAAAARQMAAAAAAAAAID///8GAAAAMl9fbWluAAAg////EAAAABQAAAAAAAECEAAAAAr///9AAAAAAAAAAAgAAAAxX19udWxscwAAAABQ////FAAAAAwAAAAAAAEUDAAAAAAAAADY////BgAAADFfX21heAAAeP///xgAAAAMAAAAAAABFBAAAAAAAAAABAAEAAQAAAAGAAAAMV9fbWluAACk////EAAAABQAAAAAAAECEAAAAI7///9AAAAAAAAAAAgAAAAwX19udWxscwAAAADU////FAAAAAwAAAAAAAEHEAAAAAAAAADC////JgAAAAYAAAAwX19tYXgAABAAFAAQAA4ADwAEAAAACAAQAAAAHAAAAAwAAAAAAAEHGAAAAAAAAAAAAAYACAAEAAYAAAAmAAAABgAAADBfX21pbgAA/////6gCAAAQAAAADAAaABgAFwAEAAgADAAAACAAAAAIAgAAAAAAAAAAAAAAAAADBAAKABgADAAIAAQACgAAAMwAAAAQAAAAAQAAAAAAAAAAAAAACwAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAABoAAAAAAAAAAAAAAAEAAAAAAAAACAAAAAAAAAAQAAAAAAAAABgAAAAAAAAAAQAAAAAAAAAgAAAAAAAAABAAAAAAAAAAMAAAAAAAAAABAAAAAAAAADgAAAAAAAAACAAAAAAAAABAAAAAAAAAAAEAAAAAAAAASAAAAAAAAAAQAAAAAAAAAFgAAAAAAAAAhAAAAAAAAADgAAAAAAAAAAEAAAAAAAAA6AAAAAAAAAAQAAAAAAAAAPgAAAAAAAAAawAAAAAAAABoAQAAAAAAAAEAAAAAAAAAcAEAAAAAAAAIAAAAAAAAAHgBAAAAAAAAAQAAAAAAAACAAQAAAAAAABAAAAAAAAAAkAEAAAAAAAAWAAAAAAAAAKgBAAAAAAAAAQAAAAAAAACwAQAAAAAAABAAAAAAAAAAwAEAAAAAAAATAAAAAAAAANgBAAAAAAAAAQAAAAAAAADgAQAAAAAAAAgAAAAAAAAA6AEAAAAAAAABAAAAAAAAAPABAAAAAAAACAAAAAAAAAD4AQAAAAAAAAEAAAAAAAAAAAIAAAAAAAAIAAAAAAAAAP8AAAAAAAAAAAAAdLyeuBmcD2pzogEAAP8AAAAAAAAA5wMAmlUJ4m/8SWxzogEAAP8AAAAAAAAAAAAAAAAAAAD/AAAAAAAAAAAAAAAAAAAAhAAAAAAAAABldmVyeSBibG9jazAgZXZlbiB3MDAwIHcwMDAgdzE5MiB3MDAzIHcyNjEgdzEzMiB3MTk0IHcxMzggdzA0NSB3MDIxIHcyMDAgdzE5OSB3MjQ5IHcyMjYgdzE2NSB3MTI3IHcwMDggdzMwMiB3Mjk1IHcwMjUgdzMyNyB3MDA1IHcwNjYAAAAA/wAAAAAAAAAAAAAAAAAAAGsAAAAAAAAAZXZlcnkgYmxvY2s5IHczNzAgdzA0MyB3MjQzIHcwMDAgdzIxNCB3MzE3IHczMTkgdzA0MiB3MTcxIHcwMTQgdzAwNiB3MDYwIHcwMjkgdzE4NCB3Mjc1IHcwMDEgdzAwMCB3MzU5IHcyMjUAAAAAAP8AAAAAAAAAAAAAAAAAAAD/AAAAAAAAAAAAAAAAAAAAFgAAAAAAAABjYXQgcmFuIGNvbm5lY3RlZCBjYXRzAAD/AAAAAAAAAAAAAAAAAAAAEwAAAAAAAAB0aGUgcnVubmluZyBjYXQgcmFuAAAAAAD/AAAAAAAAAAAAAAAAAAAA/wAAAAAAAAABAAAAAAAAAP8AAAAAAAAACgAAAAAAAAD/////AAAAAA==",
+      "fts_summary_agg": {
+        "1": {
+          "term_bloom_union": "",
+          "n_terms_distinct": 415,
+          "term_range_union": {
+            "min": "YmxvY2s4MA==",
+            "max": "dzM5OQ=="
+          },
+          "length_stats": {
+            "total_tokens": 26441,
+            "n_scored_docs": 1000
+          }
+        },
+        "2": {
+          "term_bloom_union": "",
+          "n_terms_distinct": 5,
+          "term_range_union": {
+            "min": "Y2F0",
+            "max": "cnVubmVy"
+          },
+          "length_stats": {
+            "total_tokens": 3499,
+            "n_scored_docs": 1000
+          }
+        }
+      },
+      "fts_length_totals": {
+        "1": {
+          "total_tokens": 237878,
+          "n_scored_docs": 9000
+        },
+        "2": {
+          "total_tokens": 31500,
+          "n_scored_docs": 9000
+        }
+      },
+      "summaries_uri": "manifest-summaries/summ-124ee16d3b1c5b7d4a7bf65eca8dd670f1698c9d168d672866c86202725c6383.bin",
+      "summaries_content_hash": "blake3:124ee16d3b1c5b7d4a7bf65eca8dd670f1698c9d168d672866c86202725c6383",
+      "summaries_size_bytes": 38084
+    }
+  ],
+  "tombstone_seqs": {
+    "a0e26c8a-fb26-4c68-b416-4ac3b9c29aa3": 8,
+    "c822bf03-b869-4e72-a51c-91a4e012094d": 7
+  },
+  "superseded_cells": {},
+  "split_checks": {}
+}

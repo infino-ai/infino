@@ -974,6 +974,27 @@ impl Connection {
         Ok(Supertable::from_local(self.open_table_handle(name)?))
     }
 
+    /// Open table `name` through the storage `wrap` returns for its own,
+    /// with no disk cache and outside the connection's handle cache, so a
+    /// test can meter or fault every read the table makes.
+    #[cfg(feature = "test-helpers")]
+    pub fn open_table_with_storage(
+        &self,
+        name: &str,
+        wrap: impl FnOnce(Arc<dyn StorageProvider>) -> Arc<dyn StorageProvider>,
+    ) -> Result<Supertable, InfinoError> {
+        let CatalogStore::Storage { root, .. } = &self.inner.store else {
+            return Err(InfinoError::Unsupported(
+                "open_table_with_storage needs a storage-backed catalog".to_string(),
+            ));
+        };
+        let resolved = self.resolve_table(root, name, "open_table")?;
+        let options = resolved.options.with_storage(wrap(resolved.storage));
+        let handle = SupertableHandle::open(options)
+            .map_err(|e| InfinoError::from(e).with_context("open_table", Some(name)))?;
+        Ok(Supertable::from_local(handle))
+    }
+
     /// The schema document of table `name`: its live columns with their
     /// ids, types, nullability and indexes, the field cap, and the
     /// `schema_id` a write can compare against. What this returns is also
@@ -3134,7 +3155,7 @@ mod tests {
     use super::*;
     use crate::{
         Analyzer, Bm25FieldsOptions, Bm25SearchOptions, BoolMode, CompactionSettings, Consistency,
-        FieldClause, FieldPatch, Metric, OptimizeOptions, ReindexOptions, SchemaPatch, Stemmer,
+        FieldClause, FieldPatch, Metric, OptimizeOptions, OptimizeSteps, SchemaPatch, Stemmer,
         Stopwords,
         catalog::manifest::CATALOG_PATH,
         memory::stop::{current as current_stop, stopping},
@@ -11539,7 +11560,7 @@ mod tests {
         /// Flag filters give the rows SQL's own logic gives, on a table with a text index,
         /// whichever files hold the flag index: after appends some of which are written without
         /// it (as an engine without one writes them), after deletes, after a compaction that
-        /// merges the files with and without it, and after a reindex.
+        /// merges the files with and without it, and after an upgrade.
         #[test]
         fn flag_filters_match_sql_logic_through_every_change(
             (appends, deleted) in flag_appends(),
@@ -11629,14 +11650,23 @@ mod tests {
         );
     }
 
-    /// A reindex finds the files written without the flag index, derives it for them from
+    /// Optimize options that run the format upgrade alone.
+    fn upgrade_only() -> OptimizeOptions {
+        OptimizeOptions::default().with_steps(OptimizeSteps {
+            drain_hidden_cells: false,
+            compact: false,
+            ..OptimizeSteps::default()
+        })
+    }
+
+    /// An upgrade finds the files written without the flag index, derives it for them from
     /// their rows, and leaves the text index as it was: the filters read the same rows before
     /// and after, and a second run finds nothing to do. Before it, the file without the index
     /// leaves a flag a row filter, read from its column; after it, the index answers the flag.
     /// On a table with a text index the repair carries the text; on one without, the old file
     /// has no full-text blob at all, and the repair writes one that holds just the flag index.
     #[test]
-    fn reindex_derives_the_flag_index_a_file_lacks() {
+    fn an_upgrade_derives_the_flag_index_a_file_lacks() {
         let with_text = [
             FlagExpr::Bare(0),
             FlagExpr::And(Box::new(FlagExpr::Red), Box::new(FlagExpr::Bare(1))),
@@ -11655,13 +11685,13 @@ mod tests {
             ),
             FlagExpr::Or(Box::new(FlagExpr::Bare(1)), Box::new(FlagExpr::IsFalse(2))),
         ];
-        reindex_derives_flags(IndexSpec::new().fts("tag"), &with_text, "text index");
-        reindex_derives_flags(IndexSpec::new(), &flags_only, "no text index");
+        upgrade_derives_flags(IndexSpec::new().fts("tag"), &with_text, "text index");
+        upgrade_derives_flags(IndexSpec::new(), &flags_only, "no text index");
     }
 
-    /// One table of [`reindex_derives_the_flag_index_a_file_lacks`]: an old file without the
-    /// flag index and a new one with it, reindexed twice.
-    fn reindex_derives_flags(spec: IndexSpec, exprs: &[FlagExpr], shape: &str) {
+    /// One table of [`an_upgrade_derives_the_flag_index_a_file_lacks`]: an old file without the
+    /// flag index and a new one with it, upgraded twice.
+    fn upgrade_derives_flags(spec: IndexSpec, exprs: &[FlagExpr], shape: &str) {
         let dir = tempfile::tempdir().expect("tempdir");
         let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
         let table = conn
@@ -11690,37 +11720,40 @@ mod tests {
             "{shape}: the first file holds no flag index"
         );
         let rows: Vec<FlagRow> = old.into_iter().chain(new).collect();
-        check_flag_exprs(&conn, &rows, exprs, &format!("{shape}, before the reindex"));
+        check_flag_exprs(&conn, &rows, exprs, &format!("{shape}, before the upgrade"));
         let bare = format!("SELECT title FROM flagprop WHERE {}", FLAG_NAMES[0]);
         let plan = plan_of(&conn, &bare);
         assert!(
             plan.contains("Filter: "),
             "{shape}: a file without the flag index leaves the flag a row filter:\n{plan}"
         );
-        let report = table
-            .reindex(&ReindexOptions::default())
-            .unwrap_or_else(|e| panic!("{shape}: reindex: {e}"));
+        let stale = table
+            .optimize_status(&upgrade_only())
+            .unwrap_or_else(|e| panic!("{shape}: status: {e}"));
         assert_eq!(
-            report.rewritten, 1,
-            "{shape}: the file without the flag index is rewritten"
+            stale.needing_upgrade, 1,
+            "{shape}: the file without the flag index is behind"
         );
+        table
+            .optimize(&upgrade_only())
+            .unwrap_or_else(|e| panic!("{shape}: upgrade: {e}"));
         assert!(
             every_file_flagged(&table),
-            "{shape}: the reindex derives the flag index"
+            "{shape}: the upgrade derives the flag index"
         );
-        check_flag_exprs(&conn, &rows, exprs, &format!("{shape}, after the reindex"));
+        check_flag_exprs(&conn, &rows, exprs, &format!("{shape}, after the upgrade"));
         let plan = plan_of(&conn, &bare);
         assert!(
             !plan.contains("Filter: "),
             "{shape}: with the flag index in every file, it answers the flag whole:\n{plan}"
         );
-        let again = table.reindex(&ReindexOptions::default()).expect("reindex");
-        assert_eq!(again.rewritten, 0, "{shape}: nothing is left to repair");
+        let again = table.optimize_status(&upgrade_only()).expect("status");
+        assert!(again.is_current(), "{shape}: nothing is left to repair");
     }
 
     /// A repair derives a file's flag index by column id, not name: after a rename the flag
     /// keeps the rows the file holds under its old name, and a column re-added under a dropped
-    /// one's name holds none of the old file's rows. Checked for a reindex and for a merge, with
+    /// one's name holds none of the old file's rows. Checked for an upgrade and for a merge, with
     /// the rename alone (the old file is carried, its columns under their old names) and with a
     /// drop and re-add beside it.
     #[test]
@@ -11794,7 +11827,7 @@ mod tests {
                         .expect("optimize");
                 }
                 false => {
-                    table.reindex(&ReindexOptions::default()).expect("reindex");
+                    table.optimize(&upgrade_only()).expect("upgrade");
                 }
             }
             assert!(

@@ -1,0 +1,29 @@
+{
+  "format_version": "1.0",
+  "manifest_id": 0,
+  "options_hash": "blake3:155089fd7b76e2648caec2828c22636d7282de9017d4b4eb999802f68c310647",
+  "schema": "",
+  "id_column": "_id",
+  "fts_columns": [],
+  "vector_columns": [
+    {
+      "column": "emb",
+      "dim": 16,
+      "rot_seed": 6840227782638526189,
+      "metric": "l2sq"
+    }
+  ],
+  "vector_index_storage_prefix": "_infino_1dde99b3-7719-4a45-acb2-b34b0ac15888_vector_index",
+  "deleted_user_ids_inline_b64": null,
+  "slow_vector_state_uri": null,
+  "slow_vector_state_content_hash": null,
+  "partition_strategy": {
+    "kind": "ingestion_time",
+    "granularity_secs": 86400
+  },
+  "global_vector_index": null,
+  "drained_ranges": [],
+  "parts": [],
+  "tombstone_seqs": {},
+  "superseded_cells": {}
+}

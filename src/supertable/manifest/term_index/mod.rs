@@ -360,7 +360,7 @@ pub enum TermIndexError {
     /// read. Maintenance rebuilds it from the superfiles.
     #[error(
         "the table's term index ({what}) is at layout version {found} and this engine reads \
-         version {expected}; run optimize() or reindex() on the table to rebuild it"
+         version {expected}; run optimize() on the table to rebuild it"
     )]
     UnsupportedVersion {
         what: &'static str,
@@ -7411,12 +7411,18 @@ mod tests {
         }
     }
 
-    /// Optimize options that merge nothing: the maintenance passes alone.
+    /// Optimize options that rewrite nothing: no merge and no format
+    /// upgrade, so old-format superfiles stay as written. The maintenance
+    /// passes alone.
     fn maintenance_only_options() -> OptimizeOptions {
         OptimizeOptions::compact(CompactionSettings {
             min_fill_percent: 100,
             min_superfiles_for_merge: u64::MAX,
             ..CompactionSettings::default()
+        })
+        .with_steps(OptimizeSteps {
+            upgrade_format: false,
+            ..OptimizeSteps::default()
         })
     }
 

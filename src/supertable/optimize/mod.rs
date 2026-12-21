@@ -10,10 +10,12 @@
 //! implemented here.
 
 pub(crate) mod compact;
+pub(crate) mod upgrade;
 
 use std::time::Instant;
 
 use compact::max_merge_input_bytes;
+use upgrade::UPGRADE_NEEDS_EVERY_PART;
 
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
@@ -51,6 +53,9 @@ fn step_planning_from_every_part(opts: &OptimizeOptions) -> Option<&'static str>
     if opts.steps.compact {
         return Some(COMPACTION_NEEDS_EVERY_PART);
     }
+    if opts.steps.upgrade_format {
+        return Some(UPGRADE_NEEDS_EVERY_PART);
+    }
     #[cfg(feature = "graph-index")]
     if opts.adjacency.is_some() && opts.steps.refresh_adjacency_spec {
         return Some(ADJACENCY_NEEDS_EVERY_PART);
@@ -59,11 +64,13 @@ fn step_planning_from_every_part(opts: &OptimizeOptions) -> Option<&'static str>
 }
 
 impl Supertable {
-    /// Merge small or underfilled superfiles into larger ones, then run a
+    /// Merge small or underfilled superfiles into larger ones, rewrite every
+    /// superfile in an older format into the current one, then run a
     /// best-effort gc sweep (orphaned superfiles/manifests + dead tombstone
     /// sidecars) and a best-effort WAL sweep (completed mutation state and
-    /// arrow sidecars). Pass [`OptimizeOptions::default`] for engine
-    /// defaults. Requires durable storage.
+    /// arrow sidecars). A superfile that cannot be rewritten fails the call
+    /// once the other steps have run. Pass [`OptimizeOptions::default`] for
+    /// engine defaults. Requires durable storage.
     #[doc(alias = "compact")]
     // Shares every step below with the detached background sweeps, so the
     // span tags it `optimize`: same code, but a caller is blocked on it and
@@ -141,6 +148,22 @@ impl Supertable {
             }
         }
 
+        // A superfile the upgrade cannot rewrite is reported once the steps
+        // below have run: the table is as readable as before, and the indexes
+        // built over it must not wait on a file that may never be rewritten.
+        let mut upgrade_failure = None;
+        if opts.steps.upgrade_format {
+            match self.upgrade_format(opts) {
+                Ok(_) => {}
+                Err(OptimizeError::AlreadyRunning) => return Err(OptimizeError::AlreadyRunning),
+                Err(e) => upgrade_failure = Some(e),
+            }
+            if phase_timers {
+                tracing::info!(secs = __t.elapsed().as_secs_f64(), "[optphase] upgrade");
+                __t = Instant::now();
+            }
+        }
+
         if opts.steps.router_cache_warmup {
             // Centroids have settled at the final generation (drain + compaction);
             // pre-build the centroid-router graph so the next centroid-graph query
@@ -180,7 +203,7 @@ impl Supertable {
                  later optimize republishes"
             );
         }
-        Ok(())
+        upgrade_failure.map_or(Ok(()), Err)
     }
 
     /// The gc steps of [`Self::optimize`]: the storage sweep, then the WAL

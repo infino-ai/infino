@@ -81,14 +81,13 @@ def mutations() -> None:
 
 def repairs() -> None:
     docs = infino.connect("./data").open_table("docs")
-    staleness: infino.StalenessReport = docs.index_staleness()
-    current: bool = staleness.is_current
-    plan: list[infino.PlannedRepair] = docs.reindex_plan(
-        infino.ReindexOptions(mode="rewrite", stale_seal_timeout_ms=60_000)
-    )
-    report: infino.ReindexReport = docs.reindex(infino.ReindexOptions(mode="reanalyze"))
-    unrepairable: list[str] = report.unrepairable_columns
-    _ = (current, [p.superfile_id for p in plan], unrepairable)
+    status: infino.OptimizeStatus = docs.optimize_status()
+    current: bool = status.is_current
+    reanalyzing = infino.OptimizeOptions(reanalyze=True, stale_seal_timeout_ms=60_000)
+    to_upgrade: int = docs.optimize_status(reanalyzing).needing_upgrade
+    docs.optimize(reanalyzing)
+    unrepairable: list[str] = status.unrepairable_columns
+    _ = (current, to_upgrade, unrepairable)
 
 
 def hosted_preview() -> None:
@@ -133,4 +132,4 @@ def rejects_invalid_literals() -> None:
         filter_mode="nand",  # type: ignore[arg-type]
     )
     infino.connect("memory://", cold_fetch_mode="warp_speed")  # type: ignore[arg-type]
-    infino.ReindexOptions(mode="rebuild")  # type: ignore[arg-type]
+    infino.OptimizeOptions(reanalyze="yes")  # type: ignore[arg-type]

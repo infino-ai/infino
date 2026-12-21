@@ -19,12 +19,13 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::prelude::{col, lit};
 use infino::{
     Analyzer, Bm25SearchOptions, BoolMode, ColumnIndex, CompactionSettings, Connection, FieldPatch,
-    FtsField, IndexSpec, Metric, OptimizeOptions, ReindexOptions, SchemaPatch, Supertable, connect,
+    FtsField, IndexSpec, Metric, OptimizeOptions, SchemaPatch, Supertable, connect,
 };
 use tempfile::TempDir;
 
-use crate::reindex_fixture::{
-    TABLE as REINDEX_TABLE, duplicate_vector_region_key, edit_superfiles, lower_recorded_revisions,
+use crate::upgrade_fixture::{
+    TABLE as UPGRADE_TABLE, duplicate_vector_region_key, edit_superfiles, lower_recorded_revisions,
+    upgrade_only,
 };
 
 const TABLE: &str = "wide";
@@ -44,8 +45,8 @@ const GROWTH_WRITES: usize = 4;
 /// Bytes one write's records may differ by between two tables of the same rows: the clock and
 /// the random writer id in each `_id` move its id page by a few, tens at most over four writes.
 const ID_DRIFT_PER_WRITE: u64 = 64;
-/// Writes the reindex fixture makes before it is edited stale.
-const REINDEX_WRITES: usize = 3;
+/// Writes the upgrade fixture makes before it is edited stale.
+const UPGRADE_WRITES: usize = 3;
 /// Dimension of the vector table's embedding column.
 const DIM: usize = 16;
 /// The vector table's embedding column.
@@ -688,54 +689,56 @@ fn a_reanalyzing_merge_records_the_indexed_columns_its_rows_do_not_fill() {
     );
 }
 
-/// A reindex of a file that leaves an indexed column null in every row
+/// An upgrade that re-analyzes a file leaving an indexed column null in every row
 /// repairs it: the column stays in the index as one empty document per row,
 /// the body keeps the columns the rows fill, and the table reads and
 /// searches after the repair.
 #[test]
-fn a_reindex_repairs_a_file_that_leaves_an_indexed_column_null() {
+fn an_upgrade_repairs_a_file_that_leaves_an_indexed_column_null() {
     let dir = TempDir::new().expect("tempdir");
     let db = connect(dir.path().to_str().expect("utf8")).expect("connect");
     let t = db
-        .create_table(REINDEX_TABLE, wide_schema(INDEXED_WIDTH), indexed_spec())
+        .create_table(UPGRADE_TABLE, wide_schema(INDEXED_WIDTH), indexed_spec())
         .expect("create");
     let schema = t.schema();
     let (filled, text, empty) = (column(10), column(TEXT_COLUMN), column(20));
-    for _ in 0..REINDEX_WRITES {
+    for _ in 0..UPGRADE_WRITES {
         t.append(&rows_setting(&schema, &[10, TEXT_COLUMN], "a"), None)
             .expect("append");
     }
     let files = stored_columns(&t);
-    assert!(files.len() >= REINDEX_WRITES, "the fixture wrote {files:?}");
+    assert!(files.len() >= UPGRADE_WRITES, "the fixture wrote {files:?}");
     for stored in &files {
         assert_eq!(stored, &HashSet::from([filled.clone(), text.clone()]));
     }
 
     edit_superfiles(dir.path(), lower_recorded_revisions);
-    let t = db.open_table(REINDEX_TABLE).expect("reopen");
-    let report = t
-        .reindex(&ReindexOptions::reanalyzing())
+    let t = db.open_table(UPGRADE_TABLE).expect("reopen");
+    let stale = t
+        .optimize_status(&upgrade_only(true))
+        .expect("assess the stale table");
+    assert_eq!(stale.needing_upgrade, files.len(), "{stale:?}");
+    assert!(stale.unrepairable_columns.is_empty(), "{stale:?}");
+    t.optimize(&upgrade_only(true))
         .expect("repair a file whose indexed column is null throughout");
-    assert_eq!(report.rewritten, files.len(), "{report:?}");
-    assert!(report.unrepairable_columns.is_empty(), "{report:?}");
     assert!(
-        t.index_staleness(&ReindexOptions::default())
+        t.optimize_status(&upgrade_only(true))
             .expect("assess the repaired table")
             .is_current()
     );
 
-    let rows = REINDEX_WRITES as i64 * ROWS as i64;
+    let rows = UPGRADE_WRITES as i64 * ROWS as i64;
     assert_eq!(
         count(
             &db,
-            &format!("SELECT count(*) FROM {REINDEX_TABLE} WHERE {empty} IS NULL")
+            &format!("SELECT count(*) FROM {UPGRADE_TABLE} WHERE {empty} IS NULL")
         ),
         rows
     );
     assert_eq!(
         count(
             &db,
-            &format!("SELECT count(*) FROM bm25_search('{REINDEX_TABLE}', '{text}', 'a', 1000)")
+            &format!("SELECT count(*) FROM bm25_search('{UPGRADE_TABLE}', '{text}', 'a', 1000)")
         ),
         rows
     );
@@ -1077,12 +1080,12 @@ fn aggregates_over_a_left_out_column_skip_deleted_rows() {
     assert_eq!(answers(&db), expected);
 }
 
-/// A layout-only reindex of files that leave indexed columns out copies
+/// An upgrade without re-analysis of files that leave indexed columns out copies
 /// their bodies and postings as they are: the files keep the columns they
 /// stored, every row of a left-out column stays an empty document, and the
 /// table answers as before.
 #[test]
-fn a_layout_reindex_keeps_the_columns_a_file_leaves_out() {
+fn a_layout_upgrade_keeps_the_columns_a_file_leaves_out() {
     let dir = TempDir::new().expect("tempdir");
     let db = connect(dir.path().to_str().expect("utf8")).expect("connect");
     let item = Arc::new(Field::new("item", DataType::Float32, true));
@@ -1094,19 +1097,19 @@ fn a_layout_reindex_keeps_the_columns_a_file_leaves_out() {
     fields.extend((0..INDEXED_WIDTH).map(|i| Field::new(column(i), DataType::LargeUtf8, true)));
     let t = db
         .create_table(
-            REINDEX_TABLE,
+            UPGRADE_TABLE,
             Arc::new(Schema::new(fields)),
             indexed_spec().vector(EMBEDDING, DIM, Metric::Cosine),
         )
         .expect("create");
     let schema = t.schema();
     let (filled, text, empty) = (column(10), column(TEXT_COLUMN), column(20));
-    for _ in 0..REINDEX_WRITES {
+    for _ in 0..UPGRADE_WRITES {
         t.append(&vector_rows_setting(&schema, &[10, TEXT_COLUMN], "a"), None)
             .expect("append");
     }
     let files = stored_columns(&t);
-    assert!(files.len() >= REINDEX_WRITES, "the fixture wrote {files:?}");
+    assert!(files.len() >= UPGRADE_WRITES, "the fixture wrote {files:?}");
     for stored in &files {
         assert_eq!(
             stored,
@@ -1116,13 +1119,15 @@ fn a_layout_reindex_keeps_the_columns_a_file_leaves_out() {
     }
 
     edit_superfiles(dir.path(), duplicate_vector_region_key);
-    let t = db.open_table(REINDEX_TABLE).expect("reopen");
-    let report = t
-        .reindex(&ReindexOptions::rewriting())
+    let t = db.open_table(UPGRADE_TABLE).expect("reopen");
+    let stale = t
+        .optimize_status(&upgrade_only(false))
+        .expect("assess the stale table");
+    assert_eq!(stale.needing_upgrade, files.len(), "{stale:?}");
+    t.optimize(&upgrade_only(false))
         .expect("rewrite the stale layout");
-    assert_eq!(report.rewritten, files.len(), "{report:?}");
     assert!(
-        t.index_staleness(&ReindexOptions::default())
+        t.optimize_status(&upgrade_only(false))
             .expect("assess the rewritten table")
             .is_current()
     );
@@ -1132,21 +1137,21 @@ fn a_layout_reindex_keeps_the_columns_a_file_leaves_out() {
         "the bodies are carried as stored"
     );
 
-    let rows = REINDEX_WRITES as i64 * ROWS as i64;
+    let rows = UPGRADE_WRITES as i64 * ROWS as i64;
     assert_eq!(
         [
             count(
                 &db,
-                &format!("SELECT count(*) FROM {REINDEX_TABLE} WHERE {empty} IS NULL")
+                &format!("SELECT count(*) FROM {UPGRADE_TABLE} WHERE {empty} IS NULL")
             ),
             count(
                 &db,
-                &format!("SELECT count(*) FROM {REINDEX_TABLE} WHERE {filled} = 'a'")
+                &format!("SELECT count(*) FROM {UPGRADE_TABLE} WHERE {filled} = 'a'")
             ),
             count(
                 &db,
                 &format!(
-                    "SELECT count(*) FROM bm25_search('{REINDEX_TABLE}', '{text}', 'a', 1000)"
+                    "SELECT count(*) FROM bm25_search('{UPGRADE_TABLE}', '{text}', 'a', 1000)"
                 )
             ),
         ],

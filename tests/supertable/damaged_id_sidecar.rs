@@ -3,7 +3,7 @@
 
 //! A table whose superfiles each have a broken block in their id sidecar:
 //! every query still answers, `_id` included, as it would on a good copy, and
-//! a reindex repairs the sidecar.
+//! an optimize repairs the sidecar.
 
 use std::{fs, path::Path, time::Duration};
 
@@ -14,9 +14,9 @@ use infino::{
 };
 use tempfile::TempDir;
 
-use crate::reindex_fixture::{
-    N_DOCS, Staleness, TABLE, edit_superfiles, repairing, superfile_paths, write_stale_table,
-    write_table,
+use crate::upgrade_fixture::{
+    N_DOCS, Staleness, TABLE, edit_superfiles, repairing, superfile_paths, upgrade,
+    write_stale_table, write_table,
 };
 
 /// The sidecar block to break. Each fixture superfile fits in one block, so
@@ -91,13 +91,13 @@ fn a_broken_id_sidecar_block_still_returns_every_id() {
 }
 
 #[test]
-fn a_reindex_rebuilds_a_broken_id_sidecar_block() {
+fn an_upgrade_rebuilds_a_broken_id_sidecar_block() {
     // The fixture table, stale for a layout rewrite, searched once, then with
-    // every superfile's id sidecar broken, and reindexed.
-    //  - the reindex rewrites every superfile, instead of stopping at the first.
+    // every superfile's id sidecar broken, and upgraded.
+    //  - the upgrade rewrites every superfile, instead of stopping at the first.
     //  - every rewritten superfile has a good sidecar again.
     //  - a search returning `_id` gives the same ids as before the break.
-    // This test pins that a reindex repairs a broken sidecar block.
+    // This test pins that an upgrade repairs a broken sidecar block.
     let root = TempDir::new().expect("tempdir");
     let superfiles = write_stale_table(root.path(), Staleness::DuplicatedFooter);
     let want = search_ids(root.path());
@@ -107,10 +107,10 @@ fn a_reindex_rebuilds_a_broken_id_sidecar_block() {
 
     let db = connect(root.path().to_str().expect("utf-8 path")).expect("connect");
     let table = db.open_table(TABLE).expect("open the table");
-    let report = table
-        .reindex(&repairing(Staleness::DuplicatedFooter))
-        .expect("reindex the damaged table");
-    assert_eq!(report.rewritten, superfiles, "{report:?}");
+    assert_eq!(
+        upgrade(&table, &repairing(Staleness::DuplicatedFooter)),
+        superfiles
+    );
     table.gc(Duration::ZERO).expect("collect superseded bytes");
 
     for path in superfile_paths(root.path()) {
