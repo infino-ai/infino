@@ -38,7 +38,7 @@ use futures::TryStreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    resident::{statement_stopped, stopped_memory_let_go},
+    resident::{ROOM_WAIT, statement_stopped, stopped_memory_let_go},
     stop::Stopped,
 };
 use crate::runtime_metrics::ingest::visible_array_bytes;
@@ -51,16 +51,13 @@ const GROWTH_WINDOW: Duration = Duration::from_millis(20);
 /// the earlier one is not weighed. Twice the interval between readings under the limit.
 const STALE_READING: Duration = Duration::from_millis(200);
 
-/// Statements grew little if the one that grew most could do so for this many more windows
-/// ([`GROWTH_WINDOW`]) before the process is over by its tolerance.
-const QUIET_WINDOWS: u64 = 8;
-
 /// The statements that run, or were stopped and still hold memory, and when their growth was
 /// last measured.
 static STATEMENTS: Mutex<Statements> = Mutex::new(Statements {
     list: Vec::new(),
     measured_at: None,
     measured: false,
+    span: Duration::ZERO,
 });
 
 struct Statements {
@@ -70,6 +67,8 @@ struct Statements {
     /// Whether the statements' growth since the previous reading is known: false for the first
     /// window of a stretch over the limit.
     measured: bool,
+    /// The time the last measured growth took place over.
+    span: Duration,
 }
 
 impl Statements {
@@ -91,6 +90,7 @@ impl Statements {
         }
         self.measured_at = Some(now);
         self.measured = fresh;
+        self.span = since.unwrap_or_default();
     }
 }
 
@@ -184,19 +184,20 @@ impl StatementMemory {
     }
 
     /// Whether another statement is the one to stop, the process being over its limit by `excess`
-    /// bytes, of the `tolerance` it may be over by. Weighed by what each grew since the previous
-    /// reading over the limit, not by what it holds:
+    /// bytes. Weighed by what each grew since the previous reading over the limit, not by what it
+    /// holds:
     ///  - one that grew less than another is spared. Growth is what its reservations grew by
     ///    plus what it read: scans, search and batches reserve nothing, so what a statement reads
     ///    stands in for what they hold. A guess, as a statement can read much and keep little;
-    ///  - when none grew, or all grew little ([`QUIET_WINDOWS`]) and some statement holds the excess,
-    ///    only the largest is stopped, and none while a stopped one still holds the excess. A small
-    ///    statement that just started can grow more than a large one that got no CPU.
+    ///  - when none grew, or the room stopping the largest would leave lasts the fastest growth
+    ///    [`ROOM_WAIT`] or more, only the largest holding the excess is stopped, and none while a
+    ///    stopped one still has the excess on its way back. A small statement that just started
+    ///    can grow more than a large one that got no CPU.
     ///
     /// In the first window of a stretch over the limit nothing is measured yet, so each statement
     /// with another beside it is spared for that window. The caller refuses it anyway past its
     /// tolerance.
-    pub(crate) fn is_outweighed(&self, excess: u64, tolerance: u64) -> bool {
+    pub(crate) fn is_outweighed(&self, excess: u64) -> bool {
         let mut statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
         statements.measure(Instant::now());
         let others: Vec<Growth> = statements
@@ -207,7 +208,7 @@ impl StatementMemory {
         if others.is_empty() {
             return false;
         }
-        !statements.measured || outweighs(&others, self.growth(), excess, tolerance)
+        !statements.measured || outweighs(&others, self.growth(), excess, statements.span)
     }
 
     fn held(&self) -> usize {
@@ -236,12 +237,24 @@ impl StatementMemory {
     }
 
     fn growth(&self) -> Growth {
+        let stopped = self.stop.is_cancelled();
         Growth {
             reserved: self.reserved_lately.load(Ordering::Relaxed),
             read: self.read_lately.load(Ordering::Relaxed),
             held: self.held(),
-            stopped: self.stop.is_cancelled(),
+            stopped,
+            returning: match stopped {
+                true => self.on_its_way_back(),
+                false => 0,
+            },
         }
+    }
+
+    /// What a stopped statement still holds that its caller does not: memory it lets go as its
+    /// work ends.
+    fn on_its_way_back(&self) -> u64 {
+        let reserved = self.reserved.load(Ordering::Relaxed);
+        reserved.saturating_sub(self.handed.load(Ordering::Relaxed)) as u64
     }
 }
 
@@ -266,10 +279,7 @@ fn stopped_hold(statements: impl Iterator<Item = Arc<StatementMemory>>) -> u64 {
         .filter(|statement| {
             statement.stop.is_cancelled() && !statement.finished.load(Ordering::Relaxed)
         })
-        .map(|statement| {
-            let reserved = statement.reserved.load(Ordering::Relaxed);
-            reserved.saturating_sub(statement.handed.load(Ordering::Relaxed)) as u64
-        })
+        .map(|statement| statement.on_its_way_back())
         .sum()
 }
 
@@ -289,29 +299,47 @@ struct Growth {
     held: usize,
     /// It was stopped, and what it holds is on its way back.
     stopped: bool,
+    /// What a stopped statement still has on its way back; 0 while it runs.
+    returning: u64,
 }
 
 impl Growth {
     fn grew(&self) -> u64 {
         self.reserved.saturating_add(self.read)
     }
+
+    /// What the process gets back once this statement is stopped and lets go.
+    fn frees(&self) -> u64 {
+        match self.stopped {
+            true => self.returning,
+            false => self.held as u64,
+        }
+    }
 }
 
 /// Whether one of `others` is the statement to stop rather than `mine`, over the limit by `excess`
-/// ([`StatementMemory::is_outweighed`]).
-fn outweighs(others: &[Growth], mine: Growth, excess: u64, tolerance: u64) -> bool {
-    let holds_the_excess = |statement: &Growth| statement.held as u64 >= excess;
+/// after growth measured over `span` ([`StatementMemory::is_outweighed`]).
+fn outweighs(others: &[Growth], mine: Growth, excess: u64, span: Duration) -> bool {
     let running = others.iter().filter(|other| !other.stopped);
     let most = running.map(Growth::grew).fold(mine.grew(), u64::max);
-    let room = tolerance.saturating_sub(excess);
-    let little = most.saturating_mul(QUIET_WINDOWS) < room
-        && (holds_the_excess(&mine) || others.iter().any(holds_the_excess));
-    if most == 0 || little {
+    let largest = others
+        .iter()
+        .map(Growth::frees)
+        .fold(mine.frees(), u64::max);
+    if most == 0 || (largest >= excess && lasts(largest - excess, most, span)) {
         return others
             .iter()
-            .any(|other| holds_the_excess(other) && (other.stopped || other.held > mine.held));
+            .any(|other| other.frees() >= excess && (other.stopped || other.held > mine.held));
     }
-    others.iter().any(|other| other.grew() > mine.grew())
+    others
+        .iter()
+        .any(|other| !other.stopped && other.grew() > mine.grew())
+}
+
+/// Whether `room` bytes take growth of `grew` bytes per `span` at least [`ROOM_WAIT`] to fill: then
+/// stopping the statement that frees them is not undone by the time it has let them go.
+fn lasts(room: u64, grew: u64, span: Duration) -> bool {
+    u128::from(room) * span.as_nanos() >= u128::from(grew) * ROOM_WAIT.as_nanos()
 }
 
 /// The bytes of `batch`'s columns.
@@ -470,11 +498,25 @@ mod tests {
 
     const HELD: usize = 1000;
     const EXCESS: u64 = 100;
-    const TOLERANCE: u64 = 10 * EXCESS;
     const MIB: u64 = 1 << 20;
+    /// Growth measured over one window, as readings over the limit come at least that far apart.
+    const SPAN: Duration = GROWTH_WINDOW;
+    /// Windows in [`ROOM_WAIT`]: growth per window times this fills the room left after a stop.
+    const WINDOWS_IN_ROOM_WAIT: u64 = (ROOM_WAIT.as_nanos() / SPAN.as_nanos()) as u64;
     /// Batches a plan has ready, and the one during which its statement is stopped.
     const BATCHES: usize = 10;
     const STOPPED_AT: usize = 3;
+
+    /// A sort holding 1.4 GB that got no CPU, how far the process is over, a sort holding less,
+    /// and what a small statement that just started grew.
+    const LARGE_SORT_MIB: u64 = 1400;
+    const SMALLER_SORT_MIB: u64 = 1000;
+    const OVER_BY: u64 = 6 * MIB;
+    const SMALL_GREW: u64 = MIB / 4;
+    /// A scan reading 5 GB/s, whose 20 ms window fills what stopping the sort frees in 280 ms,
+    /// and one reading 50 MB/s, which takes 28 s.
+    const FAST_SCAN_READ: u64 = 100 * MIB;
+    const SLOW_SCAN_READ: u64 = MIB;
 
     /// A statement that reserves `HELD` and has stopped growing, as a sort waiting on its input.
     const WAITING_SORT: Growth = Growth {
@@ -482,6 +524,7 @@ mod tests {
         read: 0,
         held: HELD,
         stopped: false,
+        returning: 0,
     };
     /// A wide scan filling the process: it reserves nothing, and reads on.
     const GROWING_SCAN: Growth = Growth {
@@ -489,47 +532,67 @@ mod tests {
         read: 10 * HELD as u64,
         held: 0,
         stopped: false,
+        returning: 0,
     };
 
-    /// Judged from every statement's side, so a rule that spares them all fails too.
-    #[test]
-    fn when_none_grew_much_only_the_largest_holding_the_excess_is_stopped() {
-        let large = |held_mib: u64| Growth {
-            held: (held_mib * MIB) as usize,
+    fn holding(held: u64) -> Growth {
+        Growth {
+            held: held as usize,
             ..Growth::default()
-        };
-        let small = Growth {
-            reserved: MIB / 10,
-            read: MIB / 8,
-            held: (MIB / 10) as usize,
-            stopped: false,
-        };
-        let stopped = Growth {
+        }
+    }
+
+    fn reading(read: u64) -> Growth {
+        Growth {
+            read,
+            ..Growth::default()
+        }
+    }
+
+    /// Stopped while it held `held`, with `returning` of it still reserved.
+    fn stopped(held: u64, returning: u64) -> Growth {
+        Growth {
             stopped: true,
-            ..large(1400)
+            returning,
+            ..holding(held)
+        }
+    }
+
+    /// Judged from every statement's side, so a rule that spares them all fails too. The rule reads
+    /// no limit, so these hold at any limit.
+    #[test]
+    fn when_none_grows_fast_only_the_largest_holding_the_excess_is_stopped() {
+        let sort = holding(LARGE_SORT_MIB * MIB);
+        let smaller_sort = holding(SMALLER_SORT_MIB * MIB);
+        let small = Growth {
+            reserved: SMALL_GREW / 2,
+            read: SMALL_GREW / 2,
+            ..holding(SMALL_GREW)
         };
-        let scan = Growth {
-            read: 100 * MIB,
-            ..Growth::default()
-        };
-        let (excess, tolerance) = (6 * MIB, 132 * MIB);
-        // (the statements, which of them are stopped)
+        // (the statements, which of them are refused)
         let cases = [
-            (vec![large(1400), small], vec![0]),
-            (vec![large(1000), large(1400), small], vec![1]),
-            ([vec![large(1400)], vec![small; 100]].concat(), vec![0]),
-            // Already being stopped: those beside it wait for what it gives back.
-            (vec![stopped, small], vec![]),
-            // No one accounts for the excess, or one fills memory fast: growth decides.
+            (vec![sort, small], vec![0]),
+            (vec![smaller_sort, sort, small], vec![1]),
+            ([vec![sort], vec![small; 100]].concat(), vec![0]),
+            (vec![sort, reading(SLOW_SCAN_READ), small], vec![0]),
+            // Already being stopped, and still reserving what it held: those beside it wait for it.
+            (
+                vec![stopped(LARGE_SORT_MIB * MIB, LARGE_SORT_MIB * MIB), small],
+                vec![],
+            ),
+            // Stopped, but what it reserved is already let go: it gives nothing more back.
+            (vec![stopped(LARGE_SORT_MIB * MIB, 0), small], vec![1]),
+            (vec![stopped(LARGE_SORT_MIB * MIB, 0), sort, small], vec![1]),
+            // No one accounts for the excess, or one fills what a stop frees fast: growth decides.
             (vec![Growth::default(), small], vec![1]),
-            (vec![large(1400), scan, small], vec![1]),
+            (vec![sort, reading(FAST_SCAN_READ), small], vec![1]),
         ];
         for (statements, want) in cases {
             let refused: Vec<usize> = (0..statements.len())
                 .filter(|&mine| {
                     let mut others = statements.clone();
                     let mine = others.remove(mine);
-                    !mine.stopped && !outweighs(&others, mine, excess, tolerance)
+                    !mine.stopped && !outweighs(&others, mine, OVER_BY, SPAN)
                 })
                 .collect();
             assert_eq!(
@@ -541,14 +604,40 @@ mod tests {
         }
     }
 
+    /// Stopping the largest is what frees memory while the room it leaves outlasts how long a stop
+    /// takes to give memory back; growth decides once the fastest grower fills it sooner.
+    #[test]
+    fn the_largest_is_stopped_while_the_room_it_frees_lasts_the_fastest_growth_a_room_wait() {
+        let held = EXCESS + WINDOWS_IN_ROOM_WAIT * EXCESS;
+        // (what the scan beside the sort read in one window, whether the sort is refused)
+        let cases = [(EXCESS, true), (EXCESS + 1, false), (2 * EXCESS, false)];
+        for (read, sort_refused) in cases {
+            let (sort, scan) = (holding(held), reading(read));
+            assert_eq!(
+                !outweighs(&[scan], sort, EXCESS, SPAN),
+                sort_refused,
+                "the scan read {read}"
+            );
+            assert_eq!(
+                outweighs(&[sort], scan, EXCESS, SPAN),
+                sort_refused,
+                "the scan read {read}"
+            );
+        }
+        assert!(
+            outweighs(&[holding(held)], reading(2 * EXCESS), EXCESS, 2 * SPAN),
+            "the same growth over twice the time is half as fast"
+        );
+    }
+
     #[test]
     fn a_statement_that_reads_on_is_stopped_before_one_holding_more_that_waits() {
         assert!(
-            !outweighs(&[WAITING_SORT], GROWING_SCAN, EXCESS, TOLERANCE),
+            !outweighs(&[WAITING_SORT], GROWING_SCAN, EXCESS, SPAN),
             "the scan is stopped"
         );
         assert!(
-            outweighs(&[GROWING_SCAN], WAITING_SORT, EXCESS, TOLERANCE),
+            outweighs(&[GROWING_SCAN], WAITING_SORT, EXCESS, SPAN),
             "the sort is spared"
         );
     }
@@ -559,15 +648,14 @@ mod tests {
         let dashboard = Growth {
             reserved: EXCESS,
             read: EXCESS,
-            held: EXCESS as usize,
-            stopped: false,
+            ..holding(EXCESS)
         };
         assert!(
-            outweighs(&[GROWING_SCAN], dashboard, EXCESS, TOLERANCE),
+            outweighs(&[GROWING_SCAN], dashboard, EXCESS, SPAN),
             "the small result is spared"
         );
         assert!(
-            !outweighs(&[dashboard], GROWING_SCAN, EXCESS, TOLERANCE),
+            !outweighs(&[dashboard], GROWING_SCAN, EXCESS, SPAN),
             "the scan is stopped"
         );
     }
@@ -577,16 +665,15 @@ mod tests {
         let sorting = Growth {
             reserved: 20 * HELD as u64,
             read: HELD as u64,
-            held: HELD,
-            stopped: false,
+            ..holding(HELD as u64)
         };
         assert!(
-            outweighs(&[sorting], GROWING_SCAN, EXCESS, TOLERANCE),
+            outweighs(&[sorting], GROWING_SCAN, EXCESS, SPAN),
             "reading less than the sort reserves: spared"
         );
-        assert!(!outweighs(&[GROWING_SCAN], sorting, EXCESS, TOLERANCE));
+        assert!(!outweighs(&[GROWING_SCAN], sorting, EXCESS, SPAN));
         assert!(
-            !outweighs(&[sorting], sorting, EXCESS, TOLERANCE),
+            !outweighs(&[sorting], sorting, EXCESS, SPAN),
             "growing as much: neither spared"
         );
     }
@@ -602,51 +689,44 @@ mod tests {
             (EXCESS as usize, 0, true),
             (EXCESS as usize - 1, 0, false),
         ];
-        let still = |held| Growth {
-            held,
-            ..Growth::default()
-        };
+        let still = |held: usize| holding(held as u64);
         for (other, mine, want) in cases {
-            let got = outweighs(&[still(0), still(other)], still(mine), EXCESS, TOLERANCE);
+            let got = outweighs(&[still(0), still(other)], still(mine), EXCESS, SPAN);
             assert_eq!(got, want, "another holds {other}, this one {mine}");
         }
-        assert!(
-            !outweighs(&[], still(0), EXCESS, TOLERANCE),
-            "nothing else runs"
-        );
+        assert!(!outweighs(&[], still(0), EXCESS, SPAN), "nothing else runs");
     }
 
     /// A stopped statement no longer grows, so by growth alone the one beside it that read the most
-    /// would be stopped, however little that is.
+    /// would be stopped, however little that is. It is spared only while what the stopped one still
+    /// reserves covers the excess and what this one grows for a [`ROOM_WAIT`]: what it held when
+    /// stopped may be let go already.
     #[test]
-    fn one_that_barely_grew_is_spared_while_another_holds_the_excess() {
-        let another = |stopped, held| Growth {
-            held,
-            stopped,
-            ..Growth::default()
-        };
-        let room = TOLERANCE - EXCESS;
-        let excess = EXCESS as usize;
-        // (another, what this one grew, the excess, whether it is spared)
+    fn one_that_barely_grew_is_spared_while_a_stopped_one_still_reserves_the_excess() {
+        let held = HELD as u64;
+        // (another, what this one read, whether it is spared)
         let cases = [
-            (another(true, HELD), 1, EXCESS, true),
-            (another(true, excess), 1, EXCESS, true),
-            (another(true, excess - 1), 1, EXCESS, false),
-            (another(false, HELD), 1, EXCESS, true),
-            (another(true, HELD), room / QUIET_WINDOWS, EXCESS, true),
-            (another(true, HELD), room / QUIET_WINDOWS + 1, EXCESS, false),
-            (another(true, HELD), 1, TOLERANCE, false),
+            (stopped(held, held), 1, true),
+            (stopped(held, EXCESS), 0, true),
+            (stopped(held, EXCESS - 1), 0, false),
+            (stopped(held, EXCESS + WINDOWS_IN_ROOM_WAIT), 1, true),
+            (stopped(held, EXCESS + WINDOWS_IN_ROOM_WAIT - 1), 1, false),
+            (stopped(held, 0), 1, false),
+            (holding(held), 1, true),
+            (stopped(held, held), held - EXCESS, false),
+            // One stopped while it read much grows no more: it does not outgrow this one.
+            (
+                Growth {
+                    read: held,
+                    ..stopped(held, 0)
+                },
+                1,
+                false,
+            ),
         ];
-        for (other, read, excess, want) in cases {
-            let mine = Growth {
-                read,
-                ..Growth::default()
-            };
-            let got = outweighs(&[other], mine, excess, TOLERANCE);
-            assert_eq!(
-                got, want,
-                "beside {other:?}, having read {read}, {excess} over"
-            );
+        for (other, read, want) in cases {
+            let got = outweighs(&[other], reading(read), EXCESS, SPAN);
+            assert_eq!(got, want, "beside {other:?}, having read {read}");
         }
     }
 
@@ -682,6 +762,7 @@ mod tests {
             list: Vec::new(),
             measured_at: None,
             measured: false,
+            span: Duration::ZERO,
         };
         let statement = Arc::new(StatementMemory::default());
         statements.list.push(Arc::downgrade(&statement));

@@ -475,7 +475,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                 (anon, limit) = passing(limit) => {
                     let excess = anon - limit;
                     let tolerance = tolerance(limit);
-                    if running.0.is_outweighed(excess, tolerance) {
+                    if running.0.is_outweighed(excess) {
                         if excess < tolerance {
                             continue;
                         }
@@ -495,7 +495,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     };
                     // A larger statement may have grown meanwhile, and be the one to stop.
                     if let Some(anon) = over
-                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit, tolerance))
+                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit))
                     {
                         return Err(over_process_limit(anon, limit));
                     }
