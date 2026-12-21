@@ -628,9 +628,10 @@ impl Connection {
 
     /// Drop a table. By default (`purge=True`) this also deletes the table's
     /// storage subtree after the catalog commit, reclaiming the bytes. Pass
-    /// `purge=False` to only unregister the table from the catalog and leave
-    /// its storage in place (e.g. so readers pinned to a pre-drop snapshot
-    /// keep working).
+    /// `purge=False` to unregister the table from the catalog and delete only
+    /// its pointer, leaving the rest of its storage in place. Either way, a
+    /// handle opened before the drop stops working at its next freshness
+    /// check, unless it reads under snapshot consistency.
     #[pyo3(signature = (name, purge=true))]
     fn drop_table(&self, py: Python<'_>, name: &str, purge: bool) -> PyResult<()> {
         py.detach(|| self.inner.drop_table(name, purge))

@@ -837,7 +837,7 @@ impl SupertableInner {
             .clone();
         let probe = probe_pointer(storage.as_ref(), prev_etag.as_deref()).await?;
         let (pointer, meta) = match probe {
-            // An absent pointer means the table was dropped and purged, never that it has not been
+            // An absent pointer means the table was dropped, with or without purge, never that it has not been
             // committed yet: this handle exists, and every path that builds one over storage
             // already has a pointer by then, since `open` fails with `PointerNotFound` without one
             // and `create` publishes an empty manifest first.

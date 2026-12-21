@@ -1335,13 +1335,23 @@ impl Connection {
                     // pointer. Another connection that has the table open
                     // checks that pointer, and its absence is how it learns
                     // the table was dropped and opens whatever the catalog
-                    // names now.
+                    // names now. The catalog commit above is the drop, and a
+                    // retried drop finds no entry to delete the pointer for,
+                    // so a delete that still fails after the store's own
+                    // retries is logged rather than returned.
                     (false, Some(location)) => {
-                        bridge_on_runtime(
-                            root.delete(&format!("{location}/{POINTER_PATH}")),
-                            &shared_io_runtime(),
-                        )
-                        .map_err(|e| InfinoError::from(e).with_context("drop_table", Some(name)))?;
+                        let pointer = format!("{location}/{POINTER_PATH}");
+                        if let Err(e) =
+                            bridge_on_runtime(root.delete(&pointer), &shared_io_runtime())
+                        {
+                            warn!(
+                                table = name,
+                                pointer = %pointer,
+                                error = %e,
+                                "could not delete a dropped table's pointer; a connection \
+                                 that has the table open keeps serving it until it reopens it"
+                            );
+                        }
                     }
                     (_, None) => {}
                 }
@@ -5602,6 +5612,42 @@ mod tests {
             }
         }
         found
+    }
+
+    /// A pointer delete that fails does not fail a drop without purge: the
+    /// catalog commit before it is the drop, and a retry would find no entry to
+    /// delete the pointer for.
+    #[test]
+    fn a_failed_pointer_delete_does_not_fail_a_drop_without_purge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let faults = Arc::new(Mutex::new(Vec::<Arc<FaultStorage>>::new()));
+        let wrapping = Arc::clone(&faults);
+        let options = ConnectOptions::new().with_storage_wrapper(move |inner| {
+            let faulty = FaultStorage::wrap(inner);
+            wrapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Arc::clone(&faulty));
+            faulty
+        });
+        let conn = connect_with(dir.path().to_str().expect("utf8 path"), options).expect("connect");
+        write_fox_table(&conn, "docs", 1, 1);
+        faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .for_each(|f| f.fail(FaultOp::Delete, POINTER_PATH, usize::MAX));
+
+        conn.drop_table("docs", false)
+            .expect("the drop succeeds though its pointer could not be deleted");
+        assert!(
+            !conn
+                .list_tables()
+                .expect("list")
+                .iter()
+                .any(|t| t == "docs"),
+            "the name is gone"
+        );
     }
 
     /// Superfiles under `root`, recursively.
