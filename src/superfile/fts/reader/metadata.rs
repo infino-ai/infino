@@ -332,14 +332,7 @@ impl NormTable {
         if (baked == query && self.avgdl == other.avgdl) || self.bytes.is_empty() {
             return 1.0;
         }
-        let (lo, hi) = self.occupied;
-        let mut worst = 1.0_f32;
-        for bucket in lo..=hi {
-            let a = self.lut[bucket as usize];
-            let b = other.lut[bucket as usize];
-            worst = worst.max((1.0 + a) / (1.0 + b));
-        }
-        worst
+        lut_bound_scale(&self.lut, &other.lut, self.occupied)
     }
 
     /// `dl_norm_k1` for a doc (length quantized): one per-doc byte load
@@ -404,6 +397,20 @@ impl NormTable {
             reversed: false,
         }
     }
+}
+
+/// The supremum over the buckets `occupied` spans of `(1 + a) / (1 + b)`,
+/// `a` from `baked` and `b` from `query`, and never under one: the factor
+/// [`NormTable::bound_scale`] derives.
+fn lut_bound_scale(baked: &[f32; 256], query: &[f32; 256], occupied: (u8, u8)) -> f32 {
+    let (lo, hi) = occupied;
+    let mut worst = 1.0_f32;
+    for bucket in lo..=hi {
+        let a = baked[bucket as usize];
+        let b = query[bucket as usize];
+        worst = worst.max((1.0 + a) / (1.0 + b));
+    }
+    worst
 }
 
 /// [`build_lut`], indexed by `255 - bucket` when `reversed`.
@@ -852,6 +859,26 @@ impl ColumnMeta {
             lut: build_lut(self.score_avgdl, self.params),
             docs,
         }
+    }
+
+    /// The factor [`Self::bound_scale`] gives a view scoring at `params`
+    /// and `avgdl`, computed from what the blob records beside its buckets
+    /// rather than from the norms, so nothing is read: the same luts over
+    /// the same occupied buckets, bit for bit. `None` on a blob that stores
+    /// no buckets or a column no document contributes to.
+    pub(super) fn unread_bound_scale(&self, params: bm25::Bm25Params, avgdl: f32) -> Option<f32> {
+        let stored = self.stored_norms.as_deref()?;
+        if stored.stats.n_scored_docs == 0 {
+            return None;
+        }
+        if params == self.declared_params && avgdl == self.baked_avgdl {
+            return Some(1.0);
+        }
+        Some(lut_bound_scale(
+            &build_lut(self.baked_avgdl, self.declared_params),
+            &build_lut(avgdl, params),
+            stored.occupied,
+        ))
     }
 
     /// Whether the declared-parameter norms have been built.

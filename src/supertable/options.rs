@@ -309,6 +309,14 @@ const BYTES_PER_SUPERFILE_IN_FLIGHT: u64 = 64 * 1024 * 1024;
 /// query's superfiles in flight may take by default: one in this many.
 const IN_FLIGHT_MEMORY_SHARE: u64 = 4;
 
+/// The default for [`SupertableOptions::block_scoring_min_rows`]. Scoring by
+/// block reads a file's length array in two rounds after its postings, where
+/// the whole array (one byte a row) otherwise comes in the postings' own
+/// round: below a megabyte that whole read costs less than the round trips it
+/// would save, and a file that falls back from block scoring pays a round more
+/// than reading it beside the postings.
+pub(crate) const DEFAULT_BLOCK_SCORING_MIN_ROWS: u64 = 1 << 20;
+
 /// The default for [`SupertableOptions::superfiles_in_flight`]: as many
 /// superfiles as a quarter of the host's memory holds at
 /// [`BYTES_PER_SUPERFILE_IN_FLIGHT`] each, between
@@ -657,6 +665,11 @@ pub struct SupertableOptions {
     /// again. Superfiles are immutable, so a damaged sidecar stays damaged;
     /// this outlives any one reader, which the cache can evict or stream.
     pub(crate) damaged_id_sidecars: Arc<Mutex<HashSet<SuperfileUri>>>,
+    /// Fewest rows a superfile must hold for a ranked search to score it by
+    /// block ([`DEFAULT_BLOCK_SCORING_MIN_ROWS`]); a smaller file's length
+    /// array is read whole beside its postings. Lowered by tests so a small
+    /// fixture takes the block path.
+    pub(crate) block_scoring_min_rows: u64,
     /// Rows per Parquet row group in the superfiles this table writes, in
     /// place of the builder's default, so a test reaches several row groups
     /// with a few thousand rows.
@@ -771,15 +784,13 @@ pub struct SupertableOptions {
     /// (useful for tests that want to verify the lazy path).
     ///
     /// **Eager mode** populates `ManifestSnapshot.superfile_list.superfiles`
-    /// with the flat union of all loaded parts' superfiles —
-    /// the legacy query paths (`bm25_search`,
-    /// `vector_search`, `query_sql`) iterate this flat view.
+    /// with the flat union of all loaded parts' superfiles.
     ///
-    /// **Lazy mode** leaves `ManifestSnapshot.superfile_list.superfiles`
-    /// empty until the hierarchical query path lands.
-    /// Until then, callers using lazy mode must drive
-    /// `ManifestSnapshot::part(id).await` directly; legacy
-    /// flat-iteration queries return empty results.
+    /// **Lazy mode** leaves that flat view holding only what this handle's
+    /// own commits listed: reads load the parts they touch, and a path that
+    /// needs every superfile reads every part without keeping it, or loads
+    /// them all. Compaction, the adjacency refresh and reindex, which plan
+    /// from the flat view, are refused under any value but the default.
     pub eager_load_threshold_parts: u32,
     /// Lost commit races in a row, with no other writer publishing in
     /// between, before `writer.commit()` surfaces
@@ -1056,6 +1067,7 @@ impl SupertableOptions {
             centroid_router_build_lock: Arc::new(TokioMutex::new(())),
             gapped_id_placement_cache: Arc::new(TokioMutex::new(GappedIdPlacementCache::default())),
             damaged_id_sidecars: Arc::new(Mutex::new(HashSet::new())),
+            block_scoring_min_rows: DEFAULT_BLOCK_SCORING_MIN_ROWS,
             #[cfg(test)]
             row_group_size: None,
             #[cfg(test)]
@@ -1420,11 +1432,20 @@ impl SupertableOptions {
     /// Override the eager-load threshold for manifest parts
     /// at [`Supertable::open`] time. See
     /// [`Self::eager_load_threshold_parts`] for semantics.
-    /// Default `4`. Set to `0` to force lazy-load even on
-    /// tiny manifests (test-friendly).
+    /// Default `u32::MAX`. Set to `0` to force lazy-load even on
+    /// tiny manifests (test-friendly). Any finite value refuses compaction,
+    /// the adjacency refresh and reindex on the handle, whatever the table's
+    /// size.
     pub fn with_eager_load_threshold(mut self, n: u32) -> Self {
         self.eager_load_threshold_parts = n;
         self
+    }
+
+    /// Whether a handle with these options may hold only some of its
+    /// manifest's parts: under any finite threshold, an open or a refresh of
+    /// a manifest with more parts than it loads none of them up front.
+    pub(crate) fn loads_parts_on_demand(&self) -> bool {
+        self.eager_load_threshold_parts != u32::MAX
     }
 
     /// Override the max OCC retry attempts before

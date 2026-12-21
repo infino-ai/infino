@@ -32,7 +32,7 @@ use crate::{
             tokenize::{KEYWORD_TERM_MAX_BYTES, PATTERN_TERM_MAX_BYTES, longest_pattern_run},
         },
     },
-    utils::nulls::SharedNulls,
+    utils::{names::positions_by_name, nulls::SharedNulls},
 };
 
 /// A column a batch adds to the table.
@@ -114,9 +114,13 @@ pub fn resolve_batch(
     let mut nulls = SharedNulls::new(batch.num_rows());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
     let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        match input.index_of(&field.name) {
-            Ok(i) => {
+    let positions = positions_by_name(
+        schema.fields().iter().map(|f| f.name.as_str()),
+        input.fields().iter().map(|f| f.name().as_str()),
+    );
+    for (field, at) in schema.fields().iter().zip(positions.iter()) {
+        match at {
+            Some(i) => {
                 let array = batch.column(i);
                 if array.data_type() != &field.data_type {
                     return Err(SchemaError::TypeMismatch {
@@ -134,10 +138,10 @@ pub fn resolve_batch(
                 check_term_lengths(&field.name, field.index.as_ref(), array)?;
                 columns.push(Arc::clone(array));
             }
-            Err(_) if field.nullable => {
+            None if field.nullable => {
                 columns.push(nulls.of(&field.data_type));
             }
-            Err(_) => {
+            None => {
                 return Err(SchemaError::MissingColumn {
                     column: field.name.clone(),
                 });
@@ -344,10 +348,15 @@ pub fn try_conform(batch: &RecordBatch, target: &Arc<Schema>) -> Result<RecordBa
     // be filled with an array of its rows for each of the rest.
     let mut nulls = SharedNulls::new(batch.num_rows());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
-    for field in target.fields() {
-        let array = match batch.schema().index_of(field.name()) {
-            Ok(i) => Arc::clone(batch.column(i)),
-            Err(_) => nulls.of(field.data_type()),
+    let input = batch.schema();
+    let positions = positions_by_name(
+        target.fields().iter().map(|f| f.name().as_str()),
+        input.fields().iter().map(|f| f.name().as_str()),
+    );
+    for (field, at) in target.fields().iter().zip(positions.iter()) {
+        let array = match at {
+            Some(i) => Arc::clone(batch.column(i)),
+            None => nulls.of(field.data_type()),
         };
         if !field.is_nullable() && array.null_count() > 0 {
             return Err(SchemaError::NullInNonNullable {
@@ -375,7 +384,8 @@ pub fn conform(batch: &RecordBatch, target: &Arc<Schema>) -> RecordBatch {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Array, Decimal128Array, Int64Array, LargeStringArray};
+    use arrow_array::{Array, Decimal128Array, Int64Array, LargeStringArray, StructArray};
+    use arrow_schema::Fields;
 
     use super::{
         super::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId, index_to_json},
@@ -445,6 +455,24 @@ mod tests {
         assert_eq!(shaped.schema().fields(), target.fields());
     }
 
+    /// A batch whose columns are in another order than the table's, and
+    /// that lacks one, is shaped by name: each column from where the batch
+    /// holds it, the missing one null.
+    #[test]
+    fn conforming_takes_each_column_by_name_whatever_its_place() {
+        let target = table().scalar_schema("_id");
+        let reordered = batch(vec![("title", titles()), ("_id", ids())]);
+        let shaped = try_conform(&reordered, &target).expect("conform");
+        assert_eq!(shaped.schema().fields(), target.fields());
+        for field in target.fields() {
+            let column = shaped.column_by_name(field.name()).expect("column");
+            match reordered.column_by_name(field.name()) {
+                Some(offered) => assert_eq!(column.as_ref(), offered.as_ref(), "{}", field.name()),
+                None => assert_eq!(column.null_count(), column.len(), "{}", field.name()),
+            }
+        }
+    }
+
     /// Nullable columns a table of [`WIDE_COLUMNS`] has beside `title`.
     const WIDE_COLUMNS: usize = 200;
 
@@ -485,6 +513,43 @@ mod tests {
         let shaped = try_conform(&with_id, &target).expect("conform");
         assert_eq!(shaped.schema().fields(), target.fields());
         filled_with_shared_nulls(&shaped);
+    }
+
+    /// A batch carrying the table's columns in another order, a struct among them and one
+    /// missing, conforms to the table's order with its own arrays and the missing one null.
+    #[test]
+    fn a_reordered_batch_conforms_to_table_order_with_its_own_arrays() {
+        let inner = Fields::from(vec![Field::new("a", DataType::Int64, true)]);
+        let t = TableSchema::from_user_schema(&Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("score", DataType::Int64, true),
+            Field::new("nested", DataType::Struct(inner.clone()), true),
+            Field::new("gone", DataType::Int64, true),
+        ]));
+        let target = t.scalar_schema("_id");
+        let nested: ArrayRef = Arc::new(StructArray::new(
+            inner,
+            vec![ints(vec![Some(3), None])],
+            None,
+        ));
+        let (title, score) = (titles(), ints(vec![Some(1), Some(2)]));
+        let b = batch(vec![
+            ("nested", Arc::clone(&nested)),
+            ("score", Arc::clone(&score)),
+            ("title", Arc::clone(&title)),
+            ("_id", ids()),
+        ]);
+        let shaped = try_conform(&b, &target).expect("conform");
+        assert_eq!(shaped.schema().fields(), target.fields());
+        let at = |name: &str| shaped.column(target.index_of(name).expect("column"));
+        assert!(Arc::ptr_eq(at("title"), &title));
+        assert!(Arc::ptr_eq(at("score"), &score));
+        assert!(Arc::ptr_eq(at("nested"), &nested));
+        assert_eq!(at("gone").null_count(), 2);
+        let resolved =
+            resolve_batch(&b.project(&[0, 1, 2]).expect("no id"), &t, "_id").expect("resolve");
+        assert!(Arc::ptr_eq(resolved.batch.column(2), &nested));
+        assert_eq!(resolved.batch.column(3).null_count(), 2);
     }
 
     #[test]

@@ -232,7 +232,12 @@ impl RowGroupFilter {
     /// when the `WHERE` doesn't map onto the file, and every row group is
     /// read.
     fn plan(&self, file: &CachedFile) -> Option<ParquetAccessPlan> {
-        let pruning = file_pruning(&self.predicate, &self.adapter, &self.table, &file.footer)?;
+        let pruning = file_pruning(
+            &self.predicate,
+            &self.adapter,
+            &self.table,
+            file.reader.schema(),
+        )?;
         let all = ParquetAccessPlan::new_all(file.row_counts.len());
         Some(statistics_pruned(
             all,
@@ -865,9 +870,8 @@ impl LiveFilters {
 /// What [`RowGroupGate`] holds for one file: its schema, read once, and for
 /// each filter the generation its pruning was built at and the pruning.
 struct FileGate {
-    /// The file's schema its statistics are read by ([`file_schema`]); `None`
-    /// when it doesn't parse, and nothing on the file is pruned.
-    schema: Option<SchemaRef>,
+    /// The file's schema its statistics are read by ([`file_schema`]).
+    schema: SchemaRef,
     /// Each filter's generation when its pruning was built, and the pruning:
     /// `None` for a filter that rules nothing out yet (a top-k's before its
     /// first `k` rows) or doesn't map onto the file.
@@ -905,13 +909,10 @@ impl RowGroupGate {
         let table: &SchemaRef = table;
         let file = &unit.file;
         let gate = built.entry(file.uri).or_insert_with(|| FileGate {
-            schema: file_schema(table, &file.footer),
+            schema: file_schema(table, file.reader.schema()),
             filters: live.filters.iter().map(|_| (None, None)).collect(),
         });
-        let Some(schema) = &gate.schema else {
-            // The file's schema didn't parse; nothing on it is pruned.
-            return false;
-        };
+        let schema = &gate.schema;
         live.filters
             .iter()
             .zip(gate.filters.iter_mut())

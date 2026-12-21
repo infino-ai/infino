@@ -12,6 +12,8 @@
 //!
 //! Process-wide attribution only — not a Stripe billing dimension.
 
+#[cfg(all(not(miri), feature = "mimalloc"))]
+use std::ffi::c_long;
 #[cfg(feature = "test-helpers")]
 use std::sync::MutexGuard;
 use std::{
@@ -25,6 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(not(miri), feature = "mimalloc"))]
+use libmimalloc_sys::{mi_collect, mi_option_get, mi_option_set, mi_option_t};
 use tracing::debug;
 
 /// Held while [`purge_allocator`] runs.
@@ -56,7 +60,7 @@ pub fn purge_allocator() -> Duration {
         // SAFETY: `mi_collect` is documented safe to call from any thread
         // at any time; `true` forces a synchronous collection that
         // releases deferred pages back to the OS.
-        unsafe { libmimalloc_sys::mi_collect(true) };
+        unsafe { mi_collect(true) };
     }
     #[cfg(all(
         not(miri),
@@ -73,6 +77,73 @@ pub fn purge_allocator() -> Duration {
         unsafe { malloc_trim(0) };
     }
     started.elapsed()
+}
+
+/// Whether the allocator keeps freed memory per thread, so a collect on one thread leaves what the
+/// others freed: mimalloc does, glibc's `malloc_trim` reaches every arena.
+pub(crate) const HANDS_BACK_PER_THREAD: bool = cfg!(all(not(miri), feature = "mimalloc"));
+
+/// mimalloc's option numbers, from `mi_option_e` in the bundled v3 `mimalloc.h`: the bindings
+/// name only the v2 options, numbered differently.
+#[cfg(all(not(miri), feature = "mimalloc"))]
+const MI_OPTION_PURGE_DELAY: mi_option_t = 15;
+#[cfg(all(not(miri), feature = "mimalloc"))]
+const MI_OPTION_ARENA_PURGE_MULT: mi_option_t = 24;
+
+/// mimalloc's purge delay and arena multiplier as they were when freed memory started going back
+/// at once, put back when it stops; `None` while freed memory goes back after the usual delay.
+#[cfg(all(not(miri), feature = "mimalloc"))]
+static SAVED_PURGE_DELAYS: Mutex<Option<(c_long, c_long)>> = Mutex::new(None);
+
+/// Return freed memory to the OS as soon as it is freed while `at_once`, after the allocator's own
+/// delay otherwise. While the process is short of memory, what a running statement frees then
+/// leaves the process instead of waiting a second on the heap that freed it, which can be the
+/// difference between a statement served and one refused. Purging at once costs a busy statement
+/// a fifth to two fifths of its time, so it is only for then: the memory sampler turns it on past
+/// its line and off below it or once no statement is watching. Acts only on a change; a no-op
+/// unless mimalloc is the allocator.
+///
+/// Safety: `mi_option_get` and `mi_option_set` take no pointers. mimalloc does not make
+/// `mi_option_set` thread safe: it stores the option's value as a plain word that allocating
+/// threads read at each purge, so a thread purging meanwhile reads the old delay or the new one,
+/// both valid. The lock keeps two changes from interleaving, so the saved delays are always the
+/// ones the process ran with before.
+pub(crate) fn purge_at_once(at_once: bool) {
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    {
+        let mut saved = SAVED_PURGE_DELAYS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if saved.is_some() == at_once {
+            return;
+        }
+        // SAFETY: see the doc-comment above; the lock is held across the reads and writes.
+        unsafe {
+            let (delay, mult) = if at_once {
+                *saved = Some((
+                    mi_option_get(MI_OPTION_PURGE_DELAY),
+                    mi_option_get(MI_OPTION_ARENA_PURGE_MULT),
+                ));
+                (0, 0)
+            } else {
+                saved.take().unwrap_or_default()
+            };
+            mi_option_set(MI_OPTION_PURGE_DELAY, delay);
+            mi_option_set(MI_OPTION_ARENA_PURGE_MULT, mult);
+        }
+    }
+    #[cfg(not(all(not(miri), feature = "mimalloc")))]
+    let _ = at_once;
+}
+
+/// A forced collect of the calling thread's heap, returning what it holds freed to the OS. Unlike
+/// [`purge_allocator`] it waits for nothing, so a runtime worker can call it on its way to park.
+pub(crate) fn collect_this_thread() {
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    // SAFETY: as in `purge_allocator`.
+    unsafe {
+        mi_collect(true)
+    };
 }
 
 const DEFAULT_INTERVAL: Duration = Duration::from_millis(50);
@@ -507,6 +578,8 @@ pub fn fmt_bytes(b: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    use std::env;
     use std::hint::black_box;
     #[cfg(all(not(miri), feature = "mimalloc"))]
     use std::ptr;
@@ -520,6 +593,39 @@ mod tests {
     /// The arena size mimalloc asks for once the heap passes about 120 GiB.
     #[cfg(all(not(miri), feature = "mimalloc"))]
     const LARGEST_ARENA_BYTES: usize = 16 << 30;
+
+    /// The option numbers [`purge_at_once`] sets are mimalloc's purge delay and arena multiplier,
+    /// and a switch to purging at once and back leaves them where they were: those options'
+    /// defaults, 1000 ms and 1, unless the environment sets them. A mimalloc that numbers its
+    /// options differently fails here instead of setting another option.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    #[test]
+    fn purging_at_once_and_back_restores_mimallocs_purge_delays() {
+        // SAFETY: as in `purge_at_once`.
+        let delays = || unsafe {
+            (
+                mi_option_get(MI_OPTION_PURGE_DELAY),
+                mi_option_get(MI_OPTION_ARENA_PURGE_MULT),
+            )
+        };
+        let before = delays();
+        purge_at_once(true);
+        purge_at_once(false);
+        assert_eq!(delays(), before, "the delays it started with are back");
+        let set = |name| env::var_os(name).is_some();
+        if !set("MIMALLOC_PURGE_DELAY") {
+            assert_eq!(
+                before.0, 1000,
+                "option {MI_OPTION_PURGE_DELAY} is the purge delay"
+            );
+        }
+        if !set("MIMALLOC_ARENA_PURGE_MULT") {
+            assert_eq!(
+                before.1, 1,
+                "option {MI_OPTION_ARENA_PURGE_MULT} is the arena multiplier"
+            );
+        }
+    }
 
     const TEST_SAMPLER_INTERVAL_MS: u64 = 1_000;
     /// A sampler's peak is at least this share of the RSS read just after it starts: other tests

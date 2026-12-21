@@ -14,7 +14,7 @@
 
 #![deny(clippy::unwrap_used)]
 
-use std::{sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 
 use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array, LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -82,6 +82,8 @@ const SIDECAR_CAS_FAULTS: usize = 64;
 /// Suffix of the per-superfile tombstone sidecars the delete path CAS-writes.
 /// Targeting it leaves superfile, manifest, and WAL writes untouched.
 const TOMBSTONES_SUFFIX: &str = ".tombstones";
+/// URI fragment of the table-level term-index root each commit publishes.
+const TERM_INDEX_ROOT_URI_FRAGMENT: &str = "term-index/root-";
 
 /// A LocalFS-backed table wrapped in `FaultStorage`, with one committed
 /// batch, plus the tempdir guard.
@@ -399,6 +401,100 @@ fn commit_surfaces_manifest_list_put_fault_as_storage_error() {
     // occupied and the retry republishes densely at id 2.
     w.commit().expect("retry after the fault clears");
     assert_eq!(st.manifest_id(), 2);
+}
+
+#[test]
+fn commit_surfaces_term_index_root_put_fault_without_publishing() {
+    let (st, faults, dir) = faulted_table();
+    let pointer_before = fs::read(dir.path().join(POINTER_PATH)).expect("pointer before");
+
+    faults.fail(FaultOp::PutAtomic, TERM_INDEX_ROOT_URI_FRAGMENT, 1);
+    let mut w = st.writer().expect("writer");
+    w.append(&build_title_batch(&["second commit beta"]))
+        .expect("append");
+    let err = w
+        .commit()
+        .expect_err("term-index root PUT fault must fail the commit");
+    assert_eq!(faults.fired(), 1, "exactly the armed root fault fired");
+    let rendered = format!("{err:?}");
+    assert!(
+        rendered.contains("injected") && !format!("{err}").contains("contention"),
+        "the root fault must surface as a storage error, not contention: {rendered}"
+    );
+
+    assert_eq!(st.manifest_id(), 1, "commit did not publish");
+    assert_eq!(st.reader().expect("reader").n_superfiles(), 1);
+    let pointer_after = fs::read(dir.path().join(POINTER_PATH)).expect("pointer after");
+    assert_eq!(
+        pointer_after, pointer_before,
+        "the pointer still names the first commit"
+    );
+
+    // The list went up beside the failed root and stays, unpublished: the
+    // retry loses one try to it, steps past it and lands at id 3.
+    assert!(
+        dir.path().join(manifest_uri(2)).exists(),
+        "the list written beside the failed root is left unpublished"
+    );
+    w.commit().expect("retry after the fault clears");
+    assert_eq!(st.manifest_id(), 3);
+}
+
+/// The staged-superfile check rides in `commit_staged`'s publish uploads,
+/// so a staged superfile whose HEAD answers NotFound must fail the commit
+/// before the pointer PUT, not leave a manifest naming an object no read
+/// can open.
+#[test]
+fn commit_staged_surfaces_a_missing_staged_superfile_without_publishing() {
+    let (st, faults, dir) = faulted_table();
+    let pointer_before = fs::read(dir.path().join(POINTER_PATH)).expect("pointer before");
+    let data_dir = dir.path().join("data");
+    let before: Vec<_> = fs::read_dir(&data_dir)
+        .expect("data dir")
+        .map(|entry| entry.expect("data entry").path())
+        .collect();
+
+    let staged = st
+        .stage(&build_title_batch(&["staged gamma"]))
+        .expect("stage");
+
+    // The one object `stage` added is the superfile `commit_staged` checks.
+    let added: Vec<_> = fs::read_dir(&data_dir)
+        .expect("data dir")
+        .map(|entry| entry.expect("data entry").path())
+        .filter(|path| !before.contains(path))
+        .collect();
+    let [staged_path] = added.as_slice() else {
+        panic!("staging wrote one superfile, got {added:?}");
+    };
+    let staged_key = staged_path
+        .strip_prefix(dir.path())
+        .expect("staged superfile under the storage root")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    faults.fail_with(FaultKind::NotFound, FaultOp::Head, &staged_key, 1);
+    let err = st
+        .commit_staged(&[staged])
+        .expect_err("a staged superfile whose HEAD is NotFound must fail the commit");
+
+    assert_eq!(faults.fired(), 1, "exactly the armed head fault fired");
+    assert!(
+        matches!(err, InfinoError::Unsupported(_)),
+        "a missing staged superfile is the caller's to re-stage, got: {err:?}"
+    );
+    let rendered = format!("{err}");
+    assert!(
+        rendered.contains("staged superfile") && rendered.contains("stage its rows again"),
+        "the error must name the missing staged superfile: {rendered}"
+    );
+    assert_eq!(st.manifest_id(), 1, "commit did not publish");
+    assert_eq!(st.reader().expect("reader").n_superfiles(), 1);
+    let pointer_after = fs::read(dir.path().join(POINTER_PATH)).expect("pointer after");
+    assert_eq!(
+        pointer_after, pointer_before,
+        "the pointer still names the first commit"
+    );
 }
 
 #[test]
