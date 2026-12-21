@@ -2708,8 +2708,9 @@ impl FtsBuilder {
                     });
                 } else if let Some(json) = json_tok {
                     // Its bare words sit at their `standard` positions and
-                    // its path terms after them; only the bare words count
-                    // toward the length, so the column scores as `standard`.
+                    // its path terms are numbered on their own; only the bare
+                    // words count toward the length, so the column scores as
+                    // `standard`.
                     json.tokenize_each_inline_positioned(text, |tok, position| {
                         record(tok, position);
                         tokens_in_doc += u64::from(!is_path_term(tok));

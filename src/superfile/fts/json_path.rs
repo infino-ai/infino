@@ -151,10 +151,6 @@ pub(crate) const MAX_TERM_BYTES: usize = KEYWORD_TERM_MAX_BYTES;
 /// Bytes of a quote and one character after it, the most UTF-8 takes.
 const QUOTED_CHAR_BYTES: usize = 1 + 4;
 
-/// Positions left between a document's last bare word and its first path
-/// term, so a phrase never spans from one into the other.
-const PATH_POSITION_GAP: u64 = 1;
-
 /// [`SEPARATOR`] as the one byte it encodes to.
 const SEPARATOR_BYTE: u8 = 0x1F;
 
@@ -170,14 +166,17 @@ pub struct JsonPathTokenizer;
 
 impl JsonPathTokenizer {
     /// Every term of `text` with its position: the bare words first, at
-    /// their `standard` positions, then the path terms after them.
+    /// their `standard` positions, then the path terms numbered from 0 on
+    /// their own. A path term's positions are never read: a query is
+    /// analyzed into bare words only, so no phrase holds a path term, and
+    /// small numbers keep the positions of a positional column short.
     pub fn tokenize_each_inline_positioned<F: FnMut(&str, u64)>(&self, text: &str, mut f: F) {
         let mut position = 0u64;
         StandardTokenizer.tokenize_each_inline(text, |token| {
             f(token, position);
             position += 1;
         });
-        position += PATH_POSITION_GAP;
+        position = 0;
         path_terms(text, |term| {
             f(term, position);
             position += 1;
@@ -920,15 +919,13 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(bare, standard);
-        // Every path term comes after every bare word, past a gap, so no
-        // phrase of bare words reaches one.
-        let last_bare = standard.last().map(|(_, p)| *p).expect("words");
-        let first_path = terms
+        // The path terms are numbered from 0 on their own.
+        let path: Vec<u64> = terms
             .iter()
-            .find(|(t, _)| is_path_term(t))
+            .filter(|(t, _)| is_path_term(t))
             .map(|(_, p)| *p)
-            .expect("path terms");
-        assert!(first_path > last_bare + 1, "{first_path} vs {last_bare}");
+            .collect();
+        assert_eq!(path, (0..path.len() as u64).collect::<Vec<_>>());
         // The query side is `standard`'s.
         let query: Vec<String> = JsonPathTokenizer.tokenize("Renewal DUE").collect();
         assert_eq!(query, vec!["renewal", "due"]);
