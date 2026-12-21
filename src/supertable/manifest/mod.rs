@@ -2312,7 +2312,10 @@ impl ManifestSnapshot {
         let (Some(reference), Some(loader)) = (self.term_index_ref(), self.loader.as_ref()) else {
             return Ok(None);
         };
-        match loader.term_index(reference).await {
+        match loader
+            .term_index(reference, &self.options.reader_pool)
+            .await
+        {
             Ok(index) => Ok(Some(index)),
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(e),
@@ -4412,6 +4415,7 @@ impl ManifestPartLoader {
     pub(crate) async fn term_index(
         &self,
         reference: &RoutingRef,
+        pool: &Arc<ThreadPool>,
     ) -> Result<Arc<TermIndex>, TermIndexError> {
         let mut slot = self.term_index.lock().await;
         let gone = match slot.as_ref() {
@@ -4455,6 +4459,7 @@ impl ManifestPartLoader {
                 }
                 let mut index = index
                     .with_tier_chunk_cache(Arc::clone(&self.tier_chunks))
+                    .with_lookup_pool(Arc::clone(pool))
                     .noting_gone_in(self.term_index_gone.clone());
                 if self.keep == KeepBetweenQueries::Metadata {
                     index = index.without_promotion();

@@ -990,11 +990,15 @@ const LIKE_NEEDLE_STRIDE: usize = 4;
 const LIKE_PADDING: &str = " the quick brown fox jumps over the lazy dog again and again \
                             the quick brown fox jumps over the lazy dog again and again \
                             the quick brown fox jumps over the lazy dog again and again";
+/// Times [`LIKE_PADDING`] is appended to a padded row: about 6 KiB of text, so
+/// the scan reads enough for each needle row that the index selects them.
+const LIKE_PADDING_REPEATS: usize = 32;
 
 /// A `standard`-analyzer table for the `LIKE` pushdown: the substring
 /// `nimble` occurs only inside the term `nimblefox`, planted in every
 /// [`LIKE_NEEDLE_STRIDE`]-th row. `padded` appends [`LIKE_PADDING`] to
-/// every row; `extra` rows follow the [`LIKE_ROWS`] fixture rows.
+/// every row, [`LIKE_PADDING_REPEATS`] times; `extra` rows follow the
+/// [`LIKE_ROWS`] fixture rows.
 fn sql_like_fixture(dir: &TempDir, padded: bool, extra: &[String]) -> Connection {
     let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
     let schema = Arc::new(Schema::new(vec![
@@ -1004,7 +1008,10 @@ fn sql_like_fixture(dir: &TempDir, padded: bool, extra: &[String]) -> Connection
     let docs = db
         .create_table("docs", schema.clone(), IndexSpec::new().fts("title"))
         .expect("create_table");
-    let padding = if padded { LIKE_PADDING } else { "" };
+    let padding = match padded {
+        true => LIKE_PADDING.repeat(LIKE_PADDING_REPEATS),
+        false => String::new(),
+    };
     let titles: Vec<String> = (0..LIKE_ROWS)
         .map(|i| {
             if i % LIKE_NEEDLE_STRIDE == 0 {
@@ -1248,7 +1255,8 @@ fn a_like_inside_a_boolean_tree_keeps_its_bound() {
     let (batches, or_stats) = with_op_stats(|| {
         db.query_sql(&format!(
             "SELECT title FROM docs WHERE title LIKE 'nimble%' \
-             OR title = 'filler3 rust{LIKE_PADDING}'"
+             OR title = 'filler3 rust{}'",
+            LIKE_PADDING.repeat(LIKE_PADDING_REPEATS)
         ))
         .expect("query_sql")
     });

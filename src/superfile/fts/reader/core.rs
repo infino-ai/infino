@@ -6723,7 +6723,7 @@ mod tests {
         assert!(source.map_reads().is_empty(), "the open read the map");
 
         let (rows, _) = r
-            .contains_rows("body", &["zzq"], None, None, SetSpace::Rows)
+            .contains_rows("body", &["zzq"], true, None, None, SetSpace::Rows)
             .await
             .expect("contains");
         assert!(
@@ -6736,7 +6736,7 @@ mod tests {
         );
 
         let (rows, _) = r
-            .contains_rows("body", &[PROBE_TERM], None, None, SetSpace::Rows)
+            .contains_rows("body", &[PROBE_TERM], true, None, None, SetSpace::Rows)
             .await
             .expect("contains");
         assert_eq!(rows[0].proven, RoaringBitmap::from_iter(PROBE_ROWS));

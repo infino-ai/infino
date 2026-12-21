@@ -144,6 +144,11 @@ impl TermPattern<'_> {
         }
     }
 
+    /// Whether resolving this pattern visits every term of the column.
+    pub(crate) fn walks_every_term(&self, fold: bool) -> bool {
+        self.walk(fold) == Walk::Full
+    }
+
     /// Which walk resolves this pattern. Under `fold` (`ILIKE`) an exact
     /// or prefix token holding `s` may be spelled with `ſ`, which sorts
     /// elsewhere in the dictionary, so its subtree bound is lost and it
@@ -641,6 +646,9 @@ impl FtsReader {
     /// fetches are I/O on this runtime; the walk and the unions are CPU on
     /// `pool`, like [`Self::expand_terms`].
     ///
+    /// With `fold` the rows are those of `column ILIKE '%needle%'`; without it,
+    /// those of `lower(column) LIKE '%needle%'`.
+    ///
     /// The covered terms' values, each union's document bitset and each
     /// fetch wave's postings are charged to `budget` while they are held
     /// (no charge when `None`); a refusal fails the call with
@@ -655,6 +663,7 @@ impl FtsReader {
         &self,
         column: &str,
         needles: &[&str],
+        fold: bool,
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
         space: SetSpace,
@@ -662,18 +671,34 @@ impl FtsReader {
         let column_id = self.resolve_column_id(column)?;
         let col = &self.columns[column_id as usize];
         let analyzer = col.tokenizer.name();
-        if !contains_answered_under(analyzer, needles) {
+        // Only a `standard` term is its word as `lower()` spells it.
+        let answered = match fold {
+            true => contains_answered_under(analyzer, needles),
+            false => analyzer == STANDARD_TOKENIZER,
+        };
+        if !answered {
             return Err(FtsError::ExactNeedsAnalyzer {
                 column: column.to_owned(),
                 analyzer: analyzer.to_owned(),
                 expected: STANDARD_TOKENIZER,
             });
         }
+        // Unfolded, a match stays inside one term only for what `exact_contains` lets through: a
+        // needle that is one lowercase ASCII token.
+        debug_assert!(
+            fold || needles.iter().all(|needle| {
+                let mut tokens = col.tokenizer.tokenize(needle);
+                needle.is_ascii()
+                    && tokens.next().is_some_and(|token| token == *needle)
+                    && tokens.next().is_none()
+            }),
+            "an unfolded contains needs one lowercase ASCII token"
+        );
         let patterns = needles
             .iter()
             .map(|needle| OwnedPattern::Contains((*needle).to_owned()))
             .collect();
-        self.walked_rows(column_id, patterns, pool, budget, space)
+        self.walked_rows(column_id, patterns, fold, pool, budget, space)
             .await
     }
 
@@ -701,7 +726,7 @@ impl FtsReader {
             .iter()
             .map(|pattern| OwnedPattern::Words((*pattern).clone()))
             .collect();
-        self.walked_rows(column_id, patterns, pool, budget, space)
+        self.walked_rows(column_id, patterns, false, pool, budget, space)
             .await
     }
 
@@ -725,7 +750,7 @@ impl FtsReader {
             .iter()
             .map(|fuzzy| OwnedPattern::Fuzzy((*fuzzy).clone()))
             .collect();
-        self.walked_rows(column_id, patterns, pool, budget, space)
+        self.walked_rows(column_id, patterns, false, pool, budget, space)
             .await
     }
 
@@ -738,6 +763,7 @@ impl FtsReader {
         &self,
         column_id: u32,
         patterns: Vec<OwnedPattern>,
+        fold: bool,
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
         space: SetSpace,
@@ -787,9 +813,8 @@ impl FtsReader {
                             &owned_column,
                             &patterns,
                             &walks,
-                            // A word pattern reads each term as its lowercase, and the long s
-                            // lowercases to itself, not to the `s` an `ILIKE` folds it into.
-                            !words,
+                            // Only an `ILIKE` folds the long s into `s`; it lowercases to itself.
+                            fold,
                             // No cap: an exact answer needs every covered term.
                             usize::MAX,
                             true,
@@ -1957,7 +1982,7 @@ mod tests {
 
     fn contains_all(r: &FtsReader, needles: &[&str]) -> (Vec<ContainsRows>, MatchWork) {
         let rt = Runtime::new().expect("runtime");
-        rt.block_on(r.contains_rows("body", needles, None, None, SetSpace::Rows))
+        rt.block_on(r.contains_rows("body", needles, true, None, None, SetSpace::Rows))
             .expect("contains_rows")
     }
 
@@ -2394,7 +2419,7 @@ mod tests {
         assert!(r.has_doc_map(), "the fixture must reorder to mean anything");
         source.most.store(0, Ordering::SeqCst);
         let (mut rows, _) = r
-            .contains_rows("body", &["common"], None, None, SetSpace::Rows)
+            .contains_rows("body", &["common"], true, None, None, SetSpace::Rows)
             .await
             .expect("contains_rows");
         assert_eq!(rows.remove(0).proven, arrow_ilike(&docs, "common"));
@@ -2461,11 +2486,11 @@ mod tests {
         let r = FtsReader::open(blob, STEMMED_BODY_JSON).expect("open");
         let rt = Runtime::new().expect("runtime");
         let err = rt
-            .block_on(r.contains_rows("body", &["rust"], None, None, SetSpace::Rows))
+            .block_on(r.contains_rows("body", &["rust"], true, None, None, SetSpace::Rows))
             .expect_err("stemmed column");
         assert!(matches!(err, FtsError::ExactNeedsAnalyzer { .. }), "{err}");
         let err = rt
-            .block_on(r.contains_rows("nope", &["rust"], None, None, SetSpace::Rows))
+            .block_on(r.contains_rows("nope", &["rust"], true, None, None, SetSpace::Rows))
             .expect_err("unknown column");
         assert!(matches!(err, FtsError::UnknownColumn(_)));
     }
@@ -2597,8 +2622,15 @@ mod tests {
         let rt = Runtime::new().expect("runtime");
         // Measured: charged while held, all of it released on return.
         let measured = ConnectionMemoryBudget::measured();
-        rt.block_on(r.contains_rows("body", &["common"], None, Some(&measured), SetSpace::Rows))
-            .expect("a measured budget never refuses");
+        rt.block_on(r.contains_rows(
+            "body",
+            &["common"],
+            true,
+            None,
+            Some(&measured),
+            SetSpace::Rows,
+        ))
+        .expect("a measured budget never refuses");
         let bitset = (docs.len() / u64::BITS as usize + 1) * size_of::<u64>();
         assert!(
             measured.peak() >= bitset,
@@ -2609,7 +2641,14 @@ mod tests {
         // Bounded below one bitset: refused, as a budget refusal.
         let bounded = ConnectionMemoryBudget::with_limit(TOO_SMALL_FOR_A_BITSET);
         let err = rt
-            .block_on(r.contains_rows("body", &["common"], None, Some(&bounded), SetSpace::Rows))
+            .block_on(r.contains_rows(
+                "body",
+                &["common"],
+                true,
+                None,
+                Some(&bounded),
+                SetSpace::Rows,
+            ))
             .expect_err("over the budget");
         assert!(matches!(err, FtsError::OverBudget(_)), "{err}");
         assert!(

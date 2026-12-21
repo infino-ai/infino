@@ -57,6 +57,11 @@
 //! with non-ASCII characters are not bounded under `ILIKE`. `NOT LIKE`
 //! stays `Unbounded`.
 //!
+//! `lower(col)` with `=`, `IN`, `LIKE` or `ILIKE` is bounded like the bare
+//! column when `col` is plain `standard`, whose terms are already lowercase.
+//! Only ASCII tokens are required: a final `Σ` lowercases by its position, so
+//! the literal may not spell a non-ASCII word as the index does.
+//!
 //! ## The exact shape
 //!
 //! One `LIKE` shape skips pass 2 entirely: `col ILIKE '%word%'` on a
@@ -91,6 +96,10 @@
 //! gaps), a literal with a separator in it (a phrase), a non-ASCII literal,
 //! and a column with a stopword set or stemmer.
 //!
+//! `lower(col) LIKE '%word%'` is exact on a `standard` column for the same
+//! reason, with one difference: `ſ` lowercases to itself, so its walk does not
+//! fold it to `s`.
+//!
 //! An equality or an `IN` list on a `keyword` column is exact too (see
 //! [`exact_keyword_equality`]): that analyzer indexes each whole value as
 //! one term, so the term's postings are exactly the rows equal to it.
@@ -104,13 +113,14 @@
 //! NULL` is unknown, `NOT false` is true).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     mem,
     sync::Arc,
 };
 
 use arrow_schema::{DataType, TimeUnit};
 use datafusion::{
+    common::Column,
     logical_expr::{
         Expr, Operator,
         expr::{Between, InList, Like},
@@ -150,7 +160,7 @@ use crate::{
     supertable::{
         manifest::{SuperfileEntry, SuperfileUri},
         query::{
-            fts::{IndexedSuperfile, PlanLocations, memos_from_plan_locations},
+            fts::{IndexedSuperfile, PlanLocations, memos_for_plan},
             prune::PruneLeaf,
             text_match::{TextMatchCall, TextMatchMode, TextQuery, text_match_call},
             word_distance::word_within_call,
@@ -224,6 +234,14 @@ impl From<CandidateScope> for RankScope {
     }
 }
 
+impl CandidateScope {
+    /// The rows this scope admits; `None` when no index bounds them.
+    pub(crate) fn n_rows(&self) -> Option<u64> {
+        let allow = self.allow.as_ref()?;
+        Some(allow.values().map(|rows| rows.len()).sum())
+    }
+}
+
 impl<S> CandidateScope<S> {
     /// A scope that admits nothing: no superfile can hold a match.
     pub(crate) fn empty() -> Self {
@@ -276,6 +294,9 @@ impl RankScope {
 /// gates. Bounds the verified path only: the exact shape
 /// ([`exact_contains`]) has no scan to fall back to and takes every term.
 pub(crate) const LIKE_MAX_TERMS: usize = 1024;
+
+/// SQL's `lower(text)`.
+const LOWER_UDF: &str = "lower";
 
 /// `LIKE` wildcard matching any run of characters, including none.
 const LIKE_ANY: char = '%';
@@ -456,40 +477,61 @@ impl CandidatePlan {
         and_combine(filters.iter().map(|f| lower(f, &cols, resolve)).collect())
     }
 
+    /// Call `visit` with the column and terms of each leaf resolved through exact term match.
+    pub(crate) fn each_terms<'a>(&'a self, visit: &mut dyn FnMut(&'a str, &'a [String])) {
+        match self {
+            CandidatePlan::TermsAll { column, tokens, .. } => visit(column, tokens),
+            CandidatePlan::TermsAny { column, terms, .. } => visit(column, terms),
+            CandidatePlan::And(children) | CandidatePlan::Or(children) => {
+                children.iter().for_each(|child| child.each_terms(visit));
+            }
+            CandidatePlan::TermsLike { .. }
+            | CandidatePlan::Range { .. }
+            | CandidatePlan::Unbounded => {}
+        }
+    }
+
     /// Every `(column, terms)` this plan resolves through exact term match,
     /// deduplicated per column — what a caller asks the table-level term
     /// index for, so each superfile can resolve them from its postings
     /// alone. `LIKE` tokens are left out: they expand per superfile.
     pub(crate) fn term_requests(&self) -> HashMap<String, Vec<String>> {
-        fn walk(plan: &CandidatePlan, out: &mut HashMap<String, Vec<String>>) {
-            match plan {
-                CandidatePlan::TermsAll { column, tokens, .. } => {
-                    out.entry(column.clone())
-                        .or_default()
-                        .extend(tokens.iter().cloned());
-                }
-                CandidatePlan::TermsAny { column, terms, .. } => {
-                    out.entry(column.clone())
-                        .or_default()
-                        .extend(terms.iter().cloned());
-                }
-                CandidatePlan::And(children) | CandidatePlan::Or(children) => {
-                    for c in children {
-                        walk(c, out);
-                    }
-                }
-                CandidatePlan::TermsLike { .. }
-                | CandidatePlan::Range { .. }
-                | CandidatePlan::Unbounded => {}
-            }
-        }
-        let mut out = HashMap::new();
-        walk(self, &mut out);
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        self.each_terms(&mut |column, terms| {
+            out.entry(column.to_owned())
+                .or_default()
+                .extend(terms.iter().cloned());
+        });
         for terms in out.values_mut() {
             terms.sort_unstable();
             terms.dedup();
         }
         out
+    }
+
+    /// The values of a plan that admits rows holding every word of any one of them, all in one
+    /// column, with that column; `None` for any other plan.
+    pub(crate) fn values_of_one_column(&self) -> Option<(&str, Vec<&[String]>)> {
+        match self {
+            CandidatePlan::TermsAll { column, tokens, .. } => Some((column, vec![tokens])),
+            CandidatePlan::Or(children) => {
+                let mut children = children.iter().map(CandidatePlan::values_of_one_column);
+                let (column, mut values) = children.next()??;
+                for child in children {
+                    let (of, more) = child?;
+                    if of != column {
+                        return None;
+                    }
+                    values.extend(more);
+                }
+                Some((column, values))
+            }
+            CandidatePlan::And(_)
+            | CandidatePlan::TermsAny { .. }
+            | CandidatePlan::TermsLike { .. }
+            | CandidatePlan::Range { .. }
+            | CandidatePlan::Unbounded => None,
+        }
     }
 
     /// Evaluate against one superfile's reader. `Ok(None)` means "no bound,
@@ -679,6 +721,11 @@ pub(crate) struct SelectionGate {
 }
 
 impl SelectionGate {
+    /// The smallest estimate this gate turns down.
+    pub(crate) fn turned_down_at(self) -> u64 {
+        self.density_cap.min(self.index.saturating_add(1))
+    }
+
     fn pays(self, estimate: u64) -> bool {
         estimate <= self.index && estimate < self.density_cap
     }
@@ -695,6 +742,64 @@ pub(crate) struct PoolFile {
     pub(crate) reader: Arc<SuperfileReader>,
     pub(crate) superfile: Uuid,
     pub(crate) gate: SelectionGate,
+}
+
+/// For each `OR` of words on one column (an `IN` list), its branches by the word the fewest
+/// superfiles hold. A superfile then looks at the few branches it may match, not at each one.
+/// Keyed by the address of the `OR`'s branches, which holds while the plan it was built from does.
+#[derive(Default)]
+pub(crate) struct BranchesByWord(HashMap<usize, (String, HashMap<String, Vec<usize>>)>);
+
+impl BranchesByWord {
+    pub(crate) fn new(plan: &CandidatePlan, locations: &PlanLocations) -> Self {
+        let mut out = Self::default();
+        out.add(plan, locations);
+        out
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn add(&mut self, plan: &CandidatePlan, locations: &PlanLocations) {
+        match plan {
+            CandidatePlan::And(children) => {
+                children.iter().for_each(|child| self.add(child, locations));
+            }
+            CandidatePlan::Or(children) => {
+                if let Some(keyed) = Self::of(children, locations) {
+                    self.0.insert(children.as_ptr().addr(), keyed);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `None` for an `OR` of anything but words on one column the index was asked about.
+    fn of(
+        children: &[CandidatePlan],
+        locations: &PlanLocations,
+    ) -> Option<(String, HashMap<String, Vec<usize>>)> {
+        let CandidatePlan::TermsAll { column, .. } = children.first()? else {
+            return None;
+        };
+        let holders = locations.get(column)?.holders()?;
+        let mut by_word: HashMap<String, Vec<usize>> = HashMap::new();
+        for (at, child) in children.iter().enumerate() {
+            match child {
+                CandidatePlan::TermsAll {
+                    column: c, tokens, ..
+                } if c == column => {
+                    let rarest = tokens
+                        .iter()
+                        .min_by_key(|token| holders.get(token.as_str()).copied().unwrap_or(0))?;
+                    by_word.entry(rarest.clone()).or_default().push(at);
+                }
+                _ => return None,
+            }
+        }
+        Some((column.clone(), by_word))
+    }
 }
 
 impl CandidatePlan {
@@ -776,6 +881,7 @@ impl CandidatePlan {
         self: Arc<Self>,
         files: Vec<PoolFile>,
         locations: Arc<PlanLocations>,
+        branches: Arc<BranchesByWord>,
         pool: &ThreadPool,
         slots: &Semaphore,
     ) -> Result<Vec<Option<Resolved>>, ReadError> {
@@ -798,6 +904,7 @@ impl CandidatePlan {
             let job: Vec<(usize, PoolFile)> = resident.by_ref().take(per_job).collect();
             let plan = Arc::clone(&self);
             let locations = Arc::clone(&locations);
+            let branches = Arc::clone(&branches);
             jobs.push(async move {
                 let _slot = slots
                     .acquire()
@@ -805,7 +912,7 @@ impl CandidatePlan {
                     .map_err(|_| ReadError::TaskDropped("planning match slot"))?;
                 run_on_pool_while_awaited(pool, "planning match", move || {
                     job.iter()
-                        .map(|(i, file)| (*i, Arc::clone(&plan).resolve_resident(file, &locations)))
+                        .map(|(i, file)| (*i, plan.resolve_resident(file, &locations, &branches)))
                         .collect::<Vec<_>>()
                 })
                 .await
@@ -820,12 +927,18 @@ impl CandidatePlan {
 
     /// [`Self::resolve`] for one resident superfile in one poll. `None` if a step would wait.
     fn resolve_resident(
-        self: Arc<Self>,
+        self: &Arc<Self>,
         file: &PoolFile,
         locations: &PlanLocations,
+        branches: &BranchesByWord,
     ) -> Option<Result<Resolved, ReadError>> {
         let reader = Arc::clone(&file.reader);
+        let located = IndexedSuperfile {
+            locations,
+            superfile: file.superfile,
+        };
         let resolved = self
+            .for_superfile(branches, located, file.gate.turned_down_at())
             .resolve(
                 reader,
                 file.superfile,
@@ -845,6 +958,77 @@ impl CandidatePlan {
         resolved
     }
 
+    /// This plan for one superfile: its `OR`s keep only the branches whose every word the index
+    /// lists there. One left with `most` branches or more bounds nothing, as the estimate counts
+    /// at least a row for each. Admits every matching row.
+    pub(crate) fn for_superfile(
+        self: &Arc<Self>,
+        branches: &BranchesByWord,
+        located: IndexedSuperfile<'_>,
+        most: u64,
+    ) -> Arc<CandidatePlan> {
+        match self.narrowed(branches, located, most) {
+            Some(plan) => Arc::new(plan),
+            None => Arc::clone(self),
+        }
+    }
+
+    /// [`Self::for_superfile`], or `None` when it leaves the plan as it is.
+    fn narrowed(
+        &self,
+        branches: &BranchesByWord,
+        located: IndexedSuperfile<'_>,
+        most: u64,
+    ) -> Option<CandidatePlan> {
+        match self {
+            CandidatePlan::And(children) => {
+                let narrowed: Vec<Option<CandidatePlan>> = children
+                    .iter()
+                    .map(|child| child.narrowed(branches, located, most))
+                    .collect();
+                if narrowed.iter().all(Option::is_none) {
+                    return None;
+                }
+                let children = children
+                    .iter()
+                    .zip(narrowed)
+                    .map(|(child, narrowed)| narrowed.unwrap_or_else(|| child.clone()));
+                Some(and_combine(children.collect()))
+            }
+            CandidatePlan::Or(children) => {
+                let (column, by_word) = branches.0.get(&children.as_ptr().addr())?;
+                let held = located.held(column)?;
+                let mut kept: Vec<usize> = Vec::new();
+                for word in held.terms() {
+                    for &at in by_word.get(word).into_iter().flatten() {
+                        let CandidatePlan::TermsAll { tokens, .. } = &children[at] else {
+                            continue;
+                        };
+                        if tokens.iter().all(|token| held.df(token) != Some(0)) {
+                            kept.push(at);
+                        }
+                    }
+                    if kept.len() as u64 >= most {
+                        return Some(CandidatePlan::Unbounded);
+                    }
+                }
+                kept.sort_unstable();
+                match kept.len() {
+                    0 => Some(CandidatePlan::TermsAny {
+                        column: column.clone(),
+                        field: None,
+                        terms: Vec::new(),
+                    }),
+                    n if n == children.len() => None,
+                    _ => Some(or_combine(
+                        kept.into_iter().map(|at| children[at].clone()).collect(),
+                    )),
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// One superfile's index step: estimate the matches, and if the index is worth it (`gate`),
     /// load the postings and match. With `pool` the match runs there, without it all runs here.
     pub(crate) async fn resolve(
@@ -861,12 +1045,18 @@ impl CandidatePlan {
             superfile,
         };
         let (estimate, mut work) = self
-            .estimate(&reader, pool.map(|(pool, _)| pool), Some(located), &dict)
+            .estimate(
+                &reader,
+                pool.map(|(pool, _)| pool),
+                Some(located),
+                &dict,
+                gate.turned_down_at(),
+            )
             .await?;
         if !gate.pays(estimate) {
             return Ok(Resolved { rows: None, work });
         }
-        let memos = memos_from_plan_locations(&reader, locations, superfile).await;
+        let memos = memos_for_plan(&reader, &self, locations, superfile).await;
         let (rows, matched) = match pool {
             Some((pool, slots)) => {
                 self.evaluate_on_pool(reader, superfile, pool, slots, memos, dict)
@@ -1020,12 +1210,15 @@ impl CandidatePlan {
     /// `located` is the term index's view of this superfile. A leaf whose
     /// words it lists takes their `df` from it and reads nothing; other
     /// leaves read the superfile as before.
+    ///
+    /// Counting stops at `enough`: an estimate that reaches it may be short of the full one.
     pub(crate) fn estimate<'a>(
         &'a self,
         reader: &'a SuperfileReader,
         pool: Option<&'a ThreadPool>,
         located: Option<IndexedSuperfile<'a>>,
         dict: &'a QueryDict,
+        enough: u64,
     ) -> BoxFuture<'a, Result<(u64, MatchWork), ReadError>> {
         Box::pin(async move {
             let n_docs = reader.n_docs();
@@ -1085,7 +1278,8 @@ impl CandidatePlan {
                     let (expanded, mut work) =
                         expand_like(reader, column, *field, tokens, *fold, true, pool, dict)
                             .await?;
-                    let (rows, est_work) = expanded.estimate(reader, pool, None, dict).await?;
+                    let (rows, est_work) =
+                        expanded.estimate(reader, pool, None, dict, enough).await?;
                     work.merge(est_work);
                     Ok((rows, work))
                 }
@@ -1106,7 +1300,8 @@ impl CandidatePlan {
                     let mut m = n_docs;
                     let mut work = MatchWork::default();
                     for c in children {
-                        let (child, child_work) = c.estimate(reader, pool, located, dict).await?;
+                        let (child, child_work) =
+                            c.estimate(reader, pool, located, dict, enough).await?;
                         work.merge(child_work);
                         m = m.min(child);
                     }
@@ -1116,9 +1311,13 @@ impl CandidatePlan {
                     let mut sum: u64 = 0;
                     let mut work = MatchWork::default();
                     for c in children {
-                        let (child, child_work) = c.estimate(reader, pool, located, dict).await?;
+                        let (child, child_work) =
+                            c.estimate(reader, pool, located, dict, enough).await?;
                         work.merge(child_work);
                         sum = sum.saturating_add(child);
+                        if sum >= enough {
+                            break;
+                        }
                     }
                     Ok((sum.min(n_docs), work))
                 }
@@ -1175,6 +1374,43 @@ impl CandidatePlan {
             | CandidatePlan::TermsAny { .. }
             | CandidatePlan::Range { .. }
             | CandidatePlan::Unbounded => false,
+        }
+    }
+
+    /// This plan without the `LIKE` tokens that take a walk of every term of a column `skip`
+    /// names. It bounds less, so it still admits every matching row.
+    pub(crate) fn without_dictionary_walks(&self, skip: &dyn Fn(&str) -> bool) -> CandidatePlan {
+        let each = |children: &[CandidatePlan]| {
+            children
+                .iter()
+                .map(|child| child.without_dictionary_walks(skip))
+                .collect()
+        };
+        match self {
+            CandidatePlan::TermsLike {
+                column,
+                field,
+                tokens,
+                fold,
+            } if skip(column) => {
+                let tokens: Vec<LikeToken> = tokens
+                    .iter()
+                    .filter(|token| !token.pattern().walks_every_term(*fold))
+                    .cloned()
+                    .collect();
+                if tokens.is_empty() {
+                    return CandidatePlan::Unbounded;
+                }
+                CandidatePlan::TermsLike {
+                    column: column.clone(),
+                    field: *field,
+                    tokens,
+                    fold: *fold,
+                }
+            }
+            CandidatePlan::And(children) => and_combine(each(children)),
+            CandidatePlan::Or(children) => or_combine(each(children)),
+            other => other.clone(),
         }
     }
 
@@ -1663,36 +1899,61 @@ fn integer_literal(value: &ScalarValue) -> Option<i128> {
     }
 }
 
-/// Lower `col = 'literal'` (either operand order) on an FTS column.
+/// Lower `col = 'literal'` (either operand order) on an FTS column or
+/// `lower()` of one.
 fn eq_leaf(
     left: &Expr,
     right: &Expr,
     cols: &IndexedColumns<'_, '_>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
-    let (column, value) = match (left, right) {
-        (Expr::Column(c), Expr::Literal(v, _)) => (&c.name, v),
-        (Expr::Literal(v, _), Expr::Column(c)) => (&c.name, v),
+    let (text, value) = match (left, right) {
+        (Expr::Literal(v, _), text) | (text, Expr::Literal(v, _)) => (text, v),
         _ => return CandidatePlan::Unbounded,
     };
-    terms_all(column, value, cols, resolve)
+    equals_leaf(text, value, cols, resolve)
 }
 
-/// Lower `col IN ('a', 'b', …)` on an FTS column to an OR of term-ANDs.
+/// Lower `text = value` for a `text` that is an FTS column or `lower()` of one.
+fn equals_leaf(
+    text: &Expr,
+    value: &ScalarValue,
+    cols: &IndexedColumns<'_, '_>,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> CandidatePlan {
+    match text {
+        Expr::Column(c) => terms_all(&c.name, value, cols, resolve),
+        _ => match lowercased_column(text) {
+            Some(c) => lowercased_terms_all(&c.name, value, cols, resolve),
+            None => CandidatePlan::Unbounded,
+        },
+    }
+}
+
+/// The column of a `lower(column)` call.
+pub(crate) fn lowercased_column(expr: &Expr) -> Option<&Column> {
+    match expr {
+        Expr::ScalarFunction(call) if call.func.name() == LOWER_UDF => match call.args.as_slice() {
+            [Expr::Column(column)] => Some(column),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Lower `col IN ('a', 'b', …)` on an FTS column, or `lower()` of one, to an
+/// OR of term-ANDs.
 fn in_list_leaf(
     il: &InList,
     cols: &IndexedColumns<'_, '_>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
-    let Expr::Column(c) = il.expr.as_ref() else {
-        return CandidatePlan::Unbounded;
-    };
     let mut branches = Vec::with_capacity(il.list.len());
     for item in &il.list {
         let Expr::Literal(v, _) = item else {
             return CandidatePlan::Unbounded;
         };
-        branches.push(terms_all(&c.name, v, cols, resolve));
+        branches.push(equals_leaf(&il.expr, v, cols, resolve));
     }
     or_combine(branches)
 }
@@ -1719,11 +1980,12 @@ fn like_leaf(
         tok,
         pattern,
         fold,
+        lowercased,
     } = parts;
     let tokens: Vec<LikeToken> = pattern
         .fragments
         .iter()
-        .flat_map(|fragment| fragment.tokens(tok.as_ref(), fold))
+        .flat_map(|fragment| fragment.tokens(tok.as_ref(), fold || lowercased))
         .collect();
     if tokens.is_empty() {
         return CandidatePlan::Unbounded;
@@ -1761,6 +2023,8 @@ struct LikeParts<'a> {
     /// every match — this carries that to the token rules and the
     /// expansion.
     fold: bool,
+    /// The text matched is `lower(column)`, not the column's own.
+    lowercased: bool,
 }
 
 /// Parse `like` for the index, or `None` for a leaf it cannot bound:
@@ -1778,15 +2042,19 @@ fn like_parts<'a>(
     if like.negated || like.escape_char.is_some_and(|c| c != LIKE_ESCAPE) {
         return None;
     }
-    let (Expr::Column(c), Expr::Literal(v, _)) = (like.expr.as_ref(), like.pattern.as_ref()) else {
+    let Expr::Literal(v, _) = like.pattern.as_ref() else {
         return None;
+    };
+    let (c, lowercased) = match like.expr.as_ref() {
+        Expr::Column(c) => (c, false),
+        text => (lowercased_column(text)?, true),
     };
     if !fts_cols.contains(c.name.as_str()) {
         return None;
     }
     let pattern = like_fragments(scalar_str(v)?)?;
     let tok = resolve(&c.name)?;
-    if !like_bounded_by(tok.as_ref()) {
+    if !like_bounded_by(tok.as_ref()) || (lowercased && !is_plain_standard(tok.as_ref())) {
         return None;
     }
     Some(LikeParts {
@@ -1794,6 +2062,7 @@ fn like_parts<'a>(
         tok,
         pattern,
         fold: like.case_insensitive,
+        lowercased,
     })
 }
 
@@ -1827,6 +2096,9 @@ pub(crate) enum LeafKind {
     Term,
     /// Every term containing `needle` (`ILIKE '%needle%'`).
     Contains,
+    /// Every term containing `needle`, as `lower()` spells it
+    /// (`lower(column) LIKE '%needle%'`).
+    LowerContains,
     /// Every term the word pattern `needle` matches, in its canonical spelling
     /// (`regexp_like(lower(column), pattern)`, see [`WordPattern`]).
     Words,
@@ -1859,8 +2131,9 @@ pub(crate) struct ExactText {
 /// verified filter.
 ///
 /// Exact only when all of these hold:
-///  - `ILIKE`, not `NOT ILIKE` or case-sensitive `LIKE`;
-///  - a bare FTS column indexed by `standard` or `split_by_non_alpha`;
+///  - `ILIKE` on a bare FTS column indexed by `standard` or
+///    `split_by_non_alpha`, or `LIKE` on `lower()` of a `standard` one with no
+///    capital in the pattern; never negated;
 ///  - the pattern is `%f%` with one literal `f` and no `_`;
 ///  - `f` is ASCII and tokenizes to exactly one token, `f` lowercased.
 ///
@@ -1876,12 +2149,17 @@ pub(crate) fn exact_contains(
         return None;
     };
     let parts = like_parts(like, fts_cols, resolve)?;
-    if !parts.fold || parts.pattern.any_one {
+    // Exact for `column ILIKE` and `lower(column) LIKE`, the two folds the walk knows.
+    if parts.fold == parts.lowercased || parts.pattern.any_one {
         return None;
     }
     let [fragment] = parts.pattern.fragments.as_slice() else {
         return None;
     };
+    // `lower()` leaves no ASCII capital for a case-sensitive pattern to match.
+    if parts.lowercased && fragment.text.contains(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
     if fragment.at_start || fragment.at_end || !fragment.text.is_ascii() {
         return None;
     }
@@ -1891,7 +2169,10 @@ pub(crate) fn exact_contains(
     one_token.then(|| ExactContains {
         column: parts.column.to_owned(),
         needle,
-        kind: LeafKind::Contains,
+        kind: match parts.lowercased {
+            true => LeafKind::LowerContains,
+            false => LeafKind::Contains,
+        },
         flag: None,
     })
 }
@@ -1937,7 +2218,8 @@ fn exact_word_pattern(
     let Expr::Literal(pattern, _) = pattern else {
         return None;
     };
-    if lower.func.name() != "lower" || resolve(&column.name)?.name() != SPLIT_BY_NON_ALPHA_TOKENIZER
+    if lower.func.name() != LOWER_UDF
+        || resolve(&column.name)?.name() != SPLIT_BY_NON_ALPHA_TOKENIZER
     {
         return None;
     }
@@ -2539,8 +2821,8 @@ impl Fragment {
     /// is a hard separator (the token began after it); the last token
     /// likewise on the right. Any other edge may continue into the text a
     /// wildcard stands for. Tokens the analyzer cannot bound soundly are
-    /// dropped — a dropped constraint keeps a superset. `fold` is the
-    /// `ILIKE` flag.
+    /// dropped: a dropped constraint keeps a superset. `fold` keeps only
+    /// ASCII tokens, for `ILIKE` and for `lower()` (see `admits`).
     ///
     /// A fragment word longer than [`MAX_TOKEN_CHARS`] comes back cut into
     /// pieces, and the edges between two pieces are not word boundaries: a
@@ -2675,7 +2957,7 @@ fn hard_separator(c: char) -> bool {
 }
 
 /// Whether the index can soundly require `token` of a matching row;
-/// `fold` is the `ILIKE` flag.
+/// `fold` is set for `ILIKE` and `lower()`.
 fn admits(token: LikeToken, fold: bool) -> Option<LikeToken> {
     // Under `ILIKE`, Arrow folds case with Unicode simple case folding
     // (through a regex whenever the column or the pattern is not pure
@@ -2724,8 +3006,34 @@ fn terms_all(
     }
 }
 
+/// Build a `TermsAll` leaf for `lower(column) = value` on a plain `standard`
+/// column, whose terms are already lowercase. Only the ASCII tokens are
+/// required: a word-final `Σ` lowercases by what surrounds it, so the value's
+/// spelling of a non-ASCII word may not be the indexed one.
+fn lowercased_terms_all(
+    column: &str,
+    value: &ScalarValue,
+    cols: &IndexedColumns<'_, '_>,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> CandidatePlan {
+    if !cols.fts.contains(column) {
+        return CandidatePlan::Unbounded;
+    }
+    if !resolve(column).is_some_and(|tok| is_plain_standard(tok.as_ref())) {
+        return CandidatePlan::Unbounded;
+    }
+    let mut plan = terms_all(column, value, cols, resolve);
+    if let CandidatePlan::TermsAll { tokens, .. } = &mut plan {
+        tokens.retain(|token| token.is_ascii());
+        if tokens.is_empty() {
+            return CandidatePlan::Unbounded;
+        }
+    }
+    plan
+}
+
 /// Extract a UTF-8 string from a scalar literal, if it is one.
-fn scalar_str(v: &ScalarValue) -> Option<&str> {
+pub(crate) fn scalar_str(v: &ScalarValue) -> Option<&str> {
     match v {
         ScalarValue::Utf8(Some(s))
         | ScalarValue::LargeUtf8(Some(s))
@@ -2799,7 +3107,8 @@ fn collapse(mut flat: Vec<CandidatePlan>, is_and: bool) -> CandidatePlan {
     }
 }
 
-/// Manifest prune leaves for the `LIKE` predicates in `filters`: the same
+/// Manifest prune leaves for the `LIKE` predicates in `filters`, and the
+/// equalities and `IN` lists on `lower(column)`: the same
 /// lowering as the candidate plan, reduced to what a superfile summary can
 /// answer — a term bloom for complete tokens and a lex-range check for a
 /// prefix token. Descends `AND` and aliases; anything else contributes
@@ -2816,7 +3125,7 @@ pub(crate) fn like_prune_leaves(
     out
 }
 
-/// Walk one filter expression for `LIKE` nodes, lowering each to its
+/// Walk one filter expression for those nodes, lowering each to its
 /// prune leaves.
 fn collect_like_leaves(
     expr: &Expr,
@@ -2824,6 +3133,12 @@ fn collect_like_leaves(
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
     out: &mut Vec<PruneLeaf>,
 ) {
+    // Prune leaves name columns only, so no field id is needed.
+    let cols = IndexedColumns {
+        fts: fts_cols,
+        range: &RangeColumns::new(),
+        field_id: &|_| None,
+    };
     match expr {
         Expr::Alias(a) => collect_like_leaves(&a.expr, fts_cols, resolve, out),
         Expr::BinaryExpr(be) if be.op == Operator::And => {
@@ -2831,14 +3146,41 @@ fn collect_like_leaves(
             collect_like_leaves(&be.right, fts_cols, resolve, out);
         }
         Expr::Like(like) => {
-            // A single leaf is always one conjunctive group. Prune leaves
-            // name columns only, so no field id is needed.
-            let cols = IndexedColumns {
-                fts: fts_cols,
-                range: &RangeColumns::new(),
-                field_id: &|_| None,
-            };
+            // A single leaf is always one conjunctive group.
             like_leaf(like, &cols, resolve).append_prune_leaves(out);
+        }
+        // An equality on the bare column prunes from its own scalar leaf.
+        Expr::BinaryExpr(be)
+            if be.op == Operator::Eq
+                && [&be.left, &be.right]
+                    .iter()
+                    .any(|side| lowercased_column(side).is_some()) =>
+        {
+            eq_leaf(&be.left, &be.right, &cols, resolve).append_prune_leaves(out);
+        }
+        Expr::InList(il) if !il.negated && lowercased_column(&il.expr).is_some() => {
+            let mut term_sets = BTreeSet::new();
+            let mut name = None;
+            for item in &il.list {
+                let Expr::Literal(value, _) = item else {
+                    return;
+                };
+                // A NULL in the list matches no row.
+                if value.is_null() {
+                    continue;
+                }
+                let CandidatePlan::TermsAll {
+                    column, mut tokens, ..
+                } = equals_leaf(&il.expr, value, &cols, resolve)
+                else {
+                    return;
+                };
+                tokens.sort_unstable();
+                tokens.dedup();
+                term_sets.insert(tokens);
+                name = Some(column);
+            }
+            out.extend(name.and_then(|column| PruneLeaf::any_term_set(&column, term_sets)));
         }
         _ => {}
     }
@@ -2854,7 +3196,7 @@ mod tests {
     use bytes::Bytes;
     use datafusion::{
         logical_expr::expr::InList,
-        prelude::{cast, col, lit},
+        prelude::{cast, col, lit, lower as lowercase},
     };
     use rayon::ThreadPoolBuilder;
     use tokio::{task::yield_now, time::timeout};
@@ -3731,6 +4073,35 @@ mod tests {
     }
 
     #[test]
+    fn a_lowercased_in_list_of_single_words_is_one_index_lookup() {
+        let leaves = |values: &[&str]| {
+            let list = values.iter().map(|value| lit(*value)).collect();
+            like_prune_leaves(
+                &[lowercase(col("title")).in_list(list, false)],
+                &fts_cols(),
+                &standard_resolver,
+            )
+        };
+        assert!(matches!(
+            leaves(&["rust", "fox", "rust"]).as_slice(),
+            [PruneLeaf::TermPresence { terms, mode: BoolMode::Or, .. }]
+                if *terms == ["fox".to_owned(), "rust".to_owned()]
+        ));
+        assert!(matches!(
+            leaves(&["rust", "quick fox"]).as_slice(),
+            [PruneLeaf::AnyOf(branches)] if branches.len() == 2
+        ));
+        // A value without an ASCII word could be in any file.
+        assert!(leaves(&["rust", "!!"]).is_empty());
+        let with_null = lowercase(col("title"))
+            .in_list(vec![lit("rust"), lit(ScalarValue::LargeUtf8(None))], false);
+        assert!(matches!(
+            like_prune_leaves(&[with_null], &fts_cols(), &standard_resolver).as_slice(),
+            [PruneLeaf::TermPresence { terms, .. }] if *terms == ["rust".to_owned()]
+        ));
+    }
+
+    #[test]
     fn like_needs_an_fts_column_and_a_literal_pattern() {
         assert_eq!(
             plan(col("category").like(lit("rust%"))),
@@ -4538,6 +4909,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_estimate_stops_once_it_holds_enough_rows() {
+        // "rust" is in 2 rows and "python" in 1.
+        let reader = resident_reader();
+        let plan = CandidatePlan::Or(vec![terms_all(&["rust"]), terms_all(&["python"])]);
+        let dict = QueryDict::default();
+        let estimate = |enough| plan.estimate(&reader, None, None, &dict, enough);
+        let (all, _) = estimate(u64::MAX).await.expect("estimate");
+        assert_eq!(all, 3);
+        let (stopped, _) = estimate(2).await.expect("estimate");
+        assert_eq!(stopped, 2, "the second word is never counted");
+    }
+
+    #[test]
+    fn leaving_out_dictionary_walks_only_widens_a_plan() {
+        let like = |pattern: &str| plan(col("title").like(lit(pattern)));
+        let all = |plan: &CandidatePlan| plan.without_dictionary_walks(&|_| true);
+        let infix = like("%rust%");
+        assert_eq!(all(&infix), CandidatePlan::Unbounded);
+        assert_eq!(
+            infix.without_dictionary_walks(&|column| column != "title"),
+            infix,
+            "a column not named keeps its walk"
+        );
+        // A word prefix is found by a seek, so it stays.
+        let prefix = like("% rust%");
+        assert_eq!(all(&prefix), prefix);
+        let word = terms_all(&["rust"]);
+        assert_eq!(
+            all(&CandidatePlan::And(vec![word.clone(), infix.clone()])),
+            word
+        );
+        assert_eq!(
+            all(&CandidatePlan::Or(vec![word, infix])),
+            CandidatePlan::Unbounded
+        );
+    }
+
+    #[tokio::test]
     async fn resident_superfiles_resolve_on_the_pool_in_order() {
         // 2 * MAX_FILES_PER_POOL_JOB + 1 superfiles (three jobs), a one-thread pool, one slot.
         // - Open gate: rows 0 and 2.
@@ -4549,7 +4958,7 @@ mod tests {
         let mut files = pool_files(&resident_reader(), n, OPEN_GATE);
         files[closed].gate = SelectionGate {
             index: 1,
-            density_cap: u64::MAX,
+            ..OPEN_GATE
         };
         let source: Arc<dyn LazyByteSource> =
             Arc::new(BytesLazyByteSource::new(titled_superfile().0));
@@ -4562,6 +4971,7 @@ mod tests {
             Arc::new(terms_all(&["rust"])).resolve_resident_on_pool(
                 files,
                 Arc::new(PlanLocations::new()),
+                Arc::default(),
                 &pool,
                 &slots,
             ),
@@ -4588,6 +4998,7 @@ mod tests {
         let mut resolving = Box::pin(Arc::new(terms_all(&["rust"])).resolve_resident_on_pool(
             pool_files(&resident_reader(), 3, OPEN_GATE),
             Arc::new(PlanLocations::new()),
+            Arc::default(),
             &pool,
             &slots,
         ));
@@ -4621,6 +5032,7 @@ mod tests {
                 .resolve_resident_on_pool(
                     pool_files(&resident_reader(), 2, OPEN_GATE),
                     Arc::new(PlanLocations::new()),
+                    Arc::default(),
                     &pool,
                     &no_slots,
                 )
@@ -4639,12 +5051,12 @@ mod tests {
         let hits = titled_superfile().1;
         let closed = SelectionGate {
             index: 0,
-            density_cap: u64::MAX,
+            ..OPEN_GATE
         };
         // "rust" matches 2 rows, so a cap of 2 sends the superfile to a scan.
         let at_cap = SelectionGate {
-            index: u64::MAX,
             density_cap: 2,
+            ..OPEN_GATE
         };
         let cases = [
             ("a word", terms_all(&["rust"]), OPEN_GATE, Some(vec![0, 2])),
@@ -4685,6 +5097,7 @@ mod tests {
                 .resolve_resident_on_pool(
                     pool_files(&reader, MIN_FILES_PER_POOL_JOB, gate),
                     Arc::clone(&locations),
+                    Arc::default(),
                     &pool,
                     &slots,
                 )
@@ -4728,7 +5141,13 @@ mod tests {
         for (what, files) in [("lazy", lazy_files()), ("lazy and one resident", mixed)] {
             let n = files.len();
             let resolved = Arc::clone(&plan)
-                .resolve_resident_on_pool(files, Arc::new(PlanLocations::new()), &pool, &no_slots)
+                .resolve_resident_on_pool(
+                    files,
+                    Arc::new(PlanLocations::new()),
+                    Arc::default(),
+                    &pool,
+                    &no_slots,
+                )
                 .now_or_never()
                 .unwrap_or_else(|| panic!("{what}: waited on the pool"))
                 .expect(what);
@@ -4755,6 +5174,7 @@ mod tests {
             .resolve_resident_on_pool(
                 pool_files(&reader, THREADS, OPEN_GATE),
                 Arc::new(PlanLocations::new()),
+                Arc::default(),
                 &pool,
                 &no_slots,
             )
@@ -4769,6 +5189,7 @@ mod tests {
             plan.resolve_resident_on_pool(
                 pool_files(&reader, THREADS + 1, OPEN_GATE),
                 Arc::new(PlanLocations::new()),
+                Arc::default(),
                 &pool,
                 &slots,
             ),

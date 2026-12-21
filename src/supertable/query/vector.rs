@@ -139,7 +139,7 @@ use crate::{
         options::{GappedPlacementCell, GappedPlacementIndex},
         query::{
             SuperfileHit,
-            candidate::{CandidatePlan, CandidateScope, RankScope, SetSpace},
+            candidate::{BranchesByWord, CandidatePlan, CandidateScope, RankScope, SetSpace},
             dispatch,
             exec::common::{
                 SCORE_COLUMN, id_score_batch, resolve_hits_named, take_rows_byte_source,
@@ -147,7 +147,7 @@ use crate::{
             fine_graph_cache::{self, FineNodeKey, GraphRole},
             fine_graph_follow, fine_graph_publish,
             fine_graph_store::{GraphHead, KeyedGraph},
-            fts::{PlanLocations, memo_from_locations, memos_from_plan_locations},
+            fts::{IndexedSuperfile, PlanLocations, memo_from_locations, memos_for_plan},
             provider::prune_leaves_for_filters,
             prune::{PruneLeaf, select_superfiles},
             superfile_reader::OpenTierCounts,
@@ -8516,16 +8516,19 @@ impl SupertableReader {
         plan: &CandidatePlan,
         superfiles: &[Arc<SuperfileEntry>],
     ) -> Result<PlanEvaluation, QueryError> {
+        let plan = Arc::new(plan.clone());
+        // The index's locations for the plan's terms let each superfile
+        // resolve them from its postings alone.
+        let locations = self.plan_locations(&plan, superfiles).await?;
         Ok(PlanEvaluation {
-            plan: plan.clone(),
+            branches: BranchesByWord::new(&plan, &locations),
             unbounded_is_legitimate: plan.may_evaluate_unbounded(),
             op_stats: self.op_stats.clone(),
             // A `LIKE` leaf's dictionary walk is CPU work: it runs on the reader
             // pool, not on the tokio worker driving this fan-out.
             reader_pool: Arc::clone(&self.manifest().options.reader_pool),
-            // The index's locations for the plan's terms let each superfile
-            // resolve them from its postings alone.
-            locations: self.plan_locations(plan, superfiles).await?,
+            locations,
+            plan,
             budget: Arc::clone(&self.manifest().options.connection_memory_budget),
         })
     }
@@ -8895,7 +8898,8 @@ impl SupertableReader {
 
 /// A bounded [`CandidatePlan`], plus what its evaluation shares across superfiles.
 struct PlanEvaluation {
-    plan: CandidatePlan,
+    plan: Arc<CandidatePlan>,
+    branches: BranchesByWord,
     /// Whether the plan may bound nothing in a superfile (see
     /// [`SupertableReader::candidate_bitmaps_from_plan`]).
     unbounded_is_legitimate: bool,
@@ -8914,11 +8918,15 @@ impl PlanEvaluation {
         superfile: Uuid,
         space: SetSpace,
     ) -> Result<RoaringBitmap, QueryError> {
-        let memos = memos_from_plan_locations(r, &self.locations, superfile).await;
+        let located = IndexedSuperfile {
+            locations: &self.locations,
+            superfile,
+        };
+        let plan = self.plan.for_superfile(&self.branches, located, u64::MAX);
+        let memos = memos_for_plan(r, &plan, &self.locations, superfile).await;
         // A `LIKE` leaf's expansion and the match share one dictionary read while the
         // budget has room.
-        let (bitmap, work) = self
-            .plan
+        let (bitmap, work) = plan
             .evaluate_in(
                 space,
                 r,
