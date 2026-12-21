@@ -70,6 +70,14 @@ const FALLBACK_QUERY_RUNTIME_WORKERS: usize = 4;
 /// queries (2 MiB overflows near 1000 OR terms), and a stack overflow aborts, it does not error.
 const QUERY_RUNTIME_WORKER_STACK: usize = 16 * 1024 * 1024;
 
+/// How long an idle thread of the blocking pool lives. The pool runs file work and also the
+/// `block_in_place` calls below, which hand the worker's core to a pool thread, so it covers threads
+/// that ran as query workers too. The allocator keeps memory a thread freed until that thread
+/// allocates again or exits. Tokio wakes idle threads in turn, so a steady stream of tasks keeps
+/// about as many threads as start in this time, and at tokio's 10 s that is every thread a burst
+/// ever started.
+const IDLE_THREAD_KEEP_ALIVE: Duration = Duration::from_millis(100);
+
 /// The most rounds of wake tasks [`collect_on_query_workers`] sends before it gives up on the
 /// workers it has not reached.
 const COLLECT_WAKE_ROUNDS: u32 = 20;
@@ -461,6 +469,7 @@ fn build_query_runtime(thread_name: &str, collects_when_asked: bool) -> Arc<runt
     builder
         .worker_threads(workers)
         .thread_stack_size(QUERY_RUNTIME_WORKER_STACK)
+        .thread_keep_alive(IDLE_THREAD_KEEP_ALIVE)
         .enable_all()
         .thread_name(thread_name);
     if collects_when_asked {
@@ -568,6 +577,8 @@ fn collect_if_asked() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::{fs, sync::atomic::AtomicUsize};
     use std::{
         sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
@@ -580,6 +591,19 @@ mod tests {
     /// How long blocking work waits for the task beside it: far longer than a spawned task takes to
     /// run on a free worker.
     const BESIDE_WAITS: Duration = Duration::from_secs(5);
+
+    /// Names one test's runtime threads. Linux keeps 15 characters.
+    #[cfg(target_os = "linux")]
+    const BURST_THREAD_NAME: &str = "infino-io-burst";
+    /// Blocking tasks that run at once.
+    #[cfg(target_os = "linux")]
+    const BURST: usize = 64;
+    /// Often enough to wake each of the burst's threads every third of a second.
+    #[cfg(target_os = "linux")]
+    const SHORT_TASK_EVERY: Duration = Duration::from_millis(5);
+    /// Well under tokio's own 10 s keep-alive.
+    #[cfg(target_os = "linux")]
+    const SHRINKS_WITHIN: Duration = Duration::from_secs(5);
 
     /// An ask for a forced collect reaches every query worker, the parked ones too, and its rounds
     /// end. The workers are parked before it asks, so only the ask can wake them, and tests that
@@ -639,6 +663,63 @@ mod tests {
         INSTALLED.get_or_init(|| {
             let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
         });
+    }
+
+    /// A burst of blocking work grows the pool; short tasks that follow in a steady stream, which
+    /// wake the idle threads in turn, do not keep it that size.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_burst_of_blocking_work_leaves_few_threads_behind() {
+        let runtime = build_query_runtime(BURST_THREAD_NAME, false);
+        // Each task holds its thread until released, so the burst needs a thread per task. The
+        // release is a flag, not a barrier, so a burst that falls short fails instead of hanging.
+        let (running, released) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        for _ in 0..BURST {
+            let (running, released) = (Arc::clone(&running), Arc::clone(&released));
+            drop(runtime.spawn_blocking(move || {
+                running.fetch_add(1, Ordering::AcqRel);
+                while !released.load(Ordering::Acquire) {
+                    thread::sleep(SHORT_TASK_EVERY);
+                }
+            }));
+        }
+        let workers = runtime.metrics().num_workers();
+        let deadline = Instant::now() + SHRINKS_WITHIN;
+        while running.load(Ordering::Acquire) < BURST && Instant::now() < deadline {
+            thread::sleep(SHORT_TASK_EVERY);
+        }
+        // Every task runs on a thread that has its name by now.
+        let mut named_threads = threads_named(BURST_THREAD_NAME);
+        released.store(true, Ordering::Release);
+        assert_eq!(
+            running.load(Ordering::Acquire),
+            BURST,
+            "tasks running at once"
+        );
+        assert_eq!(named_threads, workers + BURST, "threads started");
+
+        let deadline = Instant::now() + SHRINKS_WITHIN;
+        while named_threads > workers + BURST / 2 {
+            assert!(Instant::now() < deadline, "{named_threads} threads left");
+            runtime
+                .block_on(runtime.spawn_blocking(|| {}))
+                .expect("short task");
+            thread::sleep(SHORT_TASK_EVERY);
+            named_threads = threads_named(BURST_THREAD_NAME);
+        }
+    }
+
+    /// This process's threads called `name`.
+    #[cfg(target_os = "linux")]
+    fn threads_named(name: &str) -> usize {
+        fs::read_dir("/proc/self/task")
+            .expect("threads")
+            .filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("comm")).ok())
+            .filter(|comm| comm.trim_end() == name)
+            .count()
     }
 
     #[test]
