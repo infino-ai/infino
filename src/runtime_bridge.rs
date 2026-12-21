@@ -70,11 +70,13 @@ const FALLBACK_QUERY_RUNTIME_WORKERS: usize = 4;
 /// queries (2 MiB overflows near 1000 OR terms), and a stack overflow aborts, it does not error.
 const QUERY_RUNTIME_WORKER_STACK: usize = 16 * 1024 * 1024;
 
-/// How long an idle thread of the blocking pool lives. The allocator keeps memory a thread freed
-/// until that thread allocates again or exits. Tokio wakes idle threads in turn, so a steady
-/// stream of tasks keeps about as many threads as start in this time, and at tokio's 10 s that is
-/// every thread a burst ever started.
-const IDLE_THREAD_LIVES: Duration = Duration::from_millis(100);
+/// How long an idle thread of the blocking pool lives. The pool runs file work and also the
+/// `block_in_place` calls below, which hand the worker's core to a pool thread, so it covers threads
+/// that ran as query workers too. The allocator keeps memory a thread freed until that thread
+/// allocates again or exits. Tokio wakes idle threads in turn, so a steady stream of tasks keeps
+/// about as many threads as start in this time, and at tokio's 10 s that is every thread a burst
+/// ever started.
+const IDLE_THREAD_KEEP_ALIVE: Duration = Duration::from_millis(100);
 
 /// The most rounds of wake tasks [`collect_on_query_workers`] sends before it gives up on the
 /// workers it has not reached.
@@ -467,7 +469,7 @@ fn build_query_runtime(thread_name: &str, collects_when_asked: bool) -> Arc<runt
     builder
         .worker_threads(workers)
         .thread_stack_size(QUERY_RUNTIME_WORKER_STACK)
-        .thread_keep_alive(IDLE_THREAD_LIVES)
+        .thread_keep_alive(IDLE_THREAD_KEEP_ALIVE)
         .enable_all()
         .thread_name(thread_name);
     if collects_when_asked {
