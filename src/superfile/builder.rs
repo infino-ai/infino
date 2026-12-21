@@ -148,7 +148,7 @@ use crate::{
         },
     },
     supertable::schema::{
-        Dictionary, FieldId, PhysicalKind, dictionary_choice, field_id_of, map::FileSchemaMap,
+        Dictionary, FieldId, dictionary_choice, field_id_of, map::FileSchemaMap,
         with_field_id,
     },
     utils::{
