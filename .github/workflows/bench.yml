@@ -1,5 +1,9 @@
 name: Benchmark
 
+# A PR is benchmarked only when a maintainer adds the `run-bench` label; other
+# PR runs are skipped. The run removes the label and comments which commit it
+# benchmarks, so each new head needs the label again, and a new push cancels a
+# run in flight.
 # Each PR is benchmarked A/B on one VM: the PR ref and base `main` are built
 # and run side by side and the PR is compared against that same-host main arm
 # (see supertable-bench.yml). Findings are informational except the one
@@ -27,8 +31,8 @@ on:
       - ".github/scripts/bench_summary.py"
   pull_request_target:
     branches: [main]
-    # Code/state changes only — never on label or comment activity.
-    types: [opened, synchronize, reopened]
+    # `labeled` starts a run; the other types only cancel one in flight.
+    types: [opened, synchronize, reopened, labeled]
     # Same allowlist: skip the 4-VM bench on doc/example/binding-only PRs.
     paths:
       - "src/**"
@@ -42,10 +46,48 @@ on:
       # The merge gate itself: a change to the classifier must be re-benchmarked.
       - ".github/scripts/bench_summary.py"
 
+# A new push to the PR cancels the run in flight, even though its own run is
+# skipped. Adding any other label must not, so that run gets a group of its own.
+concurrency:
+  group: bench-${{ github.event.pull_request.number || 'main' }}-${{ github.event.action == 'labeled' && github.event.label.name != 'run-bench' && github.run_id || 'run' }}
+  cancel-in-progress: true
+
 jobs:
+  start:
+    if: github.repository_owner == 'infino-ai' && github.event.action == 'labeled' && github.event.label.name == 'run-bench'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Take the label off and say what is benchmarked
+        uses: actions/github-script@v7
+        env:
+          MARKER: <!-- infino-bench:run -->
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const sha = context.payload.pull_request.head.sha.slice(0, 7);
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'run-bench' })
+              .catch(e => { if (e.status !== 404) throw e; });
+            const marker = process.env.MARKER;
+            const body = `${marker}\nRunning the benchmark on \`${sha}\` ([run](${runUrl})). A new push cancels it; add \`run-bench\` again to benchmark the new head.`;
+            const existing = await github.paginate(
+              github.rest.issues.listComments,
+              { owner, repo, issue_number, per_page: 100 },
+            ).then(cs => cs.find(c => c.body && c.body.includes(marker)));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
+
   bench:
+    needs: start
     # Skip on forks (no cloud credentials); fork PRs into upstream still run.
-    if: github.repository_owner == 'infino-ai'
+    if: ${{ !cancelled() && github.repository_owner == 'infino-ai' && (github.event_name == 'push' || needs.start.result == 'success') }}
     strategy:
       fail-fast: false # one member failing must not cancel the other
       matrix:
@@ -94,13 +136,6 @@ jobs:
           # (the cosine leg above stays on the fixed-grid Sq16).
           - { bench: supertable_vector, docs: "1000000", suffix: st-vec-l2, metric: l2sq }
           - { bench: supertable_sql,    docs: "1000000", suffix: st-sql }
-    # A new push to the PR cancels the in-flight run for that bench.
-    # Keyed on the SUFFIX, not the bench name: the two vector cells
-    # (cosine st-vec and l2sq st-vec-l2) share `matrix.bench`, and a
-    # bench-keyed group made them cancel each other on every run.
-    concurrency:
-      group: bench-${{ github.event.pull_request.number }}-${{ matrix.suffix }}
-      cancel-in-progress: true
     permissions:
       id-token: write
       contents: read
@@ -127,3 +162,40 @@ jobs:
       # approval-gated environment, leaving baseline runs stuck awaiting review.
       is_fork_pr: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
     secrets: inherit
+
+  finish:
+    needs: [start, bench]
+    # Runs on cancel too, so the comment never says a cancelled run is running.
+    if: ${{ always() && needs.start.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Say how the run ended
+        uses: actions/github-script@v7
+        env:
+          MARKER: <!-- infino-bench:run -->
+          RESULT: ${{ needs.bench.result }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const sha = context.payload.pull_request.head.sha.slice(0, 7);
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const ended = {
+              success: 'passed',
+              failure: 'failed',
+              cancelled: 'was cancelled by a newer push or run',
+            }[process.env.RESULT] || `ended: ${process.env.RESULT}`;
+            const marker = process.env.MARKER;
+            const body = `${marker}\nThe benchmark on \`${sha}\` ${ended} ([run](${runUrl})). Add \`run-bench\` to benchmark the current head.`;
+            const existing = await github.paginate(
+              github.rest.issues.listComments,
+              { owner, repo, issue_number, per_page: 100 },
+            ).then(cs => cs.find(c => c.body && c.body.includes(marker)));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }
