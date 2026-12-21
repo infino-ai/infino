@@ -9788,13 +9788,19 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 );
             }
         }
-        if sources.is_empty() && !added_per_cell.is_empty() {
-            return Err(BuildError::Store(
-                "drain has cell counts but no cell build sources".into(),
-            ));
-        }
         let mut shard_sources = group_cells_by_packed_shard(sources, n_superfiles);
         shard_sources.retain(|(shard_id, _)| !completed_shards.contains(shard_id));
+        // A shard keeps its rows on local disk until it is uploaded, so a shard not yet uploaded
+        // with nothing to build from has lost them. A resumed drain whose every shard was uploaded
+        // builds nothing here and goes on to the graph and the commit with the shards its
+        // checkpoint names.
+        if let Some(shard) = cell_counts_by_shard.keys().find(|shard| {
+            !completed_shards.contains(*shard) && !shard_sources.iter().any(|(id, _)| id == *shard)
+        }) {
+            return Err(BuildError::Store(format!(
+                "drain shard {shard} has cell counts but no cell build sources"
+            )));
+        }
         let checkpoint = Arc::new(Mutex::new(local_checkpoint));
         let vector_config = hidden_inner
             .options
@@ -23815,6 +23821,146 @@ mod tests {
             (COMMITS * COMMIT_AS_DRAIN_TEST_ROWS) as u64,
             "every row lands in the hidden cells exactly once"
         );
+    }
+
+    /// How a drain stops after it uploads its last shard, before its commit lands.
+    #[derive(Clone, Copy, Debug)]
+    enum StopAfterLastShard {
+        /// The commit's pointer write fails.
+        CommitFails,
+        /// The process stops right after the last shard's checkpoint.
+        Crash,
+        /// As `Crash`, and the next drain runs on a node without the drain's local scratch.
+        CrashOnNewNode,
+    }
+
+    /// A drain stops after uploading its last shard. The next drain resumes from the checkpoint,
+    /// which names every shard: it builds the graph, publishes every row once, and a query finds
+    /// them.
+    async fn resume_after_last_shard(stop: StopAfterLastShard) {
+        use crate::superfile::reader::VectorSearchOptions;
+
+        const SHARDS: usize = 2;
+        const AXIS: usize = 3;
+        // Cosine distance of a row along the query's axis, with room for the codec's error.
+        const EXACT_MATCH: f32 = 0.05;
+        const NPROBE: usize = 32;
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let table = Supertable::create(
+            options_title_emb_sq16(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(Arc::<FaultStorage>::clone(&faults) as Arc<dyn StorageProvider>)
+                .with_writer_pool(writer_pool_with(SHARDS))
+                .with_drain_batch_superfiles(1),
+        )
+        .expect("create");
+        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        build_index_in_drain_for_test(epoch_id.clone(), config::VectorSearchMode::HnswIvf);
+        match stop {
+            StopAfterLastShard::CommitFails => {
+                // Armed once every shard is uploaded, just before the graph and the commit.
+                let armed = Arc::clone(&faults);
+                probe_drain_before_commit(
+                    epoch_id.clone(),
+                    Box::new(move || {
+                        armed.fail_with(FaultKind::Transient, FaultOp::PutIfMatch, POINTER_PATH, 1);
+                    }),
+                );
+            }
+            StopAfterLastShard::Crash | StopAfterLastShard::CrashOnNewNode => {
+                inject_drain_test_failure(
+                    epoch_id.clone(),
+                    DrainTestFailurePhase::AfterShard,
+                    SHARDS,
+                );
+            }
+        }
+
+        let stopped = drain_once(&table).await;
+
+        assert!(
+            stopped.is_err(),
+            "{stop:?}: the drain stops before its commit"
+        );
+        if matches!(stop, StopAfterLastShard::CommitFails) {
+            assert_eq!(
+                faults.fired(),
+                1,
+                "the drain's commit fails once: {stopped:?}"
+            );
+        }
+        let checkpoint = load_drain_remote_checkpoint(hidden.inner())
+            .await
+            .expect("load the drain checkpoint")
+            .expect("a pending drain");
+        assert_eq!(
+            checkpoint.checkpoint.completed_shards.len(),
+            SHARDS,
+            "{stop:?}: every shard is uploaded before the drain stops"
+        );
+        if matches!(stop, StopAfterLastShard::CrashOnNewNode) {
+            fs::remove_dir_all(drain_scratch_dir(&table.inner().options, &epoch_id))
+                .expect("drop local scratch");
+        }
+        let (_, epoch_id) = current_drain_epoch(&table).await;
+        build_index_in_drain_for_test(epoch_id, config::VectorSearchMode::HnswIvf);
+        drain_once(&table)
+            .await
+            .unwrap_or_else(|error| panic!("{stop:?}: the next drain resumes and lands: {error}"));
+
+        assert!(
+            hidden
+                .inner()
+                .manifest
+                .load_full()
+                .resident_vector_index_blob()
+                .is_some(),
+            "{stop:?}: the drain publishes its graph"
+        );
+        assert_eq!(
+            hidden_index_rows(&hidden).await,
+            GRAPH_DRAIN_TEST_ROWS as u64,
+            "{stop:?}: the drain publishes every row once"
+        );
+        // Rows cycle over the axes, so a query along one axis finds exactly that axis's rows.
+        let per_axis = GRAPH_DRAIN_TEST_ROWS / COMMIT_AS_DRAIN_TEST_DIM;
+        let mut query = vec![0.0f32; COMMIT_AS_DRAIN_TEST_DIM];
+        query[AXIS] = 1.0;
+        let hits = table
+            .reader()
+            .expect("reader")
+            .vector_hits(
+                "emb",
+                &query,
+                per_axis,
+                VectorSearchOptions::new().with_nprobe(NPROBE),
+                None,
+            )
+            .expect("vector search");
+        let scores: Vec<f32> = hits.iter().map(|hit| hit.score).collect();
+        assert_eq!(
+            scores.iter().filter(|&&score| score < EXACT_MATCH).count(),
+            per_axis,
+            "{stop:?}: a query along one axis finds that axis's rows: {scores:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_whose_commit_fails_after_its_last_shard_lands_on_the_next_run() {
+        resume_after_last_shard(StopAfterLastShard::CommitFails).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_stopped_after_its_last_shard_lands_on_the_next_run() {
+        resume_after_last_shard(StopAfterLastShard::Crash).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_stopped_after_its_last_shard_lands_on_a_new_node() {
+        resume_after_last_shard(StopAfterLastShard::CrashOnNewNode).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
