@@ -575,12 +575,12 @@ fn collect_if_asked() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::{fs, sync::Barrier};
     use std::{
         sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
     };
-    #[cfg(target_os = "linux")]
-    use std::{fs, sync::Barrier};
 
     use futures::FutureExt;
 
