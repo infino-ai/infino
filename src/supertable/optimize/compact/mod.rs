@@ -1662,6 +1662,7 @@ impl Supertable {
                 Some(&mut fence),
                 Some((&ticket, &current)),
                 &inner.commit_contention,
+                None,
             ))
             .instrument(detail_span!(
                 "compaction_commit_attempt",

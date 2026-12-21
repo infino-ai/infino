@@ -1772,6 +1772,7 @@ impl ManifestSnapshot {
             expected_prev_etag,
             parts_to_write,
             future::ready(Ok(())),
+            None,
         )
         .await
     }
@@ -1817,6 +1818,8 @@ impl ManifestSnapshot {
         expected_prev_etag: Option<&str>,
         parts_to_write: &[(String, Bytes)],
         beside: impl Future<Output = Result<(), CommitError>>,
+        // Out: set when the list PUT lost, i.e. another list already holds this id.
+        lost_at_list: Option<&mut bool>,
     ) -> Result<(), CommitError> {
         let Some(list_to_write) = self.list.as_ref() else {
             return beside.await;
@@ -1845,6 +1848,9 @@ impl ManifestSnapshot {
         let list_res = list_res.map_err(translate_contention).inspect_err(|e| {
             if matches!(e, CommitError::WriteContentionExhausted) {
                 record("lost", "list");
+                if let Some(lost_at_list) = lost_at_list {
+                    *lost_at_list = true;
+                }
             }
         })?;
         // A list that landed beside a failed part or root stays behind,

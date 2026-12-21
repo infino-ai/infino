@@ -511,7 +511,7 @@ const BUILD_SCRATCH_DENOM: usize = 2;
 
 /// Most attempts one commit makes while other writers keep publishing
 /// ahead of it. A lost race only counts against `max_commit_retries` when
-/// nobody published (see `persist_commit_with_layer_async`), so this is
+/// the table looks stuck (see `persist_commit_with_layer_async`), so this is
 /// what bounds how long a writer that keeps losing to a busy table waits.
 /// Every lost race backs off (`backoff_delay`: 10 ms doubling to about
 /// 640 ms from the seventh), so the bound is about 2.7 minutes of backoff
@@ -15470,6 +15470,7 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             None,
             Some((&ticket, &manifest)),
             &inner.commit_contention,
+            None,
         ))
         .await
         {
@@ -15504,8 +15505,9 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
 
 // OCC retry budget — read from
 // `SupertableOptions::max_commit_retries` (default 10): lost races in a
-// row with no other writer publishing. `MAX_COMMIT_ATTEMPTS` bounds the
-// attempts in all, so the loop ends whatever the configured value.
+// row that look stuck (see `persist_commit_with_layer_async`).
+// `MAX_COMMIT_ATTEMPTS` bounds the attempts in all, so the loop ends
+// whatever the configured value.
 
 /// Jittered exponential backoff between OCC retries.
 ///
@@ -15554,7 +15556,8 @@ pub(super) fn backoff_delay(attempt: u32) -> time::Duration {
 ///     response: return it. Otherwise sleep with jittered backoff that
 ///     grows with the races this commit has lost, and loop.
 ///  5. After `opts.max_commit_retries` lost races in a row with nobody
-///     publishing between them, or `MAX_COMMIT_ATTEMPTS` attempts in all: surface
+///     publishing between them, not counting a list PUT lost to a list the
+///     retry finds at that id, or `MAX_COMMIT_ATTEMPTS` attempts in all: surface
 ///     `CommitError::WriteContentionExhausted`.
 ///
 /// **Idempotency across retries.** Superfile URIs are UUID v4 —
@@ -17566,11 +17569,10 @@ async fn persist_commit_with_layer_async(
         // published at or before it, so the check for an earlier attempt that
         // landed reads only the parts written since.
         let mut published_after: Option<u64> = None;
-        // A lost race spends the retry budget only when no other writer
-        // published: then the table is stuck (a crash-orphaned list, a
-        // store that refuses the swap). When another writer did publish,
-        // the table made progress and the attempt is not counted; a busy
-        // table would otherwise exhaust the budget while committing fine.
+        // A lost race spends the retry budget only when the table looks stuck:
+        // nobody published since the last loss, and the race was not lost at the
+        // list PUT to a list still publishing (or crash-orphaned) that the floor
+        // walk found at that id.
         // Every lost race still backs off, by how many this commit has lost:
         // writers that all lost to one publish and retried at once would
         // collide again and spend the CPU the next winner needs.
@@ -17643,6 +17645,7 @@ async fn persist_commit_with_layer_async(
                 .await?;
             let pending_writes = &mut pending_storage_writes;
             let pending_replaces = &mut pending_storage_replaces;
+            let mut lost_at_list = false;
             // Boxed, as the commit paths box it ([`try_commit_attempt`]).
             match Box::pin(try_commit_attempt(
                 Arc::clone(&storage_async),
@@ -17660,6 +17663,7 @@ async fn persist_commit_with_layer_async(
                 None,
                 Some((ticket, &committed)),
                 &inner.commit_contention,
+                Some(&mut lost_at_list),
             ))
             .await
             {
@@ -17681,9 +17685,9 @@ async fn persist_commit_with_layer_async(
                             segment.layer = None;
                         }
                     }
-                    next_id_floor = next_id_floor.max(
-                        refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?,
-                    );
+                    let floor =
+                        refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?;
+                    next_id_floor = next_id_floor.max(floor);
                     // Progress since the last lost race, not since this
                     // attempt's base: a writer that published while this one
                     // waited moved the base, and losing the next attempt to
@@ -17691,7 +17695,14 @@ async fn persist_commit_with_layer_async(
                     let seen_now = inner.manifest.load().get_manifest_id();
                     let progressed = seen_now > seen_at_last_loss;
                     seen_at_last_loss = seen_now;
-                    stalled = if progressed { 0 } else { stalled + 1 };
+                    // `floor > 0` iff the walk found a list at `attempted_id` that no
+                    // pointer holds; a failed probe reads 0, a stall, by design.
+                    let lost_to_a_list = lost_at_list && floor > 0;
+                    if progressed {
+                        stalled = 0;
+                    } else if !lost_to_a_list {
+                        stalled += 1;
+                    }
                     // A refreshed list that records the token settles it: an
                     // earlier attempt, or an earlier call, published these rows.
                     let refreshed = inner.manifest.load_full();
@@ -18236,6 +18247,8 @@ pub(crate) async fn try_commit_attempt(
     fence: Option<&mut dyn CommitFence>,
     ticket: Option<(&PublishTicket, &ManifestSnapshot)>,
     contention: &CommitContention,
+    // Out: set when the attempt lost at its list PUT; see `persist_commit_with_layer_async`.
+    lost_at_list: Option<&mut bool>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
     let outcome = commit_attempt(
         storage,
@@ -18253,6 +18266,7 @@ pub(crate) async fn try_commit_attempt(
         fence,
         ticket,
         contention.recent(),
+        lost_at_list,
     )
     .await;
     contention.note(&outcome);
@@ -18297,6 +18311,7 @@ async fn commit_attempt(
     // Read the pointer again after the update, however short the uploads; see
     // [`CommitContention`].
     recheck_pointer: bool,
+    lost_at_list: Option<&mut bool>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
     // 3. Read the prior pointer's etag for the CAS, while step 1 runs:
     //    neither needs the other. Every storage-backed
@@ -18650,6 +18665,7 @@ async fn commit_attempt(
                         None => Ok(()),
                     }
                 },
+                lost_at_list,
             )
             .await
     };
@@ -18740,9 +18756,8 @@ pub(in crate::supertable) async fn refresh_inner_state_async(
 ///   crash orphan), or is mid-commit. Lists are conditional-create and
 ///   never overwritten, so re-deriving the same id can never publish;
 ///   walk the occupied run (bounded per retry) and return the first free
-///   id, so a retry escapes a whole run in chunks instead of one id per
-///   retry, which would exhaust `max_commit_retries` on a run longer than
-///   the budget. The occupants are left untouched — an orphan stays
+///   id, so a retry escapes a whole run in chunks instead of spending an
+///   attempt per occupied id. The occupants are left untouched: an orphan stays
 ///   unreferenced and ages into the GC sweep, while a live mid-commit
 ///   writer keeps its candidate: its pointer CAS and ours are fenced on
 ///   the same prior etag, so exactly one wins and the loser retries as
@@ -24588,6 +24603,7 @@ mod tests {
                 None,
                 Some((&ticket, &committed)),
                 &st.inner().commit_contention,
+                None,
             )
             .await;
 
@@ -25183,7 +25199,7 @@ mod tests {
 
     /// A pointer swap that keeps failing with nobody publishing still ends
     /// the commit after `max_commit_retries` attempts: only a race lost to
-    /// a writer that published goes uncounted.
+    /// a writer that published, or to a list already at the id, goes uncounted.
     #[test]
     fn a_pointer_that_never_moves_still_exhausts_the_retries() {
         let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
@@ -25214,6 +25230,141 @@ mod tests {
             faults.fired(),
             STUCK_POINTER_RETRIES as usize,
             "one pointer swap per counted attempt"
+        );
+    }
+
+    /// Retry budget for [`a_race_lost_to_a_list_still_publishing_is_not_a_stall`]: the two
+    /// list losses it stages would spend it if counted.
+    const RACING_LIST_RETRIES: u32 = 2;
+
+    /// Longest a test waits for a held peer to reach its pointer swap; it gets there at once.
+    const PEER_AT_SWAP_BOUND: Duration = Duration::from_secs(60);
+
+    /// A peer handle on `local` committing `LOST_RESPONSE_ROWS` rows on its own thread, held
+    /// at its pointer swap until `release` fires. It says when it is held on the returned
+    /// receiver. With `go`, it starts only once that fires.
+    fn peer_held_at_its_swap(
+        local: &Arc<dyn StorageProvider>,
+        go: Option<mpsc::Receiver<()>>,
+        release: mpsc::Receiver<()>,
+    ) -> (mpsc::Receiver<()>, thread::JoinHandle<Result<(), String>>) {
+        let faults = FaultStorage::wrap(Arc::clone(local));
+        let (at_swap, held) = mpsc::channel();
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            at_swap.send(()).expect("the test waits for the swap");
+            release
+                .recv_timeout(PEER_AT_SWAP_BOUND)
+                .expect("the test releases the swap");
+        });
+        let storage: Arc<dyn StorageProvider> = faults;
+        let peer = Supertable::open(options_id_title_serial().with_storage(storage)).expect("open");
+        let committing = thread::spawn(move || {
+            if let Some(go) = go {
+                go.recv_timeout(PEER_AT_SWAP_BOUND)
+                    .expect("the test starts the peer");
+            }
+            let mut w = peer.writer().expect("writer");
+            w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                .expect("append buffers");
+            w.commit().map(drop).map_err(|e| format!("{e:?}"))
+        });
+        (held, committing)
+    }
+
+    /// Writers racing for one id lose at the list PUT to a writer still publishing: its list
+    /// holds the id, its pointer swap has not landed. Such a loss is no stall, so two in a
+    /// row leave a budget of two unspent and the commit publishes past both lists.
+    #[test]
+    fn a_race_lost_to_a_list_still_publishing_is_not_a_stall() {
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st = Supertable::create(
+            options_id_title_serial()
+                .with_storage(storage)
+                .with_max_commit_retries(RACING_LIST_RETRIES),
+        )
+        .expect("create");
+        let next = st.inner().manifest.load().get_manifest_id() + 1;
+
+        // The first peer's list takes `next`, and it waits at its swap.
+        let (release_first, first_release) = mpsc::channel();
+        let (first_held, first) = peer_held_at_its_swap(&local, None, first_release);
+        first_held
+            .recv_timeout(PEER_AT_SWAP_BOUND)
+            .expect("the first peer reaches its swap");
+        // Losing there, this commit steps to `next + 1`. Before it writes that list, a second
+        // peer, which lost at `next` too, writes its own there and waits at its swap.
+        let (start_second, second_go) = mpsc::channel();
+        let (release_second, second_release) = mpsc::channel();
+        let (second_held, second) = peer_held_at_its_swap(&local, Some(second_go), second_release);
+        faults.before(FaultOp::PutAtomic, &manifest_uri(next + 1), move || {
+            start_second
+                .send(())
+                .expect("the second peer waits to start");
+            second_held
+                .recv_timeout(PEER_AT_SWAP_BOUND)
+                .expect("the second peer reaches its swap");
+        });
+
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        let committed = w.commit();
+        let published = st.inner().manifest.load().get_manifest_id();
+        release_first.send(()).expect("the first peer is held");
+        release_second.send(()).expect("the second peer is held");
+        let first = first.join().expect("first peer");
+        let second = second.join().expect("second peer");
+
+        committed.expect("two list losses to writers still publishing spend no retries");
+        assert_eq!(
+            published,
+            next + 2,
+            "the commit lost the lists at `next` and `next + 1`, and published past them"
+        );
+        first.expect("the first peer commits once released");
+        second.expect("the second peer commits once released");
+        let reopened =
+            Supertable::open(options_id_title_serial().with_storage(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    /// A list PUT that keeps losing while no list holds its id, as a store whose conditional
+    /// create is broken answers, is a stall: the commit ends after `max_commit_retries`.
+    #[test]
+    fn a_list_put_that_loses_to_no_list_still_exhausts_the_retries() {
+        let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st = Supertable::create(options().with_storage(storage)).expect("create");
+        let next = st.inner().manifest.load().get_manifest_id() + 1;
+
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutAtomic,
+            &manifest_uri(next),
+            usize::MAX,
+        );
+        let err = w
+            .commit()
+            .expect_err("a list PUT that never lands fails the commit");
+        assert!(
+            format!("{err:?}").contains("WriteContention"),
+            "a lost race: {err:?}"
+        );
+        assert_eq!(
+            faults.fired(),
+            STUCK_POINTER_RETRIES as usize,
+            "one list PUT per counted attempt"
         );
     }
 
@@ -31949,6 +32100,7 @@ mod lost_write_span_tests {
                 fence,
                 None,
                 &CommitContention::default(),
+                None,
             )
             .instrument(attempt_span()),
         );
@@ -32260,6 +32412,7 @@ mod pointer_reread_tests {
             None,
             None,
             contention,
+            None,
         ))
         .map(drop)
     }
