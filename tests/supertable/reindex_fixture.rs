@@ -261,7 +261,7 @@ pub(crate) fn open_stale(staleness: Staleness) -> StaleTable {
 ///
 /// Same-length by construction, so every blob offset the footer and the
 /// manifest record stays true.
-fn lower_recorded_revisions(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn lower_recorded_revisions(bytes: &[u8]) -> Vec<u8> {
     let recorded = recorded_revisions(bytes);
     assert!(!recorded.is_empty(), "the superfile records no FTS columns");
     let mut out = bytes.to_vec();
@@ -286,7 +286,7 @@ fn lower_recorded_revisions(bytes: &[u8]) -> Vec<u8> {
 
 /// `bytes` with a stale `inf.vec.offset` stored ahead of the real one —
 /// the footer a reindex that carried its input's region keys wrote.
-fn duplicate_vector_region_key(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn duplicate_vector_region_key(bytes: &[u8]) -> Vec<u8> {
     let real: u64 = read_kv_metadata(bytes)
         .expect("read superfile key-value metadata")
         .get(kv::VEC_OFFSET)

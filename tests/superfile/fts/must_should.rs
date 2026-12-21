@@ -16,7 +16,7 @@
 //! * under `And`, bare terms fold into the musts (default operator),
 //!   so the sigil is only observable under `Or`.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, iter::repeat_n};
 
 use infino::{
     superfile::{SuperfileReader, fts::reader::BoolMode},
@@ -225,6 +225,12 @@ async fn assert_matches_clause_oracle(
     let want = oracle.top_k_clauses(&musts, &shoulds, &negatives, k);
 
     let got_ids: HashSet<u64> = got.iter().map(|(d, _)| *d).collect();
+    // A set hides a doc listed twice: the hits must be distinct docs.
+    assert_eq!(
+        got.len(),
+        got_ids.len(),
+        "query {query:?}: a doc listed twice"
+    );
     let want_ids: HashSet<u64> = want.iter().map(|(d, _)| *d).collect();
     assert_eq!(got_ids, want_ids, "query {query:?}: match sets disagree");
 
@@ -286,6 +292,127 @@ async fn oracle_must_should_multi_block() {
     .await;
     // truncated top-k (k ≪ matches) exercises the lowered pruning bar
     assert_matches_clause_oracle(&r, &oracle, "+alpha beta gamma", BoolMode::Or, 10).await;
+}
+
+/// `+a b` at a small `k` is ranked as its two parts (the docs holding both
+/// terms, then `a`'s docs without `b`, floored at the first part's `k`-th);
+/// the top-k matches the brute-force reference at every `k`, the split ones
+/// (up to 128) and the larger ones that take the joint walk.
+/// - 70,000 docs of equal length, all holding `a`, so its list spans far
+///   more blocks than the split needs; `a`'s tf cycles 1–4.
+/// - `b` in every 50th doc: the conjunction's docs.
+/// - Many docs share a (tf, length) pair, so scores tie at the `k`-th.
+#[tokio::test]
+async fn must_should_split_matches_brute_force() {
+    const DOCS: u64 = 70_000;
+    const B_EVERY: u64 = 50;
+    const A_TF_CYCLE: u64 = 4;
+    const DOC_TOKENS: usize = 12;
+    let owned: Vec<(u64, String)> = (0..DOCS)
+        .map(|i| {
+            let mut words = vec!["a"; 1 + (i % A_TF_CYCLE) as usize];
+            if i % B_EVERY == 0 {
+                words.push("b");
+            }
+            words.resize(DOC_TOKENS, "pad");
+            (i, words.join(" "))
+        })
+        .collect();
+    let refs: Vec<(u64, &str)> = owned.iter().map(|(i, s)| (*i, s.as_str())).collect();
+    let r = build_infino_superfile(&refs);
+    let oracle = BruteForceBm25::index(&refs, default_tokenizer().as_ref());
+    for k in [1, 10, 100, 128, 129, 1000] {
+        assert_matches_clause_oracle(&r, &oracle, "+a b", BoolMode::Or, k).await;
+    }
+}
+
+/// `+a b` ranked as its two parts, where both place: `a` is in half the
+/// docs and `b` in seven of ten, so `b`'s idf is low; `a`'s tf is 1–5 where
+/// `b` is absent and mostly 1 where it is present, so the docs holding `a`
+/// alone outscore most that hold both. The top-k at every `k`
+/// matches the brute-force reference.
+#[tokio::test]
+async fn conjunction_split_places_docs_from_both_parts() {
+    const DOCS: u64 = 140_000;
+    const DOC_TOKENS: usize = 16;
+    const A_ALONE_MAX_TF: u64 = 5;
+    const RARE_HIGH_TF: u64 = 10;
+    const B_IN_TENTHS: u64 = 7;
+    const RARE_HIGH_B: u64 = 1_000;
+    let owned: Vec<(u64, String)> = (0..DOCS)
+        .map(|i| {
+            // A fixed scramble of the doc id picks each doc's terms.
+            let h = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            let with_b = (h >> 4) % 10 < B_IN_TENTHS;
+            let mut words = Vec::new();
+            if h % 2 == 0 {
+                // A high tf only where `b` is absent, so those docs outscore
+                // the docs holding both.
+                // About one doc holding `b` in a thousand gets a tf above
+                // any `a`-only doc's: ranked without `b` it would top that
+                // part too, so a part that failed to leave it out would
+                // list it twice.
+                let tf = match (with_b, (h >> 12) % RARE_HIGH_B == 0) {
+                    (false, _) => 1 + (h >> 8) % A_ALONE_MAX_TF,
+                    (true, true) => RARE_HIGH_TF,
+                    (true, false) => 1,
+                };
+                words.extend(repeat_n("a", tf as usize));
+            }
+            if with_b {
+                words.push("b");
+            }
+            words.resize(DOC_TOKENS, "pad");
+            (i, words.join(" "))
+        })
+        .collect();
+    let refs: Vec<(u64, &str)> = owned.iter().map(|(i, s)| (*i, s.as_str())).collect();
+    let r = build_infino_superfile(&refs);
+    let oracle = BruteForceBm25::index(&refs, default_tokenizer().as_ref());
+    for k in [1, 10, 100, 128] {
+        assert_matches_clause_oracle(&r, &oracle, "+a b", BoolMode::Or, k).await;
+    }
+}
+
+/// A two-term union of comparable terms at a small `k`, ranked as its
+/// three parts (both terms, `a` alone, `b` alone): the top-k at every `k`
+/// matches the brute-force reference, with docs from every part placing.
+/// - 140,000 docs of 48 tokens: a quarter hold `a` alone and a quarter `b`
+///   alone, each with a tf of 1–20, so single-term docs lead the ranking;
+///   one in sixteen holds both at tf 1.
+/// - About one doc holding both in a thousand has tf 25 for each term,
+///   above any single-term doc's: ranked by one term alone it would top
+///   that part, so a part that failed to leave it out would list it twice.
+#[tokio::test]
+async fn union_split_places_docs_from_every_part() {
+    const DOCS: u64 = 140_000;
+    const DOC_TOKENS: usize = 48;
+    const ALONE_MAX_TF: u64 = 20;
+    const RARE_BOTH: u64 = 1_000;
+    const RARE_TF: usize = 25;
+    let owned: Vec<(u64, String)> = (0..DOCS)
+        .map(|i| {
+            let h = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            let tf = 1 + ((h >> 8) % ALONE_MAX_TF) as usize;
+            let mut words: Vec<&str> = match h % 16 {
+                0..=3 => repeat_n("a", tf).collect(),
+                4..=7 => repeat_n("b", tf).collect(),
+                8 if (h >> 12) % RARE_BOTH == 0 => repeat_n("a", RARE_TF)
+                    .chain(repeat_n("b", RARE_TF))
+                    .collect(),
+                8 => vec!["a", "b"],
+                _ => Vec::new(),
+            };
+            words.resize(DOC_TOKENS, "pad");
+            (i, words.join(" "))
+        })
+        .collect();
+    let refs: Vec<(u64, &str)> = owned.iter().map(|(i, s)| (*i, s.as_str())).collect();
+    let r = build_infino_superfile(&refs);
+    let oracle = BruteForceBm25::index(&refs, default_tokenizer().as_ref());
+    for k in [1, 10, 100, 128, 129] {
+        assert_matches_clause_oracle(&r, &oracle, "a b", BoolMode::Or, k).await;
+    }
 }
 
 // ── error semantics ───────────────────────────────────────────────────

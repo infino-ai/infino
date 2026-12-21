@@ -8,8 +8,9 @@
 //! Its own `impl FtsReader` block, split from the reader `core`.
 
 use std::{
-    collections::{BinaryHeap, HashMap, hash_map::Entry},
+    collections::{BinaryHeap, HashMap, HashSet, hash_map::Entry},
     ops::Range,
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -21,8 +22,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use super::{
     bounds::BoundDecoder,
     core::*,
+    count_work,
     cursor::{CursorUse, TermCursor, TermMeta},
-    filter::{AtomExcludeFilter, ExcludeFilter},
+    filter::{AllowGate, AtomExcludeFilter, ExcludeFilter},
     metadata::NormTable,
     options::BoolMode,
     phrase::{AnyCursor, approx_align, batch_phrase_with_terms},
@@ -47,7 +49,7 @@ use crate::{
             posting::{BLOCK_LEN, BlockHeader, decode_block},
             short::{decode_short, short_df},
         },
-        id_space::{DocMap, FtsDocId, RowId, RowSet},
+        id_space::{Admitted, BlobIdSet, DocMap, FtsDocId, RowId, RowSet},
     },
     utils::terms::{DictEntry, make_key},
 };
@@ -101,6 +103,28 @@ pub(crate) enum FetchedTermSlot {
         /// file, which keys the reader's block-table cache.
         metadata_offset: u64,
     },
+    /// A long-form term of which only the blocks a ranked walk can reach
+    /// were read (see `FtsReader::block_postings` for a lone term and
+    /// `FtsReader::terms_block_postings` for a few): `bytes` is as long as
+    /// the term and holds its header, skip table and coarse table, and
+    /// `blocks`; any other block's bytes are zero. A document of any other
+    /// block scores at or under `reach` in the query read, whatever other
+    /// terms it holds. The single-term walk reads it above `reach`, and a
+    /// ranked walk of a few terms builds its cursor over `blocks` with its
+    /// floor raised to `reach`; any other reader reads the whole term again.
+    Blocks {
+        bytes: Bytes,
+        df: u64,
+        /// The term's offset in the postings region.
+        metadata_offset: u64,
+        /// No document of a block not in `bytes` scores above this. For a
+        /// lone term, every block whose bound is above it is in `bytes`.
+        reach: f32,
+        /// The blocks in `bytes`, ascending.
+        blocks: Arc<[usize]>,
+        /// Bytes of the term read from storage.
+        read: u64,
+    },
 }
 
 /// One superfile's open-wave fetches for a global-stats query's scored
@@ -150,12 +174,27 @@ impl FetchedTermMemo {
         self.map.entry(Box::from(term)).or_insert(None);
     }
 
+    /// The floor a ranked walk of `terms` takes from the terms of them read
+    /// only in part: the highest `reach` among them, below every score
+    /// when none is.
+    pub(super) fn reach(&self, terms: &[&str]) -> f32 {
+        terms
+            .iter()
+            .filter_map(|term| match self.map.get(*term) {
+                Some(Some(FetchedTermSlot::Blocks { reach, .. })) => Some(*reach),
+                _ => None,
+            })
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
     /// This superfile's df contribution per term (0 for a miss or an
     /// un-fetched term, 1 for an inline slot).
     pub(crate) fn df(&self, term: &str) -> u64 {
         match self.map.get(term) {
             Some(Some(FetchedTermSlot::Inline { .. })) => 1,
-            Some(Some(FetchedTermSlot::Pfor { df, .. })) => *df,
+            Some(Some(FetchedTermSlot::Pfor { df, .. } | FetchedTermSlot::Blocks { df, .. })) => {
+                *df
+            }
             _ => 0,
         }
     }
@@ -662,14 +701,17 @@ impl FtsReader {
         (distinct, qtf)
     }
 
-    /// The doc-id map for a filter: read now when it checks rows against an
-    /// allow set, and the identity otherwise, which such a filter never
-    /// consults.
-    async fn filter_doc_map(&self, checks_rows: bool) -> Result<DocMap, FtsError> {
-        match checks_rows {
-            true => Ok(self.ensure_doc_map().await?.clone()),
-            false => Ok(DocMap::Identity),
-        }
+    /// `allow` as a filter's gate. A row set reads the doc-id map here, so a row gate always holds
+    /// the real map; a blob-id set needs none.
+    async fn allow_gate(&self, allow: Option<Admitted>) -> Result<Option<AllowGate>, FtsError> {
+        Ok(match allow {
+            None => None,
+            Some(Admitted::Rows(rows)) => Some(AllowGate::Rows {
+                rows: RowSet::new(rows),
+                doc_map: self.ensure_doc_map().await?.clone(),
+            }),
+            Some(Admitted::BlobIds(ids)) => Some(AllowGate::BlobIds(BlobIdSet::new(ids))),
+        })
     }
 
     /// I/O half of an un-ranged clause search: resolve the column,
@@ -738,6 +780,7 @@ impl FtsReader {
                     lists.idf,
                     lists.prefetched,
                     CursorUse::Score,
+                    None,
                 )
                 .await?;
             if must_atoms.iter().any(Option::is_none) {
@@ -762,6 +805,7 @@ impl FtsReader {
                     lists.idf,
                     lists.prefetched,
                     CursorUse::Score,
+                    None,
                 )
                 .await?;
             let should_atoms: Vec<AnyCursor> = should_built.into_iter().flatten().collect();
@@ -775,6 +819,7 @@ impl FtsReader {
                     QueryIdf::ThisFile,
                     None,
                     CursorUse::Match,
+                    None,
                 )
                 .await?;
             let negative_atoms: Vec<AnyCursor> = negative_built.into_iter().flatten().collect();
@@ -801,17 +846,13 @@ impl FtsReader {
                 });
             }
             // The gate exists when there is anything to gate on: a negated
-            // atom, or a pushed-down row set.
+            // atom, or a pushed-down set.
             let filter = match (negative_atoms.is_empty(), lists.allow.clone()) {
                 (true, None) => None,
-                (_, allow) => {
-                    let doc_map = self.filter_doc_map(allow.is_some()).await?;
-                    Some(AtomExcludeFilter::with_allow(
-                        negative_atoms,
-                        allow.map(RowSet::new),
-                        doc_map,
-                    ))
-                }
+                (_, allow) => Some(AtomExcludeFilter::with_allow(
+                    negative_atoms,
+                    self.allow_gate(allow).await?,
+                )),
             };
             // The atom walk is the whole kernel for phrase shapes —
             // `run_prepared` sees only the finished `Done` — so bracket
@@ -865,20 +906,13 @@ impl FtsReader {
             .is_some_and(|m| lists.negatives.iter().all(|t| m.contains(t)));
         let mut dict_ranges = u64::from(!lists.negatives.is_empty() && !negatives_from_memo);
         // The gate exists when there is anything to gate on: a negated
-        // term present in this superfile, or a pushed-down row set.
+        // term present in this superfile, or a pushed-down set.
         let neg_filter = match (neg_cursors.is_empty(), lists.allow.clone()) {
             (true, None) => None,
-            (_, allow) => {
-                // The positive terms are resolved below, after the filter;
-                // with an allow set the map is read here so a filter that
-                // checks rows always holds the real one.
-                let doc_map = self.filter_doc_map(allow.is_some()).await?;
-                Some(ExcludeFilter::with_allow(
-                    neg_cursors,
-                    allow.map(RowSet::new),
-                    doc_map,
-                ))
-            }
+            (_, allow) => Some(ExcludeFilter::with_allow(
+                neg_cursors,
+                self.allow_gate(allow).await?,
+            )),
         };
 
         // Fold repeated MUST/SHOULD terms into one weighted cursor each: the
@@ -890,6 +924,13 @@ impl FtsReader {
         // so a repeated lone term (`+to +to`) routes through the weighted path.
         let (musts, must_qtf) = Self::dedup_terms_with_qtf(lists.musts);
         let (shoulds, should_qtf) = Self::dedup_terms_with_qtf(lists.shoulds);
+        // A term read only in part holds just the blocks whose documents can
+        // reach the floor its reader chose: the walk takes that floor, which
+        // drops only documents that cannot place, and so needs no other block.
+        let floor_eff = match lists.prefetched {
+            Some(memo) => floor_eff.max(memo.reach(&musts)).max(memo.reach(&shoulds)),
+            None => floor_eff,
+        };
 
         // Single-atom fast path: BlockMaxWAND-driven block skipping.
         // One term scores identically whichever clause list it sits
@@ -936,11 +977,10 @@ impl FtsReader {
 
         if musts.is_empty() {
             let cursors = self
-                .build_term_cursors(
+                .build_ranked_cursors(
                     column_id,
                     &shoulds,
                     lists.idf,
-                    CursorUse::Score,
                     Some(&should_qtf),
                     lists.prefetched,
                 )
@@ -972,11 +1012,10 @@ impl FtsReader {
         // Build must cursors; if any must is missing, the
         // intersection is empty.
         let must_cursors = self
-            .build_term_cursors(
+            .build_ranked_cursors(
                 column_id,
                 &musts,
                 lists.idf,
-                CursorUse::Score,
                 Some(&must_qtf),
                 lists.prefetched,
             )
@@ -1011,11 +1050,10 @@ impl FtsReader {
         // Shoulds absent from this superfile contribute nothing;
         // when none survive, the walk is a plain must intersection.
         let should_cursors = self
-            .build_term_cursors(
+            .build_ranked_cursors(
                 column_id,
                 &shoulds,
                 lists.idf,
-                CursorUse::Score,
                 Some(&should_qtf),
                 lists.prefetched,
             )
@@ -1086,7 +1124,7 @@ impl FtsReader {
         &self,
         ids: Vec<FtsDocId>,
     ) -> Result<Vec<RowId>, FtsError> {
-        let rows = self.rows_of_ids(&ids).await?;
+        let rows = self.rows_of_ids(&ids, false).await?;
         Ok(self.in_row_order(rows))
     }
 
@@ -1145,12 +1183,18 @@ impl FtsReader {
     /// ```text
     /// map already kept                             -> translate in memory
     /// reads > 1/8 of the map, heap budget has room -> read it whole, keep it, translate in memory
+    /// reads <= 1/8, `keep_pages`                   -> read the pages not kept yet, keep them
     /// otherwise                                    -> read only the pages the ids fall in
     /// ```
     ///
     /// Keeping every file's whole map is what runs a query over hundreds of large files out of
-    /// memory, so a map is kept only while the budget has room.
-    pub(super) async fn rows_of_ids(&self, ids: &[FtsDocId]) -> Result<Vec<RowId>, FtsError> {
+    /// memory, so a map is kept only while the budget has room. Only a ranked search's top hits
+    /// set `keep_pages`: they touch a few pages, while an unranked lookup can touch 1/8 of the map.
+    pub(super) async fn rows_of_ids(
+        &self,
+        ids: &[FtsDocId],
+        keep_pages: bool,
+    ) -> Result<Vec<RowId>, FtsError> {
         let through =
             |map: &DocMap| -> Vec<RowId> { ids.iter().map(|&id| map.row_of(id)).collect() };
         if let Some(map) = self.checked_held_map(ids.iter().copied())? {
@@ -1171,20 +1215,33 @@ impl FtsReader {
         );
         let read_bytes: usize = reads.iter().map(Range::len).sum();
         let dense = self.reads_most_of_map(read_bytes);
-        if dense && let Some(map) = self.kept_doc_map_within_budget().await? {
+        // Sparse reads are few, so they go out at once.
+        if !dense {
+            return match keep_pages {
+                true => self.rows_through_kept_pages(ids, &reads).await,
+                false => {
+                    self.rows_through_pages(ids, by_entry.as_deref(), &reads, read_bytes, None)
+                        .await
+                }
+            };
+        }
+        if let Some(map) = self.kept_doc_map_within_budget().await? {
             return Ok(through(map));
         }
-        // Sparse reads are few, so they go out at once. A dense pass goes one read cap per batch, a
-        // few batches in flight, and reads every page when the reader checks CRCs, so the map's
-        // CRC is still checked.
-        let cap = DOC_MAP_READ_CAP_BYTES;
-        let (reads, in_flight) = match dense {
-            false => (reads, read_bytes),
-            true if self.verify_crc => (self.every_page(), cap),
-            true => (reads, cap),
+        // A dense pass reads one read cap per batch, a few batches in flight. When the reader
+        // checks CRCs it reads every page, so the map's CRC is still checked.
+        let reads = match self.verify_crc {
+            true => self.every_page(),
+            false => reads,
         };
-        self.rows_through_pages(ids, by_entry.as_deref(), &reads, in_flight, None)
-            .await
+        self.rows_through_pages(
+            ids,
+            by_entry.as_deref(),
+            &reads,
+            DOC_MAP_READ_CAP_BYTES,
+            None,
+        )
+        .await
     }
 
     /// Reads every page once to check the map's CRC when `matched` documents may touch most of it:
@@ -1362,31 +1419,115 @@ impl FtsReader {
             ),
             None => None,
         };
-        let bytes = try_join_all(batch.iter().map(|read| {
-            let with_crc = check_crc && read.end == region.len();
-            let crc_len = if with_crc { format::CRC_BYTES } else { 0 };
-            let span = region.start + read.start..region.start + read.end + crc_len;
-            #[cfg(test)]
-            self.count_doc_map_read();
-            async move {
-                let bytes = self.source.range_async(span.clone()).await.map_err(|e| {
-                    FtsError::RangeFetch {
-                        what: "fts/doc-map pages",
-                        source: e,
-                    }
-                })?;
-                match bytes.len() >= span.len() {
-                    true => Ok(bytes),
-                    false => Err(doc_map_short_read(
-                        "fts doc-map pages",
-                        bytes.len(),
-                        span.len(),
-                    )),
-                }
-            }
-        }))
+        let bytes = try_join_all(
+            batch
+                .iter()
+                .map(|read| self.map_read(read, check_crc && read.end == region.len())),
+        )
         .await?;
         Ok((batch, bytes, permit))
+    }
+
+    /// Reads the map's `read` range, plus the CRC stored right after it when `with_crc`.
+    async fn map_read(&self, read: &Range<usize>, with_crc: bool) -> Result<Bytes, FtsError> {
+        let region = self.map_region();
+        let crc_len = if with_crc { format::CRC_BYTES } else { 0 };
+        let span = region.start + read.start..region.start + read.end + crc_len;
+        #[cfg(test)]
+        self.count_doc_map_read();
+        let bytes =
+            self.source
+                .range_async(span.clone())
+                .await
+                .map_err(|e| FtsError::RangeFetch {
+                    what: "fts/doc-map pages",
+                    source: e,
+                })?;
+        match bytes.len() >= span.len() {
+            true => Ok(bytes),
+            false => Err(doc_map_short_read(
+                "fts doc-map pages",
+                bytes.len(),
+                span.len(),
+            )),
+        }
+    }
+
+    /// The rows of `ids` through the map pages `reads` cover. A read is skipped when the pages its
+    /// ids fall in are all kept; otherwise it is made once, as without keeping, and those pages
+    /// are then kept while the heap budget has room. The reads cover at most 1/8 of the map, so
+    /// they all go out at once.
+    async fn rows_through_kept_pages(
+        &self,
+        ids: &[FtsDocId],
+        reads: &[Range<usize>],
+    ) -> Result<Vec<RowId>, FtsError> {
+        let page_of = |id: &FtsDocId| id.get() as usize * DOC_MAP_ENTRY_BYTES / DOC_MAP_PAGE_BYTES;
+        // Sized by the pages the reads cover, not by the ids: many ids share a page, and
+        // `collect` would reserve one slot per id.
+        let covered = reads
+            .iter()
+            .map(|read| read.end.div_ceil(DOC_MAP_PAGE_BYTES) - read.start / DOC_MAP_PAGE_BYTES)
+            .sum();
+        let mut wanted = HashSet::with_capacity(covered);
+        for id in ids {
+            wanted.insert(page_of(id));
+        }
+        let pages: HashMap<usize, Bytes> =
+            try_join_all(reads.iter().map(|read| self.read_pages(read, &wanted)))
+                .await?
+                .into_iter()
+                .flatten()
+                .collect();
+        ids.iter()
+            .map(|id| {
+                let at = id.get() as usize * DOC_MAP_ENTRY_BYTES % DOC_MAP_PAGE_BYTES;
+                let page = pages.get(&page_of(id)).ok_or_else(|| {
+                    FtsError::Read(ReadError::Malformed(format!(
+                        "fts doc-map page {} was not read for blob doc id {}",
+                        page_of(id),
+                        id.get()
+                    )))
+                })?;
+                Ok(RowId::new(read_u32_le(&page[at..at + DOC_MAP_ENTRY_BYTES])))
+            })
+            .collect()
+    }
+
+    /// The pages of `read` that `wanted` names, by page number: from the kept pages if all are
+    /// kept, else from the whole map if it is kept, else from one read of `read`, which keeps them
+    /// while the budget has room.
+    async fn read_pages(
+        &self,
+        read: &Range<usize>,
+        wanted: &HashSet<usize>,
+    ) -> Result<Vec<(usize, Bytes)>, FtsError> {
+        let first = read.start / DOC_MAP_PAGE_BYTES;
+        let hit: Vec<usize> = (first..read.end.div_ceil(DOC_MAP_PAGE_BYTES))
+            .filter(|page| wanted.contains(page))
+            .collect();
+        if let Some(kept) = self.kept_pages.all(&hit) {
+            return Ok(hit.into_iter().zip(kept).collect());
+        }
+        let (bytes, fresh) = match self.doc_map.get() {
+            Some(DocMap::Permuted(map)) => (map.slice(read.clone()), false),
+            _ => (self.map_read(read, false).await?, true),
+        };
+        // `read` starts on a page, so page `first + i` starts at `i` pages into `bytes`.
+        let pages: Vec<(usize, Bytes)> = hit
+            .into_iter()
+            .map(|page| {
+                let at = (page - first) * DOC_MAP_PAGE_BYTES;
+                (
+                    page,
+                    bytes.slice(at..(at + DOC_MAP_PAGE_BYTES).min(read.len())),
+                )
+            })
+            .collect();
+        if fresh && self.kept_pages.keep_all(&pages, self.heap_budget) {
+            self.loads.loaded();
+        }
+        Ok(pages)
     }
 
     #[cfg(test)]
@@ -1514,7 +1655,7 @@ impl FtsReader {
                 .collect());
         }
         let ids: Vec<FtsDocId> = hits.iter().map(|&(doc, _)| doc).collect();
-        let rows = self.rows_of_ids(&ids).await?;
+        let rows = self.rows_of_ids(&ids, true).await?;
         Ok(rows
             .into_iter()
             .zip(hits)
@@ -1790,18 +1931,40 @@ impl FtsReader {
         // Resolve the term: from the open-wave memo when the df gather
         // prefetched it (global stats — the bytes below are the ones that
         // wave fetched), else via the dictionary.
+        // `reach`: every block whose bound is above it is in `bytes` (see
+        // `FetchedTermSlot::Blocks`); `read`: the bytes storage served.
         enum SingleSource {
             Absent,
-            Inline { doc_id: u32, tf: u32 },
-            Bytes { bytes: Bytes, short: bool },
+            Inline {
+                doc_id: u32,
+                tf: u32,
+            },
+            Bytes {
+                bytes: Bytes,
+                short: bool,
+                reach: f32,
+                read: u64,
+            },
         }
+        let whole = |bytes: Bytes, short: bool| SingleSource::Bytes {
+            read: bytes.len() as u64,
+            bytes,
+            short,
+            reach: f32::NEG_INFINITY,
+        };
         let source = if let Some(entry) = prefetched.and_then(|m| m.lookup(term)) {
             match entry {
                 None => SingleSource::Absent,
                 Some(FetchedTermSlot::Inline { doc_id, tf }) => SingleSource::Inline { doc_id, tf },
-                Some(FetchedTermSlot::Pfor { bytes, short, .. }) => {
-                    SingleSource::Bytes { bytes, short }
-                }
+                Some(FetchedTermSlot::Pfor { bytes, short, .. }) => whole(bytes, short),
+                Some(FetchedTermSlot::Blocks {
+                    bytes, reach, read, ..
+                }) => SingleSource::Bytes {
+                    bytes,
+                    short: false,
+                    reach,
+                    read,
+                },
             }
         } else {
             let dict_bytes = self.dict_bytes_async().await?;
@@ -1826,10 +1989,10 @@ impl FtsReader {
                                 postings_length as usize,
                             )])
                             .await?;
-                        SingleSource::Bytes {
-                            bytes: fetched.pop().expect("one fetched range for one PFOR term"),
+                        whole(
+                            fetched.pop().expect("one fetched range for one PFOR term"),
                             short,
-                        }
+                        )
                     }
                 },
             }
@@ -1857,7 +2020,9 @@ impl FtsReader {
         let few = match &source {
             _ if !matches!(idf, TermIdf::Table(_)) => None,
             SingleSource::Inline { doc_id, .. } => self.few_norms(column_id, &[*doc_id]).await?,
-            SingleSource::Bytes { bytes, short: true } => {
+            SingleSource::Bytes {
+                bytes, short: true, ..
+            } => {
                 let mut buf_d = [0u32; BLOCK_LEN];
                 let mut buf_t = [0u32; BLOCK_LEN];
                 match decode_short(bytes.as_ref(), col_meta.positions, &mut buf_d, &mut buf_t) {
@@ -1910,7 +2075,9 @@ impl FtsReader {
                     0,
                 ));
             }
-            SingleSource::Bytes { bytes, short: true } => {
+            SingleSource::Bytes {
+                bytes, short: true, ..
+            } => {
                 // Short-form term: one block already, so there is nothing
                 // to skip — decode the body and score every posting.
                 let kernel_start = metering_active().then(thread_cpu_ns).flatten();
@@ -1955,9 +2122,19 @@ impl FtsReader {
             SingleSource::Bytes {
                 bytes,
                 short: false,
-            } => bytes,
+                reach,
+                read,
+            } => (bytes, reach, read),
         };
+        let (term_bytes, reach, read) = term_bytes;
         let postings = term_bytes.as_ref();
+        // Of a term read only in part, no block at or under `reach` is in
+        // hand, so none may be decoded: the floor rises to it, which drops
+        // only documents its reader showed cannot place (see
+        // `FtsReader::block_postings`), and the seed, which decodes the
+        // highest blocks whatever the floor, is not taken.
+        let partial = reach > f32::NEG_INFINITY;
+        let floor_eff = floor_eff.max(reach);
 
         // Everything below is the synchronous scoring walk (no awaits):
         // bracket it on this thread for the per-query kernel CPU stat.
@@ -1995,66 +2172,6 @@ impl FtsReader {
         // is bit-identical to the un-seeded walk. Only applied without a
         // negation filter (so the seed's admitted set matches the final one)
         // and on lists long enough to have waste to prune.
-        let seed_threshold: f32 =
-            if coarse_enabled && filter.is_none() && term_meta.num_blocks >= seed::MIN_BLOCKS {
-                let num_coarse = term_meta.num_blocks.div_ceil(coarse_span);
-                // Seed depth scales with k: a fixed handful of blocks gives a
-                // tight k-th only at small k; at k=100/1000 the top-k spreads
-                // across more blocks, so decode more to raise the threshold.
-                let m_want = seed_blocks_for(k);
-                // Gather enough top spans to contain the top `m_want` blocks
-                // (over-cover: worst case each is in its own span).
-                let mut spans: Vec<(f32, usize)> = (0..num_coarse)
-                    .map(|g| (bounds.bound(term_meta.coarse_slot(postings, g)), g))
-                    .collect();
-                let s = m_want.max(seed::TOP_SPANS).min(spans.len());
-                spans.select_nth_unstable_by(s.saturating_sub(1), |a, b| b.0.total_cmp(&a.0));
-                // Candidate blocks from those spans, then the top blocks by
-                // block-max across them.
-                let mut cand: Vec<(f32, usize)> = Vec::with_capacity(s * coarse_span);
-                for &(_, g) in &spans[..s] {
-                    let start = g * coarse_span;
-                    let end = (start + coarse_span).min(term_meta.num_blocks);
-                    for bi in start..end {
-                        let (_, raw) = term_meta.skip_entry(postings, bi);
-                        cand.push((bounds.bound(raw), bi));
-                    }
-                }
-                let m = m_want.min(cand.len());
-                cand.select_nth_unstable_by(m.saturating_sub(1), |a, b| b.0.total_cmp(&a.0));
-                // Decode those blocks, score each whole, and take the k-th best of
-                // those scores: a heap at a small `k`, a buffer cut by selection
-                // at a large one, where a sift per admission would cost more than
-                // the walk the seed saves. Clamp the preallocation to the corpus
-                // size: `k` is caller-controlled and may be `usize::MAX`.
-                let mut blocks = cand[..m].iter();
-                let decode = |ids: &mut [u32; BLOCK_LEN], tfs: &mut [u32; BLOCK_LEN]| {
-                    let &(_, bi) = blocks.next()?;
-                    let range = term_meta.block_range_in_term(postings, bi, None);
-                    let bytes = &postings[range.start..range.end];
-                    let hdr = BlockHeader::parse(
-                        bytes,
-                        term_meta.prev_last_doc_id(postings, bi),
-                        self.wide_blocks(),
-                    );
-                    Some(decode_block(bytes, &hdr, ids, tfs))
-                };
-                let cap = top_k_initial_capacity(k, u64::from(self.n_docs), None);
-                match k >= BUFFERED_TOPK_MIN_K {
-                    true => {
-                        let buffer = <TopKBuffer as Collector>::with_capacity(k, cap);
-                        kth_scored(buffer, k, floor_eff, idf_weight, dl_norm_k1, decode)
-                    }
-                    false => {
-                        let heap = <BinaryHeap<TopKEntry> as Collector>::with_capacity(k, cap);
-                        kth_scored(heap, k, floor_eff, idf_weight, dl_norm_k1, decode)
-                    }
-                }
-            } else {
-                f32::NEG_INFINITY
-            };
-
-        let capacity = k.min(term_meta.num_blocks * BLOCK_LEN).max(1);
         let walk = SingleTermWalk {
             term_meta: &term_meta,
             postings,
@@ -2063,9 +2180,84 @@ impl FtsReader {
             dl_norm_k1,
             k,
             floor_eff,
-            seed_threshold,
+            seed_threshold: f32::NEG_INFINITY,
             coarse_enabled,
             wide_blocks: self.wide_blocks(),
+        };
+        let finish = |hits| {
+            Ok((
+                hits,
+                MatchWork {
+                    postings_bytes: read,
+                    planned_ranges: 1,
+                    // The walk's ns travel in the tuple's third element.
+                    kernel_cpu_ns: 0,
+                },
+                thread_cpu_delta_ns(kernel_start),
+            ))
+        };
+        if best_first(coarse_enabled, filter.is_none(), k, term_meta.num_blocks) {
+            return finish(walk.run_best_first());
+        }
+        let seed_threshold: f32 = if !partial
+            && coarse_enabled
+            && filter.is_none()
+            && term_meta.num_blocks >= seed::MIN_BLOCKS
+        {
+            // Seed depth scales with k: a fixed handful of blocks gives a
+            // tight k-th only at small k; at k=100/1000 the top-k spreads
+            // across more blocks, so decode more to raise the threshold.
+            let m_want = seed_blocks_for(k);
+            // Gather enough top spans to contain the top `m_want` blocks
+            // (over-cover: worst case each is in its own span).
+            let mut spans = walk.span_bounds();
+            let s = m_want.max(seed::TOP_SPANS).min(spans.len());
+            spans.select_nth_unstable_by(s.saturating_sub(1), |a, b| b.0.total_cmp(&a.0));
+            // Candidate blocks from those spans, then the top blocks by
+            // block-max across them.
+            let mut cand: Vec<(f32, usize)> = Vec::with_capacity(s * coarse_span);
+            for &(_, g) in &spans[..s] {
+                let start = g * coarse_span;
+                let end = (start + coarse_span).min(term_meta.num_blocks);
+                for bi in start..end {
+                    let (_, raw) = term_meta.skip_entry(postings, bi);
+                    cand.push((bounds.bound(raw), bi));
+                }
+            }
+            let m = m_want.min(cand.len());
+            cand.select_nth_unstable_by(m.saturating_sub(1), |a, b| b.0.total_cmp(&a.0));
+            // Decode those blocks, score each whole, and take the k-th best of
+            // those scores: a heap at a small `k`, a buffer cut by selection
+            // at a large one, where a sift per admission would cost more than
+            // the walk the seed saves. Clamp the preallocation to the corpus
+            // size: `k` is caller-controlled and may be `usize::MAX`.
+            let mut blocks = cand[..m].iter();
+            let decode = |ids: &mut [u32; BLOCK_LEN], tfs: &mut [u32; BLOCK_LEN]| {
+                let &(_, bi) = blocks.next()?;
+                let range = term_meta.block_range_in_term(postings, bi, None);
+                let n = walk.decode_at(bi, range, ids, tfs);
+                count_work!(SingleTermSeedBlocks, 1);
+                Some(n)
+            };
+            let cap = top_k_initial_capacity(k, u64::from(self.n_docs), None);
+            match k >= BUFFERED_TOPK_MIN_K {
+                true => {
+                    let buffer = <TopKBuffer as Collector>::with_capacity(k, cap);
+                    kth_scored(buffer, k, floor_eff, idf_weight, dl_norm_k1, decode)
+                }
+                false => {
+                    let heap = <BinaryHeap<TopKEntry> as Collector>::with_capacity(k, cap);
+                    kth_scored(heap, k, floor_eff, idf_weight, dl_norm_k1, decode)
+                }
+            }
+        } else {
+            f32::NEG_INFINITY
+        };
+
+        let capacity = k.min(term_meta.num_blocks * BLOCK_LEN).max(1);
+        let walk = SingleTermWalk {
+            seed_threshold,
+            ..walk
         };
         // At a large `k` most docs the walk scores are admitted, and a heap's
         // sift per admission dominates; the buffer pays an append instead.
@@ -2076,17 +2268,7 @@ impl FtsReader {
                 filter,
             ),
         };
-
-        Ok((
-            hits,
-            MatchWork {
-                postings_bytes: term_bytes.len() as u64,
-                planned_ranges: 1,
-                // The walk's ns travel in the tuple's third element.
-                kernel_cpu_ns: 0,
-            },
-            thread_cpu_delta_ns(kernel_start),
-        ))
+        finish(hits)
     }
 
     /// Build one `TermCursor` per term that resolves in the term dictionary.
@@ -2108,7 +2290,28 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
     ) -> Result<Vec<TermCursor>, FtsError> {
         Ok(self
-            .build_term_cursors_opt(column_id, terms, idf, purpose, qtf, prefetched, None)
+            .build_term_cursors_opt(column_id, terms, idf, purpose, qtf, prefetched, None, false)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    /// [`Self::build_term_cursors`] for a ranked walk of bare terms, which
+    /// builds a term read only in part ([`FetchedTermSlot::Blocks`]) over
+    /// the blocks read rather than reading it whole. The walk must take the
+    /// floor [`FetchedTermMemo::reach`] gives for its terms.
+    async fn build_ranked_cursors(
+        &self,
+        column_id: u32,
+        terms: &[&str],
+        idf: QueryIdf<'_>,
+        qtf: Option<&[u32]>,
+        prefetched: Option<&FetchedTermMemo>,
+    ) -> Result<Vec<TermCursor>, FtsError> {
+        let purpose = CursorUse::Score;
+        Ok(self
+            .build_term_cursors_opt(column_id, terms, idf, purpose, qtf, prefetched, None, true)
             .await?
             .into_iter()
             .flatten()
@@ -2212,7 +2415,9 @@ impl FtsReader {
     /// ceilings, so a deduplicated repeated term ranks identically to the
     /// duplicates it replaced (BM25 is linear in idf). `None` leaves idf
     /// unweighted. `dict_bytes`, when present, is this reader's dictionary
-    /// already fetched by the caller, so it is not fetched again.
+    /// already fetched by the caller, so it is not fetched again. With
+    /// `in_part`, a term read only in part is built over the blocks read, as
+    /// [`Self::build_ranked_cursors`] says; otherwise it is read whole.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn build_term_cursors_opt(
         &self,
@@ -2223,6 +2428,7 @@ impl FtsReader {
         qtf: Option<&[u32]>,
         prefetched: Option<&FetchedTermMemo>,
         dict_bytes: Option<&[u8]>,
+        in_part: bool,
     ) -> Result<Vec<Option<TermCursor>>, FtsError> {
         let col_meta = &self.columns[column_id as usize];
         // Scoring needs the column's norms; an unscored build does not,
@@ -2270,9 +2476,34 @@ impl FtsReader {
         let mut pfor_offsets: Vec<(usize, usize)> = Vec::new();
         for term in terms {
             let gidf = idf.term(term);
-            if let Some(entry) = prefetched.and_then(|m| m.lookup(term)) {
-                resolved.push(entry.map(|slot| Resolved::Memo { slot, gidf }));
-                continue;
+            match prefetched.and_then(|m| m.lookup(term)) {
+                // A term read only in part serves a ranked walk that takes its
+                // floor; any other cursor may reach any block and reads it
+                // whole: the slot is as long as the term.
+                Some(Some(slot @ FetchedTermSlot::Blocks { .. }))
+                    if in_part && purpose.scores() =>
+                {
+                    resolved.push(Some(Resolved::Memo { slot, gidf }));
+                    continue;
+                }
+                Some(Some(FetchedTermSlot::Blocks {
+                    bytes,
+                    metadata_offset,
+                    ..
+                })) => {
+                    pfor_offsets.push((metadata_offset as usize, bytes.len()));
+                    resolved.push(Some(Resolved::Pfor {
+                        gidf,
+                        short: false,
+                        metadata_offset,
+                    }));
+                    continue;
+                }
+                Some(entry) => {
+                    resolved.push(entry.map(|slot| Resolved::Memo { slot, gidf }));
+                    continue;
+                }
+                None => {}
             }
             let dict = dict
                 .as_ref()
@@ -2344,6 +2575,27 @@ impl FtsReader {
                         Some((&self.block_tables, metadata_offset)),
                     )?));
                 }
+                Some(Resolved::Memo {
+                    slot:
+                        FetchedTermSlot::Blocks {
+                            bytes,
+                            metadata_offset,
+                            blocks,
+                            read,
+                            ..
+                        },
+                    gidf,
+                }) => {
+                    cursors.push(Some(TermCursor::over_blocks(
+                        bytes,
+                        &blocks,
+                        read,
+                        col_meta,
+                        gidf,
+                        weight,
+                        Some((&self.block_tables, metadata_offset)),
+                    )?));
+                }
                 Some(Resolved::Inline { doc_id, tf, gidf }) => {
                     // Scoring must use the implied tf, never the slot. (Phrase
                     // members recover the position itself with their own
@@ -2375,6 +2627,25 @@ impl FtsReader {
     }
 }
 
+/// Decode block `i` of the long-form term `term_meta` describes, whose bytes
+/// are `range` of `postings`, into `ids` and `tfs`; the count of its docs.
+/// `wide_blocks` is the file's block header reading.
+#[inline]
+pub(super) fn decode_term_block(
+    term_meta: &TermMeta,
+    postings: &[u8],
+    i: usize,
+    range: Range<usize>,
+    wide_blocks: bool,
+    ids: &mut [u32; BLOCK_LEN],
+    tfs: &mut [u32; BLOCK_LEN],
+) -> usize {
+    let bytes = &postings[range];
+    let prev = term_meta.prev_last_doc_id(postings, i);
+    let hdr = BlockHeader::parse(bytes, prev, wide_blocks);
+    decode_block(bytes, &hdr, ids, tfs)
+}
+
 /// The single-term walk's inputs once the term is parsed and the seed
 /// taken: the coarse and per-block skips and the per-doc admission, generic
 /// over the top-k collector.
@@ -2392,7 +2663,120 @@ struct SingleTermWalk<'a> {
     wide_blocks: bool,
 }
 
+/// Whether a single-term search walks its spans best first
+/// ([`SingleTermWalk::run_best_first`]) rather than seeding a bar and walking
+/// in doc order. Best first reads the highest spans until a span's bound is
+/// under the k-th best, so it decodes about the blocks the seed alone would
+/// and never walks the rest; it needs the coarse table to order spans, a
+/// small `k` (a large one fills from many spans, where the doc-order walk's
+/// buffer is cheaper than a heap admitting out of order), no filter (one
+/// admits docs only in ascending order), and a list long enough to have
+/// spans worth skipping.
+fn best_first(coarse_enabled: bool, unfiltered: bool, k: usize, num_blocks: usize) -> bool {
+    coarse_enabled
+        && unfiltered
+        && k > 0
+        && k < BUFFERED_TOPK_MIN_K
+        && num_blocks >= seed::MIN_BLOCKS
+}
+
 impl SingleTermWalk<'_> {
+    /// Each coarse span's bound, with the span's index, in span order.
+    fn span_bounds(&self) -> Vec<(f32, usize)> {
+        let spans = self
+            .term_meta
+            .num_blocks
+            .div_ceil(format::fts::COARSE_BLOCK_MAX_SPAN);
+        (0..spans)
+            .map(|g| {
+                (
+                    self.bounds
+                        .bound(self.term_meta.coarse_slot(self.postings, g)),
+                    g,
+                )
+            })
+            .collect()
+    }
+
+    /// Decode block `i`, whose bytes are `range` of the postings, into `ids`
+    /// and `tfs`; the count of its docs.
+    #[inline]
+    fn decode_at(
+        &self,
+        i: usize,
+        range: Range<usize>,
+        ids: &mut [u32; BLOCK_LEN],
+        tfs: &mut [u32; BLOCK_LEN],
+    ) -> usize {
+        decode_term_block(
+            self.term_meta,
+            self.postings,
+            i,
+            range,
+            self.wide_blocks,
+            ids,
+            tfs,
+        )
+    }
+
+    /// The term's best `k`, reading its coarse spans highest bound first and
+    /// stopping at the first span whose bound is under the k-th best so far
+    /// (or not above the floor): every later span's bound is no higher, and
+    /// the k-th only rises. Within a span, a block is decoded only if its
+    /// bound reaches the k-th. Both tests are strict against the k-th, so a
+    /// span or block holding a doc tied with it is still read; the heap
+    /// admits out of doc order by score and then the smaller doc
+    /// ([`and_heap_push`]), so the top-k and its ties are the doc-order
+    /// walk's.
+    fn run_best_first(&self) -> Vec<(FtsDocId, f32)> {
+        let Self {
+            term_meta,
+            postings,
+            bounds,
+            idf_weight,
+            dl_norm_k1,
+            k,
+            floor_eff,
+            ..
+        } = *self;
+        let coarse_span = format::fts::COARSE_BLOCK_MAX_SPAN;
+        let num_blocks = term_meta.num_blocks;
+        let mut spans = self.span_bounds();
+        spans.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::with_capacity(k);
+        let kth = |heap: &BinaryHeap<TopKEntry>| match heap.len() >= k {
+            true => heap.peek().map_or(f32::NEG_INFINITY, |worst| worst.0),
+            false => f32::NEG_INFINITY,
+        };
+        let (mut ids, mut tfs) = ([0u32; BLOCK_LEN], [0u32; BLOCK_LEN]);
+        let mut scores: Vec<f32> = Vec::with_capacity(BLOCK_LEN);
+        for &(span_bound, g) in &spans {
+            if span_bound <= floor_eff || span_bound < kth(&heap) {
+                break;
+            }
+            let start = g * coarse_span;
+            let mut prev_end: Option<usize> = None;
+            for i in start..(start + coarse_span).min(num_blocks) {
+                let (_, raw) = term_meta.skip_entry(postings, i);
+                let range = term_meta.block_range_in_term(postings, i, prev_end);
+                prev_end = Some(range.end);
+                let bound = bounds.bound(raw);
+                if bound <= floor_eff || bound < kth(&heap) {
+                    continue;
+                }
+                let n = self.decode_at(i, range, &mut ids, &mut tfs);
+                count_work!(SingleTermBestFirstBlocks, 1);
+                score_postings(idf_weight, &ids[..n], &tfs[..n], dl_norm_k1, &mut scores);
+                for (&doc, &score) in ids[..n].iter().zip(&scores) {
+                    if score > floor_eff {
+                        and_heap_push(&mut heap, k, None, score, doc);
+                    }
+                }
+            }
+        }
+        drain_top_k_desc(heap)
+    }
+
     /// Walk the term's blocks in doc order into `heap` and return its best
     /// `k`. The bar is the collector's: a heap's k-th best, or a buffer's
     /// k-th best at its last cut, never above the true one.
@@ -2411,7 +2795,7 @@ impl SingleTermWalk<'_> {
             floor_eff,
             seed_threshold,
             coarse_enabled,
-            wide_blocks,
+            wide_blocks: _,
         } = *self;
         let coarse_span = format::fts::COARSE_BLOCK_MAX_SPAN;
         let mut buf_d = [0u32; BLOCK_LEN];
@@ -2484,16 +2868,8 @@ impl SingleTermWalk<'_> {
                 continue;
             }
 
-            // Locate the block's bytes.
-            let block_bytes = &postings[range.start..range.end];
-            let hdr = BlockHeader::parse(
-                block_bytes,
-                term_meta.prev_last_doc_id(postings, i),
-                wide_blocks,
-            );
-
             //  Actual number of real docs in that block.
-            let n = decode_block(block_bytes, &hdr, &mut buf_d, &mut buf_t);
+            let n = self.decode_at(i, range, &mut buf_d, &mut buf_t);
 
             // The whole block scored eight postings at a time, the same bits
             // as one at a time; the per-doc tests below then read the scores.
@@ -2539,17 +2915,19 @@ mod tests {
 
     use bytes::Bytes;
     use futures::{future::join_all, poll};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
     use roaring::RoaringBitmap;
     use tokio::{join, task::spawn_blocking};
 
     use super::{
-        super::{metadata::OpenOptions, test_util::*},
+        super::{Work, metadata::OpenOptions, take_work_counts, test_util::*},
         *,
     };
     use crate::{
         memory::ConnectionMemoryBudget,
         superfile::{
             fts::{builder::FtsBuilder, tokenize::Phrase},
+            id_space::SetSpace,
             lazy_source::{BytesLazyByteSource, LazyByteSource, Source},
         },
         supertable::reader_cache::disk::HeapBudget,
@@ -2572,8 +2950,12 @@ mod tests {
     /// so the rescale of the stored bounds rounds every way across the
     /// sweep.
     const TIE_FLOOR_IDF_STEP: f32 = 1.0 / 65_536.0;
-    /// Rows apart of the documents holding [`GAP_TERM`]: four pages of the test map.
-    const GAP_EVERY: u32 = 64;
+    /// Doc ids in one doc-id map page.
+    const IDS_PER_PAGE: u32 = (DOC_MAP_PAGE_BYTES / DOC_MAP_ENTRY_BYTES) as u32;
+    /// Pages between hits that no read joins: one past the merge gap.
+    const PAGES_APART: u32 = DOC_MAP_MERGE_GAP_PAGES as u32 + 2;
+    /// Rows apart of the documents holding [`GAP_TERM`]: [`PAGES_APART`] pages of the test map.
+    const GAP_EVERY: u32 = PAGES_APART * IDS_PER_PAGE;
     /// A term on every [`GAP_EVERY`]th row only.
     const GAP_TERM: &str = "gap";
     /// Slices a sliced match cuts one file into in the tests below: more than a file's reads in
@@ -3112,7 +3494,7 @@ mod tests {
         let allow: Arc<RoaringBitmap> = Arc::new([0u32, 2].into_iter().collect());
         let lists = || ClauseLists {
             shoulds: &["rust", "java"],
-            allow: Some(Arc::clone(&allow)),
+            allow: Some(Admitted::Rows(Arc::clone(&allow))),
             ..ClauseLists::default()
         };
         let pruned = r
@@ -3152,7 +3534,7 @@ mod tests {
         let lists = || ClauseLists {
             shoulds: &["w"],
             negatives: &["x"],
-            allow: Some(Arc::clone(&allow)),
+            allow: Some(Admitted::Rows(Arc::clone(&allow))),
             ..ClauseLists::default()
         };
         let want = (0..N_DOCS)
@@ -3281,6 +3663,96 @@ mod tests {
             assert!(want.iter().all(|&(d, _)| answer.contains(&d)), "k {k}");
             assert_eq!(got, want, "k {k}");
         }
+    }
+
+    /// A single-term search at a small `k` walks its spans best first and
+    /// returns what the doc-order walk returns, doc for doc and bit for
+    /// bit, ties included: every doc has one length and a tf of 1–6, so
+    /// thousands tie at each score, across many spans, and the smallest ids
+    /// must win. `k` = 512 takes the doc-order walk.
+    #[tokio::test]
+    async fn best_first_equals_the_doc_order_walk() {
+        /// Docs past the seed floor, every one holding `x` (wide blocks).
+        const N_DOCS: u32 = (seed::MIN_BLOCKS as u32 + 8) * BLOCK_LEN as u32;
+        /// Tokens per doc.
+        const DOC_LEN: usize = 8;
+        /// Largest tf of `x`.
+        const MAX_TF: usize = 6;
+        let mut rng = StdRng::seed_from_u64(0xBE57_F125);
+        let mut b = FtsBuilder::new();
+        b.register_column("body".into(), false).expect("register");
+        for i in 0..N_DOCS {
+            let tf = rng.random_range(1..=MAX_TF);
+            let text = ["x "].repeat(tf).concat() + &["pad "].repeat(DOC_LEN - tf).concat();
+            b.add_doc(0, i, text.trim()).expect("add doc");
+        }
+        let json = r#"[{"name":"body","tokenizer":"standard","k1":1.2,"b":0.75}]"#;
+        let r = FtsReader::open(Bytes::from(b.finish().expect("finish")), json).expect("open");
+        let bits = |hits: Vec<(RowId, f32)>| -> Vec<(u32, u32)> {
+            hits.into_iter()
+                .map(|(d, s)| (d.get(), s.to_bits()))
+                .collect()
+        };
+        let all = bits(
+            r.search("body", &["x"], N_DOCS as usize, BoolMode::Or)
+                .await
+                .expect("ranked in full"),
+        );
+        for k in [
+            1usize,
+            10,
+            100,
+            BUFFERED_TOPK_MIN_K - 1,
+            BUFFERED_TOPK_MIN_K,
+        ] {
+            let _ = take_work_counts();
+            let got = bits(
+                r.search("body", &["x"], k, BoolMode::Or)
+                    .await
+                    .expect("ranked"),
+            );
+            assert_eq!(got, all[..k], "k {k}");
+            let best_first = take_work_counts().get(Work::SingleTermBestFirstBlocks) > 0;
+            assert_eq!(best_first, k < BUFFERED_TOPK_MIN_K, "k {k}: best first");
+        }
+    }
+
+    /// Ties across spans read out of doc order: the span read first (it
+    /// holds the five best docs) fills the heap with its own docs tied at
+    /// the k-th score; a span read after it holds docs at the same score
+    /// with smaller ids, which must replace them, as the doc-order walk
+    /// would keep them.
+    #[tokio::test]
+    async fn best_first_keeps_ties_across_spans() {
+        /// Docs past the seed floor, every one holding `x` (wide blocks).
+        const N_DOCS: u32 = (seed::MIN_BLOCKS as u32 + 8) * BLOCK_LEN as u32;
+        /// Tokens per doc.
+        const DOC_LEN: usize = 5;
+        /// The best docs, all in the last span.
+        const BEST: u32 = 5;
+        const K: usize = 10;
+        /// `x`'s tf in the best docs, and in every other.
+        const BEST_TF: usize = 3;
+        const TIED_TF: usize = 2;
+        let best = N_DOCS - BEST..N_DOCS;
+        let mut b = FtsBuilder::new();
+        b.register_column("body".into(), false).expect("register");
+        for i in 0..N_DOCS {
+            let tf = if best.contains(&i) { BEST_TF } else { TIED_TF };
+            let text = ["x "].repeat(tf).concat() + &["pad "].repeat(DOC_LEN - tf).concat();
+            b.add_doc(0, i, text.trim()).expect("add doc");
+        }
+        let json = r#"[{"name":"body","tokenizer":"standard","k1":1.2,"b":0.75}]"#;
+        let r = FtsReader::open(Bytes::from(b.finish().expect("finish")), json).expect("open");
+        let got: Vec<u32> = r
+            .search("body", &["x"], K, BoolMode::Or)
+            .await
+            .expect("ranked")
+            .into_iter()
+            .map(|(d, _)| d.get())
+            .collect();
+        let want: Vec<u32> = best.chain(0..K as u32 - BEST).collect();
+        assert_eq!(got, want);
     }
 
     /// A floor at exactly the k-th score keeps the documents tied with it,
@@ -3596,7 +4068,7 @@ mod tests {
                 "body",
                 ClauseLists {
                     shoulds: &["rust"],
-                    allow: only_one.clone(),
+                    allow: only_one.clone().map(Admitted::Rows),
                     ..ClauseLists::default()
                 },
                 10,
@@ -3613,7 +4085,7 @@ mod tests {
                 "body",
                 ClauseLists {
                     shoulds: &["rust", "spring"],
-                    allow: zero_two.clone(),
+                    allow: zero_two.clone().map(Admitted::Rows),
                     ..ClauseLists::default()
                 },
                 10,
@@ -3629,7 +4101,7 @@ mod tests {
                 "body",
                 ClauseLists {
                     musts: &["rust", "runtime"],
-                    allow: zero_two.clone(),
+                    allow: zero_two.clone().map(Admitted::Rows),
                     ..ClauseLists::default()
                 },
                 10,
@@ -3647,7 +4119,7 @@ mod tests {
                 ClauseLists {
                     shoulds: &["rust"],
                     negatives: &["async"],
-                    allow: zero_two,
+                    allow: zero_two.map(Admitted::Rows),
                     ..ClauseLists::default()
                 },
                 10,
@@ -3670,7 +4142,7 @@ mod tests {
                 "title",
                 ClauseLists {
                     should_phrases: &phrases,
-                    allow: Some(Arc::new([2u32, 3].into_iter().collect())),
+                    allow: Some(Admitted::Rows(Arc::new([2u32, 3].into_iter().collect()))),
                     ..ClauseLists::default()
                 },
                 10,
@@ -3686,7 +4158,7 @@ mod tests {
                 "title",
                 ClauseLists {
                     shoulds: &["new"],
-                    allow: Some(Arc::new(RoaringBitmap::new())),
+                    allow: Some(Admitted::Rows(Arc::new(RoaringBitmap::new()))),
                     ..ClauseLists::default()
                 },
                 10,
@@ -4200,24 +4672,23 @@ mod tests {
                 .await
                 .expect("open_lazy")
         };
-        let per_page = (DOC_MAP_PAGE_BYTES / DOC_MAP_ENTRY_BYTES) as u32;
-        let last_page = (N_DOCS - 1) / per_page;
+        let last_page = (N_DOCS - 1) / IDS_PER_PAGE;
         assert!(
-            !N_DOCS.is_multiple_of(per_page),
+            !N_DOCS.is_multiple_of(IDS_PER_PAGE),
             "the map's last page must be shorter than the rest"
         );
         let row = |id: u32| RowId::new(order[id as usize]);
 
         // Pages 0 to 3 in one run, a lone page, and the last page.
         let ids: Vec<u32> = vec![
-            last_page * per_page + 3,
+            last_page * IDS_PER_PAGE + 3,
             0,
-            per_page - 1,
-            per_page,
-            3 * per_page,
+            IDS_PER_PAGE - 1,
+            IDS_PER_PAGE,
+            3 * IDS_PER_PAGE,
             N_DOCS / 2,
             N_DOCS - 1,
-            last_page * per_page,
+            last_page * IDS_PER_PAGE,
         ];
         let r = open().await;
         let hits: Vec<(FtsDocId, f32)> = ids
@@ -4243,7 +4714,7 @@ mod tests {
         // One id in every page, read with CRC checks on: past the sparse share, so the reader keeps
         // the whole map when the heap budget has room.
         let r = open().await.with_heap_budget(roomy(None));
-        let every_page: Vec<u32> = (0..=last_page).map(|p| p * per_page).collect();
+        let every_page: Vec<u32> = (0..=last_page).map(|p| p * IDS_PER_PAGE).collect();
         let hits: Vec<(FtsDocId, f32)> = every_page
             .iter()
             .map(|&id| (FtsDocId::new(id), 1.0))
@@ -4365,7 +4836,7 @@ mod tests {
     async fn a_translation_covering_the_whole_map_refuses_a_damaged_one() {
         // Setup: a blob whose doc-id map has one flipped byte, and readers that check CRCs.
         //  - Every id, read in pages (no room in the heap budget) or whole to keep the map.
-        //  - Ids every fourth page, dense but with gaps, read in pages.
+        //  - Ids [`PAGES_APART`] pages apart, dense but with gaps, read in pages.
         // This test pins that each way refuses the damaged map rather than naming wrong rows.
         const N_DOCS: u32 = 1000;
         let (damaged, json) = damaged_dense_blob().await;
@@ -4393,11 +4864,10 @@ mod tests {
             );
             assert_eq!(r.doc_map_reads() > 0, in_pages, "budget {budget:?}");
         }
-        // Hits in every fourth page are dense but leave gaps; without room for the map the pass
-        // still reads every page, so the damage is caught.
-        let per_page = (DOC_MAP_PAGE_BYTES / DOC_MAP_ENTRY_BYTES) as u32;
+        // Hits [`PAGES_APART`] pages apart are dense but leave gaps; without room for the map the
+        // pass still reads every page, so the damage is caught.
         let gapped: Vec<FtsDocId> = (0..N_DOCS)
-            .step_by(4 * per_page as usize)
+            .step_by((PAGES_APART * IDS_PER_PAGE) as usize)
             .map(FtsDocId::new)
             .collect();
         let r = open(damaged).await.with_heap_budget(roomy(Some(0)));
@@ -4426,9 +4896,8 @@ mod tests {
         let refs: Vec<&str> = docs.iter().map(String::as_str).collect();
         let order: Vec<u32> = (0..N_DOCS).rev().collect();
         let (blob, json) = build_standard_blob_with(&refs, Some(&order));
-        let per_page = DOC_MAP_PAGE_BYTES / DOC_MAP_ENTRY_BYTES;
         let hits = (0..N_DOCS)
-            .step_by(per_page)
+            .step_by(IDS_PER_PAGE as usize)
             .rev()
             .map(|id| (FtsDocId::new(id), id as f32))
             .collect();
@@ -4584,7 +5053,7 @@ mod tests {
         let budget = roomy(Some(0));
         let r = open_charged(blob, &json, budget).await;
         let (found, _) = r
-            .contains_rows("body", &["lph"], None, None)
+            .contains_rows("body", &["lph"], None, None, SetSpace::Rows)
             .await
             .expect("contains");
         let every_row: RoaringBitmap = (0..order.len() as u32).collect();
@@ -4715,7 +5184,7 @@ mod tests {
             async move {
                 let connection = ConnectionMemoryBudget::measured();
                 let (found, _) = r
-                    .contains_rows("body", &[needle], None, Some(&connection))
+                    .contains_rows("body", &[needle], None, Some(&connection), SetSpace::Rows)
                     .await
                     .expect("contains");
                 (found[0].proven.len(), connection.peak())
@@ -4757,7 +5226,7 @@ mod tests {
         let (blob, json, order, _) = dense_translation();
         let r = open_charged(blob, &json, roomy(Some(0))).await;
         let (found, _) = r
-            .contains_rows("body", &[LAST_DOC_TERM], None, None)
+            .contains_rows("body", &[LAST_DOC_TERM], None, None, SetSpace::Rows)
             .await
             .expect("contains");
         let last_row = order.len() as u32 - 1;
@@ -4772,8 +5241,8 @@ mod tests {
         // room in the heap budget, so nothing is kept.
         //  - A sliced match over every document reads every page once and refuses the map.
         //  - So does a contains over every document.
-        //  - So does a contains over documents in every fourth page, damaged in a page it doesn't
-        //    touch: dense with gaps, it reads every page to check the CRC.
+        //  - So does a contains over documents [`PAGES_APART`] pages apart, damaged in a page it
+        //    doesn't touch: dense with gaps, it reads every page to check the CRC.
         // This test pins that reading pages instead of keeping the map still checks its CRC.
         let (damaged, json) = damaged_dense_blob().await;
         let refused = |result: Result<(), FtsError>| {
@@ -4789,17 +5258,21 @@ mod tests {
         let built = r.match_cursor_set("body", &["alpha"], None).await;
         assert!(refused(built.map(drop)), "the sliced match");
         let r = open_charged(damaged, &json, roomy(Some(0))).await;
-        let found = r.contains_rows("body", &["lph"], None, None).await;
+        let found = r
+            .contains_rows("body", &["lph"], None, None, SetSpace::Rows)
+            .await;
         assert!(refused(found.map(drop)), "the contains");
         let (gapped, json) = damaged_gapped_blob().await;
         let r = open_charged(gapped, &json, roomy(Some(0))).await;
-        let found = r.contains_rows("body", &[GAP_TERM], None, None).await;
+        let found = r
+            .contains_rows("body", &[GAP_TERM], None, None, SetSpace::Rows)
+            .await;
         assert!(refused(found.map(drop)), "the gapped contains");
     }
 
     /// A reordered blob of 1000 documents where every [`GAP_EVERY`]th row also holds [`GAP_TERM`],
-    /// so that term's documents fall in every fourth page of the map, with one byte of a page they
-    /// don't touch flipped.
+    /// so that term's documents fall [`PAGES_APART`] pages apart in the map, with one byte of a
+    /// page they don't touch flipped.
     async fn damaged_gapped_blob() -> (Bytes, String) {
         const N_DOCS: u32 = 1000;
         let docs: Vec<String> = (0..N_DOCS)
@@ -4820,6 +5293,464 @@ mod tests {
         let mut damaged = blob.to_vec();
         damaged[untouched] ^= u8::MAX;
         (Bytes::from(damaged), json)
+    }
+
+    /// Ranked hits in three pages of [`dense_translation`]'s map: the first, a full page near the
+    /// end, and the short last one. None is in the middle page [`damaged_dense_blob`] breaks, and
+    /// each takes one read ([`SPARSE_READS`]).
+    fn sparse_hits() -> Vec<(FtsDocId, f32)> {
+        vec![
+            (FtsDocId::new(999), 3.0),
+            (FtsDocId::new(900), 2.0),
+            (FtsDocId::new(0), 1.0),
+        ]
+    }
+
+    /// Map reads [`sparse_hits`] makes, one per page.
+    const SPARSE_READS: usize = 3;
+
+    /// A heap budget with room for [`sparse_hits`]' pages but not for [`dense_translation`]'s whole
+    /// map.
+    const ROOM_FOR_PAGES_NOT_MAP: u64 = 1000;
+
+    /// A heap budget with room for any two of [`sparse_hits`]' three pages, not all three.
+    const ROOM_FOR_TWO_PAGES: u64 = 2 * DOC_MAP_PAGE_BYTES as u64 + 8;
+
+    /// Translations the concurrency test runs at once.
+    const CONCURRENT: usize = 8;
+
+    /// Bytes of [`sparse_hits`]' pages on `r`'s map: two full pages and the short last one.
+    fn sparse_page_bytes(r: &FtsReader) -> u64 {
+        let tail = r.doc_map_len() % DOC_MAP_PAGE_BYTES;
+        assert!(tail > 0, "the fixture's last page must be short");
+        (2 * DOC_MAP_PAGE_BYTES + tail) as u64
+    }
+
+    /// The rows `hits` stand for on a blob stored in `order`.
+    fn rows_of(order: &[u32], hits: &[(FtsDocId, f32)]) -> Vec<(RowId, f32)> {
+        hits.iter()
+            .map(|&(id, score)| (RowId::new(order[id.get() as usize]), score))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn with_room_a_sparse_translation_keeps_its_pages_and_a_repeat_reads_none() {
+        // Setup: hits in three far-apart pages of a reordered blob's map; a budget with room.
+        //  - The first translation reads the three pages and keeps them, reserving their bytes.
+        //  - The same translation again reads nothing and answers the same rows.
+        // This test pins that a warm ranked search reads no map page it read before.
+        let (blob, json, order, _) = dense_translation();
+        let budget = roomy(None);
+        let r = open_charged(blob, &json, budget).await;
+        let hits = sparse_hits();
+        let want = rows_of(&order, &hits);
+        assert_eq!(
+            r.hits_to_rows_async(hits.clone()).await.expect("cold"),
+            want
+        );
+        assert_eq!(r.doc_map_reads(), SPARSE_READS, "one read per page");
+        assert_eq!(
+            budget.charged(),
+            sparse_page_bytes(&r),
+            "the pages kept, the short last one at its length"
+        );
+        assert!(!r.doc_map_is_read(), "the whole map is not kept");
+        assert_eq!(r.hits_to_rows_async(hits).await.expect("warm"), want);
+        assert_eq!(
+            r.doc_map_reads(),
+            SPARSE_READS,
+            "a warm translation reads nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_sparse_translations_keep_one_copy_of_each_page() {
+        // Setup: the same hits translated eight times at once while the source holds every read.
+        //  - Each reads at most its own pages, as with nothing kept, and answers the same rows.
+        //  - One copy of each page is kept and reserved, so a repeat reads none.
+        // This test pins that searches racing on a page read no more than without keeping, and
+        // keep it once.
+        let (blob, json, order, _) = dense_translation();
+        let budget = roomy(None);
+        let src = Arc::new(GatedSource::new(blob));
+        let r = FtsReader::open_lazy(
+            Arc::clone(&src) as Arc<dyn LazyByteSource>,
+            &json,
+            OpenOptions { verify_crc: true },
+        )
+        .await
+        .expect("open_lazy")
+        .with_heap_budget(budget);
+        let hits = sparse_hits();
+        let held = src.gate.write().await;
+        let mut all = Box::pin(join_all(
+            (0..CONCURRENT).map(|_| r.hits_to_rows_async(hits.clone())),
+        ));
+        assert!(poll!(all.as_mut()).is_pending());
+        drop(held);
+        for got in all.await {
+            assert_eq!(got.expect("translate"), rows_of(&order, &hits));
+        }
+        let reads = r.doc_map_reads();
+        assert!(reads <= CONCURRENT * SPARSE_READS, "{reads} reads");
+        assert_eq!(
+            budget.charged(),
+            sparse_page_bytes(&r),
+            "one copy of each page"
+        );
+        r.hits_to_rows_async(hits).await.expect("repeat");
+        assert_eq!(r.doc_map_reads(), reads, "a repeat reads none");
+    }
+
+    #[tokio::test]
+    async fn without_room_a_sparse_translation_keeps_no_page_and_reads_again() {
+        // Setup: hits in three pages; a budget with no room.
+        //  - Each translation reads every page and keeps nothing, so a repeat reads them again.
+        // This test pins that a full budget keeps no page and reserves nothing.
+        let (blob, json, order, _) = dense_translation();
+        let budget = roomy(Some(0));
+        let r = open_charged(blob, &json, budget).await;
+        let hits = sparse_hits();
+        for _ in 0..2 {
+            assert_eq!(
+                r.hits_to_rows_async(hits.clone()).await.expect("translate"),
+                rows_of(&order, &hits)
+            );
+        }
+        assert_eq!(
+            r.doc_map_reads(),
+            2 * SPARSE_READS,
+            "every page read each time"
+        );
+        assert_eq!(budget.charged(), 0, "nothing kept");
+        assert_eq!(r.kept_pages.page_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn short_of_memory_a_sparse_translation_keeps_no_page_and_reads_again() {
+        // Setup: three hits in three pages, a budget with no limit, a process short of memory.
+        //  - Each translation reads its pages and keeps none, so a repeat reads them again.
+        // This test pins that memory pressure alone refuses page keeps the budget has room for.
+        let (blob, json, order, _) = dense_translation();
+        let budget = roomy(None);
+        budget.set_short_of_memory(true);
+        let r = open_charged(blob, &json, budget).await;
+        let hits = sparse_hits();
+        for _ in 0..2 {
+            assert_eq!(
+                r.hits_to_rows_async(hits.clone()).await.expect("translate"),
+                rows_of(&order, &hits)
+            );
+        }
+        assert_eq!(
+            r.doc_map_reads(),
+            2 * SPARSE_READS,
+            "every page read each time"
+        );
+        assert_eq!(budget.charged(), 0, "nothing kept");
+        assert_eq!(r.kept_pages.page_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_page_read_while_the_whole_map_is_kept_is_refused() {
+        // Setup: the whole map is kept, then a page is offered, as by a search whose read was in
+        // flight when the map was kept.
+        //  - The page is refused and its reservation given back; only the map stays reserved.
+        // This test pins that a reader never holds pages beside its whole map.
+        let (blob, json, _, hits) = dense_translation();
+        let budget = roomy(None);
+        let r = open_charged(blob, &json, budget).await;
+        r.hits_to_rows_async(hits).await.expect("dense");
+        assert!(r.doc_map_is_read(), "the whole map is kept");
+        let charged = budget.charged();
+        r.kept_pages
+            .keep_all(&[(0, Bytes::from(vec![0; DOC_MAP_PAGE_BYTES]))], budget);
+        assert_eq!(r.kept_pages.page_count(), 0, "the page is refused");
+        assert_eq!(budget.charged(), charged, "only the map is charged");
+    }
+
+    #[tokio::test]
+    async fn a_translation_racing_the_whole_map_keep_keeps_no_page() {
+        // Setup: a dense translation keeps the whole map, then a sparse one takes the page path,
+        // as one that checked for the map just before it was kept does.
+        //  - It takes its pages from the kept map, reads nothing and answers the right rows.
+        //  - It keeps no page; only the map stays reserved.
+        // This test pins that a search racing the whole-map keep reads nothing and keeps no page.
+        let (blob, json, order, hits) = dense_translation();
+        let budget = roomy(None);
+        let r = open_charged(blob, &json, budget).await;
+        r.hits_to_rows_async(hits).await.expect("dense");
+        assert!(r.doc_map_is_read(), "the whole map is kept");
+        let sparse = sparse_hits();
+        let ids: Vec<FtsDocId> = sparse.iter().map(|&(id, _)| id).collect();
+        let reads = map_reads(
+            ids.iter()
+                .rev()
+                .map(|id| id.get() as usize * DOC_MAP_ENTRY_BYTES),
+            r.doc_map_len(),
+        );
+        let reads_before = r.doc_map_reads();
+        let rows = r
+            .rows_through_kept_pages(&ids, &reads)
+            .await
+            .expect("pages");
+        assert_eq!(
+            r.doc_map_reads(),
+            reads_before,
+            "answered from the kept map, no read"
+        );
+        let want: Vec<RowId> = rows_of(&order, &sparse)
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect();
+        assert_eq!(rows, want);
+        assert_eq!(
+            budget.charged(),
+            r.doc_map_len() as u64,
+            "no page beside the map"
+        );
+        assert_eq!(r.kept_pages.page_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_map_kept_for_a_row_check_gives_its_pages_back() {
+        // Setup: a sparse translation keeps pages, then a filter that checks rows reads the whole
+        // map, which keeps it whatever the budget says.
+        //  - The pages drop and give back their reservation; only the whole map stays reserved.
+        // This test pins that every way of keeping the whole map drops the pages.
+        let (blob, json, _, _) = dense_translation();
+        let budget = roomy(None);
+        let r = open_charged(blob, &json, budget).await;
+        r.hits_to_rows_async(sparse_hits()).await.expect("sparse");
+        assert_eq!(budget.charged(), sparse_page_bytes(&r));
+        r.ensure_doc_map().await.expect("whole map");
+        assert_eq!(
+            budget.charged(),
+            r.doc_map_len() as u64,
+            "only the whole map is charged"
+        );
+        assert_eq!(r.kept_pages.page_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_whole_map_refused_by_the_budget_keeps_the_pages() {
+        // Setup: a sparse translation keeps pages, then a dense one whose whole map does not fit
+        // the budget's map share even with nothing else kept.
+        //  - The budget refuses the map, and the dense one answers by reading pages.
+        //  - The sparse pages stay kept, so repeating the sparse translation reads none.
+        // This test pins that a refused whole-map keep leaves the kept pages alone.
+        let (blob, json, order, hits) = dense_translation();
+        let budget = roomy(Some(ROOM_FOR_PAGES_NOT_MAP));
+        let r = open_charged(blob, &json, budget).await;
+        r.hits_to_rows_async(sparse_hits()).await.expect("sparse");
+        let kept = budget.charged();
+        assert_eq!(kept, sparse_page_bytes(&r));
+        assert_eq!(
+            r.hits_to_rows_async(hits.clone()).await.expect("dense"),
+            rows_of(&order, &hits)
+        );
+        assert!(!r.doc_map_is_read(), "no room for the whole map");
+        assert_eq!(budget.charged(), kept, "the pages are still kept");
+        let reads = r.doc_map_reads();
+        r.hits_to_rows_async(sparse_hits())
+            .await
+            .expect("sparse again");
+        assert_eq!(r.doc_map_reads(), reads, "a repeat reads none");
+    }
+
+    #[tokio::test]
+    async fn a_budget_with_room_for_some_pages_reads_each_page_once() {
+        // Setup: a budget with room for two of the three pages a sparse translation needs.
+        //  - Two pages are kept and the third is only read: one read per page, none read twice.
+        //  - A repeat reads only the page not kept, and reserves nothing more.
+        // This test pins that a budget refusing a page costs no extra read.
+        let (blob, json, order, _) = dense_translation();
+        let budget = roomy(Some(ROOM_FOR_TWO_PAGES));
+        let r = open_charged(blob, &json, budget).await;
+        let hits = sparse_hits();
+        assert_eq!(
+            r.hits_to_rows_async(hits.clone()).await.expect("translate"),
+            rows_of(&order, &hits)
+        );
+        assert_eq!(r.doc_map_reads(), SPARSE_READS, "one read per page");
+        let charged = budget.charged();
+        assert!(
+            charged > 0 && charged < sparse_page_bytes(&r),
+            "some pages kept, not all: {charged} B"
+        );
+        assert_eq!(
+            r.hits_to_rows_async(hits.clone()).await.expect("repeat"),
+            rows_of(&order, &hits)
+        );
+        assert_eq!(
+            r.doc_map_reads(),
+            SPARSE_READS + 1,
+            "only the page not kept"
+        );
+        assert_eq!(budget.charged(), charged, "nothing more reserved");
+    }
+
+    #[tokio::test]
+    async fn an_unranked_lookup_keeps_no_page() {
+        // Setup: sorted doc ids in three far-apart pages, looked up unranked; a budget with room.
+        //  - The lookup reads the three pages and keeps none of them.
+        //  - A repeat reads them again.
+        // This test pins that only a ranked search's few top hits keep pages: an unranked lookup
+        // can touch 1/8 of the map.
+        let (blob, json, order, _) = dense_translation();
+        let budget = roomy(None);
+        let r = open_charged(blob, &json, budget).await;
+        let mut ids: Vec<FtsDocId> = sparse_hits().into_iter().map(|(id, _)| id).collect();
+        ids.sort_unstable();
+        let mut want: Vec<RowId> = rows_of(&order, &sparse_hits())
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect();
+        want.sort_unstable();
+        for reads in [SPARSE_READS, 2 * SPARSE_READS] {
+            assert_eq!(
+                r.ids_to_rows_async(ids.clone()).await.expect("lookup"),
+                want
+            );
+            assert_eq!(r.doc_map_reads(), reads, "the pages are read every time");
+        }
+        assert_eq!(r.kept_pages.page_count(), 0);
+        assert_eq!(budget.charged(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_reader_keeps_at_most_its_page_cap() {
+        // Setup: ranked hits in one more far-apart page than a reader keeps, still a sparse
+        // translation; a budget with room.
+        //  - Every page is read once, and only the cap's worth is kept and reserved.
+        // This test pins that kept pages stay bounded per file.
+        let (blob, json, order, _) = dense_translation();
+        let budget = roomy(None);
+        let r = open_charged(blob, &json, budget).await;
+        let hits: Vec<(FtsDocId, f32)> = (0..=DOC_MAP_KEPT_PAGES_MAX as u32)
+            .map(|i| (FtsDocId::new(i * PAGES_APART * IDS_PER_PAGE), 1.0))
+            .collect();
+        assert_eq!(
+            r.hits_to_rows_async(hits.clone()).await.expect("translate"),
+            rows_of(&order, &hits)
+        );
+        assert_eq!(
+            r.doc_map_reads(),
+            DOC_MAP_KEPT_PAGES_MAX + 1,
+            "one read per page"
+        );
+        assert!(
+            !r.doc_map_is_read(),
+            "a sparse translation keeps no whole map"
+        );
+        assert_eq!(r.kept_pages.page_count(), DOC_MAP_KEPT_PAGES_MAX);
+        assert_eq!(
+            budget.charged(),
+            (DOC_MAP_KEPT_PAGES_MAX * DOC_MAP_PAGE_BYTES) as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_across_a_gap_keeps_only_the_pages_hit() {
+        // Setup: hits in pages 0 and 2, which one read covers, page 1 included.
+        //  - The read is made once, and only pages 0 and 2 are kept.
+        //  - A repeat reads nothing, though page 1 is not kept.
+        // This test pins that a merged read keeps only the pages hit, and a repeat still reuses
+        // them.
+        let (blob, json, order, _) = dense_translation();
+        let budget = roomy(None);
+        let r = open_charged(blob, &json, budget).await;
+        let hits = vec![
+            (FtsDocId::new(2 * IDS_PER_PAGE), 2.0),
+            (FtsDocId::new(0), 1.0),
+        ];
+        assert_eq!(
+            r.hits_to_rows_async(hits.clone()).await.expect("translate"),
+            rows_of(&order, &hits)
+        );
+        assert_eq!(r.doc_map_reads(), 1, "one read across the gap");
+        assert_eq!(r.kept_pages.page_count(), 2, "the gap page is not kept");
+        assert_eq!(budget.charged(), 2 * DOC_MAP_PAGE_BYTES as u64);
+        assert_eq!(
+            r.hits_to_rows_async(hits.clone()).await.expect("repeat"),
+            rows_of(&order, &hits)
+        );
+        assert_eq!(r.doc_map_reads(), 1, "a repeat reads nothing");
+    }
+
+    #[tokio::test]
+    async fn a_reader_keeping_only_metadata_reads_its_pages_again() {
+        // Setup: a sparse translation keeps its pages; then the reader with only its blob's
+        // metadata, as a table keeping only metadata between queries keeps it.
+        //  - The stripped reader holds no page and no data.
+        //  - The same translation through it reads the pages again, and answers the same.
+        // This test pins that kept doc-id map pages never reach the next query under that option.
+        let (blob, json, order, _) = dense_translation();
+        let budget = roomy(None);
+        let r = open_charged(blob, &json, budget).await;
+        let hits = sparse_hits();
+        let want = rows_of(&order, &hits);
+        assert_eq!(
+            r.hits_to_rows_async(hits.clone()).await.expect("first"),
+            want
+        );
+        let reads = r.doc_map_reads();
+        assert!(r.kept_pages.page_count() > 0, "the pages are kept");
+        let stripped = r.without_query_data();
+        assert_eq!(stripped.kept_pages.page_count(), 0);
+        assert_eq!(stripped.query_data_bytes(), 0);
+        assert_eq!(
+            stripped.hits_to_rows_async(hits).await.expect("again"),
+            want
+        );
+        assert!(stripped.doc_map_reads() > reads, "the pages are read again");
+    }
+
+    #[tokio::test]
+    async fn kept_pages_go_once_the_whole_map_is_kept() {
+        // Setup: a sparse translation keeps its pages, then a dense one with room for the map.
+        //  - The dense one keeps the whole map, and the pages drop and give back their reservation.
+        // This test pins that a reader never holds a page and the whole map at once.
+        let (blob, json, order, hits) = dense_translation();
+        let budget = roomy(None);
+        let r = open_charged(blob, &json, budget).await;
+        r.hits_to_rows_async(sparse_hits()).await.expect("sparse");
+        assert_eq!(budget.charged(), sparse_page_bytes(&r));
+        let want = rows_of(&order, &hits);
+        assert_eq!(r.hits_to_rows_async(hits).await.expect("dense"), want);
+        assert!(r.doc_map_is_read(), "the whole map is kept");
+        assert_eq!(
+            budget.charged(),
+            r.doc_map_len() as u64,
+            "only the whole map is charged"
+        );
+    }
+
+    #[tokio::test]
+    async fn kept_pages_leave_a_dense_translation_checking_the_map_crc() {
+        // Setup: a damaged map, a reader that checks CRCs, and pages kept by sparse hits clear of
+        // the damage.
+        //  - With room for the map, a dense translation reads it whole and fails its CRC check.
+        //  - With room for a few pages only, the dense pass reads every page and fails the check.
+        // This test pins that kept pages never let a dense translation skip the CRC check.
+        let (damaged, json) = damaged_dense_blob().await;
+        let (_, _, _, dense) = dense_translation();
+        for budget in [None, Some(ROOM_FOR_PAGES_NOT_MAP)] {
+            let r = open_charged(damaged.clone(), &json, roomy(budget)).await;
+            r.hits_to_rows_async(sparse_hits())
+                .await
+                .expect("sparse hits avoid the damage");
+            assert!(
+                matches!(
+                    r.hits_to_rows_async(dense.clone()).await,
+                    Err(FtsError::Read(ReadError::ChecksumMismatch {
+                        section: "fts/doc-map",
+                        ..
+                    }))
+                ),
+                "budget {budget:?}"
+            );
+        }
     }
 
     /// [`dense_translation`]'s blob with one byte of its doc-id map flipped.
@@ -4936,7 +5867,7 @@ mod tests {
     async fn a_map_on_a_file_held_whole_in_memory_is_not_charged() {
         // Setup: a reordered blob opened from memory, and a dense translation that would keep the
         // map.
-        //  - The map is a slice of the blob, taken at open, so nothing is charged after the
+        //  - The map is a slice of the blob, taken at open, so nothing is charged or kept after the
         //    translation.
         // This test pins that a map that is a slice of an in-memory blob costs no heap budget.
         let (blob, json, order, hits) = dense_translation();
@@ -4951,6 +5882,7 @@ mod tests {
             .collect();
         assert_eq!(r.hits_to_rows_async(hits).await.expect("translate"), want);
         assert_eq!(budget.charged(), 0);
+        assert_eq!(r.kept_pages.page_count(), 0);
     }
 
     #[tokio::test]
@@ -4973,22 +5905,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_sparse_translation_sends_its_page_reads_at_once() {
-        // Setup: a map of 10,000 documents and one hit every fourth page, too far apart to join:
-        // 40 reads, more than one read cap, under the sparse share.
+        // Setup: a map of 10,000 documents and one hit every [`PAGES_APART`] pages, too far apart
+        // to join: 40 reads, more than one read cap, under the sparse share.
         //  - Held at the source, the translation has started every read before any comes back.
         // This test pins that a sparse translation takes one round trip, not one per read cap.
         const N_DOCS: u32 = 10_000;
         /// Reads the hits fall in, each its own page.
         const READS: u32 = 40;
-        /// Pages from one hit to the next: past the merge gap, so no two reads join.
-        const STRIDE_PAGES: u32 = 4;
         let docs: Vec<String> = (0..N_DOCS).map(|row| format!("alpha r{row}")).collect();
         let refs: Vec<&str> = docs.iter().map(String::as_str).collect();
         let order: Vec<u32> = (0..N_DOCS).rev().collect();
         let (blob, json) = build_standard_blob_with(&refs, Some(&order));
-        let per_page = (DOC_MAP_PAGE_BYTES / DOC_MAP_ENTRY_BYTES) as u32;
         let ids: Vec<FtsDocId> = (0..READS)
-            .map(|i| FtsDocId::new(i * STRIDE_PAGES * per_page))
+            .map(|i| FtsDocId::new(i * PAGES_APART * IDS_PER_PAGE))
             .collect();
         let read_bytes = READS as usize * DOC_MAP_PAGE_BYTES;
         let src = Arc::new(GatedSource::new(blob));

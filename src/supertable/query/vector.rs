@@ -86,6 +86,7 @@ use arrow_array::{Array, Decimal128Array};
 use arrow_schema::Schema;
 use datafusion::logical_expr::Expr;
 use futures::{StreamExt, TryStreamExt, stream};
+use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
 use tokio::{join, sync::OnceCell};
@@ -93,12 +94,15 @@ use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
 pub use crate::superfile::reader::VectorSearchOptions;
+#[cfg(test)]
+use crate::supertable::handle::PausePoint;
 #[cfg(feature = "test-helpers")]
 use crate::test_helpers::{admit_trace, check_hits_probe, served_shortlist_probe};
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
     config,
+    memory::ConnectionMemoryBudget,
     runtime_bridge::run_on_pool,
     runtime_metrics::op_stats::{self, OpStatsCollector},
     storage::{StorageProvider, io_counters},
@@ -106,7 +110,7 @@ use crate::{
         SuperfileReader,
         error::ReadError,
         fts::reader::{BoolMode, QueryDict},
-        id_space::row_bitmap,
+        id_space::{Admitted, row_bitmap},
         vector::{
             cell_posting::EncodedCellRow,
             distance::{
@@ -129,21 +133,21 @@ use crate::{
             CellVectorSummary, ManifestSnapshot, RABITQ_ADMIT_CELL_SHORTLIST_FRACTION,
             RABITQ_ADMIT_CELL_SHORTLIST_MIN, RabitqAdmitQuery, SuperfileEntry, SuperfileUri,
             VectorSummary,
-            list::{CellRoutingParams, PartitionStrategy},
+            list::{CellRoutingParams, PartitionStrategy, RoutingRef},
         },
         opann::REPLICA_CLOSURE_DISTANCE_RATIO,
         options::{GappedPlacementCell, GappedPlacementIndex},
         query::{
             SuperfileHit,
-            candidate::{CandidatePlan, CandidateScope},
+            candidate::{CandidatePlan, CandidateScope, RankScope, SetSpace},
             dispatch,
             exec::common::{
                 SCORE_COLUMN, id_score_batch, resolve_hits_named, take_rows_byte_source,
             },
             fine_graph_cache::{self, FineNodeKey, GraphRole},
-            fine_graph_follow,
-            fine_graph_store::GraphHead,
-            fts::{memo_from_locations, memos_from_plan_locations},
+            fine_graph_follow, fine_graph_publish,
+            fine_graph_store::{GraphHead, KeyedGraph},
+            fts::{PlanLocations, memo_from_locations, memos_from_plan_locations},
             provider::prune_leaves_for_filters,
             prune::{PruneLeaf, select_superfiles},
             superfile_reader::OpenTierCounts,
@@ -154,6 +158,7 @@ use crate::{
         slow_vector_state::{
             CentroidSection, ResidentIndexKind, ResidentVectorIndex, WalkPlaneRequest,
             fetch_centroid_section, fetch_resident_index_blob, hydrate_resident_index,
+            write_resident_index_blob,
         },
         tombstones::SidecarCache,
     },
@@ -1541,6 +1546,71 @@ const CENTROID_GRAPH_FANOUT_SQRT_COEFF: f64 = 3.0;
 /// clusters for coverage (clamped to the cluster count for tiny tables).
 const CENTROID_GRAPH_FANOUT_FLOOR: usize = 32;
 
+/// Vector width the centroid-graph rerank depth is stated at.
+const GRAPH_RERANK_REFERENCE_DIM: f64 = 768.0;
+/// Rows a scanned fine cluster keeps for exact rerank at the reference width
+/// and the reference `k`.
+const GRAPH_RERANK_REFERENCE_ROWS: f64 = 15.0;
+/// `k` the reference depth is stated at; a smaller `k` keeps the same depth.
+const GRAPH_RERANK_REFERENCE_K: usize = 10;
+/// Fewest rows a scanned fine cluster keeps for exact rerank, whatever the
+/// vector width, unless `k` is larger.
+const GRAPH_RERANK_MIN_ROWS: usize = 30;
+/// Most rows one query keeps for exact rerank across all scanned clusters,
+/// unless the per-cluster minimum needs more.
+const GRAPH_RERANK_MAX_TOTAL_ROWS: usize = 500_000;
+/// Rows one query exact-reranks after the per-cluster pool is cut to the best
+/// 1-bit estimates, at the reference width and the reference `k`.
+const GRAPH_RERANK_REFERENCE_SHORTLIST: f64 = 5_000.0;
+
+/// Rows each scanned fine cluster keeps for exact rerank on the
+/// centroid-graph path. A 1-bit code ranks rows less accurately as the
+/// vector narrows, so the depth grows with the square of the width ratio; it
+/// grows with the square root of `k` above the reference `k`. The depth
+/// shrinks so that `fanout` clusters together keep at most
+/// `GRAPH_RERANK_MAX_TOTAL_ROWS`. Every cluster keeps at least `k` rows, and
+/// never fewer than `GRAPH_RERANK_MIN_ROWS`.
+fn graph_rerank_rows_per_cluster(dim: usize, k: usize, fanout: usize) -> usize {
+    let width = GRAPH_RERANK_REFERENCE_DIM / dim.max(1) as f64;
+    let k_scale = (k.max(GRAPH_RERANK_REFERENCE_K) as f64 / GRAPH_RERANK_REFERENCE_K as f64).sqrt();
+    let depth = (GRAPH_RERANK_REFERENCE_ROWS * width * width * k_scale).ceil() as usize;
+    depth
+        .min(GRAPH_RERANK_MAX_TOTAL_ROWS / fanout.max(1))
+        .max(k.max(GRAPH_RERANK_MIN_ROWS))
+}
+
+/// Rows the centroid-graph path exact-reranks per query: the per-cluster
+/// pool is cut to this many best 1-bit estimates. Below the reference width
+/// it grows with the square of the width ratio, and it grows with the square
+/// root of `k` above the reference `k`. Wider vectors keep the reference size
+/// rather than shrinking it, because recall above the reference width is not
+/// measured. It is never under `k`. Unlike the per-cluster depth it has no
+/// total cap: at low widths the 1-bit estimate is weak and the cut must stay
+/// deep. A non-zero `configured` value is used as is.
+fn graph_rerank_shortlist(configured: usize, dim: usize, k: usize) -> usize {
+    if configured > 0 {
+        return configured.max(k);
+    }
+    let width = (GRAPH_RERANK_REFERENCE_DIM / dim.max(1) as f64).max(1.0);
+    let k_scale = (k.max(GRAPH_RERANK_REFERENCE_K) as f64 / GRAPH_RERANK_REFERENCE_K as f64).sqrt();
+    ((GRAPH_RERANK_REFERENCE_SHORTLIST * width * width * k_scale).ceil() as usize).max(k)
+}
+
+/// Rerank depth per scanned fine cluster as a multiple of `k`: the caller's
+/// `rerank_mult` wins, then a non-zero configured one, else the multiple
+/// that covers `graph_rerank_rows_per_cluster`.
+fn graph_rerank_mult(
+    caller_mult: Option<usize>,
+    configured_mult: usize,
+    dim: usize,
+    k: usize,
+    fanout: usize,
+) -> usize {
+    caller_mult
+        .or((configured_mult > 0).then_some(configured_mult))
+        .unwrap_or_else(|| graph_rerank_rows_per_cluster(dim, k, fanout).div_ceil(k.max(1)))
+}
+
 /// Deterministic coverage fanout for the centroid-graph path: scan about
 /// `CENTROID_GRAPH_FANOUT_SQRT_COEFF · √n_fine` fine clusters, clamped to
 /// `[floor, n_fine]`. Replaces the calibrated `fanout_for_k` stamp — optimize
@@ -1807,6 +1877,7 @@ fn decode_centroid_router_section(
         section,
         dim,
         metric,
+        None,
     )
 }
 
@@ -1823,8 +1894,10 @@ fn router_nodes(keys: &[Option<FineNodeKey>]) -> Option<Vec<Option<(Uuid, u32)>>
 }
 
 /// Build the router from a stored graph and the cluster behind each node
-/// (`None` for a hole). `None` if the graph and `nodes` disagree or a cluster is
-/// not in the current superfiles.
+/// (`None` for a hole). A node with the same cluster as in `previous` takes its
+/// centroid from there, so only superfiles with new clusters are read. `None`
+/// if the graph and `nodes` disagree or a cluster is not in the current
+/// superfiles.
 fn assemble_centroid_router(
     graph: Arc<Hnsw>,
     nodes: &[Option<(Uuid, u32)>],
@@ -1835,29 +1908,41 @@ fn assemble_centroid_router(
     section: &crate::supertable::slow_vector_state::CentroidSection,
     dim: usize,
     metric: Metric,
+    previous: Option<&CentroidRouterGraph>,
 ) -> Option<CentroidRouterGraph> {
     if graph.len() != nodes.len() {
         return None;
     }
-    // Resolve each stable id to its CURRENT array index, and gather every
-    // resident `(superfile_id, flat) -> normalized centroid` so the scorer can
-    // be assembled in node order.
-    let mut id_to_si: HashMap<Uuid, usize> = HashMap::with_capacity(superfiles.len());
-    for (si, sf) in superfiles.iter().enumerate() {
-        id_to_si.insert(sf.superfile_id, si);
-    }
+    let previous = previous
+        .filter(|previous| previous.metric == metric)
+        .and_then(|previous| Some((previous, &previous.stored.as_ref()?.graph.keys)));
+    let kept = |node: usize, (superfile, flat): (Uuid, u32)| -> Option<&[f32]> {
+        let (previous, keys) = previous?;
+        (*keys.get(node)? == Some((superfile, None, flat)))
+            .then(|| previous.scorer.row(node as u32))
+    };
+    let id_to_si: HashMap<Uuid, usize> = superfiles
+        .iter()
+        .enumerate()
+        .map(|(si, sf)| (sf.superfile_id, si))
+        .collect();
+    let to_read: HashSet<Uuid> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(node, key)| key.filter(|&key| kept(node, key).is_none()))
+        .map(|(superfile, _)| superfile)
+        .collect();
+    // No superseded filter here: only the stored nodes are looked up, and the
+    // settle composed those with superseded cells already excluded.
     let mut cluster_vecs: HashMap<(Uuid, u32), Vec<f32>> = HashMap::new();
-    for (si, reader) in readers.iter().enumerate() {
+    for (reader, sf) in readers.iter().zip(superfiles) {
         let Some(vr) = reader.vec() else { continue };
-        let Some(sf) = superfiles.get(si) else {
-            continue;
-        };
         let sfid = sf.superfile_id;
-        // No superseded filter here: this fills a `(sfid, flat) -> vec` lookup
-        // and then assembles ONLY the stored nodes, which the settle composed
-        // with superseded cells already excluded. Any extra superseded vec
-        // fetched into the map is simply never referenced; a split clears the
-        // section ref, so the stored nodes are never stale.
+        if !to_read.contains(&sfid) {
+            continue;
+        }
+        // A failed read only rejects the stored router: the caller rebuilds it
+        // through `centroid_router_walk`, which fails on that read instead.
         for (flat, mut vec) in vr
             .global_fine_cluster_vectors(column, column_id, section, sfid, None)
             .ok()?
@@ -1866,28 +1951,29 @@ fn assemble_centroid_router(
             cluster_vecs.insert((sfid, flat), vec);
         }
     }
-    // Assemble the scorer + in-memory node map in graph-node order. A missing
-    // id or cluster (membership drifted) rejects.
-    let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(nodes.len());
+    let mut rows: Vec<f32> = Vec::with_capacity(nodes.len() * dim);
     let mut node_map: Vec<(usize, u32)> = Vec::with_capacity(nodes.len());
     for (node, key) in nodes.iter().enumerate() {
         if graph.is_hole(node as u32) != key.is_none() {
             return None;
         }
-        let Some((sfid, flat)) = key else {
-            vecs.push(vec![0.0; dim]);
+        let Some(key) = *key else {
+            rows.resize(rows.len() + dim, 0.0);
             node_map.push(HOLE_NODE);
             continue;
         };
-        let si = *id_to_si.get(sfid)?;
-        let vec = cluster_vecs.get(&(*sfid, *flat))?;
-        if vec.len() != dim {
+        let si = *id_to_si.get(&key.0)?;
+        let row = match kept(node, key) {
+            Some(row) => row,
+            None => cluster_vecs.get(&key)?.as_slice(),
+        };
+        if row.len() != dim {
             return None;
         }
-        vecs.push(vec.clone());
-        node_map.push((si, *flat));
+        rows.extend_from_slice(row);
+        node_map.push((si, key.1));
     }
-    let scorer = Fp32Scorer::from_vectors(&vecs, dim, metric);
+    let scorer = Fp32Scorer::from_rows(rows, dim, metric);
     let live_nodes = graph.live_len();
     Some(CentroidRouterGraph {
         scorer,
@@ -1912,7 +1998,7 @@ async fn centroid_router_from_stored(
     section: &crate::supertable::slow_vector_state::CentroidSection,
     dim: usize,
     metric: Metric,
-    last: Option<&fine_graph_follow::Loaded>,
+    previous: Option<&CentroidRouterGraph>,
 ) -> Option<CentroidRouterGraph> {
     let Some(head) = GraphHead::from_bytes(bytes) else {
         return decode_centroid_router_section(
@@ -1922,6 +2008,7 @@ async fn centroid_router_from_stored(
     if head.role != GraphRole::Router || head.column != column_id || head.dim as usize != dim {
         return None;
     }
+    let last = previous.and_then(|previous| previous.stored.as_ref());
     let loaded = fine_graph_follow::load(storage, &head, last).await?;
     let nodes = router_nodes(&loaded.graph.keys)?;
     let mut router = assemble_centroid_router(
@@ -1934,28 +2021,27 @@ async fn centroid_router_from_stored(
         section,
         dim,
         metric,
+        previous,
     )?;
     router.stored = Some(loaded);
     Some(router)
 }
 
-/// Build the centroid-router section bytes for the settled generation: open
-/// readers over `entries`, build the router for `column`/`dim` from the freshly
-/// published centroid `section`, and serialize it. `None` when membership is
-/// empty or a step fails (the settle then stamps no ref). The per-`k` fanout is
-/// derived and stamped by the compaction recalibration on its single
-/// ground-truth scan and carried forward by the settle, so it is not measured
-/// here. The caller has already resolved `column`/`dim` via
-/// [`select_eager_router_column`], so this does not re-gate. Called from the
-/// drain/compaction settle so the graph is published once per generation,
-/// `mmap`-loaded identically on every node and after a restart.
-pub(crate) async fn compose_centroid_router_section(
+/// Build the centroid router for the settled generation and store it,
+/// returning the ref the manifest stamps. With `centroid_graph_as_steps` the
+/// graph is stored as a base plus steps; otherwise, or when that cannot be
+/// written, as one section. `None` when membership is empty or a step fails
+/// (the settle then stamps no ref). The caller has already resolved
+/// `column`/`dim` via [`select_eager_router_column`].
+pub(crate) async fn publish_centroid_router_section(
+    storage: &dyn StorageProvider,
     manifest: &ManifestSnapshot,
     entries: &[Arc<SuperfileEntry>],
     section: &crate::supertable::slow_vector_state::CentroidSection,
     column: &str,
     dim: usize,
-) -> Option<Vec<u8>> {
+    as_steps: bool,
+) -> Option<RoutingRef> {
     if entries.is_empty() {
         return None;
     }
@@ -1972,6 +2058,7 @@ pub(crate) async fn compose_centroid_router_section(
     // the parallel build's non-determinism does not reach placement (which loads
     // these fixed bytes). Parallel keeps the one-time publish cheap.
     let column_id = manifest.field_id(column)?;
+    let superfile_ids = || entries.iter().map(|entry| &entry.superfile_id);
     let router = match build_centroid_router(
         entries,
         &readers,
@@ -1989,7 +2076,28 @@ pub(crate) async fn compose_centroid_router_section(
             return None;
         }
     };
-    Some(encode_centroid_router_section(&router, entries, dim))
+    if as_steps {
+        let keys = router
+            .node_map
+            .iter()
+            .map(|&node| (node != HOLE_NODE).then(|| (entries[node.0].superfile_id, None, node.1)))
+            .collect();
+        let graph = KeyedGraph::shared(keys, Arc::clone(&router.graph));
+        let written =
+            fine_graph_publish::write(storage, GraphRole::Router, column_id, dim as u32, graph)
+                .await;
+        if written.is_some() {
+            return written;
+        }
+        fine_graph_cache::forget(GraphRole::Router, column_id, superfile_ids());
+    }
+    write_resident_index_blob(
+        storage,
+        encode_centroid_router_section(&router, entries, dim),
+    )
+    .await
+    .map_err(|error| warn!(%error, "centroid-router publish: section write failed"))
+    .ok()
 }
 
 /// Build the in-memory centroid router from superfiles' OWN resident fine
@@ -3222,7 +3330,7 @@ const HNSW_CALIB_SEED: u64 = 0x_C0FF_EE00_CA11_B000;
 /// per-cluster) is decoded to fp32 so the caller can refit it onto ONE global
 /// ruler. Node ordering is identical either way — the gather iteration is what
 /// defines what node index N means, and the metric only changes the payload.
-enum GatheredPlane {
+pub(crate) enum GatheredPlane {
     /// `rows × dim × 2` fixed-grid Sq16 code bytes (cosine).
     Codes(Vec<u8>),
     /// `rows × dim` decoded fp32, row-major (a fitted-ruler metric).
@@ -3275,7 +3383,7 @@ fn decode_adaptive_row_into(enc: &EncodedCellRow, out: &mut [f32]) {
     dequantize_sq16_adaptive_into(&enc.codes, &enc.scale, &enc.offset, out);
 }
 
-async fn collect_hnsw_plane(
+pub(crate) async fn collect_hnsw_plane(
     manifest: &ManifestSnapshot,
     column: &str,
     dim: usize,
@@ -3303,15 +3411,18 @@ async fn collect_hnsw_plane(
         )
         .await?;
         let Some(vr) = reader.vec() else { continue };
-        // A file written before a rename labels its vector blob with the name
-        // the column had then; the id is what finds the column in either file.
-        let file_column = reader.column_alias(manifest.field_id(column), column);
+        let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
+            continue;
+        };
+        // `None` is a file without the column; a failed read fails the build,
+        // which then publishes nothing rather than an index missing this file.
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
                 superseded.get(&entry.superfile_id),
             )
             .await
+            .map_err(|error| error.within(format_args!("superfile {}", entry.superfile_id)))?
         else {
             continue;
         };
@@ -3369,8 +3480,11 @@ async fn count_hnsw_rows(manifest: &ManifestSnapshot, column: &str) -> Result<us
         )
         .await?;
         let Some(vr) = reader.vec() else { continue };
-        // The file's own label for the column; see the fan-out sites.
-        if !vr.has_index_column(reader.column_alias(manifest.field_id(column), column)) {
+        // The file's label for the column (see `vector_label`).
+        if !reader
+            .vector_label(manifest.field_id(column), column)
+            .is_some_and(|file_column| vr.has_index_column(file_column))
+        {
             continue;
         }
         let sup = superseded.get(&entry.superfile_id);
@@ -3435,8 +3549,6 @@ pub(crate) enum IndexUnavailable {
     },
     /// The built index did not clear its per-index-type register floor.
     BelowRegisterFloor { recall: f64, floor: f64 },
-    /// The row gather returned nothing despite a non-zero pre-count.
-    GatherEmpty { column: String, pre_count: usize },
     /// The decoded plane's row count disagrees with the doc-id count.
     PlaneRowMismatch { doc_ids: usize, decoded: usize },
     /// No index is hydrated for this generation.
@@ -3503,11 +3615,6 @@ impl std::fmt::Display for IndexUnavailable {
             IndexUnavailable::BelowRegisterFloor { recall, floor } => write!(
                 f,
                 "measured recall {recall:.4} is below the register floor {floor:.4}"
-            ),
-            IndexUnavailable::GatherEmpty { column, pre_count } => write!(
-                f,
-                "the row gather for `{column}` returned nothing despite a pre-count \
-                 of {pre_count}"
             ),
             IndexUnavailable::PlaneRowMismatch { doc_ids, decoded } => write!(
                 f,
@@ -3651,8 +3758,6 @@ fn warn_once(message: &str) -> bool {
 /// Read every superfile's materialized Sq16 rows for `column` ONCE and return
 /// the node-ordered `(stable doc ids, carried code plane)`.
 ///
-/// `None` when the column yields no rows at all (absent, not Sq16, or empty).
-///
 /// `probe_step` selects what the second return value carries, because the two
 /// callers want different amounts of the plane and neither can afford a second
 /// decode pass:
@@ -3679,7 +3784,7 @@ async fn gather_sq16_rows(
     n: usize,
     probe_step: Option<usize>,
     metric: Metric,
-) -> Result<Option<(Vec<i128>, GatheredPlane)>, QueryError> {
+) -> Result<(Vec<i128>, GatheredPlane), QueryError> {
     let stride = dim * 2;
     // A fitted-ruler metric (Sq16Adaptive) carries per-cluster codes, so the raw
     // bytes are meaningless as one plane; decode each row to fp32 through its own
@@ -3707,15 +3812,18 @@ async fn gather_sq16_rows(
         )
         .await?;
         let Some(vr) = reader.vec() else { continue };
-        // A file written before a rename labels its vector blob with the name
-        // the column had then; the id is what finds the column in either file.
-        let file_column = reader.column_alias(manifest.field_id(column), column);
+        let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
+            continue;
+        };
+        // `None` is a file without the column; a failed read fails the build,
+        // which then publishes nothing rather than an index missing this file.
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
                 superseded.get(&entry.superfile_id),
             )
             .await
+            .map_err(|error| error.within(format_args!("superfile {}", entry.superfile_id)))?
         else {
             continue;
         };
@@ -3751,23 +3859,20 @@ async fn gather_sq16_rows(
             gi += 1;
         }
     }
-    // The cheap pre-count must equal the decoded row count, or a strided step
-    // was sized against the wrong total and the sample would not be the one
-    // the caller asked for.
-    debug_assert_eq!(
-        doc_ids.len(),
-        n,
-        "vector index pre-count vs decoded row count mismatch"
-    );
-    if doc_ids.is_empty() {
-        return Ok(None);
+    // The cheap pre-count must equal the decoded row count: a short count means
+    // rows went missing, and an index built from them would not cover the table.
+    if doc_ids.len() != n {
+        return Err(QueryError::Internal(format!(
+            "vector index on `{column}`: decoded {} rows, the table counts {n}",
+            doc_ids.len()
+        )));
     }
     let plane = if metric_aware {
         GatheredPlane::Fp32(carried_fp32)
     } else {
         GatheredPlane::Codes(carried_codes)
     };
-    Ok(Some((doc_ids, plane)))
+    Ok((doc_ids, plane))
 }
 
 /// Build and encode the flat 4-bit index for `column` — the drain path for
@@ -3842,14 +3947,8 @@ pub(crate) async fn assemble_flat_sections(
     // a subsample whose recall would be optimistic.
     // The flat arm is metric-gated to cosine above, so the gather always yields
     // the raw fixed-grid Sq16 codes this build fits from.
-    let Some((doc_ids, plane)) =
-        gather_sq16_rows(manifest, column, dim, op_stats, n, None, Metric::Cosine).await?
-    else {
-        return Ok(IndexOutcome::Unavailable(IndexUnavailable::GatherEmpty {
-            column: column.to_string(),
-            pre_count: n,
-        }));
-    };
+    let (doc_ids, plane) =
+        gather_sq16_rows(manifest, column, dim, op_stats, n, None, Metric::Cosine).await?;
     let sq16_codes = plane.expect_codes();
     // The bare 4-bit plane, always. The 1.0 B/dim residual rung was carved out
     // pending a matched-bytes comparison against a single 8-bit plane — the
@@ -3994,14 +4093,8 @@ pub(crate) async fn assemble_hnsw_sections(
     // the sample is ~probe_cap rows. `None` = small corpus, no probe.
     let probe_step: Option<usize> = (n > probe_cap).then(|| (n / probe_cap).max(1));
 
-    let Some((doc_ids, mut carried_plane)) =
-        gather_sq16_rows(manifest, column, dim, op_stats, n, probe_step, metric).await?
-    else {
-        return Ok(IndexOutcome::Unavailable(IndexUnavailable::GatherEmpty {
-            column: column.to_string(),
-            pre_count: n,
-        }));
-    };
+    let (doc_ids, mut carried_plane) =
+        gather_sq16_rows(manifest, column, dim, op_stats, n, probe_step, metric).await?;
 
     if probe_step.is_some() {
         // Reuse the strided sample gathered in the merged pass above — no second
@@ -4089,20 +4182,21 @@ pub(crate) async fn assemble_hnsw_sections(
         collect_hnsw_plane(manifest, column, dim, None, metric).await?
     };
     // Size the scorer from the DECODED plane, not the metadata pre-count `n`
-    // (which only sizes the probe step). The decode can skip a superfile the
-    // footer-only count still includes — `materialized_index_rows_*` returns
-    // `None` on a transient range/parse fault, not just an absent column — so
-    // trusting `n` here could slice the scorer past its buffer. If the decoded
-    // plane and the doc-id pass disagree, a transient fault desynced the two
-    // reads and a graph built now would mismap nodes to ids: skip it and serve
-    // ivf; the next drain rebuilds.
+    // (which only sizes the probe step). A failed row read or a subsection that
+    // does not parse fails either pass outright (`materialized_index_rows_*`
+    // returns `None` only for a file without the column), and the doc-id pass
+    // already matched `n`, so both passes read the same rows of the same
+    // immutable files under one manifest, and the counts agree. A mismatch is
+    // near-unreachable: only a decode that answers differently on a second read
+    // of the same bytes, which is a bug. The guard stays because a graph built
+    // over such a plane would mismap nodes to ids; the build serves ivf instead.
     let decoded_rows = full_plane.rows(dim);
     if decoded_rows != doc_ids.len() {
         tracing::warn!(
             column,
             doc_ids = doc_ids.len(),
             decoded_rows,
-            "hnsw: decoded plane row count != doc-id count (transient read fault?)"
+            "hnsw: decoded plane row count != doc-id count"
         );
         return Ok(IndexOutcome::Unavailable(
             IndexUnavailable::PlaneRowMismatch {
@@ -4352,15 +4446,18 @@ pub(crate) async fn assemble_hnsw_incremental(
         )
         .await?;
         let Some(vr) = reader.vec() else { continue };
-        // A file written before a rename labels its vector blob with the name
-        // the column had then; the id is what finds the column in either file.
-        let file_column = reader.column_alias(manifest.field_id(column), column);
+        let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
+            continue;
+        };
+        // `None` is a file without the column; a failed read fails the build,
+        // which then publishes nothing rather than an index missing this file.
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
                 superseded.get(&entry.superfile_id),
             )
             .await
+            .map_err(|error| error.within(format_args!("superfile {}", entry.superfile_id)))?
         else {
             continue;
         };
@@ -5204,30 +5301,19 @@ impl SupertableReader {
         let section = self.centroid_section().await.ok_or_else(|| {
             QueryError::Internal("global-fine: centroid section unavailable".into())
         })?;
-        // Path-scoped rerank: a caller-set `rerank_mult` wins, else this
-        // path's own configured default — never the shared 256 that serves
-        // the stamped / filtered / user-table paths.
-        let rerank_mult = options
-            .rerank_mult()
-            .unwrap_or(config::global().vector.global_fine_rerank_mult);
-        // Grid-independent per-cluster rerank budget + rerank-all: each
-        // scanned fine cluster keeps `k·rerank_mult` candidates (pool =
-        // `fanout·k·rerank_mult`, independent of the coarse grid) and the
-        // whole pool is exact-reranked, instead of a per-cell budget cut by
-        // a global 1-bit shortlist. `false` restores the legacy per-cell
-        // budget + global 1-bit cut.
+        let rerank_mult = graph_rerank_mult(
+            options.rerank_mult(),
+            config::global().vector.global_fine_rerank_mult,
+            query.len(),
+            k,
+            fanout,
+        );
+        // With the per-cluster budget each scanned fine cluster keeps
+        // `k·rerank_mult` candidates, and the pool's best 1-bit estimates
+        // (`graph_rerank_shortlist` of them) are exact-reranked; `false`
+        // restores the per-cell budget cut by a proportional global 1-bit
+        // shortlist.
         let per_cluster = config::global().vector.global_fine_per_cluster_budget;
-        // Pool floor: at small N, `fanout` (≈√fine-clusters) is tiny, so
-        // `fanout·k·rerank_mult` under-reranks and recall turns depth-limited.
-        // Boost the per-cluster budget so the pooled — and fully reranked —
-        // count stays ≥ the configured floor. The floor binds only at small N;
-        // large tables already pool above it, so it's a no-op there.
-        let pool_floor = config::global().vector.global_fine_rerank_pool_floor;
-        let effective_rerank_mult = if per_cluster {
-            rerank_mult.max(pool_floor.div_ceil(k.max(1).saturating_mul(fanout.max(1))))
-        } else {
-            rerank_mult
-        };
 
         // Phase 1: build the global candidate pool. Scores are comparable
         // across cells/superfiles (one metric + one query), so a single
@@ -5341,10 +5427,11 @@ impl SupertableReader {
             let Some(vr) = readers[si].as_ref().vec() else {
                 continue;
             };
-            let file_column = readers[si]
-                .as_ref()
-                .column_alias(column_field_id, column)
-                .to_owned();
+            let Some(file_column) = readers[si].as_ref().vector_label(column_field_id, column)
+            else {
+                continue;
+            };
+            let file_column = file_column.to_owned();
             let pool = Arc::clone(&scan_pool);
             let budget = Arc::clone(&scan_budget);
             scan_futs.push(async move {
@@ -5365,8 +5452,8 @@ impl SupertableReader {
                         k,
                         &fetch,
                         score_only.as_deref(),
-                        effective_rerank_mult,
-                        effective_rerank_mult,
+                        rerank_mult,
+                        rerank_mult,
                         per_cluster,
                         None,
                         None,
@@ -5407,22 +5494,25 @@ impl SupertableReader {
         // Phase C: single global exact rerank of the pooled warm survivors —
         // one cross-cell shortlist cut, reranked where the winners live.
         if !pooled.is_empty() {
-            // Size the exact-rerank shortlist to the pool: true neighbours sit within the
-            // top ~2-3% of the pool by the 1-bit estimate at billion scale, so a global cut
-            // proportional to the pool captures them, while a fixed k*rerank_mult (top
-            // ~0.05%) dropped them (the #821 warm-recall inversion). No per-cell floor:
-            // pooling everything and cutting once globally on the estimate is sufficient
-            // once the cut is wide enough, and far cheaper than a per-cell floor that
-            // exact-reranks ~the whole pool.
+            // Per-cluster budget: every scanned cluster already kept its best rows, so the
+            // pool is cut to a fixed number of best 1-bit estimates (`graph_rerank_shortlist`,
+            // 5,000 at 768 dims and k=10). On 768-d data the final top-10 sit within the
+            // pool's best ~2,000 by estimate whatever the fanout, so the cut keeps the true
+            // neighbours, and once the pool is larger than the cut the exact rerank no longer
+            // grows with the fanout. Measured for k up to 100. No per-cell floor (`0` below):
+            // each cluster's own best rows are already in the pool, and the flat global rank
+            // of the true neighbours means a floor would only add rerank work.
             //
-            // Deliberately NOT capped by an absolute bound: recall needs the full ~3%, so
-            // capping the shortlist would re-open the inversion this fixes. The proportional
-            // term is self-limiting in practice because the pool itself is bounded by the
-            // fanout law (routed fanout x cluster size) — recall is the side we protect
-            // here, and latency is bounded by the fanout knob upstream, not by capping this
-            // shortlist.
+            // Per-cell budget: the cut is proportional to the pool (at least ~3%), because
+            // that pool's true neighbours sit within its top ~2-3% and a fixed
+            // k*rerank_mult (top ~0.05%) dropped them (the #821 warm-recall inversion).
             let shortlist_limit = if per_cluster {
-                pooled.len()
+                graph_rerank_shortlist(
+                    config::global().vector.global_fine_rerank_shortlist,
+                    query.len(),
+                    k,
+                )
+                .min(pooled.len())
             } else {
                 global_fine_shortlist_limit(k, rerank_mult, pooled.len())
             };
@@ -5443,7 +5533,7 @@ impl SupertableReader {
             for (si, selected) in by_seg {
                 let entry = &superfiles[si];
                 let reader = readers[si].as_ref();
-                let file_column = reader.column_alias(column_field_id, column);
+                let file_column = reader.vector_column(column_field_id, column)?;
                 let (hits, rerank_ns) = reader
                     .vector_rerank_selected(
                         file_column,
@@ -5585,7 +5675,10 @@ impl SupertableReader {
             section,
             dim,
             metric,
-            previous.as_ref().and_then(|p| p.graph.stored.as_ref()),
+            previous
+                .as_ref()
+                .filter(|previous| previous.column == column)
+                .map(|previous| &previous.graph),
         )
         .await
     }
@@ -6897,7 +6990,7 @@ impl SupertableReader {
                     // A file written before a rename labels its vector
                     // blob with the name the column had then; the id is what
                     // finds the column in either file.
-                    let column = reader.column_alias(column_field_id, &column).to_owned();
+                    let column = reader.vector_column(column_field_id, &column)?.to_owned();
                     // Unfiltered user path on row-addressable locals: resolve the
                     // bitmap once (warm after the orchestrator's prefetch) and
                     // push it down. Filtered search leaves it `None` — its
@@ -7184,7 +7277,7 @@ impl SupertableReader {
                         // A file written before a rename labels its vector
                         // blob with the name the column had then; the id is what
                         // finds the column in either file.
-                        let column = reader.column_alias(column_field_id, &column).to_owned();
+                        let column = reader.vector_column(column_field_id, &column)?.to_owned();
                         // Hidden-path invariants: no tombstone sidecars (the
                         // manifest's deletes apply after the stable-id
                         // remap upstream), replica slack mirrors phase A.
@@ -7352,11 +7445,15 @@ impl SupertableReader {
             let locations = Arc::clone(&locations);
             let op_stats = op_stats.clone();
             async move {
+                // A file that holds none of the column has no row of it.
+                let Some(file_column) = r.fts_label(filter_field, &filter_col_arc) else {
+                    return Ok(RoaringBitmap::new());
+                };
                 let memo = memo_from_locations(&r, &locations, entry.superfile_id).await;
                 let refs: Vec<&str> = tokens_arc.iter().map(String::as_str).collect();
                 let (docs, work) = r
                     .token_match_prefetched(
-                        r.column_alias(filter_field, &filter_col_arc),
+                        file_column,
                         &refs,
                         mode,
                         memo.as_deref(),
@@ -8342,52 +8439,95 @@ impl SupertableReader {
         superfiles: &[Arc<SuperfileEntry>],
         plan: &CandidatePlan,
     ) -> Result<HashMap<SuperfileUri, Arc<RoaringBitmap>>, QueryError> {
-        let plan_arc = Arc::new(plan.clone());
-        let unbounded_is_legitimate = plan.may_evaluate_unbounded();
-        let op_stats = self.op_stats.clone();
-        // A `LIKE` leaf's dictionary walk is CPU work: it runs on the reader
-        // pool, not on the tokio worker driving this fan-out.
-        let reader_pool = Arc::clone(&self.manifest().options.reader_pool);
-        // The index's locations for the plan's terms let each superfile
-        // resolve them from its postings alone.
-        let locations = Arc::new(self.plan_locations(plan, superfiles).await?);
-        let budget = Arc::clone(&self.manifest().options.connection_memory_budget);
+        let eval = Arc::new(self.plan_evaluation(plan, superfiles).await?);
         self.fanout_candidate_bitmaps(superfiles, move |r, entry| {
-            let plan = Arc::clone(&plan_arc);
-            let op_stats = op_stats.clone();
-            let reader_pool = Arc::clone(&reader_pool);
-            let locations = Arc::clone(&locations);
-            let budget = Arc::clone(&budget);
+            let eval = Arc::clone(&eval);
+            async move { eval.set(&r, entry.superfile_id, SetSpace::Rows).await }
+        })
+        .await
+    }
+
+    /// [`Self::rank_scope_over`] over the superfiles `filters` may match.
+    #[cfg(test)]
+    pub(crate) async fn rank_scope(
+        &self,
+        filters: &[Expr],
+        plan: &CandidatePlan,
+    ) -> Result<RankScope, QueryError> {
+        let superfiles = self.superfiles_a_where_may_match(filters, plan).await?;
+        self.rank_scope_over(superfiles, plan).await
+    }
+
+    /// [`Self::candidate_scope`] for a ranked text search over `superfiles`, the ones its `WHERE`
+    /// may match ([`Self::superfiles_a_where_may_match`]), where a superfile's set may be in blob
+    /// ids, which the search checks without reading the doc-id map (hundreds of megabytes on a
+    /// large superfile). A set is in blob ids when all of these hold, and in rows otherwise:
+    /// - Every range leaf of `plan` holds every row of the superfile by its statistics, since a
+    ///   range index gives rows; such a leaf bounds nothing there.
+    /// - The blob reorders its documents; a blob in row order needs no map anyway.
+    /// - The superfile has no deleted row, since deletes are rows.
+    pub(crate) async fn rank_scope_over(
+        &self,
+        superfiles: Vec<Arc<SuperfileEntry>>,
+        plan: &CandidatePlan,
+    ) -> Result<RankScope, QueryError> {
+        if superfiles.is_empty() {
+            return Ok(RankScope::empty());
+        }
+        let allow = match plan {
+            CandidatePlan::Unbounded => None,
+            bounded => Some(self.admitted_from_plan(&superfiles, bounded).await?),
+        };
+        #[cfg(test)]
+        self.inner_arc().pause_at(PausePoint::ScopeResolved).await;
+        Ok(RankScope { superfiles, allow })
+    }
+
+    /// [`Self::candidate_bitmaps_from_plan`], with sets in blob ids as [`Self::rank_scope`] says.
+    async fn admitted_from_plan(
+        &self,
+        superfiles: &[Arc<SuperfileEntry>],
+        plan: &CandidatePlan,
+    ) -> Result<HashMap<SuperfileUri, Admitted>, QueryError> {
+        let eval = Arc::new(self.plan_evaluation(plan, superfiles).await?);
+        self.fanout_candidate_sets(superfiles, move |r, entry, deleted| {
+            let eval = Arc::clone(&eval);
             async move {
-                let memos = memos_from_plan_locations(&r, &locations, entry.superfile_id).await;
-                // A `LIKE` leaf's expansion and the match share one dictionary read while the
-                // budget has room.
-                let (bitmap, work) = plan
-                    .evaluate(
-                        r.as_ref(),
-                        Some(&reader_pool),
-                        &memos,
-                        &QueryDict::with_budget(&budget),
-                    )
-                    .await
-                    .map_err(QueryError::from)?;
-                // The SQL predicate's posting walks, summed across the
-                // plan tree — the pushdown leg of the vector TVF.
-                work.add_to(op_stats.as_deref());
-                match bitmap {
-                    Some(bitmap) => Ok(bitmap),
-                    None if unbounded_is_legitimate => {
-                        let mut all = RoaringBitmap::new();
-                        all.insert_range(0..r.n_docs() as u32);
-                        Ok(all)
-                    }
-                    None => Err(QueryError::Internal(
-                        "bounded CandidatePlan evaluated to Unbounded — planner bug".into(),
+                let reorders = r.fts().is_some_and(|fts| fts.has_doc_map());
+                let in_blob_ids = reorders && eval.plan.ranges_hold_every_row(&r);
+                let set = match (in_blob_ids, deleted) {
+                    (true, None) => Admitted::BlobIds(Arc::new(
+                        eval.set(&r, entry.superfile_id, SetSpace::BlobIds).await?,
                     )),
-                }
+                    (_, deleted) => {
+                        let rows = eval.set(&r, entry.superfile_id, SetSpace::Rows).await?;
+                        Admitted::Rows(Arc::new(live_rows(rows, deleted.as_deref())))
+                    }
+                };
+                Ok((!set.is_empty()).then_some(set))
             }
         })
         .await
+    }
+
+    /// The state every superfile's evaluation of `plan` shares.
+    async fn plan_evaluation(
+        &self,
+        plan: &CandidatePlan,
+        superfiles: &[Arc<SuperfileEntry>],
+    ) -> Result<PlanEvaluation, QueryError> {
+        Ok(PlanEvaluation {
+            plan: plan.clone(),
+            unbounded_is_legitimate: plan.may_evaluate_unbounded(),
+            op_stats: self.op_stats.clone(),
+            // A `LIKE` leaf's dictionary walk is CPU work: it runs on the reader
+            // pool, not on the tokio worker driving this fan-out.
+            reader_pool: Arc::clone(&self.manifest().options.reader_pool),
+            // The index's locations for the plan's terms let each superfile
+            // resolve them from its postings alone.
+            locations: self.plan_locations(plan, superfiles).await?,
+            budget: Arc::clone(&self.manifest().options.connection_memory_budget),
+        })
     }
 
     /// Fan out over `superfiles`, resolve matching `local_doc_id`s per
@@ -8401,6 +8541,32 @@ impl SupertableReader {
         F: Fn(Arc<SuperfileReader>, Arc<SuperfileEntry>) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = Result<RoaringBitmap, QueryError>> + Send,
     {
+        self.fanout_candidate_sets(superfiles, move |r, entry, deleted| {
+            let doc_ids = doc_ids.clone();
+            async move {
+                let live = live_rows(doc_ids(r, entry).await?, deleted.as_deref());
+                Ok((!live.is_empty()).then(|| Arc::new(live)))
+            }
+        })
+        .await
+    }
+
+    /// Fan out over `superfiles` and build each one's set with `set_of`, which is given the
+    /// superfile's deleted rows (`None` if none). A `None` set means empty and is dropped.
+    async fn fanout_candidate_sets<T, F, Fut>(
+        &self,
+        superfiles: &[Arc<SuperfileEntry>],
+        set_of: F,
+    ) -> Result<HashMap<SuperfileUri, T>, QueryError>
+    where
+        T: Send + 'static,
+        F: Fn(Arc<SuperfileReader>, Arc<SuperfileEntry>, Option<Arc<RoaringBitmap>>) -> Fut
+            + Send
+            + Sync
+            + Clone
+            + 'static,
+        Fut: Future<Output = Result<Option<T>, QueryError>> + Send,
+    {
         let units: Vec<(Arc<SuperfileEntry>, ())> =
             superfiles.iter().map(|e| (Arc::clone(e), ())).collect();
         let body = move |r: Arc<SuperfileReader>,
@@ -8408,19 +8574,21 @@ impl SupertableReader {
                          tombstone_cache: Option<Arc<SidecarCache>>,
                          now: Instant,
                          _: ()| {
-            let doc_ids = doc_ids.clone();
+            let set_of = set_of.clone();
             async move {
-                let mut bm = doc_ids(r, Arc::clone(&entry)).await?;
-                subtract_tombstones(&mut bm, &entry, tombstone_cache.as_deref(), now)?;
-                Ok((entry.uri, bm))
+                let deleted = match &tombstone_cache {
+                    Some(cache) => dispatch::tombstone_deny_set(cache, entry.superfile_id, now)?,
+                    None => None,
+                };
+                let uri = entry.uri;
+                Ok((uri, set_of(r, entry, deleted).await?))
             }
         };
-        let pairs: Vec<(SuperfileUri, RoaringBitmap)> =
+        let sets: Vec<(SuperfileUri, Option<T>)> =
             dispatch::fanout_with(self, units, true, ReadIntent::Stream, body).await?;
-        Ok(pairs
+        Ok(sets
             .into_iter()
-            .filter(|(_, bm)| !bm.is_empty())
-            .map(|(uri, bm)| (uri, Arc::new(bm)))
+            .filter_map(|(uri, set)| Some((uri, set?)))
             .collect())
     }
     /// kNN over every user superfile: the search before the first drain,
@@ -8725,21 +8893,64 @@ impl SupertableReader {
     }
 }
 
-fn subtract_tombstones(
-    bm: &mut RoaringBitmap,
-    entry: &SuperfileEntry,
-    tombstone_cache: Option<&SidecarCache>,
-    now: Instant,
-) -> Result<(), QueryError> {
-    if let Some(cache) = tombstone_cache {
-        let deleted = cache
-            .bitmap_for(entry.superfile_id, now)
-            .map_err(QueryError::tombstone_cache)?;
-        if !deleted.is_empty() {
-            *bm -= &*deleted;
+/// A bounded [`CandidatePlan`], plus what its evaluation shares across superfiles.
+struct PlanEvaluation {
+    plan: CandidatePlan,
+    /// Whether the plan may bound nothing in a superfile (see
+    /// [`SupertableReader::candidate_bitmaps_from_plan`]).
+    unbounded_is_legitimate: bool,
+    op_stats: Option<Arc<OpStatsCollector>>,
+    reader_pool: Arc<ThreadPool>,
+    locations: PlanLocations,
+    budget: Arc<ConnectionMemoryBudget>,
+}
+
+impl PlanEvaluation {
+    /// The plan's set in superfile `r`, in `space`; every document when the plan bounds none
+    /// there.
+    async fn set(
+        &self,
+        r: &SuperfileReader,
+        superfile: Uuid,
+        space: SetSpace,
+    ) -> Result<RoaringBitmap, QueryError> {
+        let memos = memos_from_plan_locations(r, &self.locations, superfile).await;
+        // A `LIKE` leaf's expansion and the match share one dictionary read while the
+        // budget has room.
+        let (bitmap, work) = self
+            .plan
+            .evaluate_in(
+                space,
+                r,
+                Some(&self.reader_pool),
+                &memos,
+                &QueryDict::with_budget(&self.budget),
+            )
+            .await
+            .map_err(QueryError::from)?;
+        // The SQL predicate's posting walks, summed across the
+        // plan tree: the pushdown leg of the vector or text search TVF.
+        work.add_to(self.op_stats.as_deref());
+        match bitmap {
+            Some(bitmap) => Ok(bitmap),
+            None if self.unbounded_is_legitimate => {
+                let mut all = RoaringBitmap::new();
+                all.insert_range(0..r.n_docs() as u32);
+                Ok(all)
+            }
+            None => Err(QueryError::Internal(
+                "bounded CandidatePlan evaluated to Unbounded — planner bug".into(),
+            )),
         }
     }
-    Ok(())
+}
+
+/// `rows` without the `deleted` ones.
+fn live_rows(mut rows: RoaringBitmap, deleted: Option<&RoaringBitmap>) -> RoaringBitmap {
+    if let Some(deleted) = deleted {
+        rows -= deleted;
+    }
+    rows
 }
 
 /// Merge per-superfile hits and return the top-k by *ascending*
@@ -9165,7 +9376,10 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use roaring::RoaringBitmap;
 
-    use super::{IndexOutcome, fine_graph_follow};
+    use super::{
+        IndexOutcome, graph_rerank_mult, graph_rerank_rows_per_cluster, graph_rerank_shortlist,
+        publish_centroid_router_section,
+    };
     use crate::{
         superfile::{
             fts::reader::Bm25SearchOptions,
@@ -9178,7 +9392,7 @@ mod tests {
                 fine_graph_store::{GraphBase, GraphHead, GraphStep, KeyedGraph},
             },
             schema::FieldId,
-            slow_vector_state::{CentroidSection, storage_path},
+            slow_vector_state::{CentroidSection, fetch_resident_index_blob, storage_path},
         },
         test_helpers::fid,
     };
@@ -9340,6 +9554,111 @@ mod tests {
             select_eager_router_column(VectorSearchMode::Ivf, IvfRouter::CentroidGraph, &[]),
             None,
         );
+    }
+
+    /// The centroid-graph rerank depth quadruples each time the vector width
+    /// halves, grows with the square root of `k` above 10, shrinks to hold the
+    /// query's total under the cap, and never drops under `k` or the fixed
+    /// minimum.
+    #[test]
+    fn graph_rerank_depth_follows_width_k_and_fanout() {
+        /// Fewest rows every cluster keeps.
+        const MIN_ROWS: usize = 30;
+        /// Depth at 768 dims and `k = 10` before the margin applies.
+        const DEPTH_768: usize = 15;
+        /// Most rows one query keeps across all scanned clusters.
+        const MAX_TOTAL: usize = 500_000;
+        /// A fanout small enough that the total cap never applies.
+        const FEW: usize = 100;
+        /// A fanout large enough that the total cap applies at 96 dims.
+        const MANY: usize = 1000;
+
+        // Width: 15 rows at 768 dims, x4 per halving.
+        assert_eq!(graph_rerank_rows_per_cluster(96, 10, FEW), DEPTH_768 * 64);
+        assert_eq!(graph_rerank_rows_per_cluster(192, 10, FEW), DEPTH_768 * 16);
+        assert_eq!(graph_rerank_rows_per_cluster(384, 10, FEW), DEPTH_768 * 4);
+        // From 768 dims up the minimum sets the depth.
+        assert_eq!(graph_rerank_rows_per_cluster(768, 10, FEW), MIN_ROWS);
+        assert_eq!(graph_rerank_rows_per_cluster(4096, 10, FEW), MIN_ROWS);
+        // A smaller `k` keeps the `k = 10` depth and the same minimum.
+        assert_eq!(graph_rerank_rows_per_cluster(96, 1, FEW), DEPTH_768 * 64);
+        assert_eq!(graph_rerank_rows_per_cluster(768, 1, FEW), MIN_ROWS);
+        // `k = 1000` is 100x the reference `k`, so the depth is 10x; the
+        // total cap then holds it to the cap's share per cluster.
+        assert_eq!(
+            graph_rerank_rows_per_cluster(192, 1000, FEW),
+            DEPTH_768 * 16 * 10
+        );
+        assert_eq!(
+            graph_rerank_rows_per_cluster(96, 1000, FEW),
+            MAX_TOTAL / FEW
+        );
+        // A `k` above the minimum keeps `k` rows.
+        assert_eq!(graph_rerank_rows_per_cluster(768, 100, FEW), 100);
+        // Many scanned clusters share the total cap.
+        assert_eq!(
+            graph_rerank_rows_per_cluster(96, 10, MANY),
+            MAX_TOTAL / MANY
+        );
+        assert_eq!(graph_rerank_rows_per_cluster(768, 10, MANY), MIN_ROWS);
+        // `k` and the minimum win over the cap.
+        assert_eq!(graph_rerank_rows_per_cluster(96, 1000, MAX_TOTAL), 1000);
+        assert_eq!(graph_rerank_rows_per_cluster(96, 10, MAX_TOTAL), MIN_ROWS);
+        // A zero width or fanout is treated as one, not a division by zero.
+        assert!(graph_rerank_rows_per_cluster(0, 10, 0) > 0);
+    }
+
+    /// The per-query shortlist follows the width and `k` like the
+    /// per-cluster depth, never drops under `k`, and a configured size wins.
+    #[test]
+    fn graph_rerank_shortlist_follows_width_k_and_config() {
+        /// Shortlist at 768 dims and `k = 10`.
+        const SHORTLIST_768: usize = 5_000;
+        /// A configured shortlist size.
+        const CONFIGURED: usize = 1_234;
+
+        // Width: x4 per halving below the reference; wider keeps the reference size.
+        assert_eq!(graph_rerank_shortlist(0, 1536, 10), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 3072, 10), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 768, 10), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 384, 10), SHORTLIST_768 * 4);
+        assert_eq!(graph_rerank_shortlist(0, 96, 10), SHORTLIST_768 * 64);
+        // A smaller `k` keeps the `k = 10` size; 100x `k` is 10x the size.
+        assert_eq!(graph_rerank_shortlist(0, 768, 1), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 768, 1000), SHORTLIST_768 * 10);
+        // A configured size is used as is, but never under `k`.
+        assert_eq!(graph_rerank_shortlist(CONFIGURED, 96, 10), CONFIGURED);
+        assert_eq!(graph_rerank_shortlist(5, 768, 10), 10);
+        // A zero width is treated as one, not a division by zero.
+        assert!(graph_rerank_shortlist(0, 0, 10) >= 10);
+    }
+
+    /// A caller's `rerank_mult` beats the configured one, a non-zero
+    /// configured one beats the width rule, and zero means the width rule.
+    #[test]
+    fn graph_rerank_mult_prefers_caller_then_config_then_rule() {
+        /// Multiple the caller asks for.
+        const CALLER_MULT: usize = 7;
+        /// Multiple set in config.
+        const CONFIGURED_MULT: usize = 3;
+        /// Vector width the rule is asked about.
+        const DIM: usize = 96;
+        /// Neighbours asked for.
+        const K: usize = 10;
+        /// Fine clusters scanned.
+        const FANOUT: usize = 100;
+
+        let rule_mult = graph_rerank_rows_per_cluster(DIM, K, FANOUT).div_ceil(K);
+        assert_ne!(rule_mult, CALLER_MULT);
+        assert_ne!(rule_mult, CONFIGURED_MULT);
+
+        let mult = |caller, configured| graph_rerank_mult(caller, configured, DIM, K, FANOUT);
+        assert_eq!(mult(Some(CALLER_MULT), CONFIGURED_MULT), CALLER_MULT);
+        assert_eq!(mult(Some(CALLER_MULT), 0), CALLER_MULT);
+        assert_eq!(mult(None, CONFIGURED_MULT), CONFIGURED_MULT);
+        assert_eq!(mult(None, 0), rule_mult);
+        // `k = 0` does not divide by zero.
+        assert!(graph_rerank_mult(None, 0, DIM, 0, FANOUT) > 0);
     }
 
     /// `ivf_router = auto` picks `centroid_graph` only for a concentrated
@@ -10296,6 +10615,7 @@ mod tests {
             .insert(uri, superfile_bytes_with_ids(ids, dim))
             .expect("insert superfile bytes");
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -10320,6 +10640,7 @@ mod tests {
     fn contiguous_entry(id_min: i128, n_docs: u64, seed: u128) -> Arc<SuperfileEntry> {
         let id = Uuid::from_u128(seed);
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -11391,6 +11712,7 @@ mod tests {
 
     fn synthetic_entry(superfile_id: Uuid) -> SuperfileEntry {
         SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -12440,8 +12762,7 @@ mod tests {
                     ss,
                 )
                 .expect("router build")
-                .node_map
-                .len()
+                .live_nodes
             };
 
             let full = node_count(None);
@@ -12487,6 +12808,7 @@ mod tests {
         section: Arc<CentroidSection>,
         emb: FieldId,
         centroids: HashMap<FineNodeKey, Vec<f32>>,
+        manifest: Arc<ManifestSnapshot>,
     }
 
     impl StoredGraphFixture {
@@ -12523,7 +12845,28 @@ mod tests {
                 section,
                 emb,
                 centroids,
+                manifest: Arc::clone(hr.manifest()),
             }
+        }
+
+        /// Store this drain's router as the settle does and return what was
+        /// stored.
+        async fn publish(&self, storage: &dyn StorageProvider, as_steps: bool) -> Bytes {
+            let reference = publish_centroid_router_section(
+                storage,
+                &self.manifest,
+                &self.entries,
+                self.section.as_ref(),
+                "emb",
+                STORED_GRAPH_DIM,
+                as_steps,
+            )
+            .await
+            .expect("publish");
+            fetch_resident_index_blob(storage, &reference)
+                .await
+                .expect("fetch")
+                .0
         }
 
         fn scorer(&self, nodes: &[Option<FineNodeKey>]) -> Fp32Scorer {
@@ -12541,7 +12884,7 @@ mod tests {
             &self,
             storage: &dyn StorageProvider,
             bytes: &[u8],
-            last: Option<&fine_graph_follow::Loaded>,
+            previous: Option<&CentroidRouterGraph>,
         ) -> Option<CentroidRouterGraph> {
             centroid_router_from_stored(
                 bytes,
@@ -12553,7 +12896,7 @@ mod tests {
                 self.section.as_ref(),
                 STORED_GRAPH_DIM,
                 Metric::Cosine,
-                last,
+                previous,
             )
             .await
         }
@@ -12587,11 +12930,87 @@ mod tests {
             .collect()
     }
 
+    /// Commit `commits` batches to the stored-graph test table, then drain.
+    fn stored_graph_commits(st: &Supertable, from: u64, commits: u64) {
+        let schema = schema_with_vector(STORED_GRAPH_DIM);
+        for c in from..from + commits {
+            let mut w = st.writer().expect("writer");
+            w.append(&build_vector_batch(
+                c * STORED_GRAPH_ROWS_PER_COMMIT as u64,
+                STORED_GRAPH_ROWS_PER_COMMIT,
+                STORED_GRAPH_DIM,
+                schema.clone(),
+            ))
+            .expect("append");
+            w.commit().expect("commit");
+        }
+        st.drain_vectors_to_cells_sync().expect("drain");
+    }
+
+    /// With the switch on, each drain's router is stored as a base or a step
+    /// and a reader loads it as the writer's router.
+    #[test]
+    fn a_router_graph_written_as_steps_loads_as_built() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(crate::storage::LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        let st = Supertable::create(
+            options_one_superfile_per_commit(STORED_GRAPH_DIM).with_storage(Arc::clone(&storage)),
+        )
+        .expect("create");
+
+        block_on_mt(async {
+            let built = |fixture: &StoredGraphFixture| {
+                let router = build_centroid_router(
+                    &fixture.entries,
+                    &fixture.readers,
+                    "emb",
+                    fixture.emb,
+                    fixture.section.as_ref(),
+                    STORED_GRAPH_DIM,
+                    Metric::Cosine,
+                    true,
+                    None,
+                )
+                .expect("build");
+                fixture.picks(&router)
+            };
+
+            stored_graph_commits(&st, 0, STORED_GRAPH_FIRST_COMMITS);
+            let first = StoredGraphFixture::of(&st).await;
+            let first_bytes = first.publish(storage.as_ref(), true).await;
+            let first_head = GraphHead::from_bytes(&first_bytes).expect("a head");
+            assert!(first_head.steps.is_empty());
+            let first_router = first
+                .load(storage.as_ref(), &first_bytes, None)
+                .await
+                .expect("the base loads");
+            assert_eq!(first.picks(&first_router), built(&first));
+
+            stored_graph_commits(&st, STORED_GRAPH_FIRST_COMMITS, STORED_GRAPH_NEXT_COMMITS);
+            let second = StoredGraphFixture::of(&st).await;
+            let second_bytes = second.publish(storage.as_ref(), true).await;
+            let second_head = GraphHead::from_bytes(&second_bytes).expect("a head");
+            // A step on the first base, unless another test pushed this
+            // table's graph out of the build cache: then a new base.
+            assert!(second_head.steps.len() <= 1);
+            let second_router = second
+                .load(storage.as_ref(), &second_bytes, Some(&first_router))
+                .await
+                .expect("the second loads");
+            assert_eq!(second.picks(&second_router), built(&second));
+
+            // With the switch off the router is stored whole.
+            let whole = second.publish(storage.as_ref(), false).await;
+            assert!(GraphHead::from_bytes(&whole).is_none());
+            assert!(second.load(storage.as_ref(), &whole, None).await.is_some());
+        });
+    }
+
     /// A graph stored as a base plus a step loads as the writer's graph.
     #[test]
     fn a_stored_router_graph_loads_from_its_base_and_steps() {
         let dim = STORED_GRAPH_DIM;
-        let schema = schema_with_vector(dim);
         let dir = tempfile::TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(crate::storage::LocalFsStorageProvider::new(dir.path()).expect("storage"));
@@ -12599,20 +13018,7 @@ mod tests {
             options_one_superfile_per_commit(dim).with_storage(Arc::clone(&storage)),
         )
         .expect("create");
-        let commit = |from: u64, commits: u64| {
-            for c in from..from + commits {
-                let mut w = st.writer().expect("writer");
-                w.append(&build_vector_batch(
-                    c * STORED_GRAPH_ROWS_PER_COMMIT as u64,
-                    STORED_GRAPH_ROWS_PER_COMMIT,
-                    dim,
-                    schema.clone(),
-                ))
-                .expect("append");
-                w.commit().expect("commit");
-            }
-            st.drain_vectors_to_cells_sync().expect("drain");
-        };
+        let commit = |from: u64, commits: u64| stored_graph_commits(&st, from, commits);
 
         block_on_mt(async {
             let publish = |bytes: Vec<u8>| async {
@@ -12631,7 +13037,7 @@ mod tests {
                 first_keys.iter().copied().map(Some).collect();
             let first_scorer = first.scorer(&first_nodes);
             let first_graph = Hnsw::build_serial(&first_scorer, HnswParams::default());
-            let base = GraphBase::new(first_keys.clone(), first_graph.clone()).expect("base");
+            let base = GraphBase::new(first_nodes.clone(), first_graph.clone()).expect("base");
             let (base_hash, base_len) = publish(base.to_bytes()).await;
             let first_head = GraphHead::of_base(
                 GraphRole::Router,
@@ -12702,10 +13108,13 @@ mod tests {
                 .await
                 .expect("delete the base");
             let from_last = second
-                .load(storage.as_ref(), &head, first_router.stored.as_ref())
+                .load(storage.as_ref(), &head, Some(&first_router))
                 .await
                 .expect("the step loads");
             assert_eq!(second.picks(&from_last), expected);
+            for node in 0..second_nodes.len() as u32 {
+                assert_eq!(from_last.scorer.row(node), from_base.scorer.row(node));
+            }
             assert!(second.load(storage.as_ref(), &head, None).await.is_none());
 
             // The old single-section form.
@@ -15374,13 +15783,6 @@ mod tests {
                 vec!["0.9371", "0.9800"],
             ),
             (
-                IndexUnavailable::GatherEmpty {
-                    column: "emb".into(),
-                    pre_count: 7,
-                },
-                vec!["emb", "7"],
-            ),
-            (
                 IndexUnavailable::PlaneRowMismatch {
                     doc_ids: 9,
                     decoded: 8,
@@ -16041,11 +16443,7 @@ mod tests {
         let manifest = r.manifest();
         let mut checked_files = 0usize;
         for entry in manifest.superfiles.iter() {
-            let reader = manifest
-                .options
-                .store
-                .reader(&entry.uri)
-                .expect("writer-published reader");
+            let reader = manifest.options.committed_superfile_reader(entry);
             let vec_reader = reader.vec().expect("vector reader");
             let locals: Vec<u32> = (0..entry.n_docs as u32).collect();
             // Ground truth: the parquet `_id` column at those rows.

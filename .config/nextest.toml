@@ -11,3 +11,15 @@
 # still fails the run, so real regressions are unaffected.
 [profile.default]
 retries = 2
+
+# The tests that read the process's own resident memory set a process-wide
+# memory limit and grow by gigabytes on purpose. Run beside each other they
+# read each other's memory, so they take turns, and a retry would hide a
+# reading that only passes on a quieter machine.
+[test-groups]
+process-memory = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary(process_memory_limit) | binary(process_memory_pressure) | binary(memory_given_back_before_refusal) | binary(freed_memory_given_back_before_refusal) | binary(freed_memory_goes_back_at_once_near_the_limit)'
+test-group = 'process-memory'
+retries = 0

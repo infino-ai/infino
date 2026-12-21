@@ -15,6 +15,7 @@ use std::{
 
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::storage::StorageProvider;
+pub use crate::supertable::KeepBetweenQueries;
 use crate::supertable::{Consistency, reader_cache::ColdFetchMode as InternalColdFetchMode};
 
 /// How a disk-cache miss is serviced when reading cold superfiles from
@@ -89,6 +90,12 @@ pub struct ConnectOptions {
     /// which amortizes the per-query manifest-pointer re-check. Set
     /// [`Consistency::Strong`] for a pointer re-check on every query.
     pub(crate) read_consistency: Consistency,
+    /// What each table keeps between queries (see [`KeepBetweenQueries`]).
+    /// Default: [`KeepBetweenQueries::All`].
+    pub(crate) keep_between_queries: KeepBetweenQueries,
+    /// Load each table's manifest parts when a commit or read first needs
+    /// them, rather than all of them when the table opens. Default `false`.
+    pub(crate) lazy_manifest: bool,
     /// Probe the backend at `connect`. Default `false`; opt in for
     /// fail-fast on bad credentials.
     pub(crate) validate: bool,
@@ -102,6 +109,9 @@ pub struct ConnectOptions {
     /// the longest a hosted request can run (600 s). Ignored by local
     /// backends.
     pub(crate) request_timeout: Option<Duration>,
+    /// Allow a hosted connect target over plaintext `http://` to a remote
+    /// host. Default `false`: only loopback may use `http://`.
+    pub(crate) allow_http: bool,
     /// Test-only: wraps every storage provider the connection builds (the
     /// catalog root and each table's), so a test can slow or count reads.
     #[cfg(any(test, feature = "test-helpers"))]
@@ -219,6 +229,62 @@ impl ConnectOptions {
         self
     }
 
+    /// Choose what the connection's tables keep between queries (see
+    /// [`KeepBetweenQueries`]). Unset keeps everything a query read that may
+    /// serve a later one, within bounds ([`KeepBetweenQueries::All`]).
+    ///
+    /// [`KeepBetweenQueries::Metadata`] keeps only what describes the tables
+    /// and their files, so a query asked again reads the same data from
+    /// storage as it did the first time, without its footers and indexes.
+    /// That makes a query's reads and cost independent of the queries run
+    /// before it, at the price of reading its data again each time. It
+    /// applies once a query returns, after [`Connection::query_sql`] and after
+    /// each search, count and match on a table opened here. A disk cache keeps
+    /// data by design, so a connection with [`with_cache_dir`](Self::with_cache_dir)
+    /// set refuses it at connect. Ignored by hosted connections. Chainable.
+    ///
+    /// [`Connection::query_sql`]: crate::Connection::query_sql
+    pub fn with_keep_between_queries(mut self, keep: KeepBetweenQueries) -> Self {
+        self.keep_between_queries = keep;
+        self
+    }
+
+    /// Load each table's manifest parts on demand instead of all at open
+    /// (default `false`: every part is loaded at open and held for the life
+    /// of the handle). Suits a connection that mostly appends to large
+    /// tables.
+    ///
+    /// Commits read older parts only when they need them, and do not keep
+    /// them. An append reads none, unless it runs a term-index fold: that
+    /// reads, without keeping them, the parts that list the superfiles it
+    /// merges. A delete or update finds its rows with a read of its
+    /// predicate, which keeps the parts that read touches as any read does,
+    /// then reads the parts whose id ranges may hold those rows. An update
+    /// also reads the parts written since it was called, to find an earlier
+    /// publish of itself. The handle keeps the superfiles its own commits
+    /// list, so a long-lived writer grows with what it writes. A commit to a
+    /// table with a vector index also loads and keeps every part, so a
+    /// writer to such a table holds its whole manifest.
+    ///
+    /// A read (a search, a scan, a count) fetches each part it first touches
+    /// and keeps it for the life of the handle, so a connection that both
+    /// writes and reads a whole large table ends up holding its whole
+    /// manifest. `gc` reads every part without keeping it.
+    ///
+    /// Maintenance that plans from every superfile the table lists is
+    /// refused: `optimize` with the compact step on, or with the adjacency
+    /// step on and an adjacency spec, and `reindex`, `reindex_plan` and
+    /// `index_staleness`. Run those from a default connection, or turn the
+    /// refused `optimize` steps off
+    /// ([`OptimizeOptions::with_steps`](crate::OptimizeOptions::with_steps)).
+    /// The steps left (the vector drain and the term-index refresh) load
+    /// every part and keep it, so one `optimize` leaves the handle holding
+    /// its whole manifest. Chainable.
+    pub fn with_lazy_manifest(mut self, lazy: bool) -> Self {
+        self.lazy_manifest = lazy;
+        self
+    }
+
     /// Probe the object store at `connect` (default `false`). `true`
     /// fails fast on bad credentials instead of on first use.
     pub fn with_validate(mut self, validate: bool) -> Self {
@@ -248,6 +314,18 @@ impl ConnectOptions {
     /// deadline is rejected at connect.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = Some(timeout);
+        self
+    }
+
+    /// Allow a hosted connect target over plaintext `http://` to any host,
+    /// such as `http://search.internal:8080/<db>` on a private network.
+    /// Default `false`: `http://` is only accepted for loopback (`localhost`,
+    /// `127.x`, `[::1]`), and a remote host must use `https://`. When set,
+    /// the API key and data are sent unencrypted, so only use it on a network
+    /// you trust.
+    /// Ignored by `https://` and local backends. Chainable.
+    pub fn with_allow_http(mut self, allow: bool) -> Self {
+        self.allow_http = allow;
         self
     }
 
@@ -308,5 +386,21 @@ mod tests {
         let o = ConnectOptions::new().with_request_timeout(Duration::from_secs(30));
         assert_eq!(o.request_timeout(), Some(Duration::from_secs(30)));
         assert_eq!(ConnectOptions::new().request_timeout(), None);
+    }
+
+    #[test]
+    fn with_keep_between_queries_round_trips() {
+        assert_eq!(
+            ConnectOptions::new().keep_between_queries,
+            KeepBetweenQueries::All
+        );
+        let o = ConnectOptions::new().with_keep_between_queries(KeepBetweenQueries::Metadata);
+        assert_eq!(o.keep_between_queries, KeepBetweenQueries::Metadata);
+    }
+
+    #[test]
+    fn with_allow_http_round_trips() {
+        assert!(ConnectOptions::new().with_allow_http(true).allow_http);
+        assert!(!ConnectOptions::new().allow_http);
     }
 }

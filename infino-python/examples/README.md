@@ -12,6 +12,7 @@ and runs **locally and key-free**.
 
 | Folder | What it covers |
 | ------ | -------------- |
+| [`ten_lines/`](ten_lines/search-in-10-lines.md) | Search in 10 lines: a movie search with keyword, meaning, hybrid and SQL over one table, then the same table read as Parquet by DuckDB; runs in Colab |
 | [`rag/`](rag/) | Retrieval-Augmented Generation — chunk, embed, retrieve (vector / hybrid / filtered / conversational) and ground an answer |
 | [`code_search/`](code_search/) | Code search — exact symbol lookup, natural-language (vector), keyword (BM25), and hybrid search over one table |
 | [`analytics/`](analytics/) | SQL analytics + full-text — `GROUP BY` time-series, top-N, and leaderboards alongside BM25 search, no vector index |

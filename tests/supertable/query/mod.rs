@@ -4,6 +4,7 @@
 pub mod brute_force_oracle;
 mod count_from_term_index;
 mod covered_agg;
+mod describe_types;
 pub mod fanout_concurrency;
 pub mod fanout_floor;
 pub mod hierarchical;
@@ -20,6 +21,7 @@ mod query_surface;
 mod ranking_under_mutation;
 mod score_tolerance;
 pub mod skip_pruning;
+mod statement_columns;
 mod stats_fold;
 mod stats_with_deletes;
 mod stored_fields;

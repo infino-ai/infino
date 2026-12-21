@@ -21,6 +21,7 @@ use wide::i32x8;
 use super::{
     bounds::BoundDecoder,
     core::{TermIdf, read_u32_le, read_u64_le, short_body_malformed},
+    count_work,
     metadata::ColumnMeta,
 };
 #[cfg(target_arch = "x86_64")]
@@ -108,8 +109,7 @@ impl TermMeta {
         }
         // The coarse block-max table: `ceil(num_blocks / span)` slots at
         // the tail of the term region, so the blocks end where it begins.
-        let coarse_size =
-            meta.num_blocks.div_ceil(format::fts::COARSE_BLOCK_MAX_SPAN) * coarse_slot::BYTES;
+        let coarse_size = Self::coarse_len(meta.num_blocks);
         if coarse_size > postings_length {
             return Err(FtsError::Read(ReadError::Malformed(
                 "coarse block-max table larger than the term region".into(),
@@ -211,6 +211,26 @@ impl TermMeta {
             false => TERM_META_SIZE,
         };
         term_meta_size + num_blocks * skip_entry::bytes(positional)
+    }
+
+    /// Bytes a long term's coarse block-max table takes at its tail, for
+    /// `num_blocks` blocks.
+    pub(super) fn coarse_len(num_blocks: usize) -> usize {
+        num_blocks.div_ceil(format::fts::COARSE_BLOCK_MAX_SPAN) * coarse_slot::BYTES
+    }
+
+    /// Each block's term-relative start, and where the last one ends: the
+    /// blocks follow the skip table back to back. `head` holds the header
+    /// and skip table.
+    pub(super) fn block_offsets(&self, head: &[u8], positional: bool) -> Vec<usize> {
+        let mut offsets = Vec::with_capacity(self.num_blocks + 1);
+        let mut at = Self::head_len(self.num_blocks, positional);
+        for i in 0..self.num_blocks {
+            offsets.push(at);
+            at += self.block_len(head, i);
+        }
+        offsets.push(at);
+        offsets
     }
 
     /// The metadata a short-form term implies: it has no header to
@@ -572,6 +592,19 @@ pub(crate) struct TermCursor {
     eager_blocks: u8,
     /// The batch probes' buffers, reused across blocks.
     scratch: ProbeScratch,
+    /// Set when only some of the term's blocks were read: `blocks` then
+    /// lists those alone, so no walk can reach a block that was not.
+    partial: Option<Arc<PartialBlocks>>,
+}
+
+/// What a cursor over some of a term's blocks needs that its block table,
+/// which leaves the others out, cannot give.
+pub(super) struct PartialBlocks {
+    /// The last doc of the block before each listed one in the whole term,
+    /// `None` for its first block: a packed block's ids count from it.
+    prev_last: Vec<Option<u32>>,
+    /// Bytes of the term read from storage.
+    read: u64,
 }
 
 /// `decoded_block`, `tf_decoded_block` and a prefix table's block when no
@@ -746,6 +779,39 @@ impl TermCursor {
         purpose: CursorUse,
         cached: Option<(&BlockTableCache, u64)>,
     ) -> Result<Self, FtsError> {
+        Self::build(term_bytes, col, idf, weight, purpose, cached, None)
+    }
+
+    /// A ranked cursor over the blocks `held` (ascending) of a long-form
+    /// term, the only ones in `term_bytes`, which is as long as the term and
+    /// holds its header and skip table; `read` of its bytes came from
+    /// storage. It walks those blocks' postings as if they were the term's
+    /// all, so it never touches another; its term bound and `df` stay the
+    /// whole term's, which the kernels order and route terms by. Only a walk
+    /// whose floor leaves out every document of another block may use it.
+    pub(super) fn over_blocks(
+        term_bytes: Bytes,
+        held: &[usize],
+        read: u64,
+        col: &ColumnMeta,
+        idf: TermIdf,
+        weight: u32,
+        cached: Option<(&BlockTableCache, u64)>,
+    ) -> Result<Self, FtsError> {
+        let held = Some((held, read));
+        Self::build(term_bytes, col, idf, weight, CursorUse::Score, cached, held)
+    }
+
+    /// [`Self::new`], over only the blocks `held` names when given.
+    fn build(
+        term_bytes: Bytes,
+        col: &ColumnMeta,
+        idf: TermIdf,
+        weight: u32,
+        purpose: CursorUse,
+        cached: Option<(&BlockTableCache, u64)>,
+        held: Option<(&[usize], u64)>,
+    ) -> Result<Self, FtsError> {
         let postings: &[u8] = term_bytes.as_ref();
         let metadata_offset = 0usize;
 
@@ -824,7 +890,11 @@ impl TermCursor {
             dense_streak: 0,
             eager_blocks: 0,
             scratch: ProbeScratch::default(),
+            partial: None,
         };
+        if let Some((held, read)) = held {
+            cursor.keep_blocks(held, read)?;
+        }
         if !cursor.blocks.is_empty() {
             cursor.decode_current_block();
         }
@@ -919,6 +989,7 @@ impl TermCursor {
             dense_streak: 0,
             eager_blocks: 0,
             scratch: ProbeScratch::default(),
+            partial: None,
         })
     }
 
@@ -994,7 +1065,34 @@ impl TermCursor {
             dense_streak: 0,
             eager_blocks: 0,
             scratch: ProbeScratch::default(),
+            partial: None,
         })
+    }
+
+    /// Keep only the blocks `held` (ascending) of the whole table, `read`
+    /// bytes of the term having come from storage.
+    fn keep_blocks(&mut self, held: &[usize], read: u64) -> Result<(), FtsError> {
+        let n = self.blocks.len();
+        if !held.is_sorted_by(|a, b| a < b) || held.last().is_some_and(|&last| last >= n) {
+            return Err(FtsError::Read(ReadError::Malformed(
+                "blocks read out of order or past the term".into(),
+            )));
+        }
+        let prev_last = held
+            .iter()
+            .map(|&i| i.checked_sub(1).map(|p| self.blocks[p].last_doc_id))
+            .collect();
+        self.blocks = held.iter().map(|&i| self.blocks[i]).collect();
+        self.partial = Some(Arc::new(PartialBlocks { prev_last, read }));
+        Ok(())
+    }
+
+    /// Bytes of the term this cursor's build read from storage: the whole
+    /// buffer, unless only some blocks were read.
+    pub(super) fn fetched_bytes(&self) -> u64 {
+        self.partial
+            .as_ref()
+            .map_or(self.bytes.len() as u64, |partial| partial.read)
     }
 
     /// Block `b`'s parsed header. A packed or patched block derives its
@@ -1003,9 +1101,9 @@ impl TermCursor {
     #[inline]
     pub(super) fn block_header(&self, b: usize) -> BlockHeader {
         let block = self.blocks[b];
-        let prev = match b {
-            0 => None,
-            _ => Some(self.blocks[b - 1].last_doc_id),
+        let prev = match &self.partial {
+            Some(partial) => partial.prev_last[b],
+            None => b.checked_sub(1).map(|p| self.blocks[p].last_doc_id),
         };
         BlockHeader::parse(
             &self.bytes[block.block_byte_offset..block.block_byte_end],
@@ -1060,6 +1158,7 @@ impl TermCursor {
     #[inline(never)]
     pub(super) fn decode_current_block(&mut self) {
         debug_assert!(!self.predecoded, "a pre-decoded cursor has no block bytes");
+        count_work!(CursorBlockDecodes, 1);
         self.lazy_bit = NOT_LAZY;
         let block = self.blocks[self.current_block];
         // Borrow in place rather than clone an owned `Bytes` (disjoint from the
@@ -1106,7 +1205,8 @@ impl TermCursor {
     /// ascending on the AND-count leapfrog) and, on a **bitset block**,
     /// answers with a single bit-test — no decode. A PACKED block is
     /// decoded once (cached via `decoded_block`) and binary-searched. Used
-    /// only by the count leapfrog; it moves `current_block`, so a cursor
+    /// by the count leapfrog and to leave out a term's docs from a split
+    /// query's single-term part; it moves `current_block`, so a cursor
     /// probed with `contains` must not also be iterated.
     pub(super) fn contains(&mut self, doc: u32) -> bool {
         if !self.advance_current_block_to(doc) {
@@ -1190,14 +1290,18 @@ impl TermCursor {
         }
         while r < n {
             let doc = docs[r];
+            #[cfg(any(test, feature = "work-counts"))]
+            let (from_block, kept_before) = (self.current_block, w);
             if !self.advance_current_block_to(doc) {
                 break;
             }
+            count_work!(RetainSkipSteps, self.current_block - from_block);
             let b = self.current_block as u32;
             let block = self.blocks[self.current_block];
             let block_last = block.last_doc_id;
             let hdr = self.current_header();
             if is_dense_encoding(hdr.encoding) {
+                count_work!(RetainBlocksDense, 1);
                 let raw = &self.bytes[block.block_byte_offset..block.block_byte_end];
                 while r < n && docs[r] <= block_last {
                     let d = docs[r];
@@ -1211,6 +1315,7 @@ impl TermCursor {
                 }
             } else {
                 if self.decoded_block != self.current_block {
+                    count_work!(RetainBlocksDecoded, 1);
                     self.decode_current_block();
                 }
                 let ids = &self.block_doc_ids[..self.block_n];
@@ -1250,6 +1355,7 @@ impl TermCursor {
                 }
                 self.pos = p.min(ids.len().saturating_sub(1));
             }
+            count_work!(RetainBlocksNoSurvivor, w == kept_before);
         }
         docs.truncate(w);
     }

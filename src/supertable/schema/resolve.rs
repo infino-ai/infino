@@ -25,8 +25,14 @@ use super::{
     error::SchemaError, index_from_json, user_metadata,
 };
 use crate::{
-    superfile::fts::{analysis::Analyzer, tokenize::KEYWORD_TERM_MAX_BYTES},
-    utils::nulls::SharedNulls,
+    superfile::{
+        builder::FLAGS_COLUMN,
+        fts::{
+            analysis::Analyzer,
+            tokenize::{KEYWORD_TERM_MAX_BYTES, PATTERN_TERM_MAX_BYTES, longest_pattern_run},
+        },
+    },
+    utils::{names::positions_by_name, nulls::SharedNulls},
 };
 
 /// A column a batch adds to the table.
@@ -92,9 +98,15 @@ pub fn resolve_batch(
     id_column: &str,
 ) -> Result<ResolvedBatch, SchemaError> {
     let input = batch.schema();
-    if input.fields().iter().any(|f| f.name() == id_column) {
+    // The id column and the flag index's column are the engine's own; a
+    // document's `{"inf": {"flags": ...}}` flattens to the second.
+    if let Some(f) = input
+        .fields()
+        .iter()
+        .find(|f| f.name() == id_column || f.name() == FLAGS_COLUMN)
+    {
         return Err(SchemaError::NameTaken {
-            name: id_column.to_owned(),
+            name: f.name().clone(),
         });
     }
     // A nullable column the batch lacks is filled with the one null array
@@ -102,9 +114,13 @@ pub fn resolve_batch(
     let mut nulls = SharedNulls::new(batch.num_rows());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
     let mut fields: Vec<Field> = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        match input.index_of(&field.name) {
-            Ok(i) => {
+    let positions = positions_by_name(
+        schema.fields().iter().map(|f| f.name.as_str()),
+        input.fields().iter().map(|f| f.name().as_str()),
+    );
+    for (field, at) in schema.fields().iter().zip(positions.iter()) {
+        match at {
+            Some(i) => {
                 let array = batch.column(i);
                 if array.data_type() != &field.data_type {
                     return Err(SchemaError::TypeMismatch {
@@ -119,13 +135,13 @@ pub fn resolve_batch(
                     });
                 }
                 check_identity(input.field(i), field.metadata.get(IDENTITY_META_KEY))?;
-                check_keyword_lengths(&field.name, field.index.as_ref(), array)?;
+                check_term_lengths(&field.name, field.index.as_ref(), array)?;
                 columns.push(Arc::clone(array));
             }
-            Err(_) if field.nullable => {
+            None if field.nullable => {
                 columns.push(nulls.of(&field.data_type));
             }
-            Err(_) => {
+            None => {
                 return Err(SchemaError::MissingColumn {
                     column: field.name.clone(),
                 });
@@ -143,7 +159,7 @@ pub fn resolve_batch(
             continue;
         }
         let index = requested_index(field)?;
-        check_keyword_lengths(field.name(), index.as_ref(), batch.column(i))?;
+        check_term_lengths(field.name(), index.as_ref(), batch.column(i))?;
         added.push(AddColumn {
             name: field.name().clone(),
             data_type: field.data_type().clone(),
@@ -169,43 +185,54 @@ pub fn resolve_batch(
     Ok(ResolvedBatch { batch, added })
 }
 
-/// Refuses a `keyword` column value longer than [`KEYWORD_TERM_MAX_BYTES`],
-/// before any of the batch is written. Other columns and nulls pass.
-fn check_keyword_lengths(
+/// Refuses, before any of the batch is written, a term longer than its
+/// column's analyzer takes: a `keyword` value longer than
+/// [`KEYWORD_TERM_MAX_BYTES`], or a `pattern` value holding a run of word
+/// characters longer than [`PATTERN_TERM_MAX_BYTES`]. Other columns and
+/// nulls pass: `standard` and `split_by_non_alpha` cut a long run into
+/// pieces of 255 characters instead.
+fn check_term_lengths(
     column: &str,
     index: Option<&ColumnIndex>,
     array: &ArrayRef,
 ) -> Result<(), SchemaError> {
-    if !matches!(
-        index,
-        Some(ColumnIndex::Fts {
-            analyzer: Analyzer::Keyword,
-            ..
-        })
-    ) {
+    let Some(ColumnIndex::Fts { analyzer, .. }) = index else {
         return Ok(());
-    }
+    };
+    let (term_len, max): (fn(&str) -> usize, usize) = match analyzer {
+        Analyzer::Keyword => (str::len, KEYWORD_TERM_MAX_BYTES),
+        Analyzer::Pattern => (longest_pattern_run, PATTERN_TERM_MAX_BYTES),
+        // Both cut a long run into pieces instead of refusing it.
+        Analyzer::Standard | Analyzer::SplitByNonAlpha => return Ok(()),
+    };
     let longest = match array.data_type() {
         DataType::Utf8 => array
             .as_string::<i32>()
             .iter()
             .flatten()
-            .map(str::len)
+            .map(term_len)
             .max(),
         DataType::LargeUtf8 => array
             .as_string::<i64>()
             .iter()
             .flatten()
-            .map(str::len)
+            .map(term_len)
             .max(),
-        DataType::Utf8View => array.as_string_view().iter().flatten().map(str::len).max(),
+        DataType::Utf8View => array.as_string_view().iter().flatten().map(term_len).max(),
         _ => None,
     };
     match longest {
-        Some(len) if len > KEYWORD_TERM_MAX_BYTES => Err(SchemaError::KeywordTooLong {
-            column: column.to_owned(),
-            len,
-            max: KEYWORD_TERM_MAX_BYTES,
+        Some(len) if len > max => Err(match analyzer {
+            Analyzer::Pattern => SchemaError::PatternTermTooLong {
+                column: column.to_owned(),
+                len,
+                max,
+            },
+            _ => SchemaError::KeywordTooLong {
+                column: column.to_owned(),
+                len,
+                max,
+            },
         }),
         _ => Ok(()),
     }
@@ -220,6 +247,8 @@ fn check_keyword_lengths(
 /// adds may now exist (same type and identity: it is stored; another type,
 /// or an identity other than the one it was added with: refused), and two
 /// batches may add the same column (same type and identity, or refused).
+/// Either way a term too long for the index the column now has is refused
+/// (see [`check_term_lengths`]).
 /// The id column is the batch's first column and is not a table field.
 pub fn union_schema<'a>(
     current: &TableSchema,
@@ -229,32 +258,45 @@ pub fn union_schema<'a>(
     let mut added: Vec<AddColumn> = Vec::new();
     let mut added_at: HashMap<String, usize> = HashMap::new();
     for batch in batches {
-        for field in batch.schema().fields() {
+        for (i, field) in batch.schema().fields().iter().enumerate() {
             if field.name() == id_column {
                 continue;
             }
             // The table's own lookup by name, which is a hash; `added`
             // carries the columns this commit is adding, which no schema
-            // knows about yet. Either way the column's type and the
-            // identity it was added with.
+            // knows about yet. Either way the column's type, the identity
+            // it was added with, and its index.
             let held = match current.field_named(field.name()) {
-                Some(f) => Some((&f.data_type, f.metadata.get(IDENTITY_META_KEY))),
-                None => added_at.get(field.name().as_str()).map(|&i| {
+                Some(f) => Some((
+                    &f.data_type,
+                    f.metadata.get(IDENTITY_META_KEY),
+                    f.index.as_ref(),
+                )),
+                None => added_at.get(field.name().as_str()).map(|&at| {
                     (
-                        &added[i].data_type,
-                        added[i].metadata.get(IDENTITY_META_KEY),
+                        &added[at].data_type,
+                        added[at].metadata.get(IDENTITY_META_KEY),
+                        added[at].index.as_ref(),
                     )
                 }),
             };
             match held {
-                Some((frozen, _)) if frozen != field.data_type() => {
+                Some((frozen, _, _)) if frozen != field.data_type() => {
                     return Err(SchemaError::TypeMismatch {
                         column: field.name().clone(),
                         frozen: frozen.clone(),
                         offered: field.data_type().clone(),
                     });
                 }
-                Some((_, identity)) => check_identity(field, identity)?,
+                // The batch's terms were checked against the index its
+                // column had when it was resolved; the column may have
+                // been indexed since, by a peer or by an earlier batch of
+                // this commit, so they are checked against the index this
+                // commit stores them under.
+                Some((_, identity, index)) => {
+                    check_identity(field, identity)?;
+                    check_term_lengths(field.name(), index, batch.column(i))?;
+                }
                 None => {
                     added_at.insert(field.name().clone(), added.len());
                     added.push(AddColumn {
@@ -306,10 +348,15 @@ pub fn try_conform(batch: &RecordBatch, target: &Arc<Schema>) -> Result<RecordBa
     // be filled with an array of its rows for each of the rest.
     let mut nulls = SharedNulls::new(batch.num_rows());
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
-    for field in target.fields() {
-        let array = match batch.schema().index_of(field.name()) {
-            Ok(i) => Arc::clone(batch.column(i)),
-            Err(_) => nulls.of(field.data_type()),
+    let input = batch.schema();
+    let positions = positions_by_name(
+        target.fields().iter().map(|f| f.name().as_str()),
+        input.fields().iter().map(|f| f.name().as_str()),
+    );
+    for (field, at) in target.fields().iter().zip(positions.iter()) {
+        let array = match at {
+            Some(i) => Arc::clone(batch.column(i)),
+            None => nulls.of(field.data_type()),
         };
         if !field.is_nullable() && array.null_count() > 0 {
             return Err(SchemaError::NullInNonNullable {
@@ -337,12 +384,14 @@ pub fn conform(batch: &RecordBatch, target: &Arc<Schema>) -> RecordBatch {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Array, Decimal128Array, Int64Array, LargeStringArray};
+    use arrow_array::{Array, Decimal128Array, Int64Array, LargeStringArray, StructArray};
+    use arrow_schema::Fields;
 
     use super::{
-        super::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
+        super::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId, index_to_json},
         *,
     };
+    use crate::superfile::builder::FtsConfig;
 
     fn table() -> TableSchema {
         TableSchema::from_user_schema(&Schema::new(vec![
@@ -406,6 +455,24 @@ mod tests {
         assert_eq!(shaped.schema().fields(), target.fields());
     }
 
+    /// A batch whose columns are in another order than the table's, and
+    /// that lacks one, is shaped by name: each column from where the batch
+    /// holds it, the missing one null.
+    #[test]
+    fn conforming_takes_each_column_by_name_whatever_its_place() {
+        let target = table().scalar_schema("_id");
+        let reordered = batch(vec![("title", titles()), ("_id", ids())]);
+        let shaped = try_conform(&reordered, &target).expect("conform");
+        assert_eq!(shaped.schema().fields(), target.fields());
+        for field in target.fields() {
+            let column = shaped.column_by_name(field.name()).expect("column");
+            match reordered.column_by_name(field.name()) {
+                Some(offered) => assert_eq!(column.as_ref(), offered.as_ref(), "{}", field.name()),
+                None => assert_eq!(column.null_count(), column.len(), "{}", field.name()),
+            }
+        }
+    }
+
     /// Nullable columns a table of [`WIDE_COLUMNS`] has beside `title`.
     const WIDE_COLUMNS: usize = 200;
 
@@ -446,6 +513,43 @@ mod tests {
         let shaped = try_conform(&with_id, &target).expect("conform");
         assert_eq!(shaped.schema().fields(), target.fields());
         filled_with_shared_nulls(&shaped);
+    }
+
+    /// A batch carrying the table's columns in another order, a struct among them and one
+    /// missing, conforms to the table's order with its own arrays and the missing one null.
+    #[test]
+    fn a_reordered_batch_conforms_to_table_order_with_its_own_arrays() {
+        let inner = Fields::from(vec![Field::new("a", DataType::Int64, true)]);
+        let t = TableSchema::from_user_schema(&Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("score", DataType::Int64, true),
+            Field::new("nested", DataType::Struct(inner.clone()), true),
+            Field::new("gone", DataType::Int64, true),
+        ]));
+        let target = t.scalar_schema("_id");
+        let nested: ArrayRef = Arc::new(StructArray::new(
+            inner,
+            vec![ints(vec![Some(3), None])],
+            None,
+        ));
+        let (title, score) = (titles(), ints(vec![Some(1), Some(2)]));
+        let b = batch(vec![
+            ("nested", Arc::clone(&nested)),
+            ("score", Arc::clone(&score)),
+            ("title", Arc::clone(&title)),
+            ("_id", ids()),
+        ]);
+        let shaped = try_conform(&b, &target).expect("conform");
+        assert_eq!(shaped.schema().fields(), target.fields());
+        let at = |name: &str| shaped.column(target.index_of(name).expect("column"));
+        assert!(Arc::ptr_eq(at("title"), &title));
+        assert!(Arc::ptr_eq(at("score"), &score));
+        assert!(Arc::ptr_eq(at("nested"), &nested));
+        assert_eq!(at("gone").null_count(), 2);
+        let resolved =
+            resolve_batch(&b.project(&[0, 1, 2]).expect("no id"), &t, "_id").expect("resolve");
+        assert!(Arc::ptr_eq(resolved.batch.column(2), &nested));
+        assert_eq!(resolved.batch.column(3).null_count(), 2);
     }
 
     #[test]
@@ -692,5 +796,77 @@ mod tests {
             Err(SchemaError::IdentityMismatch { column, held, offered })
                 if column == "tag" && held == "a.tag" && offered == "b.tag"
         ));
+    }
+
+    /// A run of word characters as long as a `pattern` column takes.
+    fn pattern_run(len: usize) -> ArrayRef {
+        Arc::new(LargeStringArray::from(vec![
+            format!("www.{}.com", "a".repeat(len)),
+            "short".to_string(),
+        ]))
+    }
+
+    /// A batch resolved before its column was indexed `pattern` is checked
+    /// against that index when it commits: by a peer's schema, or by an
+    /// earlier batch of the same commit that adds the column indexed. A run
+    /// at the cap, and the same run in a column the commit leaves unindexed,
+    /// are stored.
+    #[test]
+    fn a_term_too_long_for_the_index_a_column_gained_since_resolve_is_refused() {
+        let user = Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("kw", DataType::LargeUtf8, true),
+        ]);
+        let indexed = TableSchema::from_options(
+            &user,
+            &[FtsConfig::new("kw").analyzer(Analyzer::Pattern)],
+            &[],
+        );
+        let bare = table();
+        let past = batch(vec![
+            ("title", titles()),
+            ("kw", pattern_run(PATTERN_TERM_MAX_BYTES + 1)),
+        ]);
+        let at_cap = batch(vec![
+            ("title", titles()),
+            ("kw", pattern_run(PATTERN_TERM_MAX_BYTES)),
+        ]);
+        let resolved = resolve_batch(&past, &bare, "_id").expect("unindexed when resolved");
+        assert!(matches!(
+            union_schema(&indexed, [&resolved.batch], "_id"),
+            Err(SchemaError::PatternTermTooLong { column, len, max })
+                if column == "kw" && len == PATTERN_TERM_MAX_BYTES + 1
+                    && max == PATTERN_TERM_MAX_BYTES
+        ));
+        assert!(
+            union_schema(&indexed, [&at_cap], "_id")
+                .expect("a run at the cap")
+                .is_none()
+        );
+        assert!(
+            union_schema(&bare, [&past], "_id")
+                .expect("an unindexed column")
+                .is_some()
+        );
+
+        let index = indexed
+            .field_named("kw")
+            .and_then(|f| f.index.as_ref())
+            .expect("kw is indexed");
+        let first = batch_of(vec![
+            (Field::new("title", DataType::LargeUtf8, true), titles()),
+            (
+                Field::new("kw", DataType::LargeUtf8, true).with_metadata(HashMap::from([(
+                    INDEX_META_KEY.to_string(),
+                    index_to_json(index).to_string(),
+                )])),
+                pattern_run(1),
+            ),
+        ]);
+        assert!(matches!(
+            union_schema(&bare, [&first, &past], "_id"),
+            Err(SchemaError::PatternTermTooLong { column, .. }) if column == "kw"
+        ));
+        assert!(union_schema(&bare, [&first, &at_cap], "_id").is_ok());
     }
 }

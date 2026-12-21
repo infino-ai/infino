@@ -52,7 +52,7 @@ use infino::{
         Supertable,
         manifest::disk_cache::MetadataDiskCache,
         query::VectorSearchOptions,
-        storage::{AzureStorageProvider, ObjectMeta, StorageError, StorageProvider},
+        storage::{AzureStorageProvider, ContentPut, ObjectMeta, StorageError, StorageProvider},
     },
     test_helpers::{build_title_batch, default_disk_cache, default_supertable_options},
 };
@@ -650,6 +650,16 @@ impl StorageProvider for CountingStorage {
         bytes: bytes::Bytes,
     ) -> Result<Option<String>, StorageError> {
         self.inner.put_atomic(uri, bytes).await
+    }
+
+    // Forwarded so the smoke runs Azure's own content-addressed write, not
+    // the trait default through `put_atomic`.
+    async fn put_content(
+        &self,
+        uri: &str,
+        bytes: bytes::Bytes,
+    ) -> Result<ContentPut, StorageError> {
+        self.inner.put_content(uri, bytes).await
     }
 
     async fn put_overwrite(&self, uri: &str, bytes: bytes::Bytes) -> Result<(), StorageError> {

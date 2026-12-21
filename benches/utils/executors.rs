@@ -60,6 +60,14 @@ fn warm_time_cell(ns: f64) -> Cell {
     }
 }
 
+/// Nanoseconds in a second.
+const NANOS_PER_SEC: f64 = 1e9;
+
+/// The warm p50, p90 and p99 cells of `stats`.
+pub fn warm_percentile_cells(stats: &Stats) -> [Cell; 3] {
+    [stats.p50, stats.p90, stats.p99].map(|d| warm_time_cell(d.as_secs_f64() * NANOS_PER_SEC))
+}
+
 /// p50 of a sample set (lower-median; matches the historical bench
 /// definition shared by every runner).
 pub fn p50(samples: &mut [Duration]) -> Duration {
@@ -300,7 +308,6 @@ pub mod fts {
         harness::{BoolMode, FtsQuery},
         markdown::{fmt_count, fmt_time},
         report::{Better, Block, Cell, Report, Section, metric, text},
-        rss::{PeakSampler, RssStats},
     };
 
     /// Nanoseconds per second, for time-cell formatting.
@@ -875,13 +882,12 @@ pub mod fts {
         /// receives, priced for egress.
         pub fetched_payload_rows: u64,
         pub fetched_payload_bytes: u64,
-        pub rss: RssStats,
     }
 
     /// Untimed iterations before sampling, to reach steady state.
     const WARMUP_ITERS: usize = 5;
 
-    /// One warm measurement of a query: query-phase `Stats` + fetch + RSS.
+    /// One warm measurement of a query: query-phase `Stats` + fetch.
     fn measure_warm_once<R: FtsRead>(
         reader: &R,
         q: &FtsQuery,
@@ -894,7 +900,6 @@ pub mod fts {
         for _ in 0..WARMUP_ITERS {
             std::hint::black_box(reader.bm25_rows(column, &query, k, mode));
         }
-        let sampler = PeakSampler::start_default();
         let (mut samples, cpu_s) =
             sample_batched_cpu(iters, || reader.bm25_rows(column, &query, k, mode));
         for _ in 0..WARMUP_ITERS {
@@ -909,7 +914,6 @@ pub mod fts {
             (search_payload_rows, search_payload_bytes),
             (fetched_payload_rows, fetched_payload_bytes),
         ) = reader.bm25_payloads(column, &query, k, mode);
-        let rss = sampler.stop_stats();
         FtsQueryStat {
             name: q.name,
             warm: summarize(&mut samples),
@@ -920,7 +924,6 @@ pub mod fts {
             search_payload_bytes,
             fetched_payload_rows,
             fetched_payload_bytes,
-            rss,
         }
     }
 
@@ -2598,7 +2601,6 @@ pub mod sql {
         harness::{InfinoSqlEngine, InfinoSqlIndex, SqlEngine, SqlQuery},
         markdown::{fmt_count, fmt_time},
         report::{Better, Block, Cell, Report, Section, metric, text},
-        rss::{PeakSampler, RssStats},
     };
 
     /// Timed query repetitions per query (after one warmup).
@@ -3135,11 +3137,10 @@ pub mod sql {
         /// count is `rows`). Cache-independent, so it is the egress payload
         /// for the cold path too.
         pub payload_bytes: u64,
-        pub rss: RssStats,
     }
 
     /// Untimed iterations before sampling, to reach steady state.
-    const WARMUP_ITERS: usize = 5;
+    pub const WARMUP_ITERS: usize = 5;
 
     /// The full set of measured warm SQL query shapes. Infino-only: the
     /// DataFusion-only control arms (plain scan, full-scan aggregates) were
@@ -3163,9 +3164,7 @@ pub mod sql {
         // Warmup opened this query's working set; settle its background
         // fills so the timed iterations measure steady state.
         reader.settle_warm();
-        let sampler = PeakSampler::start_default();
         let (mut samples, cpu_s) = sample_batched_cpu(iters, || reader.query_rows(sql));
-        let rss = sampler.stop_stats();
         // Result payload from the ENGINE's ledger (one extra untimed call).
         let (_, payload_bytes) = reader.query_payload(sql);
         SqlQueryStat {
@@ -3174,7 +3173,6 @@ pub mod sql {
             rows: warm_rows,
             cpu_s,
             payload_bytes,
-            rss,
         }
     }
 

@@ -89,8 +89,8 @@ fn concurrent_ingest_and_query_stay_within_one_connection_budget() {
     // One batch, shared read-only across every thread (RecordBatch is Sync).
     let batch = big_title_batch();
 
-    // Each thread owns one table (distinct handles, so the per-handle
-    // single-writer slot never collides) and interleaves gated appends with
+    // Each thread owns one table (distinct handles, so no two threads
+    // write the same table) and interleaves gated appends with
     // reads while its siblings do the same against the one shared budget. A
     // refused op returns OverBudget and the thread carries on; any other error
     // is a real failure.

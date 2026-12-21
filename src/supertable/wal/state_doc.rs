@@ -30,10 +30,22 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::supertable::idempotency::{IdempotencyToken, OwnedToken};
+
 /// Schema version for the state-document JSON shape. Bumped
-/// when a field is added or semantics changes. Old readers
-/// reject anything > the version they were built against.
-pub const SCHEMA_VERSION: u32 = 1;
+/// when a field is added or semantics changes. A reader refuses a
+/// doc of a version past the one it was built against (see
+/// `WalStore::read`), so it never drives a WAL whose meaning it
+/// does not know.
+///
+/// Version 2 adds [`WalStateDoc::idempotency_token`], which recovery
+/// must honor: a WAL whose token the table already records from
+/// another attempt, or whose fence a later writer passed, is
+/// dropped, not replayed. Engines before version 2 did not check the
+/// version at all, so they read a version 2 doc and replay it without
+/// its token; the list format keeps them off a table holding fences
+/// (see `manifest::list::FORMAT_VERSION_FENCES`).
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Byte width of a 128-bit identifier (`i128`), big-endian on the
 /// wire.
@@ -410,6 +422,63 @@ pub struct WalStateDoc {
     /// state doc — every flip is durable before the next
     /// target's work starts.
     pub tombstone_progress: Vec<TombstoneEntry>,
+
+    /// The idempotency token the mutation was called with, if any. Its
+    /// commits carry it, and recovery checks it before replaying: a WAL
+    /// whose fence epoch the table has passed belongs to a writer that was
+    /// replaced, and is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_token: Option<WalToken>,
+}
+
+/// An idempotency token as a WAL state doc keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WalToken {
+    /// A key token.
+    Key { key: String },
+    /// A sequence token.
+    Sequence { scope: String, seq: u64 },
+    /// A fence token.
+    Fence { scope: String, epoch: u32, seq: u32 },
+}
+
+impl WalToken {
+    pub(crate) fn of(token: IdempotencyToken<'_>) -> Self {
+        match token {
+            IdempotencyToken::Key(key) => WalToken::Key {
+                key: key.to_owned(),
+            },
+            IdempotencyToken::Sequence { scope, seq } => WalToken::Sequence {
+                scope: scope.to_owned(),
+                seq,
+            },
+            IdempotencyToken::Fence { scope, epoch, seq } => WalToken::Fence {
+                scope: scope.to_owned(),
+                epoch,
+                seq,
+            },
+        }
+    }
+
+    pub(crate) fn as_token(&self) -> IdempotencyToken<'_> {
+        match self {
+            WalToken::Key { key } => IdempotencyToken::Key(key),
+            WalToken::Sequence { scope, seq } => IdempotencyToken::Sequence { scope, seq: *seq },
+            WalToken::Fence { scope, epoch, seq } => IdempotencyToken::Fence {
+                scope,
+                epoch: *epoch,
+                seq: *seq,
+            },
+        }
+    }
+
+    /// The token an update's replacement rows commit under, for `rows`
+    /// rows: refused, not skipped, when the table already holds it (see
+    /// `OwnedToken::for_update_rows`).
+    pub(crate) fn for_update_rows(&self, rows: u64) -> OwnedToken {
+        self.as_token().to_owned_token(rows).for_update_rows()
+    }
 }
 
 #[cfg(test)]
@@ -555,6 +624,7 @@ mod tests {
                 },
             ],
             schema_id: None,
+            idempotency_token: None,
         }
     }
 

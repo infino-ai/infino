@@ -42,11 +42,12 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{
     storage::{StorageError, StorageProvider},
     supertable::wal::{
-        state_doc::{WalId, WalStateDoc},
+        state_doc::{SCHEMA_VERSION, WalId, WalStateDoc},
         tombstones_codec::{self, SidecarCodecError, TombstonesSidecar},
     },
 };
@@ -110,6 +111,19 @@ pub enum WalStoreError {
         path: String,
         #[source]
         source: serde_json::Error,
+    },
+
+    /// The state doc was written by a newer engine, at a schema version
+    /// past the one this engine knows. Refused rather than driven: a field
+    /// this engine does not know may change what replaying the WAL means.
+    #[error(
+        "WAL state doc at {path:?} has schema version {version}, past the {supported} this \
+         engine knows"
+    )]
+    NewerSchema {
+        path: String,
+        version: u32,
+        supported: u32,
     },
 
     /// Sidecar codec error surfaced on tombstone-sidecar GET.
@@ -203,6 +217,17 @@ impl WalStore {
         // string we use everywhere else in the codebase for
         // superfile identifiers.
         format!("{SUPERFILES_DIR}/{superfile_id}.{TOMBSTONES_EXT}")
+    }
+
+    /// The superfile whose tombstone sidecar `key` is, the inverse of
+    /// [`Self::tombstones_path`].
+    pub(crate) fn tombstones_superfile(key: &str) -> Option<Uuid> {
+        let name = key
+            .strip_prefix(SUPERFILES_DIR)?
+            .strip_prefix('/')?
+            .strip_suffix(TOMBSTONES_EXT)?
+            .strip_suffix('.')?;
+        Uuid::parse_str(name).ok()
     }
 
     /// Enumerate every WAL state-doc currently in `wal/mutations/`
@@ -329,6 +354,13 @@ impl WalStore {
                 path: path.clone(),
                 source: e,
             })?;
+        if state.schema_version > SCHEMA_VERSION {
+            return Err(WalStoreError::NewerSchema {
+                path,
+                version: state.schema_version,
+                supported: SCHEMA_VERSION,
+            });
+        }
         Ok((state, meta.etag.unwrap_or_default()))
     }
 
@@ -494,16 +526,23 @@ impl WalStore {
                     source,
                 })?;
         if let Some(want) = expected_blake3_hex {
-            let got = blake3::hash(&bytes).to_hex().to_string();
-            if got != want {
-                return Err(WalStoreError::SidecarContentHashMismatch {
-                    path,
-                    expected: want.to_string(),
-                    got,
-                });
-            }
+            Self::check_arrow_hash(wal_id, &bytes, want)?;
         }
         Ok(bytes)
+    }
+
+    /// Check `bytes`, the IPC sidecar of `wal_id` however it was obtained,
+    /// against the content hash `want` its state doc records.
+    pub fn check_arrow_hash(wal_id: WalId, bytes: &[u8], want: &str) -> Result<(), WalStoreError> {
+        let got = blake3::hash(bytes).to_hex().to_string();
+        if got != want {
+            return Err(WalStoreError::SidecarContentHashMismatch {
+                path: Self::arrow_path(wal_id),
+                expected: want.to_string(),
+                got,
+            });
+        }
+        Ok(())
     }
 
     // ---- Tombstone sidecar (per-superfile bitmap) -----------------------
@@ -629,6 +668,7 @@ mod tests {
                 },
             ],
             schema_id: None,
+            idempotency_token: None,
         }
     }
 
@@ -654,6 +694,24 @@ mod tests {
     }
 
     // ---- create twice fails ----------------------------------------------
+
+    /// A doc a newer engine wrote, past the schema version this one knows,
+    /// is refused rather than driven.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_refuses_a_doc_of_a_newer_schema() {
+        let (_dir, ws) = store();
+        let newer = WalStateDoc {
+            schema_version: SCHEMA_VERSION + 1,
+            ..sample_state(0xBEE)
+        };
+        ws.create(&newer).await.expect("create");
+        let err = ws.read(newer.wal_id).await.expect_err("must refuse");
+        assert!(
+            matches!(err, WalStoreError::NewerSchema { version, supported, .. }
+                if version == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION),
+            "{err:?}"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn create_twice_fails_with_already_exists() {

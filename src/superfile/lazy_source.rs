@@ -108,6 +108,14 @@ impl CacheBlocks {
 /// (see [`LazyByteSource::cache_room_ahead`]).
 pub type CacheRoom = Box<dyn Send + Sync>;
 
+/// The memory mapping under a reader's in-memory bytes, told which of its pages
+/// the reader touches next.
+pub(crate) trait RangeHint: Send + Sync + fmt::Debug {
+    /// Start reading the pages under each of `ranges` of `base`, a slice of
+    /// this mapping, in the background. A `base` from anywhere else is ignored.
+    fn will_need(&self, base: &[u8], ranges: &[Range<usize>]);
+}
+
 /// Source of byte ranges from an arbitrary backing.
 ///
 /// Async because the non-trivial impls (object-store
@@ -151,6 +159,11 @@ pub trait LazyByteSource: Send + Sync {
         None
     }
 
+    /// Start reading each of `ranges` into memory in the background, for ranges
+    /// the caller reads soon. Only a source over a local file acts on it, and
+    /// only for bytes already on that file; it never downloads.
+    fn will_need(&self, _ranges: &[Range<u64>]) {}
+
     /// Whether `[start, start + len)` can be read without a download (in
     /// memory, mapped, or held by a cache). It's only a question, so a cache
     /// doesn't count it as a read. Defaults to [`Self::try_get_range_sync`].
@@ -192,6 +205,11 @@ pub trait LazyByteSource: Send + Sync {
     /// from what it downloaded ahead, so a cache that tracks which way reads
     /// move still follows it. Downloads nothing. Does nothing by default.
     fn note_read(&self, _start: u64, _len: u64) {}
+
+    /// A reader is about to decode rows of the object, whatever bytes it reads them from. A
+    /// cache armed to download the object whole on that starts the download. Does nothing by
+    /// default.
+    fn decoding_rows(&self) {}
 
     /// How the cache in front of the object sizes a miss's download, so a
     /// caller reading ahead can keep clear of other reads' downloads. `None`
@@ -290,6 +308,29 @@ pub enum LazyByteSourceError {
     },
 }
 
+impl LazyByteSourceError {
+    /// The same failure again, for another caller it ends ([`StorageError::duplicate`]).
+    ///
+    /// [`StorageError::duplicate`]: crate::storage::StorageError::duplicate
+    pub(crate) fn duplicate(&self) -> Self {
+        match self {
+            LazyByteSourceError::Storage(e) => LazyByteSourceError::Storage(e.duplicate()),
+            &LazyByteSourceError::OutOfBounds { start, len, size } => {
+                LazyByteSourceError::OutOfBounds { start, len, size }
+            }
+            &LazyByteSourceError::ShortRead {
+                start,
+                requested,
+                got,
+            } => LazyByteSourceError::ShortRead {
+                start,
+                requested,
+                got,
+            },
+        }
+    }
+}
+
 /// Backing for source-aware superfile sub-readers.
 ///
 /// `InMemory` is the eager path: callers already hold the complete
@@ -352,6 +393,16 @@ impl RangeCoalescePlan {
 
     pub(crate) fn fetch_ranges(&self) -> &[Range<usize>] {
         &self.fetch_ranges
+    }
+
+    /// For each fetch range, the original ranges it serves: each one's index
+    /// and where it sits in the fetched bytes.
+    pub(crate) fn members(&self) -> Vec<Vec<(usize, Range<usize>)>> {
+        let mut members = vec![Vec::new(); self.fetch_ranges.len()];
+        for (index, &(fetch_index, offset, len)) in self.scatter.iter().enumerate() {
+            members[fetch_index].push((index, offset..offset + len));
+        }
+        members
     }
 
     pub(crate) fn restore(&self, fetched: &[Bytes]) -> Vec<Bytes> {
@@ -748,6 +799,15 @@ impl LazyByteSource for LazySubSource {
         self.inner.try_get_range_sync(self.offset + start, len)
     }
 
+    fn will_need(&self, ranges: &[Range<u64>]) {
+        let shifted: Vec<Range<u64>> = ranges
+            .iter()
+            .filter(|r| r.end <= self.len)
+            .map(|r| self.offset + r.start..self.offset + r.end)
+            .collect();
+        self.inner.will_need(&shifted);
+    }
+
     fn is_local(&self, start: u64, len: u64) -> bool {
         start.saturating_add(len) <= self.len && self.inner.is_local(self.offset + start, len)
     }
@@ -760,6 +820,10 @@ impl LazyByteSource for LazySubSource {
         if start.saturating_add(len) <= self.len {
             self.inner.note_read(self.offset + start, len);
         }
+    }
+
+    fn decoding_rows(&self) {
+        self.inner.decoding_rows();
     }
 
     fn held_buffers(&self, out: &mut Vec<Bytes>) {
@@ -863,6 +927,15 @@ impl LazyByteSource for PrefetchedSource {
         self.inner.try_get_range_sync(start, len)
     }
 
+    fn will_need(&self, ranges: &[Range<u64>]) {
+        let unheld: Vec<Range<u64>> = ranges
+            .iter()
+            .filter(|r| self.lookup(r.start, r.end - r.start).is_none())
+            .cloned()
+            .collect();
+        self.inner.will_need(&unheld);
+    }
+
     fn is_local(&self, start: u64, len: u64) -> bool {
         self.lookup(start, len).is_some() || self.inner.is_local(start, len)
     }
@@ -894,6 +967,10 @@ impl LazyByteSource for PrefetchedSource {
 
     fn note_read(&self, start: u64, len: u64) {
         self.inner.note_read(start, len);
+    }
+
+    fn decoding_rows(&self) {
+        self.inner.decoding_rows();
     }
 
     fn cache_blocks(&self) -> Option<CacheBlocks> {
@@ -949,6 +1026,30 @@ pub(crate) fn held_table_bytes(tables: &mut Vec<(usize, usize)>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ranges in any order, overlapping, repeated and far apart.
+    ///  - each range's piece from `members` is the bytes `restore` gives it.
+    /// This test pins `members` to `restore` for every shape of plan.
+    #[test]
+    fn members_cut_each_range_where_restore_does() {
+        let file = Bytes::from((0..=255u8).cycle().take(4096).collect::<Vec<u8>>());
+        let ranges = [100..200, 0..50, 150..300, 100..200, 3000..3100, 40..60];
+        let plan = RangeCoalescePlan::new(&ranges, 64, 64);
+        let fetched: Vec<Bytes> = plan
+            .fetch_ranges()
+            .iter()
+            .map(|r| file.slice(r.clone()))
+            .collect();
+        let restored = plan.restore(&fetched);
+        let mut seen = vec![false; ranges.len()];
+        for (members, bytes) in plan.members().into_iter().zip(&fetched) {
+            for (i, piece) in members {
+                assert_eq!(bytes.slice(piece), restored[i], "range {i}");
+                seen[i] = true;
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "every range is a member once");
+    }
 
     /// Slices of one buffer count the bytes they cover between them once;
     /// a separate buffer counts on its own.

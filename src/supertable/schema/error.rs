@@ -71,6 +71,22 @@ pub enum SchemaError {
         /// The longest a keyword term may be, in bytes.
         max: usize,
     },
+    /// A value in a `pattern` column holds a run of word characters longer
+    /// than a term may be. The run is one token, as in Lucene, whose index
+    /// refuses a document holding such a term; so is the append.
+    #[error(
+        "column `{column}` is indexed by the pattern analyzer, which takes runs of word \
+         characters of at most {max} bytes, and the batch carries a value with a run of {len} \
+         bytes"
+    )]
+    PatternTermTooLong {
+        /// The column's name.
+        column: String,
+        /// The run's length in bytes.
+        len: usize,
+        /// The longest a pattern term may be, in bytes.
+        max: usize,
+    },
     /// A value does not fit the column's type. The mapper picks a type the
     /// values fit, so this is a value the type was not picked from: one the
     /// table already froze, or one a wider value shares a column with.
@@ -305,6 +321,7 @@ impl SchemaError {
             SchemaError::MissingColumn { .. } => "MissingColumn",
             SchemaError::NullInNonNullable { .. } => "NullInNonNullable",
             SchemaError::KeywordTooLong { .. } => "KeywordTooLong",
+            SchemaError::PatternTermTooLong { .. } => "PatternTermTooLong",
             SchemaError::ValueOutOfRange { .. } => "ValueOutOfRange",
             SchemaError::IntegerNotExactInFloat { .. } => "IntegerNotExactInFloat",
             SchemaError::MixedArray { .. } => "MixedArray",
@@ -355,6 +372,11 @@ mod tests {
             SchemaError::MissingColumn { column: column() },
             SchemaError::NullInNonNullable { column: column() },
             SchemaError::KeywordTooLong {
+                column: column(),
+                len: 2,
+                max: 1,
+            },
+            SchemaError::PatternTermTooLong {
                 column: column(),
                 len: 2,
                 max: 1,
@@ -438,6 +460,7 @@ mod tests {
             | SchemaError::MissingColumn { .. }
             | SchemaError::NullInNonNullable { .. }
             | SchemaError::KeywordTooLong { .. }
+            | SchemaError::PatternTermTooLong { .. }
             | SchemaError::ValueOutOfRange { .. }
             | SchemaError::IntegerNotExactInFloat { .. }
             | SchemaError::MixedArray { .. }

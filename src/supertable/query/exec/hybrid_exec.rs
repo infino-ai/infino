@@ -97,7 +97,7 @@ use crate::{
         handle::{Supertable, SupertableReader, WeakReader},
         query::{
             SuperfileHit,
-            candidate::CandidateScope,
+            candidate::{CandidateScope, RankScope},
             dispatch::attach_stable_ids_to_hits,
             exec::{
                 common::{
@@ -285,18 +285,21 @@ impl SupertableReader {
         // inherits its own manifest skip and returns hits best-first. Each
         // leg has its span, so a trace shows which one the query waited on.
         let phases = self.phase_spans();
+        let rank_scope = scope.candidates().cloned().map(RankScope::from);
         let bm25_leg = self
             .bm25_search_scoped_async(
                 text_col,
                 q_text,
                 k,
                 Bm25SearchOptions::new().with_mode(mode),
-                scope.candidates(),
+                rank_scope.as_ref(),
             )
             .instrument(trace::phase(phases, || detail_span!("hybrid.bm25")));
         let vector_leg =
             vector_leg.instrument(trace::phase(phases, || detail_span!("hybrid.vector")));
-        let (bm25_res, vector_res) = future::join(bm25_leg, vector_leg).await;
+        // Boxed so the join holds two pointers, not both legs: a sync caller
+        // polls this on its own, possibly 2 MiB, stack.
+        let (bm25_res, vector_res) = future::join(Box::pin(bm25_leg), Box::pin(vector_leg)).await;
         let (bm25_hits, vector_hits) = (bm25_res?, vector_res?);
         let fuse_span = trace::phase(phases, || {
             detail_span!(
@@ -474,8 +477,8 @@ impl TableFunctionImpl for HybridSearchFunc {
 /// One parsed `hybrid_search(...)` invocation as a `TableProvider`.
 /// `scan` lowers to [`HybridSearchExec`]; the TVF's `k` is the top-k
 /// bound for *each* retriever and the final fused result.
-struct HybridSearchTable {
-    reader: Arc<SupertableReader>,
+pub(super) struct HybridSearchTable {
+    pub(super) reader: Arc<SupertableReader>,
     text_col: String,
     q_text: String,
     mode: BoolMode,
@@ -923,7 +926,7 @@ fn rrf_fuse(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, iter::repeat_n};
+    use std::{collections::HashSet, iter::repeat_n, thread};
 
     use arrow_array::{
         Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Int64Array,
@@ -1405,6 +1408,47 @@ mod tests {
 
         let expected: HashSet<i128> = bm25.union(&vector).copied().collect();
         assert_eq!(hybrid, expected, "hybrid identity set = bm25 ∪ vector");
+    }
+
+    /// A sync hybrid search fits a 1 MiB thread in a debug build; it fails
+    /// here if its two legs go back inline in their join.
+    #[test]
+    fn hybrid_search_fits_a_one_mib_thread() {
+        /// The caller thread's stack.
+        const ONE_MIB_STACK: usize = 1 << 20;
+        let (dim, k) = (16, 4);
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        let st = Supertable::create(options_title_emb(dim).with_storage(storage)).expect("create");
+        let mut w = st.writer().expect("writer");
+        let titles = ["rust async", "python data", "rust systems", "go routines"];
+        w.append(&build_batch(&titles, dim, st.options().schema.clone()))
+            .expect("append");
+        w.commit().expect("commit");
+        st.drain_vectors_to_cells_sync().expect("drain");
+        let query: Vec<f32> = (0..dim).map(|d| if d == 0 { 1.0 } else { 0.0 }).collect();
+        let hits = thread::scope(|scope| {
+            thread::Builder::new()
+                .stack_size(ONE_MIB_STACK)
+                .spawn_scoped(scope, || {
+                    st.hybrid_search(
+                        "title",
+                        "async",
+                        BoolMode::Or,
+                        "emb",
+                        &query,
+                        VectorSearchOptions::default(),
+                        k,
+                        Some(&["title", "score"]),
+                    )
+                })
+                .expect("a 1 MiB thread")
+                .join()
+                .expect("hybrid_search fits a 1 MiB stack")
+        })
+        .expect("hybrid_search");
+        assert_eq!(first_title(&hits), "rust async");
     }
 
     #[test]

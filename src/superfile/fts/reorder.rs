@@ -501,6 +501,47 @@ fn ns_since(start: Instant) -> u64 {
 /// the corpus, far below [`MIN_PARTITION`] for any real one.
 const MAX_DEPTH: u32 = 24;
 
+/// Whether the bisection leaves a partition of `len` documents at `depth`
+/// as it is rather than splitting it. [`orient_shorter_first`] reads the
+/// bisection's tree back by this same rule.
+pub(crate) fn is_leaf(len: usize, depth: u32) -> bool {
+    len <= MIN_PARTITION || depth >= MAX_DEPTH
+}
+
+/// Where the bisection splits a partition of `len` documents: the first
+/// `split_point(len)` go to the first half. [`orient_shorter_first`] reads
+/// the bisection's tree back by this same point.
+pub(crate) fn split_point(len: usize) -> usize {
+    len / 2
+}
+
+/// Lay out each split of a bisection order with its shorter documents
+/// first. The bisection decides which documents share a partition but
+/// not which half comes first, and ranked search raises its threshold
+/// sooner when the documents BM25 favours, the short ones, come early.
+/// The tree is read back from positions by the bisection's own
+/// [`is_leaf`] and [`split_point`], so each swap moves a whole partition
+/// the bisection made. Returns the total length of `order`'s documents;
+/// `lengths` is indexed by the values in `order`.
+pub(crate) fn orient_shorter_first(order: &mut [u32], lengths: &[u32]) -> u64 {
+    orient_from(order, lengths, 0)
+}
+
+fn orient_from(order: &mut [u32], lengths: &[u32], depth: u32) -> u64 {
+    if is_leaf(order.len(), depth) {
+        return order.iter().map(|&d| u64::from(lengths[d as usize])).sum();
+    }
+    let mid = split_point(order.len());
+    let (left, right) = order.split_at_mut(mid);
+    let left_total = orient_from(left, lengths, depth + 1);
+    let right_total = orient_from(right, lengths, depth + 1);
+    let (left_len, right_len) = (mid as u128, (order.len() - mid) as u128);
+    if u128::from(right_total) * left_len < u128::from(left_total) * right_len {
+        order.rotate_left(mid);
+    }
+    left_total + right_total
+}
+
 /// Degrees below this read their cost from a table filled once per
 /// split instead of calling [`term_cost`]. Nearly every degree is
 /// below it, and at 256 KiB per side the tables stay in cache. Larger
@@ -616,7 +657,7 @@ pub(crate) fn bisect_order_reported(
     let mut order: Vec<u32> = (0..n as u32).collect();
     let report = RunReport::new();
     let reference = AtomicU64::new(0);
-    if n > MIN_PARTITION {
+    if !is_leaf(n, 0) {
         let pool = StatePool {
             n_terms: fwd.n_terms,
             free: Mutex::new(Vec::new()),
@@ -668,8 +709,8 @@ fn split_levels(fwd: &ForwardIndex, order: &mut [u32], pool: &StatePool, run: Bi
         // one lowers the cost.
         let wide = run.has_reference();
         let (here, rest): (Vec<_>, Vec<_>) = level.into_iter().partition(|(part, distinct)| {
-            part.len() > MIN_PARTITION
-                && depth < MAX_DEPTH
+            let splits = !is_leaf(part.len(), depth);
+            splits
                 && (part.len() >= PARALLEL_MIN_PARTITION || !wide)
                 // A partition that renumbers takes its own path, so its first
                 // round would not count towards the level's offer. Until a
@@ -685,7 +726,7 @@ fn split_levels(fwd: &ForwardIndex, order: &mut [u32], pool: &StatePool, run: Bi
         let split: Vec<(Refined, [&mut [u32]; 2])> = here
             .into_par_iter()
             .map(|(part, _)| {
-                let mid = part.len() / 2;
+                let mid = split_point(part.len());
                 let parallel = part.len() >= PARALLEL_MIN_PARTITION;
                 let refined = pool.with_state(|state| {
                     let refined = state.refine(fwd, part, mid, depth, parallel, run);
@@ -733,7 +774,7 @@ fn split_parallel(
     run: Bisect<'_>,
     distinct: Option<usize>,
 ) {
-    if order.len() <= MIN_PARTITION || depth >= MAX_DEPTH {
+    if is_leaf(order.len(), depth) {
         return;
     }
     if run.renumbers(fwd, distinct) {
@@ -784,7 +825,7 @@ fn split_parallel(
             ..run
         },
     };
-    let mid = order.len() / 2;
+    let mid = split_point(order.len());
     // Only the root's rounds run their gains and sorts in parallel. Below it
     // the subtrees are already running side by side, and a round waiting on its
     // own parallel pieces would steal a whole queued subtree and finish it
@@ -1041,7 +1082,7 @@ impl BisectState {
         run: Bisect<'_>,
         distinct: Option<usize>,
     ) {
-        if order.len() <= MIN_PARTITION || depth >= MAX_DEPTH {
+        if is_leaf(order.len(), depth) {
             return;
         }
         if run.renumbers(fwd, distinct) {
@@ -1066,7 +1107,7 @@ impl BisectState {
             apply_inner_order(order, &inner);
             return;
         }
-        let mid = order.len() / 2;
+        let mid = split_point(order.len());
         // The root's first round offers the bar from inside `refine`.
         let [left_distinct, right_distinct] =
             self.refine(fwd, order, mid, depth, false, run).distinct;
@@ -3194,6 +3235,125 @@ mod tests {
         assert!(
             capped * 4 < splits,
             "with the bar set, the splits below end on it, not at the ceiling: {report}"
+        );
+    }
+
+    /// The total of `lengths`, as the orientation adds them.
+    fn sum(lengths: &[u32]) -> u64 {
+        lengths.iter().map(|&l| u64::from(l)).sum()
+    }
+
+    /// A partition the bisection does not split keeps its order, whatever
+    /// its lengths.
+    #[test]
+    fn orient_leaves_a_leaf_alone() {
+        let lengths: Vec<u32> = (0..MIN_PARTITION as u32).rev().collect();
+        let mut order: Vec<u32> = (0..MIN_PARTITION as u32).collect();
+        let total = orient_shorter_first(&mut order, &lengths);
+        assert_eq!(order, (0..MIN_PARTITION as u32).collect::<Vec<_>>());
+        assert_eq!(total, sum(&lengths));
+    }
+
+    /// The half whose documents are shorter goes first, at every level of
+    /// the bisection's tree, and each leaf keeps its own order.
+    #[test]
+    fn orient_puts_the_shorter_half_first_at_every_level() {
+        // Four leaves, longest first: the oriented order is the leaves
+        // reversed, each leaf internally untouched.
+        let n = 4 * MIN_PARTITION;
+        let lengths: Vec<u32> = (0..n).map(|d| 10 - (d / MIN_PARTITION) as u32).collect();
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        let total = orient_shorter_first(&mut order, &lengths);
+        let expected: Vec<u32> = (0..4)
+            .rev()
+            .flat_map(|b| (b * MIN_PARTITION) as u32..((b + 1) * MIN_PARTITION) as u32)
+            .collect();
+        assert_eq!(order, expected);
+        assert_eq!(total, sum(&lengths));
+    }
+
+    /// Halves of different sizes are compared by their mean length, not
+    /// their total: the larger half here has the larger total but the
+    /// shorter documents, so it goes first; with equal means nothing moves.
+    #[test]
+    fn orient_compares_halves_by_mean_length() {
+        let n = 2 * MIN_PARTITION + 1;
+        let mid = n / 2;
+        // The short document leads the larger half, so that half's own
+        // split already has its shorter side first and stays as it is.
+        let mut lengths = vec![2u32; n];
+        lengths[mid] = 1;
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        orient_shorter_first(&mut order, &lengths);
+        let expected: Vec<u32> = (mid as u32..n as u32).chain(0..mid as u32).collect();
+        assert_eq!(order, expected);
+
+        let level = vec![2u32; n];
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        orient_shorter_first(&mut order, &level);
+        assert_eq!(
+            order,
+            (0..n as u32).collect::<Vec<_>>(),
+            "a tie keeps the order"
+        );
+    }
+
+    /// Orienting only moves documents: the result is a permutation of the
+    /// input, read through `order`'s values rather than its positions. The
+    /// top split's halves stay whole, whichever leads, and the one that
+    /// leads is no longer on average. `n` is odd, so the halves differ in
+    /// size and the boundary moves when they swap; the seeds cover both.
+    #[test]
+    fn orient_permutes_the_order_it_is_given() {
+        let n = 5 * MIN_PARTITION + 17;
+        let mid = split_point(n);
+        let given: Vec<u32> = (0..n as u32).rev().collect();
+        let first_half: HashSet<u32> = given[..mid].iter().copied().collect();
+        let second_half: HashSet<u32> = given[mid..].iter().copied().collect();
+        let mut swapped = [false; 2];
+        for seed in 1..=16u64 {
+            let mut state = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            let lengths: Vec<u32> = (0..n)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state % 500) as u32
+                })
+                .collect();
+            let mut order = given.clone();
+            let total = orient_shorter_first(&mut order, &lengths);
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..n as u32).collect::<Vec<_>>(), "seed {seed}");
+            assert_eq!(total, sum(&lengths), "seed {seed}");
+
+            let swap = !first_half.contains(&order[0]);
+            swapped[usize::from(swap)] = true;
+            let cut = if swap { n - mid } else { mid };
+            let (lead, other) = order.split_at(cut);
+            let (lead_set, other_set): (HashSet<u32>, HashSet<u32>) = (
+                lead.iter().copied().collect(),
+                other.iter().copied().collect(),
+            );
+            assert!(
+                (!swap && lead_set == first_half && other_set == second_half)
+                    || (swap && lead_set == second_half && other_set == first_half),
+                "seed {seed}: the top split's halves stay whole"
+            );
+            let total_of = |docs: &[u32]| -> u64 {
+                docs.iter().map(|&d| u64::from(lengths[d as usize])).sum()
+            };
+            assert!(
+                u128::from(total_of(lead)) * other.len() as u128
+                    <= u128::from(total_of(other)) * lead.len() as u128,
+                "seed {seed}: the leading half is no longer on average than the other"
+            );
+        }
+        assert_eq!(
+            swapped,
+            [true, true],
+            "the seeds cover both a swap and none"
         );
     }
 }

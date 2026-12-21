@@ -9,13 +9,15 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::mem::take;
+use std::{iter::once, mem::take};
 
 use bytes::Bytes;
 
 use super::{
+    count_work,
     cursor::{TermCursor, TermMeta},
     metadata::NormTable,
+    sloppy::SloppyMatcher,
 };
 use crate::superfile::{
     ReadError,
@@ -55,8 +57,9 @@ pub(super) struct PhraseMember {
     /// across blocks, so a block crossing allocates nothing.
     pub(super) group_index: GroupIndex,
     pub(super) group_block: usize,
-    /// Block `tfs_block`'s tfs, decoded without its doc ids, for reading
-    /// candidates by located pair ([`Self::located_positions`]).
+    /// Block `tfs_block`'s tfs, copied from a cursor that holds them or
+    /// decoded without the block's doc ids, for reading candidates by
+    /// located pair ([`Self::located_positions`]).
     tfs: Vec<u32>,
     tfs_block: usize,
 }
@@ -85,19 +88,30 @@ impl PhraseMember {
 }
 
 impl PhraseMember {
-    /// Decode block `block`'s tfs into the member's cache, unless they are
-    /// the ones it holds.
+    /// Fill the member's cache with block `block`'s tfs, unless they are the
+    /// ones it holds: copied from the probe or the walk cursor when either
+    /// holds them, else decoded.
     fn ensure_tfs(&mut self, block: usize) {
         if self.tfs_block == block {
             return;
         }
-        let c = &self.cursor;
-        if !c.predecoded && c.decoded_block == block && c.tf_decoded_block == block {
-            // The walk cursor already holds this block's tfs.
-            self.tfs.clear();
-            self.tfs.extend_from_slice(&c.block_tfs[..c.block_n]);
-        } else {
-            c.block_tfs_into(block, &mut self.tfs);
+        // A batch filter decodes a packed member block's doc ids and tfs
+        // through the probe; the walk cursor holds the tfs of the block it
+        // walked to. Either one already holding `block` is copied, not
+        // decoded again.
+        let holder = [&self.probe, &self.cursor]
+            .into_iter()
+            .find(|c| !c.predecoded && c.decoded_block == block && c.tf_decoded_block == block);
+        match holder {
+            Some(c) => {
+                count_work!(PhraseTfCopy, 1);
+                self.tfs.clear();
+                self.tfs.extend_from_slice(&c.block_tfs[..c.block_n]);
+            }
+            None => {
+                count_work!(PhraseTfDecode, 1);
+                self.cursor.block_tfs_into(block, &mut self.tfs);
+            }
         }
         self.tfs_block = block;
     }
@@ -135,7 +149,10 @@ impl PhraseMember {
                     ))
                 })?;
             self.group_block = block;
+            count_work!(PhraseGroupLocates, 1);
         }
+        count_work!(PhraseRunsDecoded, 1);
+        count_work!(PhraseLanesDecoded, self.tfs[pair]);
         self.group_index
             .run_positions(&self.positions, pair, self.tfs[pair], &mut self.pos_scratch)
             .ok_or_else(|| {
@@ -158,14 +175,43 @@ impl PhraseMember {
 /// never decoded. `order` lists the query positions of one member
 /// consecutively, so its positions are read once. Returns the surviving
 /// starts: the phrase's tf at the doc.
+///
+/// A phrase with a slop (`sloppy`) has no fixed starts to narrow: every
+/// member's positions are read and the matches counted as Lucene counts
+/// them ([`SloppyMatcher`]), the return being the number of matches and
+/// `freq` their summed weights. An exact phrase's `freq` is its tf.
+#[allow(clippy::too_many_arguments)]
 fn verify_members(
     members: &mut [PhraseMember],
     member_at: &[usize],
     order: &[usize],
     offsets: &[u32],
     starts: &mut Vec<u32>,
+    sloppy: Option<(u32, &mut SloppyMatcher)>,
+    freq: &mut f32,
     mut positions_of: impl FnMut(&mut PhraseMember, usize) -> Result<(), FtsError>,
 ) -> Result<u32, FtsError> {
+    count_work!(PhraseVerifyCalls, 1);
+    if let Some((slop, matcher)) = sloppy {
+        let mut read = usize::MAX;
+        for &q in order {
+            let m = member_at[q];
+            if m != read {
+                positions_of(&mut members[m], m)?;
+                read = m;
+            }
+        }
+        let (matches, weight) = matcher.matches(
+            |m| members[m].pos_scratch.as_slice(),
+            member_at,
+            offsets,
+            slop,
+            false,
+        );
+        count_work!(PhraseVerifiedDocs, matches > 0);
+        *freq = weight;
+        return Ok(matches);
+    }
     let anchor = order[0];
     let mut read = member_at[anchor];
     positions_of(&mut members[read], read)?;
@@ -184,7 +230,20 @@ fn verify_members(
         if m != read {
             positions_of(&mut members[m], m)?;
             read = m;
+            count_work!(PhraseLanesPastBound, {
+                let plist = &members[m].pos_scratch;
+                let bound = starts.last().map_or(0, |&s| s.saturating_add(offsets[q]));
+                plist.len() - plist.partition_point(|&p| p <= bound)
+            });
         }
+        count_work!(
+            PhraseStartsAtLastMember,
+            if Some(&q) == order.last() {
+                starts.len()
+            } else {
+                0
+            }
+        );
         let plist = &members[m].pos_scratch;
         let off = offsets[q];
         // Compacted in place without a branch on the outcome, which on a
@@ -201,13 +260,15 @@ fn verify_members(
         }
         starts.truncate(w);
     }
+    count_work!(PhraseVerifiedDocs, !starts.is_empty());
+    *freq = starts.len() as f32;
     Ok(starts.len() as u32)
 }
 
 /// A phrase's distinct terms, in order of first appearance, and for each
 /// of its query positions the index of its term among them. A repeated
 /// term's postings are then fetched, aligned and decoded once.
-pub(super) fn distinct_members(terms: &[String]) -> (Vec<&str>, Vec<usize>) {
+pub(crate) fn distinct_members(terms: &[String]) -> (Vec<&str>, Vec<usize>) {
     let mut distinct: Vec<&str> = Vec::with_capacity(terms.len());
     let member_at = terms
         .iter()
@@ -240,6 +301,16 @@ fn compact_locs(locs: &mut Vec<(u32, u32)>, kept: &[u32]) {
 /// `bound = phrase_idf × min_i(member_bound_i / idf_i)` — sound
 /// because the phrase tf in any doc is ≤ every member's tf there and
 /// the BM25 tf-factor is monotone in tf.
+///
+/// A phrase with a slop matches as Lucene's sloppy phrases do (see
+/// [`SloppyMatcher`]) and scores its sloppy frequency, a fraction. That
+/// frequency can pass a member's tf (`a` at 1 and 3, `b` at 2: `"a b"~2`
+/// matches twice), so its bound is not the smallest member's. Each match
+/// after the first follows one walker advancing, so a doc has at most
+/// `Σ_q tf_q − n + 1` matches over its `n` query positions, each weighing
+/// at most 1; and the BM25 tf factor is concave and 0 at 0, so subadditive,
+/// at most `Σ_q factor(tf_q)` there. The bound is therefore
+/// `phrase_idf × Σ_q (member_bound_q / idf_q)`, from the same member bounds.
 pub(super) struct PhraseCursor {
     /// One per distinct term, in order of first appearance in the query.
     pub(super) members: Vec<PhraseMember>,
@@ -277,8 +348,16 @@ pub(super) struct PhraseCursor {
     pub(super) term_max_bm25: f32,
     /// Aligned-and-verified doc, or `u32::MAX` when exhausted.
     pub(super) current_doc: u32,
-    /// Number of verified anchors at `current_doc`.
+    /// Number of verified anchors at `current_doc` (a sloppy phrase's
+    /// matches).
     pub(super) current_tf: u32,
+    /// The frequency `current_doc` scores with: `current_tf` for an exact
+    /// phrase, the summed match weights for a sloppy one.
+    pub(super) current_freq: f32,
+    /// The phrase's slop: `0` for an exact phrase.
+    slop: u32,
+    /// Reused across docs to match a sloppy phrase.
+    sloppy: SloppyMatcher,
     /// Reused across `verify_at_aligned` calls to hold the candidate
     /// phrase-start positions as they are filtered member by member —
     /// avoids a per-doc allocation on the hot verify path.
@@ -340,6 +419,7 @@ impl PhraseCursor {
         positional: Vec<(Option<TermMeta>, Option<u32>)>,
         member_at: Vec<usize>,
         offsets: Vec<u32>,
+        slop: u32,
     ) -> Result<Self, FtsError> {
         debug_assert!(
             member_at.len() >= 2,
@@ -360,6 +440,14 @@ impl PhraseCursor {
             .iter()
             .fold(0.0f32, |sum, &m| sum + cursors[m].idf_weight);
         let mut min_scaled_bound = f32::INFINITY;
+        // A sloppy phrase's bound sums the query positions' scaled bounds
+        // (see the type docs).
+        let sum_scaled_bound = member_at
+            .iter()
+            .map(|&m| &cursors[m])
+            .filter(|c| c.idf_weight > 0.0)
+            .map(|c| c.term_max_bm25 / c.idf_weight)
+            .sum::<f32>();
         let members: Vec<PhraseMember> = cursors
             .into_iter()
             .zip(positions)
@@ -400,9 +488,10 @@ impl PhraseCursor {
         let mut cursor = Self {
             idf_weight: idf_sum,
             // An unscored phrase has no idf, so no bound either.
-            term_max_bm25: match idf_sum > 0.0 {
-                true => idf_sum * min_scaled_bound,
-                false => 0.0,
+            term_max_bm25: match (idf_sum > 0.0, slop) {
+                (false, _) => 0.0,
+                (true, 0) => idf_sum * min_scaled_bound,
+                (true, _) => idf_sum * sum_scaled_bound,
             },
             members,
             member_at,
@@ -411,6 +500,9 @@ impl PhraseCursor {
             verify_order,
             current_doc: 0,
             current_tf: 0,
+            current_freq: 0.0,
+            slop,
+            sloppy: SloppyMatcher::default(),
             verify_scratch: Vec::new(),
             cands: Vec::new(),
             cand_next: 0,
@@ -586,6 +678,10 @@ impl PhraseCursor {
             "a finite bar needs the norms"
         );
         let bar_norm = dl_norm_k1.filter(|_| bar > f32::NEG_INFINITY);
+        // The per-candidate prefilters bound the phrase by a member's tf,
+        // which a sloppy phrase's frequency can pass (see the type docs):
+        // they screen exact phrases only. The block bound holds for both.
+        let tf_norm = bar_norm.filter(|_| self.slop == 0);
         while self.cand_next < self.cands.len() && self.cands[self.cand_next] < from {
             self.cand_next += 1;
         }
@@ -598,7 +694,7 @@ impl PhraseCursor {
                 self.cand_next += 1;
                 // Every member holds `s` at a known (block, pair): its tf and
                 // positions are read there, with no cursor walked to it.
-                if let Some(norm) = bar_norm {
+                if let Some(norm) = tf_norm {
                     let mut min_tf = u32::MAX;
                     for (m, locs) in self.members.iter_mut().zip(&self.cand_locs) {
                         let (b, p) = locs[c];
@@ -606,6 +702,7 @@ impl PhraseCursor {
                     }
                     let ub = bm25::score_with_dl_norm_k1(self.idf_weight, min_tf, norm.get(s));
                     if ub < bar {
+                        count_work!(PhrasePrefilterDropped, 1);
                         continue;
                     }
                 }
@@ -635,6 +732,7 @@ impl PhraseCursor {
             // A skip into a dense block may hold just the one doc it landed
             // on; the batch needs the whole block.
             d.hold_whole_block();
+            count_work!(PhraseDriverBlocks, 1);
             let first = d.current_doc_id();
             let block_last = d.current_block_last_doc_id();
             self.refill_from = block_last.checked_add(1);
@@ -642,13 +740,15 @@ impl PhraseCursor {
             // smallest member block max over its range scaled to the
             // phrase idf. Under the bar, the block is skipped whole before
             // any of its docs is aligned or its positions read.
-            if bar_norm.is_some() && self.block_max_in_range(first, block_last) < bar {
+            if bar_norm.is_some() && self.block_bound_under(first, block_last, bar, driver) {
+                count_work!(PhraseDriverBlocksBoundSkipped, 1);
                 continue;
             }
             let d = source_cursor(&mut self.members, &mut self.filters, driver, true);
             self.cands.clear();
             self.cands
                 .extend_from_slice(&d.block_doc_ids[d.pos..d.block_n]);
+            count_work!(PhraseCandsFromDriver, self.cands.len());
             self.cand_next = 0;
             // A driving member's candidates sit at their own pair indices in
             // its decoded block; each other member's filter records where it
@@ -661,6 +761,27 @@ impl PhraseCursor {
             }
             if driver < n_members {
                 self.cand_locs[driver].extend((0..self.cands.len() as u32).map(|i| (b, pos0 + i)));
+                // The phrase's tf at a doc is at most the driver's, so the
+                // score at the driver's tf bounds the phrase's: a candidate
+                // under the bar there is dropped before any other source
+                // filters it. Its tfs are the driver's decoded block.
+                if let Some(norm) = tf_norm {
+                    let (cands, locs) = (&mut self.cands, &mut self.cand_locs[driver]);
+                    let lead = &mut self.members[driver];
+                    let mut w = 0usize;
+                    for r in 0..cands.len() {
+                        let (s, (lb, lp)) = (cands[r], locs[r]);
+                        let tf = lead.located_tf(lb as usize, lp as usize);
+                        let keep =
+                            bm25::score_with_dl_norm_k1(self.idf_weight, tf, norm.get(s)) >= bar;
+                        count_work!(PhraseLeadPrefilterDropped, !keep);
+                        cands[w] = s;
+                        locs[w] = (lb, lp);
+                        w += usize::from(keep);
+                    }
+                    cands.truncate(w);
+                    locs.truncate(w);
+                }
             }
             for oi in 1..self.batch_order.len() {
                 if self.cands.is_empty() {
@@ -673,6 +794,13 @@ impl PhraseCursor {
                 };
                 source_cursor(&mut self.members, &mut self.filters, si, false)
                     .retain_contained_located(&mut self.cands, &mut locs, &mut self.kept);
+                #[cfg(any(test, feature = "work-counts"))]
+                match oi {
+                    1 => count_work!(PhraseCandsAfterSource1, self.cands.len()),
+                    2 => count_work!(PhraseCandsAfterSource2, self.cands.len()),
+                    3 => count_work!(PhraseCandsAfterSource3, self.cands.len()),
+                    _ => count_work!(PhraseCandsAfterSource4, self.cands.len()),
+                }
                 match si < n_members {
                     true => self.cand_locs[si] = locs,
                     false => self.filter_locs = locs,
@@ -691,12 +819,15 @@ impl PhraseCursor {
     /// through a walk cursor.
     fn verify_located(&mut self, c: usize) -> Result<u32, FtsError> {
         let locs = &self.cand_locs;
+        let sloppy = (self.slop > 0).then_some((self.slop, &mut self.sloppy));
         self.current_tf = verify_members(
             &mut self.members,
             &self.member_at,
             &self.verify_order,
             &self.position_offsets,
             &mut self.verify_scratch,
+            sloppy,
+            &mut self.current_freq,
             |m, j| {
                 let (b, p) = locs[j][c];
                 m.located_positions(b as usize, p as usize)
@@ -719,12 +850,15 @@ impl PhraseCursor {
         // and `decode_current_positions` needs the whole block (its pair
         // index and tf run). Only a plain walk leaves the block decoded,
         // so these calls are not optional.
+        let sloppy = (self.slop > 0).then_some((self.slop, &mut self.sloppy));
         self.current_tf = verify_members(
             &mut self.members,
             &self.member_at,
             &self.verify_order,
             &self.position_offsets,
             &mut self.verify_scratch,
+            sloppy,
+            &mut self.current_freq,
             |m, _| {
                 m.cursor.materialize_at(aligned);
                 m.decode_current_positions()
@@ -737,7 +871,39 @@ impl PhraseCursor {
     /// per-doc BM25 normalization.
     #[inline]
     pub(super) fn score_current(&self, dl_norm_k1: f32) -> f32 {
-        bm25::score_with_dl_norm_k1(self.idf_weight, self.current_tf, dl_norm_k1)
+        match self.slop {
+            0 => bm25::score_with_dl_norm_k1(self.idf_weight, self.current_tf, dl_norm_k1),
+            _ => bm25::score_freq_with_dl_norm_k1(self.idf_weight, self.current_freq, dl_norm_k1),
+        }
+    }
+
+    /// Whether the phrase's block-level bound over `[range_start,
+    /// range_end]` ([`Self::block_max_in_range`]) is under `bar`, reading
+    /// member `lead`'s bound first and the others only while the minimum
+    /// so far is not already under. The answer is the full bound's: a
+    /// minimum read in any order is the same minimum. The lead's bound is
+    /// its one block's, the cheapest to read.
+    fn block_bound_under(
+        &mut self,
+        range_start: u32,
+        range_end: u32,
+        bar: f32,
+        lead: usize,
+    ) -> bool {
+        if lead >= self.members.len() || self.slop > 0 {
+            return self.block_max_in_range(range_start, range_end) < bar;
+        }
+        let mut min_scaled = f32::INFINITY;
+        let others = (0..self.members.len()).filter(|&m| m != lead);
+        for m in once(lead).chain(others) {
+            let c = &mut self.members[m].cursor;
+            min_scaled =
+                min_scaled.min(c.block_max_in_range(range_start, range_end) / c.idf_weight);
+            if self.idf_weight * min_scaled < bar {
+                return true;
+            }
+        }
+        false
     }
 
     /// Phrase-scaled block-level upper bound over `[range_start,
@@ -749,6 +915,16 @@ impl PhraseCursor {
             self.idf_weight > 0.0,
             "an unscored phrase has no block bound"
         );
+        if self.slop > 0 {
+            // Summed over query positions, as the term-level bound (see the
+            // type docs): a repeated member counts once per position.
+            let scaled: Vec<f32> = self
+                .members
+                .iter_mut()
+                .map(|m| m.cursor.block_max_in_range(range_start, range_end) / m.cursor.idf_weight)
+                .collect();
+            return self.idf_weight * self.member_at.iter().map(|&m| scaled[m]).sum::<f32>();
+        }
         let mut min_scaled = f32::INFINITY;
         for m in self.members.iter_mut() {
             let b = m.cursor.block_max_in_range(range_start, range_end);
@@ -964,24 +1140,29 @@ mod tests {
 
     use std::{
         slice,
-        sync::{Arc, OnceLock},
+        sync::{Arc, OnceLock, mpsc},
+        time::Duration,
     };
 
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use roaring::RoaringBitmap;
+    use tokio::time::timeout;
 
     use super::{super::test_util::*, *};
     use crate::{
         superfile::{
             fts::{
                 builder::FtsBuilder,
+                posting::BLOCK_LEN,
                 reader::{
-                    BoolMode, FtsReader, OpenOptions, QueryIdf, core::ClauseLists,
+                    BoolMode, FtsReader, OpenOptions, QueryIdf, Work,
+                    core::{ClauseLists, on_pool_or_here},
                     cursor::CursorUse,
+                    take_work_counts,
                 },
                 tokenize::Phrase,
             },
-            id_space::{FtsDocId, RowId},
+            id_space::{Admitted, FtsDocId, RowId},
             lazy_source::LazyByteSource,
         },
         test_helpers::{brute_force_bm25::BruteForceBm25, default_tokenizer},
@@ -1199,6 +1380,54 @@ mod tests {
         }
     }
 
+    /// A ranked phrase walk drops a candidate on the driver's own tf
+    /// before any other member filters it, and skips a block on the
+    /// driver's bound first; the top-k is unchanged, ties included.
+    /// - Every 7th doc: `the movement of the people`, one occurrence, all
+    ///   the same length, so many tie at the k-th score.
+    /// - Every 91st: `the movement the movement`, two occurrences.
+    /// - Every 7th + 3: `movement` four times and no phrase: a high driver
+    ///   tf that never verifies.
+    #[tokio::test]
+    async fn lead_gates_keep_topk_exact() {
+        const N_DOCS: u32 = BLOCK_LEN as u32 * 20;
+        let r = open_positional((0..N_DOCS).map(|d| {
+            match (d % 91, d % 7) {
+                (0, _) => "the movement the movement",
+                (_, 0) => "the movement of the people",
+                (_, 3) => "movement movement movement movement filler",
+                _ => "the people of the town",
+            }
+            .to_string()
+        }));
+        let phrases = phrase(&["the", "movement"]);
+        let clauses = || ClauseLists {
+            should_phrases: &phrases,
+            ..ClauseLists::default()
+        };
+        // k above the match count: the bar stays at negative infinity and
+        // nothing is pruned — the reference.
+        let mut all = r
+            .search_excluding("title", clauses(), N_DOCS as usize + 1, f32::NEG_INFINITY)
+            .await
+            .expect("unpruned");
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let _ = take_work_counts();
+        for k in [1usize, 5, 20, 60, 61, 200] {
+            let pruned = r
+                .search_excluding("title", clauses(), k, f32::NEG_INFINITY)
+                .await
+                .expect("pruned");
+            let want: Vec<_> = all.iter().take(k).map(|h| (h.0, h.1.to_bits())).collect();
+            let got: Vec<_> = pruned.iter().map(|h| (h.0, h.1.to_bits())).collect();
+            assert_eq!(got, want, "k={k}");
+        }
+        assert!(
+            take_work_counts().get(Work::PhraseLeadPrefilterDropped) > 0,
+            "the lead's tf dropped candidates"
+        );
+    }
+
     /// The block-batched ranked walk and the doc-at-a-time unranked walk
     /// must visit the same verified matches with the same tfs, from any
     /// mix of consecutive advances and skips. The rarest member's blocks
@@ -1231,7 +1460,15 @@ mod tests {
         let phrases = phrase(&["the", "mid", "rare"]);
         let build = || async {
             let (mut atoms, _) = r
-                .build_atom_cursors(0, &[], &phrases, QueryIdf::ThisFile, None, CursorUse::Score)
+                .build_atom_cursors(
+                    0,
+                    &[],
+                    &phrases,
+                    QueryIdf::ThisFile,
+                    None,
+                    CursorUse::Score,
+                    None,
+                )
                 .await
                 .expect("atoms");
             match atoms.remove(0).expect("phrase present") {
@@ -1566,6 +1803,7 @@ mod tests {
                 QueryIdf::ThisFile,
                 None,
                 purpose,
+                None,
             )
             .await
             .expect("build atoms");
@@ -1590,8 +1828,66 @@ mod tests {
         Bytes::from(b.finish().expect("finish"))
     }
 
+    /// How long the pool test waits on a match while the pool is held.
+    const POOL_HELD_FOR: Duration = Duration::from_millis(300);
+
     fn open_positional(docs: impl Iterator<Item = String>) -> FtsReader {
         FtsReader::open(positional_blob(docs), POSITIONAL_JSON).expect("open")
+    }
+
+    /// A phrase match given the reader pool runs there, and finds the rows it
+    /// finds here.
+    /// - 200 docs: a quarter hold `pope leo`, a quarter `leo the pope`.
+    /// - With the pool's one thread held, the match cannot finish.
+    /// - Released, it finds the same rows as a match without a pool.
+    ///
+    /// So the walk really runs on the pool, and the pool changes no row.
+    #[tokio::test]
+    async fn a_phrase_match_on_the_pool_finds_the_rows_it_finds_here() {
+        let r = open_positional((0..200).map(|i| match i % 4 {
+            0 => "pope leo xiv".to_owned(),
+            1 => "leo the pope".to_owned(),
+            _ => format!("filler {i}"),
+        }));
+        let phrases = [Phrase::adjacent(vec!["pope".to_owned(), "leo".to_owned()])];
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("pool");
+        let (here, _) = r
+            .atoms_match_ids_prefetched("title", &[], &phrases, BoolMode::And, None, None)
+            .await
+            .expect("match here");
+        let (on_pool, _) = r
+            .atoms_match_ids_prefetched("title", &[], &phrases, BoolMode::And, None, Some(&pool))
+            .await
+            .expect("match on the pool");
+        assert_eq!(here.len(), 50);
+        assert_eq!(here, on_pool);
+        let (release, held) = mpsc::channel::<()>();
+        pool.spawn(move || {
+            let _ = held.recv();
+        });
+        let blocked = timeout(
+            POOL_HELD_FOR,
+            r.atoms_match_ids_prefetched("title", &[], &phrases, BoolMode::And, None, Some(&pool)),
+        )
+        .await;
+        assert!(blocked.is_err(), "the match waits for the pool");
+        release.send(()).expect("release the pool");
+        let thread = || rayon::current_thread_index();
+        assert!(
+            on_pool_or_here(Some(&pool), "probe", thread)
+                .await
+                .expect("pool")
+                .is_some()
+        );
+        assert!(
+            on_pool_or_here(None, "probe", thread)
+                .await
+                .expect("here")
+                .is_none()
+        );
     }
 
     /// Phrases whose matching occurrence lies deep in a common member's run,
@@ -1732,6 +2028,87 @@ mod tests {
         assert_eq!(seen, vec![(0, 2), (2, 1), (4, 3)]);
     }
 
+    /// The work counters see one phrase walk: one driver block (the rare
+    /// member's ten docs), ten candidates verified, every one a match.
+    #[tokio::test]
+    async fn phrase_work_counters_track_one_driver_block() {
+        const DOCS: u32 = 100;
+        const EVERY: u32 = 10;
+        let r = open_positional((0..DOCS).map(|d| match d % EVERY {
+            0 => "rare common".to_string(),
+            _ => "common filler".to_string(),
+        }));
+        // Reset first: building the cursor already seeks its first match.
+        let _ = take_work_counts();
+        let mut pc = phrase_cursor(&r, &["rare", "common"], CursorUse::Match).await;
+        let mut matches = 0u64;
+        while !pc.is_exhausted() {
+            matches += 1;
+            let next = pc.current_doc_id() + 1;
+            pc.seek_match(next, f32::NEG_INFINITY, None).expect("seek");
+        }
+        let w = take_work_counts();
+        let rare_docs = u64::from(DOCS / EVERY);
+        assert_eq!(matches, rare_docs);
+        assert_eq!(w.get(Work::PhraseDriverBlocks), 1);
+        assert_eq!(w.get(Work::PhraseCandsFromDriver), rare_docs);
+        assert_eq!(w.get(Work::PhraseCandsAfterSource1), rare_docs);
+        assert_eq!(w.get(Work::PhraseVerifyCalls), rare_docs);
+        assert_eq!(w.get(Work::PhraseVerifiedDocs), rare_docs);
+    }
+
+    /// A packed member block the batch filter just decoded is not decoded
+    /// again. The filter decodes doc ids and tfs through the probe, which
+    /// ends the batch on the last member block it reached; reading a
+    /// survivor's positions there copies those tfs. Every block whose
+    /// positions are located has its tfs either copied or decoded, once.
+    /// - 20,000 docs; `mid` in every 20th (packed blocks, one doc with
+    ///   tf 200); `rare mid` in every 500th.
+    #[tokio::test]
+    async fn packed_member_block_tfs_are_decoded_once() {
+        const DOCS: u32 = 20_000;
+        const MID_EVERY: u32 = 20;
+        const RARE_EVERY: u32 = 500;
+        const HIGH_TF_DOC: u32 = 40;
+        const HIGH_TF: usize = 200;
+        let r = open_positional((0..DOCS).map(|d| {
+            if d % RARE_EVERY == 0 {
+                "rare mid".to_string()
+            } else if d == HIGH_TF_DOC {
+                vec!["mid"; HIGH_TF].join(" ")
+            } else if d % MID_EVERY == 0 {
+                "mid filler".to_string()
+            } else {
+                "filler".to_string()
+            }
+        }));
+        let layout = r
+            .term_layout("title", "mid")
+            .await
+            .expect("layout")
+            .expect("mid present");
+        assert!(layout.packed_blocks > 0, "fixture needs packed mid blocks");
+        let _ = take_work_counts();
+        let mut pc = phrase_cursor(&r, &["rare", "mid"], CursorUse::Match).await;
+        let mut matches = 0u32;
+        while !pc.is_exhausted() {
+            matches += 1;
+            let next = pc.current_doc_id() + 1;
+            pc.seek_match(next, f32::NEG_INFINITY, None).expect("seek");
+        }
+        let w = take_work_counts();
+        assert_eq!(matches, DOCS / RARE_EVERY);
+        assert!(
+            w.get(Work::PhraseTfCopy) >= 1,
+            "the probe's block is copied"
+        );
+        assert_eq!(
+            w.get(Work::PhraseTfDecode) + w.get(Work::PhraseTfCopy),
+            w.get(Work::PhraseGroupLocates),
+            "one tf read per located block"
+        );
+    }
+
     /// A ranked walk under a finite bar pre-screens each candidate by the
     /// score at its members' smallest tf. An inline member (one doc, one
     /// occurrence) has no stored tf to read; it counts as one, so its doc
@@ -1807,6 +2184,7 @@ mod tests {
         let gapped = |terms: &[&str], offsets: &[u32]| Phrase {
             terms: terms.iter().map(|t| t.to_string()).collect(),
             offsets: offsets.to_vec(),
+            slop: 0,
         };
         let phrases = [
             Phrase::adjacent(
@@ -1904,7 +2282,7 @@ mod tests {
                 .set(lazy.dict_range.clone())
                 .expect("refused once");
             let (ids, from_memo) = lazy
-                .atoms_match_ids_prefetched("title", &[], one, BoolMode::And, Some(&memo))
+                .atoms_match_ids_prefetched("title", &[], one, BoolMode::And, Some(&memo), None)
                 .await
                 .expect("memo match ids");
             // The memo spares the one dictionary read the plan counts.
@@ -2172,7 +2550,7 @@ mod tests {
                     negatives: negs,
                     must_phrases: &must_phrases,
                     negative_phrases: &neg_phrases,
-                    allow: allowed.clone(),
+                    allow: allowed.clone().map(Admitted::Rows),
                     ..ClauseLists::default()
                 };
                 let label = format!("{label} allow={}", allowed.is_some());
@@ -2271,6 +2649,200 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Slops the sloppy-phrase tests walk.
+    const TEST_SLOPS: [u32; 4] = [0, 1, 2, 3];
+    /// Docs in the sloppy-phrase text-scan corpus.
+    const SLOPPY_SCAN_DOCS: usize = 600;
+    /// Most words in one of its docs.
+    const SLOPPY_SCAN_MAX_WORDS: u64 = 30;
+    /// Tolerance on a sloppy frequency read back from the cursor.
+    const SLOPPY_FREQ_TOLERANCE: f32 = 1e-5;
+
+    /// What a sloppy phrase holds in one doc by scanning its words: the
+    /// matches and the frequency [`SloppyMatcher`] gives over the words'
+    /// positions, or for slop 0 the exact occurrences, each weighing 1.
+    /// `None` when the doc lacks a term.
+    fn sloppy_scan(doc: &[&str], terms: &[&str], slop: u32) -> Option<(u32, f32)> {
+        if terms.iter().any(|t| !doc.contains(t)) {
+            return None;
+        }
+        if slop == 0 {
+            let tf = doc.windows(terms.len()).filter(|w| *w == terms).count() as u32;
+            return Some((tf, tf as f32));
+        }
+        let owned: Vec<String> = terms.iter().map(|t| t.to_string()).collect();
+        let (distinct, list_at) = distinct_members(&owned);
+        let lists: Vec<Vec<u32>> = distinct
+            .iter()
+            .map(|t| {
+                (0..doc.len() as u32)
+                    .filter(|&p| doc[p as usize] == *t)
+                    .collect()
+            })
+            .collect();
+        if lists.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let offsets: Vec<u32> = (0..terms.len() as u32).collect();
+        Some(SloppyMatcher::default().matches(|l| &lists[l], &list_at, &offsets, slop, false))
+    }
+
+    /// A sloppy phrase walked over real postings and positions, scored and
+    /// matched, finds exactly the docs, matches and frequencies a scan of
+    /// the words gives, for every slop, distinct and repeated terms, either
+    /// order.
+    #[tokio::test]
+    async fn sloppy_phrases_match_a_text_scan() {
+        let mut rng = StdRng::seed_from_u64(0x5106_9e11);
+        let words = ["w", "m", "z", "q"];
+        let docs: Vec<Vec<&str>> = (0..SLOPPY_SCAN_DOCS)
+            .map(|_| {
+                let len = 1 + rng.random_range(0..SLOPPY_SCAN_MAX_WORDS) as usize;
+                (0..len)
+                    .map(|_| words[rng.random_range(0..words.len())])
+                    .collect()
+            })
+            .collect();
+        let r = open_positional(docs.iter().map(|d| d.join(" ")));
+        let norms = r.columns[0].dl_norm_k1();
+        let shapes: [&[&str]; 5] = [
+            &["w", "m"],
+            &["m", "w"],
+            &["w", "q", "m"],
+            &["q", "w", "z"],
+            &["m", "w", "m"],
+        ];
+        for terms in shapes {
+            for slop in TEST_SLOPS {
+                let expected: Vec<(u32, u32, f32)> = docs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, d)| {
+                        let (count, freq) = sloppy_scan(d, terms, slop)?;
+                        (count > 0).then_some((i as u32, count, freq))
+                    })
+                    .collect();
+                assert!(!expected.is_empty(), "{terms:?}~{slop} occurs");
+                let p = phrase(terms)[0].clone().with_slop(slop);
+                let mut scored = phrase_atom(&r, &p, CursorUse::Score).await;
+                let mut seen = Vec::new();
+                while !scored.is_exhausted() {
+                    seen.push((
+                        scored.current_doc_id(),
+                        scored.current_tf,
+                        scored.current_freq,
+                    ));
+                    let next = scored.current_doc_id() + 1;
+                    scored
+                        .seek_match(next, f32::NEG_INFINITY, Some(norms))
+                        .expect("seek");
+                }
+                assert_eq!(seen.len(), expected.len(), "scored {terms:?}~{slop}");
+                for (got, want) in seen.iter().zip(&expected) {
+                    assert_eq!((got.0, got.1), (want.0, want.1), "scored {terms:?}~{slop}");
+                    assert!(
+                        (got.2 - want.2).abs() < SLOPPY_FREQ_TOLERANCE,
+                        "freq {terms:?}~{slop} doc {}: {} vs {}",
+                        got.0,
+                        got.2,
+                        want.2
+                    );
+                }
+                let mut matched = phrase_atom(&r, &p, CursorUse::Match).await;
+                let mut docs_seen = Vec::new();
+                while !matched.is_exhausted() {
+                    docs_seen.push(matched.current_doc_id());
+                    let next = matched.current_doc_id() + 1;
+                    matched.skip_to(next).expect("skip");
+                }
+                let want: Vec<u32> = expected.iter().map(|e| e.0).collect();
+                assert_eq!(docs_seen, want, "matched {terms:?}~{slop}");
+            }
+        }
+    }
+
+    /// A sloppy phrase's frequency can pass every member's tf, so its bound
+    /// is summed, not the smallest member's. Every doc's score stays under
+    /// the cursor's term and block bounds, and a pruned top-k equals the
+    /// unpruned walk's, on a corpus where most matching docs hold one
+    /// `the` beside two `movement`s (`"the movement"~2` matches twice there,
+    /// a frequency above `the`'s tf of 1).
+    #[tokio::test]
+    async fn sloppy_phrase_bounds_hold_and_pruning_agrees_with_the_unpruned_walk() {
+        const N_DOCS: u32 = BLOCK_LEN as u32 * 24;
+        let r = open_positional((0..N_DOCS).map(|d| {
+            match d % 11 {
+                0 => "movement the movement",
+                3 => "the people movement",
+                5 => "movement the movement the movement the",
+                7 => "movement filler filler the",
+                _ => "people of the town",
+            }
+            .to_string()
+        }));
+        let norms = r.columns[0].dl_norm_k1();
+        // Distinct words, and a phrase repeating one: its bounds count the
+        // repeated word once per position it holds.
+        for words in [
+            &["the", "movement"][..],
+            &["movement", "the", "movement"][..],
+        ] {
+            let phrases = vec![phrase(words)[0].clone().with_slop(2)];
+            let mut pc = phrase_atom(&r, &phrases[0], CursorUse::Score).await;
+            // Over every document, the block bound is the term bound: both sum
+            // the members' bounds over the phrase's positions.
+            let whole = pc.block_max_in_range(0, N_DOCS - 1);
+            assert!(
+                (whole - pc.term_max_bm25).abs() <= 1e-4 * pc.term_max_bm25,
+                "{words:?}: block bound {whole} over every document, term bound {}",
+                pc.term_max_bm25
+            );
+            let mut matched = 0usize;
+            while !pc.is_exhausted() {
+                let d = pc.current_doc_id();
+                let score = pc.score_current(norms.get(d));
+                assert!(
+                    score <= pc.term_max_bm25 + 1e-6,
+                    "{words:?} doc {d}: {score} over the term bound {}",
+                    pc.term_max_bm25
+                );
+                let block = pc.block_max_in_range(d, d);
+                assert!(
+                    score <= block + 1e-6,
+                    "{words:?} doc {d}: {score} over the block bound {block}"
+                );
+                matched += 1;
+                pc.seek_match(d + 1, f32::NEG_INFINITY, Some(norms))
+                    .expect("seek");
+            }
+            assert!(matched > 0, "{words:?}");
+            let clauses = || ClauseLists {
+                should_phrases: &phrases,
+                ..ClauseLists::default()
+            };
+            let mut all = r
+                .search_excluding("title", clauses(), N_DOCS as usize + 1, f32::NEG_INFINITY)
+                .await
+                .expect("unpruned");
+            all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            assert_eq!(all.len(), matched, "{words:?}");
+            for k in [1usize, 5, 20, 100] {
+                let pruned = r
+                    .search_excluding("title", clauses(), k, f32::NEG_INFINITY)
+                    .await
+                    .expect("pruned");
+                assert_eq!(pruned.len(), k, "{words:?} k={k}");
+                for (i, ((dp, sp), (da, sa))) in pruned.iter().zip(&all).enumerate() {
+                    assert_eq!(dp, da, "{words:?} doc k={k} rank {i}");
+                    assert!(
+                        (sp - sa).abs() < 1e-4,
+                        "{words:?} score k={k} rank {i}: {sp} vs {sa}"
+                    );
                 }
             }
         }

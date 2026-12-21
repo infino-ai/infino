@@ -59,7 +59,9 @@ use crate::{
     supertable::{
         error::QueryError,
         handle::SupertableReader,
-        manifest::{ManifestSnapshot, SuperfileEntry},
+        manifest::{
+            ManifestSnapshot, SectionWalkHold, SuperfileEntry, warm_section_groups_blocking,
+        },
         query::{
             SuperfileHit,
             candidate::literal_key,
@@ -195,11 +197,22 @@ impl MatchOrder {
     /// superfiles adjacent in the walk's order hold ranges of the column
     /// that do not overlap, over the superfiles whose statistics rank it.
     fn ranges_separate(&self) -> bool {
+        // The walk reads every superfile's statistics for the column. On a
+        // table with no metadata cache those live in the sections' objects,
+        // so read the groups that hold them together first: reading them
+        // one at a time here would be one serial range GET per part on
+        // this thread.
+        warm_section_groups_blocking(&self.manifest.superfiles, &[self.field]);
+        // A part's groups at a time: the warm-up holds none.
+        let mut walk = SectionWalkHold::default();
         let mut walk_order: Vec<(u64, u64)> = self
             .manifest
             .superfiles
             .iter()
-            .filter_map(|entry| self.rank_range(entry))
+            .filter_map(|entry| {
+                walk.enter(entry, &[self.field]);
+                self.rank_range(entry)
+            })
             .collect();
         walk_order.sort_unstable_by_key(|&(best, _)| Reverse(best));
         let separated = walk_order
@@ -222,9 +235,14 @@ impl MatchOrder {
     /// in a type the table has since left: the walk cannot then know what
     /// it leaves out.
     pub(crate) fn best_ranks<P>(&self, units: &[(Arc<SuperfileEntry>, P)]) -> Option<Vec<u64>> {
+        // A part's statistics groups at a time (see `SectionWalkHold`).
+        let mut walk = SectionWalkHold::default();
         units
             .iter()
-            .map(|(entry, _)| self.rank_range(entry).map(|(best, _)| best))
+            .map(|(entry, _)| {
+                walk.enter(entry, &[self.field]);
+                self.rank_range(entry).map(|(best, _)| best)
+            })
             .collect()
     }
 

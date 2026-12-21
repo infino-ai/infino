@@ -9,12 +9,12 @@
 use std::{cmp::Reverse, collections::BinaryHeap, str::from_utf8};
 
 use bytes::Bytes;
+use rayon::ThreadPool;
+use roaring::RoaringBitmap;
 
-#[cfg(any(test, feature = "test-helpers"))]
-use super::cursor::TermMeta;
 use super::{
     core::*,
-    cursor::{CursorUse, TermCursor},
+    cursor::{CursorUse, TermCursor, TermMeta},
     filter::AtomExcludeFilter,
     metadata::NormTable,
     options::BoolMode,
@@ -41,7 +41,7 @@ use crate::{
             short::short_df,
             tokenize::Phrase,
         },
-        id_space::{FtsDocId, RowId},
+        id_space::{FtsDocId, RowId, bitset_bitmap},
     },
     utils::terms::{DictEntry, make_key},
 };
@@ -72,6 +72,10 @@ pub(crate) struct TermIndexFact {
     pub(crate) entry: DictEntry,
     /// The term's best documents here, to the depth the caller asked for.
     pub(crate) head: TermHead,
+    /// Where a long-form term of a positional column keeps its positions here: their offset
+    /// within the positions region and their length, as its header records them. `None`
+    /// otherwise.
+    pub(crate) positions: Option<(u64, u32)>,
 }
 
 /// What one term contributes to the term index's tier from this
@@ -90,14 +94,18 @@ pub(crate) struct TermHead {
     pub(crate) buckets: Vec<(u8, u32)>,
 }
 
+/// The share of a blob's documents, one in this many, from which
+/// [`FtsReader::term_blob_id_bitmap`] ORs a term's postings into a bitset rather than listing them.
+const DENSE_TERM_SHARE: u64 = 256;
+
 impl FtsReader {
     /// Unranked doc-at-a-time walk over heterogeneous atoms, calling
     /// `on_doc` for every matching doc in ascending order. `And` walks
     /// the atoms' intersection (a phrase atom's own verification is
-    /// part of its cursor); `Or` walks their union. The shared spine
-    /// of the phrase-aware `token_match` / `count` entries.
+    /// part of its cursor); `Or` walks their union. `n_docs` is the file's
+    /// doc count, which picks how `Or` walks.
     pub(super) fn walk_atoms_match(
-        &self,
+        n_docs: u32,
         mut atoms: Vec<AnyCursor>,
         mode: BoolMode,
         mut filter: Option<AtomExcludeFilter>,
@@ -108,7 +116,7 @@ impl FtsReader {
             .map(AnyCursor::df_bound)
             .fold(0u64, u64::saturating_add);
         let sparse_union = matches!(mode, BoolMode::Or)
-            && or_walk_prefers_heap(atoms.len(), atom_postings, u64::from(self.n_docs));
+            && or_walk_prefers_heap(atoms.len(), atom_postings, u64::from(n_docs));
         match mode {
             BoolMode::Or if sparse_union => {
                 // A sparse union over many atoms: a heap keyed by current
@@ -245,12 +253,15 @@ impl FtsReader {
         phrases: &[Phrase<String>],
         mode: BoolMode,
     ) -> Result<(Vec<RowId>, MatchWork), FtsError> {
-        self.atoms_match_ids_prefetched(column, terms, phrases, mode, None)
+        self.atoms_match_ids_prefetched(column, terms, phrases, mode, None, None)
             .await
     }
 
     /// [`Self::atoms_match_ids`] with a memo of located postings: a term or
-    /// phrase member the memo holds is not looked up in the dictionary.
+    /// phrase member the memo holds is not looked up in the dictionary. With
+    /// a `pool`, the phrase cursors' first seek and the walk run on it, while
+    /// the reads stay on this task. Without one they run on the task that
+    /// polls this future.
     pub(crate) async fn atoms_match_ids_prefetched(
         &self,
         column: &str,
@@ -258,7 +269,25 @@ impl FtsReader {
         phrases: &[Phrase<String>],
         mode: BoolMode,
         prefetched: Option<&FetchedTermMemo>,
+        pool: Option<&ThreadPool>,
     ) -> Result<(Vec<RowId>, MatchWork), FtsError> {
+        let (docs, work) = self
+            .atoms_match_blob_ids_prefetched(column, terms, phrases, mode, prefetched, pool)
+            .await?;
+        Ok((self.ids_to_rows_async(docs).await?, work))
+    }
+
+    /// [`Self::atoms_match_ids_prefetched`] in blob ids, ascending, without reading the doc-id
+    /// map.
+    pub(crate) async fn atoms_match_blob_ids_prefetched(
+        &self,
+        column: &str,
+        terms: &[&str],
+        phrases: &[Phrase<String>],
+        mode: BoolMode,
+        prefetched: Option<&FetchedTermMemo>,
+        pool: Option<&ThreadPool>,
+    ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
         let column_id = self.resolve_column_id(column)?;
         // Unranked: built to match, so no global idf and no norms; the
         // column's length array is never read.
@@ -270,6 +299,7 @@ impl FtsReader {
                 QueryIdf::ThisFile,
                 prefetched,
                 CursorUse::Match,
+                pool,
             )
             .await?;
         let missing_and_atom = mode == BoolMode::And && built.iter().any(Option::is_none);
@@ -281,14 +311,17 @@ impl FtsReader {
         if missing_and_atom || atoms.is_empty() {
             return Ok((Vec::new(), work));
         }
-        let (walk, walk_ns) = timed_section(|| {
-            let mut out = Vec::new();
-            self.walk_atoms_match(atoms, mode, None, |d| out.push(FtsDocId::new(d)))
-                .map(|()| out)
-        });
+        let n_docs = self.n_docs;
+        let (walk, walk_ns) = on_pool_or_here(pool, "phrase walk", move || {
+            timed_section(|| {
+                let mut out = Vec::new();
+                Self::walk_atoms_match(n_docs, atoms, mode, None, |d| out.push(FtsDocId::new(d)))
+                    .map(|()| out)
+            })
+        })
+        .await?;
         work.kernel_cpu_ns = walk_ns;
-        let docs = walk?;
-        Ok((self.ids_to_rows_async(docs).await?, work))
+        Ok((walk?, work))
     }
 
     /// Phrase-aware unranked match **count** — the atoms sibling of
@@ -371,6 +404,7 @@ impl FtsReader {
                 QueryIdf::ThisFile,
                 prefetched,
                 CursorUse::Match,
+                None,
             )
             .await?;
         let missing_and_atom = mode == BoolMode::And && built.iter().any(Option::is_none);
@@ -395,6 +429,7 @@ impl FtsReader {
                     QueryIdf::ThisFile,
                     prefetched,
                     CursorUse::Match,
+                    None,
                 )
                 .await?;
             let neg_atoms: Vec<AnyCursor> = neg_built.into_iter().flatten().collect();
@@ -412,8 +447,7 @@ impl FtsReader {
         }
         let (walk, walk_ns) = timed_section(|| {
             let mut n = 0u64;
-            self.walk_atoms_match(atoms, mode, filter, |_| n += 1)
-                .map(|()| n)
+            Self::walk_atoms_match(self.n_docs, atoms, mode, filter, |_| n += 1).map(|()| n)
         });
         work.kernel_cpu_ns = walk_ns;
         Ok((walk?, work))
@@ -464,10 +498,101 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
     ) -> Result<(Vec<RowId>, MatchWork), FtsError> {
-        let column_id = self.resolve_column_id(column)?;
+        let (docs, work) = self
+            .token_match_prefetched_in_blob_ids(column, tokens, mode, prefetched, dict)
+            .await?;
+        Ok((self.ids_to_rows_async(docs).await?, work))
+    }
+
+    /// [`Self::token_match_prefetched`] in blob ids, ascending, without reading the doc-id map.
+    pub(crate) async fn token_match_prefetched_in_blob_ids(
+        &self,
+        column: &str,
+        tokens: &[&str],
+        mode: BoolMode,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
+        // An unknown column is an error even with no tokens to look up.
+        self.resolve_column_id(column)?;
         if tokens.is_empty() {
             return Ok((Vec::new(), MatchWork::default()));
         }
+        let (cursors, mut work) = self
+            .term_cursors_prefetched(column, tokens, prefetched, dict)
+            .await?;
+        let (docs, walk_ns) = timed_section(|| match mode {
+            BoolMode::And => {
+                // AND needs every token present; a missing token ⇒ empty
+                // set. Otherwise intersect via the same optimized
+                // block flat-merge the ranked scorer uses.
+                if cursors.len() != tokens.len() {
+                    return Vec::new();
+                }
+                self.collect_and_intersect(cursors)
+            }
+            BoolMode::Or => or_blob_ids(cursors),
+        });
+        work.kernel_cpu_ns = walk_ns;
+        Ok((docs, work))
+    }
+
+    /// The documents holding `term` in `column`, in blob ids, as a bitmap ([`term_bitmap`]).
+    /// Its postings are decoded on `pool` when they are many ([`on_pool_if_heavy`]).
+    pub(crate) async fn term_blob_id_bitmap(
+        &self,
+        column: &str,
+        term: &str,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+        pool: Option<&ThreadPool>,
+    ) -> Result<(RoaringBitmap, MatchWork), FtsError> {
+        let (cursors, mut work) = self
+            .term_cursors_prefetched(column, &[term], prefetched, dict)
+            .await?;
+        let n_docs = self.n_docs;
+        let mass = cursors.iter().map(|cursor| cursor.df).sum();
+        let (docs, walk_ns) = on_pool_if_heavy(pool, mass, "term bitmap", move || {
+            timed_section(|| term_bitmap(cursors, n_docs))
+        })
+        .await?;
+        work.kernel_cpu_ns = walk_ns;
+        Ok((docs?, work))
+    }
+
+    /// The documents holding `term` in `column`, in blob ids, ascending. Its postings are decoded
+    /// on `pool` when they are many ([`on_pool_if_heavy`]).
+    pub(super) async fn term_blob_ids(
+        &self,
+        column: &str,
+        term: &str,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+        pool: Option<&ThreadPool>,
+    ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
+        let (cursors, mut work) = self
+            .term_cursors_prefetched(column, &[term], prefetched, dict)
+            .await?;
+        let mass = cursors.iter().map(|cursor| cursor.df).sum();
+        let (docs, walk_ns) = on_pool_if_heavy(pool, mass, "term ids", move || {
+            timed_section(|| or_blob_ids(cursors))
+        })
+        .await?;
+        work.kernel_cpu_ns = walk_ns;
+        Ok((docs, work))
+    }
+
+    /// The cursors of `tokens` in `column` that this blob holds, each looked up in `prefetched`
+    /// where it holds the token and in the dictionary, read through `dict`, otherwise; and what
+    /// building them read.
+    async fn term_cursors_prefetched(
+        &self,
+        column: &str,
+        tokens: &[&str],
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(Vec<TermCursor>, MatchWork), FtsError> {
+        let column_id = self.resolve_column_id(column)?;
         // The dictionary only for tokens the memo lacks, read through `dict`.
         let (dict_bytes, fetched) = match prefetched.is_some_and(|m| m.covers(tokens)) {
             true => (None, false),
@@ -485,36 +610,21 @@ impl FtsReader {
                 None,
                 prefetched,
                 dict_bytes.as_ref().map(Bytes::as_ref),
+                false,
             )
             .await?
             .into_iter()
             .flatten()
             .collect();
-        // The cursors are built; a dictionary `dict` did not keep is not held through the walk and
-        // the row-map read below.
+        // The cursors are built, so a dictionary `dict` did not keep is let go before the walk and
+        // any doc-id map read after it.
         drop(dict_bytes);
-        // Tallied before the mode branch: the cursors that DID build cost
-        // their bytes even when a missing AND token empties the result.
-        // +1 for the dictionary fetch, when this call made it.
+        // The cursors that DID build cost their bytes even when a missing
+        // AND token empties the result. +1 for the dictionary fetch, when
+        // this call made it.
         let mut work = MatchWork::for_cursors(&cursors);
         work.planned_ranges += u64::from(fetched);
-        let (docs, walk_ns) = timed_section(|| match mode {
-            BoolMode::And => {
-                // AND needs every token present; a missing token ⇒ empty
-                // set. Otherwise intersect via the same optimized
-                // block flat-merge the ranked scorer uses.
-                if cursors.len() != tokens.len() {
-                    return Vec::new();
-                }
-                self.collect_and_intersect(cursors)
-            }
-            BoolMode::Or => or_merge_unranked(cursors)
-                .into_iter()
-                .map(FtsDocId::new)
-                .collect(),
-        });
-        work.kernel_cpu_ns = walk_ns;
-        Ok((self.ids_to_rows_async(docs).await?, work))
+        Ok((cursors, work))
     }
 
     /// The documents of `column` holding every one of `tokens` whose length is
@@ -549,6 +659,7 @@ impl FtsReader {
                 None,
                 prefetched,
                 dict_bytes.as_ref().map(Bytes::as_ref),
+                false,
             )
             .await?
             .into_iter()
@@ -751,6 +862,7 @@ impl FtsReader {
                 None,
                 None,
                 Some(dict_bytes),
+                false,
             )
             .await?;
         let norms = col_meta.dl_norm_k1();
@@ -759,14 +871,21 @@ impl FtsReader {
             .zip(cursors)
             .map(|(entry, cursor)| {
                 let mut cursor = cursor?;
+                let entry = entry?;
+                let long = matches!(entry, DictEntry::Pfor { short: false, .. });
+                let positions = (long && col_meta.positions)
+                    .then(|| TermMeta::parse_head(&cursor.bytes, 0, true).ok())
+                    .flatten()
+                    .map(|(meta, _)| (meta.positions_offset, meta.positions_length));
                 // A depth of zero is read as one: an empty head would read
                 // as a term no document carries.
                 let (head, bound) = self.head_of(&mut cursor, norms, head_depth.max(1));
                 Some(TermIndexFact {
                     df: cursor.df,
                     bound,
-                    entry: entry?,
+                    entry,
                     head,
+                    positions,
                 })
             })
             .collect())
@@ -880,6 +999,7 @@ impl FtsReader {
                         bound,
                         entry,
                         head,
+                        positions: None,
                     })
                 }
                 DictEntry::Pfor { .. } => {
@@ -1107,6 +1227,52 @@ impl FtsReader {
     }
 }
 
+/// The documents `cursors` (one term's, or none) hold in a blob of `n_docs` documents, as a
+/// bitmap. A term holding at least one document in [`DENSE_TERM_SHARE`] has its postings ORed
+/// straight into a bitset of the blob's documents, which becomes the bitmap whole: no list of its
+/// documents is made. A keyword value is often such a term, a sizeable share of a merged file's
+/// millions of documents. A rarer term is listed and appended.
+fn term_bitmap(cursors: Vec<TermCursor>, n_docs: u32) -> Result<RoaringBitmap, FtsError> {
+    match cursors.as_slice() {
+        [cursor] if cursor.df.saturating_mul(DENSE_TERM_SHARE) >= u64::from(n_docs) => {
+            // The bitset spans this blob's documents; a list reaching past them is a
+            // damaged blob, refused before it can index out of the bitset.
+            let last = match cursor.predecoded {
+                true => cursor.block_doc_ids[..cursor.block_n].iter().max().copied(),
+                false => cursor.blocks.last().map(|block| block.last_doc_id),
+            };
+            if last.is_some_and(|doc| doc >= n_docs) {
+                return Err(FtsError::Read(ReadError::Malformed(
+                    "fts posting names a document past the blob's end".into(),
+                )));
+            }
+            let mut bits = vec![0u64; n_docs as usize / u64::BITS as usize + 1];
+            or_cursors_into_bitset(&mut bits, &cursors);
+            Ok(bitset_bitmap(&bits))
+        }
+        _ => {
+            let docs = or_merge_unranked(cursors);
+            // The ids stand for rows where the blob is in row order: one past the blob's
+            // end is a damaged blob, refused before it names a row the file does not hold.
+            if docs.last().is_some_and(|&doc| doc >= n_docs) {
+                return Err(FtsError::Read(ReadError::Malformed(
+                    "fts posting names a document past the blob's end".into(),
+                )));
+            }
+            Ok(RoaringBitmap::from_sorted_iter(docs.iter().copied())
+                .unwrap_or_else(|_| docs.into_iter().collect()))
+        }
+    }
+}
+
+/// The documents any of `cursors` holds, in blob ids, ascending.
+fn or_blob_ids(cursors: Vec<TermCursor>) -> Vec<FtsDocId> {
+    or_merge_unranked(cursors)
+        .into_iter()
+        .map(FtsDocId::new)
+        .collect()
+}
+
 /// The posting form one term takes in one file — see
 /// [`FtsReader::term_layout`].
 #[cfg(any(test, feature = "test-helpers"))]
@@ -1284,6 +1450,13 @@ mod tests {
                 .0
                 .is_empty()
         );
+        // An unknown column is an error, with tokens or without.
+        for tokens in [&["rust"][..], &[]] {
+            assert!(matches!(
+                r.token_match("nope", tokens, BoolMode::Or).await,
+                Err(FtsError::UnknownColumn(column)) if column == "nope"
+            ));
+        }
     }
 
     #[tokio::test]
@@ -2273,5 +2446,86 @@ mod tests {
             .await
             .expect("candidates");
         assert_eq!(rows, vec![0], "the one row equal to the value");
+    }
+
+    #[tokio::test]
+    async fn a_term_s_blob_id_bitmap_holds_its_postings_dense_or_sparse() {
+        // A blob of 3,000 documents, in row order and reordered, with a term in every document,
+        // one in every other, one in every 300th (dense enough for the bitset at 1 in 256 only
+        // just not), a handful, one, and none:
+        // - each term's bitmap equals its listed postings, in blob ids;
+        // - the dense and the listed paths both run.
+        // This test pins that a term's bitmap is its postings, however it is built.
+        let docs: Vec<String> = (0..3_000)
+            .map(|n| {
+                let mut words = vec!["all"];
+                if n % 2 == 0 {
+                    words.push("half");
+                }
+                if n % 300 == 0 {
+                    words.push("sparse");
+                }
+                if [3, 700, 2_999].contains(&n) {
+                    words.push("few");
+                }
+                if n == 1_234 {
+                    words.push("one");
+                }
+                words.join(" ")
+            })
+            .collect();
+        let refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+        let reversed: Vec<u32> = (0..3_000).rev().collect();
+        for order in [None, Some(reversed.as_slice())] {
+            let (blob, json) = build_standard_blob_with(&refs, order);
+            let r = FtsReader::open(blob, &json).expect("open");
+            for term in ["all", "half", "sparse", "few", "one", "absent"] {
+                let dict = QueryDict::default();
+                let (listed, _) = r
+                    .token_match_prefetched_in_blob_ids("body", &[term], BoolMode::Or, None, &dict)
+                    .await
+                    .expect("listed");
+                let listed: RoaringBitmap = listed.iter().map(|id| id.get()).collect();
+                let (bitmap, _) = r
+                    .term_blob_id_bitmap("body", term, None, &QueryDict::default(), None)
+                    .await
+                    .expect("bitmap");
+                assert_eq!(bitmap, listed, "{term}, reordered: {}", order.is_some());
+            }
+        }
+    }
+
+    /// Documents a blob holds in the damaged-blob bitmap test, and the fewer its header claims.
+    const DAMAGED_DOCS: u32 = 3_000;
+    const DAMAGED_CLAIMED_DOCS: u32 = 1_000;
+
+    #[tokio::test]
+    async fn a_term_whose_postings_pass_the_blob_is_refused() {
+        // A blob of DAMAGED_DOCS documents, each holding `all` and the last also `rare`, read as
+        // though it held only DAMAGED_CLAIMED_DOCS, so both terms' postings name documents past
+        // its end:
+        // - `all`, dense enough for the bitset, is refused as malformed, not ORed into a bitset
+        //   too short for it;
+        // - `rare`, listed, is refused as malformed, not returned naming a row the file does not
+        //   hold.
+        // This test pins the check on each way the bitmap is built.
+        let docs: Vec<&str> = (0..DAMAGED_DOCS)
+            .map(|n| match n + 1 == DAMAGED_DOCS {
+                true => "all rare",
+                false => "all",
+            })
+            .collect();
+        let (blob, json) = build_standard_blob_with(&docs, None);
+        let mut r = FtsReader::open(blob, &json).expect("open");
+        r.n_docs = DAMAGED_CLAIMED_DOCS;
+        for term in ["all", "rare"] {
+            let refused = r
+                .term_blob_id_bitmap("body", term, None, &QueryDict::default(), None)
+                .await;
+            assert!(
+                matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),
+                "{term}: {refused:?}"
+            );
+        }
     }
 }

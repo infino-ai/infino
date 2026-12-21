@@ -150,8 +150,8 @@ impl TableFunctionImpl for VectorSearchFunc {
 /// bound, `WHERE` filters scope the kNN and fill that `k` (see
 /// [`supports_filters_pushdown`](Self::supports_filters_pushdown)),
 /// and `LIMIT` is not pushed in.
-struct VectorSearchTable {
-    reader: Arc<SupertableReader>,
+pub(super) struct VectorSearchTable {
+    pub(super) reader: Arc<SupertableReader>,
     column: String,
     query: Vec<f32>,
     k: usize,

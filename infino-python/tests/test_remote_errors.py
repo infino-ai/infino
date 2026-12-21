@@ -85,3 +85,11 @@ def test_request_timeout_ends_a_silent_request():
 def test_request_timeout_must_be_positive(bad):
     with pytest.raises(ValueError):
         infino.connect("http://127.0.0.1:1/db", api_key="ik_test", request_timeout=bad)
+
+
+def test_http_to_remote_host_needs_allow_http():
+    # `.invalid` never resolves; connect does not touch the network.
+    url = "http://search.invalid:8080/db"
+    with pytest.raises(RuntimeError, match="allow-http"):
+        infino.connect(url, api_key="ik_test")
+    infino.connect(url, api_key="ik_test", allow_http=True)

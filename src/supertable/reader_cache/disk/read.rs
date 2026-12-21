@@ -21,7 +21,10 @@ use crate::{
     supertable::{
         StorageRangeSource,
         manifest::{SubsectionOffsets, SuperfileUri},
-        reader_cache::disk::{heap::free_elsewhere, *},
+        reader_cache::{
+            block_source::ArmingStatement,
+            disk::{heap::free_elsewhere, *},
+        },
     },
 };
 
@@ -232,6 +235,17 @@ impl DiskCacheStore {
             .map(|entry| entry.reader.byte_source())
     }
 
+    /// Whether the cache holds a copy of `uri` that is not the whole file
+    /// fully resident (a lazy or holed entry). Opening such a file whole for
+    /// synchronous reads (`open_whole_superfile`) cannot use the copy and
+    /// reads the file onto the heap; a file the cache does not hold is mapped
+    /// through it instead.
+    pub(crate) fn holds_partial_copy(&self, uri: &SuperfileUri) -> bool {
+        self.cached
+            .get(uri)
+            .is_some_and(|entry| !(entry.has_whole_file() && entry.reader.is_fully_resident()))
+    }
+
     /// Tier 3: a cached lazy ([`Residency::Paged`]) entry. A query shares its block cache instead
     /// of opening a second stream.
     fn open_lazy_reader(&self, uri: &SuperfileUri) -> Option<Arc<CachedEntry>> {
@@ -255,6 +269,37 @@ impl DiskCacheStore {
             self.remove_entry_cancelling_fill(uri, |entry| !entry.has_whole_file())
         {
             self.release_entry_accounting(&removed);
+        }
+    }
+
+    /// Arm `uri` for `statement`, if it is cached lazily, to download whole when a reader first
+    /// decodes its rows (see [`BlockCachedSource::download_on_row_read`]): for a statement that
+    /// reads toward whole local copies and opened the file for its metadata alone.
+    pub(crate) fn download_on_row_read(
+        &self,
+        uri: &SuperfileUri,
+        storage_key: &str,
+        storage: Option<&Arc<dyn StorageProvider>>,
+        statement: &Arc<ArmingStatement>,
+    ) {
+        if let Some(entry) = self.open_lazy_reader(uri)
+            && let Residency::Paged { block_source } = &entry.residency
+        {
+            block_source.download_on_row_read(storage_key, storage, statement);
+        }
+    }
+
+    /// Start `uri`'s background download if it is cached lazily and has none, as a
+    /// [`ReadIntent::Warm`] read of it does: for a file armed by
+    /// [`Self::download_on_row_read`] that now reads its rows.
+    pub(crate) fn warm(
+        self: &Arc<Self>,
+        uri: &SuperfileUri,
+        storage_key: &str,
+        storage: Option<&Arc<dyn StorageProvider>>,
+    ) {
+        if let Some(entry) = self.open_lazy_reader(uri) {
+            self.maybe_spawn_background_fill(uri, storage_key, &entry, storage);
         }
     }
 
@@ -1052,7 +1097,7 @@ mod tests {
         );
         source.range(0, 64).await.expect("range read fills a block");
 
-        store.block_writes_settled().await;
+        store.block_jobs_settled().await;
 
         drop(source);
         assert!(

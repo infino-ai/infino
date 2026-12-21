@@ -51,19 +51,19 @@ use crate::{
     InfinoError,
     runtime_bridge::run_on_pool,
     runtime_metrics::op_stats::timed_section,
-    superfile::{SuperfileReader, fts::tokenize::STANDARD_TOKENIZER, range::KeyKind},
+    superfile::{SuperfileReader, range::KeyKind},
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
-        manifest::{SuperfileEntry, SuperfileUri, summaries::ExactLiterals},
+        manifest::{SectionWalkHold, SuperfileEntry, SuperfileUri, summaries::ExactLiterals},
         query::{
             SuperfileHit,
             candidate::single_range,
             dispatch::{self, tag_hits, tombstone_deny_set},
             exec::common::resolve_hits_named,
-            provider::{flatten_or_eq, read_column, scalar_distinct},
+            provider::{DistinctFold, flatten_or_eq},
             skip::ColumnTypeGuard,
-            text_match::{TextMatchMode, text_match_call},
+            text_match::{TextMatchCall, TextMatchMode, text_match_call},
         },
         reader_cache::disk::ForegroundQueryGuard,
         tombstones::SidecarCache,
@@ -454,10 +454,18 @@ impl SupertableReader {
         conjunct: &Expr,
         files: &[Arc<SuperfileEntry>],
     ) -> Option<Vec<u64>> {
-        let (column, tokens, mode) = text_match_call(conjunct)?;
+        let TextMatchCall {
+            column,
+            query,
+            mode,
+            analyzer,
+        } = text_match_call(conjunct)?;
+        let tokens = query.tokens();
         let manifest = self.manifest();
+        // A fuzzy word's rows are its expansions', which no token here counts.
         if tokens.is_empty()
-            || manifest.try_fts_tokenizer_for(&column)?.name() != STANDARD_TOKENIZER
+            || !query.fuzzies.is_empty()
+            || manifest.try_fts_tokenizer_for(&column)?.name() != analyzer.as_str()
         {
             return None;
         }
@@ -477,13 +485,23 @@ impl SupertableReader {
                 .get(&entry.superfile_id)
                 .map_or(&[][..], Vec::as_slice);
             // A token the file does not hold counts 0; one held with no count may be in every row.
-            let dfs = terms.iter().map(|term| {
-                match file_terms.iter().find(|(listed, _, _)| listed == term) {
-                    Some((_, 0, _)) => entry.n_docs,
-                    Some((_, df, _)) => *df,
-                    None => 0,
-                }
-            });
+            let df = |term: &str| match file_terms.iter().find(|(listed, _, _)| listed == term) {
+                Some((_, 0, _)) => entry.n_docs,
+                Some((_, df, _)) => *df,
+                None => 0,
+            };
+            // A phrase holds no more rows than its rarest term.
+            let dfs = query
+                .words
+                .iter()
+                .map(|word| df(word))
+                .chain(query.phrases.iter().map(|phrase| {
+                    phrase
+                        .terms
+                        .iter()
+                        .map(|term| df(term))
+                        .fold(u64::MAX, u64::min)
+                }));
             let count = match mode {
                 TextMatchMode::All => dfs.fold(u64::MAX, u64::min),
                 TextMatchMode::Any => dfs.fold(0, u64::saturating_add),
@@ -590,7 +608,10 @@ impl SupertableReader {
         let mut counted = 0.0;
         let mut uncounted = 0.0;
         let mut rows = 0.0;
+        // A part's statistics groups at a time, not every part's at once.
+        let mut walk = SectionWalkHold::default();
         for entry in entries.iter() {
+            walk.enter(entry, &[field]);
             rows += entry.n_docs as f64;
             let Some(stats) = entry.scalar_stats.column(field) else {
                 return unknown;
@@ -612,7 +633,14 @@ impl SupertableReader {
         let mut expected = counted;
         if uncounted > 0.0 {
             // One row per distinct value per literal, from the estimate the scan gives the planner.
-            let Some(distinct) = scalar_distinct(&read_column(entries, field)) else {
+            // A second walk, so a walk the tables count whole builds no sketch.
+            let mut fold = DistinctFold::default();
+            let mut walk = SectionWalkHold::default();
+            for entry in entries.iter() {
+                walk.enter(entry, &[field]);
+                fold.add(entry.scalar_stats.column(field).as_ref());
+            }
+            let Some(distinct) = fold.finish() else {
                 return unknown;
             };
             if distinct >= 1 {
@@ -978,7 +1006,7 @@ pub(crate) fn quote(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{cmp::Ordering, iter::repeat_n, sync::Arc};
+    use std::{cell::Cell, cmp::Ordering, iter::repeat_n, sync::Arc};
 
     use arrow::compute::cast;
     use arrow_array::{
@@ -997,6 +1025,7 @@ mod tests {
         storage::{LocalFsStorageProvider, StorageProvider},
         supertable::{
             SupertableOptions,
+            manifest::summaries::VALUES_SKETCH_CALLS,
             schema::change::{FieldPatch, SchemaPatch},
         },
     };
@@ -1449,6 +1478,29 @@ mod tests {
             writer.commit().expect("commit");
         }
         st
+    }
+
+    /// The value-table sketches [`SupertableReader::conjunct_share`] takes for `filter` over every
+    /// file of `st`.
+    fn sketches_taken(st: &Supertable, filter: &Expr) -> u64 {
+        let reader = st.reader().expect("reader");
+        let files = &reader.manifest().superfiles;
+        VALUES_SKETCH_CALLS.with(|calls| calls.set(0));
+        reader.conjunct_share(filter, files);
+        VALUES_SKETCH_CALLS.with(Cell::get)
+    }
+
+    #[test]
+    fn a_walk_its_value_tables_count_takes_no_sketch() {
+        // Every file keeps an exact table for `tag`, so `tag IN ('01', '02')` is counted from the
+        // tables alone and needs no distinct estimate.
+        //  - `tag = 1` casts the column, so no table counts it and the estimate is taken.
+        // This test pins that the walk sketches the value tables only when a file is uncounted.
+        let dir = TempDir::new().expect("tempdir");
+        let st = numeric_tag_table(&dir);
+        let counted = col("tag").in_list(vec![lit("01"), lit("02")], false);
+        assert_eq!(sketches_taken(&st, &counted), 0);
+        assert!(sketches_taken(&st, &col("tag").eq(lit(1_i64))) > 0);
     }
 
     /// The walk's `seq DESC LIMIT 10` page for `filter` must be answered and match the SQL sort of

@@ -32,7 +32,7 @@ pub mod types;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use arrow_schema::{DataType, Field, Schema};
@@ -53,6 +53,7 @@ use crate::{
         },
         vector::{builder::VectorConfig, distance::Metric, rerank_codec::RerankCodec},
     },
+    supertable::query::exec::common::output_schema_with_score,
     utils::terms::{KEY_SEPARATOR, make_key},
 };
 
@@ -121,6 +122,10 @@ impl FieldId {
     /// Reserved key under which a manifest part's aggregate carries the
     /// birth-version range of its superfiles. Not a column.
     pub const BIRTH_VERSION: FieldId = FieldId(u32::MAX);
+    /// The flag index's column (`inf.flags`): derived from the boolean
+    /// columns and never minted, so outside `1..=last_field_id` too. The
+    /// table's term index files each flag's term under it.
+    pub(crate) const FLAGS: FieldId = FieldId(u32::MAX - 1);
 
     /// The key the table-level term index files `term` of this column under:
     /// the id in decimal, then the same separator and term bytes as a
@@ -270,9 +275,18 @@ pub struct TableSchema {
     /// type, the shadow check — so without it a wide table makes a write
     /// quadratic in its own width.
     ///
-    /// Rebuilt by [`TableSchema::reindex`] whenever `fields` moves, which is
-    /// only ever at the end of a construction or an `apply`.
+    /// Rebuilt by [`TableSchema::reindex`], which every change to `fields`
+    /// ends with: a construction, an `apply`, and the single-purpose edits
+    /// ([`TableSchema::with_range_indexes`], `with_conversions_cleared`).
     by_name: HashMap<String, usize>,
+    /// What [`TableSchema::scalar_schema`], [`TableSchema::stored_schema`]
+    /// and [`TableSchema::range_column_types`] build from `fields`, kept
+    /// once built. Every statement asks for them, several times over (the
+    /// range columns once per filter DataFusion offers for pushdown), and
+    /// each build walks every field anew: on a table of a thousand columns
+    /// that was a large share of planning a statement. Reset with
+    /// [`TableSchema::by_name`], as all derive from `fields`.
+    built: Built,
     /// Ids retired by a drop. Never reused.
     tombstoned: Vec<FieldId>,
     /// The highest id ever minted, live or tombstoned.
@@ -286,8 +300,10 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
-    /// Rebuild [`TableSchema::by_name`] from `fields`.
+    /// Rebuild [`TableSchema::by_name`] from `fields`, and drop what was
+    /// built from the fields before.
     pub(crate) fn reindex(&mut self) {
+        self.built = Built::default();
         self.by_name = self
             .fields
             .iter()
@@ -330,6 +346,7 @@ impl TableSchema {
         let mut schema = Self {
             fields,
             by_name: HashMap::new(),
+            built: Built::default(),
             tombstoned: Vec::new(),
             last_field_id,
             schema_id: 1,
@@ -350,6 +367,7 @@ impl TableSchema {
                 field.index = Some(ColumnIndex::Range);
             }
         }
+        self.reindex();
         self
     }
 
@@ -358,20 +376,26 @@ impl TableSchema {
     /// an open table, from the document alone, so a caller that has the
     /// document from [`Connection::schema`](crate::Connection::schema)
     /// gets the Arrow view without opening the table.
+    ///
+    /// Built once and kept: a lookup by id asks for it on every call, and
+    /// over a table of a thousand columns building it cost more than the
+    /// lookup's own read.
     pub fn user_schema(&self) -> Arc<Schema> {
-        Arc::new(Schema::new(
-            self.fields
-                .iter()
-                .map(|f| {
-                    let field = Field::new(&f.name, f.data_type.clone(), f.nullable);
-                    Arc::new(if f.metadata.is_empty() {
-                        field
-                    } else {
-                        field.with_metadata(f.metadata.clone().into_iter().collect())
+        Arc::clone(self.built.user.get_or_init(|| {
+            Arc::new(Schema::new(
+                self.fields
+                    .iter()
+                    .map(|f| {
+                        let field = Field::new(&f.name, f.data_type.clone(), f.nullable);
+                        Arc::new(if f.metadata.is_empty() {
+                            field
+                        } else {
+                            field.with_metadata(f.metadata.clone().into_iter().collect())
+                        })
                     })
-                })
-                .collect::<Vec<_>>(),
-        ))
+                    .collect::<Vec<_>>(),
+            ))
+        }))
     }
 
     /// The id column's field, which every stored schema starts with.
@@ -394,18 +418,32 @@ impl TableSchema {
     /// hold, stamped with ids. A vector-indexed column lives in the vector
     /// blob, never in Parquet.
     pub(crate) fn scalar_schema(&self, id_column: &str) -> Arc<Schema> {
-        self.stored_fields(id_column, |f| {
-            !matches!(f.index, Some(ColumnIndex::Vector { .. }))
+        built_once(&self.built.scalar, id_column, || {
+            self.stored_fields(id_column, |f| {
+                !matches!(f.index, Some(ColumnIndex::Vector { .. }))
+            })
         })
     }
 
     /// [`Self::scalar_schema`] without the index-only full-text columns:
     /// exactly the columns a superfile's Parquet body holds.
     pub(crate) fn stored_schema(&self, id_column: &str) -> Arc<Schema> {
-        self.stored_fields(id_column, |f| match &f.index {
-            Some(ColumnIndex::Vector { .. }) => false,
-            Some(ColumnIndex::Fts { stored, .. }) => *stored,
-            Some(ColumnIndex::Range) | None => true,
+        built_once(&self.built.stored, id_column, || {
+            self.stored_fields(id_column, |f| match &f.index {
+                Some(ColumnIndex::Vector { .. }) => false,
+                Some(ColumnIndex::Fts { stored, .. }) => *stored,
+                Some(ColumnIndex::Range) | None => true,
+            })
+        })
+    }
+
+    /// [`Self::stored_schema`] with the trailing `score` a search returns:
+    /// the columns a search's projection may name. Every search by a
+    /// table's handle checks its projection against it and resolves its
+    /// hits through it, a lookup by id included, so it is built once.
+    pub(crate) fn scored_schema(&self, id_column: &str) -> Arc<Schema> {
+        built_once(&self.built.scored, id_column, || {
+            output_schema_with_score(&self.stored_schema(id_column))
         })
     }
 
@@ -482,13 +520,41 @@ impl TableSchema {
 
     /// Each range-indexed column's id and type, by name: what a query lowers
     /// a range predicate against. A superfile's range index holds the
-    /// column under the id.
-    pub(crate) fn range_column_types(&self) -> HashMap<String, (FieldId, DataType)> {
-        self.fields
-            .iter()
-            .filter(|f| matches!(f.index, Some(ColumnIndex::Range)))
-            .map(|f| (f.name.clone(), (f.id, f.data_type.clone())))
-            .collect()
+    /// column under the id. Built once per schema and kept.
+    pub(crate) fn range_column_types(&self) -> Arc<HashMap<String, (FieldId, DataType)>> {
+        Arc::clone(self.built.range.get_or_init(|| {
+            Arc::new(
+                self.fields
+                    .iter()
+                    .filter(|f| matches!(f.index, Some(ColumnIndex::Range)))
+                    .map(|f| (f.name.clone(), (f.id, f.data_type.clone())))
+                    .collect(),
+            )
+        }))
+    }
+
+    /// Whether any column is indexed by the `keyword` analyzer. One pass over
+    /// the fields that copies nothing: every statement asks it of each table
+    /// it reads.
+    pub(crate) fn has_keyword_column(&self) -> bool {
+        self.fields.iter().any(|f| {
+            matches!(
+                f.index,
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Keyword,
+                    ..
+                })
+            )
+        })
+    }
+
+    /// The analyzer of the full-text column named `column`, or `None` when
+    /// the column carries no full-text index.
+    pub(crate) fn fts_analyzer_for(&self, column: &str) -> Option<Analyzer> {
+        match &self.field_named(column)?.index {
+            Some(ColumnIndex::Fts { analyzer, .. }) => Some(*analyzer),
+            _ => None,
+        }
     }
 
     /// The analyzer chain of the full-text column named `column`, or `None`
@@ -611,6 +677,7 @@ impl TableSchema {
         let mut schema = Self {
             fields,
             by_name: HashMap::new(),
+            built: Built::default(),
             tombstoned,
             last_field_id,
             schema_id,
@@ -635,6 +702,27 @@ impl TableSchema {
     #[cfg(test)]
     pub(crate) fn last_field_id(&self) -> u32 {
         self.last_field_id
+    }
+
+    /// Whether this document is `older` with nullable columns added after
+    /// its own and nothing else changed: no column dropped, renamed,
+    /// retyped, tightened or re-indexed, and no conversion started. Adding a
+    /// column appends it to `fields` under a freshly minted id, so an
+    /// add-only history leaves `older`'s columns as an exact prefix. A
+    /// superfile written under `older` reads correctly under this document:
+    /// the columns it lacks read as null.
+    pub(crate) fn extends(&self, older: &TableSchema) -> bool {
+        let kept = older.fields.len();
+        self.fields.len() >= kept
+            && self.fields[..kept] == older.fields[..]
+            && self.fields[kept..].iter().all(|field| {
+                field.nullable
+                    && field.converting_from.is_none()
+                    && field.id.0 > older.last_field_id
+            })
+            && self.tombstoned == older.tombstoned
+            && self.max_fields == older.max_fields
+            && self.max_depth == older.max_depth
     }
 
     /// The version of this document; increments on every change.
@@ -676,6 +764,49 @@ impl TableSchema {
             })
             .collect();
         Arc::new(Schema::new_with_metadata(fields, stored.metadata().clone()))
+    }
+}
+
+/// What a [`TableSchema`] builds from its fields: the Arrow schemas, each
+/// but the user schema kept with the id column it was built for, and the
+/// range-indexed columns. Derived state: two schemas with the same fields
+/// are equal whatever each has built.
+#[derive(Debug, Clone, Default)]
+struct Built {
+    user: OnceLock<Arc<Schema>>,
+    scalar: OnceLock<(String, Arc<Schema>)>,
+    stored: OnceLock<(String, Arc<Schema>)>,
+    scored: OnceLock<(String, Arc<Schema>)>,
+    range: OnceLock<Arc<HashMap<String, (FieldId, DataType)>>>,
+}
+
+impl PartialEq for Built {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The schema `cell` kept for `id_column`, or `build`'s, kept when `cell`
+/// holds none. A table has one id column, so the cell is filled once; a call
+/// for another builds afresh rather than answer with the kept one.
+fn built_once(
+    cell: &OnceLock<(String, Arc<Schema>)>,
+    id_column: &str,
+    build: impl FnOnce() -> Arc<Schema>,
+) -> Arc<Schema> {
+    if let Some((kept, schema)) = cell.get() {
+        return if kept == id_column {
+            Arc::clone(schema)
+        } else {
+            build()
+        };
+    }
+    let schema = build();
+    let (kept, held) = cell.get_or_init(|| (id_column.to_owned(), Arc::clone(&schema)));
+    if kept == id_column {
+        Arc::clone(held)
+    } else {
+        schema
     }
 }
 
@@ -994,13 +1125,104 @@ pub fn field_id_of(field: &Field) -> Option<FieldId> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::slice;
+
+    use super::{change::SchemaChange, *};
 
     fn user() -> Schema {
         Schema::new(vec![
             Field::new("title", DataType::LargeUtf8, false),
             Field::new("score", DataType::Int64, true),
         ])
+    }
+
+    /// `base` with one more nullable text column, as an append adds it.
+    fn with_added(base: &TableSchema, name: &str) -> TableSchema {
+        base.apply(&[SchemaChange::AddColumn {
+            name: name.to_string(),
+            data_type: DataType::LargeUtf8,
+            nullable: true,
+            index: None,
+            metadata: BTreeMap::new(),
+        }])
+        .expect("add")
+    }
+
+    #[test]
+    fn a_schema_builds_its_arrow_schemas_once_and_again_after_a_change() {
+        let base = TableSchema::from_user_schema(&user());
+        let stored = base.stored_schema("_id");
+        assert!(Arc::ptr_eq(&stored, &base.stored_schema("_id")));
+        assert!(Arc::ptr_eq(
+            &base.scalar_schema("_id"),
+            &base.scalar_schema("_id")
+        ));
+        assert!(Arc::ptr_eq(&base.user_schema(), &base.user_schema()));
+        let scored = base.scored_schema("_id");
+        assert!(Arc::ptr_eq(&scored, &base.scored_schema("_id")));
+        assert_eq!(scored, output_schema_with_score(&stored));
+        // Another id column is built for, never answered with the kept one.
+        assert_eq!(base.stored_schema("rowid").field(0).name(), "rowid");
+        assert_eq!(base.stored_schema("_id").field(0).name(), "_id");
+
+        let grown = with_added(&base, "tag");
+        let after = grown.stored_schema("_id");
+        assert_eq!(after.fields().len(), stored.fields().len() + 1);
+        assert_eq!(after.field(after.fields().len() - 1).name(), "tag");
+        assert_eq!(
+            grown.scalar_schema("_id").fields().len(),
+            after.fields().len()
+        );
+        assert_eq!(
+            grown.user_schema().fields().len(),
+            base.user_schema().fields().len() + 1
+        );
+        assert_eq!(grown.scored_schema("_id"), output_schema_with_score(&after));
+        // What a schema has built leaves it equal to one that has built nothing.
+        assert_eq!(base, TableSchema::from_user_schema(&user()));
+    }
+
+    #[test]
+    fn a_schema_extends_itself_and_its_add_only_ancestors() {
+        let base = TableSchema::from_user_schema(&user());
+        let one = with_added(&base, "tag");
+        let two = with_added(&one, "note");
+        assert!(base.extends(&base));
+        assert!(one.extends(&base));
+        assert!(two.extends(&base));
+        assert!(two.extends(&one));
+        assert!(!base.extends(&one), "a schema missing a column");
+    }
+
+    #[test]
+    fn only_added_nullable_columns_extend_a_schema() {
+        let base = TableSchema::from_user_schema(&user());
+        let score = base.id_of("score").expect("score");
+        let title = base.id_of("title").expect("title");
+        for change in [
+            SchemaChange::DropColumn { id: score },
+            SchemaChange::RenameColumn {
+                id: score,
+                to: "points".to_string(),
+            },
+            SchemaChange::SetNonNullable { id: score },
+            SchemaChange::SetNullable { id: title },
+            SchemaChange::AddColumn {
+                name: "required".to_string(),
+                data_type: DataType::Int64,
+                nullable: false,
+                index: None,
+                metadata: BTreeMap::new(),
+            },
+        ] {
+            let moved = base.apply(slice::from_ref(&change)).expect("apply");
+            assert!(!moved.extends(&base), "{change:?} extends the schema");
+        }
+        // The same columns added to diverged schemas mint different ids:
+        // one does not extend the other.
+        let tag_then_note = with_added(&with_added(&base, "tag"), "note");
+        let note_then_tag = with_added(&with_added(&base, "note"), "tag");
+        assert!(!tag_then_note.extends(&note_then_tag));
     }
 
     #[test]
@@ -1099,6 +1321,21 @@ mod tests {
     }
 
     #[test]
+    fn range_columns_are_built_once_and_follow_a_change_to_the_fields() {
+        let ts = TableSchema::from_user_schema(&user()).with_range_indexes(&["score".to_string()]);
+        let first = ts.range_column_types();
+        assert!(Arc::ptr_eq(&first, &ts.range_column_types()));
+        assert_eq!(first.keys().collect::<Vec<_>>(), ["score"]);
+        assert_eq!(first["score"].1, DataType::Int64);
+
+        let added = with_added(&ts, "region").with_range_indexes(&["region".to_string()]);
+        let mut names: Vec<_> = added.range_column_types().keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["region", "score"]);
+        assert_eq!(ts.range_column_types().len(), 1);
+    }
+
+    #[test]
     fn indexes_ride_on_their_fields_and_derive_the_configs_back() {
         let (user, fts, vectors) = indexed();
         let ts = TableSchema::from_options(&user, &fts, &vectors);
@@ -1176,6 +1413,59 @@ mod tests {
         let json = plain.to_json();
         assert!(json["fields"][0].get("index").is_none());
         assert_eq!(TableSchema::from_json(&json).expect("decode"), plain);
+    }
+
+    /// A table has a `keyword` column only when some column's index uses
+    /// that analyzer: another analyzer or no index has none.
+    #[test]
+    fn has_keyword_column_sees_only_the_keyword_analyzer() {
+        let (user, _, _) = indexed();
+        assert!(!TableSchema::from_user_schema(&user).has_keyword_column());
+        let text = vec![FtsConfig::new("title")];
+        assert!(!TableSchema::from_options(&user, &text, &[]).has_keyword_column());
+        let keyword = vec![FtsConfig::new("title").analyzer(Analyzer::Keyword)];
+        assert!(TableSchema::from_options(&user, &keyword, &[]).has_keyword_column());
+    }
+
+    /// A filter on a `pattern` index is refused when read, as on `keyword`.
+    #[test]
+    fn a_pattern_column_round_trips_by_name() {
+        let (user, _, _) = indexed();
+        let fts = vec![FtsConfig::new("title").analyzer(Analyzer::Pattern)];
+        let ts = TableSchema::from_options(&user, &fts, &[]);
+        let json = ts.to_json();
+        assert_eq!(json["fields"][0]["index"]["analyzer"], "pattern");
+        let back = TableSchema::from_json(&json).expect("decode");
+        assert_eq!(back, ts);
+        assert_eq!(
+            back.fts_tokenizer_for("title").expect("indexed").name(),
+            "pattern"
+        );
+        let mut filtered = json.clone();
+        filtered["fields"][0]["index"]["stemmer"] = Value::from("english");
+        let err = TableSchema::from_json(&filtered).expect_err("a filtered pattern index");
+        assert!(err.contains("pattern"), "{err}");
+    }
+
+    /// A `split_by_non_alpha` index round-trips by name and refuses a
+    /// filter when read, as `pattern` does.
+    #[test]
+    fn a_split_by_non_alpha_column_round_trips_by_name() {
+        let (user, _, _) = indexed();
+        let fts = vec![FtsConfig::new("title").analyzer(Analyzer::SplitByNonAlpha)];
+        let ts = TableSchema::from_options(&user, &fts, &[]);
+        let json = ts.to_json();
+        assert_eq!(json["fields"][0]["index"]["analyzer"], "split_by_non_alpha");
+        let back = TableSchema::from_json(&json).expect("decode");
+        assert_eq!(back, ts);
+        assert_eq!(
+            back.fts_tokenizer_for("title").expect("indexed").name(),
+            "split_by_non_alpha"
+        );
+        let mut filtered = json.clone();
+        filtered["fields"][0]["index"]["stopwords"] = Value::from("english");
+        let err = TableSchema::from_json(&filtered).expect_err("a filtered index");
+        assert!(err.contains("split_by_non_alpha"), "{err}");
     }
 
     #[test]

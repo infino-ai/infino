@@ -127,7 +127,8 @@ fn predicate_to_sql(predicate: &Expr) -> Result<String, InfinoError> {
 
 /// `SELECT column, COUNT(*) FROM table GROUP BY column` over a hosted table,
 /// built as a plan over a table of `schema` and unparsed, so the table's and
-/// the column's names are quoted wherever SQL needs them.
+/// the column's names are quoted wherever SQL needs them. The unparser picks
+/// the answer's column order, so it is read by name ([`conform_value_counts`]).
 fn value_count_sql(table: &str, schema: &SchemaRef, column: &str) -> Result<String, InfinoError> {
     let (group, aggregate) = value_count_exprs(column);
     let source = provider_as_source(Arc::new(EmptyTable::new(Arc::clone(schema))));
@@ -217,7 +218,7 @@ fn reject_remote_overrides(opts: &VectorSearchOptions) -> Result<(), InfinoError
 /// rows twice.
 fn refuse_token(op: &str) -> InfinoError {
     InfinoError::Unsupported(format!(
-        "{op} with an idempotency token is not available on a hosted table yet; append without \
+        "{op} with an idempotency token is not available on a hosted table yet; call it without \
          one"
     ))
 }
@@ -325,13 +326,26 @@ impl Table for RemoteTable {
         self.append_named(&batch, source_name, idempotency_token)
     }
 
-    fn update_rows(&self, predicate: Expr, rows: &[Value]) -> Result<MutationStats, InfinoError> {
+    fn update_rows(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         let batch = rows_to_batch(rows, &TableSchema::from_user_schema(&self.schema))
             .map_err(|e| InfinoError::Schema(e).with_context("update_rows", None))?;
-        self.update(predicate, &batch)
+        self.update(predicate, &batch, idempotency_token)
     }
 
-    fn update(&self, predicate: Expr, batch: &RecordBatch) -> Result<MutationStats, InfinoError> {
+    fn update(
+        &self,
+        predicate: Expr,
+        batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        if idempotency_token.is_some() {
+            return Err(refuse_token("update"));
+        }
         let predicate = predicate_to_sql(&predicate)?;
         let body = wire::batches_to_ipc(std::slice::from_ref(batch))?;
         let response = self.catalog.post_arrow(
@@ -345,7 +359,14 @@ impl Table for RemoteTable {
         parse_mutation_stats("update", response)
     }
 
-    fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
+    fn delete(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        if idempotency_token.is_some() {
+            return Err(refuse_token("delete"));
+        }
         let predicate = predicate_to_sql(&predicate)?;
         let response = self.catalog.post_arrow(
             "delete",
@@ -467,6 +488,12 @@ impl Table for RemoteTable {
         let sql = value_count_sql(&self.table_name, &self.schema, column)?;
         let batches = self.catalog.query_sql(&sql)?;
         Ok(conform_value_counts(&batches, &schema)?)
+    }
+
+    /// The hosted side holds the statistics and the wire has no call that
+    /// reads them, so every row stays possible.
+    fn may_match(&self, _predicate: &Expr) -> Result<bool, InfinoError> {
+        Ok(true)
     }
 
     /// The wire has no predicate-count call, so the counts travel as SQL

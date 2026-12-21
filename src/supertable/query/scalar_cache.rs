@@ -12,12 +12,16 @@
 use std::{
     hash::Hash,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use arrow_array::RecordBatch;
 use rustc_hash::FxHashMap;
 
-use crate::supertable::manifest::SuperfileUri;
+use crate::{
+    memory::{KeptMemory, register_kept},
+    supertable::manifest::SuperfileUri,
+};
 
 /// Process-local decoded top-k cache budget per supertable handle.
 const DEFAULT_DECODED_SCALAR_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -50,6 +54,8 @@ struct LruState<K, V> {
     newest: Option<usize>,
     oldest: Option<usize>,
     bytes: usize,
+    /// When a value was last kept or read.
+    last_used: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -74,6 +80,7 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
                 newest: None,
                 oldest: None,
                 bytes: 0,
+                last_used: None,
             }),
         }
     }
@@ -89,6 +96,7 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
         let at = *state.index.get(key)?;
         state.unlink(at);
         state.link_newest(at);
+        state.last_used = Some(Instant::now());
         state.slots[at].as_ref().map(|slot| slot.value.clone())
     }
 
@@ -128,6 +136,7 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
         state.link_newest(at);
         state.index.insert(key, at);
         state.bytes = state.bytes.saturating_add(bytes);
+        state.last_used = Some(Instant::now());
     }
 
     /// Drop every value.
@@ -155,6 +164,27 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
             .expect("decoded cache poisoned")
             .index
             .len()
+    }
+}
+
+impl<K: Eq + Hash + Send + Sync, V: Send> KeptMemory for ByteLru<K, V> {
+    fn kept_bytes(&self) -> usize {
+        self.state.lock().expect("decoded cache poisoned").bytes
+    }
+
+    fn last_used(&self) -> Option<Instant> {
+        self.state.lock().expect("decoded cache poisoned").last_used
+    }
+
+    fn release_oldest(&self, bytes: usize) {
+        let mut state = self.state.lock().expect("decoded cache poisoned");
+        let target = state.bytes.saturating_sub(bytes);
+        while state.bytes > target {
+            let Some(oldest) = state.oldest else {
+                break;
+            };
+            state.remove(oldest);
+        }
     }
 }
 
@@ -227,19 +257,21 @@ struct CacheKey {
 
 #[derive(Debug)]
 pub(crate) struct DecodedScalarCache {
-    lru: ByteLru<CacheKey, RecordBatch>,
+    lru: Arc<ByteLru<CacheKey, RecordBatch>>,
 }
 
 impl Default for DecodedScalarCache {
     fn default() -> Self {
-        Self::new(DEFAULT_DECODED_SCALAR_CACHE_BYTES)
+        let cache = Self::new(DEFAULT_DECODED_SCALAR_CACHE_BYTES);
+        register_kept(&cache.lru);
+        cache
     }
 }
 
 impl DecodedScalarCache {
     fn new(max_bytes: usize) -> Self {
         Self {
-            lru: ByteLru::new(max_bytes),
+            lru: Arc::new(ByteLru::new(max_bytes)),
         }
     }
 
@@ -261,6 +293,23 @@ impl DecodedScalarCache {
     ) -> Option<RecordBatch> {
         self.lru
             .get(&Self::key(uri, schema_id, local_doc_ids, columns))
+    }
+
+    /// How many batches are kept.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.lru.len()
+    }
+
+    /// Drop every kept batch.
+    pub(crate) fn clear(&self) {
+        self.lru.clear();
+    }
+
+    /// Bytes of the kept batches.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.lru.bytes()
     }
 
     pub(crate) fn insert(

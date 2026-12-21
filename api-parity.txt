@@ -6,13 +6,26 @@
 # <method>\tcovered\t<engine signature>
 # <method>\texempt\t<reason>
 
+Connection::cancel_load	covered	(&self, &str) -> Result<Option<hosted::LoadAccepted>, InfinoError>
 Connection::create_database	covered	(&self) -> Result<(), InfinoError>
 Connection::create_table	covered	(&self, &str, SchemaRef, IndexSpec) -> Result<Supertable, InfinoError>
 Connection::drop_table	covered	(&self, &str, bool) -> Result<(), InfinoError>
+Connection::find	covered	(&self, &str, &str, &str, &hosted::FindOptions) -> Result<hosted::FindResult, InfinoError>
+Connection::graph_expand	covered	(&self, &str, &[serde_json::value::Value], Option<&str>, Option<&str>) -> Result<hosted::GraphExpansion, InfinoError>
+Connection::graph_facts	covered	(&self, &str) -> Result<hosted::GraphFacts, InfinoError>
+Connection::join_keys	covered	(&self, &[&str]) -> Result<hosted::JoinKeys, InfinoError>
 Connection::list_tables	covered	(&self) -> Result<Vec<String>, InfinoError>
+Connection::load	covered	(&self, &hosted::LoadRequest) -> Result<hosted::LoadSubmitted, InfinoError>
+Connection::load_plan_status	covered	(&self, &str) -> Result<hosted::LoadPlan, InfinoError>
+Connection::load_status	covered	(&self, &str) -> Result<hosted::LoadStatus, InfinoError>
 Connection::open_table	covered	(&self, &str) -> Result<Supertable, InfinoError>
+Connection::prompt_cards	covered	(&self, &[&str], &hosted::PromptCardsOptions) -> Result<hosted::PromptCards, InfinoError>
 Connection::query_sql	covered	(&self, &str) -> Result<Vec<RecordBatch>, InfinoError>
 Connection::schema	covered	(&self, &str) -> Result<TableSchema, InfinoError>
+Connection::sub_agent	covered	(&self, &str, &hosted::SubAgentOptions) -> Result<hosted::SubAgentAnswer, InfinoError>
+Connection::sync	covered	(&self, &str, bool) -> Result<hosted::SyncAnswer, InfinoError>
+Connection::table_card	covered	(&self, &str, &hosted::TableCardOptions) -> Result<hosted::TableCardRecord, InfinoError>
+Connection::validate	covered	(&self, &str, &str, &str, &[serde_json::value::Value], Option<&str>) -> Result<hosted::Validation, InfinoError>
 Supertable::append	covered	(&self, &RecordBatch, Option<IdempotencyToken<'_>>) -> Result<(), InfinoError>
 Supertable::append_named	covered	(&self, &RecordBatch, &str, Option<IdempotencyToken<'_>>) -> Result<(), InfinoError>
 Supertable::bm25_search	covered	(&self, &str, &str, usize, Bm25SearchOptions, Option<&[&str]>) -> Result<Vec<RecordBatch>, InfinoError>
@@ -44,8 +57,12 @@ Supertable::append_rows	exempt	the bindings' append(rows) routes record input th
 Supertable::append_rows_named	exempt	the bindings' append_named(rows, source) routes record input through it; one public method per binding
 Supertable::apply_schema	exempt	the bindings change a named table's schema through the connection's `schema(name, patch, expected_schema_id)` overload; this handle form exists for companion tables, which have no catalog name, and the bindings create no companions
 Supertable::commit_staged	exempt	Rust-embedder API for loaders that stage batches on many workers and publish them together; the StagedAppend handles it takes stay in the embedding process, and the bindings' append keeps one call per batch
+Supertable::delete_with_token	exempt	Rust-embedder API for a writer that passes an idempotency or fence token with a delete; the bindings' delete carries no token
 Supertable::companion	exempt	companion tables are declared through the Rust IndexSpec for embedders that keep their own state beside a table; the bindings create no companions, so there is none to reach
 Supertable::hydrate	exempt	experimental SQL-only bulk-load; engine-only, not yet wrapped in bindings
+Supertable::may_match	exempt	Rust-embedder API for a caller that fans one WHERE over many tables and plans a statement only where the statistics leave a row possible; the bindings run one statement per query, so there is no fan-out for it to cut
 Supertable::stage	exempt	Rust-embedder API: builds and writes a batch without publishing it, for commit_staged to publish with others; the bindings' append keeps one call per batch
+Supertable::update_rows_with_token	exempt	Rust-embedder API for a writer that passes an idempotency or fence token with an update; the bindings' update carries no token
+Supertable::update_with_token	exempt	Rust-embedder API for a writer that passes an idempotency or fence token with an update; the bindings' update carries no token
 Supertable::tokenize	exempt	How the index reads a text; Rust-embedder API for a caller judging its own texts against a column's terms, not a data operation the bindings wrap.
 Supertable::update_rows	exempt	the bindings' update(predicate, rows) routes record input through it; their public shape is the one update
