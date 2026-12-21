@@ -303,8 +303,16 @@ impl StorageProvider for CommitDuringList {
 //    pass with or without the re-resolve.
 //  - only the re-resolve before deleting can put it back.
 // A sweeping handle and a writing handle over one table is a maintenance pass beside an ingest one.
+// The sweeper runs eager and lazy: a lazy one cannot tell an orphan from a superfile in a part it
+// has not loaded, so its check keeps every superfile and sidecar left to delete.
 #[test]
 fn a_commit_landing_between_the_listing_and_the_deletes_loses_nothing() {
+    for eager_load_threshold in [u32::MAX, 0] {
+        a_commit_landing_mid_sweep_loses_nothing(eager_load_threshold);
+    }
+}
+
+fn a_commit_landing_mid_sweep_loses_nothing(eager_load_threshold: u32) {
     let dir = TempDir::new().expect("tempdir");
     let local: Arc<dyn StorageProvider> =
         Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
@@ -326,7 +334,9 @@ fn a_commit_landing_between_the_listing_and_the_deletes_loses_nothing() {
         }),
     );
     let sweeper = Supertable::open(
-        default_supertable_options().with_storage(Arc::<CommitDuringList>::clone(&hooked)),
+        default_supertable_options()
+            .with_storage(Arc::<CommitDuringList>::clone(&hooked))
+            .with_eager_load_threshold(eager_load_threshold),
     )
     .expect("open");
 
@@ -348,13 +358,14 @@ fn a_commit_landing_between_the_listing_and_the_deletes_loses_nothing() {
     assert_eq!(
         superfiles(dir.path()).len(),
         2,
-        "a superfile committed mid-sweep was deleted: {report:?}"
+        "threshold {eager_load_threshold}: a superfile committed mid-sweep was deleted: {report:?}"
     );
     let reader = writer.reader().expect("reader");
     assert_eq!(
         reader.n_superfiles(),
         2,
-        "the manifest still references both superfiles: {report:?}"
+        "threshold {eager_load_threshold}: the manifest still references both superfiles: \
+         {report:?}"
     );
 }
 

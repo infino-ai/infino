@@ -136,6 +136,11 @@ pub enum DecodeError {
     /// expected (or more than one).
     #[error("expected exactly one arrow ipc batch, got {0}")]
     UnexpectedBatchCount(usize),
+
+    /// An entry's constant-column record is not the value/ids column pairs
+    /// [`encode_constant_columns`] writes.
+    #[error("invalid constant columns: {0}")]
+    InvalidConstantColumns(String),
 }
 
 /// Errors from the per-summary binary encoders.
@@ -193,6 +198,97 @@ const HLL_SUFFIX: &str = "__hll";
 const VALUE_COUNTS_SUFFIX: &str = "__value_counts";
 const VALUE_COUNTS_VALUE_FIELD: &str = "value";
 const VALUE_COUNTS_COUNT_FIELD: &str = "count";
+
+// ---------------------------------------------------------
+// Constant columns: one arrow-ipc batch of one row.
+// ---------------------------------------------------------
+//
+// Group `i` of an entry's constant columns is two length-1 columns:
+// `<i>__value`, the value in its own type (a typed null for columns null
+// throughout), and `<i>__ids` (Binary), the group's column ids as the
+// manifest encodes a set of ids (`IdSet`).
+
+const CONSTANT_VALUE_SUFFIX: &str = "__value";
+const CONSTANT_IDS_SUFFIX: &str = "__ids";
+
+/// The constant-column `groups` of one entry, each a value and the encoded
+/// ids of the columns that hold it, as one Arrow IPC batch.
+pub(crate) fn encode_constant_columns<'a>(
+    groups: impl Iterator<Item = (&'a ScalarValue, Vec<u8>)>,
+) -> Vec<u8> {
+    let mut fields = Vec::new();
+    let mut arrays: Vec<ArrayRef> = Vec::new();
+    for (at, (value, ids)) in groups.enumerate() {
+        let value = value
+            .to_array()
+            .expect("a constant's value came from an Arrow array and converts back");
+        fields.push(Field::new(
+            format!("{at}{CONSTANT_VALUE_SUFFIX}"),
+            value.data_type().clone(),
+            true,
+        ));
+        arrays.push(value);
+        fields.push(Field::new(
+            format!("{at}{CONSTANT_IDS_SUFFIX}"),
+            DataType::Binary,
+            false,
+        ));
+        arrays.push(Arc::new(BinaryArray::from(vec![ids.as_slice()])));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(schema.clone(), arrays)
+        .expect("schema and arrays match by construction");
+    let mut out = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new_with_options(&mut out, &schema, stats_ipc_options())
+            .expect("ipc writer init");
+        writer.write(&batch).expect("ipc write");
+        writer.finish().expect("ipc finish");
+    }
+    out
+}
+
+/// [`encode_constant_columns`] read back: each group's value and encoded ids.
+pub(crate) fn decode_constant_columns(
+    bytes: &[u8],
+) -> Result<Vec<(ScalarValue, Vec<u8>)>, DecodeError> {
+    let invalid = |what: String| DecodeError::InvalidConstantColumns(what);
+    let reader = StreamReader::try_new(Cursor::new(bytes), None)
+        .map_err(|e| DecodeError::ArrowIpc(e.to_string()))?;
+    let batches: Vec<RecordBatch> = reader
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| DecodeError::ArrowIpc(e.to_string()))?;
+    let [batch] = batches.as_slice() else {
+        return Err(DecodeError::UnexpectedBatchCount(batches.len()));
+    };
+    if batch.num_rows() != 1 || batch.num_columns() % 2 != 0 {
+        return Err(invalid(format!(
+            "{} rows, {} columns",
+            batch.num_rows(),
+            batch.num_columns()
+        )));
+    }
+    let schema = batch.schema();
+    let mut groups = Vec::with_capacity(batch.num_columns() / 2);
+    for at in 0..batch.num_columns() / 2 {
+        let (value_at, ids_at) = (2 * at, 2 * at + 1);
+        if *schema.field(value_at).name() != format!("{at}{CONSTANT_VALUE_SUFFIX}")
+            || *schema.field(ids_at).name() != format!("{at}{CONSTANT_IDS_SUFFIX}")
+        {
+            return Err(invalid(format!("group {at} is not a value and ids pair")));
+        }
+        let value = ScalarValue::try_from_array(batch.column(value_at), 0)
+            .map_err(|e| invalid(format!("group {at} value: {e}")))?;
+        let ids = batch
+            .column(ids_at)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .filter(|ids| ids.is_valid(0))
+            .ok_or_else(|| invalid(format!("group {at} ids are not bytes")))?;
+        groups.push((value, ids.value(0).to_vec()));
+    }
+    Ok(groups)
+}
 
 pub fn encode_scalar_stats(stats: &HashMap<FieldId, ScalarStatsAgg>) -> Vec<u8> {
     if stats.is_empty() {

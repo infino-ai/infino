@@ -12,11 +12,9 @@ use bytes::Bytes;
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 
-#[cfg(any(test, feature = "test-helpers"))]
-use super::cursor::TermMeta;
 use super::{
     core::*,
-    cursor::{CursorUse, TermCursor},
+    cursor::{CursorUse, TermCursor, TermMeta},
     filter::AtomExcludeFilter,
     metadata::NormTable,
     options::BoolMode,
@@ -74,6 +72,10 @@ pub(crate) struct TermIndexFact {
     pub(crate) entry: DictEntry,
     /// The term's best documents here, to the depth the caller asked for.
     pub(crate) head: TermHead,
+    /// Where a long-form term of a positional column keeps its positions here: their offset
+    /// within the positions region and their length, as its header records them. `None`
+    /// otherwise.
+    pub(crate) positions: Option<(u64, u32)>,
 }
 
 /// What one term contributes to the term index's tier from this
@@ -529,56 +531,55 @@ impl FtsReader {
                 }
                 self.collect_and_intersect(cursors)
             }
-            BoolMode::Or => or_merge_unranked(cursors)
-                .into_iter()
-                .map(FtsDocId::new)
-                .collect(),
+            BoolMode::Or => or_blob_ids(cursors),
         });
         work.kernel_cpu_ns = walk_ns;
         Ok((docs, work))
     }
 
-    /// The documents holding `term` in `column`, in blob ids, as a bitmap. A term holding at
-    /// least one document in [`DENSE_TERM_SHARE`] has its postings ORed straight into a bitset of
-    /// the blob's documents, which becomes the bitmap whole: no list of its documents is made. A
-    /// keyword value is often such a term, a sizeable share of a merged file's millions of
-    /// documents. A rarer term is listed and appended.
+    /// The documents holding `term` in `column`, in blob ids, as a bitmap ([`term_bitmap`]).
+    /// Its postings are decoded on `pool` when they are many ([`on_pool_if_heavy`]).
     pub(crate) async fn term_blob_id_bitmap(
         &self,
         column: &str,
         term: &str,
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
+        pool: Option<&ThreadPool>,
     ) -> Result<(RoaringBitmap, MatchWork), FtsError> {
         let (cursors, mut work) = self
             .term_cursors_prefetched(column, &[term], prefetched, dict)
             .await?;
         let n_docs = self.n_docs;
-        let (docs, walk_ns) = timed_section(|| match cursors.as_slice() {
-            [cursor] if cursor.df.saturating_mul(DENSE_TERM_SHARE) >= u64::from(n_docs) => {
-                // The bitset spans this blob's documents; a list reaching past them is a
-                // damaged blob, refused before it can index out of the bitset.
-                let last = match cursor.predecoded {
-                    true => cursor.block_doc_ids[..cursor.block_n].iter().max().copied(),
-                    false => cursor.blocks.last().map(|block| block.last_doc_id),
-                };
-                if last.is_some_and(|doc| doc >= n_docs) {
-                    return Err(FtsError::Read(ReadError::Malformed(
-                        "fts posting names a document past the blob's end".into(),
-                    )));
-                }
-                let mut bits = vec![0u64; n_docs as usize / u64::BITS as usize + 1];
-                or_cursors_into_bitset(&mut bits, &cursors);
-                Ok(bitset_bitmap(&bits))
-            }
-            _ => {
-                let docs = or_merge_unranked(cursors);
-                Ok(RoaringBitmap::from_sorted_iter(docs.iter().copied())
-                    .unwrap_or_else(|_| docs.into_iter().collect()))
-            }
-        });
+        let mass = cursors.iter().map(|cursor| cursor.df).sum();
+        let (docs, walk_ns) = on_pool_if_heavy(pool, mass, "term bitmap", move || {
+            timed_section(|| term_bitmap(cursors, n_docs))
+        })
+        .await?;
         work.kernel_cpu_ns = walk_ns;
         Ok((docs?, work))
+    }
+
+    /// The documents holding `term` in `column`, in blob ids, ascending. Its postings are decoded
+    /// on `pool` when they are many ([`on_pool_if_heavy`]).
+    pub(super) async fn term_blob_ids(
+        &self,
+        column: &str,
+        term: &str,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+        pool: Option<&ThreadPool>,
+    ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
+        let (cursors, mut work) = self
+            .term_cursors_prefetched(column, &[term], prefetched, dict)
+            .await?;
+        let mass = cursors.iter().map(|cursor| cursor.df).sum();
+        let (docs, walk_ns) = on_pool_if_heavy(pool, mass, "term ids", move || {
+            timed_section(|| or_blob_ids(cursors))
+        })
+        .await?;
+        work.kernel_cpu_ns = walk_ns;
+        Ok((docs, work))
     }
 
     /// The cursors of `tokens` in `column` that this blob holds, each looked up in `prefetched`
@@ -609,6 +610,7 @@ impl FtsReader {
                 None,
                 prefetched,
                 dict_bytes.as_ref().map(Bytes::as_ref),
+                false,
             )
             .await?
             .into_iter()
@@ -657,6 +659,7 @@ impl FtsReader {
                 None,
                 prefetched,
                 dict_bytes.as_ref().map(Bytes::as_ref),
+                false,
             )
             .await?
             .into_iter()
@@ -859,6 +862,7 @@ impl FtsReader {
                 None,
                 None,
                 Some(dict_bytes),
+                false,
             )
             .await?;
         let norms = col_meta.dl_norm_k1();
@@ -867,14 +871,21 @@ impl FtsReader {
             .zip(cursors)
             .map(|(entry, cursor)| {
                 let mut cursor = cursor?;
+                let entry = entry?;
+                let long = matches!(entry, DictEntry::Pfor { short: false, .. });
+                let positions = (long && col_meta.positions)
+                    .then(|| TermMeta::parse_head(&cursor.bytes, 0, true).ok())
+                    .flatten()
+                    .map(|(meta, _)| (meta.positions_offset, meta.positions_length));
                 // A depth of zero is read as one: an empty head would read
                 // as a term no document carries.
                 let (head, bound) = self.head_of(&mut cursor, norms, head_depth.max(1));
                 Some(TermIndexFact {
                     df: cursor.df,
                     bound,
-                    entry: entry?,
+                    entry,
                     head,
+                    positions,
                 })
             })
             .collect())
@@ -988,6 +999,7 @@ impl FtsReader {
                         bound,
                         entry,
                         head,
+                        positions: None,
                     })
                 }
                 DictEntry::Pfor { .. } => {
@@ -1213,6 +1225,52 @@ impl FtsReader {
         }
         Ok(Some(layout))
     }
+}
+
+/// The documents `cursors` (one term's, or none) hold in a blob of `n_docs` documents, as a
+/// bitmap. A term holding at least one document in [`DENSE_TERM_SHARE`] has its postings ORed
+/// straight into a bitset of the blob's documents, which becomes the bitmap whole: no list of its
+/// documents is made. A keyword value is often such a term, a sizeable share of a merged file's
+/// millions of documents. A rarer term is listed and appended.
+fn term_bitmap(cursors: Vec<TermCursor>, n_docs: u32) -> Result<RoaringBitmap, FtsError> {
+    match cursors.as_slice() {
+        [cursor] if cursor.df.saturating_mul(DENSE_TERM_SHARE) >= u64::from(n_docs) => {
+            // The bitset spans this blob's documents; a list reaching past them is a
+            // damaged blob, refused before it can index out of the bitset.
+            let last = match cursor.predecoded {
+                true => cursor.block_doc_ids[..cursor.block_n].iter().max().copied(),
+                false => cursor.blocks.last().map(|block| block.last_doc_id),
+            };
+            if last.is_some_and(|doc| doc >= n_docs) {
+                return Err(FtsError::Read(ReadError::Malformed(
+                    "fts posting names a document past the blob's end".into(),
+                )));
+            }
+            let mut bits = vec![0u64; n_docs as usize / u64::BITS as usize + 1];
+            or_cursors_into_bitset(&mut bits, &cursors);
+            Ok(bitset_bitmap(&bits))
+        }
+        _ => {
+            let docs = or_merge_unranked(cursors);
+            // The ids stand for rows where the blob is in row order: one past the blob's
+            // end is a damaged blob, refused before it names a row the file does not hold.
+            if docs.last().is_some_and(|&doc| doc >= n_docs) {
+                return Err(FtsError::Read(ReadError::Malformed(
+                    "fts posting names a document past the blob's end".into(),
+                )));
+            }
+            Ok(RoaringBitmap::from_sorted_iter(docs.iter().copied())
+                .unwrap_or_else(|_| docs.into_iter().collect()))
+        }
+    }
+}
+
+/// The documents any of `cursors` holds, in blob ids, ascending.
+fn or_blob_ids(cursors: Vec<TermCursor>) -> Vec<FtsDocId> {
+    or_merge_unranked(cursors)
+        .into_iter()
+        .map(FtsDocId::new)
+        .collect()
 }
 
 /// The posting form one term takes in one file — see
@@ -2429,7 +2487,7 @@ mod tests {
                     .expect("listed");
                 let listed: RoaringBitmap = listed.iter().map(|id| id.get()).collect();
                 let (bitmap, _) = r
-                    .term_blob_id_bitmap("body", term, None, &QueryDict::default())
+                    .term_blob_id_bitmap("body", term, None, &QueryDict::default(), None)
                     .await
                     .expect("bitmap");
                 assert_eq!(bitmap, listed, "{term}, reordered: {}", order.is_some());
@@ -2442,22 +2500,32 @@ mod tests {
     const DAMAGED_CLAIMED_DOCS: u32 = 1_000;
 
     #[tokio::test]
-    async fn a_dense_term_whose_postings_pass_the_blob_is_refused() {
-        // A blob of DAMAGED_DOCS documents, each holding `all`, read as though it held only
-        // DAMAGED_CLAIMED_DOCS, so the term's postings name documents past its end:
-        // - the term, dense enough for the bitset, is refused as malformed;
-        // - it is not ORed into a bitset too short for it.
-        // This test pins the check before the bitset is filled.
-        let docs: Vec<&str> = (0..DAMAGED_DOCS).map(|_| "all").collect();
+    async fn a_term_whose_postings_pass_the_blob_is_refused() {
+        // A blob of DAMAGED_DOCS documents, each holding `all` and the last also `rare`, read as
+        // though it held only DAMAGED_CLAIMED_DOCS, so both terms' postings name documents past
+        // its end:
+        // - `all`, dense enough for the bitset, is refused as malformed, not ORed into a bitset
+        //   too short for it;
+        // - `rare`, listed, is refused as malformed, not returned naming a row the file does not
+        //   hold.
+        // This test pins the check on each way the bitmap is built.
+        let docs: Vec<&str> = (0..DAMAGED_DOCS)
+            .map(|n| match n + 1 == DAMAGED_DOCS {
+                true => "all rare",
+                false => "all",
+            })
+            .collect();
         let (blob, json) = build_standard_blob_with(&docs, None);
         let mut r = FtsReader::open(blob, &json).expect("open");
         r.n_docs = DAMAGED_CLAIMED_DOCS;
-        let refused = r
-            .term_blob_id_bitmap("body", "all", None, &QueryDict::default())
-            .await;
-        assert!(
-            matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),
-            "{refused:?}"
-        );
+        for term in ["all", "rare"] {
+            let refused = r
+                .term_blob_id_bitmap("body", term, None, &QueryDict::default(), None)
+                .await;
+            assert!(
+                matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),
+                "{term}: {refused:?}"
+            );
+        }
     }
 }

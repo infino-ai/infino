@@ -294,7 +294,8 @@ impl SuperfileObjectStore {
         }
     }
 
-    fn source(&self, location: &ObjPath) -> OsResult<Arc<dyn LazyByteSource>> {
+    /// The byte source registered under `location`.
+    pub(crate) fn source(&self, location: &ObjPath) -> OsResult<Arc<dyn LazyByteSource>> {
         self.sources
             .get(location)
             .map(|source| Arc::clone(source.value()))
