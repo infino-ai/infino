@@ -350,60 +350,32 @@ def compare_chart(meta: dict, rows: list, filename: str, *, log: bool = False) -
 
 
 def ratio_chart(meta: dict, rows: list, filename: str) -> None:
-    """Two bars per engine (search, count), as a ratio against a 1.00 baseline."""
+    """One bar per engine: top-k search latency as a ratio against a 1.00 baseline."""
     label_x, track_x, track_w = 250, 264, 420
-    hi = max(max(search, count) for _, _, search, count, _ in rows)
-    height = PLOT_TOP + len(rows) * 44 + 40
+    row_h = 28
+    hi = max(ratio for _, ratio, _ in rows)
+    height = PLOT_TOP + len(rows) * row_h + 16
     lines = frame(height, meta["title"], meta["subtitle"])
 
     base_x = track_x + (1.0 / hi) * track_w
     lines.append(
         f'<line x1="{base_x:.1f}" y1="{PLOT_TOP - 6}" x2="{base_x:.1f}" '
-        f'y2="{PLOT_TOP + len(rows) * 44 - 8}" stroke="{GRID}"/>'
+        f'y2="{PLOT_TOP + len(rows) * row_h - 8}" stroke="{GRID}"/>'
     )
 
     y = PLOT_TOP
-    for name, version, search, count, is_self in rows:
+    for name, ratio, is_self in rows:
+        ink = INK if is_self else MUTED
         lines.append(
-            text(
-                label_x,
-                y + 10,
-                name,
-                size=12,
-                fill=INK if is_self else MUTED,
-                weight=600 if is_self else None,
-                anchor="end",
-            )
+            text(label_x, y + 10, name, size=12, fill=ink, weight=600 if is_self else None, anchor="end")
         )
-        lines.append(text(label_x, y + 24, version, size=10, anchor="end"))
-        for idx, val in enumerate((search, count)):
-            if is_self:
-                fill = WARM if idx == 0 else "#E8A090"
-            else:
-                fill = COLD if idx == 0 else "#CFCBC2"
-            yy = y + idx * 14
-            lines.append(
-                f'<rect x="{track_x}" y="{yy}" width="{max(track_w * (val / hi), MIN_BAR_W):.1f}" '
-                f'height="8" rx="1" fill="{fill}"/>'
-            )
-            lines.append(
-                text(
-                    VALUE_X,
-                    yy + 7,
-                    f"{val:.2f}×",
-                    size=10,
-                    fill=INK if is_self else MUTED,
-                    anchor="end",
-                    weight=600,
-                )
-            )
-        y += 44
+        lines.append(
+            f'<rect x="{track_x}" y="{y + 2}" width="{max(track_w * (ratio / hi), MIN_BAR_W):.1f}" '
+            f'height="{BAR_H}" rx="1" fill="{WARM if is_self else COLD}"/>'
+        )
+        lines.append(text(VALUE_X, y + 10, f"{ratio:.2f}×", size=11, fill=ink, anchor="end", weight=600))
+        y += row_h
 
-    foot_y = height - 14
-    lines.append(f'<rect x="{PAD}" y="{foot_y - 7}" width="9" height="9" rx="1" fill="{COLD}"/>')
-    lines.append(text(PAD + 16, foot_y, "search (top-k)", size=11))
-    lines.append(f'<rect x="150" y="{foot_y - 7}" width="9" height="9" rx="1" fill="#CFCBC2"/>')
-    lines.append(text(166, foot_y, "count", size=11))
     lines.append("</svg>")
     (OUT / filename).write_text("\n".join(lines) + "\n", encoding="utf-8")
 

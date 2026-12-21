@@ -47,7 +47,10 @@
 //! head or tail of a longer indexed term and is widened, per superfile,
 //! to every term that starts with / ends with / contains it. Which edges
 //! count as closed, and which open tokens can be used at all, follows the
-//! `standard` word rules — see `hard_separator` and `admits`. `ILIKE` is bounded the same way for
+//! `standard` word rules — see `hard_separator` and `admits` — or, on a
+//! `split_by_non_alpha` column, its simpler rule that every ASCII
+//! character outside `[A-Za-z0-9]` closes a token (`non_alpha_separator`).
+//! Other analyzers are not bounded. `ILIKE` is bounded the same way for
 //! ASCII tokens: Arrow folds case under Unicode simple case folding, so
 //! a matching row may spell `s` as `ſ` and `k` as `K`, and the expansion
 //! compares dictionary terms with those folded back (`fold_term`). Tokens
@@ -57,7 +60,8 @@
 //! ## The exact shape
 //!
 //! One `LIKE` shape skips pass 2 entirely: `col ILIKE '%word%'` on a
-//! `standard` column, where `word` is one whole ASCII token, and any `AND`
+//! `standard` or `split_by_non_alpha` column, where `word` is one whole
+//! ASCII token, and any `AND`
 //! / `OR` of such filters. The dictionary decides their rows (see
 //! [`exact_contains`] and [`ExactFilter`]), the provider reports them
 //! `Exact`, and the scan selects exactly those rows — every other shape
@@ -74,7 +78,13 @@
 //! dotted capital I, which the walk marks doubtful. A word longer than the
 //! tokenizer's cut is indexed in pieces, and a match across a cut is marked
 //! doubtful too. Doubtful rows are checked against their text; every other
-//! row is decided by the dictionary. What the rule leaves out needs the
+//! row is decided by the dictionary. On a `split_by_non_alpha` column the
+//! one-token condition means `f` is ASCII letters and digits, which are
+//! token characters, as are `ſ` and the Kelvin sign, so the same holds: the
+//! analyzer lowercases `A`-`Z` and the Kelvin sign as `standard` does and
+//! keeps every other character, `ſ` included, which the walk folds back.
+//! A dotted capital I stays `İ` in its term, which Arrow does not match
+//! against `i` either. What the rule leaves out needs the
 //! text: an anchored `f%` or `%f` (the dictionary does not know which word
 //! starts or ends a value, nor the punctuation beside it), case-sensitive
 //! `LIKE` (terms are lowercased), `_` and several literals (order and
@@ -121,12 +131,18 @@ use crate::{
     runtime_bridge::run_on_pool_while_awaited,
     superfile::{
         ReadError, SuperfileReader,
+        builder::FLAGS_COLUMN,
         fts::{
+            fuzzy_term::FuzzyTerm,
             reader::{
                 BoolMode, ContainsRows, FetchedTermMemo, LONG_S_ASCII, MatchWork, QueryDict,
                 TermPattern,
             },
-            tokenize::{KEYWORD_TOKENIZER, MAX_TOKEN_CHARS, STANDARD_TOKENIZER, Tokenizer},
+            tokenize::{
+                KEYWORD_TOKENIZER, MAX_TOKEN_CHARS, SPLIT_BY_NON_ALPHA_TOKENIZER,
+                STANDARD_TOKENIZER, Tokenizer,
+            },
+            word_pattern::WordPattern,
         },
         id_space::{Admitted, blob_id_bitmap, row_bitmap},
         range::{KeyKind, float_key, signed_key, unsigned_key},
@@ -137,6 +153,7 @@ use crate::{
             fts::{IndexedSuperfile, PlanLocations, memos_from_plan_locations},
             prune::PruneLeaf,
             text_match::{TextMatchCall, TextMatchMode, TextQuery, text_match_call},
+            word_distance::word_within_call,
         },
         schema::FieldId,
     },
@@ -571,11 +588,15 @@ impl CandidatePlan {
                         let rows = reader.range_rows(*field, data_type, *lo, *hi, pool).await?;
                         Ok((rows, MatchWork::default()))
                     }
-                    // Callers never ask for blob ids on a plan with a range leaf. If one did,
-                    // `None` bounds nothing, so every document stays a candidate and the answer
-                    // is still right.
+                    // Callers ask for blob ids only where the file's statistics put every row in
+                    // the range ([`Self::ranges_hold_every_row`]), so it bounds nothing. Were one
+                    // to ask elsewhere, `None` still bounds nothing: every document stays a
+                    // candidate and the answer is still right.
                     SetSpace::BlobIds => {
-                        debug_assert!(false, "a range leaf evaluated in blob ids");
+                        debug_assert!(
+                            reader.range_holds_every_row(*field, data_type, *lo, *hi),
+                            "a range leaf cutting the file evaluated in blob ids"
+                        );
                         Ok((None, MatchWork::default()))
                     }
                 },
@@ -620,14 +641,7 @@ impl CandidatePlan {
 }
 
 /// Which ids [`CandidatePlan::evaluate_in`] builds a superfile's set in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SetSpace {
-    /// Parquet rows, usable by any caller.
-    Rows,
-    /// Blob ids, the superfile's own text-index document numbers. Only its own search kernels
-    /// can check them, but they need no doc-id map.
-    BlobIds,
-}
+pub(crate) use crate::superfile::id_space::SetSpace;
 
 /// One term leaf's matches in `space`. `column` is the superfile's name for the column, paired
 /// with the memo that serves its terms.
@@ -1196,7 +1210,9 @@ impl CandidatePlan {
         }
     }
 
-    /// Whether any leaf is a [`Range`](Self::Range), which can only be evaluated in rows.
+    /// Whether any leaf is a [`Range`](Self::Range), which is evaluated in rows wherever it cuts
+    /// a file.
+    #[cfg(test)]
     pub(crate) fn has_range(&self) -> bool {
         match self {
             CandidatePlan::Range { .. } => true,
@@ -1207,6 +1223,27 @@ impl CandidatePlan {
             | CandidatePlan::TermsAny { .. }
             | CandidatePlan::TermsLike { .. }
             | CandidatePlan::Unbounded => false,
+        }
+    }
+
+    /// Whether every [`Range`](Self::Range) leaf holds every row of `reader`'s superfile, by the
+    /// file's statistics ([`SuperfileReader::range_holds_every_row`]): then no leaf needs rows,
+    /// and the plan can be evaluated in blob ids. `true` for a plan with no range leaf.
+    pub(crate) fn ranges_hold_every_row(&self, reader: &SuperfileReader) -> bool {
+        match self {
+            CandidatePlan::Range {
+                field,
+                data_type,
+                lo,
+                hi,
+            } => reader.range_holds_every_row(*field, data_type, *lo, *hi),
+            CandidatePlan::And(children) | CandidatePlan::Or(children) => children
+                .iter()
+                .all(|child| child.ranges_hold_every_row(reader)),
+            CandidatePlan::TermsAll { .. }
+            | CandidatePlan::TermsAny { .. }
+            | CandidatePlan::TermsLike { .. }
+            | CandidatePlan::Unbounded => true,
         }
     }
 
@@ -1506,6 +1543,33 @@ pub(crate) fn exact_range(
     }
 }
 
+/// Whether every row of `entry` holds a key of the column `field` in
+/// `lo..=hi`, from the superfile's statistics alone: the column holds no
+/// NULL there, and its lowest and highest values both lie in the interval.
+/// `false` whenever the statistics cannot say: none recorded, a null count
+/// unknown, or bounds whose keys the column's type does not share.
+pub(crate) fn range_covers(
+    entry: &SuperfileEntry,
+    field: FieldId,
+    data_type: &DataType,
+    lo: u64,
+    hi: u64,
+) -> bool {
+    let Some(stats) = entry.scalar_stats.column(field) else {
+        return false;
+    };
+    if stats.null_count() != Some(0) {
+        return false;
+    }
+    let Some((min, max)) = stats.min_max_values() else {
+        return false;
+    };
+    match (literal_key(&min, data_type), literal_key(&max, data_type)) {
+        (Some((_, min)), Some((_, max))) => lo <= min && max <= hi,
+        _ => false,
+    }
+}
+
 /// Lower `column BETWEEN low AND high` on a range-indexed column.
 fn between_range(between: &Between, range_cols: &RangeColumns) -> CandidatePlan {
     let (Expr::Column(c), Expr::Literal(low, _), Expr::Literal(high, _)) = (
@@ -1702,8 +1766,9 @@ struct LikeParts<'a> {
 /// Parse `like` for the index, or `None` for a leaf it cannot bound:
 /// `NOT LIKE` (no term set bounds an exclusion), a non-column or
 /// non-literal operand, a non-FTS column, an escape other than `\`, a
-/// column whose analysis is not plain `standard` (see
-/// [`is_plain_standard`]), or a pattern the executor rejects.
+/// column whose analysis is neither plain `standard` nor
+/// `split_by_non_alpha` (see [`like_bounded_by`]), or a pattern the
+/// executor rejects.
 fn like_parts<'a>(
     like: &'a Like,
     fts_cols: &HashSet<&str>,
@@ -1721,7 +1786,7 @@ fn like_parts<'a>(
     }
     let pattern = like_fragments(scalar_str(v)?)?;
     let tok = resolve(&c.name)?;
-    if !is_plain_standard(tok.as_ref()) {
+    if !like_bounded_by(tok.as_ref()) {
         return None;
     }
     Some(LikeParts {
@@ -1746,9 +1811,36 @@ pub(crate) struct ExactContains {
     /// `standard` token. On a `keyword` column, the value compared to, byte
     /// for byte.
     pub(crate) needle: String,
-    /// Whether the rows are the term `needle`'s own (`text_match`) rather
-    /// than those of every term containing it (`ILIKE`).
-    pub(crate) whole: bool,
+    /// Which terms' rows the leaf's are.
+    pub(crate) kind: LeafKind,
+    /// The boolean column a leaf of the flag index ([`FLAGS_COLUMN`]) asks
+    /// to be true, whose id `needle` spells; `None` for any other leaf. A
+    /// file without the flag index is read from this column instead.
+    pub(crate) flag: Option<FieldId>,
+}
+
+/// Which terms an [`ExactContains`] leaf reads the rows of. Ordered as a scan
+/// reads them: whole terms first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum LeafKind {
+    /// The term `needle` itself (`text_match`, a `keyword` equality).
+    Term,
+    /// Every term containing `needle` (`ILIKE '%needle%'`).
+    Contains,
+    /// Every term the word pattern `needle` matches, in its canonical spelling
+    /// (`regexp_like(lower(column), pattern)`, see [`WordPattern`]).
+    Words,
+    /// Every term holding a word within an edit distance of a target, `needle` spelling both
+    /// (`__word_within(column, target, max_edits)`, see `FuzzyWord`).
+    Fuzzy,
+}
+
+impl ExactContains {
+    /// Whether the rows are the term `needle`'s own (`text_match`, a `keyword`
+    /// equality) rather than those of every term a pattern covers.
+    pub(crate) fn whole(&self) -> bool {
+        self.kind == LeafKind::Term
+    }
 }
 
 /// A `text_match` whose query holds a quoted phrase. Its rows come from the
@@ -1768,7 +1860,7 @@ pub(crate) struct ExactText {
 ///
 /// Exact only when all of these hold:
 ///  - `ILIKE`, not `NOT ILIKE` or case-sensitive `LIKE`;
-///  - a bare FTS column indexed by `standard`;
+///  - a bare FTS column indexed by `standard` or `split_by_non_alpha`;
 ///  - the pattern is `%f%` with one literal `f` and no `_`;
 ///  - `f` is ASCII and tokenizes to exactly one token, `f` lowercased.
 ///
@@ -1799,7 +1891,77 @@ pub(crate) fn exact_contains(
     one_token.then(|| ExactContains {
         column: parts.column.to_owned(),
         needle,
-        whole: false,
+        kind: LeafKind::Contains,
+        flag: None,
+    })
+}
+
+/// `filter` as an [`ExactContains`] of word-pattern rows: `regexp_like(lower(col),
+/// 'pattern')` or `lower(col) ~ 'pattern'` (the form the planner simplifies the
+/// call to), on a bare column indexed by `split_by_non_alpha`, with `pattern` a
+/// [`WordPattern`]; or `lower(col) LIKE '%literal%'`, the form the planner
+/// simplifies a regex of one literal to, with the literal lowercase ASCII
+/// letters and digits. `None` for any other shape, a case-insensitive or negated
+/// match, a flags argument, or another analyzer.
+///
+/// Rows holding a piece of the tokenizer's cut length come back doubtful and are
+/// checked against their text; why every other row is decided by the
+/// dictionary is in [`WordPattern`]'s docs.
+fn exact_word_pattern(
+    filter: &Expr,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> Option<ExactContains> {
+    let (text, pattern) = match filter {
+        Expr::Like(like)
+            if !like.negated && !like.case_insensitive && like.escape_char.is_none() =>
+        {
+            (like.expr.as_ref(), like.pattern.as_ref())
+        }
+        Expr::BinaryExpr(be) if be.op == Operator::RegexMatch => {
+            (be.left.as_ref(), be.right.as_ref())
+        }
+        Expr::ScalarFunction(call) if call.func.name() == "regexp_like" => {
+            match call.args.as_slice() {
+                [text, pattern] => (text, pattern),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let Expr::ScalarFunction(lower) = text else {
+        return None;
+    };
+    let [Expr::Column(column)] = lower.args.as_slice() else {
+        return None;
+    };
+    let Expr::Literal(pattern, _) = pattern else {
+        return None;
+    };
+    if lower.func.name() != "lower" || resolve(&column.name)?.name() != SPLIT_BY_NON_ALPHA_TOKENIZER
+    {
+        return None;
+    }
+    let pattern = scalar_str(pattern)?;
+    let pattern = match filter {
+        // `%literal%`: the literal as an unbounded word pattern, refused unless it
+        // is all `[a-z0-9]` (a `_` wildcard or a bracket is not).
+        Expr::Like(_) => {
+            let literal = pattern.strip_prefix('%')?.strip_suffix('%')?;
+            if !literal
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                return None;
+            }
+            WordPattern::parse(literal)?
+        }
+        _ => WordPattern::parse(pattern)?,
+    };
+    Some(ExactContains {
+        column: column.name.clone(),
+        needle: pattern.source(),
+        kind: LeafKind::Words,
+        flag: None,
     })
 }
 
@@ -1807,7 +1969,8 @@ fn whole_token_leaf(column: &str, needle: String) -> ExactFilter {
     ExactFilter::Contains(ExactContains {
         column: column.to_owned(),
         needle,
-        whole: true,
+        kind: LeafKind::Term,
+        flag: None,
     })
 }
 
@@ -1843,7 +2006,12 @@ impl ExactFilter {
         has_positions: &dyn Fn(&str) -> bool,
     ) -> (ExactFilter, bool) {
         match self {
-            ExactFilter::Text(text) if !has_positions(&text.column) => (text.superset(), false),
+            // Only a phrase needs positions: a fuzzy leaf reads none.
+            ExactFilter::Text(text)
+                if !text.query.phrases.is_empty() && !has_positions(&text.column) =>
+            {
+                (text.superset(), false)
+            }
             ExactFilter::And(children) => {
                 let (children, exact) = read_children(children, has_positions);
                 (ExactFilter::And(children), exact)
@@ -1852,6 +2020,10 @@ impl ExactFilter {
                 let (children, exact) = read_children(children, has_positions);
                 (ExactFilter::Or(children), exact)
             }
+            // Built only over a tree already read without positions and
+            // still exact (the provider's `exact_conjuncts`): a superset
+            // under a `NOT` would take out rows that hold.
+            ExactFilter::Not(child) => (ExactFilter::Not(child), true),
             leaf => (leaf, true),
         }
     }
@@ -1900,6 +2072,9 @@ fn exact_text_match(
     if resolve(&column)?.name() != analyzer.as_str() {
         return None;
     }
+    if !query.fuzzies.is_empty() {
+        return Some(fuzzy_text_tree(column, query, mode));
+    }
     if !query.phrases.is_empty() {
         return Some(ExactFilter::Text(ExactText {
             column,
@@ -1919,6 +2094,102 @@ fn exact_text_match(
             TextMatchMode::All => ExactFilter::And(leaves),
             TextMatchMode::Any => ExactFilter::Or(leaves),
         }),
+    }
+}
+
+/// A `text_match` query holding fuzzy words as a tree: its words and phrases
+/// (one [`ExactText`], or whole-term leaves) beside one [`ExactText`] per fuzzy
+/// word holding that word alone, under `OR` for `'or'` and `AND` for `'and'`.
+/// A fuzzy word's rows are those of the terms it expands to over the whole
+/// table, which only a scan can read: the scan replaces each fuzzy leaf with
+/// those terms' leaves ([`ExactFilter::expand_fuzzies`]) before reading a row.
+fn fuzzy_text_tree(column: String, query: TextQuery, mode: TextMatchMode) -> ExactFilter {
+    let bool_mode = BoolMode::from(mode);
+    let mut children: Vec<ExactFilter> = Vec::new();
+    let TextQuery {
+        words,
+        phrases,
+        fuzzies,
+        ..
+    } = query;
+    if !phrases.is_empty() {
+        let base = TextQuery::of_parts(words, phrases, Vec::new());
+        children.push(ExactFilter::Text(ExactText {
+            column: column.clone(),
+            query: base,
+            mode: bool_mode,
+        }));
+    } else {
+        children.extend(
+            words
+                .into_iter()
+                .map(|word| whole_token_leaf(&column, word)),
+        );
+    }
+    for fuzzy in fuzzies {
+        children.push(ExactFilter::Text(ExactText {
+            column: column.clone(),
+            query: TextQuery::of_parts(Vec::new(), Vec::new(), vec![fuzzy]),
+            mode: bool_mode,
+        }));
+    }
+    match (children.len(), mode) {
+        (1, _) => children.pop().unwrap_or(ExactFilter::Or(Vec::new())),
+        (_, TextMatchMode::All) => ExactFilter::And(children),
+        (_, TextMatchMode::Any) => ExactFilter::Or(children),
+    }
+}
+
+impl ExactFilter {
+    /// This tree with each fuzzy leaf (an [`ExactText`] holding one fuzzy word,
+    /// see [`fuzzy_text_tree`]) replaced by an `OR` of whole-term leaves over
+    /// the terms `expansion` gives for it. `None` when `expansion` has not
+    /// read one of them.
+    pub(crate) fn expand_fuzzies(
+        self,
+        expansion: &dyn Fn(&str, &FuzzyTerm) -> Option<Vec<String>>,
+    ) -> Option<ExactFilter> {
+        Some(match self {
+            ExactFilter::Text(text) => match text.query.fuzzies.as_slice() {
+                [fuzzy] => ExactFilter::Or(
+                    expansion(&text.column, fuzzy)?
+                        .into_iter()
+                        .map(|term| whole_token_leaf(&text.column, term))
+                        .collect(),
+                ),
+                _ => ExactFilter::Text(text),
+            },
+            ExactFilter::And(children) => ExactFilter::And(
+                children
+                    .into_iter()
+                    .map(|c| c.expand_fuzzies(expansion))
+                    .collect::<Option<_>>()?,
+            ),
+            ExactFilter::Or(children) => ExactFilter::Or(
+                children
+                    .into_iter()
+                    .map(|c| c.expand_fuzzies(expansion))
+                    .collect::<Option<_>>()?,
+            ),
+            ExactFilter::Not(child) => ExactFilter::Not(Box::new(child.expand_fuzzies(expansion)?)),
+            leaf @ ExactFilter::Contains(_) => leaf,
+        })
+    }
+
+    /// Each fuzzy word of the tree's fuzzy leaves, with its column.
+    pub(crate) fn fuzzies(&self) -> Vec<(String, FuzzyTerm)> {
+        let mut out = Vec::new();
+        self.for_each_leaf(&mut |leaf| {
+            if let ExactFilter::Text(text) = leaf {
+                out.extend(
+                    text.query
+                        .fuzzies
+                        .iter()
+                        .map(|f| (text.column.clone(), f.clone())),
+                );
+            }
+        });
+        out
     }
 }
 
@@ -1971,7 +2242,8 @@ fn exact_keyword_equality(
             ExactFilter::Contains(ExactContains {
                 column: column.clone(),
                 needle: value.to_owned(),
-                whole: true,
+                kind: LeafKind::Term,
+                flag: None,
             })
         })
         .collect();
@@ -1982,19 +2254,67 @@ fn exact_keyword_equality(
     }
 }
 
+/// `filter` as the [`ExactFilter`] of a boolean column tested true (`flag`,
+/// `flag = true`, `flag IS TRUE`; the planner simplifies the second to the
+/// first): one whole-term leaf of the flag index ([`FLAGS_COLUMN`]), the
+/// term the column's id. A row holds the term exactly when the column is
+/// true there, and neither a false nor a NULL row holds it, as none of the
+/// three keeps one. `None` for any other shape, or a column the flag index
+/// does not answer for (`flag_id`).
+fn exact_flag(filter: &Expr, flag_id: &dyn Fn(&str) -> Option<FieldId>) -> Option<ExactFilter> {
+    let is_true = |value: &ScalarValue| matches!(value, ScalarValue::Boolean(Some(true)));
+    let column = match filter {
+        Expr::Column(c) => c,
+        Expr::IsTrue(inner) => match inner.as_ref() {
+            Expr::Column(c) => c,
+            _ => return None,
+        },
+        Expr::BinaryExpr(be) if be.op == Operator::Eq => {
+            match (be.left.as_ref(), be.right.as_ref()) {
+                (Expr::Column(c), Expr::Literal(v, _)) | (Expr::Literal(v, _), Expr::Column(c))
+                    if is_true(v) =>
+                {
+                    c
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let id = flag_id(&column.name)?;
+    Some(ExactFilter::Contains(ExactContains {
+        column: FLAGS_COLUMN.to_owned(),
+        needle: id.to_string(),
+        kind: LeafKind::Term,
+        flag: Some(id),
+    }))
+}
+
 /// An `AND` / `OR` tree of [`ExactContains`] and [`ExactText`] leaves, e.g.
 /// `title ILIKE '%japan%' OR title ILIKE '%japanese%'`.
 ///
 /// Leaves combine row by row ([`Self::rows`]). A NULL holds no term, so
 /// every leaf reads it as false, which matches SQL only while there is no
-/// `NOT` above it, so `NOT` is never exact. For the same reason a leaf gives
-/// no rows for a file that holds none of its column.
+/// `NOT` above it. For the same reason a leaf gives no rows for a file that
+/// holds none of its column.
+///
+/// A `NOT` is exact in one place only: as a conjunct of an `AND` beside a
+/// positive conjunct whose leaves are all on the one column the negated
+/// tree's leaves are on ([`negation_covered`]). A row the positive conjunct
+/// holds for has a value in that column, so the negated tree is true or
+/// false there, never NULL, and the `AND` is the positive rows less the
+/// negated ones. A negated tree of flags stands beside any positive
+/// conjunct: where a file may hold a NULL in a negated flag, that flag's
+/// rows are read with every other row of the file doubtful, so those rows
+/// are checked against their values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExactFilter {
     Contains(ExactContains),
     Text(ExactText),
     And(Vec<ExactFilter>),
     Or(Vec<ExactFilter>),
+    /// A negated tree, only ever a conjunct of an `AND` (see above).
+    Not(Box<ExactFilter>),
 }
 
 impl ExactFilter {
@@ -2027,8 +2347,24 @@ impl ExactFilter {
                     child.for_each_leaf(f);
                 }
             }
+            ExactFilter::Not(child) => child.for_each_leaf(f),
             leaf => f(leaf),
         }
+    }
+
+    /// The columns the tree's leaves read, each once.
+    pub(crate) fn columns(&self) -> HashSet<&str> {
+        let mut out = HashSet::new();
+        self.for_each_leaf(&mut |leaf| match leaf {
+            ExactFilter::Contains(contains) => {
+                out.insert(contains.column.as_str());
+            }
+            ExactFilter::Text(text) => {
+                out.insert(text.column.as_str());
+            }
+            _ => {}
+        });
+        out
     }
 
     /// The tree's rows in one superfile, from each leaf's (`leaf_rows`,
@@ -2038,18 +2374,47 @@ impl ExactFilter {
     /// are the doubtful ones. Under `AND` that is the intersection of the
     /// children's proven rows, and of their admitted rows; under `OR` the
     /// union of each.
+    ///
+    /// `None` for a `NOT` outside an `AND`: it is only ever built as a conjunct, which the `AND`
+    /// subtracts, since alone it would need every row of the superfile.
     pub(crate) fn rows(
         &self,
         leaf_rows: &dyn Fn(&ExactContains) -> ContainsRows,
         text_rows: &dyn Fn(&ExactText) -> ContainsRows,
-    ) -> ContainsRows {
+    ) -> Option<ContainsRows> {
         match self {
-            ExactFilter::Contains(leaf) => leaf_rows(leaf),
-            ExactFilter::Text(text) => text_rows(text),
+            ExactFilter::Contains(leaf) => Some(leaf_rows(leaf)),
+            ExactFilter::Text(text) => Some(text_rows(text)),
             ExactFilter::And(children) => combine_rows(children, leaf_rows, text_rows, true),
             ExactFilter::Or(children) => combine_rows(children, leaf_rows, text_rows, false),
+            ExactFilter::Not(_) => None,
         }
     }
+}
+
+/// Whether `negated`, the tree under a `NOT` conjunct, may stand beside
+/// `positives`, the other conjuncts of its `AND`: its leaves are all on one
+/// column, and some positive conjunct's leaves are all on that column too,
+/// so every row the `AND` can hold for has a value there (see
+/// [`ExactFilter`]).
+pub(crate) fn negation_covered(negated: &ExactFilter, positives: &[&ExactFilter]) -> bool {
+    let columns = negated.columns();
+    let [column] = columns.iter().collect::<Vec<_>>()[..] else {
+        return false;
+    };
+    // The flag index holds many columns, so no positive conjunct proves the
+    // negated flags hold a value. Each file says so instead: a negated flag
+    // its statistics count no NULL in is exact there, and one that may hold
+    // a NULL leaves the file's other rows doubtful (see
+    // `ExactCheck::negated_flags`).
+    if *column == FLAGS_COLUMN {
+        return positives
+            .iter()
+            .any(|positive| !matches!(positive, ExactFilter::Not(_)));
+    }
+    positives.iter().any(|positive| {
+        !matches!(positive, ExactFilter::Not(_)) && positive.columns() == HashSet::from([*column])
+    })
 }
 
 /// [`ExactFilter::rows`] of an `AND` (`and`) or an `OR` of `children`.
@@ -2058,11 +2423,24 @@ fn combine_rows(
     leaf_rows: &dyn Fn(&ExactContains) -> ContainsRows,
     text_rows: &dyn Fn(&ExactText) -> ContainsRows,
     and: bool,
-) -> ContainsRows {
+) -> Option<ContainsRows> {
     let mut proven: Option<RoaringBitmap> = None;
     let mut admitted: Option<RoaringBitmap> = None;
+    // A negated conjunct's rows, subtracted once the positive ones are in:
+    // a row is proven only if no doubtful negated row could take it out,
+    // and admitted unless a proven negated row does.
+    let mut negated_proven = RoaringBitmap::new();
+    let mut negated_admitted = RoaringBitmap::new();
     for child in children {
-        let rows = child.rows(leaf_rows, text_rows);
+        if let ExactFilter::Not(negated) = child
+            && and
+        {
+            let rows = negated.rows(leaf_rows, text_rows)?;
+            negated_admitted |= &rows.proven | &rows.doubtful;
+            negated_proven |= rows.proven;
+            continue;
+        }
+        let rows = child.rows(leaf_rows, text_rows)?;
         let child_admitted = &rows.proven | &rows.doubtful;
         let merge = |acc: Option<RoaringBitmap>, next: RoaringBitmap| match acc {
             Some(acc) if and => acc & next,
@@ -2072,24 +2450,33 @@ fn combine_rows(
         proven = Some(merge(proven, rows.proven));
         admitted = Some(merge(admitted, child_admitted));
     }
-    let proven = proven.unwrap_or_default();
-    let mut doubtful = admitted.unwrap_or_default();
+    let mut proven = proven.unwrap_or_default();
+    let mut admitted = admitted.unwrap_or_default();
+    proven -= &negated_admitted;
+    admitted -= &negated_proven;
+    let mut doubtful = admitted;
     doubtful -= &proven;
-    ContainsRows { proven, doubtful }
+    Some(ContainsRows { proven, doubtful })
 }
 
 /// `filter` as an [`ExactFilter`], or `None` when some part of it is not
 /// exact — then the whole conjunct stays a bounded, verified filter.
+///
+/// `flag_id` names the term under which the flag index holds the rows where
+/// a boolean column is true ([`ManifestSnapshot::flag_id`]).
+///
+/// [`ManifestSnapshot::flag_id`]: crate::supertable::manifest::ManifestSnapshot::flag_id
 pub(crate) fn exact_filter(
     filter: &Expr,
     fts_cols: &HashSet<&str>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+    flag_id: &dyn Fn(&str) -> Option<FieldId>,
 ) -> Option<ExactFilter> {
     match filter {
         Expr::BinaryExpr(be) if matches!(be.op, Operator::And | Operator::Or) => {
             let children = [&be.left, &be.right]
                 .into_iter()
-                .map(|side| exact_filter(side, fts_cols, resolve))
+                .map(|side| exact_filter(side, fts_cols, resolve, flag_id))
                 .collect::<Option<Vec<ExactFilter>>>()?;
             // Flatten a chain of the same operator into one node, as the
             // SQL planner nests `a OR b OR c` two at a time.
@@ -2108,9 +2495,30 @@ pub(crate) fn exact_filter(
             })
         }
         _ => exact_text_match(filter, resolve)
+            .or_else(|| exact_flag(filter, flag_id))
             .or_else(|| exact_keyword_equality(filter, resolve))
-            .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains)),
+            .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains))
+            .or_else(|| exact_word_pattern(filter, resolve).map(ExactFilter::Contains))
+            .or_else(|| exact_word_within(filter, resolve).map(ExactFilter::Contains)),
     }
+}
+
+/// `__word_within(column, target, max_edits)` over a `split_by_non_alpha` column, which the
+/// dictionary answers (see `FuzzyWord`).
+fn exact_word_within(
+    filter: &Expr,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> Option<ExactContains> {
+    let (column, fuzzy) = word_within_call(filter)?;
+    if resolve(&column.name)?.name() != SPLIT_BY_NON_ALPHA_TOKENIZER {
+        return None;
+    }
+    Some(ExactContains {
+        column: column.name.clone(),
+        needle: fuzzy.source(),
+        kind: LeafKind::Fuzzy,
+        flag: None,
+    })
 }
 
 /// One maximal run of literal (non-wildcard) pattern characters, and
@@ -2149,8 +2557,13 @@ impl Fragment {
             .collect();
         // A cut piece, or the piece its cut edge runs into.
         let beside_cut = |i: usize| cut_piece[i] || (i > 0 && cut_piece[i - 1]);
-        let left_closed = self.at_start || self.text.chars().next().is_some_and(hard_separator);
-        let right_closed = self.at_end || self.text.chars().next_back().is_some_and(hard_separator);
+        let separator: fn(char) -> bool = if tok.name() == SPLIT_BY_NON_ALPHA_TOKENIZER {
+            non_alpha_separator
+        } else {
+            hard_separator
+        };
+        let left_closed = self.at_start || self.text.chars().next().is_some_and(separator);
+        let right_closed = self.at_end || self.text.chars().next_back().is_some_and(separator);
         texts
             .into_iter()
             .enumerate()
@@ -2231,6 +2644,24 @@ fn like_fragments(pattern: &str) -> Option<LikePattern> {
 /// the name comparison excludes it.
 fn is_plain_standard(tok: &dyn Tokenizer) -> bool {
     tok.name() == STANDARD_TOKENIZER
+}
+
+/// Whether the dictionary bounds a `LIKE` on a column `tok` analyzes:
+/// plain `standard`, whose word rules [`hard_separator`] encodes, and
+/// `split_by_non_alpha`, whose rule is simpler (see
+/// [`non_alpha_separator`]). Both fold every ASCII letter, and a term of
+/// either never holds the Kelvin sign, which the `ILIKE` walk relies on.
+/// A stemmed or stopworded chain changes terms, `keyword` keeps whole
+/// values and `pattern` keeps `_` inside words by rules not encoded here.
+fn like_bounded_by(tok: &dyn Tokenizer) -> bool {
+    is_plain_standard(tok) || tok.name() == SPLIT_BY_NON_ALPHA_TOKENIZER
+}
+
+/// A character that ends a `split_by_non_alpha` token wherever it
+/// appears: every ASCII character outside `[A-Za-z0-9]`. There are no
+/// joiners, and every non-ASCII character belongs to a token.
+fn non_alpha_separator(c: char) -> bool {
+    c.is_ascii() && !c.is_ascii_alphanumeric()
 }
 
 /// A character that ends a token wherever it appears, so a token next
@@ -2437,7 +2868,7 @@ mod tests {
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
             fts::{
                 analysis::{Analyzer, Stemmer, Stopwords, chain_tokenizer},
-                tokenize::{STANDARD_TOKENIZER, StandardTokenizer},
+                tokenize::{STANDARD_TOKENIZER, SplitByNonAlphaTokenizer, StandardTokenizer},
             },
             vector::layout::VectorLayout,
         },
@@ -2457,6 +2888,7 @@ mod tests {
     /// scope reads only `uri` and `n_docs` of it.
     fn entry(n_docs: u64) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             superfile_id: Uuid::new_v4(),
             uri: SuperfileUri::new_v4(),
@@ -2985,6 +3417,70 @@ mod tests {
         Some(Arc::new(StandardTokenizer))
     }
 
+    fn split_resolver(_col: &str) -> Option<Arc<dyn Tokenizer>> {
+        Some(Arc::new(SplitByNonAlphaTokenizer))
+    }
+
+    fn split_plan(expr: Expr) -> CandidatePlan {
+        CandidatePlan::from_filters(
+            &[expr],
+            &fts_cols(),
+            &RangeColumns::new(),
+            &split_resolver,
+            &|_| None,
+        )
+    }
+
+    /// On a `split_by_non_alpha` column every ASCII non-alphanumeric closes
+    /// a token, `_` and the `standard` joiners included, so the same
+    /// fragments bound more tightly than under `standard`.
+    #[test]
+    fn like_on_a_split_by_non_alpha_column_closes_tokens_at_every_ascii_separator() {
+        assert_eq!(
+            split_plan(col("title").like(lit("%send\\_email%"))),
+            terms_like(vec![
+                like_token("send", true, false),
+                like_token("email", false, true)
+            ])
+        );
+        assert_eq!(
+            split_plan(col("title").like(lit("%don'%"))),
+            terms_like(vec![like_token("don", true, false)])
+        );
+        assert_eq!(
+            split_plan(col("title").like(lit("%.fox %"))),
+            terms_all(&["fox"])
+        );
+        assert_eq!(
+            split_plan(col("title").ilike(lit("conn%"))),
+            terms_ilike(vec![like_token("conn", false, true)])
+        );
+        // A non-ASCII character is a token character, not a separator.
+        assert_eq!(
+            split_plan(col("title").like(lit("%café%"))),
+            terms_like(vec![like_token("café", true, true)])
+        );
+    }
+
+    /// The exact `ILIKE '%word%'` shape applies on a `split_by_non_alpha`
+    /// column to a needle of letters and digits; one holding `_` or another
+    /// separator is two tokens there and stays a verified bound.
+    #[test]
+    fn exact_contains_on_a_split_by_non_alpha_column_takes_letters_and_digits() {
+        let exact_split = |pattern: &str| {
+            exact_contains(
+                &col("title").ilike(lit(pattern)),
+                &fts_cols(),
+                &split_resolver,
+            )
+        };
+        assert_eq!(exact_split("%EMAIL%"), needle("email"));
+        assert_eq!(exact_split("%k8s%"), needle("k8s"));
+        for rejected in ["%send\\_email%", "%don't%", "%3.5%", "email%", "%café%"] {
+            assert_eq!(exact_split(rejected), None, "{rejected}");
+        }
+    }
+
     fn like_token(text: &str, open_left: bool, open_right: bool) -> LikeToken {
         LikeToken {
             text: text.into(),
@@ -3406,7 +3902,8 @@ mod tests {
         Some(ExactContains {
             column: "title".into(),
             needle: text.into(),
-            whole: false,
+            kind: LeafKind::Contains,
+            flag: None,
         })
     }
 
@@ -3489,14 +3986,15 @@ mod tests {
     /// `exact_filter` over `title` and `body`, both standard.
     fn exact_tree(expr: Expr) -> Option<ExactFilter> {
         let cols: HashSet<&str> = HashSet::from(["title", "body"]);
-        exact_filter(&expr, &cols, &standard_resolver)
+        exact_filter(&expr, &cols, &standard_resolver, &|_| None)
     }
 
     fn leaf(column: &str, needle: &str) -> ExactFilter {
         ExactFilter::Contains(ExactContains {
             column: column.into(),
             needle: needle.into(),
-            whole: false,
+            kind: LeafKind::Contains,
+            flag: None,
         })
     }
 
@@ -3552,20 +4050,72 @@ mod tests {
         assert_eq!(
             ExactFilter::And(vec![a.clone(), b.clone()])
                 .rows(&leaf_rows, &|_| ContainsRows::default()),
-            rows(&[2], &[1])
+            Some(rows(&[2], &[1]))
         );
         // OR: proven in either; admitted in either, less the proven.
         assert_eq!(
             ExactFilter::Or(vec![a.clone(), b.clone()])
                 .rows(&leaf_rows, &|_| ContainsRows::default()),
-            rows(&[1, 2, 4], &[3, 5])
+            Some(rows(&[1, 2, 4], &[3, 5]))
         );
         // Nested: (a AND b) OR a.
         assert_eq!(
             ExactFilter::Or(vec![ExactFilter::And(vec![a.clone(), b]), a])
                 .rows(&leaf_rows, &|_| ContainsRows::default()),
-            rows(&[1, 2], &[3])
+            Some(rows(&[1, 2], &[3]))
         );
+    }
+
+    #[test]
+    fn a_negated_conjunct_takes_out_what_it_proves_and_doubts_what_it_doubts() {
+        let rows = |proven: &[u32], doubtful: &[u32]| ContainsRows {
+            proven: proven.iter().copied().collect(),
+            doubtful: doubtful.iter().copied().collect(),
+        };
+        // a: proves 1 2 3, doubts 4 5; b: proves 2, doubts 3 4.
+        let leaf_rows = |leaf: &ExactContains| match leaf.needle.as_str() {
+            "a" => rows(&[1, 2, 3], &[4, 5]),
+            "b" => rows(&[2], &[3, 4]),
+            other => panic!("no leaf {other}"),
+        };
+        let (a, b) = (leaf("title", "a"), leaf("title", "b"));
+        // a AND NOT b: proven where a is and b cannot be (1); admitted where a
+        // may be and b is not proven (1 3 4 5), so 3 4 5 are doubtful.
+        assert_eq!(
+            ExactFilter::And(vec![a, ExactFilter::Not(Box::new(b))])
+                .rows(&leaf_rows, &|_| ContainsRows::default()),
+            Some(rows(&[1], &[3, 4, 5]))
+        );
+        // A negation outside an `AND` has no rows of its own.
+        let lone = ExactFilter::Not(Box::new(leaf("title", "a")));
+        assert_eq!(lone.rows(&leaf_rows, &|_| ContainsRows::default()), None);
+        assert_eq!(
+            ExactFilter::Or(vec![leaf("title", "b"), lone])
+                .rows(&leaf_rows, &|_| ContainsRows::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_negation_is_covered_only_by_a_positive_conjunct_on_its_one_column() {
+        let (a, b, c) = (leaf("title", "a"), leaf("title", "b"), leaf("body", "c"));
+        let not = |tree: &ExactFilter| ExactFilter::Not(Box::new(tree.clone()));
+        let either = ExactFilter::Or(vec![a.clone(), c.clone()]);
+        assert!(negation_covered(&b, &[&a]), "same column");
+        assert!(!negation_covered(&b, &[&c]), "another column");
+        assert!(
+            !negation_covered(&b, &[&either]),
+            "a partner reaching two columns"
+        );
+        assert!(
+            !negation_covered(&ExactFilter::Or(vec![b.clone(), c.clone()]), &[&a]),
+            "a negated tree on two columns"
+        );
+        assert!(
+            !negation_covered(&b, &[&not(&a)]),
+            "another negation is no partner"
+        );
+        assert!(!negation_covered(&b, &[]), "no partner");
     }
 
     /// The range-indexed column in [`titled_superfile`].

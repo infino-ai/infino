@@ -1401,6 +1401,28 @@ fn parquet_text_rows(batch: &RecordBatch) -> Vec<String> {
     }
 }
 
+/// The first `n_docs` text rows of a parquet dataset, in shard order, as
+/// owned strings (the first of [`PARQUET_TEXT_COLUMNS`] each batch holds).
+pub fn parquet_text_docs(shards: &[PathBuf], n_docs: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(n_docs);
+    for shard in shards {
+        let f = File::open(shard).unwrap_or_else(|e| panic!("open {}: {e}", shard.display()));
+        let reader = ParquetRecordBatchReaderBuilder::try_new(f)
+            .and_then(|b| b.build())
+            .unwrap_or_else(|e| panic!("read {}: {e}", shard.display()));
+        for batch in reader {
+            let batch = batch.unwrap_or_else(|e| panic!("decode {}: {e}", shard.display()));
+            for row in parquet_text_rows(&batch) {
+                if out.len() == n_docs {
+                    return out;
+                }
+                out.push(row);
+            }
+        }
+    }
+    out
+}
+
 impl MmapTextCorpus {
     /// Materialize the first `n_docs` text rows of a parquet dataset into
     /// the standard text-corpus mmap, streaming batch by batch. Newlines in

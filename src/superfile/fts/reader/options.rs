@@ -95,6 +95,15 @@ pub struct Bm25SearchOptions {
     /// network ignores this field, as it ignores [`Self::bm25`], because the
     /// request carries neither: the result is exact rather than wrong.
     pub score_tolerance: f32,
+    /// Whether the caller reads its hits' rows, columns beyond `_id` and the score, after the
+    /// search: then each file the search opens reads its page index beside the search, which
+    /// that read goes through. Set only inside the crate, by the SQL search's projection.
+    pub(crate) rows_after: bool,
+    /// Whether the caller resolves the hits' `_id`s itself where it needs them: then the search
+    /// resolves only those of hits tied in score, which the order among them needs, rather than
+    /// every hit's, a read of its own before the caller's on a file whose ids are stored. Set
+    /// only inside the crate, by the SQL search.
+    pub(crate) ties_only_ids: bool,
 }
 
 impl Bm25SearchOptions {
@@ -133,6 +142,20 @@ impl Bm25SearchOptions {
     /// `0.0` restores exact scoring, which is the default.
     pub fn with_score_tolerance(mut self, fraction: f32) -> Self {
         self.score_tolerance = fraction;
+        self
+    }
+
+    /// These options for a caller that reads its hits' rows after the search
+    /// ([`Bm25SearchOptions::rows_after`]).
+    pub(crate) fn reading_rows(mut self, rows_after: bool) -> Self {
+        self.rows_after = rows_after;
+        self
+    }
+
+    /// These options for a caller that resolves its hits' `_id`s itself
+    /// ([`Bm25SearchOptions::ties_only_ids`]).
+    pub(crate) fn resolving_ids_after(mut self) -> Self {
+        self.ties_only_ids = true;
         self
     }
 }

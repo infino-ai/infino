@@ -235,16 +235,16 @@ VDB_META = {
     # leaderboard link in the README is the place for configuration detail.
 }
 
-# (name, version, search ratio, count ratio, is_infino)
-SBG_ROWS: list[tuple[str, str, float, float, bool]] = [
-    ("Infino", "0.11.26", 0.46, 0.38, True),
-    ("Lucene", "10.5.0", 1.00, 1.00, False),
-    ("Tantivy", "0.27", 1.13, 0.79, False),
+# (name, top-k search latency ratio vs Lucene, is_infino)
+SBG_ROWS: list[tuple[str, float, bool]] = [
+    ("Infino", 0.42, True),
+    ("Lucene", 1.00, False),
+    ("Tantivy", 1.13, False),
 ]
 
 SBG_META = {
     "title": "Full-text vs search libraries",
-    "subtitle": "Search Benchmark, the Game · latency vs Lucene = 1.00 · lower is faster",
+    "subtitle": "Search Benchmark, the Game · top-k latency vs Lucene = 1.00 · lower is faster",
     "url": "https://tantivy-search.github.io/bench/",
 }
 

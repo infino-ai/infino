@@ -15,6 +15,8 @@ clone to a green pull request.
   `rustup +nightly component add miri`.
 - **cargo-llvm-cov** — only required to run the coverage gate locally:
   `cargo install cargo-llvm-cov --locked`.
+- **Kani**, only for the proofs (`make kani`):
+  `cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup`.
 - **CMake ≥ 3.18** — the bench utilities read ann-benchmarks datasets
   through a vendored, statically-built HDF5 (compiled once by `cargo build`;
   nothing to install beyond CMake itself, which any current distro package
@@ -104,9 +106,14 @@ is merged. The individual targets:
 | `make bench` / `make bench-quick` | custom harness benches (`bench-quick` for a fast pass) |
 | `make miri` | language-level UB detection on the FTS surface (nightly) |
 | `make asan` | LLVM AddressSanitizer on the FTS surface (nightly) |
+| `make kani` | Kani proofs that the bit-stream readers and writers in `src/superfile/bits.rs`, the varint codec and the range keys match their references |
 
 If your change touches any `unsafe` code, also run `make miri` and
-`make asan`.
+`make asan`. If it touches `src/superfile/bits.rs`, `src/utils/varint.rs`
+or `src/superfile/range.rs`, a Kani workflow runs their proofs on your PR.
+The bit-stream proofs take about 10 CPU-hours locally and one needs up to
+13 GB, so pick proofs with
+`make kani KANI_ARGS="--harness superfile::bits::proofs::w63::"`.
 
 ## Code conventions
 
@@ -133,5 +140,5 @@ and single-file reader/builder) and
 cross-superfile query and manifest layer).
 
 For how the Rust crate, Node, and Python package versions relate (the
-`major.minor` lockstep, independent patches, pre-1.0 policy), see
+`major.minor` lockstep, independent patches, what a breaking change bumps), see
 [`docs/versioning.md`](docs/versioning.md).

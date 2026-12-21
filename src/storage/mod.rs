@@ -166,6 +166,29 @@ impl StorageError {
     pub(crate) fn is_permission_denied(&self) -> bool {
         matches!(self, StorageError::PermissionDenied { .. })
     }
+
+    /// The same failure again, for another caller it ends: the same variant and object, a
+    /// source carried as its message.
+    pub(crate) fn duplicate(&self) -> Self {
+        let message = |source: &(dyn StdError + Send + Sync)| source.to_string().into();
+        match self {
+            StorageError::NotFound { uri } => StorageError::NotFound { uri: uri.clone() },
+            StorageError::PreconditionFailed { uri } => {
+                StorageError::PreconditionFailed { uri: uri.clone() }
+            }
+            StorageError::TransientExhausted { uri, source } => StorageError::TransientExhausted {
+                uri: uri.clone(),
+                source: message(source.as_ref()),
+            },
+            StorageError::PermissionDenied { uri } => {
+                StorageError::PermissionDenied { uri: uri.clone() }
+            }
+            StorageError::Permanent { uri, source } => StorageError::Permanent {
+                uri: uri.clone(),
+                source: message(source.as_ref()),
+            },
+        }
+    }
 }
 
 /// True when `e` or anything in its source chain is a refused-credentials
@@ -411,6 +434,16 @@ pub mod io_counters {
     }
 }
 
+/// What [`StorageProvider::put_content`] found at its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentPut {
+    /// The object is stored by this call's PUT.
+    Created,
+    /// The store refused the PUT as already held. Not proof the object is
+    /// there: S3 also answers a conflict during the upload this way.
+    Held,
+}
+
 /// Storage backend abstraction.
 ///
 /// Implementations wrap `object_store` crate types (or fakes
@@ -523,6 +556,18 @@ pub trait StorageProvider: Send + Sync + fmt::Debug {
     /// CAS-chained callers treat `None` as "create-only-if-
     /// absent" on the subsequent [`put_if_match`].
     async fn put_atomic(&self, uri: &str, bytes: Bytes) -> Result<Option<String>, StorageError>;
+
+    /// Create-only write of content-addressed bytes: `uri` is derived from
+    /// `bytes`, so an object already there holds the same bytes, and finding
+    /// one is success. Unlike [`put_atomic`](Self::put_atomic), a provider
+    /// spends no request finding out whose write it was.
+    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<ContentPut, StorageError> {
+        match self.put_atomic(uri, bytes).await {
+            Ok(_) => Ok(ContentPut::Created),
+            Err(StorageError::PreconditionFailed { .. }) => Ok(ContentPut::Held),
+            Err(e) => Err(e),
+        }
+    }
 
     /// Unconditional write — replaces the object if it is already there.
     ///
@@ -782,6 +827,14 @@ impl StorageProvider for PrefixedStorageProvider {
         bytes: bytes::Bytes,
     ) -> Result<Option<String>, StorageError> {
         self.inner.put_atomic(&self.prefixed(uri), bytes).await
+    }
+
+    async fn put_content(
+        &self,
+        uri: &str,
+        bytes: bytes::Bytes,
+    ) -> Result<ContentPut, StorageError> {
+        self.inner.put_content(&self.prefixed(uri), bytes).await
     }
 
     async fn put_overwrite(&self, uri: &str, bytes: bytes::Bytes) -> Result<(), StorageError> {

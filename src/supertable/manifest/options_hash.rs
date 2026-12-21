@@ -744,13 +744,23 @@ mod tests {
         );
         let keyword = hash_of(FtsConfig::new("title").analyzer(Analyzer::Keyword));
         let pattern = hash_of(FtsConfig::new("title").analyzer(Analyzer::Pattern));
+        let split = hash_of(FtsConfig::new("title").analyzer(Analyzer::SplitByNonAlpha));
         assert_ne!(keyword, pattern, "keyword and pattern hold different terms");
+        assert_ne!(
+            pattern, split,
+            "pattern and split_by_non_alpha split `_` apart"
+        );
+        assert_ne!(
+            keyword, split,
+            "keyword and split_by_non_alpha hold different terms"
+        );
         for (label, h) in [
             ("stopwords", &stopped),
             ("stemmer", &stemmed),
             ("both", &both),
             ("keyword", &keyword),
             ("pattern", &pattern),
+            ("split_by_non_alpha", &split),
         ] {
             assert_ne!(
                 &plain, h,

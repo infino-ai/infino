@@ -77,6 +77,7 @@ enum Diagnostic {
     FtsMerge,
     ObjectStore,
     Concurrent,
+    CommitLatency,
     DiskWarm,
     RecallWhileIngest,
     WriteDiag,
@@ -86,6 +87,7 @@ enum Diagnostic {
     HybridOptimize,
     StatsDeletes,
     FtsFields,
+    Analyzers,
 }
 
 impl Diagnostic {
@@ -99,6 +101,7 @@ impl Diagnostic {
             Diagnostic::FtsMerge => "fts-merge",
             Diagnostic::ObjectStore => "object-store",
             Diagnostic::Concurrent => "concurrent",
+            Diagnostic::CommitLatency => "commit-latency",
             Diagnostic::DiskWarm => "disk-warm",
             Diagnostic::RecallWhileIngest => "recall_while_ingest",
             Diagnostic::WriteDiag => "write-diag",
@@ -108,6 +111,7 @@ impl Diagnostic {
             Diagnostic::HybridOptimize => "hybrid-optimize",
             Diagnostic::StatsDeletes => "stats-deletes",
             Diagnostic::FtsFields => "fts-fields",
+            Diagnostic::Analyzers => "analyzers",
         }
     }
 
@@ -121,6 +125,7 @@ impl Diagnostic {
             Diagnostic::FtsMerge => infino_bench_utils::fts_merge::run(),
             Diagnostic::ObjectStore => infino_bench_utils::unified_object_store::run(),
             Diagnostic::Concurrent => infino_bench_utils::concurrent::run(),
+            Diagnostic::CommitLatency => infino_bench_utils::commit_latency::run(),
             Diagnostic::DiskWarm => {
                 #[cfg(target_os = "linux")]
                 infino_bench_utils::disk_warm::run();
@@ -138,6 +143,7 @@ impl Diagnostic {
             Diagnostic::HybridOptimize => infino_bench_utils::hybrid_optimize::run(),
             Diagnostic::StatsDeletes => infino_bench_utils::stats_deletes::run(),
             Diagnostic::FtsFields => infino_bench_utils::fts_fields::run(),
+            Diagnostic::Analyzers => infino_bench_utils::analyzers::run(),
         }
     }
 }
@@ -479,6 +485,7 @@ fn parse_args() -> Selection {
             "fts-merge" | "fts_merge" => diagnostics.push(Diagnostic::FtsMerge),
             "object-store" | "object_store" => diagnostics.push(Diagnostic::ObjectStore),
             "concurrent" => diagnostics.push(Diagnostic::Concurrent),
+            "commit-latency" | "commit_latency" => diagnostics.push(Diagnostic::CommitLatency),
             "disk-warm" | "disk_warm" => diagnostics.push(Diagnostic::DiskWarm),
             "recall_while_ingest" => diagnostics.push(Diagnostic::RecallWhileIngest),
             "write-diag" | "write_diag" => diagnostics.push(Diagnostic::WriteDiag),
@@ -488,6 +495,7 @@ fn parse_args() -> Selection {
             "hybrid-optimize" | "hybrid_optimize" => diagnostics.push(Diagnostic::HybridOptimize),
             "stats-deletes" | "stats_deletes" => diagnostics.push(Diagnostic::StatsDeletes),
             "fts-fields" | "fts_fields" => diagnostics.push(Diagnostic::FtsFields),
+            "analyzers" => diagnostics.push(Diagnostic::Analyzers),
             "diagnostic" | "diagnostics" => want_diagnostics = true,
             other => match other.split_once('=') {
                 Some(("corpus", spec)) => corpus_spec = Some(spec.to_string()),

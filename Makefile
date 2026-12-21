@@ -1,7 +1,7 @@
 .PHONY: check fmt test doctest doc \
         test-remote test-tracing test-no-graph \
         coverage coverage-summary \
-        bench bench-quick miri asan ci clean \
+        bench bench-quick miri asan kani ci clean \
         public-api public-api-update api-parity api-parity-update \
         version-sync release-prep doc-check bench-gate readme-charts \
         python-test python-typecheck python-wheel python-examples-test \
@@ -188,6 +188,22 @@ asan:
 	RUSTFLAGS="-Z sanitizer=address" \
 	cargo +nightly test --lib \
 	  --target $$(rustc -vV | sed -n 's|host: ||p') superfile::fts
+
+# kani: bounded model checking. For every input inside each proof's bounds
+#   (every byte value, width, offset and length up to a limit), proves the
+#   code returns what its reference returns and never panics, overflows or
+#   indexes out of bounds. A test samples inputs; a proof covers them all.
+#   Proofs live in `#[cfg(kani)]` modules and never reach a normal build.
+#   --no-default-features leaves out mimalloc, a C allocator Kani can't model.
+#   Install once (the version CI pins):
+#   `cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup`
+#   KANI_ARGS picks proofs or parallelism, e.g.
+#   `make kani KANI_ARGS="--harness superfile::bits::proofs::w63::"`. A full
+#   run is hours of CPU and one proof needs up to ~13 GB, so size --jobs to
+#   memory (needs `--output-format terse`).
+KANI_ARGS ?=
+kani:
+	cargo kani --lib --no-default-features $(KANI_ARGS)
 
 # Doctests — runs the README quick example (the crate doc via
 # `include_str!`) and any rustdoc examples. No `test-helpers`, so it

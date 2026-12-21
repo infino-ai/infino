@@ -45,8 +45,8 @@ use crate::{
             },
             ivf_merge::MergedIvfSubsection,
             kmeans::{
-                assign_to_centroids, assign_to_transposed_centroids, kmeans,
-                kmeans_with_assignments,
+                assign_to_centroids, assign_to_transposed_centroids, emeans,
+                emeans_with_assignments,
             },
             quant::BitQuantizer,
             rerank_codec::{RerankCodec, SQ8_FIXED_OFFSET, SQ8_FIXED_SCALE},
@@ -85,7 +85,7 @@ const VECTOR_DIM_MAX: usize = 4096;
 /// k-means streams.
 const RESERVOIR_SEED_XOR_MASK: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 
-/// Lloyd k-means iteration count for pass-1 centroid training. Five
+/// e-means pass count for pass-1 centroid training. Five
 /// is the standard turn-key default; returns diminish past it on
 /// typical embedding distributions.
 const KMEANS_ITERS: usize = 5;
@@ -361,7 +361,14 @@ const DEFAULT_SPILL_THRESHOLD_BYTES: usize = 256 * 1024 * 1024;
 /// in a [`ChunkedVectorSource`] for pass 2.
 struct ColumnState {
     config: VectorConfig,
+    /// Vectors added: the postings the column's index will hold.
     n_docs: u32,
+    /// Rows seen, with a vector or without ([`VectorBuilder::skip`]).
+    n_rows: u32,
+    /// Each added vector's row, in add order, once a row without a vector
+    /// has been seen; `None` while every row has one, where a vector's row
+    /// is its add order. A posting's local doc id is its row.
+    doc_ids: Option<Vec<u32>>,
     reservoir: Reservoir,
     /// Cosine ingest normalizes every corpus vector through this reused
     /// scratch before anything downstream sees it (issue #512: the
@@ -562,6 +569,8 @@ impl VectorBuilder {
         self.columns.push(ColumnState {
             config,
             n_docs: 0,
+            n_rows: 0,
+            doc_ids: None,
             reservoir,
             unit_scratch: Vec::new(),
             pre_spill_buffer: Vec::new(),
@@ -687,6 +696,10 @@ impl VectorBuilder {
                     actual: format!("vec.len()={} != dim={}", vec.len(), col.config.dim),
                 });
             }
+            if let Some(doc_ids) = col.doc_ids.as_mut() {
+                doc_ids.push(col.n_rows);
+            }
+            col.n_rows += 1;
             // See `unit_scratch`: cosine corpus vectors are normalized
             // here, at the single seam every downstream consumer reads
             // through.
@@ -741,6 +754,29 @@ impl VectorBuilder {
         col.pre_spill_buffer = Vec::new();
         col.spill = Some(spill);
         col.n_docs += 1;
+        Ok(())
+    }
+
+    /// Record a row of the named column that has no vector: it takes the
+    /// next row position and no posting, so the column's index holds only
+    /// the rows that have a vector, each under its own row.
+    pub fn skip(&mut self, column_id: u32) -> Result<(), BuildError> {
+        let col = self.columns.get_mut(column_id as usize).ok_or_else(|| {
+            BuildError::FtsColumnTypeInvalid {
+                column: format!("(unregistered vector column_id {column_id})"),
+                actual: "n/a".to_string(),
+            }
+        })?;
+        if col.inline_stable_ids.is_some() {
+            return Err(BuildError::VectorSchemaMismatch(format!(
+                "column {:?}: a build with inline stable ids holds a vector for every row",
+                col.config.column
+            )));
+        }
+        if col.doc_ids.is_none() {
+            col.doc_ids = Some((0..col.n_rows).collect());
+        }
+        col.n_rows += 1;
         Ok(())
     }
 
@@ -1268,16 +1304,16 @@ fn materialized_centroids(
     // row-derived byte-target uncapped; everything below keeps the
     // legacy row-count cap so the 1M/10M cold-GET layout stays on the
     // measured shape. Oversized fine-run splitting always runs — the
-    // cap alone does not stop Lloyd from parking 2×-skewed runs that
+    // cap alone does not stop k-means from parking 2×-skewed runs that
     // flatten fine-first p=1 recall below 0.99.
     let requested = effective_cell_n_cent(requested_n_cent, n_docs);
-    // Keep the final Lloyd assignments — `split_oversized_fine_runs`
+    // Keep the final assignments: `split_oversized_fine_runs`
     // consumes them for the first bound check so a balanced pack (the
     // common commit-cell case) does not pay a redundant full sample
-    // assign on top of the train. `kmeans` alone would drop them and
-    // force that duplicate pass (see `kmeans_with_assignments`).
+    // assign on top of the train. `emeans` alone would drop them and
+    // force that duplicate pass (see `emeans_with_assignments`).
     let (mut centroids, assignments) =
-        kmeans_with_assignments(sample, dim, requested, KMEANS_ITERS, cfg.rot_seed);
+        emeans_with_assignments(sample, dim, requested, KMEANS_ITERS, cfg.rot_seed);
     let n_cent = split_oversized_fine_runs(
         &mut centroids,
         sample,
@@ -1299,7 +1335,7 @@ fn materialized_centroids(
 /// `requested == 1`) can never exceed the bound and pass through untouched.
 ///
 /// When `initial_assignments` matches the current `centroids` (the final
-/// Lloyd labeling from [`kmeans_with_assignments`]), the first round
+/// labeling from [`emeans_with_assignments`]), the first round
 /// skips `assign_to_centroids` and only scans counts — balanced packs
 /// return without another distance pass. Pass `None` when the caller
 /// has no labeling (tests / synthetic centroid fixtures); the first
@@ -1322,7 +1358,7 @@ fn split_oversized_fine_runs(
     }
     let target = sample_n.div_ceil(requested.max(1)).max(1);
     let bound = target.saturating_mul(FINE_RUN_SPLIT_BOUND_FACTOR);
-    // Reuse the caller's Lloyd labeling on round 0 when it covers every
+    // Reuse the caller's labeling on round 0 when it covers every
     // sample row; any later round (or a missing/mismatched labeling)
     // re-assigns against the current centroids.
     let (mut assignments, mut need_assign) = match initial_assignments {
@@ -1358,7 +1394,7 @@ fn split_oversized_fine_runs(
             let sub_seed = seed
                 .wrapping_add(FINE_RUN_SPLIT_SEED_OFFSET)
                 .wrapping_add(((round as u64) << u32::BITS) | c as u64);
-            let sub = kmeans(&rows, dim, k, KMEANS_ITERS, sub_seed);
+            let sub = emeans(&rows, dim, k, KMEANS_ITERS, sub_seed);
             centroids[c * dim..(c + 1) * dim].copy_from_slice(&sub[..dim]);
             centroids.extend_from_slice(&sub[dim..]);
         }
@@ -2612,6 +2648,8 @@ fn build_subsection_streaming(
     let ColumnState {
         config: cfg,
         n_docs: n_docs_u32,
+        n_rows: _,
+        doc_ids,
         reservoir,
         unit_scratch: _,
         pre_spill_buffer,
@@ -2622,6 +2660,12 @@ fn build_subsection_streaming(
         inline_stable_ids,
     } = col;
 
+    if doc_ids.is_some() && (materialized_rows.is_some() || inline_stable_ids.is_some()) {
+        return Err(BuildError::VectorSchemaMismatch(format!(
+            "column {:?}: rows without a vector need the streaming build",
+            cfg.column
+        )));
+    }
     if let Some(rows) = materialized_rows {
         drop(reservoir);
         drop(inline_stable_ids);
@@ -2662,12 +2706,13 @@ fn build_subsection_streaming(
         let centroids = if sample_rows == 0 || n_docs == 0 {
             vec![0.0f32; n_cent * dim]
         } else {
-            kmeans(reservoir.sample(), dim, n_cent, KMEANS_ITERS, cfg.rot_seed)
+            emeans(reservoir.sample(), dim, n_cent, KMEANS_ITERS, cfg.rot_seed)
         };
         // Drop the reservoir immediately — k-means has converged
         // and the sample bytes aren't needed for pass 2.
         drop(reservoir);
-        (n_cent, centroids)
+        // Training drops centroids no sample row is nearest to.
+        (centroids.len() / dim.max(1), centroids)
     };
 
     // Summary centroid: mean of trained centroids.
@@ -2754,6 +2799,7 @@ fn build_subsection_streaming(
         };
         run_pass2(
             source.as_mut(),
+            doc_ids.as_deref(),
             dim,
             n_cent,
             code_bytes,
@@ -3422,6 +3468,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn run_pass2(
     source: &mut dyn ChunkedVectorSource,
+    doc_ids: Option<&[u32]>,
     dim: usize,
     n_cent: usize,
     code_bytes: usize,
@@ -3491,7 +3538,18 @@ fn run_pass2(
         let mut sq8_acc = sq8_min_max.as_mut();
         for r in 0..actual_rows {
             let cid = asgn[r] as usize;
-            let local_doc_id = global_doc_id + r as u32;
+            // The row this vector belongs to: its add order unless rows
+            // without a vector came between.
+            let ordinal = global_doc_id + r as u32;
+            let local_doc_id = match doc_ids {
+                Some(doc_ids) => *doc_ids.get(ordinal as usize).ok_or_else(|| {
+                    BuildError::VectorSchemaMismatch(format!(
+                        "vector {ordinal} has no recorded row ({} recorded)",
+                        doc_ids.len()
+                    ))
+                })?,
+                None => ordinal,
+            };
             let writer = &mut bucket_writers[cid];
             writer.write_all(&local_doc_id.to_le_bytes())?;
             writer.write_all(&chunk_codes[r * code_bytes..(r + 1) * code_bytes])?;
@@ -3767,8 +3825,9 @@ mod tests {
         let stream_blob = b.finish().expect("finish streaming");
         let stream_reader =
             VectorReader::open(Bytes::from(stream_blob), &json).expect("open streaming");
-        let mut stream_rows =
-            block_on(stream_reader.materialized_index_rows_async("v")).expect("streaming rows");
+        let mut stream_rows = block_on(stream_reader.materialized_index_rows_async("v"))
+            .expect("streaming rows")
+            .expect("index column present");
         // Streaming subsection has no inline region.
         assert!(
             stream_rows.iter().all(|r| r.stable_id == 0),
@@ -3792,8 +3851,9 @@ mod tests {
             VectorReader::open(Bytes::from(mat_blob), &json).expect("open materialized");
         assert_eq!(mat_reader.n_docs(), n as u64);
 
-        let mat_rows =
-            block_on(mat_reader.materialized_index_rows_async("v")).expect("materialized rows");
+        let mat_rows = block_on(mat_reader.materialized_index_rows_async("v"))
+            .expect("materialized rows")
+            .expect("index column present");
         assert_eq!(mat_rows.len(), n);
         for r in &mat_rows {
             assert_eq!(
@@ -3847,7 +3907,9 @@ mod tests {
             }
             let stream = b.finish().expect("finish streaming");
             let r = VectorReader::open(Bytes::from(stream), &json).expect("open streaming");
-            let mut rows = block_on(r.materialized_index_rows_async("v")).expect("rows");
+            let mut rows = block_on(r.materialized_index_rows_async("v"))
+                .expect("rows")
+                .expect("index column present");
             for row in &mut rows {
                 row.stable_id = id_base + row.local_doc_id as i128;
                 row.encoded.stable_id = row.stable_id;
@@ -3869,8 +3931,8 @@ mod tests {
 
         // Merge: B's local ids shift by `na` (its doc_id_offset).
         let merged = merge_sq8_ivf_subsections(&[
-            (&reader_a, "v", 0, None),
-            (&reader_b, "v", na as u32, None),
+            (&reader_a, "v", 0, na as u32, None),
+            (&reader_b, "v", na as u32, nb as u32, None),
         ])
         .expect("merge");
         assert_eq!(merged.n_docs as usize, na + nb);
@@ -3881,7 +3943,9 @@ mod tests {
         let merged_blob = wb.finish().expect("finish merged");
         let reader_m = VectorReader::open(Bytes::from(merged_blob), &json).expect("open merged");
 
-        let rows = block_on(reader_m.materialized_index_rows_async("v")).expect("merged rows");
+        let rows = block_on(reader_m.materialized_index_rows_async("v"))
+            .expect("merged rows")
+            .expect("index column present");
         assert_eq!(rows.len(), na + nb);
         for r in &rows {
             // A occupies merged locals 0..na (id 5000+local); B occupies
@@ -4177,6 +4241,68 @@ mod tests {
         assert!(
             after.iter().all(|&n| n <= bound),
             "sub-threshold cell must still bound every fine run at {bound}: {after:?}"
+        );
+    }
+
+    /// Blobs in the skewed balance sample. Blob `b` holds
+    /// `SKEW_BLOB_ROWS / (b + 1)` rows, so the largest is `SKEW_BLOBS` times
+    /// the smallest.
+    const SKEW_BLOBS: usize = 24;
+    /// Rows in the largest blob of the skewed balance sample.
+    const SKEW_BLOB_ROWS: usize = 2_400;
+    /// Fine runs requested from the skewed balance sample.
+    const SKEW_REQUESTED: usize = 64;
+    /// Largest fine run allowed, as a multiple of the median run.
+    const SKEW_MAX_OVER_P50: usize = 4;
+
+    /// Blobs of very different sizes, centers spread on a grid of side 10,
+    /// jittered deterministically by an LCG.
+    fn skewed_sample() -> Vec<f32> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 33) % 1000) as f32 / 1000.0
+        };
+        let mut rows = Vec::new();
+        for b in 0..SKEW_BLOBS {
+            let center: Vec<f32> = (0..SPLIT_DIM)
+                .map(|_| (next() * 10.0).floor() * 10.0)
+                .collect();
+            for _ in 0..SKEW_BLOB_ROWS / (b + 1) {
+                rows.extend(center.iter().map(|c| c + next() - 0.5));
+            }
+        }
+        rows
+    }
+
+    /// On skewed input the build leaves no fine run empty and keeps the
+    /// largest run within a small multiple of the median.
+    #[test]
+    fn materialized_centroids_balances_skewed_input() {
+        let sample = skewed_sample();
+        let cfg = VectorConfig {
+            column: "emb".into(),
+            dim: SPLIT_DIM,
+            rot_seed: 7,
+            metric: Metric::L2Sq,
+            rerank_codec: RerankCodec::Sq8Residual,
+            provided_centroids: None,
+        };
+        let (n_cent, centroids) = materialized_centroids(
+            &cfg,
+            SKEW_REQUESTED,
+            CONSOLIDATED_CELL_ROWS_THRESHOLD,
+            &sample,
+        );
+        let mut counts = run_counts(&sample, &centroids, n_cent);
+        counts.sort_unstable();
+        let p50 = counts[counts.len() / 2];
+        assert!(counts[0] > 0, "no fine run may be empty: {counts:?}");
+        assert!(
+            counts[counts.len() - 1] <= p50 * SKEW_MAX_OVER_P50,
+            "largest run over {SKEW_MAX_OVER_P50}x the median {p50}: {counts:?}"
         );
     }
 
@@ -4855,8 +4981,9 @@ mod tests {
                 .vector_columns_config()
                 .all(|column| column.rerank_codec == RerankCodec::Sq8FixedResidual)
         );
-        let mut rebuilt =
-            block_on(reader.materialized_index_rows_async("emb")).expect("materialize fixed rows");
+        let mut rebuilt = block_on(reader.materialized_index_rows_async("emb"))
+            .expect("materialize fixed rows")
+            .expect("index column present");
         rebuilt.sort_by_key(|row| row.stable_id);
         let mut expected = source_rows;
         expected.sort_by_key(|row| row.stable_id);
@@ -5170,7 +5297,8 @@ mod tests {
         let all = reader
             .materialized_index_rows_async("emb")
             .await
-            .expect("all cells");
+            .expect("all cells")
+            .expect("index column present");
         assert_eq!(all.len(), 5);
         // File-local ids: cell 7 → 0..2, cell 15 → 3..4.
         let locals: Vec<u32> = all.iter().map(|r| r.local_doc_id).collect();

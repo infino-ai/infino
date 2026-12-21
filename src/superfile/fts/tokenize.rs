@@ -5,9 +5,10 @@
 //! The parser lives here because the `+` / `-` clause sigils must be
 //! handled before tokenizing — the tokenizer splits on both.
 //!
-//! Ships three base tokenizers: [`StandardTokenizer`],
-//! [`KeywordTokenizer`] (the whole value is one term) and
-//! [`PatternTokenizer`] (Lucene's default pattern tokenizer, lowercased).
+//! Ships four base tokenizers: [`StandardTokenizer`],
+//! [`KeywordTokenizer`] (the whole value is one term),
+//! [`PatternTokenizer`] (Lucene's default pattern tokenizer, lowercased) and
+//! [`SplitByNonAlphaTokenizer`] (ClickHouse's `splitByNonAlpha`, for logs).
 //! The [`Tokenizer`] trait is the extension point for ICU /
 //! language-aware stemmers / custom char filters under the same trait
 //! without touching FTS code.
@@ -34,7 +35,7 @@ use unicode_properties::{EmojiStatus, UnicodeEmoji};
 use unicode_segmentation::UnicodeSegmentation;
 use wide::u8x16;
 
-use super::reader::BoolMode;
+use super::{fuzzy_term::FuzzyTerm, reader::BoolMode};
 
 /// Smallest byte value that is non-ASCII (has the high bit set).
 const NON_ASCII_BYTE_MIN: u8 = 0x80;
@@ -76,6 +77,22 @@ const LANE_BITMASK: u32 = 0xFFFF;
 /// ones, which would tokenize the same sentence differently depending
 /// on the language it is written in.
 pub const MAX_TOKEN_CHARS: usize = 255;
+
+/// Whether `term` is exactly the tokenizer's cut length, as every piece of
+/// a cut word but the last is. The byte length is tested first: a term
+/// under the cut length in bytes is under it in characters, so the common
+/// term costs one compare.
+pub(crate) fn is_cut_length(term: &str) -> bool {
+    term.len() >= MAX_TOKEN_CHARS && term.chars().count() == MAX_TOKEN_CHARS
+}
+
+/// Whether a `split_by_non_alpha` term belongs in a blob's side dictionary:
+/// one a word-start prefix cannot find, because it holds a non-ASCII
+/// character or is a piece of the cut length. Every other such term is
+/// lowercase ASCII letters and digits.
+pub(crate) fn outside_word_prefixes(term: &str) -> bool {
+    !term.is_ascii() || is_cut_length(term)
+}
 
 /// Whether `c` is an emoji this tokenizer emits as a token of its own.
 ///
@@ -382,6 +399,13 @@ pub trait Tokenizer: Send + Sync + std::fmt::Debug + 'static {
             };
             self.parse_unquoted_segment(&query[seg_start..unquoted_end], &mut parsed);
             let mut phrase = quoted_phrase(self, &query[i + 1..close]);
+            // A `~` right after the closing quote is the phrase's slop, read and
+            // consumed here so the tokenizer never splits it into a term.
+            let mut after = close + 1;
+            if let Some((slop, len)) = phrase_slop(&query[after..]) {
+                phrase.slop = slop;
+                after += len;
+            }
             match (phrase.len(), sigil) {
                 // Empty quotes contribute nothing.
                 (0, _) => {}
@@ -396,7 +420,7 @@ pub trait Tokenizer: Send + Sync + std::fmt::Debug + 'static {
                 (_, Some(b'+')) => parsed.must_phrases.push(phrase),
                 (_, _) => parsed.positive_phrases.push(phrase),
             }
-            i = close + 1;
+            i = after;
             seg_start = i;
         }
         self.parse_unquoted_segment(&query[seg_start..], &mut parsed);
@@ -405,17 +429,28 @@ pub trait Tokenizer: Send + Sync + std::fmt::Debug + 'static {
 
     /// Parse one stretch of query text containing no quotes — the
     /// pre-phrase grammar: whitespace runs with optional `+`/`-`
-    /// clause sigils.
+    /// clause sigils. A run of one token followed by `~` and an optional
+    /// number (`connection~1`) is a fuzzy term ([`FuzzyTerm::from_query`]),
+    /// as in Lucene's query syntax.
     fn parse_unquoted_segment<'q>(&self, segment: &'q str, parsed: &mut ParsedQuery<'q>) {
         for run in segment.split_whitespace() {
-            match (run.strip_prefix('-'), run.strip_prefix('+')) {
-                (Some(rest), _) if !rest.is_empty() => {
-                    self.tokenize_each_query(rest, &mut |t| parsed.negatives.push(t));
+            let (sigil, rest) = match (run.strip_prefix('-'), run.strip_prefix('+')) {
+                (Some(rest), _) if !rest.is_empty() => (Some(b'-'), rest),
+                (_, Some(rest)) if !rest.is_empty() => (Some(b'+'), rest),
+                _ => (None, run),
+            };
+            if let Some(fuzzy) = fuzzy_run(self, rest) {
+                match sigil {
+                    Some(b'-') => parsed.negative_fuzzies.push(fuzzy),
+                    Some(_) => parsed.must_fuzzies.push(fuzzy),
+                    None => parsed.positive_fuzzies.push(fuzzy),
                 }
-                (_, Some(rest)) if !rest.is_empty() => {
-                    self.tokenize_each_query(rest, &mut |t| parsed.musts.push(t));
-                }
-                _ => self.tokenize_each_query(run, &mut |t| parsed.positives.push(t)),
+                continue;
+            }
+            match sigil {
+                Some(b'-') => self.tokenize_each_query(rest, &mut |t| parsed.negatives.push(t)),
+                Some(_) => self.tokenize_each_query(rest, &mut |t| parsed.musts.push(t)),
+                None => self.tokenize_each_query(rest, &mut |t| parsed.positives.push(t)),
             }
         }
     }
@@ -436,6 +471,63 @@ pub(crate) fn quoted_phrase<'q, T: Tokenizer + ?Sized>(
         phrase.push(t, position.saturating_sub(first));
     });
     phrase
+}
+
+/// The number Lucene's classic query parser reads after a `~`, and the bytes
+/// the `~` and the number span: digits with an optional fraction
+/// (`~2`, `~0.5`), or no number at all (`~`). `None` when `text` does not
+/// start with `~`. The parser's grammar for this token (`FUZZY_SLOP`) is
+/// `~` then `[0-9]+ ("." [0-9]+)?`, optional, so a `.` with no digit after it
+/// is not part of the number.
+pub(crate) fn tilde_number(text: &str) -> Option<(Option<f64>, usize)> {
+    let rest = text.strip_prefix('~')?;
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let whole = digits(rest);
+    if whole == 0 {
+        return Some((None, 1));
+    }
+    let mut len = whole;
+    if let Some(fraction) = rest[whole..].strip_prefix('.') {
+        let fraction = digits(fraction);
+        if fraction > 0 {
+            len += 1 + fraction;
+        }
+    }
+    Some((rest[..len].parse().ok(), 1 + len))
+}
+
+/// The fuzzy term a whitespace run spells under `tokenizer`: text, `~` and
+/// an optional number ending the run, the text one token. A run whose text
+/// splits into several tokens is not one term to fuzz, and is read as plain
+/// words.
+pub(crate) fn fuzzy_run<T: Tokenizer + ?Sized>(tokenizer: &T, run: &str) -> Option<FuzzyTerm> {
+    let (text, number) = split_fuzzy_run(run)?;
+    let mut tokens: Vec<String> = Vec::new();
+    tokenizer.tokenize_each_query(text, &mut |t| tokens.push(t.into_owned()));
+    match tokens.as_slice() {
+        [token] => Some(FuzzyTerm::from_query(token, number)),
+        _ => None,
+    }
+}
+
+/// A whitespace run read as text then `~` and an optional number that ends
+/// the run (`connection~1`, `connection~`): the text, and the number. `None`
+/// for any other run, so `a~b` or `~2` stay plain text.
+pub(crate) fn split_fuzzy_run(run: &str) -> Option<(&str, Option<f64>)> {
+    let at = run.find('~').filter(|&at| at > 0)?;
+    let (number, len) = tilde_number(&run[at..])?;
+    (at + len == run.len()).then_some((&run[..at], number))
+}
+
+/// The slop a `~` after a quoted phrase gives it, and the bytes it spans:
+/// the number's whole part (`"a b"~2.7` is slop 2), and slop 0 when no
+/// number follows, which is the parser's default phrase slop. These are
+/// Lucene's classic query parser's rules for a quoted term followed by a
+/// `~`.
+pub(crate) fn phrase_slop(text: &str) -> Option<(u32, usize)> {
+    let (number, len) = tilde_number(text)?;
+    // `as` saturates a float into the integer's range and drops the fraction.
+    Some((number.map_or(0, |n| n as u32), len))
 }
 
 /// Tokenize several `texts` into one sorted, de-duplicated term list.
@@ -482,6 +574,10 @@ pub struct Phrase<T> {
     /// `offsets[i]` is `terms[i]`'s distance from `terms[0]`. Strictly
     /// ascending, and `offsets[0] == 0`.
     pub offsets: Vec<u32>,
+    /// How far the members may stray from their offsets and still match,
+    /// as Lucene's phrase slop counts it (see `reader::sloppy`): `0` for an
+    /// exact phrase, the members exactly at their offsets.
+    pub slop: u32,
 }
 
 impl<T> Default for Phrase<T> {
@@ -489,6 +585,7 @@ impl<T> Default for Phrase<T> {
         Self {
             terms: Vec::new(),
             offsets: Vec::new(),
+            slop: 0,
         }
     }
 }
@@ -498,7 +595,17 @@ impl<T> Phrase<T> {
     /// every phrase has on a column with no analysis chain.
     pub fn adjacent(terms: Vec<T>) -> Self {
         let offsets = (0..terms.len() as u32).collect();
-        Self { terms, offsets }
+        Self {
+            terms,
+            offsets,
+            slop: 0,
+        }
+    }
+
+    /// The same phrase, matching within `slop`.
+    pub fn with_slop(mut self, slop: u32) -> Self {
+        self.slop = slop;
+        self
     }
 
     /// Append `term` at `offset` from the phrase's first term. The
@@ -535,11 +642,13 @@ impl<T> Phrase<T> {
         &self.offsets
     }
 
-    /// Rebuild the phrase over owned terms, preserving the offsets.
+    /// Rebuild the phrase over owned terms, preserving the offsets and the
+    /// slop.
     pub fn map<U>(&self, f: impl FnMut(&T) -> U) -> Phrase<U> {
         Phrase {
             terms: self.terms.iter().map(f).collect(),
             offsets: self.offsets.clone(),
+            slop: self.slop,
         }
     }
 }
@@ -579,6 +688,14 @@ pub struct ParsedQuery<'q> {
     /// `-"…"`-quoted multi-token runs: any doc containing the exact
     /// sequence is excluded.
     pub negative_phrases: Vec<Phrase<Cow<'q, str>>>,
+    /// `+word~N` runs: the doc must hold a term the fuzzy term expands to.
+    pub(crate) must_fuzzies: Vec<FuzzyTerm>,
+    /// Bare `word~N` runs; polarity resolved from the default operator
+    /// like bare terms.
+    pub(crate) positive_fuzzies: Vec<FuzzyTerm>,
+    /// `-word~N` runs: any doc holding a term the fuzzy term expands to is
+    /// excluded.
+    pub(crate) negative_fuzzies: Vec<FuzzyTerm>,
 }
 
 /// A query's clause lists with the default operator already applied —
@@ -600,6 +717,13 @@ pub struct QueryClauses<'q> {
     pub should_phrases: Vec<Phrase<Cow<'q, str>>>,
     /// Docs containing any of these exact sequences are excluded.
     pub negative_phrases: Vec<Phrase<Cow<'q, str>>>,
+    /// Fuzzy terms every doc in the result must hold one expansion of.
+    pub(crate) must_fuzzies: Vec<FuzzyTerm>,
+    /// Fuzzy terms scored like shoulds: each expansion a doc holds adds
+    /// its weighted score.
+    pub(crate) should_fuzzies: Vec<FuzzyTerm>,
+    /// Docs holding any expansion of these are excluded.
+    pub(crate) negative_fuzzies: Vec<FuzzyTerm>,
 }
 
 impl<'q> ParsedQuery<'q> {
@@ -614,6 +738,9 @@ impl<'q> ParsedQuery<'q> {
             mut must_phrases,
             positive_phrases,
             negative_phrases,
+            mut must_fuzzies,
+            positive_fuzzies,
+            negative_fuzzies,
         } = self;
         let shoulds = match mode {
             BoolMode::And => {
@@ -629,6 +756,13 @@ impl<'q> ParsedQuery<'q> {
             }
             BoolMode::Or => positive_phrases,
         };
+        let should_fuzzies = match mode {
+            BoolMode::And => {
+                must_fuzzies.extend(positive_fuzzies);
+                Vec::new()
+            }
+            BoolMode::Or => positive_fuzzies,
+        };
         QueryClauses {
             musts,
             shoulds,
@@ -636,6 +770,9 @@ impl<'q> ParsedQuery<'q> {
             must_phrases,
             should_phrases,
             negative_phrases,
+            must_fuzzies,
+            should_fuzzies,
+            negative_fuzzies,
         }
     }
 }
@@ -1358,6 +1495,242 @@ impl Tokenizer for PatternTokenizer {
         java_word_runs(text.as_bytes(), |start, end, has_upper| {
             let run: &'q str = &text[start..end];
             emit_pattern_run(run, has_upper, &mut scratch, &mut QueryPieces(&mut emit));
+        });
+    }
+}
+
+/// Name of the split-by-non-alpha tokenizer.
+pub const SPLIT_BY_NON_ALPHA_TOKENIZER: &str = "split_by_non_alpha";
+
+/// The bytes a `split_by_non_alpha` token is made of: ASCII letters and
+/// digits, and every non-ASCII byte. Every other byte is an ASCII byte
+/// outside `[A-Za-z0-9]` and separates tokens, as in ClickHouse's
+/// `splitByNonAlpha`.
+const NON_ALPHA_TOKEN_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < table.len() {
+        let byte = b as u8;
+        table[b] = byte.is_ascii_alphanumeric() || byte >= NON_ASCII_BYTE_MIN;
+        b += 1;
+    }
+    table
+};
+
+/// Call `f(start, end, may_fold)` for each maximal run of
+/// [`NON_ALPHA_TOKEN_BYTES`] in `bytes`. `may_fold` reports an ASCII
+/// upper-case byte or a non-ASCII byte in the run: a run without either is
+/// already its own token, and a caller borrows it instead of folding.
+///
+/// Every separator is ASCII, so a run starts and ends on a UTF-8
+/// character boundary and `start..end` slices the text safely.
+///
+/// A 16-byte vector lane classifies each window at once and reads run
+/// boundaries off its bitmask; the tail shorter than a window goes a byte
+/// at a time. Held equal to [`non_alpha_runs_scalar`] by an exhaustive
+/// differential test.
+#[inline]
+fn non_alpha_runs<F: FnMut(usize, usize, bool)>(bytes: &[u8], mut f: F) {
+    const LANES: usize = 16;
+    let n = bytes.len();
+    // The run open across a window boundary, if any.
+    let mut open = false;
+    let mut run_start = 0usize;
+    let mut may_fold = false;
+    let mut i = 0usize;
+
+    while i + LANES <= n {
+        let window: [u8; LANES] = bytes[i..i + LANES]
+            .try_into()
+            .expect("the window is one lane wide");
+        let chunk = u8x16::from(window);
+        let is_digit = chunk.simd_ge(u8x16::splat(b'0')) & chunk.simd_le(u8x16::splat(b'9'));
+        let is_upper = chunk.simd_ge(u8x16::splat(b'A')) & chunk.simd_le(u8x16::splat(b'Z'));
+        let is_lower = chunk.simd_ge(u8x16::splat(b'a')) & chunk.simd_le(u8x16::splat(b'z'));
+        let is_high =
+            (chunk & u8x16::splat(NON_ASCII_BYTE_MIN)).simd_eq(u8x16::splat(NON_ASCII_BYTE_MIN));
+        let token = (is_digit | is_upper | is_lower | is_high).to_bitmask() & LANE_BITMASK;
+        let fold = (is_upper | is_high).to_bitmask() & LANE_BITMASK;
+        let mut consumed = 0usize;
+
+        // Extend or close the run handed in from the previous window.
+        if open {
+            let run = leading_run(token);
+            may_fold |= (fold & low_mask(run)) != 0;
+            if run == LANES {
+                i += LANES;
+                continue;
+            }
+            f(run_start, i + run, may_fold);
+            open = false;
+            consumed = run;
+        }
+
+        // Runs wholly inside the window are emitted; one touching its
+        // last byte stays open for the next.
+        let mut rest = token & !low_mask(consumed);
+        while rest != 0 {
+            let start = rest.trailing_zeros() as usize;
+            let len = leading_run(rest >> start);
+            let end = start + len;
+            let run_fold = (fold >> start) & low_mask(len) != 0;
+            if end >= LANES {
+                open = true;
+                run_start = i + start;
+                may_fold = run_fold;
+                break;
+            }
+            f(i + start, i + end, run_fold);
+            rest &= !low_mask(end);
+        }
+        i += LANES;
+    }
+
+    for (offset, &byte) in bytes[i..].iter().enumerate() {
+        let at = i + offset;
+        if NON_ALPHA_TOKEN_BYTES[byte as usize] {
+            if !open {
+                open = true;
+                run_start = at;
+                may_fold = false;
+            }
+            may_fold |= needs_fold_byte(byte);
+        } else if open {
+            f(run_start, at, may_fold);
+            open = false;
+        }
+    }
+    if open {
+        f(run_start, n, may_fold);
+    }
+}
+
+/// Whether `byte` may change under the `split_by_non_alpha` fold: an ASCII
+/// upper-case letter, or a byte of a non-ASCII character, which may be the
+/// Kelvin sign.
+#[inline(always)]
+fn needs_fold_byte(byte: u8) -> bool {
+    byte.is_ascii_uppercase() || byte >= NON_ASCII_BYTE_MIN
+}
+
+/// Kelvin sign (U+212A): the one non-ASCII character whose lowercase is
+/// a single ASCII letter, `k`.
+const KELVIN_SIGN: char = '\u{212A}';
+
+/// One character under the `split_by_non_alpha` fold: every character
+/// whose lowercase is an ASCII letter is lowercased (`A`-`Z`, and the
+/// Kelvin sign to `k`, as `standard`'s Unicode lowercase also maps it);
+/// every other character keeps its case.
+///
+/// Folding the Kelvin sign keeps the invariant the `ILIKE` dictionary
+/// walk relies on for every analyzer: a term never holds it, so a whole
+/// ASCII token holding `k` is found by an exact term lookup.
+#[inline]
+fn fold_non_alpha_char(c: char) -> char {
+    if c == KELVIN_SIGN {
+        'k'
+    } else {
+        c.to_ascii_lowercase()
+    }
+}
+
+/// One `split_by_non_alpha` run, folded and chopped at
+/// [`MAX_TOKEN_CHARS`], for both the index and the query side. A run with
+/// nothing to fold is cut in place and borrowed; any other is folded into
+/// `scratch`, which the caller reuses across runs.
+fn emit_non_alpha_run<'a>(
+    run: &'a str,
+    may_fold: bool,
+    scratch: &mut String,
+    sink: &mut impl AsciiPieces<'a>,
+) {
+    if !may_fold {
+        emit_capped(run, &mut |piece| sink.borrowed(piece));
+        return;
+    }
+    scratch.clear();
+    scratch.extend(run.chars().map(fold_non_alpha_char));
+    emit_capped(scratch.as_str(), &mut |piece| sink.folded(piece));
+}
+
+/// Byte-at-a-time reference for [`non_alpha_runs`], kept as the
+/// implementation the vector lane is tested against. Same contract.
+#[cfg(test)]
+fn non_alpha_runs_scalar<F: FnMut(usize, usize, bool)>(bytes: &[u8], mut f: F) {
+    let mut i = 0;
+    while i < bytes.len() {
+        if !NON_ALPHA_TOKEN_BYTES[bytes[i] as usize] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut may_fold = false;
+        while i < bytes.len() && NON_ALPHA_TOKEN_BYTES[bytes[i] as usize] {
+            may_fold |= needs_fold_byte(bytes[i]);
+            i += 1;
+        }
+        f(start, i, may_fold);
+    }
+}
+
+/// ClickHouse's `splitByNonAlpha` tokenizer followed by a lowercase of the
+/// letters that lowercase to ASCII, for log text: it splits at every ASCII
+/// byte outside `[A-Za-z0-9]`, `_` included, so `send_email`, `email.sent`
+/// and `/v1/email` all hold the token `email`. Non-ASCII characters belong
+/// to the token they stand in, as in ClickHouse: `Café` is `café`, and
+/// `CAFÉ` is `cafÉ`, since only `A`-`Z` and the Kelvin sign are folded
+/// (see [`fold_non_alpha_char`]).
+///
+/// A run longer than [`MAX_TOKEN_CHARS`] is cut into pieces as `standard`
+/// cuts one, rather than refused: logs carry long hex and base64 runs,
+/// and refusing the line would lose it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SplitByNonAlphaTokenizer;
+
+impl SplitByNonAlphaTokenizer {
+    /// The same tokens as [`Tokenizer::tokenize_each`], with `f` inlined
+    /// into the scan. The FTS build reaches it through [`Tokenizer::as_any`].
+    #[inline]
+    pub fn tokenize_each_inline<F: FnMut(&str)>(&self, text: &str, mut f: F) {
+        let mut scratch = String::new();
+        non_alpha_runs(text.as_bytes(), |start, end, may_fold| {
+            emit_non_alpha_run(
+                &text[start..end],
+                may_fold,
+                &mut scratch,
+                &mut IndexPieces(&mut f),
+            );
+        });
+    }
+}
+
+impl Tokenizer for SplitByNonAlphaTokenizer {
+    fn name(&self) -> &'static str {
+        SPLIT_BY_NON_ALPHA_TOKENIZER
+    }
+
+    fn tokenize<'a>(&'a self, text: &'a str) -> Box<dyn Iterator<Item = String> + 'a> {
+        let mut out = Vec::new();
+        self.tokenize_each_inline(text, |t| out.push(t.to_owned()));
+        Box::new(out.into_iter())
+    }
+
+    fn tokenize_each(&self, text: &str, f: &mut dyn FnMut(&str)) {
+        self.tokenize_each_inline(text, |t| f(t));
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    /// A token with nothing to fold borrows from the query; any other is
+    /// copied.
+    fn tokenize_each_query<'q>(&self, text: &'q str, f: &mut dyn FnMut(Cow<'q, str>)) {
+        let mut scratch = String::new();
+        let mut emit = |piece: Cow<'q, str>| f(piece);
+        non_alpha_runs(text.as_bytes(), |start, end, may_fold| {
+            let run: &'q str = &text[start..end];
+            emit_non_alpha_run(run, may_fold, &mut scratch, &mut QueryPieces(&mut emit));
         });
     }
 }
@@ -2544,6 +2917,105 @@ mod tests {
         assert_eq!(p.negatives, vec!["python"]);
     }
 
+    /// A `~` right after a closing quote is the phrase's slop, as Lucene's
+    /// classic query parser reads it: the number's whole part, 0 with no
+    /// number, under every sigil, and the text after it parsed as usual.
+    #[test]
+    fn parse_reads_a_phrase_slop_after_the_quote() {
+        let slops =
+            |phrases: &[Phrase<Cow<'_, str>>]| phrases.iter().map(|p| p.slop).collect::<Vec<_>>();
+        let p = parse(r#""failed order"~2 charge"#);
+        assert_eq!(
+            phrase_terms(&p.positive_phrases),
+            vec![vec!["failed", "order"]]
+        );
+        assert_eq!(slops(&p.positive_phrases), vec![2]);
+        assert_eq!(p.positives, vec!["charge"]);
+        assert_eq!(slops(&parse(r#""a b"~"#).positive_phrases), vec![0]);
+        assert_eq!(slops(&parse(r#""a b""#).positive_phrases), vec![0]);
+        assert_eq!(slops(&parse(r#""a b"~2.7"#).positive_phrases), vec![2]);
+        assert_eq!(slops(&parse(r#""a b"~12"#).positive_phrases), vec![12]);
+        let p = parse(r#"+"a b"~1 -"c d"~3"#);
+        assert_eq!(slops(&p.must_phrases), vec![1]);
+        assert_eq!(slops(&p.negative_phrases), vec![3]);
+        // The number ends where its digits do: what follows is a term.
+        let p = parse(r#""a b"~2x"#);
+        assert_eq!(slops(&p.positive_phrases), vec![2]);
+        assert_eq!(p.positives, vec!["x"]);
+        // A `.` with no digit after it is not part of the number.
+        let p = parse(r#""a b"~2. c"#);
+        assert_eq!(slops(&p.positive_phrases), vec![2]);
+        assert_eq!(p.positives, vec!["c"]);
+        // One token in quotes is that term, slop or not.
+        let p = parse(r#""york"~3"#);
+        assert!(p.positive_phrases.is_empty());
+        assert_eq!(p.positives, vec!["york"]);
+    }
+
+    /// A `~` anywhere but after a closing quote is not a slop: it splits
+    /// terms, as before.
+    #[test]
+    fn a_tilde_away_from_a_closing_quote_still_splits() {
+        let p = parse("a~b ~2 \"c d\" ~3");
+        assert_eq!(p.positives, vec!["a", "b", "2", "3"]);
+        assert_eq!(
+            p.positive_phrases
+                .iter()
+                .map(|p| p.slop)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+    }
+
+    /// `word~N` is a fuzzy term, read as Lucene's classic query parser reads
+    /// it, under every sigil; the target is the run's one token, so it is
+    /// lowercased as the column's terms are. `a~b`, a bare `~2`, and a run of
+    /// several tokens stay plain words.
+    #[test]
+    fn parse_reads_fuzzy_terms() {
+        let fuzzy = |f: &[FuzzyTerm]| {
+            f.iter()
+                .map(|f| (f.target(), f.max_edits()))
+                .collect::<Vec<_>>()
+        };
+        let p = parse("Connection~1 x");
+        assert_eq!(fuzzy(&p.positive_fuzzies), vec![("connection".into(), 1)]);
+        assert_eq!(p.positives, vec!["x"]);
+        assert_eq!(
+            fuzzy(&parse("connection~").positive_fuzzies),
+            vec![("connection".into(), 2)]
+        );
+        assert_eq!(
+            fuzzy(&parse("connection~5").positive_fuzzies),
+            vec![("connection".into(), 2)]
+        );
+        assert_eq!(
+            fuzzy(&parse("connection~0").positive_fuzzies),
+            vec![("connection".into(), 0)]
+        );
+        let p = parse("+a~1 -b~2");
+        assert_eq!(fuzzy(&p.must_fuzzies), vec![("a".into(), 1)]);
+        assert_eq!(fuzzy(&p.negative_fuzzies), vec![("b".into(), 2)]);
+        // Not one term to fuzz: the run reads as before, every token a word.
+        let p = parse("a~b ~2 foo-bar~1");
+        assert!(p.positive_fuzzies.is_empty());
+        assert_eq!(p.positives, vec!["a", "b", "2", "foo", "bar", "1"]);
+        // Under `and`, a bare fuzzy term is required, like a bare term.
+        let clauses = parse("connection~1").into_clauses(BoolMode::And);
+        assert_eq!(fuzzy(&clauses.must_fuzzies), vec![("connection".into(), 1)]);
+        assert!(clauses.should_fuzzies.is_empty());
+    }
+
+    #[test]
+    fn tilde_number_follows_the_query_parsers_grammar() {
+        assert_eq!(tilde_number("x"), None);
+        assert_eq!(tilde_number("~"), Some((None, 1)));
+        assert_eq!(tilde_number("~2"), Some((Some(2.0), 2)));
+        assert_eq!(tilde_number("~0.5 x"), Some((Some(0.5), 4)));
+        assert_eq!(tilde_number("~2."), Some((Some(2.0), 2)));
+        assert_eq!(tilde_number("~.5"), Some((None, 1)));
+    }
+
     #[test]
     fn parse_single_token_phrase_degrades_to_term() {
         let p = parse(r#""york" +"london" -"paris""#);
@@ -2984,6 +3456,248 @@ mod tests {
             .collect()
     }
 
+    // ---- SplitByNonAlphaTokenizer ----
+
+    /// ClickHouse's `splitByNonAlpha` (every ASCII byte outside
+    /// `[A-Za-z0-9]` separates, every other byte belongs to a token) over
+    /// the lowercased text: what `tokens(lower(s), 'splitByNonAlpha')`
+    /// gives, `lower` being ASCII-only, but for the Kelvin sign, which this
+    /// analyzer folds to `k`.
+    const SPLIT_BY_NON_ALPHA_CASES: &[(&str, &[&str])] = &[
+        ("send_email", &["send", "email"]),
+        (
+            "send_order_confirmation",
+            &["send", "order", "confirmation"],
+        ),
+        ("email_server.rb:43", &["email", "server", "rb", "43"]),
+        ("/v1/email/send", &["v1", "email", "send"]),
+        ("email=x@y.com", &["email", "x", "y", "com"]),
+        ("DEADLINE_EXCEEDED", &["deadline", "exceeded"]),
+        ("k8s.pod.name", &["k8s", "pod", "name"]),
+        (
+            "trace_id=4bf92f3577b34da6a3ce929d0e0e4736",
+            &["trace", "id", "4bf92f3577b34da6a3ce929d0e0e4736"],
+        ),
+        (
+            "\temail_server.rb:43:in `block in send_email'",
+            &[
+                "email", "server", "rb", "43", "in", "block", "in", "send", "email",
+            ],
+        ),
+        (
+            r#"10.28.2.65 - - [21/Sep/2025:00:00:00 +0000] "POST /send_order_confirmation HTTP/1.1" 500"#,
+            &[
+                "10",
+                "28",
+                "2",
+                "65",
+                "21",
+                "sep",
+                "2025",
+                "00",
+                "00",
+                "00",
+                "0000",
+                "post",
+                "send",
+                "order",
+                "confirmation",
+                "http",
+                "1",
+                "1",
+                "500",
+            ],
+        ),
+        (
+            r#"{"code":13,"details":"failed to charge card"}"#,
+            &["code", "13", "details", "failed", "to", "charge", "card"],
+        ),
+        ("__init__.py", &["init", "py"]),
+        ("___", &[]),
+        ("a ___ b", &["a", "b"]),
+        ("192.168.0.1", &["192", "168", "0", "1"]),
+        (
+            "2001:db8::ff00:42:8329",
+            &["2001", "db8", "ff00", "42", "8329"],
+        ),
+        ("x86_64", &["x86", "64"]),
+        ("ABC123def", &["abc123def"]),
+        ("", &[]),
+        ("   ", &[]),
+        (".", &[]),
+        // Non-ASCII bytes belong to the token; only ASCII letters and the
+        // Kelvin sign fold.
+        ("Café.example", &["café", "example"]),
+        ("CAFÉ", &["cafÉ"]),
+        ("bücher.example", &["bücher", "example"]),
+        ("naïve_user", &["naïve", "user"]),
+        ("İstanbul", &["İstanbul"]),
+        ("STRASSE.straße", &["strasse", "straße"]),
+        ("\u{212A}elvin", &["kelvin"]),
+        ("ſtate", &["ſtate"]),
+        ("東京.例え.jp", &["東京", "例え", "jp"]),
+        ("emoji😀host", &["emoji😀host"]),
+        ("zero\u{200b}width", &["zero\u{200b}width"]),
+        ("nbsp\u{a0}kept", &["nbsp\u{a0}kept"]),
+    ];
+
+    fn split_positioned(text: &str) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        SplitByNonAlphaTokenizer
+            .tokenize_each_positioned(text, &mut |t, p| out.push((t.to_owned(), p)));
+        out
+    }
+
+    fn split_tokens(text: &str) -> Vec<String> {
+        SplitByNonAlphaTokenizer.tokenize(text).collect()
+    }
+
+    /// The definition, written plainly: split at ASCII non-alphanumerics,
+    /// fold each character, cut every [`MAX_TOKEN_CHARS`] characters.
+    fn split_reference(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for run in text
+            .split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric())
+            .filter(|run| !run.is_empty())
+        {
+            let folded: Vec<char> = run.chars().map(fold_non_alpha_char).collect();
+            out.extend(
+                folded
+                    .chunks(MAX_TOKEN_CHARS)
+                    .map(|piece| piece.iter().collect::<String>()),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn split_by_non_alpha_tokens_match_clickhouse() {
+        for (text, expected) in SPLIT_BY_NON_ALPHA_CASES {
+            let expected: Vec<(String, u64)> = expected
+                .iter()
+                .enumerate()
+                .map(|(position, token)| (token.to_string(), position as u64))
+                .collect();
+            assert_eq!(split_positioned(text), expected, "input {text:?}");
+            assert_eq!(
+                split_reference(text),
+                expected.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(),
+                "reference, input {text:?}"
+            );
+        }
+    }
+
+    /// The Kelvin sign is the only non-ASCII character whose lowercase is a
+    /// single ASCII letter, so it is the only one the fold must take to
+    /// ASCII for a term never to hold it.
+    #[test]
+    fn only_the_kelvin_sign_lowercases_to_one_ascii_letter() {
+        let to_ascii: Vec<char> = (0..=char::MAX as u32)
+            .filter_map(char::from_u32)
+            .filter(|c| !c.is_ascii())
+            .filter(|c| {
+                let mut lower = c.to_lowercase();
+                matches!((lower.next(), lower.next()), (Some(l), None) if l.is_ascii())
+            })
+            .collect();
+        assert_eq!(to_ascii, [KELVIN_SIGN]);
+        assert_eq!(fold_non_alpha_char(KELVIN_SIGN), 'k');
+    }
+
+    /// A run longer than the cap is cut into pieces as `standard` cuts one,
+    /// each at its own position, on the index and the query side alike.
+    #[test]
+    fn a_long_split_by_non_alpha_run_is_cut() {
+        let run = "A".repeat(OVER_CAP);
+        let text = format!("x_{run}_y");
+        let folded = run.to_ascii_lowercase();
+        let (head, tail) = folded.split_at(MAX_TOKEN_CHARS);
+        assert_eq!(
+            split_positioned(&text),
+            [
+                ("x".into(), 0),
+                (head.to_owned(), 1),
+                (tail.to_owned(), 2),
+                ("y".into(), 3)
+            ]
+        );
+        let mut query = Vec::new();
+        SplitByNonAlphaTokenizer.tokenize_each_query(&run, &mut |t| query.push(t.into_owned()));
+        assert_eq!(query, [head, tail]);
+    }
+
+    #[test]
+    fn split_by_non_alpha_query_tokens_borrow_when_nothing_folds() {
+        let mut out = Vec::new();
+        SplitByNonAlphaTokenizer.tokenize_each_query("send_Email_café", &mut |t| out.push(t));
+        assert!(matches!(out[0], Cow::Borrowed("send")));
+        assert!(matches!(&out[1], Cow::Owned(t) if t == "email"));
+        // A non-ASCII run may hold the Kelvin sign, so it is folded.
+        assert!(matches!(&out[2], Cow::Owned(t) if t == "café"));
+    }
+
+    fn split_fast(bytes: &[u8]) -> Vec<(usize, usize, bool)> {
+        let mut out = Vec::new();
+        non_alpha_runs(bytes, |s, e, f| out.push((s, e, f)));
+        out
+    }
+
+    fn split_scalar(bytes: &[u8]) -> Vec<(usize, usize, bool)> {
+        let mut out = Vec::new();
+        non_alpha_runs_scalar(bytes, |s, e, f| out.push((s, e, f)));
+        out
+    }
+
+    /// The vector lane against the byte-at-a-time reference, runs and fold
+    /// flags both, over every length across three windows. The scan reads
+    /// bytes, so the alphabet holds bytes of every class: lower, upper and
+    /// digit, separators (`_` among them), and high bytes.
+    #[test]
+    fn non_alpha_lane_matches_the_scalar_reference_across_window_boundaries() {
+        const STRIDE: usize = 16;
+        const TRIALS: usize = 300;
+        let alphabet = b"aZ9_ .\xc3\xa9\xe2\x84";
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            alphabet[(state % alphabet.len() as u64) as usize]
+        };
+        for len in 0..=(3 * STRIDE + 3) {
+            for _trial in 0..TRIALS {
+                let buf: Vec<u8> = (0..len).map(|_| next()).collect();
+                assert_eq!(split_fast(&buf), split_scalar(&buf), "on {buf:?}");
+            }
+        }
+    }
+
+    /// Exhaustive over the five bytes straddling the first window
+    /// boundary, every arrangement of one byte per class, beside three
+    /// fillers and several lengths: how a run crosses the boundary is the
+    /// lane's only position-dependent behaviour.
+    #[test]
+    fn non_alpha_lane_matches_the_scalar_reference_around_the_window_boundary() {
+        const BOUNDARY: usize = 16;
+        const VARY: usize = 5;
+        const VARY_AT: usize = BOUNDARY - 2;
+        const EXTRA_LENGTHS: usize = 4;
+        let alphabet = b"aB1_\xc3";
+        for filler in [b'a', b' ', b'\xa9'] {
+            for len in (BOUNDARY + VARY)..=(BOUNDARY + VARY + EXTRA_LENGTHS) {
+                for code in 0..alphabet.len().pow(VARY as u32) {
+                    let mut buf = vec![filler; len];
+                    let mut rest = code;
+                    for k in 0..VARY {
+                        buf[VARY_AT + k] = alphabet[rest % alphabet.len()];
+                        rest /= alphabet.len();
+                    }
+                    assert_eq!(split_fast(&buf), split_scalar(&buf), "on {buf:?}");
+                }
+            }
+        }
+    }
+
     proptest! {
         /// Runs may pass the `standard` cap, which `pattern` does not apply.
         #[test]
@@ -3001,6 +3715,29 @@ mod tests {
                 query_positioned.push((t.into_owned(), p))
             });
             prop_assert_eq!(query_positioned, pattern_positioned(&text));
+        }
+
+        /// Every entry point gives the definition's tokens, runs past the
+        /// cap and non-ASCII text included.
+        #[test]
+        fn split_by_non_alpha_entry_points_agree_with_the_reference(text in "[a-zA-Z0-9_ .:/@éÉ東\\-\u{212A}ſİ]{0,64}|[aZ_é]{250,560}") {
+            let expected = split_reference(&text);
+            prop_assert_eq!(&split_tokens(&text), &expected);
+            let mut each = Vec::new();
+            SplitByNonAlphaTokenizer.tokenize_each(&text, &mut |t| each.push(t.to_owned()));
+            prop_assert_eq!(&each, &expected);
+            let mut inline = Vec::new();
+            SplitByNonAlphaTokenizer.tokenize_each_inline(&text, |t| inline.push(t.to_owned()));
+            prop_assert_eq!(&inline, &expected);
+            let mut query = Vec::new();
+            SplitByNonAlphaTokenizer.tokenize_each_query(&text, &mut |t| query.push(t.into_owned()));
+            prop_assert_eq!(&query, &expected);
+            let positioned: Vec<(String, u64)> = expected
+                .iter()
+                .enumerate()
+                .map(|(p, t)| (t.clone(), p as u64))
+                .collect();
+            prop_assert_eq!(split_positioned(&text), positioned);
         }
     }
 }

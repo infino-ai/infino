@@ -94,6 +94,8 @@ use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
 
 pub use crate::superfile::reader::VectorSearchOptions;
+#[cfg(test)]
+use crate::supertable::handle::PausePoint;
 #[cfg(feature = "test-helpers")]
 use crate::test_helpers::{admit_trace, check_hits_probe, served_shortlist_probe};
 #[cfg(feature = "detailed-tracing")]
@@ -1544,6 +1546,71 @@ const CENTROID_GRAPH_FANOUT_SQRT_COEFF: f64 = 3.0;
 /// clusters for coverage (clamped to the cluster count for tiny tables).
 const CENTROID_GRAPH_FANOUT_FLOOR: usize = 32;
 
+/// Vector width the centroid-graph rerank depth is stated at.
+const GRAPH_RERANK_REFERENCE_DIM: f64 = 768.0;
+/// Rows a scanned fine cluster keeps for exact rerank at the reference width
+/// and the reference `k`.
+const GRAPH_RERANK_REFERENCE_ROWS: f64 = 15.0;
+/// `k` the reference depth is stated at; a smaller `k` keeps the same depth.
+const GRAPH_RERANK_REFERENCE_K: usize = 10;
+/// Fewest rows a scanned fine cluster keeps for exact rerank, whatever the
+/// vector width, unless `k` is larger.
+const GRAPH_RERANK_MIN_ROWS: usize = 30;
+/// Most rows one query keeps for exact rerank across all scanned clusters,
+/// unless the per-cluster minimum needs more.
+const GRAPH_RERANK_MAX_TOTAL_ROWS: usize = 500_000;
+/// Rows one query exact-reranks after the per-cluster pool is cut to the best
+/// 1-bit estimates, at the reference width and the reference `k`.
+const GRAPH_RERANK_REFERENCE_SHORTLIST: f64 = 5_000.0;
+
+/// Rows each scanned fine cluster keeps for exact rerank on the
+/// centroid-graph path. A 1-bit code ranks rows less accurately as the
+/// vector narrows, so the depth grows with the square of the width ratio; it
+/// grows with the square root of `k` above the reference `k`. The depth
+/// shrinks so that `fanout` clusters together keep at most
+/// `GRAPH_RERANK_MAX_TOTAL_ROWS`. Every cluster keeps at least `k` rows, and
+/// never fewer than `GRAPH_RERANK_MIN_ROWS`.
+fn graph_rerank_rows_per_cluster(dim: usize, k: usize, fanout: usize) -> usize {
+    let width = GRAPH_RERANK_REFERENCE_DIM / dim.max(1) as f64;
+    let k_scale = (k.max(GRAPH_RERANK_REFERENCE_K) as f64 / GRAPH_RERANK_REFERENCE_K as f64).sqrt();
+    let depth = (GRAPH_RERANK_REFERENCE_ROWS * width * width * k_scale).ceil() as usize;
+    depth
+        .min(GRAPH_RERANK_MAX_TOTAL_ROWS / fanout.max(1))
+        .max(k.max(GRAPH_RERANK_MIN_ROWS))
+}
+
+/// Rows the centroid-graph path exact-reranks per query: the per-cluster
+/// pool is cut to this many best 1-bit estimates. Below the reference width
+/// it grows with the square of the width ratio, and it grows with the square
+/// root of `k` above the reference `k`. Wider vectors keep the reference size
+/// rather than shrinking it, because recall above the reference width is not
+/// measured. It is never under `k`. Unlike the per-cluster depth it has no
+/// total cap: at low widths the 1-bit estimate is weak and the cut must stay
+/// deep. A non-zero `configured` value is used as is.
+fn graph_rerank_shortlist(configured: usize, dim: usize, k: usize) -> usize {
+    if configured > 0 {
+        return configured.max(k);
+    }
+    let width = (GRAPH_RERANK_REFERENCE_DIM / dim.max(1) as f64).max(1.0);
+    let k_scale = (k.max(GRAPH_RERANK_REFERENCE_K) as f64 / GRAPH_RERANK_REFERENCE_K as f64).sqrt();
+    ((GRAPH_RERANK_REFERENCE_SHORTLIST * width * width * k_scale).ceil() as usize).max(k)
+}
+
+/// Rerank depth per scanned fine cluster as a multiple of `k`: the caller's
+/// `rerank_mult` wins, then a non-zero configured one, else the multiple
+/// that covers `graph_rerank_rows_per_cluster`.
+fn graph_rerank_mult(
+    caller_mult: Option<usize>,
+    configured_mult: usize,
+    dim: usize,
+    k: usize,
+    fanout: usize,
+) -> usize {
+    caller_mult
+        .or((configured_mult > 0).then_some(configured_mult))
+        .unwrap_or_else(|| graph_rerank_rows_per_cluster(dim, k, fanout).div_ceil(k.max(1)))
+}
+
 /// Deterministic coverage fanout for the centroid-graph path: scan about
 /// `CENTROID_GRAPH_FANOUT_SQRT_COEFF · √n_fine` fine clusters, clamped to
 /// `[floor, n_fine]`. Replaces the calibrated `fanout_for_k` stamp — optimize
@@ -1874,6 +1941,8 @@ fn assemble_centroid_router(
         if !to_read.contains(&sfid) {
             continue;
         }
+        // A failed read only rejects the stored router: the caller rebuilds it
+        // through `centroid_router_walk`, which fails on that read instead.
         for (flat, mut vec) in vr
             .global_fine_cluster_vectors(column, column_id, section, sfid, None)
             .ok()?
@@ -3261,7 +3330,7 @@ const HNSW_CALIB_SEED: u64 = 0x_C0FF_EE00_CA11_B000;
 /// per-cluster) is decoded to fp32 so the caller can refit it onto ONE global
 /// ruler. Node ordering is identical either way — the gather iteration is what
 /// defines what node index N means, and the metric only changes the payload.
-enum GatheredPlane {
+pub(crate) enum GatheredPlane {
     /// `rows × dim × 2` fixed-grid Sq16 code bytes (cosine).
     Codes(Vec<u8>),
     /// `rows × dim` decoded fp32, row-major (a fitted-ruler metric).
@@ -3314,7 +3383,7 @@ fn decode_adaptive_row_into(enc: &EncodedCellRow, out: &mut [f32]) {
     dequantize_sq16_adaptive_into(&enc.codes, &enc.scale, &enc.offset, out);
 }
 
-async fn collect_hnsw_plane(
+pub(crate) async fn collect_hnsw_plane(
     manifest: &ManifestSnapshot,
     column: &str,
     dim: usize,
@@ -3345,12 +3414,15 @@ async fn collect_hnsw_plane(
         let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
             continue;
         };
+        // `None` is a file without the column; a failed read fails the build,
+        // which then publishes nothing rather than an index missing this file.
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
                 superseded.get(&entry.superfile_id),
             )
             .await
+            .map_err(|error| error.within(format_args!("superfile {}", entry.superfile_id)))?
         else {
             continue;
         };
@@ -3477,8 +3549,6 @@ pub(crate) enum IndexUnavailable {
     },
     /// The built index did not clear its per-index-type register floor.
     BelowRegisterFloor { recall: f64, floor: f64 },
-    /// The row gather returned nothing despite a non-zero pre-count.
-    GatherEmpty { column: String, pre_count: usize },
     /// The decoded plane's row count disagrees with the doc-id count.
     PlaneRowMismatch { doc_ids: usize, decoded: usize },
     /// No index is hydrated for this generation.
@@ -3545,11 +3615,6 @@ impl std::fmt::Display for IndexUnavailable {
             IndexUnavailable::BelowRegisterFloor { recall, floor } => write!(
                 f,
                 "measured recall {recall:.4} is below the register floor {floor:.4}"
-            ),
-            IndexUnavailable::GatherEmpty { column, pre_count } => write!(
-                f,
-                "the row gather for `{column}` returned nothing despite a pre-count \
-                 of {pre_count}"
             ),
             IndexUnavailable::PlaneRowMismatch { doc_ids, decoded } => write!(
                 f,
@@ -3693,8 +3758,6 @@ fn warn_once(message: &str) -> bool {
 /// Read every superfile's materialized Sq16 rows for `column` ONCE and return
 /// the node-ordered `(stable doc ids, carried code plane)`.
 ///
-/// `None` when the column yields no rows at all (absent, not Sq16, or empty).
-///
 /// `probe_step` selects what the second return value carries, because the two
 /// callers want different amounts of the plane and neither can afford a second
 /// decode pass:
@@ -3721,7 +3784,7 @@ async fn gather_sq16_rows(
     n: usize,
     probe_step: Option<usize>,
     metric: Metric,
-) -> Result<Option<(Vec<i128>, GatheredPlane)>, QueryError> {
+) -> Result<(Vec<i128>, GatheredPlane), QueryError> {
     let stride = dim * 2;
     // A fitted-ruler metric (Sq16Adaptive) carries per-cluster codes, so the raw
     // bytes are meaningless as one plane; decode each row to fp32 through its own
@@ -3752,12 +3815,15 @@ async fn gather_sq16_rows(
         let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
             continue;
         };
+        // `None` is a file without the column; a failed read fails the build,
+        // which then publishes nothing rather than an index missing this file.
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
                 superseded.get(&entry.superfile_id),
             )
             .await
+            .map_err(|error| error.within(format_args!("superfile {}", entry.superfile_id)))?
         else {
             continue;
         };
@@ -3793,23 +3859,20 @@ async fn gather_sq16_rows(
             gi += 1;
         }
     }
-    // The cheap pre-count must equal the decoded row count, or a strided step
-    // was sized against the wrong total and the sample would not be the one
-    // the caller asked for.
-    debug_assert_eq!(
-        doc_ids.len(),
-        n,
-        "vector index pre-count vs decoded row count mismatch"
-    );
-    if doc_ids.is_empty() {
-        return Ok(None);
+    // The cheap pre-count must equal the decoded row count: a short count means
+    // rows went missing, and an index built from them would not cover the table.
+    if doc_ids.len() != n {
+        return Err(QueryError::Internal(format!(
+            "vector index on `{column}`: decoded {} rows, the table counts {n}",
+            doc_ids.len()
+        )));
     }
     let plane = if metric_aware {
         GatheredPlane::Fp32(carried_fp32)
     } else {
         GatheredPlane::Codes(carried_codes)
     };
-    Ok(Some((doc_ids, plane)))
+    Ok((doc_ids, plane))
 }
 
 /// Build and encode the flat 4-bit index for `column` — the drain path for
@@ -3884,14 +3947,8 @@ pub(crate) async fn assemble_flat_sections(
     // a subsample whose recall would be optimistic.
     // The flat arm is metric-gated to cosine above, so the gather always yields
     // the raw fixed-grid Sq16 codes this build fits from.
-    let Some((doc_ids, plane)) =
-        gather_sq16_rows(manifest, column, dim, op_stats, n, None, Metric::Cosine).await?
-    else {
-        return Ok(IndexOutcome::Unavailable(IndexUnavailable::GatherEmpty {
-            column: column.to_string(),
-            pre_count: n,
-        }));
-    };
+    let (doc_ids, plane) =
+        gather_sq16_rows(manifest, column, dim, op_stats, n, None, Metric::Cosine).await?;
     let sq16_codes = plane.expect_codes();
     // The bare 4-bit plane, always. The 1.0 B/dim residual rung was carved out
     // pending a matched-bytes comparison against a single 8-bit plane — the
@@ -4036,14 +4093,8 @@ pub(crate) async fn assemble_hnsw_sections(
     // the sample is ~probe_cap rows. `None` = small corpus, no probe.
     let probe_step: Option<usize> = (n > probe_cap).then(|| (n / probe_cap).max(1));
 
-    let Some((doc_ids, mut carried_plane)) =
-        gather_sq16_rows(manifest, column, dim, op_stats, n, probe_step, metric).await?
-    else {
-        return Ok(IndexOutcome::Unavailable(IndexUnavailable::GatherEmpty {
-            column: column.to_string(),
-            pre_count: n,
-        }));
-    };
+    let (doc_ids, mut carried_plane) =
+        gather_sq16_rows(manifest, column, dim, op_stats, n, probe_step, metric).await?;
 
     if probe_step.is_some() {
         // Reuse the strided sample gathered in the merged pass above — no second
@@ -4131,20 +4182,21 @@ pub(crate) async fn assemble_hnsw_sections(
         collect_hnsw_plane(manifest, column, dim, None, metric).await?
     };
     // Size the scorer from the DECODED plane, not the metadata pre-count `n`
-    // (which only sizes the probe step). The decode can skip a superfile the
-    // footer-only count still includes — `materialized_index_rows_*` returns
-    // `None` on a transient range/parse fault, not just an absent column — so
-    // trusting `n` here could slice the scorer past its buffer. If the decoded
-    // plane and the doc-id pass disagree, a transient fault desynced the two
-    // reads and a graph built now would mismap nodes to ids: skip it and serve
-    // ivf; the next drain rebuilds.
+    // (which only sizes the probe step). A failed row read or a subsection that
+    // does not parse fails either pass outright (`materialized_index_rows_*`
+    // returns `None` only for a file without the column), and the doc-id pass
+    // already matched `n`, so both passes read the same rows of the same
+    // immutable files under one manifest, and the counts agree. A mismatch is
+    // near-unreachable: only a decode that answers differently on a second read
+    // of the same bytes, which is a bug. The guard stays because a graph built
+    // over such a plane would mismap nodes to ids; the build serves ivf instead.
     let decoded_rows = full_plane.rows(dim);
     if decoded_rows != doc_ids.len() {
         tracing::warn!(
             column,
             doc_ids = doc_ids.len(),
             decoded_rows,
-            "hnsw: decoded plane row count != doc-id count (transient read fault?)"
+            "hnsw: decoded plane row count != doc-id count"
         );
         return Ok(IndexOutcome::Unavailable(
             IndexUnavailable::PlaneRowMismatch {
@@ -4397,12 +4449,15 @@ pub(crate) async fn assemble_hnsw_incremental(
         let Some(file_column) = reader.vector_label(manifest.field_id(column), column) else {
             continue;
         };
+        // `None` is a file without the column; a failed read fails the build,
+        // which then publishes nothing rather than an index missing this file.
         let Some(rows) = vr
             .materialized_index_rows_excluding_async(
                 file_column,
                 superseded.get(&entry.superfile_id),
             )
             .await
+            .map_err(|error| error.within(format_args!("superfile {}", entry.superfile_id)))?
         else {
             continue;
         };
@@ -5246,30 +5301,19 @@ impl SupertableReader {
         let section = self.centroid_section().await.ok_or_else(|| {
             QueryError::Internal("global-fine: centroid section unavailable".into())
         })?;
-        // Path-scoped rerank: a caller-set `rerank_mult` wins, else this
-        // path's own configured default — never the shared 256 that serves
-        // the stamped / filtered / user-table paths.
-        let rerank_mult = options
-            .rerank_mult()
-            .unwrap_or(config::global().vector.global_fine_rerank_mult);
-        // Grid-independent per-cluster rerank budget + rerank-all: each
-        // scanned fine cluster keeps `k·rerank_mult` candidates (pool =
-        // `fanout·k·rerank_mult`, independent of the coarse grid) and the
-        // whole pool is exact-reranked, instead of a per-cell budget cut by
-        // a global 1-bit shortlist. `false` restores the legacy per-cell
-        // budget + global 1-bit cut.
+        let rerank_mult = graph_rerank_mult(
+            options.rerank_mult(),
+            config::global().vector.global_fine_rerank_mult,
+            query.len(),
+            k,
+            fanout,
+        );
+        // With the per-cluster budget each scanned fine cluster keeps
+        // `k·rerank_mult` candidates, and the pool's best 1-bit estimates
+        // (`graph_rerank_shortlist` of them) are exact-reranked; `false`
+        // restores the per-cell budget cut by a proportional global 1-bit
+        // shortlist.
         let per_cluster = config::global().vector.global_fine_per_cluster_budget;
-        // Pool floor: at small N, `fanout` (≈√fine-clusters) is tiny, so
-        // `fanout·k·rerank_mult` under-reranks and recall turns depth-limited.
-        // Boost the per-cluster budget so the pooled — and fully reranked —
-        // count stays ≥ the configured floor. The floor binds only at small N;
-        // large tables already pool above it, so it's a no-op there.
-        let pool_floor = config::global().vector.global_fine_rerank_pool_floor;
-        let effective_rerank_mult = if per_cluster {
-            rerank_mult.max(pool_floor.div_ceil(k.max(1).saturating_mul(fanout.max(1))))
-        } else {
-            rerank_mult
-        };
 
         // Phase 1: build the global candidate pool. Scores are comparable
         // across cells/superfiles (one metric + one query), so a single
@@ -5408,8 +5452,8 @@ impl SupertableReader {
                         k,
                         &fetch,
                         score_only.as_deref(),
-                        effective_rerank_mult,
-                        effective_rerank_mult,
+                        rerank_mult,
+                        rerank_mult,
                         per_cluster,
                         None,
                         None,
@@ -5450,22 +5494,25 @@ impl SupertableReader {
         // Phase C: single global exact rerank of the pooled warm survivors —
         // one cross-cell shortlist cut, reranked where the winners live.
         if !pooled.is_empty() {
-            // Size the exact-rerank shortlist to the pool: true neighbours sit within the
-            // top ~2-3% of the pool by the 1-bit estimate at billion scale, so a global cut
-            // proportional to the pool captures them, while a fixed k*rerank_mult (top
-            // ~0.05%) dropped them (the #821 warm-recall inversion). No per-cell floor:
-            // pooling everything and cutting once globally on the estimate is sufficient
-            // once the cut is wide enough, and far cheaper than a per-cell floor that
-            // exact-reranks ~the whole pool.
+            // Per-cluster budget: every scanned cluster already kept its best rows, so the
+            // pool is cut to a fixed number of best 1-bit estimates (`graph_rerank_shortlist`,
+            // 5,000 at 768 dims and k=10). On 768-d data the final top-10 sit within the
+            // pool's best ~2,000 by estimate whatever the fanout, so the cut keeps the true
+            // neighbours, and once the pool is larger than the cut the exact rerank no longer
+            // grows with the fanout. Measured for k up to 100. No per-cell floor (`0` below):
+            // each cluster's own best rows are already in the pool, and the flat global rank
+            // of the true neighbours means a floor would only add rerank work.
             //
-            // Deliberately NOT capped by an absolute bound: recall needs the full ~3%, so
-            // capping the shortlist would re-open the inversion this fixes. The proportional
-            // term is self-limiting in practice because the pool itself is bounded by the
-            // fanout law (routed fanout x cluster size) — recall is the side we protect
-            // here, and latency is bounded by the fanout knob upstream, not by capping this
-            // shortlist.
+            // Per-cell budget: the cut is proportional to the pool (at least ~3%), because
+            // that pool's true neighbours sit within its top ~2-3% and a fixed
+            // k*rerank_mult (top ~0.05%) dropped them (the #821 warm-recall inversion).
             let shortlist_limit = if per_cluster {
-                pooled.len()
+                graph_rerank_shortlist(
+                    config::global().vector.global_fine_rerank_shortlist,
+                    query.len(),
+                    k,
+                )
+                .min(pooled.len())
             } else {
                 global_fine_shortlist_limit(k, rerank_mult, pooled.len())
             };
@@ -8400,18 +8447,30 @@ impl SupertableReader {
         .await
     }
 
-    /// [`Self::candidate_scope`] for a ranked text search, where a superfile's set may be in blob
-    /// ids, which the search checks without reading the doc-id map (hundreds of megabytes on a
-    /// large superfile). A set is in blob ids when all of these hold, and in rows otherwise:
-    /// - `plan` has no range leaf, since a range index gives rows.
-    /// - The blob reorders its documents; a blob in row order needs no map anyway.
-    /// - The superfile has no deleted row, since deletes are rows.
+    /// [`Self::rank_scope_over`] over the superfiles `filters` may match.
+    #[cfg(test)]
     pub(crate) async fn rank_scope(
         &self,
         filters: &[Expr],
         plan: &CandidatePlan,
     ) -> Result<RankScope, QueryError> {
         let superfiles = self.superfiles_a_where_may_match(filters, plan).await?;
+        self.rank_scope_over(superfiles, plan).await
+    }
+
+    /// [`Self::candidate_scope`] for a ranked text search over `superfiles`, the ones its `WHERE`
+    /// may match ([`Self::superfiles_a_where_may_match`]), where a superfile's set may be in blob
+    /// ids, which the search checks without reading the doc-id map (hundreds of megabytes on a
+    /// large superfile). A set is in blob ids when all of these hold, and in rows otherwise:
+    /// - Every range leaf of `plan` holds every row of the superfile by its statistics, since a
+    ///   range index gives rows; such a leaf bounds nothing there.
+    /// - The blob reorders its documents; a blob in row order needs no map anyway.
+    /// - The superfile has no deleted row, since deletes are rows.
+    pub(crate) async fn rank_scope_over(
+        &self,
+        superfiles: Vec<Arc<SuperfileEntry>>,
+        plan: &CandidatePlan,
+    ) -> Result<RankScope, QueryError> {
         if superfiles.is_empty() {
             return Ok(RankScope::empty());
         }
@@ -8419,6 +8478,8 @@ impl SupertableReader {
             CandidatePlan::Unbounded => None,
             bounded => Some(self.admitted_from_plan(&superfiles, bounded).await?),
         };
+        #[cfg(test)]
+        self.inner_arc().pause_at(PausePoint::ScopeResolved).await;
         Ok(RankScope { superfiles, allow })
     }
 
@@ -8428,13 +8489,13 @@ impl SupertableReader {
         superfiles: &[Arc<SuperfileEntry>],
         plan: &CandidatePlan,
     ) -> Result<HashMap<SuperfileUri, Admitted>, QueryError> {
-        let text_only = !plan.has_range();
         let eval = Arc::new(self.plan_evaluation(plan, superfiles).await?);
         self.fanout_candidate_sets(superfiles, move |r, entry, deleted| {
             let eval = Arc::clone(&eval);
             async move {
                 let reorders = r.fts().is_some_and(|fts| fts.has_doc_map());
-                let set = match (text_only && reorders, deleted) {
+                let in_blob_ids = reorders && eval.plan.ranges_hold_every_row(&r);
+                let set = match (in_blob_ids, deleted) {
                     (true, None) => Admitted::BlobIds(Arc::new(
                         eval.set(&r, entry.superfile_id, SetSpace::BlobIds).await?,
                     )),
@@ -9315,7 +9376,10 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use roaring::RoaringBitmap;
 
-    use super::{IndexOutcome, publish_centroid_router_section};
+    use super::{
+        IndexOutcome, graph_rerank_mult, graph_rerank_rows_per_cluster, graph_rerank_shortlist,
+        publish_centroid_router_section,
+    };
     use crate::{
         superfile::{
             fts::reader::Bm25SearchOptions,
@@ -9490,6 +9554,111 @@ mod tests {
             select_eager_router_column(VectorSearchMode::Ivf, IvfRouter::CentroidGraph, &[]),
             None,
         );
+    }
+
+    /// The centroid-graph rerank depth quadruples each time the vector width
+    /// halves, grows with the square root of `k` above 10, shrinks to hold the
+    /// query's total under the cap, and never drops under `k` or the fixed
+    /// minimum.
+    #[test]
+    fn graph_rerank_depth_follows_width_k_and_fanout() {
+        /// Fewest rows every cluster keeps.
+        const MIN_ROWS: usize = 30;
+        /// Depth at 768 dims and `k = 10` before the margin applies.
+        const DEPTH_768: usize = 15;
+        /// Most rows one query keeps across all scanned clusters.
+        const MAX_TOTAL: usize = 500_000;
+        /// A fanout small enough that the total cap never applies.
+        const FEW: usize = 100;
+        /// A fanout large enough that the total cap applies at 96 dims.
+        const MANY: usize = 1000;
+
+        // Width: 15 rows at 768 dims, x4 per halving.
+        assert_eq!(graph_rerank_rows_per_cluster(96, 10, FEW), DEPTH_768 * 64);
+        assert_eq!(graph_rerank_rows_per_cluster(192, 10, FEW), DEPTH_768 * 16);
+        assert_eq!(graph_rerank_rows_per_cluster(384, 10, FEW), DEPTH_768 * 4);
+        // From 768 dims up the minimum sets the depth.
+        assert_eq!(graph_rerank_rows_per_cluster(768, 10, FEW), MIN_ROWS);
+        assert_eq!(graph_rerank_rows_per_cluster(4096, 10, FEW), MIN_ROWS);
+        // A smaller `k` keeps the `k = 10` depth and the same minimum.
+        assert_eq!(graph_rerank_rows_per_cluster(96, 1, FEW), DEPTH_768 * 64);
+        assert_eq!(graph_rerank_rows_per_cluster(768, 1, FEW), MIN_ROWS);
+        // `k = 1000` is 100x the reference `k`, so the depth is 10x; the
+        // total cap then holds it to the cap's share per cluster.
+        assert_eq!(
+            graph_rerank_rows_per_cluster(192, 1000, FEW),
+            DEPTH_768 * 16 * 10
+        );
+        assert_eq!(
+            graph_rerank_rows_per_cluster(96, 1000, FEW),
+            MAX_TOTAL / FEW
+        );
+        // A `k` above the minimum keeps `k` rows.
+        assert_eq!(graph_rerank_rows_per_cluster(768, 100, FEW), 100);
+        // Many scanned clusters share the total cap.
+        assert_eq!(
+            graph_rerank_rows_per_cluster(96, 10, MANY),
+            MAX_TOTAL / MANY
+        );
+        assert_eq!(graph_rerank_rows_per_cluster(768, 10, MANY), MIN_ROWS);
+        // `k` and the minimum win over the cap.
+        assert_eq!(graph_rerank_rows_per_cluster(96, 1000, MAX_TOTAL), 1000);
+        assert_eq!(graph_rerank_rows_per_cluster(96, 10, MAX_TOTAL), MIN_ROWS);
+        // A zero width or fanout is treated as one, not a division by zero.
+        assert!(graph_rerank_rows_per_cluster(0, 10, 0) > 0);
+    }
+
+    /// The per-query shortlist follows the width and `k` like the
+    /// per-cluster depth, never drops under `k`, and a configured size wins.
+    #[test]
+    fn graph_rerank_shortlist_follows_width_k_and_config() {
+        /// Shortlist at 768 dims and `k = 10`.
+        const SHORTLIST_768: usize = 5_000;
+        /// A configured shortlist size.
+        const CONFIGURED: usize = 1_234;
+
+        // Width: x4 per halving below the reference; wider keeps the reference size.
+        assert_eq!(graph_rerank_shortlist(0, 1536, 10), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 3072, 10), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 768, 10), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 384, 10), SHORTLIST_768 * 4);
+        assert_eq!(graph_rerank_shortlist(0, 96, 10), SHORTLIST_768 * 64);
+        // A smaller `k` keeps the `k = 10` size; 100x `k` is 10x the size.
+        assert_eq!(graph_rerank_shortlist(0, 768, 1), SHORTLIST_768);
+        assert_eq!(graph_rerank_shortlist(0, 768, 1000), SHORTLIST_768 * 10);
+        // A configured size is used as is, but never under `k`.
+        assert_eq!(graph_rerank_shortlist(CONFIGURED, 96, 10), CONFIGURED);
+        assert_eq!(graph_rerank_shortlist(5, 768, 10), 10);
+        // A zero width is treated as one, not a division by zero.
+        assert!(graph_rerank_shortlist(0, 0, 10) >= 10);
+    }
+
+    /// A caller's `rerank_mult` beats the configured one, a non-zero
+    /// configured one beats the width rule, and zero means the width rule.
+    #[test]
+    fn graph_rerank_mult_prefers_caller_then_config_then_rule() {
+        /// Multiple the caller asks for.
+        const CALLER_MULT: usize = 7;
+        /// Multiple set in config.
+        const CONFIGURED_MULT: usize = 3;
+        /// Vector width the rule is asked about.
+        const DIM: usize = 96;
+        /// Neighbours asked for.
+        const K: usize = 10;
+        /// Fine clusters scanned.
+        const FANOUT: usize = 100;
+
+        let rule_mult = graph_rerank_rows_per_cluster(DIM, K, FANOUT).div_ceil(K);
+        assert_ne!(rule_mult, CALLER_MULT);
+        assert_ne!(rule_mult, CONFIGURED_MULT);
+
+        let mult = |caller, configured| graph_rerank_mult(caller, configured, DIM, K, FANOUT);
+        assert_eq!(mult(Some(CALLER_MULT), CONFIGURED_MULT), CALLER_MULT);
+        assert_eq!(mult(Some(CALLER_MULT), 0), CALLER_MULT);
+        assert_eq!(mult(None, CONFIGURED_MULT), CONFIGURED_MULT);
+        assert_eq!(mult(None, 0), rule_mult);
+        // `k = 0` does not divide by zero.
+        assert!(graph_rerank_mult(None, 0, DIM, 0, FANOUT) > 0);
     }
 
     /// `ivf_router = auto` picks `centroid_graph` only for a concentrated
@@ -10446,6 +10615,7 @@ mod tests {
             .insert(uri, superfile_bytes_with_ids(ids, dim))
             .expect("insert superfile bytes");
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -10470,6 +10640,7 @@ mod tests {
     fn contiguous_entry(id_min: i128, n_docs: u64, seed: u128) -> Arc<SuperfileEntry> {
         let id = Uuid::from_u128(seed);
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -11541,6 +11712,7 @@ mod tests {
 
     fn synthetic_entry(superfile_id: Uuid) -> SuperfileEntry {
         SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -15611,13 +15783,6 @@ mod tests {
                 vec!["0.9371", "0.9800"],
             ),
             (
-                IndexUnavailable::GatherEmpty {
-                    column: "emb".into(),
-                    pre_count: 7,
-                },
-                vec!["emb", "7"],
-            ),
-            (
                 IndexUnavailable::PlaneRowMismatch {
                     doc_ids: 9,
                     decoded: 8,
@@ -16278,11 +16443,7 @@ mod tests {
         let manifest = r.manifest();
         let mut checked_files = 0usize;
         for entry in manifest.superfiles.iter() {
-            let reader = manifest
-                .options
-                .store
-                .reader(&entry.uri)
-                .expect("writer-published reader");
+            let reader = manifest.options.committed_superfile_reader(entry);
             let vec_reader = reader.vec().expect("vector reader");
             let locals: Vec<u32> = (0..entry.n_docs as u32).collect();
             // Ground truth: the parquet `_id` column at those rows.

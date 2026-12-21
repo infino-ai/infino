@@ -797,7 +797,7 @@ impl Selection<'_> {
             let index = &self.index;
             let reads = wanted.iter().map(|&h| {
                 let head = &heads[h];
-                let level = head.levels[head.next];
+                let levels = &head.levels[head.next..];
                 let object = head.object;
                 async move {
                     let Some(object) = object else {
@@ -805,7 +805,7 @@ impl Selection<'_> {
                             "a head with levels and no object".into(),
                         ));
                     };
-                    index.head_level(&object, &level).await
+                    index.head_level(&object, levels).await
                 }
             });
             let levels = try_join_all(reads).await?;

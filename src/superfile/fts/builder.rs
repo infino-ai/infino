@@ -96,6 +96,7 @@ use std::{
     fs,
     fs::File,
     io::{self, BufReader, BufWriter, Error, ErrorKind, Read, Seek, SeekFrom, Write},
+    iter,
     mem::{self, transmute},
     ops::Range,
     path::{Path, PathBuf},
@@ -117,6 +118,7 @@ use crate::{
     superfile::{
         BuildError,
         bits::PackScratch,
+        builder::FLAGS_COLUMN,
         format::{
             self, KEY_SEPARATOR,
             checksum::{crc32c, crc32c_append},
@@ -130,13 +132,19 @@ use crate::{
             reader::{ColumnLengthStats, TopKEntry, finish_head, select_head},
             short::{SHORT_MAX_DF, encode_short},
             sorted_merge::{SortedInput, merge_column},
-            tokenize::{PatternTokenizer, StandardTokenizer, Tokenizer},
+            tokenize::{
+                PatternTokenizer, SPLIT_BY_NON_ALPHA_TOKENIZER, SplitByNonAlphaTokenizer,
+                StandardTokenizer, Tokenizer, outside_word_prefixes,
+            },
         },
         id_space::FtsDocId,
     },
     utils::{
         join::run_spawned,
-        terms::{DictEntry, INLINE_TF_MAX, TermBlockWriter, TermDictBuilder, validate_column_name},
+        terms::{
+            BlockIndex, DictEntry, INLINE_TF_MAX, TERM_BLOCKS_FOOTER_BYTES, TermBlockWriter,
+            TermDictBuilder, validate_column_name,
+        },
         trace::{detail_span, record},
         varint::{push_head, push_varint},
     },
@@ -257,6 +265,9 @@ const HEADER_POSTINGS_OFFSET: Range<usize> = 4..12;
 /// positions region; filled in when the term is written, like
 /// [`HEADER_POSTINGS_OFFSET`].
 const HEADER_POSITIONS_OFFSET: Range<usize> = 20..28;
+
+/// Where a positional long term's header holds the length of its positions.
+const HEADER_POSITIONS_LENGTH: Range<usize> = 28..32;
 
 /// Largest document frequency at which a term's blocks may take the
 /// patched encoding. A patched block decodes about 15 ns slower than a
@@ -470,6 +481,13 @@ struct ColumnState {
     /// scores at is the table-wide one as of this commit, not its own.
     /// Zero for a standalone build, which then averages over itself.
     corpus: ColumnLengthStats,
+    /// Whether the column's postings are scored. A column read only as
+    /// sets of rows (the flag index) is not: its block bounds are zero.
+    scored: bool,
+    /// Whether the column's postings come from this builder's own
+    /// accumulator even in a build whose other columns the finish merges
+    /// term by term from sorted inputs (see [`FtsBuilder::feed_from_rows`]).
+    from_rows: bool,
 }
 
 impl ColumnState {
@@ -1920,6 +1938,9 @@ pub(crate) struct TermHeadFacts<'a> {
     /// The largest term frequency per length bucket over every document of
     /// the term in this blob, ascending by bucket.
     pub(crate) buckets: &'a [(u8, u32)],
+    /// Where a long-form term of a positional column keeps its positions: their offset within
+    /// the positions region and their length, as its header records them. `None` otherwise.
+    pub(crate) positions: Option<(u64, u32)>,
 }
 
 /// A term's head as the encoder gathers it.
@@ -1943,6 +1964,21 @@ struct HeadOut {
     /// being gathered; zero where none. Reset through `buckets` after each
     /// term, so a rare term does not clear the whole table.
     bucket_scratch: Vec<u32>,
+}
+
+impl HeadOut {
+    /// A head of `df` documents with none kept and nothing to rank them by.
+    fn count_only(&mut self, df: u64, enc: &TermEncoding<'_>) {
+        self.df = df;
+        self.facts.clear();
+        // Encoded as an empty head (its count alone), which the table's index reads back.
+        push_head(&mut self.facts, iter::empty());
+        self.buckets.clear();
+        self.bound = 0.0;
+        self.tail = 0.0;
+        self.avgdl = enc.avgdl;
+        self.params = enc.params;
+    }
 }
 
 /// A term with at most this many documents in a blob keeps every one in
@@ -2228,7 +2264,9 @@ impl FtsBuilder {
         if !validate_column_name(&name) {
             return Err(BuildError::ReservedSeparatorInColumnName(name));
         }
-        if name.starts_with(format::RESERVED_PREFIX) {
+        // The flag index is the engine's own column, named in the reserved
+        // namespace so that no user column can take its name.
+        if name.starts_with(format::RESERVED_PREFIX) && name != FLAGS_COLUMN {
             return Err(BuildError::ReservedPrefixInColumnName(name));
         }
         if self.columns.iter().any(|c| c.name == name) {
@@ -2243,6 +2281,8 @@ impl FtsBuilder {
             positions,
             params,
             corpus: ColumnLengthStats::default(),
+            scored: true,
+            from_rows: false,
         });
         self.postings.push(ColumnPostings::new());
         self.column_tokenizers.push(tokenizer);
@@ -2368,6 +2408,21 @@ impl FtsBuilder {
     /// average document length rather than this superfile's own. Without
     /// it the column averages over itself, which is right for the first
     /// superfile of a table and for a standalone file.
+    /// Write `column_id`'s postings without scores: it is read only as sets
+    /// of rows, so a block bound would never be used.
+    pub(crate) fn set_unscored(&mut self, column_id: u32) {
+        self.columns[column_id as usize].scored = false;
+    }
+
+    /// Have `column_id`'s postings come from this builder's accumulator in a
+    /// build whose other columns the finish merges term by term from sorted
+    /// inputs ([`Self::set_sorted_inputs`]): the inputs do not hold the
+    /// column, or not as the output does, and the caller derives it from
+    /// the rows as they are written.
+    pub(crate) fn feed_from_rows(&mut self, column_id: u32) {
+        self.columns[column_id as usize].from_rows = true;
+    }
+
     pub fn set_corpus_length_stats(&mut self, column_id: u32, corpus: ColumnLengthStats) {
         self.columns[column_id as usize].corpus = corpus;
     }
@@ -2386,6 +2441,46 @@ impl FtsBuilder {
     /// keyword column indexes as the empty-string term.
     pub fn add_null_doc(&mut self, column_id: u32, local_doc_id: u32) -> Result<(), BuildError> {
         self.add_row(column_id, local_doc_id, None)
+    }
+
+    /// Record `n_docs` null values for `column_id` from `first_doc` on, as
+    /// [`Self::add_null_doc`] would one by one: an empty document touches
+    /// no term, so only the per-document lengths grow.
+    pub(crate) fn add_null_docs(
+        &mut self,
+        column_id: u32,
+        first_doc: u32,
+        n_docs: u32,
+    ) -> Result<(), BuildError> {
+        let col_idx = column_id as usize;
+        if col_idx >= self.columns.len() {
+            return Err(BuildError::FtsColumnTypeInvalid {
+                column: format!("(unregistered column_id {column_id})"),
+                actual: "n/a".to_string(),
+            });
+        }
+        if self.failed {
+            return Err(failed_builder());
+        }
+        let col = &mut self.columns[col_idx];
+        // A first id behind the column's would shrink its lengths and drop
+        // documents already indexed; one ahead would leave a gap no
+        // document fills. Either is a caller bug the blob must not keep.
+        if first_doc as usize != col.doc_lengths.len() {
+            return Err(BuildError::Io(Error::other(format!(
+                "null documents of column {column_id} start at {first_doc}, \
+                 but the column holds {} documents",
+                col.doc_lengths.len()
+            ))));
+        }
+        let docs_now = first_doc.saturating_add(n_docs);
+        col.doc_lengths
+            .resize(docs_now as usize, stored_doc_length(0));
+        if self.lane_mode {
+            col.tokens.resize(docs_now as usize, 0);
+        }
+        self.n_docs = self.n_docs.max(docs_now);
+        Ok(())
     }
 
     fn add_row(
@@ -2439,6 +2534,11 @@ impl FtsBuilder {
             .as_ref()
             .as_any()
             .downcast_ref::<PatternTokenizer>();
+        // `split_by_non_alpha` drops no token either.
+        let split_tok = tokenizer
+            .as_ref()
+            .as_any()
+            .downcast_ref::<SplitByNonAlphaTokenizer>();
         let positional = self.columns[col_idx].positions;
         let lane_mode = self.lane_mode;
         let mut tokens_in_doc: u64 = 0;
@@ -2488,6 +2588,8 @@ impl FtsBuilder {
                     chain.tokenize_each_inline(text, &mut on_token);
                 } else if let Some(pattern) = pattern_tok {
                     pattern.tokenize_each_inline(text, &mut on_token);
+                } else if let Some(split) = split_tok {
+                    split.tokenize_each_inline(text, &mut on_token);
                 } else {
                     tokenizer.tokenize_each(text, &mut on_token);
                 }
@@ -2575,6 +2677,12 @@ impl FtsBuilder {
                 } else if let Some(pattern) = pattern_tok {
                     // No token is dropped, so the token count is the position.
                     pattern.tokenize_each_inline(text, |tok| {
+                        record(tok, tokens_in_doc);
+                        tokens_in_doc += 1;
+                    });
+                } else if let Some(split) = split_tok {
+                    // No token is dropped here either.
+                    split.tokenize_each_inline(text, |tok| {
                         record(tok, tokens_in_doc);
                         tokens_in_doc += 1;
                     });
@@ -2814,11 +2922,19 @@ impl FtsBuilder {
                     new_bytes = new_bytes.saturating_add(run.len() - before);
                 }
                 ram.bytes = ram.bytes.saturating_add(new_bytes);
-                if ram.bytes > self.spill_threshold_bytes {
-                    if self.lane_mode {
+                if self.lane_mode {
+                    // A lane past its threshold asks the budget for more, as
+                    // `add_row` does, and gives up only when that is refused.
+                    self.lane_bytes = self.lane_bytes.saturating_add(new_bytes);
+                    if self.lane_bytes > self.spill_threshold_bytes
+                        && !self.lane_growth.as_mut().is_some_and(|growth| {
+                            growth.grow(&mut self.spill_threshold_bytes, self.lane_bytes)
+                        })
+                    {
                         self.failed = true;
                         return Err(lane_outgrown());
                     }
+                } else if ram.bytes > self.spill_threshold_bytes {
                     // The store is taken before the spill can fail, so a
                     // failed spill leaves the builder unusable, not empty.
                     let spilled = match Self::spill_ram_store(
@@ -2885,6 +3001,11 @@ impl FtsBuilder {
         col.total_tokens += total_tokens;
         col.doc_lengths
             .extend(doc_lengths.iter().map(|&dl| stored_doc_length(dl)));
+        // A lane keeps each document's exact token count beside its stored
+        // length (see `add_row`).
+        if self.lane_mode {
+            col.tokens.extend_from_slice(doc_lengths);
+        }
         self.n_docs = self.n_docs.max(col.doc_lengths.len() as u32);
     }
 
@@ -3135,7 +3256,13 @@ impl FtsBuilder {
         // ram_byte_for_byte`).
         // The sorted merge supplies every posting; any the accumulator also
         // holds would be dropped from the output.
-        if !self.sorted_inputs.is_empty() && self.postings.iter().any(|c| !c.is_empty()) {
+        if !self.sorted_inputs.is_empty()
+            && self
+                .postings
+                .iter()
+                .zip(&self.columns)
+                .any(|(c, state)| !c.is_empty() && !state.from_rows)
+        {
             return Err(BuildError::Io(Error::other(
                 "fts: sorted merge inputs set on a builder that also accumulated postings",
             )));
@@ -3167,7 +3294,7 @@ impl FtsBuilder {
     /// 1M-doc Zipfian bench measures.
     fn finish_to_inram<W: Write>(self, mut w: W) -> Result<(), BuildError> {
         let FtsBuilder {
-            column_tokenizers: _,
+            column_tokenizers,
             columns,
             postings,
             scratch_dir,
@@ -3230,6 +3357,10 @@ impl FtsBuilder {
         // `TermDictBuilder` and serialise once at assembly time. No
         // scratch file, no streaming.
         let mut dict_inram = TermDictBuilder::new();
+        // The side dictionary's terms (see `format::fts::VERSION_V12`), from the columns
+        // `side_columns` names, within its cap (see `SideDictBuilder`).
+        let mut side_dict = SideDictBuilder::default();
+        let side_columns = side_dictionary_columns(&column_tokenizers);
 
         let mut doc_lengths_by_orig_col: Vec<Option<Vec<u32>>> =
             (0..n_columns as usize).map(|_| None).collect();
@@ -3243,6 +3374,8 @@ impl FtsBuilder {
                 positions: col_positions,
                 params,
                 corpus: _,
+                scored,
+                from_rows: _,
             } = col_state;
             let col_name_bytes = col_name.as_bytes();
             let avgdl = avgdl_per_col[orig_col_idx];
@@ -3255,6 +3388,7 @@ impl FtsBuilder {
                 avgdl,
                 params,
                 n_scored_docs: n_scored,
+                scored,
                 heads: head_sink.is_some(),
                 head_depth,
             };
@@ -3279,6 +3413,7 @@ impl FtsBuilder {
                 postings_len: &mut postings_len,
                 positions_sink: &mut positions_sink,
                 dict: DictSink::InRam(&mut dict_inram),
+                side_dict: side_columns[orig_col_idx].then_some(&mut side_dict),
                 head_sink: &mut head_sink,
             };
             n_terms_total_usize += emit_ram_column(
@@ -3304,6 +3439,7 @@ impl FtsBuilder {
                 postings_len,
                 positions_sink,
                 dict_sink: DictSinkFinish::InRam(dict_inram),
+                side_dict,
                 n_columns,
                 n_docs,
                 n_terms_total_usize,
@@ -3328,7 +3464,7 @@ impl FtsBuilder {
     #[cfg_attr(feature = "detailed-tracing", tracing::instrument(skip_all))]
     fn finish_to_spilled<W: Write>(self, mut w: W) -> Result<(), BuildError> {
         let FtsBuilder {
-            column_tokenizers: _,
+            column_tokenizers,
             columns,
             postings,
             scratch_dir,
@@ -3386,6 +3522,10 @@ impl FtsBuilder {
         // Assembly reopens the file, CRCs it, and copies it into the
         // output writer.
         let dict_streaming_path = scratch_path.join("infino_fts_dict.bin");
+        // The side dictionary's terms (see `format::fts::VERSION_V12`), from the columns
+        // `side_columns` names, held in RAM within its cap (see `SideDictBuilder`).
+        let mut side_dict = SideDictBuilder::default();
+        let side_columns = side_dictionary_columns(&column_tokenizers);
         let mut dict_streaming = {
             let dict_file = File::create(&dict_streaming_path)?;
             let bw = BufWriter::new(dict_file);
@@ -3443,6 +3583,8 @@ impl FtsBuilder {
                 positions: col_positions,
                 params,
                 corpus: _,
+                scored,
+                from_rows,
             } = col_state;
             let col_name_bytes = col_name.as_bytes();
             let avgdl = avgdl_per_col[orig_col_idx];
@@ -3455,6 +3597,7 @@ impl FtsBuilder {
                 avgdl,
                 params,
                 n_scored_docs: n_scored,
+                scored,
                 heads: head_sink.is_some(),
                 head_depth,
             };
@@ -3469,6 +3612,7 @@ impl FtsBuilder {
                 postings_len: &mut postings_len,
                 positions_sink: &mut positions_sink,
                 dict: DictSink::Streaming(&mut dict_streaming),
+                side_dict: side_columns[orig_col_idx].then_some(&mut side_dict),
                 head_sink: &mut head_sink,
             };
             // A build fed by lanes: the accumulator is empty (checked in
@@ -3482,7 +3626,7 @@ impl FtsBuilder {
                     &mut term_scratch,
                     &mut sink,
                 )?;
-            } else if !sorted_inputs.is_empty() {
+            } else if !sorted_inputs.is_empty() && !from_rows {
                 // The compaction merge: the accumulator is empty (checked in
                 // `finish_to`) and the inputs are merged term by term.
                 let merge_span = detail_span!(
@@ -3864,6 +4008,7 @@ impl FtsBuilder {
                     builder: dict_streaming,
                     path: dict_streaming_path,
                 },
+                side_dict,
                 n_columns,
                 n_docs,
                 n_terms_total_usize,
@@ -3932,6 +4077,8 @@ struct BlobAssemblyInputs {
     /// Whichever dictionary sink was used during the per-column emit loop
     /// (exactly one of the two variants).
     dict_sink: DictSinkFinish,
+    /// The side dictionary's terms, written after the term dictionary.
+    side_dict: SideDictBuilder,
     n_columns: u32,
     n_docs: u32,
     /// Pre-cast checked downstream against `u32::MAX`.
@@ -3966,6 +4113,62 @@ enum DictSinkFinish {
     },
 }
 
+/// Most bytes of terms a side dictionary holds, keys and their entries as the builder keeps
+/// them. A word-start query reads a blob's side dictionary whole, beside the term dictionary's
+/// index: past a megabyte that read costs about what the whole term dictionary of a file of a few
+/// hundred thousand log lines does (1.7 MB measured), so the side dictionary no longer pays, as on
+/// text whose words are mostly non-ASCII. Past it the builder drops what it held and writes none,
+/// so it never holds more than this while it builds, and a reader walks every term, as for a blob
+/// written before side dictionaries.
+pub(crate) const SIDE_DICTIONARY_MAX_BYTES: usize = 1 << 20;
+
+/// The side dictionary as it is built: its terms in RAM until they pass
+/// [`SIDE_DICTIONARY_MAX_BYTES`], then nothing.
+#[derive(Default)]
+struct SideDictBuilder {
+    terms: TermDictBuilder,
+    /// The bytes [`SIDE_DICTIONARY_MAX_BYTES`] counts.
+    bytes: usize,
+    /// Whether the terms passed the cap: then they are dropped and none is written.
+    dropped: bool,
+}
+
+impl SideDictBuilder {
+    fn insert(&mut self, key: &[u8], entry: DictEntry) {
+        if self.dropped {
+            return;
+        }
+        self.bytes = self
+            .bytes
+            .saturating_add(key.len() + size_of::<DictEntry>());
+        if self.bytes > SIDE_DICTIONARY_MAX_BYTES {
+            self.dropped = true;
+            self.terms = TermDictBuilder::new();
+            return;
+        }
+        self.terms.insert(key, entry);
+    }
+
+    /// The side dictionary's bytes, or `None` when its terms passed the cap.
+    fn finish(self) -> Option<Vec<u8>> {
+        (!self.dropped).then(|| self.terms.finish())
+    }
+}
+
+/// Which of the columns `tokenizers` registers (in registration order) the side dictionary
+/// covers: the `split_by_non_alpha` ones, the analyzer whose terms a word pattern reads.
+fn side_dictionary_columns(tokenizers: &[Arc<dyn Tokenizer>]) -> Vec<bool> {
+    tokenizers
+        .iter()
+        .map(|tokenizer| tokenizer.name() == SPLIT_BY_NON_ALPHA_TOKENIZER)
+        .collect()
+}
+
+/// A term dictionary this build wrote whose footer does not parse.
+fn dict_footer_error(message: String) -> BuildError {
+    BuildError::Io(Error::other(format!("term dictionary footer: {message}")))
+}
+
 /// Common tail of every finish path: close the posting body, finalise
 /// the term dictionary, build the doc-lengths directory + arrays, and
 /// write `[header | dict | postings | positions | doc map | dir |
@@ -3983,6 +4186,7 @@ fn assemble_and_write_blob<W: Write>(
         mut postings_len,
         positions_sink,
         dict_sink,
+        side_dict,
         n_columns,
         n_docs,
         n_terms_total_usize,
@@ -4083,6 +4287,31 @@ fn assemble_and_write_blob<W: Write>(
         finish_profile.dict_close += t.elapsed();
     }
 
+    // Where the term dictionary's key area starts within it, which the trailer records so a
+    // reader can fetch the dictionary's index without its blocks.
+    let dict_keys_at: u64 = match &dict_source {
+        DictSource::InRam(bytes) => BlockIndex::start(&bytes[..bytes.len() - format::CRC_BYTES])
+            .map_err(dict_footer_error)? as u64,
+        DictSource::Streamed { path, len, .. } => {
+            let mut file = File::open(path)?;
+            let body_len = len - format::CRC_BYTES as u64;
+            file.seek(SeekFrom::Start(body_len - TERM_BLOCKS_FOOTER_BYTES as u64))?;
+            let mut footer = [0u8; TERM_BLOCKS_FOOTER_BYTES];
+            file.read_exact(&mut footer)?;
+            BlockIndex::start(&footer).map_err(dict_footer_error)? as u64
+        }
+    };
+    // The side dictionary, with its CRC; nothing at all for one past its cap, which a reader
+    // takes for a blob without one.
+    let side_bytes = match side_dict.finish() {
+        Some(mut side_bytes) => {
+            let side_crc = crc32c(&side_bytes);
+            side_bytes.extend_from_slice(&side_crc.to_le_bytes());
+            side_bytes
+        }
+        None => Vec::new(),
+    };
+
     // Compute final-blob offsets now that both region lengths are known.
     let dl_emit_start = finish_profile.enabled.then(Instant::now);
     let dict_total_len: u64 = match &dict_source {
@@ -4092,7 +4321,10 @@ fn assemble_and_write_blob<W: Write>(
     let fts_version = blob_version();
     let header_size = format::fts::HEADER_SIZE as u64;
     let dict_offset: u64 = header_size;
-    let postings_offset: u64 = dict_offset + dict_total_len;
+    // The side dictionary follows the term dictionary, so the term dictionary's index, footer
+    // and CRC and the side dictionary are one contiguous range.
+    let side_offset: u64 = dict_offset + dict_total_len;
+    let postings_offset: u64 = side_offset + side_bytes.len() as u64;
     // The positions region sits between the postings and the
     // doc-lengths directory (keeping the lazy-open doc-lengths tail
     // fetch small); absent, the directory follows postings directly.
@@ -4204,6 +4436,7 @@ fn assemble_and_write_blob<W: Write>(
             w.write_all(&crc.to_le_bytes())?;
         }
     }
+    w.write_all(&side_bytes)?;
     let mut postings_reader =
         BufReader::with_capacity(PARTITION_BUF_SIZE, File::open(&postings_path)?);
     io::copy(&mut postings_reader, w)?;
@@ -4237,7 +4470,12 @@ fn assemble_and_write_blob<W: Write>(
         w.write_all(&map_crc.to_le_bytes())?;
     }
     // The trailer the reader steps back to, written whether or not there is a
-    // map: zero says there is none.
+    // map: zero says there is none. Ahead of it, where the side dictionary and
+    // the term dictionary's key area start.
+    if format::fts::has_side_dictionary(fts_version) {
+        w.write_all(&side_offset.to_le_bytes())?;
+        w.write_all(&(dict_offset + dict_keys_at).to_le_bytes())?;
+    }
     if doc_map_len_trailer > 0 {
         w.write_all(&doc_map_len.to_le_bytes())?;
     }
@@ -4759,6 +4997,9 @@ struct TermSink<'a, W> {
     postings_len: &'a mut u64,
     positions_sink: &'a mut PositionsSink,
     dict: DictSink<'a>,
+    /// The side dictionary, for a column it covers: each term a word-start
+    /// prefix cannot find goes there too, with the same value.
+    side_dict: Option<&'a mut SideDictBuilder>,
     head_sink: &'a mut Option<Box<dyn TermHeadSink>>,
 }
 
@@ -4822,6 +5063,9 @@ struct TermEncoding<'a> {
     avgdl: f32,
     params: bm25::Bm25Params,
     n_scored_docs: u32,
+    /// Whether postings are scored ([`ColumnState::scored`]); unscored ones
+    /// all score zero.
+    scored: bool,
     /// Whether a head is gathered for each term, and how deep.
     heads: bool,
     head_depth: usize,
@@ -4880,6 +5124,10 @@ fn encode_term(
     let idf_t = bm25::idf(n_scored_docs as u64, df);
     let score_all = |scratch: &mut TermScratch| {
         scratch.scores.clear();
+        if !enc.scored {
+            scratch.scores.resize(pairs.len(), 0.0);
+            return;
+        }
         scratch.scores.extend(pairs.iter().map(|&(doc, tf)| {
             bm25::score(
                 idf_t,
@@ -4890,16 +5138,22 @@ fn encode_term(
             )
         }));
     };
-    if enc.heads {
-        score_all(scratch);
-        term_head(
-            pairs,
-            &scratch.scores,
-            enc,
-            &mut scratch.head_heap,
-            &mut scratch.head_kept,
-            &mut scratch.head,
-        );
+    match (enc.heads, enc.scored) {
+        (true, true) => {
+            score_all(scratch);
+            term_head(
+                pairs,
+                &scratch.scores,
+                enc,
+                &mut scratch.head_heap,
+                &mut scratch.head_kept,
+                &mut scratch.head,
+            );
+        }
+        // Nothing ranks an unscored column: its terms reach the table's index with their
+        // document count only, which routes a filter to the files that hold them.
+        (true, false) => scratch.head.count_only(pairs.len() as u64, enc),
+        (false, _) => {}
     }
 
     // A df=1 posting inlines into the dictionary entry when the WHOLE
@@ -4955,7 +5209,7 @@ fn encode_term(
         EncodedTerm::Short
     } else {
         profile.encode_pfor += 1;
-        if !enc.heads {
+        if !(enc.heads && enc.scored) {
             score_all(scratch);
         }
         // Reuse `scratch.encoded_blocks` / `scratch.min_dl_per_block`
@@ -5185,6 +5439,7 @@ fn write_term<W: Write>(
     sink.key_buf.push(KEY_SEPARATOR);
     sink.key_buf.extend_from_slice(term.as_bytes());
 
+    let mut positions_at: Option<(u64, u32)> = None;
     let dict_entry = match encoded {
         EncodedTerm::Inline(value) => value,
         EncodedTerm::Short | EncodedTerm::Long => {
@@ -5195,6 +5450,9 @@ fn write_term<W: Write>(
                 if sink.col_positions {
                     body[HEADER_POSITIONS_OFFSET]
                         .copy_from_slice(&sink.positions_sink.len.to_le_bytes());
+                    let mut length = [0u8; 4];
+                    length.copy_from_slice(&body[HEADER_POSITIONS_LENGTH]);
+                    positions_at = Some((sink.positions_sink.len, u32::from_le_bytes(length)));
                 }
             }
             let block_write_start = (profile.enabled && long).then(Instant::now);
@@ -5231,6 +5489,7 @@ fn write_term<W: Write>(
                 avgdl: head.avgdl,
                 params: head.params,
                 buckets: &head.buckets,
+                positions: positions_at,
             },
         )?;
     }
@@ -5238,6 +5497,11 @@ fn write_term<W: Write>(
     match &mut sink.dict {
         DictSink::InRam(dict) => dict.insert(sink.key_buf, dict_entry),
         DictSink::Streaming(dict) => dict.insert_sorted(sink.key_buf, dict_entry)?,
+    }
+    if let Some(side) = sink.side_dict.as_mut()
+        && outside_word_prefixes(term)
+    {
+        side.insert(sink.key_buf, dict_entry);
     }
     if let Some(start) = dict_insert_start {
         profile.dict_insert += start.elapsed();
@@ -5521,6 +5785,59 @@ mod tests {
             lanes_blob(N_DOCS, 3, 7, &text_of, vec![0..N_DOCS; 1], 0),
             single_blob(0, N_DOCS, &text_of)
         );
+    }
+
+    /// Null documents added in bulk build the blob one call per document
+    /// builds: the lengths and the document count are all an empty
+    /// document changes, on either side of indexed documents.
+    #[test]
+    fn null_docs_in_bulk_build_what_one_at_a_time_builds() {
+        const TEXT_DOCS: u32 = 5;
+        const NULL_DOCS: u32 = 7;
+        let built = |bulk: bool| {
+            let mut b = two_column_builder();
+            for d in 0..TEXT_DOCS {
+                b.add_doc(0, d, &format!("alpha t{d}")).expect("add pos");
+            }
+            let first = TEXT_DOCS;
+            if bulk {
+                b.add_null_docs(0, first, NULL_DOCS).expect("bulk nulls");
+                b.add_null_docs(1, 0, first + NULL_DOCS)
+                    .expect("bulk nulls");
+            } else {
+                for d in first..first + NULL_DOCS {
+                    b.add_null_doc(0, d).expect("null");
+                }
+                for d in 0..first + NULL_DOCS {
+                    b.add_null_doc(1, d).expect("null");
+                }
+            }
+            b.add_doc(0, first + NULL_DOCS, "alpha last")
+                .expect("add after nulls");
+            b.add_doc(1, first + NULL_DOCS, "beta").expect("add flat");
+            b.finish().expect("finish")
+        };
+        assert_eq!(built(true), built(false));
+    }
+
+    /// Null documents that would not continue a column's ids are refused,
+    /// in a release build too: starting behind would drop documents
+    /// already indexed, and starting ahead would leave a gap.
+    #[test]
+    fn null_docs_that_do_not_continue_the_column_are_refused() {
+        const TEXT_DOCS: u32 = 3;
+        let mut b = two_column_builder();
+        for d in 0..TEXT_DOCS {
+            b.add_doc(0, d, &format!("alpha t{d}")).expect("add");
+        }
+        for first in [TEXT_DOCS - 1, TEXT_DOCS + 1] {
+            assert!(
+                b.add_null_docs(0, first, TEXT_DOCS).is_err(),
+                "null documents from {first} after {TEXT_DOCS} indexed"
+            );
+        }
+        b.add_null_docs(0, TEXT_DOCS, TEXT_DOCS)
+            .expect("null documents that continue the column");
     }
 
     /// A lane with no budget to ask that outgrows its threshold fails the
@@ -6889,6 +7206,7 @@ mod tests {
             avgdl,
             params,
             n_scored_docs: DOCS,
+            scored: true,
             heads: true,
             head_depth: MIN_DEPTH,
         };

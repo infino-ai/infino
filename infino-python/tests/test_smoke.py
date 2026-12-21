@@ -100,6 +100,27 @@ def test_fts_pattern_analyzer_splits_host_names():
         )
 
 
+def test_fts_split_by_non_alpha_analyzer_splits_log_words():
+    db = infino.connect("memory://")
+    tbl = db.create_table(
+        "logs",
+        _title_schema(),
+        infino.IndexSpec().fts("title", analyzer="split_by_non_alpha"),
+    )
+    tbl.append(_title_batch(["send_email failed", "POST /v1/email/send", "connection ok"]))
+    hits = tbl.bm25_search("title", "EMAIL", 10, projection=["title"])
+    assert sorted(hits.column("title").to_pylist()) == [
+        "POST /v1/email/send",
+        "send_email failed",
+    ]
+    with pytest.raises(ValueError, match="split_by_non_alpha"):
+        db.create_table(
+            "filtered",
+            _title_schema(),
+            infino.IndexSpec().fts("title", analyzer="split_by_non_alpha", stopwords="english"),
+        )
+
+
 def test_bm25_params_declared_and_overridden():
     # `k1` / `b` declared on the column, and the same pair reached by
     # overriding a default table at query time, must rank identically —

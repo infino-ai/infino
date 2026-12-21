@@ -142,7 +142,7 @@ use crate::{
     superfile::{SuperfileReader, ids::BLOCK_DOCS, reader::IdBlocks},
     supertable::{
         error::QueryError,
-        manifest::{ManifestSnapshot, SuperfileUri, hll::HllSketch},
+        manifest::{ManifestSnapshot, SectionWalkHold, SuperfileUri, hll::HllSketch},
         query::{
             column_cache::{ColumnKey, DecodedColumnCache, RowGroupKey},
             exec::common::{hit_output_schema, read_file_row_group, take_file_columns},
@@ -232,7 +232,12 @@ impl RowGroupFilter {
     /// when the `WHERE` doesn't map onto the file, and every row group is
     /// read.
     fn plan(&self, file: &CachedFile) -> Option<ParquetAccessPlan> {
-        let pruning = file_pruning(&self.predicate, &self.adapter, &self.table, &file.footer)?;
+        let pruning = file_pruning(
+            &self.predicate,
+            &self.adapter,
+            &self.table,
+            file.reader.schema(),
+        )?;
         let all = ParquetAccessPlan::new_all(file.row_counts.len());
         Some(statistics_pruned(
             all,
@@ -865,9 +870,8 @@ impl LiveFilters {
 /// What [`RowGroupGate`] holds for one file: its schema, read once, and for
 /// each filter the generation its pruning was built at and the pruning.
 struct FileGate {
-    /// The file's schema its statistics are read by ([`file_schema`]); `None`
-    /// when it doesn't parse, and nothing on the file is pruned.
-    schema: Option<SchemaRef>,
+    /// The file's schema its statistics are read by ([`file_schema`]).
+    schema: SchemaRef,
     /// Each filter's generation when its pruning was built, and the pruning:
     /// `None` for a filter that rules nothing out yet (a top-k's before its
     /// first `k` rows) or doesn't map onto the file.
@@ -905,13 +909,10 @@ impl RowGroupGate {
         let table: &SchemaRef = table;
         let file = &unit.file;
         let gate = built.entry(file.uri).or_insert_with(|| FileGate {
-            schema: file_schema(table, &file.footer),
+            schema: file_schema(table, file.reader.schema()),
             filters: live.filters.iter().map(|_| (None, None)).collect(),
         });
-        let Some(schema) = &gate.schema else {
-            // The file's schema didn't parse; nothing on it is pruned.
-            return false;
-        };
+        let schema = &gate.schema;
         live.filters
             .iter()
             .zip(gate.filters.iter_mut())
@@ -1273,11 +1274,16 @@ fn dictionary_columns(
         return HashMap::new();
     }
     let read: HashSet<SuperfileUri> = units.iter().map(|unit| unit.file.uri).collect();
+    let ids: Vec<FieldId> = fields.iter().flatten().copied().collect();
+    // A part's statistics groups at a time: a wide table's string groups
+    // over every part would not fit in memory at once.
+    let mut walk = SectionWalkHold::default();
     manifest
         .superfiles
         .iter()
         .filter(|entry| read.contains(&entry.uri))
         .map(|entry| {
+            walk.enter(entry, &ids);
             let rows = usize::try_from(entry.n_docs).unwrap_or(usize::MAX);
             let kept: Arc<[bool]> = fields
                 .iter()
@@ -1426,7 +1432,7 @@ fn selected_mask(selected: &RoaringBitmap, rows: &Range<u32>) -> BooleanArray {
 }
 
 /// `array` typed as `target`, the scan schema's type for its column.
-fn as_scan_type(array: &ArrayRef, target: &DataType) -> DfResult<ArrayRef> {
+pub(crate) fn as_scan_type(array: &ArrayRef, target: &DataType) -> DfResult<ArrayRef> {
     Ok(if array.data_type() == target {
         Arc::clone(array)
     } else {

@@ -7,32 +7,40 @@
 //! budget does not count that memory. So:
 //! - each counted cache entry holds a [`HeapReservation`], which gives its bytes back when it drops;
 //! - past the budget, and only while the rest of the process leaves the metadata less room than the
-//!   budget, the files read lazily or held whole in memory that no query holds leave the cache,
-//!   oldest first, until they fit what queries leave of the budget (never under a quarter of it),
-//!   keeping their downloaded blocks on disk; when held files fill it, tables' cached SQL sessions
-//!   go too. A file mapped whole from local disk is not counted, and this budget never drops it;
+//!   budget, the files no query holds leave the cache, oldest first, until they fit what queries
+//!   leave of the budget (never under a quarter of it). A file read lazily keeps its downloaded
+//!   blocks on disk, and a file mapped from local disk keeps its copy there, still charged, for
+//!   the next read to open with no read of storage. When held files fill the budget, tables'
+//!   cached SQL sessions go too;
 //! - doc-id maps a query can do without take at most half of it; when a new one would not fit, the
-//!   files keeping the least recently used ones that no query holds leave the cache to make room.
+//!   files keeping the least recently used ones that no query holds leave the cache to make room;
+//! - kept doc-id map pages have a total of their own, within what kept maps leave of the budget:
+//!   a page is refused when memory is short or that total is full, never for file metadata;
+//! - decoded statistics groups are not counted in it: a section keeps every group it decodes
+//!   until the process's memory passes the line short of memory starts at, and none past it. Past
+//!   it, copies of the runs read out of them are kept instead, within a quarter of the budget.
 
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use std::{
     any::Any,
     cmp::Reverse,
+    pin::pin,
     ptr,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak,
         atomic::{AtomicU64, Ordering},
-        mpsc::{SyncSender, sync_channel},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
     time::{Duration, Instant},
 };
 
+use tokio::sync::Notify;
 use tracing::debug;
 
 use crate::{
-    memory::{process_limit, recent_anon_rss_bytes},
+    memory::{hand_back_freed, process_limit, recent_anon_rss_bytes, recent_anon_rss_reading},
     runtime_metrics::rss::total_memory_bytes,
     superfile::SuperfileReader,
     supertable::{
@@ -45,6 +53,14 @@ use crate::{
 /// metadata. The rest is for the queries themselves.
 const HEAP_BUDGET_PERCENT: u64 = 25;
 
+/// Statistics runs kept past the group line take at most 1/[`RUN_CAP_DIVISOR`] of the budget
+/// ([`HeapBudget::keep_run`]).
+const RUN_CAP_DIVISOR: u64 = 4;
+
+/// A run is kept only when it is at most 1/[`RUN_MAX_DIVISOR`] of the runs' cap, so a few large
+/// runs cannot take it all.
+const RUN_MAX_DIVISOR: u64 = 10;
+
 /// When held files fill the budget, the unheld files kept are a quarter of it: the files small
 /// statements just used stay, rather than leave and reopen at every statement end.
 const UNHELD_FLOOR_DIVISOR: u64 = 4;
@@ -52,6 +68,15 @@ const UNHELD_FLOOR_DIVISOR: u64 = 4;
 /// Share of the budget doc-id maps a query can do without may take. Half, so maps can't starve SQL
 /// scans of their file metadata and SQL metadata can't starve ranked search of its maps.
 const MAP_SHARE_PERCENT: u64 = 50;
+
+/// Of the budget's part that file metadata always keeps (what the maps' share leaves), the fraction
+/// one statement's planning may fill with the files it opens and holds. Half, so the files its scan
+/// then opens as it reaches them, and the unheld ones a pass keeps, have the other half.
+const PLANNING_SHARE_DIVISOR: u64 = 2;
+
+/// During a statement, a pass walks again only once this share of the budget more is counted, so a
+/// scan opening thousands of files walks the caches once per share, not once per file.
+const MID_STATEMENT_STEP_DIVISOR: u64 = 16;
 
 /// How long after a walk for idle maps that found too little to free a refused keep of at least the
 /// same size skips the walk: a query over many large files asks once per file, and the maps queries
@@ -69,6 +94,14 @@ fn map_share(budget: u64) -> u64 {
 /// a burst of statements cannot pile up memory that is gone from the cache but not yet freed.
 const FREE_QUEUE_BATCHES: usize = 2;
 
+/// How long after it frees a batch the freeing thread calls `give_back` (see [`FreeQueue`]).
+/// Batches freed in that time share the call.
+const GIVE_BACK_AFTER: Duration = Duration::from_millis(100);
+
+/// The least time between two calls of `give_back`: each takes pages that running queries would use
+/// again, and on glibc holds up their allocations.
+const GIVE_BACK_EVERY: Duration = Duration::from_secs(1);
+
 /// The freeing thread's name, as a stack dump shows it.
 const FREE_THREAD_NAME: &str = "infino-cache-free";
 
@@ -78,12 +111,16 @@ const FREE_THREAD_NAME: &str = "infino-cache-free";
 struct FreeQueue {
     /// The thread's end of the queue, started on first use; `None` if the thread could not start.
     sender: OnceLock<Option<SyncSender<Box<dyn Any + Send>>>>,
+    /// Called after batches are freed. The process's own queue gives the memory back to the OS,
+    /// only while the process is short of it ([`give_back_if_short`]).
+    give_back: fn(),
 }
 
 impl FreeQueue {
-    const fn new() -> Self {
+    const fn new(give_back: fn()) -> Self {
         Self {
             sender: OnceLock::new(),
+            give_back,
         }
     }
 
@@ -95,10 +132,11 @@ impl FreeQueue {
             return;
         }
         let sender = self.sender.get_or_init(|| {
-            let (sender, batches) = sync_channel::<Box<dyn Any + Send>>(FREE_QUEUE_BATCHES);
+            let (sender, batches) = sync_channel(FREE_QUEUE_BATCHES);
+            let give_back = self.give_back;
             thread::Builder::new()
                 .name(FREE_THREAD_NAME.into())
-                .spawn(move || batches.iter().for_each(drop))
+                .spawn(move || free_batches(&batches, GIVE_BACK_AFTER, give_back))
                 .ok()
                 .map(|_| sender)
         });
@@ -110,11 +148,44 @@ impl FreeQueue {
 }
 
 /// The process's freeing thread.
-static FREE: FreeQueue = FreeQueue::new();
+static FREE: FreeQueue = FreeQueue::new(|| {
+    give_back_if_short(&PROCESS, || {
+        hand_back_freed();
+    })
+});
 
-/// Free `released` on the process's freeing thread (see [`FreeQueue::free`]).
-pub(crate) fn free_elsewhere<T: Any + Send>(released: Vec<T>) {
-    FREE.free(released);
+/// Free each batch as it comes, and call `give_back` `after` that, once for all the batches freed
+/// by then, and no sooner than [`GIVE_BACK_EVERY`] after the last call. Runs for as
+/// long as the queue has a sender, which for the process's own is until it exits.
+fn free_batches(batches: &Receiver<Box<dyn Any + Send>>, after: Duration, give_back: impl Fn()) {
+    let mut next = Instant::now();
+    while let Ok(batch) = batches.recv() {
+        drop(batch);
+        let due = next.max(Instant::now() + after);
+        // Past `due` no batch is taken, even one already waiting, or a steady stream of them would
+        // put the call off for good.
+        while let Some(left) = due.checked_duration_since(Instant::now())
+            && let Ok(batch) = batches.recv_timeout(left)
+        {
+            drop(batch);
+        }
+        give_back();
+        next = Instant::now() + GIVE_BACK_EVERY;
+    }
+}
+
+/// Call `give_back` if the process is short of memory.
+fn give_back_if_short(budget: &HeapBudget, give_back: impl FnOnce()) {
+    if budget.short_of_memory() {
+        give_back();
+    }
+}
+
+test_visible! {
+    /// Free `released` on the process's freeing thread (see [`FreeQueue::free`]).
+    fn free_elsewhere<T: Any + Send>(released: Vec<T>) {
+        FREE.free(released);
+    }
 }
 
 /// The process's budget. Each test builds its own, so tests never share a total.
@@ -147,16 +218,45 @@ fn unheld_target(share: u64, held: u64) -> u64 {
 /// Unheld files a pass may let go, longest idle first: (idle time, cache, file, bytes).
 type Oldest = Vec<(Reverse<u64>, usize, SuperfileUri, u64)>;
 
-/// The unheld files in `caches` for which `bytes_of` counts something, longest idle first. Each
-/// cache stamps accesses on its own clock, started when it was, so files are ranked by how long
-/// each has been idle, not by their stamps.
-fn oldest_unheld(caches: &[Arc<DiskCacheStore>], bytes_of: impl Fn(&CachedEntry) -> u64) -> Oldest {
+/// Which unheld files a pass may let go.
+#[derive(Clone, Copy)]
+enum Releasable {
+    /// Files read lazily: with memory to spare, a mapped copy keeps its reader.
+    Lazy,
+    /// Files read lazily and copies mapped from local disk: short of memory.
+    LazyOrMapped,
+}
+
+impl Releasable {
+    fn allows(self, cache: &DiskCacheStore, uri: &SuperfileUri, entry: &CachedEntry) -> bool {
+        match self {
+            Self::Lazy => cache.reclaimable_lazy_entry(uri, entry),
+            Self::LazyOrMapped => cache.reclaimable_entry(uri, entry),
+        }
+    }
+
+    fn release(self, cache: &DiskCacheStore, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
+        match self {
+            Self::Lazy => cache.release_lazy_entry(uri),
+            Self::LazyOrMapped => cache.release_entry(uri),
+        }
+    }
+}
+
+/// The unheld files in `caches` that `releasable` allows and for which `bytes_of` counts
+/// something, longest idle first. Each cache stamps accesses on its own clock, started when it
+/// was, so files are ranked by how long each has been idle, not by their stamps.
+fn oldest_unheld(
+    caches: &[Arc<DiskCacheStore>],
+    releasable: Releasable,
+    bytes_of: impl Fn(&CachedEntry) -> u64,
+) -> Oldest {
     let mut oldest = Vec::new();
     for (at, cache) in caches.iter().enumerate() {
         let now_us = cache.now_us();
         for entry in cache.cached.iter() {
             let bytes = bytes_of(entry.value());
-            if bytes > 0 && cache.reclaimable_lazy_entry(entry.key(), entry.value()) {
+            if bytes > 0 && releasable.allows(cache, entry.key(), entry.value()) {
                 let last = entry.value().last_access_us.load(Ordering::Acquire);
                 oldest.push((
                     Reverse(now_us.saturating_sub(last)),
@@ -176,6 +276,7 @@ fn oldest_unheld(caches: &[Arc<DiskCacheStore>], bytes_of: impl Fn(&CachedEntry)
 fn release_oldest(
     caches: &[Arc<DiskCacheStore>],
     oldest: Oldest,
+    releasable: Releasable,
     mut more: impl FnMut(u64) -> bool,
 ) -> (Vec<Arc<SuperfileReader>>, u64) {
     let mut freed = 0;
@@ -184,7 +285,7 @@ fn release_oldest(
         if !more(freed) {
             break;
         }
-        if let Some(reader) = caches[at].release_lazy_entry(&uri) {
+        if let Some(reader) = releasable.release(&caches[at], &uri) {
             released.push(reader);
             freed += bytes;
         }
@@ -213,8 +314,8 @@ pub(crate) trait CachedSessions: Send + Sync {
 pub(crate) struct HeapReservation {
     budget: &'static HeapBudget,
     bytes: AtomicU64,
-    /// Whether it pays for a doc-id map, and so is also counted in the budget's maps total.
-    map: bool,
+    /// The maps or pages total this reservation also counts in: a doc-id map's or a page's.
+    total: Option<&'static AtomicU64>,
 }
 
 impl HeapReservation {
@@ -228,9 +329,13 @@ impl HeapReservation {
         ptr::eq(self.budget, budget)
     }
 
-    /// Count `more` bytes in this reservation, kept until it drops. A doc-id map's is never grown.
+    /// Count `more` bytes in this reservation, kept until it drops. A doc-id map's or a page's is
+    /// never grown.
     pub(crate) fn add(&self, more: u64) {
-        debug_assert!(!self.map, "a doc-id map's reservation is sized once");
+        debug_assert!(
+            self.total.is_none(),
+            "a map's or page's reservation is sized once"
+        );
         self.budget.charged.fetch_add(more, Ordering::AcqRel);
         self.bytes.fetch_add(more, Ordering::AcqRel);
     }
@@ -245,14 +350,31 @@ impl Drop for HeapReservation {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |charged| {
                 Some(charged.saturating_sub(self.bytes.load(Ordering::Acquire)))
             });
-        if self.map {
-            let _ = self
-                .budget
-                .maps
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |maps| {
-                    Some(maps.saturating_sub(self.bytes.load(Ordering::Acquire)))
-                });
+        if let Some(total) = self.total {
+            let _ = total.fetch_update(Ordering::AcqRel, Ordering::Acquire, |total| {
+                Some(total.saturating_sub(self.bytes.load(Ordering::Acquire)))
+            });
         }
+    }
+}
+
+/// Room a streamed prune's run holds statistics groups in ([`HeapBudget::read_room`]), given back
+/// when it drops.
+pub(crate) struct ReadRoom {
+    budget: &'static HeapBudget,
+    bytes: u64,
+}
+
+impl Drop for ReadRoom {
+    fn drop(&mut self) {
+        let mut held = self
+            .budget
+            .read_rooms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *held = held.saturating_sub(self.bytes);
+        drop(held);
+        self.budget.read_room_freed.notify_waiters();
     }
 }
 
@@ -264,6 +386,8 @@ pub(crate) struct HeapBudget {
     /// The part of `charged` that is full-text doc-id maps. Counted apart because SQL metadata may
     /// sit above the budget while memory is to spare, so the shared total can't bound map keeps.
     maps: AtomicU64,
+    /// The part of `charged` that is kept doc-id map pages, counted apart for the same reason.
+    pages: AtomicU64,
     /// The caches whose files this budget may drop; dead ones are pruned when the list is touched.
     caches: Mutex<Vec<Weak<DiskCacheStore>>>,
     /// The tables whose cached sessions hold files between statements; pruned like `caches`.
@@ -271,15 +395,70 @@ pub(crate) struct HeapBudget {
     /// Held by the running pass: one at a time, so two statements ending together do not both drop
     /// files for the same excess.
     pass: Mutex<()>,
+    /// The file-metadata count at which the next pass during a statement may walk; reset at each
+    /// statement end.
+    next_walk: AtomicU64,
     /// When a walk for idle maps last found too little to free, and how much it needed; see
     /// [`FUTILE_MAP_WALK_BACKOFF`].
     futile_map_walk: Mutex<Option<(Instant, u64)>>,
+    /// The statistics group and run bytes kept since the last memory reading, which it does not
+    /// show (see [`Self::keeps_group`]).
+    kept_since_reading: Mutex<KeptSinceReading>,
+    /// The statistics runs' bytes kept past the group line ([`Self::keep_run`]).
+    runs: AtomicU64,
+    /// Bytes of statistics groups the streamed prunes' runs hold now ([`ReadRoom`]).
+    read_rooms: Mutex<u64>,
+    /// Woken when a run's room is given back.
+    read_room_freed: Notify,
     /// A test's own budget, in place of the process's.
     #[cfg(test)]
     fixed: Option<Option<u64>>,
     /// A test's own answer to whether the process is short of memory.
     #[cfg(test)]
     short: AtomicBool,
+    /// A test's own answer to whether the process is past the group line.
+    #[cfg(test)]
+    past_line: AtomicBool,
+    /// A test's own answer to whether the process is past the group line plus the runs' cap, so
+    /// no run is kept either.
+    #[cfg(test)]
+    past_run_line: AtomicBool,
+    /// A test's own memory limit, anonymous resident bytes and when they were read, in place of
+    /// the process's, through the production line math ([`Self::set_memory_reading`]).
+    #[cfg(test)]
+    memory_reading: Mutex<Option<(u64, Instant, u64)>>,
+    /// A test's decoded statistics group bytes alive now, kept or not, and their peak.
+    #[cfg(test)]
+    decoded: Mutex<(u64, u64)>,
+}
+
+/// A statistics run's bytes counted in its budget's runs total until this drops (see
+/// [`HeapBudget::keep_run`]).
+#[derive(Debug)]
+pub(crate) struct RunCharge {
+    budget: &'static HeapBudget,
+    bytes: u64,
+}
+
+impl Drop for RunCharge {
+    fn drop(&mut self) {
+        // Saturating: each charge gives back once, but a miscount must not wrap.
+        let _ = self
+            .budget
+            .runs
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |runs| {
+                Some(runs.saturating_sub(self.bytes))
+            });
+    }
+}
+
+/// Statistics group bytes kept since a memory reading (see [`HeapBudget::keeps_group`]).
+#[derive(Debug)]
+struct KeptSinceReading {
+    /// When the reading they are counted from was taken.
+    reading: Option<Instant>,
+    /// The bytes kept since.
+    bytes: u64,
 }
 
 impl HeapBudget {
@@ -287,14 +466,31 @@ impl HeapBudget {
         Self {
             charged: AtomicU64::new(0),
             maps: AtomicU64::new(0),
+            pages: AtomicU64::new(0),
             caches: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
             pass: Mutex::new(()),
+            next_walk: AtomicU64::new(0),
             futile_map_walk: Mutex::new(None),
+            kept_since_reading: Mutex::new(KeptSinceReading {
+                reading: None,
+                bytes: 0,
+            }),
+            runs: AtomicU64::new(0),
+            read_rooms: Mutex::new(0),
+            read_room_freed: Notify::const_new(),
             #[cfg(test)]
             fixed: None,
             #[cfg(test)]
             short: AtomicBool::new(true),
+            #[cfg(test)]
+            past_line: AtomicBool::new(false),
+            #[cfg(test)]
+            past_run_line: AtomicBool::new(false),
+            #[cfg(test)]
+            memory_reading: Mutex::new(None),
+            #[cfg(test)]
+            decoded: Mutex::new((0, 0)),
         }
     }
 
@@ -326,6 +522,240 @@ impl HeapBudget {
         self.short.store(short, Ordering::Release);
     }
 
+    /// Make this test budget see the process as past the group line, or not: it is not until set.
+    #[cfg(test)]
+    pub(crate) fn set_past_group_line(&self, past: bool) {
+        self.past_line.store(past, Ordering::Release);
+    }
+
+    /// Make this test budget see the process as past the group line and the runs' cap above it,
+    /// so neither a group nor a run is kept, or not: it is not until set.
+    #[cfg(test)]
+    pub(crate) fn set_past_run_line(&self, past: bool) {
+        self.past_line.store(past, Ordering::Release);
+        self.past_run_line.store(past, Ordering::Release);
+    }
+
+    /// Make this test budget read its memory as a `limit` and `anon` resident bytes, through the
+    /// production line math, as one reading that stays until the next call: what is kept after
+    /// it counts on top, as between two of the process's readings.
+    #[cfg(test)]
+    pub(crate) fn set_memory_reading(&self, limit: u64, anon: u64) {
+        *self
+            .memory_reading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((limit, Instant::now(), anon));
+    }
+
+    /// Count `bytes` of a statistics group just decoded, until [`Self::uncount_decoded`].
+    #[cfg(test)]
+    pub(crate) fn count_decoded(&self, bytes: u64) {
+        let mut decoded = self.decoded.lock().unwrap_or_else(PoisonError::into_inner);
+        decoded.0 += bytes;
+        decoded.1 = decoded.1.max(decoded.0);
+    }
+
+    /// Stop counting `bytes` of a decoded statistics group that dropped.
+    #[cfg(test)]
+    pub(crate) fn uncount_decoded(&self, bytes: u64) {
+        let mut decoded = self.decoded.lock().unwrap_or_else(PoisonError::into_inner);
+        decoded.0 = decoded.0.saturating_sub(bytes);
+    }
+
+    /// The most decoded statistics group bytes alive at once since the last reset.
+    #[cfg(test)]
+    pub(crate) fn peak_decoded_bytes(&self) -> u64 {
+        self.decoded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+    }
+
+    /// Start the peak again from the bytes alive now.
+    #[cfg(test)]
+    pub(crate) fn reset_peak_decoded_bytes(&self) {
+        let mut decoded = self.decoded.lock().unwrap_or_else(PoisonError::into_inner);
+        decoded.1 = decoded.0;
+    }
+
+    /// Whether the process is past the group line: its anonymous resident memory, with the
+    /// statistics groups kept since it was read, above the line [`Self::short_of_memory`] draws,
+    /// the limit less the budget. Never with no budget, limit or reading.
+    pub(crate) fn past_group_line(&self) -> bool {
+        !self.under_group_line(0)
+    }
+
+    /// Whether a statistics group of `bytes` just decoded is kept: while the process is not past
+    /// the group line ([`Self::past_group_line`]). A kept group counts on top of the memory
+    /// reading until a new one is taken, which shows it: so between two readings, keeps stop at
+    /// the line rather than running on unseen.
+    pub(crate) fn keeps_group(&self, bytes: u64) -> bool {
+        self.under_group_line(bytes)
+    }
+
+    /// Count `bytes` of a statistics run copied out of a group not kept, past the group line,
+    /// until the returned charge drops: `None`, and the run is not kept, unless
+    ///  - it is at most 1/[`RUN_MAX_DIVISOR`] of the runs' cap, 1/[`RUN_CAP_DIVISOR`] of the
+    ///    budget;
+    ///  - the runs kept stay within the cap with it;
+    ///  - the process, with what was kept since the memory reading, stays within the group line
+    ///    plus the cap: if other memory grows, runs stop being kept.
+    ///
+    /// So kept runs never take the process past the line by more than the cap.
+    pub(crate) fn keep_run(&'static self, bytes: u64) -> Option<RunCharge> {
+        let cap = self.budget()? / RUN_CAP_DIVISOR;
+        if bytes > cap / RUN_MAX_DIVISOR
+            || self.runs.load(Ordering::Acquire).saturating_add(bytes) > cap
+            || !self.under_line_by(bytes, cap, true)
+        {
+            return None;
+        }
+        self.runs
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |runs| {
+                runs.checked_add(bytes).filter(|&total| total <= cap)
+            })
+            .ok()?;
+        Some(RunCharge {
+            budget: self,
+            bytes,
+        })
+    }
+
+    /// Whether [`Self::keep_run`] would keep `bytes` now. Counts nothing.
+    pub(crate) fn may_keep_run(&self, bytes: u64) -> bool {
+        let Some(cap) = self.budget().map(|budget| budget / RUN_CAP_DIVISOR) else {
+            return false;
+        };
+        bytes <= cap / RUN_MAX_DIVISOR
+            && self.runs.load(Ordering::Acquire).saturating_add(bytes) <= cap
+            && self.under_line_by(bytes, cap, false)
+    }
+
+    /// The statistics runs' bytes kept now.
+    pub(crate) fn run_bytes(&self) -> u64 {
+        self.runs.load(Ordering::Acquire)
+    }
+
+    /// Whether the process stays at or under the group line with `bytes` more, counting what was
+    /// kept since the memory reading; if so, they are counted as kept.
+    fn under_group_line(&self, bytes: u64) -> bool {
+        self.under_line_by(bytes, 0, true)
+    }
+
+    /// Whether the process stays at or under the group line plus `over` with `bytes` more,
+    /// counting what was kept since the memory reading; if so and `count`, they are counted as
+    /// kept. Always, with no budget, limit or reading.
+    fn under_line_by(&self, bytes: u64, over: u64, count: bool) -> bool {
+        // A test budget with no reading of its own: past either line only as the test set.
+        #[cfg(test)]
+        if self.fixed.is_some()
+            && self
+                .memory_reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        {
+            let past = if over > 0 {
+                &self.past_run_line
+            } else {
+                &self.past_line
+            };
+            return !past.load(Ordering::Acquire);
+        }
+        let Some(budget) = self.budget() else {
+            return true;
+        };
+        let Some((limit, reading, anon)) = self.line_reading() else {
+            return true;
+        };
+        let line = limit.saturating_sub(budget).saturating_add(over);
+        let mut kept = self
+            .kept_since_reading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Only a later reading shows what was kept: one taken before the
+        // stored one shows less.
+        if kept.reading.is_none_or(|at| reading > at) {
+            *kept = KeptSinceReading {
+                reading: Some(reading),
+                bytes: 0,
+            };
+        }
+        if anon.saturating_add(kept.bytes).saturating_add(bytes) > line {
+            return false;
+        }
+        if count {
+            kept.bytes += bytes;
+        }
+        true
+    }
+
+    /// What the streamed prunes' runs may hold of statistics groups at once across the process:
+    /// the memory above the group line, the budget, never none. `None` when no limit or reading
+    /// is known.
+    fn read_share(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.fixed.is_some()
+            && self
+                .memory_reading
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        {
+            return None;
+        }
+        self.line_reading()?;
+        Some(self.budget()?.max(1))
+    }
+
+    /// Wait for room to hold `bytes` of statistics groups for a streamed prune's run, until the
+    /// returned room drops: runs across the process hold no more than [`Self::read_share`] at
+    /// once, so many cores' runs cannot carry the process past the group line together. A run
+    /// larger than the share takes all of it. No limit known, no wait. A caller must not wait for
+    /// room while it holds some, or it waits on itself: nothing a run awaits takes room.
+    pub(crate) async fn read_room(&'static self, bytes: u64) -> ReadRoom {
+        loop {
+            let freed = self.read_room_freed.notified();
+            let mut freed = pin!(freed);
+            freed.as_mut().enable();
+            {
+                let Some(share) = self.read_share() else {
+                    return ReadRoom {
+                        budget: self,
+                        bytes: 0,
+                    };
+                };
+                let bytes = bytes.min(share);
+                let mut held = self
+                    .read_rooms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *held == 0 || *held + bytes <= share {
+                    *held += bytes;
+                    return ReadRoom {
+                        budget: self,
+                        bytes,
+                    };
+                }
+            }
+            freed.await;
+        }
+    }
+
+    /// The memory limit, and the process's anonymous resident bytes with when they were read.
+    fn line_reading(&self) -> Option<(u64, Instant, u64)> {
+        #[cfg(test)]
+        if let Some(reading) = *self
+            .memory_reading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return Some(reading);
+        }
+        let (reading, anon) = recent_anon_rss_reading()?;
+        Some((memory_limit()?, reading, anon))
+    }
+
     /// Whether the process is short of memory for cached metadata: anonymous resident memory
     /// ([`recent_anon_rss_bytes`]) above the limit minus the budget. With room to spare, what is
     /// decoded stays.
@@ -348,23 +778,26 @@ impl HeapBudget {
     }
 
     /// Reserve `bytes` a reader keeps only to save a later read, such as a doc-id map page. `None`
-    /// if the process is short of memory or the budget has no room; it never drops anything to
-    /// make room. The bytes count with file metadata, not in the maps' share, so the over-budget
-    /// pass frees them with their file.
+    /// if the process is short of memory or kept pages would pass what kept maps leave of the
+    /// budget; it never drops anything to make room. The bytes count with file metadata, not in
+    /// the maps' share, so the over-budget pass frees them with their file.
     pub(crate) fn try_reserve_page(&'static self, bytes: u64) -> Option<HeapReservation> {
         if self.short_of_memory() {
             return None;
         }
-        let budget = self.budget().unwrap_or(u64::MAX);
-        self.charged
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |charged| {
-                charged.checked_add(bytes).filter(|&total| total <= budget)
+        let room = self
+            .budget()
+            .map_or(u64::MAX, |budget| self.sql_share(budget));
+        self.pages
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pages| {
+                pages.checked_add(bytes).filter(|&total| total <= room)
             })
             .ok()?;
+        self.charged.fetch_add(bytes, Ordering::AcqRel);
         Some(HeapReservation {
             budget: self,
             bytes: AtomicU64::new(bytes),
-            map: false,
+            total: Some(&self.pages),
         })
     }
 
@@ -375,7 +808,7 @@ impl HeapBudget {
         HeapReservation {
             budget: self,
             bytes: AtomicU64::new(bytes),
-            map: false,
+            total: None,
         }
     }
 
@@ -414,7 +847,7 @@ impl HeapBudget {
         Some(HeapReservation {
             budget: self,
             bytes: AtomicU64::new(bytes),
-            map: true,
+            total: Some(&self.maps),
         })
     }
 
@@ -426,7 +859,7 @@ impl HeapBudget {
         HeapReservation {
             budget: self,
             bytes: AtomicU64::new(bytes),
-            map: true,
+            total: Some(&self.maps),
         }
     }
 
@@ -437,15 +870,50 @@ impl HeapBudget {
     /// leave too. Does nothing under the share, with no budget, while the process has room to
     /// spare, or while another pass runs: then the cache keeps what it holds, as before.
     pub(crate) fn release_over_budget(&self) {
+        self.next_walk.store(0, Ordering::Release);
+        self.walk(true);
+    }
+
+    /// [`Self::release_over_budget`] for a scan that just opened a file while its earlier files
+    /// leave use as their streams end, or a download that just landed and counted its file. It
+    /// walks only once [`MID_STATEMENT_STEP_DIVISOR`] of the budget more is counted since the last
+    /// walk.
+    pub(crate) fn release_over_budget_if_due(&self) {
         let Some(budget) = self.budget() else { return };
+        if self.sql_bytes() < self.next_walk.load(Ordering::Acquire) {
+            return;
+        }
+        if self.walk(false) {
+            let next = self.sql_bytes() + budget / MID_STATEMENT_STEP_DIVISOR;
+            self.next_walk.store(next, Ordering::Release);
+        }
+    }
+
+    /// The bytes of file metadata one statement's planning may hold before its scan opens the rest
+    /// of its files as it reaches them: 1/[`PLANNING_SHARE_DIVISOR`] of what the maps' share
+    /// leaves. `None` with no budget.
+    pub(crate) fn planning_share(&self) -> Option<u64> {
+        self.budget()
+            .map(|budget| (budget - map_share(budget)) / PLANNING_SHARE_DIVISOR)
+    }
+
+    /// One pass of [`Self::release_over_budget`]. Returns whether it walked the caches. With
+    /// `drop_sessions` off, held files filling the share leave the tables' cached sessions alone: a
+    /// pass during a statement repeats, and would drop them again each time.
+    fn walk(&self, drop_sessions: bool) -> bool {
+        let Some(budget) = self.budget() else {
+            return false;
+        };
         let charged = self.charged.load(Ordering::Acquire);
         if self.sql_bytes() <= self.sql_share(budget) || !self.short_of_memory() {
-            return;
+            return false;
         }
         // One pass at a time. A statement that ends while one runs leaves its files to the next
         // statement end, so with no later statement they stay until the idle sweep.
-        let Some(_pass) = self.try_pass() else { return };
-        let released = self.drop_unheld_over_target(budget);
+        let Some(_pass) = self.try_pass() else {
+            return false;
+        };
+        let released = self.drop_unheld_over_target(budget, drop_sessions);
         free_elsewhere(released);
         debug!(
             target: "infino::cache",
@@ -454,6 +922,7 @@ impl HeapBudget {
             after = self.charged.load(Ordering::Acquire),
             "decoded metadata over budget: dropped the oldest unheld files"
         );
+        true
     }
 
     /// Let go of the files keeping the least recently used doc-id maps that no query holds, until
@@ -480,7 +949,7 @@ impl HeapBudget {
         }
         let caches = self.live_caches();
         let idle_maps = || {
-            let oldest = oldest_unheld(&caches, |entry| {
+            let oldest = oldest_unheld(&caches, Releasable::Lazy, |entry| {
                 entry.reader.fts().map_or(0, |fts| fts.kept_map_bytes(self))
             });
             let unheld: u64 = oldest.iter().map(|&(_, _, _, bytes)| bytes).sum();
@@ -500,7 +969,8 @@ impl HeapBudget {
             return;
         }
         let Some(_pass) = self.try_pass() else { return };
-        let (released, freed) = release_oldest(&caches, oldest, |freed| freed < need);
+        let (released, freed) =
+            release_oldest(&caches, oldest, Releasable::Lazy, |freed| freed < need);
         drop(released);
         debug!(
             target: "infino::cache",
@@ -527,21 +997,27 @@ impl HeapBudget {
     }
 
     /// One pass of [`Self::release_over_budget`]: the readers it let go, for the caller to free.
-    fn drop_unheld_over_target(&self, budget: u64) -> Vec<Arc<SuperfileReader>> {
+    fn drop_unheld_over_target(
+        &self,
+        budget: u64,
+        drop_sessions: bool,
+    ) -> Vec<Arc<SuperfileReader>> {
         let caches = self.live_caches();
         // File metadata's share: kept doc-id maps can't be dropped here, so they are not aimed at.
         let share = self.sql_share(budget);
         let mut scan = self.scan(&caches);
         // Held files fill the share: drop the tables' cached sessions, rebuilt on their next
         // statement, and look again.
-        if scan.held > share {
+        if drop_sessions && scan.held > share {
             drop(scan);
             self.drop_cached_sessions();
             scan = self.scan(&caches);
         }
         let target = unheld_target(share, scan.held);
         let (mut released, _) =
-            release_oldest(&caches, scan.oldest, |freed| scan.unheld - freed > target);
+            release_oldest(&caches, scan.oldest, Releasable::LazyOrMapped, |freed| {
+                scan.unheld - freed > target
+            });
         // The lazy files past the cap would otherwise go at the next query's first open, which
         // would pay for freeing them.
         for cache in &caches {
@@ -552,7 +1028,7 @@ impl HeapBudget {
 
     /// The unheld files counted here, oldest first, with the bytes held and unheld.
     fn scan(&self, caches: &[Arc<DiskCacheStore>]) -> Scan {
-        let oldest = oldest_unheld(caches, |entry| {
+        let oldest = oldest_unheld(caches, Releasable::LazyOrMapped, |entry| {
             let metadata = entry
                 .heap
                 .get()
@@ -641,8 +1117,7 @@ impl DiskCacheStore {
 
     /// Count `bytes` more of what `reader` keeps decoded against the budget, until `uri`'s file
     /// leaves the cache. Counted only while the cache still holds that reader for `uri`, so an
-    /// evicted file's reader never counts against its replacement. A file mapped whole from local
-    /// disk is not counted: this budget never drops it.
+    /// evicted file's reader never counts against its replacement.
     pub(crate) fn charge_heap(
         &self,
         uri: &SuperfileUri,
@@ -652,7 +1127,7 @@ impl DiskCacheStore {
         let Some(entry) = self.cached.get(uri).map(|entry| Arc::clone(entry.value())) else {
             return;
         };
-        if entry.mmap().is_some() || !Arc::ptr_eq(&entry.reader, reader) {
+        if !Arc::ptr_eq(&entry.reader, reader) {
             return;
         }
         entry
@@ -660,16 +1135,28 @@ impl DiskCacheStore {
             .get_or_init(|| self.heap_budget().reserve(0))
             .add(bytes);
     }
+
+    /// Count `reader`'s footer as it stands now, with or without its page index, if it grew since
+    /// its last count: a scan that loads the page index after counts what that adds.
+    pub(crate) fn count_footer(&self, uri: &SuperfileUri, reader: &Arc<SuperfileReader>) {
+        let indexed = reader.loaded_parquet_metadata_with_page_index().is_some();
+        let grown = reader.footer_charge(reader.footer_heap_bytes(), indexed);
+        if grown > 0 {
+            self.charge_heap(uri, reader, grown);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        mem,
+        any::Any,
+        cell::RefCell,
+        fs, mem,
         sync::{
             Arc, Barrier, Mutex, Weak,
-            atomic::{AtomicU64, Ordering},
-            mpsc::{Receiver, Sender, channel},
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+            mpsc::{Receiver, Sender, channel, sync_channel},
         },
         thread,
         time::{Duration, Instant},
@@ -689,14 +1176,24 @@ mod tests {
             reader_cache::disk::{
                 DiskCacheStore, EntryAccounting, Residency,
                 heap::{
-                    CachedSessions, FREE_THREAD_NAME, FUTILE_MAP_WALK_BACKOFF, FreeQueue,
-                    HeapBudget, HeapReservation, UNHELD_FLOOR_DIVISOR, leaves_too_little_room,
+                    CachedSessions, FREE_QUEUE_BATCHES, FREE_THREAD_NAME, FUTILE_MAP_WALK_BACKOFF,
+                    FreeQueue, HeapBudget, HeapReservation, RunCharge, UNHELD_FLOOR_DIVISOR,
+                    free_batches, give_back_if_short, leaves_too_little_room,
                 },
+                sources,
                 test_support::*,
             },
         },
     };
 
+    /// The memory limit of the read-room test.
+    const READ_ROOM_LIMIT: u64 = 1 << 30;
+    /// Runs of its size that fit in the read share together.
+    const READ_ROOM_RUNS_AT_ONCE: u64 = 2;
+    /// Runs it starts at once.
+    const READ_ROOM_RUNS: usize = 8;
+    /// How long each run reads, so they overlap.
+    const READ_ROOM_READ: Duration = Duration::from_millis(20);
     /// Bytes each test entry counts against the budget.
     const ENTRY_BYTES: u64 = 100;
     /// Map keeps issued at once in the burst test.
@@ -845,6 +1342,45 @@ mod tests {
         (dir, store, superfile, map)
     }
 
+    /// Streamed prunes' runs hold no more statistics groups at once than the read share, however
+    /// many start together, and a run larger than the share runs alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prune_runs_hold_no_more_than_the_read_share_at_once() {
+        let budget = HeapBudget::with_budget(Some(READ_ROOM_LIMIT / 4));
+        budget.set_memory_reading(READ_ROOM_LIMIT, 0);
+        let share = budget.read_share().expect("a limit");
+        let run = share / READ_ROOM_RUNS_AT_ONCE;
+        let held = Arc::new(AtomicU64::new(0));
+        let peak = Arc::new(AtomicU64::new(0));
+        let reads: Vec<_> = (0..READ_ROOM_RUNS)
+            .map(|at| {
+                let (held, peak) = (Arc::clone(&held), Arc::clone(&peak));
+                // The last run is larger than the share.
+                let bytes = if at + 1 == READ_ROOM_RUNS {
+                    share * 2
+                } else {
+                    run
+                };
+                tokio::spawn(async move {
+                    let room = budget.read_room(bytes).await;
+                    let now = held.fetch_add(bytes, Ordering::AcqRel) + bytes;
+                    peak.fetch_max(now, Ordering::AcqRel);
+                    sleep(READ_ROOM_READ).await;
+                    held.fetch_sub(bytes, Ordering::AcqRel);
+                    drop(room);
+                })
+            })
+            .collect();
+        for read in reads {
+            read.await.expect("run");
+        }
+        assert_eq!(
+            peak.load(Ordering::Acquire),
+            share * 2,
+            "runs of the share's size fit together, and the large one alone"
+        );
+    }
+
     #[tokio::test]
     async fn a_map_that_does_not_fit_lets_go_of_the_least_recently_used() {
         // Setup: two files no query holds keep a map each, filling the maps' share; the first was
@@ -868,6 +1404,41 @@ mod tests {
         assert!(store.is_cached(&recent), "the more recent one stayed");
         assert_eq!(budget.charged(), 2 * map, "the idle map's bytes came back");
         drop(kept);
+    }
+
+    #[tokio::test]
+    async fn a_map_that_does_not_fit_leaves_a_mapped_copy_alone_with_memory_to_spare() {
+        // Setup: a file mapped from local disk, no query holding it, keeps a map filling the
+        // maps' share; memory to spare.
+        //  - A second map does not fit and is refused.
+        //  - The mapped file keeps its reader.
+        // This test pins that only memory pressure lets a mapped copy go, so warm files are not
+        // reopened to make room for maps.
+        let (_dir, store, superfile, map) = store_with_room_for(1).await;
+        let budget = store.heap_budget();
+        let reader = reader_keeping_a_map(&superfile, budget).await;
+        assert_eq!(budget.charged(), map, "its map kept and charged");
+        let uri = SuperfileUri::new_v4();
+        let path = store.cache_path(&uri);
+        fs::write(&path, superfile.as_ref()).expect("its local copy");
+        let (mmap, _) = sources::mmap_readonly_with_handle(&path).expect("map the copy");
+        let residency = Residency::Mapped {
+            mmap,
+            vector_source: None,
+        };
+        let size = Arc::new(AtomicU64::new(0));
+        cache_entry(
+            &store,
+            uri,
+            Arc::new(reader),
+            residency,
+            size,
+            EntryAccounting::Eager,
+            1,
+        );
+
+        assert!(budget.try_reserve_map(map).is_none(), "no room is made");
+        assert!(store.is_cached(&uri), "the mapped file stays");
     }
 
     #[tokio::test]
@@ -1260,7 +1831,7 @@ mod tests {
         //  - the drop then runs on the freeing thread.
         // This test pins that no query waits for freeing what the cache let go. Its own queue, so
         // other tests' batches cannot fill it and make the caller free this one.
-        static QUEUE: FreeQueue = FreeQueue::new();
+        static QUEUE: FreeQueue = FreeQueue::new(|| {});
         let (go, wait) = channel();
         let (ran_on, report) = channel();
         QUEUE.free(vec![Freed { go: wait, ran_on }]);
@@ -1271,6 +1842,98 @@ mod tests {
         go.send(()).expect("let it go");
         let name = report.recv_timeout(FREE_DEADLINE).expect("dropped");
         assert_eq!(name.as_deref(), Some(FREE_THREAD_NAME));
+    }
+
+    #[test]
+    fn batches_freed_together_are_given_back_once() {
+        // Two batches waiting, and no sender left, so the loop ends once it has freed both. The
+        // wait is far longer than the test, so a paused thread cannot split them.
+        const NEVER_DUE: Duration = Duration::from_secs(3600);
+        // This test pins that a burst of releases is given back once, after all of it is freed.
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let freed = Arc::new(AtomicUsize::new(0));
+        let (sender, batches) = sync_channel::<Box<dyn Any + Send>>(FREE_QUEUE_BATCHES);
+        for _ in 0..FREE_QUEUE_BATCHES {
+            sender
+                .send(Box::new(Counted(Arc::clone(&freed))))
+                .expect("room in the queue");
+        }
+        drop(sender);
+        let given_back = RefCell::new(Vec::new());
+        free_batches(&batches, NEVER_DUE, || {
+            given_back.borrow_mut().push(freed.load(Ordering::Acquire));
+        });
+        assert_eq!(*given_back.borrow(), [FREE_QUEUE_BATCHES], "once, for both");
+    }
+
+    #[test]
+    fn giving_back_waits_for_more_batches_and_keeps_its_pace() {
+        // One batch freed, and another once the first is given back.
+        //  - the first is given back no sooner than 100 ms after it is freed;
+        //  - the second no sooner than 1 s after that.
+        // This test pins how often the allocator is purged. Only least times are checked, so a
+        // paused thread cannot fail it.
+        const LEAST_WAIT: Duration = Duration::from_millis(100);
+        const LEAST_GAP: Duration = Duration::from_secs(1);
+        static GIVEN_BACK: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+        static QUEUE: FreeQueue =
+            FreeQueue::new(|| GIVEN_BACK.lock().expect("times").push(Instant::now()));
+        let free_one = |calls: usize| {
+            let queued = Instant::now();
+            QUEUE.free(vec![0u8]);
+            let deadline = queued + FREE_DEADLINE;
+            while GIVEN_BACK.lock().expect("times").len() < calls {
+                assert!(Instant::now() < deadline, "freed, and never given back");
+                thread::sleep(CLOCK_STEP);
+            }
+            queued
+        };
+        let queued = free_one(1);
+        free_one(2);
+        let times = GIVEN_BACK.lock().expect("times");
+        assert!(times[0] - queued >= LEAST_WAIT);
+        assert!(times[1] - times[0] >= LEAST_GAP);
+    }
+
+    #[test]
+    fn memory_is_given_back_only_when_short_of_it() {
+        // This test pins that with memory to spare, freed pages stay with the allocator for reuse.
+        let budget = HeapBudget::with_budget(Some(0));
+        for short in [false, true] {
+            budget.set_short_of_memory(short);
+            let mut given_back = false;
+            give_back_if_short(budget, || given_back = true);
+            assert_eq!(given_back, short);
+        }
+    }
+
+    #[test]
+    fn a_steady_stream_of_batches_does_not_put_giving_back_off() {
+        // Each batch is queued before the one ahead of it is freed, for several times the delay.
+        // This test pins that memory goes back during a run of releases, not only after it.
+        static GIVEN_BACK: AtomicUsize = AtomicUsize::new(0);
+        static QUEUE: FreeQueue = FreeQueue::new(|| {
+            GIVEN_BACK.fetch_add(1, Ordering::AcqRel);
+        });
+        struct Slow;
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                thread::sleep(CLOCK_STEP);
+            }
+        }
+        let deadline = Instant::now() + FREE_DEADLINE;
+        while GIVEN_BACK.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "put off while batches kept coming"
+            );
+            QUEUE.free(vec![Slow]);
+        }
     }
 
     #[test]
@@ -1325,11 +1988,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mapped_file_is_not_counted_or_dropped() {
+    async fn a_mapped_file_is_counted_and_its_copy_stays_on_disk_when_it_goes() {
         // A whole file mapped from local disk, over a budget of 0, the process short of memory.
-        //  - counting it counts nothing;
-        //  - the pass keeps it, and the disk budget still matches what is on disk.
-        // This test pins that the budget covers only files that can leave.
+        //  - counting it counts it;
+        //  - the pass lets its reader go, and its copy stays on disk, charged as before;
+        //  - the next read opens that copy, with no read of storage.
+        // This test pins that a cache of whole files keeps their metadata to the budget: on a
+        // table whose files all fit the disk, every file's footer would otherwise stay.
         let (_dir, store) = store_with_budget(Some(0));
         let uri = SuperfileUri::new_v4();
         put_superfile(&store, &uri, tiny_superfile_bytes()).await;
@@ -1342,15 +2007,171 @@ mod tests {
             store.cached.get(&uri).is_some_and(|e| e.mmap().is_some()),
             "mapped"
         );
+        let fetches = store.stats().n_cold_fetches;
         store.charge_heap(&uri, &cached_reader(&store, &uri), ENTRY_BYTES);
-        assert_eq!(store.heap_budget().charged(), 0, "not counted");
+        assert_eq!(store.heap_budget().charged(), ENTRY_BYTES, "counted");
         store.heap_budget().release_over_budget();
-        assert!(store.is_cached(&uri), "kept");
+        assert!(!store.is_cached(&uri), "its reader went");
+        assert_eq!(store.heap_budget().charged(), 0, "and its count with it");
+        assert!(store.cache_path(&uri).exists(), "its copy stayed");
         store.assert_budget_consistent();
+        let (key, storage) = (uri.storage_path(), Arc::clone(&store.storage));
+        store
+            .reader_synchronous_with_storage(&uri, &key, storage)
+            .await
+            .expect("reopen");
+        assert!(
+            store.cached.get(&uri).is_some_and(|e| e.mmap().is_some()),
+            "mapped again"
+        );
+        assert_eq!(store.stats().n_cold_fetches, fetches, "from its copy");
+        store.assert_budget_consistent();
+    }
+
+    /// Two whole files put and mapped from local disk, the second read after the first.
+    async fn two_mapped_in_turn(store: &Arc<DiskCacheStore>) -> [SuperfileUri; 2] {
+        let uris = [SuperfileUri::new_v4(), SuperfileUri::new_v4()];
+        for uri in &uris {
+            put_superfile(store, uri, tiny_superfile_bytes()).await;
+            let (key, storage) = (uri.storage_path(), Arc::clone(&store.storage));
+            store
+                .reader_synchronous_with_storage(uri, &key, storage)
+                .await
+                .expect("load");
+            sleep(CLOCK_STEP).await;
+        }
+        uris
+    }
+
+    /// Count `uri`'s metadata and let the pass, short of memory, let its reader go.
+    fn release_for_metadata(store: &DiskCacheStore, uri: &SuperfileUri) {
+        store.charge_heap(uri, &cached_reader(store, uri), ENTRY_BYTES);
+        store.heap_budget().set_short_of_memory(true);
+        store.heap_budget().release_over_budget();
+        assert!(!store.is_cached(uri), "its reader went");
+        assert!(store.cache_path(uri).exists(), "its copy stayed");
+    }
+
+    #[tokio::test]
+    async fn a_released_copy_is_evicted_by_its_last_use_not_first() {
+        // Two whole files mapped from local disk: one read earlier and still cached, one read later
+        // and let go by the metadata budget, its copy left on disk.
+        //  - disk pressure for one file evicts the file read earlier, not the released copy;
+        //  - the disk budget still matches what is on disk.
+        // This test pins that a copy let go for its metadata keeps the rank its use earned: it was
+        // in use, and deleting it first would download it again.
+        let (_dir, store) = store_with_budget(Some(0));
+        let [earlier, later] = two_mapped_in_turn(&store).await;
+        release_for_metadata(&store, &later);
+
+        store.evict_at_least(1).await.expect("evict");
+        assert!(!store.is_cached(&earlier), "the file read earlier goes");
+        assert!(store.cache_path(&later).exists(), "the released copy stays");
+        store.assert_budget_consistent();
+    }
+
+    #[tokio::test]
+    async fn a_released_copy_used_before_an_opened_file_is_evicted_first() {
+        // Two whole files mapped from local disk: one read earlier and let go by the metadata
+        // budget, one read later and still cached.
+        //  - disk pressure for one file deletes the released copy;
+        //  - the file read later stays, and the disk budget still matches what is on disk.
+        // This test pins that the policy takes a released copy by its last use, like an entry.
+        let (_dir, store) = store_with_budget(Some(0));
+        let [earlier, later] = two_mapped_in_turn(&store).await;
+        release_for_metadata(&store, &earlier);
+
+        store.evict_at_least(1).await.expect("evict");
+        assert!(
+            !store.cache_path(&earlier).exists(),
+            "the released copy goes"
+        );
+        assert!(store.is_cached(&later), "the file read later stays");
+        store.assert_budget_consistent();
+    }
+
+    #[tokio::test]
+    async fn a_trim_over_the_disk_budget_takes_released_copies_too() {
+        // A released copy on disk and a cached file, then the disk budget below what is on disk, as
+        // an adoption with no reservation leaves it.
+        //  - the trim deletes the released copy and leaves the cached file to reservations;
+        //  - the disk budget still matches what is on disk.
+        // This test pins that a table that only reads still gets back under its disk budget.
+        let (_dir, store) = store_with_budget(Some(0));
+        let [earlier, later] = two_mapped_in_turn(&store).await;
+        release_for_metadata(&store, &earlier);
+        let on_disk = store.stats().current_bytes;
+        store.budget_bytes.store(on_disk - 1, Ordering::Release);
+
+        store.trim_cold_to_budget();
+        assert!(
+            !store.cache_path(&earlier).exists(),
+            "the released copy goes"
+        );
+        assert!(store.is_cached(&later), "the cached file stays");
+        store.assert_budget_consistent();
+    }
+
+    #[tokio::test]
+    async fn a_page_is_kept_beside_metadata_over_the_budget_while_memory_is_to_spare() {
+        // A whole file mapped from local disk, its metadata counted past a budget of two entries,
+        // the process with memory to spare.
+        //  - a doc-id map page that fits the budget is still kept;
+        //  - pages past the budget are refused.
+        // This test pins that file metadata, which only memory pressure lets go, never starves the
+        // page keeps: pages have a total of their own, as maps do.
+        let (_dir, store) = store_with_budget(Some(2 * ENTRY_BYTES));
+        let budget = store.heap_budget();
+        budget.set_short_of_memory(false);
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+        let (key, storage) = (uri.storage_path(), Arc::clone(&store.storage));
+        store
+            .reader_synchronous_with_storage(&uri, &key, storage)
+            .await
+            .expect("load");
+        store.charge_heap(&uri, &cached_reader(&store, &uri), 3 * ENTRY_BYTES);
+
+        let page = budget
+            .try_reserve_page(ENTRY_BYTES)
+            .expect("kept beside the metadata");
+        assert!(
+            budget.try_reserve_page(2 * ENTRY_BYTES).is_none(),
+            "pages past the budget are refused"
+        );
+        drop(page);
+        assert_eq!(
+            budget.charged(),
+            3 * ENTRY_BYTES,
+            "the page's bytes came back"
+        );
+        assert_eq!(
+            budget.pages.load(Ordering::Acquire),
+            0,
+            "and left the pages total"
+        );
+
+        // Kept maps take from the pages' room.
+        let kept_map = budget
+            .try_reserve_map(ENTRY_BYTES / 2)
+            .expect("a map within its share");
+        let room = 2 * ENTRY_BYTES - ENTRY_BYTES / 2;
+        assert!(
+            budget.try_reserve_page(room + 1).is_none(),
+            "pages fit only what kept maps leave"
+        );
+        let page = budget.try_reserve_page(room).expect("what kept maps leave");
+        drop((page, kept_map));
     }
 
     /// Budget, in entries, for the cases below: a small stand-in for a large table's budget.
     const CASE_BUDGET_ENTRIES: u64 = 8;
+
+    /// The budget, in entries, of the test that walks during a statement: its step is two entries.
+    const STEP_CASE_BUDGET_ENTRIES: u64 = 32;
+
+    /// The budget, in bytes, of the planning-share test.
+    const PLANNING_CASE_BUDGET: u64 = 100;
 
     /// A cache of its own counting against `budget_entries` entries' bytes, short of memory.
     fn store_of(budget_entries: u64) -> (TempDir, Arc<DiskCacheStore>) {
@@ -1460,6 +2281,27 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_during_a_statement_leaves_cached_sessions_alone() {
+        // The same 16 files held only by a registered session, over a budget of 8, but the pass is
+        // one a running scan asks for as it opens a file.
+        //  - the session stays, and so do its files;
+        //  - the next statement end drops the session, and the files go down to the budget.
+        // This test pins that a scan opening files does not drop every table's cached session each
+        // time it is due a pass.
+        let (_dir, store) = store_of(CASE_BUDGET_ENTRIES);
+        let uris = entries(&store, 16, 1);
+        let session: Arc<dyn CachedSessions> =
+            Arc::new(HeldSession(Mutex::new(hold(&store, &uris))));
+        store
+            .heap_budget()
+            .register_sessions(Arc::downgrade(&session));
+        store.heap_budget().release_over_budget_if_due();
+        assert_eq!(cached(&store, &uris), 16, "held by the session still");
+        store.heap_budget().release_over_budget();
+        assert_eq!(cached(&store, &uris), 8, "the statement end drops it");
+    }
+
+    #[test]
     fn files_of_many_small_caches_go_oldest_first_down_to_the_budget() {
         // Many small tables each under budget: 4 caches of 3 files over a budget of 8, none held.
         //  - what stays counted is the budget, 8 of the 12 files.
@@ -1477,6 +2319,57 @@ mod tests {
         assert_eq!(budget.charged(), CASE_BUDGET_ENTRIES * ENTRY_BYTES);
         let left: usize = stores.iter().map(|(_, store)| cached(store, &uris)).sum();
         assert_eq!(left, 8);
+    }
+
+    #[test]
+    fn a_pass_during_a_statement_walks_again_only_once_a_step_more_is_counted() {
+        // A budget of 32 entries, so a step of two; 36 unheld entries, then one more at a time, as
+        // a scan opens files while its earlier ones leave use.
+        //  - the first pass during the statement walks and drops four;
+        //  - one more counted is under a step: nothing is dropped;
+        //  - a second one makes a step: the pass walks and drops down to the budget;
+        //  - the statement end walks at once, and the next pass during a statement walks again.
+        // This test pins that a scan opening thousands of files walks once per step, not per file.
+        let (_dir, store) = store_of(STEP_CASE_BUDGET_ENTRIES);
+        let budget = store.heap_budget();
+        let budget_entries = STEP_CASE_BUDGET_ENTRIES as usize;
+        let mut uris = entries(&store, STEP_CASE_BUDGET_ENTRIES + 4, 1);
+        budget.release_over_budget_if_due();
+        assert_eq!(cached(&store, &uris), budget_entries, "the first walk");
+        uris.extend(entries(&store, 1, 100));
+        budget.release_over_budget_if_due();
+        assert_eq!(
+            cached(&store, &uris),
+            budget_entries + 1,
+            "under a step: no walk"
+        );
+        uris.extend(entries(&store, 1, 101));
+        budget.release_over_budget_if_due();
+        assert_eq!(cached(&store, &uris), budget_entries, "a step more: walks");
+        uris.extend(entries(&store, 1, 102));
+        budget.release_over_budget();
+        assert_eq!(
+            cached(&store, &uris),
+            budget_entries,
+            "the statement end walks at once"
+        );
+        uris.extend(entries(&store, 1, 103));
+        budget.release_over_budget_if_due();
+        assert_eq!(
+            cached(&store, &uris),
+            budget_entries,
+            "and the step starts over"
+        );
+    }
+
+    #[test]
+    fn the_planning_share_is_half_of_what_the_maps_share_leaves() {
+        // A budget of 100 bytes: maps may take 50, so file metadata always keeps 50, and one
+        // statement's planning may hold half of that. No budget, no share.
+        // This test pins the share planning stops opening files at.
+        let budget = HeapBudget::with_budget(Some(PLANNING_CASE_BUDGET));
+        assert_eq!(budget.planning_share(), Some(PLANNING_CASE_BUDGET / 4));
+        assert_eq!(HeapBudget::with_budget(None).planning_share(), None);
     }
 
     #[test]
@@ -1530,11 +2423,51 @@ mod tests {
         store.set_lazy_entry_cap(1);
         let released = store
             .heap_budget()
-            .drop_unheld_over_target(100 * ENTRY_BYTES);
+            .drop_unheld_over_target(100 * ENTRY_BYTES, true);
         assert_eq!(
             released.len(),
             2,
             "the two past the cap come back to the pass"
         );
+    }
+
+    /// Runs past the group line are kept within a quarter of the budget, none
+    /// over a tenth of that, and a run let go gives its bytes back.
+    #[test]
+    fn runs_are_kept_within_their_cap() {
+        let budget = HeapBudget::with_budget(Some(4_000));
+        budget.set_short_of_memory(false);
+        assert!(budget.keep_run(101).is_none(), "over a tenth of the cap");
+        let kept: Vec<RunCharge> = (0..10)
+            .map(|_| budget.keep_run(100).expect("within the cap"))
+            .collect();
+        assert_eq!(budget.run_bytes(), 1_000);
+        assert!(budget.keep_run(1).is_none(), "the cap is full");
+        drop(kept);
+        assert_eq!(budget.run_bytes(), 0);
+        assert!(
+            HeapBudget::with_budget(None).keep_run(1).is_none(),
+            "no budget"
+        );
+    }
+
+    /// A run is kept only while the process, with what was kept since the
+    /// reading, stays within the group line plus the runs' cap: memory used
+    /// elsewhere stops runs being kept.
+    #[test]
+    fn runs_stop_when_memory_reaches_the_line_plus_the_cap() {
+        let budget = HeapBudget::with_budget(Some(4_000));
+        budget.set_short_of_memory(false);
+        // Line at 6,000, plus the cap of 1,000.
+        budget.set_memory_reading(10_000, 6_950);
+        assert!(budget.keep_run(100).is_none(), "near the limit");
+        budget.set_memory_reading(10_000, 6_800);
+        let first = budget.keep_run(100).expect("room for two");
+        let second = budget.keep_run(100).expect("room for two");
+        assert!(
+            budget.keep_run(100).is_none(),
+            "the two kept count on the reading"
+        );
+        drop((first, second));
     }
 }

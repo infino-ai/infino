@@ -13,6 +13,7 @@
 //! [`SuperfileReader::take_by_local_doc_ids`](crate::superfile::SuperfileReader::take_by_local_doc_ids).
 
 pub(crate) mod cached_scan_exec;
+pub(crate) mod columnless_rows_exec;
 pub mod common;
 pub mod fields_exec;
 pub mod fts_exec;

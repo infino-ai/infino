@@ -67,6 +67,7 @@ use datafusion::{
 use futures::Stream;
 
 use crate::{
+    memory::StatementMemory,
     runtime_metrics::op_stats::{OpStatsCollector, timed_poll},
     supertable::query::{
         provider::ScanFooters, read_ahead::ScanReadAhead, scan_order::can_read_in_file_order,
@@ -424,11 +425,13 @@ impl ExecutionPlan for MeteredExec {
         {
             read_ahead.set_predicate(predicate, adapter);
         }
+        let statement = context.session_config().get_extension::<StatementMemory>();
         let inner = self.input.execute(partition, context)?;
         Ok(Box::pin(MeteredStream {
             schema: inner.schema(),
             inner,
             op_stats: self.op_stats.clone(),
+            statement,
         }))
     }
 }
@@ -452,6 +455,8 @@ struct MeteredStream {
     inner: SendableRecordBatchStream,
     schema: SchemaRef,
     op_stats: Option<Arc<OpStatsCollector>>,
+    /// The statement the plan runs for, which counts each batch and ends the stream once stopped.
+    statement: Option<Arc<StatementMemory>>,
 }
 
 impl Stream for MeteredStream {
@@ -459,9 +464,15 @@ impl Stream for MeteredStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        timed_poll(this.op_stats.as_deref(), || {
+        let polled = timed_poll(this.op_stats.as_deref(), || {
             Pin::new(&mut this.inner).poll_next(cx)
-        })
+        });
+        match (polled, &this.statement) {
+            (Poll::Ready(Some(Ok(batch))), Some(statement)) => {
+                Poll::Ready(Some(statement.batch_passed(&batch).map(|()| batch)))
+            }
+            (polled, _) => polled,
+        }
     }
 }
 

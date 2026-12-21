@@ -1410,3 +1410,71 @@ fn a_phrase_reads_one_round_before_its_threshold() {
         );
     }
 }
+
+/// Commits written before a lazy reopen, then after it.
+const COMMITS_BEFORE_LAZY_OPEN: usize = SUPERFILES / 2;
+
+/// A part size every part outgrows at once, so each commit writes its own
+/// manifest part.
+const PART_PER_COMMIT_BYTES: u64 = 1;
+
+/// A writer that loads no manifest part folds its term index at commit like
+/// any other: the layers it folds hold superfiles of parts it never loaded,
+/// and their entries must stay keyed at each superfile's own scoring. A table
+/// whose later commits came through a lazily opened handle answers every
+/// ranked query as the same commits through a fully loaded handle do. Each
+/// commit writes its own part, so the fold reads the scoring of superfiles
+/// in parts the lazy handle never loaded.
+#[test]
+fn commit_folds_on_a_lazily_opened_table_answer_as_an_eager_table_does() {
+    let build = Build {
+        tiers: true,
+        ..Build::default()
+    };
+    let commit = |st: &Supertable, s: usize| {
+        let docs: Vec<String> = (0..DOCS_PER_SUPERFILE)
+            .map(|i| document(s * DOCS_PER_SUPERFILE + i))
+            .collect();
+        let col: ArrayRef = Arc::new(LargeStringArray::from(
+            docs.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+        let mut w = st.writer().expect("writer");
+        w.append(&RecordBatch::try_new(schema(), vec![col]).expect("batch"))
+            .expect("append");
+        w.commit().expect("commit");
+    };
+    // The same commits either way; only how the later ones' handle loads
+    // the manifest differs.
+    let options = |dir: &TempDir| {
+        options_for(dir, build).with_part_size_threshold_bytes(PART_PER_COMMIT_BYTES)
+    };
+    let written = |dir: &TempDir, eager_load_threshold: u32| {
+        let st = Supertable::create(options(dir)).expect("create");
+        for s in 0..COMMITS_BEFORE_LAZY_OPEN {
+            commit(&st, s);
+        }
+        drop(st);
+        let later = Supertable::open(options(dir).with_eager_load_threshold(eager_load_threshold))
+            .expect("reopen");
+        for s in COMMITS_BEFORE_LAZY_OPEN..SUPERFILES {
+            commit(&later, s);
+        }
+        drop(later);
+        Supertable::open(options(dir)).expect("open")
+    };
+    let (lazy_dir, eager_dir) = (
+        TempDir::new().expect("tempdir"),
+        TempDir::new().expect("tempdir"),
+    );
+    let (lazy, eager) = (written(&lazy_dir, 0), written(&eager_dir, u32::MAX));
+    for (query, mode) in queries() {
+        for k in KS {
+            let (a, _, _) = run(&lazy, &query, mode, k);
+            let (b, _, _) = run(&eager, &query, mode, k);
+            assert_eq!(
+                a, b,
+                "{query:?} {mode:?} k={k}: a lazily written table answers as an eager one"
+            );
+        }
+    }
+}

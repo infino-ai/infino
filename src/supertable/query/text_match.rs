@@ -56,11 +56,14 @@
 //! the scan leaves the predicate to DataFusion, which calls the function on
 //! each row.
 //!
-//! ## A `pattern` column
+//! ## A `pattern` or `split_by_non_alpha` column
 //!
 //! On a column indexed by `pattern`, the value and the query are both split
 //! by `pattern` instead, so `text_match(host, 'google')` holds for
-//! `www.google.com`, as a search on that column does. The column's analyzer
+//! `www.google.com`, as a search on that column does. A `split_by_non_alpha`
+//! column is split by `split_by_non_alpha` the same way, so
+//! `text_match(body, 'email')` holds for `send_email`. What follows says
+//! `pattern`; it holds for both. The column's analyzer
 //! is bound into the call when the statement is analyzed ([`BindTextMatch`]):
 //! the call's column is followed down the plan to the table it is read from
 //! (a table's scan, or a search function's rows), and the call is replaced
@@ -74,7 +77,8 @@ use std::{
     borrow::Cow,
     collections::HashSet,
     hash::{Hash, Hasher},
-    sync::Arc,
+    mem,
+    sync::{Arc, Mutex},
 };
 
 use arrow_array::{
@@ -82,6 +86,7 @@ use arrow_array::{
     builder::BooleanBuilder,
 };
 use arrow_schema::DataType;
+use dashmap::DashMap;
 use datafusion::{
     common::{
         Column, ScalarValue,
@@ -103,14 +108,91 @@ use datafusion::{
 use crate::{
     superfile::fts::{
         analysis::Analyzer,
-        reader::BoolMode,
-        tokenize::{PatternTokenizer, Phrase, StandardTokenizer, Tokenizer, quoted_phrase},
+        fuzzy_term::FuzzyTerm,
+        reader::{BoolMode, distinct_members, sloppy::SloppyMatcher},
+        tokenize::{
+            PatternTokenizer, Phrase, SplitByNonAlphaTokenizer, StandardTokenizer, Tokenizer,
+            fuzzy_run, phrase_slop, quoted_phrase,
+        },
     },
     supertable::query::{exec::common::searched_reader, provider::SupertableProvider},
 };
 
 /// SQL name of the token-match predicate.
 pub(crate) const TEXT_MATCH_UDF: &str = "text_match";
+
+/// What a row check says of a fuzzy word it has no table-wide expansion for.
+const FUZZY_WITHOUT_TABLE_MSG: &str = "text_match: a fuzzy word (word~N) is read against the \
+     indexed column of one table, and this call's column is not one";
+
+/// The terms each fuzzy word of a table's `text_match` calls expands to over
+/// the whole table (Lucene's top terms), keyed by column and fuzzy word: what
+/// the table's scans select a fuzzy word's rows by, and what a row check of
+/// the word keeps, so both read it as the same terms.
+#[derive(Debug, Default)]
+pub(crate) struct FuzzyExpansions {
+    terms: DashMap<(String, FuzzyTerm), Vec<String>>,
+    /// Fuzzy words of this table's calls not yet expanded, which binding the
+    /// calls asks for and the next scan expands: a call the scan is not
+    /// handed as a filter, in a join's condition, still finds its terms.
+    wanted: Mutex<Vec<(String, FuzzyTerm)>>,
+}
+
+impl FuzzyExpansions {
+    /// The terms `fuzzy` on `column` expands to, once expanded.
+    pub(crate) fn terms(&self, column: &str, fuzzy: &FuzzyTerm) -> Option<Vec<String>> {
+        self.terms
+            .get(&(column.to_owned(), fuzzy.clone()))
+            .map(|terms| terms.clone())
+    }
+
+    /// Whether `fuzzy` on `column` is expanded.
+    pub(crate) fn holds(&self, key: &(String, FuzzyTerm)) -> bool {
+        self.terms.contains_key(key)
+    }
+
+    /// Keep `terms` as what `fuzzy` on `column` expands to.
+    pub(crate) fn insert(&self, key: (String, FuzzyTerm), terms: Vec<String>) {
+        self.terms.insert(key, terms);
+    }
+
+    /// Ask the next scan to expand `fuzzy` on `column`.
+    fn want(&self, key: (String, FuzzyTerm)) {
+        let mut wanted = self.wanted.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.terms.contains_key(&key) && !wanted.contains(&key) {
+            wanted.push(key);
+        }
+    }
+
+    /// The fuzzy words asked for and not yet expanded, taken off the list.
+    pub(crate) fn take_wanted(&self) -> Vec<(String, FuzzyTerm)> {
+        mem::take(&mut *self.wanted.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Where a bound `text_match` call's fuzzy words are read from: the column it
+/// reads, as its table names it, and that table's [`FuzzyExpansions`].
+#[derive(Debug, Clone)]
+pub(crate) struct FuzzyScope {
+    column: String,
+    expansions: Arc<FuzzyExpansions>,
+}
+
+impl PartialEq for FuzzyScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.column == other.column && Arc::ptr_eq(&self.expansions, &other.expansions)
+    }
+}
+
+impl Eq for FuzzyScope {}
+
+/// Where a column `text_match` reads comes from: the analyzer it was indexed
+/// by, and, for a table's own column, where its fuzzy words are read from.
+#[derive(Debug, Clone)]
+struct ColumnSource {
+    analyzer: Analyzer,
+    fuzzy: Option<FuzzyScope>,
+}
 
 /// Whether a value must hold every word and phrase of the query or any of
 /// them.
@@ -145,10 +227,12 @@ impl TextMatchMode {
 }
 
 /// The analyzer `text_match` splits a column's values and its query by:
-/// `pattern` on a `pattern` column, `standard` on any other.
+/// `pattern` on a `pattern` column, `split_by_non_alpha` on a
+/// `split_by_non_alpha` column, `standard` on any other.
 pub(crate) fn text_match_analyzer(column: Analyzer) -> Analyzer {
     match column {
         Analyzer::Pattern => Analyzer::Pattern,
+        Analyzer::SplitByNonAlpha => Analyzer::SplitByNonAlpha,
         _ => Analyzer::Standard,
     }
 }
@@ -158,12 +242,14 @@ pub(crate) fn text_match_analyzer(column: Analyzer) -> Analyzer {
 enum TextTokenizer {
     Standard(StandardTokenizer),
     Pattern(PatternTokenizer),
+    SplitByNonAlpha(SplitByNonAlphaTokenizer),
 }
 
 impl TextTokenizer {
     fn of(analyzer: Analyzer) -> Self {
         match text_match_analyzer(analyzer) {
             Analyzer::Pattern => Self::Pattern(PatternTokenizer),
+            Analyzer::SplitByNonAlpha => Self::SplitByNonAlpha(SplitByNonAlphaTokenizer),
             _ => Self::Standard(StandardTokenizer::new()),
         }
     }
@@ -172,6 +258,7 @@ impl TextTokenizer {
         match self {
             Self::Standard(tokenizer) => tokenizer.tokenize_each_inline(text, f),
             Self::Pattern(tokenizer) => tokenizer.tokenize_each_inline(text, f),
+            Self::SplitByNonAlpha(tokenizer) => tokenizer.tokenize_each_inline(text, f),
         }
     }
 
@@ -179,6 +266,7 @@ impl TextTokenizer {
         match self {
             Self::Standard(tokenizer) => tokenizer,
             Self::Pattern(tokenizer) => tokenizer,
+            Self::SplitByNonAlpha(tokenizer) => tokenizer,
         }
     }
 }
@@ -191,6 +279,9 @@ pub(crate) struct TextQuery {
     pub(crate) words: Vec<String>,
     /// The distinct quoted runs of two or more tokens.
     pub(crate) phrases: Vec<Phrase<String>>,
+    /// The distinct fuzzy words (`word~N` outside quotes, see [`FuzzyTerm`]):
+    /// a value holds one when it holds a term within its edits of its target.
+    pub(crate) fuzzies: Vec<FuzzyTerm>,
     /// Every distinct token, words then phrase terms.
     tokens: Vec<String>,
 }
@@ -215,13 +306,42 @@ impl TextQuery {
         let mut words = Distinct::default();
         let mut phrases = HashSet::new();
         let mut out = Self::default();
+        // Outside quotes a run of one token, `~` and an optional number is a
+        // fuzzy word, as in Lucene's query syntax; any other run is split into
+        // words as the text is.
+        let unquoted = |text: &str, words: &mut Distinct, out: &mut Self| {
+            // Text with no `~` is split as before, whole: a space only some
+            // tokenizers split at (a narrow no-break space inside `10 000`) must
+            // not cut it here. With one, runs part at ASCII whitespace, which
+            // every tokenizer splits at.
+            if !text.contains('~') {
+                tokenizer.each(text, |token| words.add(token));
+                return;
+            }
+            for run in text.split_ascii_whitespace() {
+                match fuzzy_run(tokenizer.as_dyn(), run) {
+                    Some(fuzzy) if !out.fuzzies.contains(&fuzzy) => out.fuzzies.push(fuzzy),
+                    Some(_) => {}
+                    None => tokenizer.each(run, |token| words.add(token)),
+                }
+            }
+        };
         let mut rest = query;
         while let Some(open) = rest.find('"') {
             let Some(len) = rest[open + 1..].find('"') else {
                 break;
             };
-            tokenizer.each(&rest[..open], |token| words.add(token));
+            unquoted(&rest[..open], &mut words, &mut out);
             let phrase = quoted_phrase(tokenizer.as_dyn(), &rest[open + 1..open + 1 + len]);
+            rest = &rest[open + len + 2..];
+            // A `~` right after the closing quote is the phrase's slop, as in
+            // Lucene's query syntax, read here so the tokenizer never splits
+            // it into a word. A quote of one token is that word, slop or not.
+            let mut slop = 0;
+            if let Some((read, spans)) = phrase_slop(rest) {
+                slop = read;
+                rest = &rest[spans..];
+            }
             match phrase.terms.as_slice() {
                 [] => {}
                 [word] => words.add(word),
@@ -229,15 +349,15 @@ impl TextQuery {
                     let phrase = Phrase {
                         terms: phrase.terms.into_iter().map(Cow::into_owned).collect(),
                         offsets: phrase.offsets,
+                        slop,
                     };
                     if phrases.insert(phrase.clone()) {
                         out.phrases.push(phrase);
                     }
                 }
             }
-            rest = &rest[open + len + 2..];
         }
-        tokenizer.each(rest, |token| words.add(token));
+        unquoted(rest, &mut words, &mut out);
         out.words = words.list.clone();
         for term in out.phrases.iter().flat_map(|phrase| &phrase.terms) {
             words.add(term);
@@ -247,7 +367,28 @@ impl TextQuery {
     }
 
     fn is_empty(&self) -> bool {
-        self.words.is_empty() && self.phrases.is_empty()
+        self.words.is_empty() && self.phrases.is_empty() && self.fuzzies.is_empty()
+    }
+
+    /// A query of these words, phrases and fuzzy words, as if parsed.
+    pub(crate) fn of_parts(
+        words: Vec<String>,
+        phrases: Vec<Phrase<String>>,
+        fuzzies: Vec<FuzzyTerm>,
+    ) -> Self {
+        let mut tokens = Distinct::default();
+        for token in words
+            .iter()
+            .chain(phrases.iter().flat_map(|phrase| phrase.terms.iter()))
+        {
+            tokens.add(token);
+        }
+        Self {
+            words,
+            phrases,
+            fuzzies,
+            tokens: tokens.list,
+        }
     }
 
     /// Every distinct token, words then phrase terms: a matching row holds all
@@ -317,6 +458,31 @@ pub(crate) fn text_match_call(expr: &Expr) -> Option<TextMatchCall> {
     })
 }
 
+/// The column of `expr`, a `text_match` call on a bare column with a literal query, and the
+/// query's tokens split as the scan splits them once the call is bound to the column's analyzer
+/// (see [`BindTextMatch`]), which `analyzer_of` gives; `None` for any other expression, or a
+/// column `analyzer_of` does not know.
+pub(crate) fn text_match_terms(
+    expr: &Expr,
+    analyzer_of: impl Fn(&str) -> Option<Analyzer>,
+) -> Option<(String, Vec<String>)> {
+    let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
+        return None;
+    };
+    if func.name() != TEXT_MATCH_UDF || !(2..=3).contains(&args.len()) {
+        return None;
+    }
+    let Expr::Column(column) = &args[0] else {
+        return None;
+    };
+    let query = string_literal(&args[1])?;
+    let analyzer = text_match_analyzer(analyzer_of(&column.name)?);
+    Some((
+        column.name.clone(),
+        TextQuery::parse_as(query, analyzer).tokens().to_vec(),
+    ))
+}
+
 /// Whether `expr` calls `text_match` anywhere in it.
 pub(crate) fn holds_text_match(expr: &Expr) -> bool {
     expr.exists(|e| {
@@ -348,12 +514,19 @@ pub(crate) struct TextMatchFunc {
     signature: Signature,
     /// The analyzer values and the query are split by.
     analyzer: Analyzer,
+    /// Where the call's fuzzy words are read from, once bound to a table's
+    /// column; a fuzzy word in an unbound call is refused.
+    fuzzy: Option<FuzzyScope>,
 }
 
 impl Hash for TextMatchFunc {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.signature.hash(state);
         self.analyzer.as_str().hash(state);
+        if let Some(scope) = &self.fuzzy {
+            scope.column.hash(state);
+            Arc::as_ptr(&scope.expansions).hash(state);
+        }
     }
 }
 
@@ -370,7 +543,29 @@ impl TextMatchFunc {
                 Volatility::Immutable,
             ),
             analyzer,
+            fuzzy: None,
         }
+    }
+
+    /// The terms each of `query`'s fuzzy words expands to over the table, as
+    /// sets, in the order of `query.fuzzies`.
+    fn expansions(&self, query: &TextQuery) -> DfResult<Vec<HashSet<String>>> {
+        query
+            .fuzzies
+            .iter()
+            .map(|fuzzy| {
+                let Some(scope) = &self.fuzzy else {
+                    return exec_err!("{FUZZY_WITHOUT_TABLE_MSG}");
+                };
+                match scope.expansions.terms(&scope.column, fuzzy) {
+                    Some(terms) => Ok(terms.into_iter().collect()),
+                    None => exec_err!(
+                        "{TEXT_MATCH_UDF}: a fuzzy word was checked before the table's scan \
+                         expanded it"
+                    ),
+                }
+            })
+            .collect()
     }
 }
 
@@ -469,27 +664,40 @@ fn bind_call(expr: Expr, scopes: &[Scope]) -> DfResult<Transformed<Expr>> {
         Some(Expr::Column(column)) => Some(
             scopes
                 .first()
-                .and_then(|inputs| column_analyzer_in(inputs.iter(), column)),
+                .and_then(|inputs| column_source_in(inputs.iter(), column)),
         ),
         Some(Expr::OuterReferenceColumn(_, column)) => Some(
             scopes
                 .iter()
                 .skip(1)
                 .find(|inputs| inputs.iter().any(|input| input.schema().has_column(column)))
-                .and_then(|inputs| column_analyzer_in(inputs.iter(), column)),
+                .and_then(|inputs| column_source_in(inputs.iter(), column)),
         ),
         _ => None,
     };
     let bound = match (func.inner().downcast_ref::<TextMatchFunc>(), read) {
-        (Some(current), Some(analyzer)) => {
-            let analyzer = analyzer.map_or(Analyzer::Standard, text_match_analyzer);
-            (analyzer != current.analyzer).then_some(analyzer)
+        (Some(current), Some(source)) => {
+            let analyzer = source
+                .as_ref()
+                .map_or(Analyzer::Standard, |s| text_match_analyzer(s.analyzer));
+            let fuzzy = source.and_then(|s| s.fuzzy);
+            // The scan reading the column expands its fuzzy words before
+            // anything checks a row.
+            if let (Some(scope), Some(query)) = (&fuzzy, args.get(1).and_then(string_literal)) {
+                for word in TextQuery::parse_as(query, analyzer).fuzzies {
+                    scope.expansions.want((scope.column.clone(), word));
+                }
+            }
+            (analyzer != current.analyzer || fuzzy != current.fuzzy).then_some(TextMatchFunc {
+                fuzzy,
+                ..TextMatchFunc::splitting_by(analyzer)
+            })
         }
         _ => None,
     };
     Ok(match bound {
-        Some(analyzer) => {
-            let func = Arc::new(ScalarUDF::from(TextMatchFunc::splitting_by(analyzer)));
+        Some(bound) => {
+            let func = Arc::new(ScalarUDF::from(bound));
             Transformed::yes(Expr::ScalarFunction(ScalarFunction::new_udf(func, args)))
         }
         None => Transformed::no(Expr::ScalarFunction(ScalarFunction { func, args })),
@@ -498,10 +706,10 @@ fn bind_call(expr: Expr, scopes: &[Scope]) -> DfResult<Transformed<Expr>> {
 
 /// The analyzer of the indexed column `column` of the one plan of `inputs`
 /// that has it, or `None` when none or more than one does.
-fn column_analyzer_in<'a>(
+fn column_source_in<'a>(
     inputs: impl IntoIterator<Item = &'a LogicalPlan>,
     column: &Column,
-) -> Option<Analyzer> {
+) -> Option<ColumnSource> {
     let mut holding = inputs
         .into_iter()
         .filter(|input| input.schema().has_column(column));
@@ -509,37 +717,41 @@ fn column_analyzer_in<'a>(
     if holding.next().is_some() {
         return None;
     }
-    column_analyzer(input, column)
+    column_source(input, column)
 }
 
 /// The analyzer of the indexed column that `column` of `plan`'s output
 /// comes from, followed through aliases, projections, joins and the nodes that
 /// pass their input's columns on, or `None` when it is no indexed column of
 /// one table.
-fn column_analyzer(plan: &LogicalPlan, column: &Column) -> Option<Analyzer> {
+fn column_source(plan: &LogicalPlan, column: &Column) -> Option<ColumnSource> {
     let index = plan.schema().maybe_index_of_column(column)?;
     match plan {
         LogicalPlan::TableScan(scan) => {
             let name = scan.projected_schema.field(index).name();
-            scan_analyzer(scan.source.as_ref(), name)
+            scan_source(scan.source.as_ref(), name)
         }
         LogicalPlan::Projection(projection) => {
-            selected_analyzer(&projection.expr[index], &projection.input)
+            selected_source(&projection.expr[index], &projection.input)
         }
         LogicalPlan::Distinct(DistinctPlan::On(distinct)) => {
-            selected_analyzer(&distinct.select_expr[index], &distinct.input)
+            selected_source(&distinct.select_expr[index], &distinct.input)
         }
         LogicalPlan::SubqueryAlias(alias) => {
-            column_analyzer(&alias.input, &input_column(&alias.input, index))
+            column_source(&alias.input, &input_column(&alias.input, index))
         }
         LogicalPlan::Union(union) => {
             let mut each = union
                 .inputs
                 .iter()
-                .map(|input| column_analyzer(input, &input_column(input, index)));
-            let first = each.next()??;
-            each.all(|analyzer| analyzer == Some(first))
-                .then_some(first)
+                .map(|input| column_source(input, &input_column(input, index)));
+            // Several tables' rows: one analyzer, but no one table's terms.
+            let first = each.next()??.analyzer;
+            each.all(|source| source.is_some_and(|source| source.analyzer == first))
+                .then_some(ColumnSource {
+                    analyzer: first,
+                    fuzzy: None,
+                })
         }
         // Under `GROUPING SETS`, `CUBE` or `ROLLUP` the one group expression
         // is the set, and the output holds each column it groups by once.
@@ -548,7 +760,7 @@ fn column_analyzer(plan: &LogicalPlan, column: &Column) -> Option<Analyzer> {
                 .ok()?
                 .get(index)
             {
-                Some(Expr::Column(inner)) => column_analyzer(&aggregate.input, inner),
+                Some(Expr::Column(inner)) => column_source(&aggregate.input, inner),
                 _ => None,
             }
         }
@@ -564,21 +776,21 @@ fn column_analyzer(plan: &LogicalPlan, column: &Column) -> Option<Analyzer> {
             if unnested {
                 return None;
             }
-            column_analyzer(&unnest.input, &input_column(&unnest.input, source))
+            column_source(&unnest.input, &input_column(&unnest.input, source))
         }
-        _ => column_analyzer_in(plan.inputs(), column),
+        _ => column_source_in(plan.inputs(), column),
     }
 }
 
 /// The analyzer of the column a projection's `expr` selects from `input`,
 /// through an alias, or `None` when `expr` computes it.
-fn selected_analyzer(expr: &Expr, input: &LogicalPlan) -> Option<Analyzer> {
+fn selected_source(expr: &Expr, input: &LogicalPlan) -> Option<ColumnSource> {
     let expr = match expr {
         Expr::Alias(alias) => alias.expr.as_ref(),
         expr => expr,
     };
     match expr {
-        Expr::Column(inner) => column_analyzer(input, inner),
+        Expr::Column(inner) => column_source(input, inner),
         _ => None,
     }
 }
@@ -589,18 +801,30 @@ fn input_column(plan: &LogicalPlan, index: usize) -> Column {
     Column::new(qualifier.cloned(), field.name())
 }
 
-/// The analyzer the table `source` scans indexes its column `name` by: a
-/// catalog table's pinned snapshot, or the table a search function reads.
-fn scan_analyzer(source: &dyn TableSource, name: &str) -> Option<Analyzer> {
+/// Where the table `source` scans takes its column `name` from: the analyzer
+/// it indexes it by, a catalog table's pinned snapshot or the table a search
+/// function reads; and for a catalog table, where its fuzzy words are read
+/// from. A search function's rows have none: they are the rows it ranked, not
+/// a table's.
+fn scan_source(source: &dyn TableSource, name: &str) -> Option<ColumnSource> {
     let provider = source
         .downcast_ref::<DefaultTableSource>()?
         .table_provider
         .as_ref();
-    let manifest = match provider.downcast_ref::<SupertableProvider>() {
-        Some(table) => table.manifest(),
-        None => searched_reader(provider)?.manifest(),
+    let (manifest, fuzzy) = match provider.downcast_ref::<SupertableProvider>() {
+        Some(table) => (
+            table.manifest(),
+            Some(FuzzyScope {
+                column: name.to_owned(),
+                expansions: table.fuzzy_expansions(),
+            }),
+        ),
+        None => (searched_reader(provider)?.manifest(), None),
     };
-    manifest.table_schema().fts_analyzer_for(name)
+    Some(ColumnSource {
+        analyzer: manifest.table_schema().fts_analyzer_for(name)?,
+        fuzzy,
+    })
 }
 
 fn is_string(data_type: &DataType) -> bool {
@@ -650,6 +874,33 @@ impl Positioned {
             .map(|&(position, start, end)| (position, &self.text[start..end]))
     }
 
+    /// Whether these tokens hold `phrase` within `slop`, as the index
+    /// matches it ([`SloppyMatcher`]): each distinct term's positions here,
+    /// walked the way Lucene walks a sloppy phrase.
+    fn holds_sloppy(&self, phrase: &Phrase<String>, slop: u32) -> bool {
+        let (distinct, list_at) = distinct_members(&phrase.terms);
+        let lists: Vec<Vec<u32>> = distinct
+            .iter()
+            .map(|term| {
+                self.tokens()
+                    .filter(|(_, token)| token == term)
+                    .map(|(position, _)| u32::try_from(position).unwrap_or(u32::MAX))
+                    .collect()
+            })
+            .collect();
+        if lists.iter().any(Vec::is_empty) {
+            return false;
+        }
+        let (matches, _) = SloppyMatcher::default().matches(
+            |l| lists[l].as_slice(),
+            &list_at,
+            &phrase.offsets,
+            slop,
+            true,
+        );
+        matches > 0
+    }
+
     fn at(&self, position: u64) -> Option<&str> {
         let i = self
             .spans
@@ -666,14 +917,17 @@ struct Matcher<'q> {
     query: &'q TextQuery,
     tokens: &'q [String],
     mode: TextMatchMode,
+    /// The terms each fuzzy word of the query expands to over the table.
+    expansions: &'q [HashSet<String>],
 }
 
 impl<'q> Matcher<'q> {
-    fn new(query: &'q TextQuery, mode: TextMatchMode) -> Self {
+    fn new(query: &'q TextQuery, mode: TextMatchMode, expansions: &'q [HashSet<String>]) -> Self {
         Self {
             query,
             tokens: query.tokens(),
             mode,
+            expansions,
         }
     }
 
@@ -695,7 +949,11 @@ impl<'q> Matcher<'q> {
         // being tokenized. (Non-ASCII text can lowercase into an ASCII token,
         // the Kelvin sign into `k`, so it is always tokenized.) A phrase's
         // terms are among the tokens, so this check is safe for phrases too.
-        if value.is_ascii() && self.tokens.iter().all(|t| t.is_ascii()) {
+        // A fuzzy word needs no token of the query in the value, so under
+        // `'or'` it rules nothing out; under `'and'` the other tokens must
+        // still all be there.
+        let screen = self.query.fuzzies.is_empty() || self.mode == TextMatchMode::All;
+        if screen && value.is_ascii() && self.tokens.iter().all(|t| t.is_ascii()) {
             lowered.clear();
             lowered.push_str(value);
             lowered.make_ascii_lowercase();
@@ -708,28 +966,40 @@ impl<'q> Matcher<'q> {
                 return false;
             }
         }
-        if self.query.phrases.is_empty() {
+        if self.query.phrases.is_empty() && self.query.fuzzies.is_empty() {
             return self.holds_words(tokenizer, value);
         }
         positioned.fill(tokenizer, value);
         let has_word = |word: &String| positioned.tokens().any(|(_, token)| token == word);
+        // Any of the terms the fuzzy word expands to over the whole table,
+        // the same terms the index reads it as.
+        let has_fuzzy = |expansion: &HashSet<String>| {
+            positioned
+                .tokens()
+                .any(|(_, token)| expansion.contains(token))
+        };
         let has_phrase =
-            |phrase: &Phrase<String>| {
-                positioned.tokens().any(|(start, token)| {
+            |phrase: &Phrase<String>| match phrase.slop {
+                0 => positioned.tokens().any(|(start, token)| {
                     token == phrase.terms[0]
                         && phrase.terms.iter().zip(&phrase.offsets).skip(1).all(
                             |(term, &offset)| {
                                 positioned.at(start + u64::from(offset)) == Some(term.as_str())
                             },
                         )
-                })
+                }),
+                slop => positioned.holds_sloppy(phrase, slop),
             };
         match self.mode {
             TextMatchMode::Any => {
-                self.query.words.iter().any(has_word) || self.query.phrases.iter().any(has_phrase)
+                self.query.words.iter().any(has_word)
+                    || self.query.phrases.iter().any(has_phrase)
+                    || self.expansions.iter().any(has_fuzzy)
             }
             TextMatchMode::All => {
-                self.query.words.iter().all(has_word) && self.query.phrases.iter().all(has_phrase)
+                self.query.words.iter().all(has_word)
+                    && self.query.phrases.iter().all(has_phrase)
+                    && self.expansions.iter().all(has_fuzzy)
             }
         }
     }
@@ -766,9 +1036,10 @@ fn match_strings<'a>(
     query: &TextQuery,
     mode: TextMatchMode,
     analyzer: Analyzer,
+    expansions: &[HashSet<String>],
 ) -> BooleanArray {
     let tokenizer = TextTokenizer::of(analyzer);
-    let matcher = Matcher::new(query, mode);
+    let matcher = Matcher::new(query, mode, expansions);
     let mut out = BooleanBuilder::with_capacity(len);
     let mut lowered = String::new();
     let mut positioned = Positioned::default();
@@ -825,6 +1096,7 @@ impl ScalarUDFImpl for TextMatchFunc {
             return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)));
         };
         let query = TextQuery::parse_as(query, self.analyzer);
+        let expansions = self.expansions(&query)?;
         let column: ArrayRef = match &args[0] {
             ColumnarValue::Array(array) => Arc::clone(array),
             ColumnarValue::Scalar(scalar) => scalar.to_array_of_size(number_rows.max(1))?,
@@ -832,21 +1104,21 @@ impl ScalarUDFImpl for TextMatchFunc {
         let result = match column.data_type() {
             DataType::Utf8 => {
                 let a = column.as_any().downcast_ref::<StringArray>().expect("utf8");
-                match_strings(a.iter(), a.len(), &query, mode, self.analyzer)
+                match_strings(a.iter(), a.len(), &query, mode, self.analyzer, &expansions)
             }
             DataType::LargeUtf8 => {
                 let a = column
                     .as_any()
                     .downcast_ref::<LargeStringArray>()
                     .expect("large utf8");
-                match_strings(a.iter(), a.len(), &query, mode, self.analyzer)
+                match_strings(a.iter(), a.len(), &query, mode, self.analyzer, &expansions)
             }
             DataType::Utf8View => {
                 let a = column
                     .as_any()
                     .downcast_ref::<StringViewArray>()
                     .expect("utf8 view");
-                match_strings(a.iter(), a.len(), &query, mode, self.analyzer)
+                match_strings(a.iter(), a.len(), &query, mode, self.analyzer, &expansions)
             }
             DataType::Null => BooleanArray::new_null(column.len()),
             other => {
@@ -897,6 +1169,7 @@ mod tests {
             &TextQuery::parse(query),
             mode,
             Analyzer::Standard,
+            &[],
         )
         .iter()
         .collect()
@@ -1070,6 +1343,46 @@ mod tests {
         );
     }
 
+    /// `text_match` reads a phrase's slop as the search parser does, and the
+    /// row check holds a value exactly when the words fall within it, in
+    /// either order (Lucene's sloppy phrase).
+    #[test]
+    fn a_sloppy_phrase_is_read_and_checked_within_its_slop() {
+        let q = TextQuery::parse("\"failed order\"~2 x");
+        assert_eq!(q.phrases.len(), 1);
+        assert_eq!(q.phrases[0].terms, vec!["failed", "order"]);
+        assert_eq!(q.phrases[0].slop, 2);
+        assert_eq!(q.words, vec!["x"]);
+        assert_eq!(TextQuery::parse("\"failed order\"~").phrases[0].slop, 0);
+        // The same words at another slop are another phrase.
+        assert_eq!(TextQuery::parse("\"a b\" \"a b\"~1").phrases.len(), 2);
+        let values = [
+            Some("failed to place order"),
+            Some("failed order"),
+            Some("order failed"),
+            Some("failed a b c order"),
+            Some("order x failed"),
+        ];
+        assert_eq!(
+            eval(&values, "\"failed order\"~2", TextMatchMode::Any),
+            vec![Some(true), Some(true), Some(true), Some(false), Some(false)]
+        );
+        assert_eq!(
+            eval(&values, "\"failed order\"~3", TextMatchMode::Any),
+            vec![Some(true), Some(true), Some(true), Some(true), Some(true)]
+        );
+        assert_eq!(
+            eval(&values, "\"failed order\"", TextMatchMode::Any),
+            vec![
+                Some(false),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(false)
+            ]
+        );
+    }
+
     #[test]
     fn parse_time_grows_linearly_with_the_phrases() {
         let few = parse_time(FEW_PHRASES);
@@ -1087,6 +1400,7 @@ mod tests {
             .map(|p| Phrase {
                 terms: p.terms.into_iter().map(Cow::into_owned).collect(),
                 offsets: p.offsets,
+                slop: p.slop,
             })
             .collect();
         assert_eq!(TextQuery::parse(query).phrases, search);
@@ -1108,5 +1422,9 @@ mod tests {
         let quoted = TextQuery::parse("10\u{202F}000 \"pope leo\"");
         assert_eq!(quoted.words, vec!["10\u{202F}000"]);
         assert_eq!(quoted.phrases, vec![phrase(&["pope", "leo"])]);
+        // So it is beside a fuzzy word.
+        let fuzzy = TextQuery::parse("10\u{202F}000 pope~1");
+        assert_eq!(fuzzy.words, vec!["10\u{202F}000"]);
+        assert_eq!(fuzzy.fuzzies.len(), 1);
     }
 }
