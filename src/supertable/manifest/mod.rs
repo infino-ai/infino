@@ -1818,7 +1818,7 @@ impl ManifestSnapshot {
         expected_prev_etag: Option<&str>,
         parts_to_write: &[(String, Bytes)],
         beside: impl Future<Output = Result<(), CommitError>>,
-        // Out: set when the list PUT lost, i.e. another list already holds this id.
+        // Out: set when the list PUT lost its conditional create.
         lost_at_list: Option<&mut bool>,
     ) -> Result<(), CommitError> {
         let Some(list_to_write) = self.list.as_ref() else {

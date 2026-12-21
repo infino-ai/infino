@@ -17572,12 +17572,16 @@ async fn persist_commit_with_layer_async(
         // A lost race spends the retry budget only when the table looks stuck:
         // nobody published since the last loss, and the race was not lost at the
         // list PUT to a list still publishing (or crash-orphaned) that the floor
-        // walk found at that id.
+        // walk found at that id. Those list losses go uncounted only up to the
+        // budget between two publishes: on a store that refuses every pointer
+        // swap, each of k writers loses the list to a peer on most rounds, and
+        // must still fail after about `max_retries` attempts, not k times that.
         // Every lost race still backs off, by how many this commit has lost:
         // writers that all lost to one publish and retried at once would
         // collide again and spend the CPU the next winner needs.
         let max_attempts = MAX_COMMIT_ATTEMPTS.max(max_retries);
         let mut stalled: u32 = 0;
+        let mut lost_to_lists: u32 = 0;
         let mut seen_at_last_loss = inner.manifest.load().get_manifest_id();
         // Before the first attempt writes anything its manifest names; see `ReclaimFence`.
         let own;
@@ -17700,7 +17704,10 @@ async fn persist_commit_with_layer_async(
                     let lost_to_a_list = lost_at_list && floor > 0;
                     if progressed {
                         stalled = 0;
-                    } else if !lost_to_a_list {
+                        lost_to_lists = 0;
+                    } else if lost_to_a_list && lost_to_lists < max_retries {
+                        lost_to_lists += 1;
+                    } else {
                         stalled += 1;
                     }
                     // A refreshed list that records the token settles it: an
@@ -25237,7 +25244,8 @@ mod tests {
     /// list losses it stages would spend it if counted.
     const RACING_LIST_RETRIES: u32 = 2;
 
-    /// Longest a test waits for a held peer to reach its pointer swap; it gets there at once.
+    /// Longest a held peer, or the test, waits on the other: for the peer to start, to reach
+    /// its pointer swap, or to be released there. Each comes at once.
     const PEER_AT_SWAP_BOUND: Duration = Duration::from_secs(60);
 
     /// A peer handle on `local` committing `LOST_RESPONSE_ROWS` rows on its own thread, held
@@ -25316,15 +25324,15 @@ mod tests {
         let published = st.inner().manifest.load().get_manifest_id();
         release_first.send(()).expect("the first peer is held");
         release_second.send(()).expect("the second peer is held");
-        let first = first.join().expect("first peer");
-        let second = second.join().expect("second peer");
-
+        // Before joining: a commit that never reached `next + 1` never started the second peer.
         committed.expect("two list losses to writers still publishing spend no retries");
         assert_eq!(
             published,
             next + 2,
             "the commit lost the lists at `next` and `next + 1`, and published past them"
         );
+        let first = first.join().expect("first peer");
+        let second = second.join().expect("second peer");
         first.expect("the first peer commits once released");
         second.expect("the second peer commits once released");
         let reopened =
@@ -25365,6 +25373,112 @@ mod tests {
             faults.fired(),
             STUCK_POINTER_RETRIES as usize,
             "one list PUT per counted attempt"
+        );
+    }
+
+    /// Of every this many ids on the stuck store, peers land their lists on all but the last.
+    const STUCK_STORE_ID_CYCLE: u64 = 3;
+
+    /// Bytes a peer's list holds on the stuck store: only that a list is at the id is read.
+    const PEER_LIST_BYTES: &[u8] = b"a peer's list";
+
+    /// On a store that refuses every pointer swap, peers keep landing their lists at the ids
+    /// this commit tries, two in every three here, as several writers do on such a store. Those
+    /// losses go uncounted only up to `max_commit_retries` between publishes, so the commit
+    /// still ends after twice that many attempts, not after one per list a peer lands.
+    #[test]
+    fn writers_landing_lists_on_a_stuck_store_still_exhaust_the_retries() {
+        let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st = Supertable::create(options().with_storage(storage)).expect("create");
+        let next = st.inner().manifest.load().get_manifest_id() + 1;
+
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            usize::MAX,
+        );
+        // A peer's list lands at the id just before this commit's list PUT there.
+        let landed = Arc::new(AtomicUsize::new(0));
+        for i in 0..u64::from(MAX_COMMIT_ATTEMPTS) {
+            if i % STUCK_STORE_ID_CYCLE == STUCK_STORE_ID_CYCLE - 1 {
+                continue;
+            }
+            let uri = manifest_uri(next + i);
+            let path = directory.path().join(&uri);
+            let landing = Arc::clone(&landed);
+            faults.before(FaultOp::PutAtomic, &uri, move || {
+                fs::write(&path, PEER_LIST_BYTES).expect("a peer's list lands");
+                landing.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        let err = w
+            .commit()
+            .expect_err("a stuck store fails the commit however many lists peers land");
+        assert!(
+            format!("{err:?}").contains("WriteContention"),
+            "a lost race: {err:?}"
+        );
+        let budget = STUCK_POINTER_RETRIES as usize;
+        assert_eq!(
+            landed.load(Ordering::SeqCst) + faults.fired(),
+            2 * budget,
+            "{budget} list losses go uncounted, then every loss counts"
+        );
+        assert_eq!(
+            landed.load(Ordering::SeqCst),
+            budget + 1,
+            "the last uncounted list loss is the {budget}th; the one after it counts"
+        );
+    }
+
+    /// A list PUT that loses while no list holds its id still counts after an earlier attempt
+    /// lost to a list that did: whether a loss went uncounted is decided by that attempt's own
+    /// id, not by any id this commit stepped past.
+    #[test]
+    fn a_list_put_that_loses_to_no_list_counts_after_one_lost_to_a_list() {
+        let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st = Supertable::create(options().with_storage(storage)).expect("create");
+        let next = st.inner().manifest.load().get_manifest_id() + 1;
+
+        let path = directory.path().join(manifest_uri(next));
+        faults.before(FaultOp::PutAtomic, &manifest_uri(next), move || {
+            fs::write(&path, PEER_LIST_BYTES).expect("a peer's list lands");
+        });
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutAtomic,
+            &manifest_uri(next + 1),
+            usize::MAX,
+        );
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        let err = w
+            .commit()
+            .expect_err("a list PUT that never lands fails the commit");
+        assert!(
+            format!("{err:?}").contains("WriteContention"),
+            "a lost race: {err:?}"
+        );
+        assert_eq!(
+            faults.fired(),
+            STUCK_POINTER_RETRIES as usize,
+            "one list PUT per counted attempt at `next + 1`"
         );
     }
 
