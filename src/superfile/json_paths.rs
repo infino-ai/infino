@@ -1569,8 +1569,8 @@ impl PathsDirectory {
         Ok(Some(b))
     }
 
-    #[cfg(test)]
     /// Every entry of the region `bytes`, in key order.
+    #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn entries(&self, region: &[u8]) -> Result<Vec<PathEntry>, Malformed> {
         let mut out = Vec::new();
         for b in &self.blocks {

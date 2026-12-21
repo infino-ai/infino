@@ -9,6 +9,7 @@
 //! document, and a column it cannot apply to is refused at creation.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -17,10 +18,15 @@ use std::{
 use arrow::util::pretty::pretty_format_batches;
 use arrow_array::{Int64Array, LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
 use datafusion::prelude::{col, lit};
+use futures::executor::block_on;
 use infino::{
     CompactionSettings, Connection, FtsField, IndexSpec, JsonPaths, OptimizeOptions, connect,
-    superfile::format::{footer::read_kv_metadata, kv},
+    superfile::{
+        SuperfileReader,
+        format::{footer::read_kv_metadata, kv},
+    },
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use tempfile::TempDir;
@@ -918,7 +924,7 @@ fn field_schemas() -> (Arc<Schema>, Arc<Schema>) {
 
 /// `fielded` holds the documents in a JSON column; `promoted` holds the two
 /// fields' texts as text columns.
-fn create_field_tables(db: &Connection) {
+fn create_field_tables(db: &Connection) -> usize {
     let (json, promoted) = field_schemas();
     let fielded = db
         .create_table(
@@ -939,10 +945,12 @@ fn create_field_tables(db: &Connection) {
         )
         .expect("create promoted");
     let mut rng = StdRng::seed_from_u64(7);
+    let mut documents = 0;
     for file in 0..FIELD_FILES {
         let seqs: Vec<i64> =
             (file * FIELD_ROWS_PER_FILE..(file + 1) * FIELD_ROWS_PER_FILE).collect();
         let rows: Vec<FieldRow> = seqs.iter().map(|_| field_row(&mut rng)).collect();
+        documents += rows.iter().filter(|row| row.doc.is_some()).count();
         let text = |pick: fn(&FieldRow) -> Option<String>| {
             Arc::new(LargeStringArray::from(
                 rows.iter().map(pick).collect::<Vec<_>>(),
@@ -970,6 +978,7 @@ fn create_field_tables(db: &Connection) {
             )
             .expect("append promoted");
     }
+    documents
 }
 
 /// A search statement over `{t}`, with `{comment}` and `{title}` naming the
@@ -1082,4 +1091,41 @@ fn a_json_field_search_refuses_what_it_cannot_answer() {
         .query_sql("SELECT seq FROM bm25_search('fielded', 'doc.nowhere', 'alpha', 5)")
         .expect("search a field no row holds");
     assert_eq!(none.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+}
+
+#[test]
+fn a_superfile_lists_what_its_path_dictionary_records_of_each_path() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    let documents = create_field_tables(&db) as u64;
+    let mut summed: BTreeMap<String, (u64, u64, u64, Option<(i64, i64)>)> = BTreeMap::new();
+    for file in superfiles(dir.path(), "fielded") {
+        let reader = SuperfileReader::open(Bytes::from(fs::read(&file).expect("read superfile")))
+            .expect("open superfile");
+        assert!(
+            block_on(reader.json_path_summaries("seq"))
+                .expect("a column with no dictionary")
+                .is_empty()
+        );
+        for path in block_on(reader.json_path_summaries("doc")).expect("summaries") {
+            assert!(path.text_rows <= path.rows, "{path:?}");
+            let sum = summed.entry(path.path.clone()).or_default();
+            sum.0 += path.rows;
+            sum.1 += path.ints;
+            sum.2 += path.strs;
+            sum.3 = match (sum.3, path.int_bounds) {
+                (Some((lo, hi)), Some((l, h))) => Some((lo.min(l), hi.max(h))),
+                (a, b) => a.or(b),
+            };
+        }
+    }
+    let n = summed
+        .get(".answer.n")
+        .expect("the number every document holds");
+    assert_eq!(*n, (documents, documents, 0, Some((1, 1))));
+    let title = summed
+        .get(".title")
+        .expect("the title every document holds");
+    assert_eq!((title.0, title.2), (documents, documents));
+    assert!(summed.contains_key(".answer.comment"));
 }

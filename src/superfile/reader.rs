@@ -1758,6 +1758,51 @@ impl SuperfileReader {
         Ok(Some(entry.map(|entry| entry.text).unwrap_or_default()))
     }
 
+    test_visible! {
+        /// Every path the superfile's JSON path dictionary records for
+        /// `column`, in the dictionary's order, with what it records of each
+        /// ([`PathSummary`]). Empty when the superfile keeps no dictionary
+        /// for the column. A dictionary that cannot be read is an error.
+        #[cfg(any(test, feature = "test-helpers"))]
+        async fn json_path_summaries(&self, column: &str) -> Result<Vec<PathSummary>, ReadError> {
+            let Some(loc) = self.paths_region else {
+                return Ok(Vec::new());
+            };
+            let Some(field_id) = self
+                .schema()
+                .fields()
+                .iter()
+                .find(|field| field.name() == column)
+                .and_then(|field| field_id_of(field))
+            else {
+                return Ok(Vec::new());
+            };
+            let malformed = |error: json_paths::Malformed| ReadError::Malformed(error.to_string());
+            let region = self
+                .byte_source()
+                .range(loc.offset, loc.len)
+                .await
+                .map_err(|source| ReadError::RangeFetch {
+                    what: "JSON path dictionary fetch",
+                    source,
+                })?;
+            let head = region.get(..loc.directory_len as usize).ok_or_else(|| {
+                ReadError::Malformed("a JSON path directory past its region".to_owned())
+            })?;
+            let directory = PathsDirectory::parse(head).map_err(malformed)?;
+            if directory.column(field_id.0).is_none() {
+                return Ok(Vec::new());
+            }
+            Ok(directory
+                .entries(&region)
+                .map_err(malformed)?
+                .into_iter()
+                .filter(|entry| entry.field_id == field_id.0)
+                .map(PathSummary::of)
+                .collect())
+        }
+    }
+
     /// The footer a table's scans of this superfile prune by: `derive`
     /// applied to `indexed`, the page-indexed footer
     /// ([`Self::parquet_metadata_with_page_index`]), on the first call, and
@@ -4721,6 +4766,56 @@ fn range_region_location(
 /// head. Checked against the file length when it was parsed
 /// ([`paths_region_location`]).
 #[derive(Debug, Clone, Copy)]
+/// What a superfile's JSON path dictionary records of one path of a
+/// column: the rows holding it, and per JSON function the rows it reads a
+/// value on and the bounds of those values.
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathSummary {
+    /// The path, as the path index encodes it.
+    pub path: String,
+    /// Rows holding the path.
+    pub rows: u64,
+    /// Rows whose text at the path has a word, and their words.
+    pub text_rows: u64,
+    pub text_words: u64,
+    /// Rows `json_get_int`, `json_get_float`, `json_get_bool` and
+    /// `json_get_str` read a value on.
+    pub ints: u64,
+    pub floats: u64,
+    pub bools: u64,
+    pub strs: u64,
+    /// The least and greatest `json_get_int` value.
+    pub int_bounds: Option<(i64, i64)>,
+    /// The least and greatest `json_get_float` value.
+    pub float_bounds: Option<(f64, f64)>,
+    /// The least and greatest `json_get_str` value, each `None` where the
+    /// dictionary keeps only a bound cut short.
+    pub str_bounds: Option<(Option<String>, Option<String>)>,
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+impl PathSummary {
+    fn of(entry: json_paths::PathEntry) -> Self {
+        Self {
+            rows: entry.rows_present,
+            text_rows: entry.text.rows,
+            text_words: entry.text.words,
+            ints: entry.int.nonnull,
+            floats: entry.float.nonnull,
+            bools: entry.bool.nonnull,
+            strs: entry.str.nonnull,
+            int_bounds: entry.int.bounds.map(|b| (b.min, b.max)),
+            float_bounds: entry.float.bounds.map(|b| (b.min, b.max)),
+            str_bounds: entry
+                .str
+                .bounds
+                .map(|b| (b.min_exact.then_some(b.min), b.max_exact.then_some(b.max))),
+            path: entry.path,
+        }
+    }
+}
+
 struct PathsRegionLocation {
     offset: u64,
     len: u64,
