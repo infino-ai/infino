@@ -10279,9 +10279,15 @@ mod tests {
             assert_eq!(memoed, plain, "same rows either way");
             assert_eq!(unkept, plain, "same rows with nothing kept");
             // Without memos the two exact-match nodes share one dictionary read when it is kept,
-            // read it once each when it is not, and with memos read none.
+            // read the dictionary's index and the blocks their terms fall in when it is not (more
+            // ranges, each a block), and with memos read none.
             assert_eq!(memo_work.planned_ranges + 1, plain_work.planned_ranges);
-            assert_eq!(plain_work.planned_ranges + 1, unkept_work.planned_ranges);
+            assert!(
+                unkept_work.planned_ranges > plain_work.planned_ranges,
+                "blocks, not the whole dictionary: {} vs {}",
+                unkept_work.planned_ranges,
+                plain_work.planned_ranges
+            );
             total_rows += plain.map_or(0, |b| b.len());
         }
         assert!(total_rows > 0, "the fixture matches the plan");

@@ -48,7 +48,7 @@ use super::{
     },
     phrase::{AnyCursor, PhraseCursor, distinct_members},
     scorers::{count_and_planned, cursors_max_doc, df_total},
-    search::FetchedTermMemo,
+    search::{FetchedTermMemo, TermLookup},
     sink::{LiveFloor, TopKEntry, drain_top_k_desc},
     work::{term_cursor_bytes, term_cursor_ranges},
 };
@@ -2446,7 +2446,7 @@ impl FtsReader {
                 CursorUse::Match,
                 None,
                 prefetched,
-                None,
+                TermLookup::Read,
                 false,
             )
             .await?;
@@ -2729,7 +2729,14 @@ impl FtsReader {
         if !terms.is_empty() {
             let term_cursors = self
                 .build_term_cursors_opt(
-                    column_id, terms, idf, purpose, None, prefetched, None, false,
+                    column_id,
+                    terms,
+                    idf,
+                    purpose,
+                    None,
+                    prefetched,
+                    TermLookup::Read,
+                    false,
                 )
                 .await?;
             dict_ranges += super::count::dictionary_fetches(terms, prefetched);
@@ -6284,6 +6291,42 @@ mod tests {
         assert_eq!(capped, vec![None]);
     }
 
+    /// An exact lookup of a few terms on a dictionary that would be downloaded reads the blocks
+    /// those terms fall in, and finds the documents the whole dictionary finds, for present
+    /// terms of either form and absent ones.
+    #[tokio::test]
+    async fn an_exact_lookup_reads_the_blocks_of_its_terms_not_the_dictionary() {
+        let (local, remote, recording) = many_block_readers().await;
+        let dict = QueryDict::default();
+        for tokens in [
+            &["w00000", "w01234", "w03999"][..],
+            &["w00001", "zzz"][..],
+            &["a", "w02500a"][..],
+        ] {
+            let (want, _) = local
+                .token_match_prefetched_in_blob_ids("body", tokens, BoolMode::Or, None, &dict)
+                .await
+                .expect("whole");
+            let before = recording.0.len();
+            let (got, _) = remote
+                .token_match_prefetched_in_blob_ids("body", tokens, BoolMode::Or, None, &dict)
+                .await
+                .expect("blocks");
+            assert_eq!(got, want, "{tokens:?}");
+            let read = served_since(&recording, before);
+            assert!(
+                read < remote.dict_range.len() as u64 / 2,
+                "{tokens:?}: {read} bytes for a dictionary of {}",
+                remote.dict_range.len()
+            );
+        }
+        let (some, _) = local
+            .token_match_prefetched_in_blob_ids("body", &["w00000"], BoolMode::Or, None, &dict)
+            .await
+            .expect("present");
+        assert!(some.len() >= 2, "a long-form term: {some:?}");
+    }
+
     /// A query that may keep the dictionary reads it whole at its first
     /// step, an expansion, and its estimate reads the kept copy: one read in
     /// all, and no block reads beside it that a later step would repeat.
@@ -6446,7 +6489,8 @@ mod tests {
     async fn term_rows_share_one_dictionary_read() {
         // text_match looks its terms up one at a time.
         //  - through a budgeted `QueryDict`, three terms share one download;
-        //  - through `QueryDict::default()`, each term downloads it;
+        //  - through `QueryDict::default()`, each term reads only the block it falls in, after the
+        //    dictionary's index;
         //  - the rows are the same.
         // This test pins text_match reading the dictionary once.
         let (r, recording) = recorded_lazy_reader().await;
@@ -6488,8 +6532,8 @@ mod tests {
             .expect("terms without a kept dictionary");
         assert_eq!(
             recording.0.touches(opened, &dictionary),
-            terms.len(),
-            "one read per term"
+            1 + terms.len(),
+            "the dictionary's index, then one block per term"
         );
         let rows = |out: &[ContainsRows]| -> Vec<RoaringBitmap> {
             out.iter().map(|c| c.proven.clone()).collect()
