@@ -1550,7 +1550,7 @@ impl Connection {
         // Search TVFs resolve their leading table-name argument through
         // the catalog at call time (so a table named only inside a TVF —
         // not as a `FROM` relation — still resolves).
-        search_tvf::register_search_tvfs(&ctx, self.clone(), table_reads.clone(), statistics);
+        search_tvf::register_search_tvfs(&ctx, self.clone(), table_reads.clone(), tables.statistics);
         // The graph functions walk an edge table of this catalog by name, or
         // the one attached from another catalog with no name.
         #[cfg(feature = "graph-index")]
