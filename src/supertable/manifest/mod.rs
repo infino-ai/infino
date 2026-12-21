@@ -2312,7 +2312,10 @@ impl ManifestSnapshot {
         let (Some(reference), Some(loader)) = (self.term_index_ref(), self.loader.as_ref()) else {
             return Ok(None);
         };
-        match loader.term_index(reference, &self.options.reader_pool).await {
+        match loader
+            .term_index(reference, &self.options.reader_pool)
+            .await
+        {
             Ok(index) => Ok(Some(index)),
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(e),

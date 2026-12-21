@@ -185,8 +185,7 @@ use crate::{
             },
             fts::{
                 IndexedSuperfile, LocatedTerms, PlanLocations, index_locations_for,
-                memos_from_plan_locations,
-                memos_from_plan_locations_except, plan_locations_for,
+                memos_from_plan_locations, memos_from_plan_locations_except, plan_locations_for,
             },
             group_counts::GroupCounts,
             nan_bounds::{float_columns, without_nan_blind_bounds},
