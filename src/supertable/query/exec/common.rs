@@ -475,22 +475,23 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                 (anon, limit) = passing(limit) => {
                     let excess = anon - limit;
                     let tolerance = tolerance(limit);
-                    if running.0.is_outweighed(excess) {
-                        if excess < tolerance {
-                            continue;
-                        }
+                    let outweighed = running.0.is_outweighed(excess);
+                    if outweighed && excess >= tolerance {
                         return Err(over_process_limit(anon, limit));
                     }
                     // It may be what is growing, so it is stopped at once unless there is likely
                     // memory to give back: a stopped statement's, or kept memory that covers the
-                    // excess. It grows on while that is given back, so it is still watched.
-                    if !stopped_lately() && !kept_covers(excess) {
+                    // excess. It grows on while that is given back, so it is still watched. One
+                    // outweighed waits for the larger one's memory, which goes back to the OS
+                    // through the same hand-back, and leaves what is kept alone.
+                    if !outweighed && !stopped_lately() && !kept_covers(excess) {
                         return Err(over_process_limit(anon, limit));
                     }
+                    let kept = if outweighed { Kept::Stays } else { Kept::MayGo };
                     let over = tokio::select! {
                         biased;
                         anon = process_limit_exceeded(anon + tolerance / GROWTH_DIVISOR) => Some(anon),
-                        over = still_over_after_making_room(limit, Kept::MayGo, LONGEST_REST) => over,
+                        over = still_over_after_making_room(limit, kept, LONGEST_REST) => over,
                         joined = &mut task => return finished(&running.0, joined),
                     };
                     // A larger statement may have grown meanwhile, and be the one to stop.
