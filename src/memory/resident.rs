@@ -116,12 +116,22 @@ const HAND_BACK_EVERY: Duration = SAMPLE_EVERY;
 pub(crate) const ROOM_WAIT: Duration = Duration::from_secs(1);
 
 /// After a hand-back that left the process over, the next also waits this many times as long as
-/// its purges took, up to [`LONGEST_REST`]: on a large heap each is slow and holds up allocation.
+/// its purges took, up to [`LONGEST_REST`], where a purge holds up allocation
+/// ([`PURGE_HOLDS_UP_ALLOCATION`]): on a large heap each is slow.
 const FUTILE_REST: u32 = 4;
 
 /// Half the time a statement waits for room, so a second hand-back falls inside its wait: memory a
 /// statement that finished meanwhile freed is given back before the waiting one is refused.
 pub(crate) const LONGEST_REST: Duration = Duration::from_millis(ROOM_WAIT.as_millis() as u64 / 2);
+
+/// Whether a purge holds up every allocation while it runs: glibc's `malloc_trim` locks each heap
+/// it trims, where mimalloc purges beside allocation.
+const PURGE_HOLDS_UP_ALLOCATION: bool = cfg!(all(
+    not(miri),
+    not(feature = "mimalloc"),
+    target_os = "linux",
+    target_env = "gnu"
+));
 
 /// The hand-back every statement over the limit shares.
 static HAND_BACK: LazyLock<HandBack> =
@@ -460,8 +470,8 @@ pub(crate) fn hand_back_freed_everywhere() -> Duration {
 }
 
 /// One hand-back at a time. After one that left the process over its limit, the next waits
-/// `every`, or longer if that one was slow ([`futile_rest`]), unless a stopped statement let memory
-/// go since that one started, or what is kept between queries can go.
+/// `every`, or longer if that one was slow and purges hold up allocation ([`futile_rest`]), unless a
+/// stopped statement let memory go since that one started, or what is kept between queries can go.
 pub(crate) struct HandBack {
     /// The last hand-back, if it left the process over its limit. Held
     /// while one runs, by the hand-back itself: it runs on if the statement that started it is
@@ -470,6 +480,8 @@ pub(crate) struct HandBack {
     every: Duration,
     /// Whether a stopped statement let memory go after an instant.
     let_go_since: fn(Instant) -> bool,
+    /// Whether a slow purge calls for a longer rest ([`PURGE_HOLDS_UP_ALLOCATION`]).
+    purge_holds_up: bool,
 }
 
 impl HandBack {
@@ -478,7 +490,15 @@ impl HandBack {
             last: Arc::new(AsyncMutex::new(None)),
             every,
             let_go_since,
+            purge_holds_up: PURGE_HOLDS_UP_ALLOCATION,
         }
+    }
+
+    /// The same, with purges that hold up allocation whatever the build.
+    #[cfg(test)]
+    pub(crate) fn holding_up_allocation(mut self) -> Self {
+        self.purge_holds_up = true;
+        self
     }
 
     /// `over`'s reading of a process over its limit, if it is still over after `purge` gives back
@@ -497,7 +517,11 @@ impl HandBack {
         // A start that waited may find the hand-back it waited on brought the process under.
         let anon = over()?;
         let resting = last.as_ref().is_some_and(|futile| {
-            let rest = futile_rest(futile.purging).min(longest_rest);
+            let rest = if self.purge_holds_up {
+                futile_rest(futile.purging).min(longest_rest)
+            } else {
+                Duration::ZERO
+            };
             futile.ended.elapsed() < self.every.max(rest) && !(self.let_go_since)(futile.started)
         });
         if resting && !kept_can_go(anon) {
@@ -1090,7 +1114,7 @@ mod tests {
     /// meanwhile. After one that did not help the next waits longer, but not for good.
     #[tokio::test]
     async fn a_slow_futile_hand_back_holds_the_next_off_for_longer() {
-        let hand_back = HandBack::new(HAND_BACK_EVERY, never_let_go);
+        let hand_back = HandBack::new(HAND_BACK_EVERY, never_let_go).holding_up_allocation();
         let purges = Arc::new(AtomicUsize::new(0));
         let start = || {
             let purge = counting(&purges, Some(OVER));
@@ -1104,6 +1128,24 @@ mod tests {
         sleep(LONGEST_REST).await;
         start().await;
         assert_eq!(purges.load(Ordering::Acquire), 2, "and not for good");
+    }
+
+    /// Where a purge runs beside allocation, a slow one that did not help holds the next off no
+    /// longer than a quick one.
+    #[tokio::test]
+    async fn a_slow_purge_beside_allocation_holds_the_next_off_no_longer() {
+        let mut hand_back = HandBack::new(HAND_BACK_EVERY, never_let_go);
+        hand_back.purge_holds_up = false;
+        let purges = Arc::new(AtomicUsize::new(0));
+        let start = || {
+            let purge = counting(&purges, Some(OVER));
+            let slow = move || (purge().0, ROOM_WAIT);
+            hand_back.over_after(|| Some(OVER), LONGEST_REST, nothing_kept, slow)
+        };
+        start().await;
+        sleep(HAND_BACK_EVERY * 2).await;
+        start().await;
+        assert_eq!(purges.load(Ordering::Acquire), 2);
     }
 
     #[test]
