@@ -352,6 +352,9 @@ fn graft(
             for todo in s.todo.chunk_by(same_commit) {
                 let entries: Vec<Arc<SuperfileEntry>> =
                     todo.iter().map(|(_, e)| Arc::clone(e)).collect();
+                // Taken before the copies are checked: if a sweep deletes one afterwards, the
+                // commit is refused and never lists a superfile that is gone.
+                let ticket = inner.reclaim_fence.ticket();
                 stream::iter(&entries)
                     .map(|e| {
                         let key = e.storage_path();
@@ -387,6 +390,7 @@ fn graft(
                     },
                     vec![],
                     None,
+                    Some(&ticket),
                 )
                 .await;
                 match committed {
@@ -474,7 +478,7 @@ async fn splice_term_index(
         dst.inner(),
         storage,
         "term-index graft",
-        |old: Arc<ManifestSnapshot>| {
+        |old: Arc<ManifestSnapshot>, _| {
             let spliced = &spliced;
             async move {
                 spliced.store(false, Ordering::Relaxed);
@@ -519,7 +523,7 @@ fn freeze(table: &Supertable) -> Result<MergeFreeze, InfinoError> {
         frozen_ms: now_ms(),
     };
     table.block_on_query(async {
-        stamp_with_retries(inner, &storage, "merge freeze", |old| async move {
+        stamp_with_retries(inner, &storage, "merge freeze", |old, _| async move {
             // Checked on the manifest the freeze replaces, so a delete that
             // stamps first refuses the freeze, and one that stamps after
             // finds the table frozen and is refused itself.
