@@ -134,7 +134,7 @@ impl DiskCacheStore {
         verify_crc: bool,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let (mmap, bytes) = mmap_readonly_with_handle(path).map_err(DiskCacheError::Io)?;
-        let reader = open_mapped_reader(&mmap, bytes, OpenOptions { verify_crc })?;
+        let reader = open_mapped_reader(&mmap, bytes, None, OpenOptions { verify_crc })?;
         Ok(self.build_mmap_entry(Arc::new(reader), mmap, size, None))
     }
 
@@ -1023,6 +1023,7 @@ impl DiskCacheStore {
         let reader = match open_mapped_reader(
             &mmap,
             bytes,
+            None,
             OpenOptions {
                 verify_crc: self.config.crc_verification.verifies_on_landing(),
             },
@@ -1162,6 +1163,7 @@ async fn finalize_to_mmap(
         let reader = open_mapped_reader(
             &mmap,
             bytes,
+            None,
             OpenOptions {
                 verify_crc: store.config.crc_verification.verifies_on_landing(),
             },
@@ -1770,9 +1772,17 @@ async fn lazy_background_fill(
         Some(held) => {
             // The vector blob stays in the block cache, so the download writes only the rest.
             let file_bytes = skip_vec.map_or(size, |(_, vec_len)| size.saturating_sub(vec_len));
-            store
+            // Past the defer window, files a statement still holds cannot be evicted for the
+            // room. With none, skip the download as a Warm open with no room stays lazy: it is
+            // not a failure, so a later statement that arms the file and decodes its rows tries
+            // again.
+            match store
                 .reserve_for_fill(uri, fill, file_bytes.saturating_sub(held), true)
-                .await?
+                .await
+            {
+                Err(DiskCacheError::BudgetExceeded) => false,
+                reserved => reserved?,
+            }
         }
         None => store.reserve_for_fill(uri, fill, size, false).await?,
     };
@@ -1838,11 +1848,11 @@ async fn lazy_background_fill(
     };
 
     // No entry holds the file: leave the download on disk, and the next read opens it from there.
-    let Some(block_source) = store
-        .cached
-        .get(uri)
-        .and_then(|entry| entry.block_source().cloned())
-    else {
+    // The lazy entry's footer is already decoded: the swapped-in reader shares it.
+    let Some((block_source, lazy_footer)) = store.cached.get(uri).and_then(|entry| {
+        let source = entry.block_source().cloned()?;
+        Some((source, (!holed).then(|| entry.reader.parquet_metadata())))
+    }) else {
         // Check the bytes as an install would: a file under the cache name has always passed.
         if !holed && store.config.crc_verification.verifies_on_landing() {
             let (_, mapped) = mmap_readonly_with_handle(tmp)?;
@@ -1872,6 +1882,7 @@ async fn lazy_background_fill(
             let reader = open_mapped_reader(
                 &mmap_arc,
                 mapped,
+                lazy_footer,
                 OpenOptions {
                     verify_crc: store.config.crc_verification.verifies_on_landing(),
                 },
@@ -1900,8 +1911,13 @@ async fn lazy_background_fill(
         own_reservation,
     );
     // With no vector hole the mmap serves every range, and the block file is dead weight.
-    if installed.is_some() && !holed {
+    if let Some(installed) = installed.filter(|_| !holed) {
+        // The footer the landing shared is counted now, not at a first scan that may never come;
+        // then, as a scan does after counting a file, a pass over budget lets go of what no query
+        // holds, this file included once its statement ended.
+        store.count_footer(uri, &installed.reader);
         store.drop_block_file(uri);
+        store.heap_budget().release_over_budget_if_due();
     }
     Ok(())
 }
@@ -2125,7 +2141,8 @@ mod tests {
             reader_cache::{
                 OpenTier,
                 block_source::{
-                    BlockCachedSource, CACHE_BLOCK_BYTES, SourceLayout, indexed_filled_bytes,
+                    ArmingStatement, BlockCachedSource, CACHE_BLOCK_BYTES, SourceLayout,
+                    indexed_filled_bytes,
                 },
                 config::{ColdFetchMode, DiskCacheConfig},
                 disk::{
@@ -3188,7 +3205,8 @@ mod tests {
     /// - The file's entry holds the only bytes eviction could free.
     /// - The budget is one byte short of what the download needs.
     ///
-    /// So the download fails, and the entry stays.
+    /// So the download is skipped, as a Warm open with no room stays lazy: not a failure, so a
+    /// later statement may try again. The entry stays.
     #[tokio::test]
     async fn a_download_never_evicts_its_own_file() {
         const ENTRY_BYTES: u64 = 1;
@@ -3200,9 +3218,10 @@ mod tests {
         insert_lazy_entry(&store, uri, ENTRY_BYTES);
         let result = run_fill_of_reserved_bytes(&store, uri).await;
         assert!(
-            matches!(result, Err(DiskCacheError::BudgetExceeded)),
-            "no room: it fails"
+            matches!(result, Ok(())),
+            "no room: it is skipped, not failed"
         );
+        assert!(!store.is_mmap_promoted(&uri), "nothing downloaded");
         assert!(store.is_cached(&uri), "the file's entry stays");
         store.assert_budget_consistent();
     }
@@ -3351,6 +3370,10 @@ mod tests {
     /// How many bytes at the end of a file the corrupt-download test zeroes: enough to break the
     /// footer, which every open reads.
     const CORRUPT_FOOTER_BYTES: usize = 16;
+
+    /// How many bytes at the end of a file the damaged-tail test zeroes: the footer length and
+    /// the trailing magic, which a landing sharing a decoded footer reads nowhere else.
+    const DAMAGED_TAIL_BYTES: usize = 8;
 
     /// However a fill ends, its exit unregisters it, gives back what it still holds reserved and
     /// deletes its partial download, and leaves the file's entry alone: the entry serves reads
@@ -3675,6 +3698,190 @@ mod tests {
             assert!(!tmp.exists(), "the tempfile never outlives the install");
             store.assert_budget_consistent();
         }
+    }
+
+    /// `uri`'s Stream-opened entry and its block source, the way a statement's planning opens a
+    /// file it may read only the metadata of.
+    async fn stream_entry(
+        store: &Arc<DiskCacheStore>,
+        uri: &SuperfileUri,
+    ) -> (Arc<SuperfileReader>, Arc<BlockCachedSource>) {
+        let reader = store
+            .open_for_query(uri, &uri.storage_path(), None, None, ReadIntent::Stream)
+            .await
+            .expect("a Stream open: lazy, charged per block");
+        let source = Arc::clone(
+            store
+                .cached
+                .get(uri)
+                .expect("entry cached")
+                .block_source()
+                .expect("a Stream entry is Paged"),
+        );
+        (reader, source)
+    }
+
+    /// The bytes charged once `other` is read whole and `uri` is opened for a statement, with no
+    /// budget in the way: what the cache holds when `uri`'s download asks for room.
+    async fn charged_before_download(
+        bytes: &Bytes,
+        other: &SuperfileUri,
+        uri: &SuperfileUri,
+    ) -> u64 {
+        let (_dir, store) = test_store_with(|cfg| cfg.disk_budget_bytes = u64::MAX);
+        put_superfile(&store, other, bytes.clone()).await;
+        put_superfile(&store, uri, bytes.clone()).await;
+        let (_other_reader, other_source) = stream_entry(&store, other).await;
+        other_source
+            .range(0, other_source.size())
+            .await
+            .expect("read the other file whole");
+        let _entry = stream_entry(&store, uri).await;
+        store.block_jobs_settled().await;
+        store.stats().current_bytes
+    }
+
+    /// A file armed to download when its rows are decoded, in a cache that holds it only once an
+    /// idle file is evicted, downloads after the statement lets it go: its entry is still cached,
+    /// so the download may evict for its room.
+    #[tokio::test]
+    async fn a_decoded_files_download_evicts_for_its_room_after_the_statement() {
+        let bytes = tiny_superfile_bytes();
+        let size = bytes.len() as u64;
+        let (other, uri) = (SuperfileUri::new_v4(), SuperfileUri::new_v4());
+        let charged = charged_before_download(&bytes, &other, &uri).await;
+        // One byte short of the file on top of what is charged: the download needs the other
+        // file's room, and has it once that file is evicted.
+        let (_dir, store) = test_store_with(|cfg| cfg.disk_budget_bytes = charged + size - 1);
+        put_superfile(&store, &other, bytes.clone()).await;
+        put_superfile(&store, &uri, bytes.clone()).await;
+        let (other_reader, other_source) = stream_entry(&store, &other).await;
+        other_source
+            .range(0, other_source.size())
+            .await
+            .expect("read the other file whole");
+        drop(other_source);
+        drop(other_reader);
+        let (reader, source) = stream_entry(&store, &uri).await;
+        store.block_jobs_settled().await;
+        let statement = Arc::new(ArmingStatement);
+        store.download_on_row_read(&uri, &uri.storage_path(), None, &statement);
+        source.decoding_rows();
+        drop(source);
+        drop(reader);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download settles");
+        assert!(store.is_mmap_promoted(&uri), "the file is on disk whole");
+        assert!(!store.is_cached(&other), "the idle file was evicted for it");
+        store.assert_budget_consistent();
+    }
+
+    /// A file whose download ended without landing is armed again by the next statement whose
+    /// planning opens it, and downloads when that statement decodes its rows: a skipped download
+    /// is retried, never final for the life of the file's entry.
+    #[tokio::test]
+    async fn a_file_whose_download_was_skipped_downloads_when_decoded_again() {
+        let (_dir, store) = test_store();
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+        let (reader, source) = stream_entry(&store, &uri).await;
+        let statement = Arc::new(ArmingStatement);
+        store.download_on_row_read(&uri, &uri.storage_path(), None, &statement);
+        source.decoding_rows();
+        // The download waits while the reader holds the file. Cancel it, as a download that
+        // found no room ends: unregistered, never landing.
+        store.cancel_fill(&uri);
+        store.download_on_row_read(&uri, &uri.storage_path(), None, &statement);
+        source.decoding_rows();
+        drop(source);
+        drop(reader);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the downloads settle");
+        assert!(
+            store.is_mmap_promoted(&uri),
+            "the second decode downloaded it"
+        );
+        store.assert_budget_consistent();
+    }
+
+    /// A download that finds no room while a statement still holds the other files, past the
+    /// defer window, ends quietly: not a failure, so nothing waits out a retry, and the next
+    /// statement that decodes the file's rows downloads it.
+    #[tokio::test]
+    async fn a_download_with_no_room_past_the_defer_window_is_retried_by_the_next_statement() {
+        let bytes = tiny_superfile_bytes();
+        let size = bytes.len() as u64;
+        let (other, uri) = (SuperfileUri::new_v4(), SuperfileUri::new_v4());
+        let charged = charged_before_download(&bytes, &other, &uri).await;
+        // One byte short of the file on top of what is charged: the download needs the other
+        // file's room, which it cannot have while that file is held.
+        let (_dir, store) = test_store_with(|cfg| {
+            cfg.disk_budget_bytes = charged + size - 1;
+            cfg.promotion_defer_timeout = Duration::ZERO;
+        });
+        put_superfile(&store, &other, bytes.clone()).await;
+        put_superfile(&store, &uri, bytes.clone()).await;
+        let (other_reader, other_source) = stream_entry(&store, &other).await;
+        other_source
+            .range(0, other_source.size())
+            .await
+            .expect("read the other file whole");
+        let (reader, source) = stream_entry(&store, &uri).await;
+        store.block_jobs_settled().await;
+        let first = Arc::new(ArmingStatement);
+        store.download_on_row_read(&uri, &uri.storage_path(), None, &first);
+        source.decoding_rows();
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download settles");
+        assert!(
+            !store.is_mmap_promoted(&uri),
+            "no room while the other file is held"
+        );
+        assert!(
+            !store.fills.contains_key(&uri),
+            "skipped, not failed: no download waits out a retry"
+        );
+        drop((first, other_source, other_reader));
+        let next = Arc::new(ArmingStatement);
+        store.download_on_row_read(&uri, &uri.storage_path(), None, &next);
+        source.decoding_rows();
+        drop((source, reader));
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download settles");
+        assert!(
+            store.is_mmap_promoted(&uri),
+            "the next statement downloaded it"
+        );
+        store.assert_budget_consistent();
+    }
+
+    /// An arm whose statement has ended starts nothing: a later statement that decodes the
+    /// file's rows without arming it, as one reading by ranges alone does, downloads nothing.
+    #[tokio::test]
+    async fn an_arm_ends_with_its_statement() {
+        let (_dir, store) = test_store();
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+        let (reader, source) = stream_entry(&store, &uri).await;
+        let statement = Arc::new(ArmingStatement);
+        store.download_on_row_read(&uri, &uri.storage_path(), None, &statement);
+        drop(statement);
+        source.decoding_rows();
+        drop((source, reader));
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("nothing to settle");
+        assert!(!store.is_mmap_promoted(&uri), "nothing downloaded");
+        assert!(store.is_cached(&uri), "the file stays cached by ranges");
     }
 
     /// A finished download is never installed into an empty slot; the fill leaves it on disk
@@ -6424,5 +6631,141 @@ mod tests {
         assert_eq!(leftover_tempfiles(&store), 0, "the temp file is deleted");
         assert_eq!(store.stats().current_bytes, 0, "the reservation came back");
         store.assert_budget_consistent();
+    }
+
+    /// A metadata budget nothing in these tests fills.
+    const UNBOUNDED_HEAP: u64 = 1 << 40;
+    /// A metadata budget any counted file fills.
+    const ONE_BYTE_HEAP: u64 = 1;
+    /// Gap between checks of the metadata budget while a landing finishes.
+    const LANDING_POLL: Duration = Duration::from_millis(5);
+
+    /// A store whose downloads start at once and land while a query holds the file, counting
+    /// decoded metadata against a budget of `budget_bytes` of its own.
+    fn landing_store(budget_bytes: u64) -> (TempDir, Arc<DiskCacheStore>, &'static HeapBudget) {
+        let (dir, store) = test_store_with(|cfg| {
+            cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
+            cfg.promotion_defer_timeout = Duration::ZERO;
+        });
+        let budget = HeapBudget::with_budget(Some(budget_bytes));
+        store.use_heap_budget(budget);
+        (dir, store, budget)
+    }
+
+    /// A download landing over a lazy entry shares the lazy reader's decoded footer, with the page
+    /// index a scan loaded, instead of parsing it again, whether or not a query still holds that
+    /// reader, and counts it against the metadata budget though no statement scanned the file. The
+    /// repeat read finds it mapped, with no fetch and no parse. (A held reader reads the landed
+    /// copy with no GET: see `a_replaced_block_source_reads_the_promoted_copy`.)
+    #[tokio::test]
+    async fn a_landed_file_shares_the_lazy_footer_and_counts_it_unscanned() {
+        for (held, scanned) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (_dir, store, budget) = landing_store(UNBOUNDED_HEAP);
+            let uri = SuperfileUri::new_v4();
+            put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+            // The download waits until the scan has loaded what it loads, so it lands after: one
+            // landing mid-load shares the footer without the index, which a later scan loads again.
+            let downloads = hold_every_fill_slot(&store).await;
+            let lazy = store.reader(&uri).await.expect("lazy cold");
+            // A scan loads the page index into the lazy reader's footer; the landing shares that.
+            let footer = match scanned {
+                true => lazy
+                    .parquet_metadata_with_page_index()
+                    .await
+                    .expect("page index"),
+                false => lazy.parquet_metadata(),
+            };
+            let lazy = held.then_some(lazy);
+            drop(downloads);
+            assert!(
+                poll_until_mmap_promoted(&store, &uri, PROMOTE_TIMEOUT).await,
+                "held {held}"
+            );
+            let deadline = Instant::now() + PROMOTE_TIMEOUT;
+            while budget.charged() == 0 && Instant::now() < deadline {
+                sleep(LANDING_POLL).await;
+            }
+
+            let mapped = store.reader(&uri).await.expect("warm repeat");
+            assert!(
+                Arc::ptr_eq(&mapped.parquet_metadata(), &footer),
+                "the footer is not parsed again, held {held}, scanned {scanned}"
+            );
+            if scanned {
+                let indexed = mapped
+                    .parquet_metadata_with_page_index()
+                    .await
+                    .expect("page index");
+                assert!(
+                    Arc::ptr_eq(&indexed, &footer),
+                    "nor its page index, held {held}"
+                );
+            }
+            assert_eq!(
+                budget.charged(),
+                mapped.footer_heap_bytes(),
+                "the landed footer is counted, held {held}"
+            );
+            assert_eq!(
+                store.stats().n_cold_fetches,
+                1,
+                "no fetch after the landing, held {held}"
+            );
+            drop(lazy);
+        }
+    }
+
+    /// A download landing in the file's lazy entry shares the footer that entry decoded, and still
+    /// has its own tail checked: one whose tail is damaged is refused before the rename.
+    #[tokio::test]
+    async fn a_download_with_a_damaged_tail_does_not_land_in_the_lazy_entry() {
+        let (_dir, store, _budget) = landing_store(UNBOUNDED_HEAP);
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+        let downloads = hold_every_fill_slot(&store).await;
+        let lazy = store.reader(&uri).await.expect("lazy cold");
+        // The object now arrives with a damaged tail, after the lazy entry decoded its footer.
+        let mut damaged = tiny_superfile_bytes().to_vec();
+        let end = damaged.len();
+        damaged[end - DAMAGED_TAIL_BYTES..end].fill(0);
+        store
+            .storage
+            .put_overwrite(&uri.storage_path(), Bytes::from(damaged))
+            .await
+            .expect("overwrite");
+        drop(lazy);
+        drop(downloads);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download ends");
+        assert!(!store.cache_path(&uri).exists(), "nothing lands");
+        assert!(!store.is_mmap_promoted(&uri));
+        assert!(
+            fill_of(&store, &uri).failed_at_us.get().is_some(),
+            "it failed"
+        );
+        assert_eq!(leftover_tempfiles(&store), 0);
+        store.assert_budget_consistent();
+    }
+
+    /// Over its budget, a download that lands after its query let go of the file is counted and
+    /// let go by the landing's own pass, as a scan's pass lets go of the files it no longer holds.
+    #[tokio::test]
+    async fn a_file_landing_unheld_over_budget_is_let_go_by_its_landing() {
+        // One file read cold and let go, behind a budget of one byte, short of memory; then its
+        // download lands.
+        // This test pins that the landing runs the pass its count made due.
+        let (_dir, store, budget) = landing_store(ONE_BYTE_HEAP);
+        budget.set_short_of_memory(true);
+        let uri = SuperfileUri::new_v4();
+        put_superfile(&store, &uri, tiny_superfile_bytes()).await;
+        drop(store.reader(&uri).await.expect("lazy cold"));
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download lands");
+        assert_eq!(store.stats().n_entries, 0, "its landing lets it go");
+        assert_eq!(budget.charged(), 0, "and the count with it");
     }
 }

@@ -1155,6 +1155,15 @@ pub(crate) mod test_support {
             .count()
     }
 
+    /// Take every download slot `store` has, so its downloads wait until the permit drops.
+    pub(crate) async fn hold_every_fill_slot(store: &Arc<DiskCacheStore>) -> OwnedSemaphorePermit {
+        let slots = store.prefetch_semaphore.available_permits() as u32;
+        Arc::clone(&store.prefetch_semaphore)
+            .acquire_many_owned(slots)
+            .await
+            .expect("fill permits")
+    }
+
     /// Take `store`'s only download slot, so a download waits for it until the permit drops.
     pub(crate) async fn hold_fill_slot(store: &Arc<DiskCacheStore>) -> OwnedSemaphorePermit {
         let permit = Arc::clone(&store.prefetch_semaphore)

@@ -16,6 +16,7 @@ use std::{
 use bytes::Bytes;
 use libc::mincore;
 use memmap2::{Advice, Mmap};
+use parquet::file::metadata::ParquetMetaData;
 use rustix::param::page_size;
 use tempfile::{NamedTempFile, TempPath};
 use tracing::debug;
@@ -169,13 +170,18 @@ impl RangeHint for MappedPages {
 }
 
 /// Open the superfile in `bytes`, a mapping of a whole cache file, with its vector reads advised
-/// on `mmap` ahead of the scan.
+/// on `mmap` ahead of the scan. A `footer` another reader of the file already decoded is shared,
+/// not parsed again.
 pub(crate) fn open_mapped_reader(
     mmap: &Arc<Mmap>,
     bytes: Bytes,
+    footer: Option<Arc<ParquetMetaData>>,
     opts: OpenOptions,
 ) -> Result<SuperfileReader, ReadError> {
-    let mut reader = SuperfileReader::open_with(bytes, opts)?;
+    let mut reader = match footer {
+        Some(footer) => SuperfileReader::open_with_footer(bytes, footer, opts)?,
+        None => SuperfileReader::open_with(bytes, opts)?,
+    };
     reader.set_range_hint(Arc::new(MappedPages(Arc::clone(mmap))));
     Ok(reader)
 }

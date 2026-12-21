@@ -3,7 +3,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    future, iter,
+    future::{self, Future},
+    iter,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -11,7 +12,9 @@ use std::{
 use futures::{StreamExt, future::try_join_all, stream};
 use tokio::task::spawn_blocking;
 use tracing::{debug, error, info, warn};
+use uuid::Uuid;
 
+pub(in crate::supertable) mod fence;
 pub(in crate::supertable) mod superseded;
 
 use crate::{
@@ -20,10 +23,14 @@ use crate::{
     supertable::{
         ManifestSnapshot, Supertable,
         error::GcError,
+        gc::fence::Sweeping,
         handle::SupertableInner,
         manifest::{
-            SUPERFILE_DATA_DIR, SUPERFILE_KEY_SUFFIX, SuperfileUri,
-            commit::{MANIFEST_DIR, MANIFEST_PARTS_DIR, POINTER_PATH, manifest_uri},
+            SUPERFILE_DATA_DIR, SUPERFILE_KEY_SUFFIX, SuperfileEntry, SuperfileUri,
+            commit::{
+                MANIFEST_DIR, MANIFEST_PARTS_DIR, POINTER_PATH, PointerFile, manifest_uri,
+                read_pointer,
+            },
             list::RoutingRef,
             part::ContentHash,
             rollups::MANIFEST_ROLLUPS_DIR,
@@ -50,6 +57,19 @@ pub(crate) const DEFAULT_SUPERFILE_RECLAIM_GRACE: Duration = Duration::from_secs
 /// 66 rounds of 70 ms. A DELETE carries no body, so the width costs no memory, and the store
 /// answers them at this rate without refusing.
 pub(crate) const RECLAIM_CONCURRENCY: usize = 256;
+
+/// Most objects one sweep deletes under a single hold of the reclaim fence. The hold is what a
+/// publish on the same handle waits for, so it is bounded at one DELETE wave rather than the whole
+/// sweep: between holds the sweep re-reads the pointer and drops whatever a publish that landed
+/// meanwhile names. One wave is the shortest hold that keeps a compaction's reclaim at full
+/// concurrency; a publish waits behind at most this many deletes.
+const RECLAIM_GATE_BATCH: usize = RECLAIM_CONCURRENCY;
+
+/// Times a batch of deletes is checked against new commits outside the fence before it is checked
+/// once under it. A check outside costs commits nothing, so this only bounds how long a sweep
+/// chases commits landing faster than a check takes: after four lost races in a row the next check
+/// runs under the fence, which holds commits off for it.
+const BATCH_CHECKS_OUTSIDE_THE_FENCE: usize = 4;
 
 /// Most referenced-but-unlisted superfiles one sweep confirms with a HEAD. A table that has lost
 /// more than this is already reported loudly, and a HEAD each for thousands would stall the sweep.
@@ -79,10 +99,10 @@ pub struct GcReport {
     pub delete_errors: u64,
 }
 
-/// Every storage key this manifest version references, and whether its superfile membership was
-/// fully resident. Anything absent from the returned set is an orphan as far as the caller is
-/// concerned, so a key that belongs here and is missed, gets deleted.
-fn build_live_set(manifest: &ManifestSnapshot) -> (HashSet<String>, bool) {
+/// Every storage key this manifest version references besides its superfiles, which the caller
+/// names after ([`name_superfiles`]). Anything absent from the finished set is an orphan as far as
+/// the caller is concerned, so a key that belongs here and is missed, gets deleted.
+fn build_live_set(manifest: &ManifestSnapshot) -> HashSet<String> {
     let mut live = HashSet::new();
 
     // The pointer, and the one manifest list it names. Superseded lists are left out on purpose:
@@ -92,28 +112,16 @@ fn build_live_set(manifest: &ManifestSnapshot) -> (HashSet<String>, bool) {
 
     // The parts, their routing siblings and the list-level blobs, all read off the list.
     live.extend(list_refs(manifest).map(str::to_owned));
+    live
+}
 
-    // Every superfile, but only when the parts are all loaded. A partial view names some of the
-    // superfiles and no more, so the caller must skip `data/` entirely rather than treat the ones
-    // it cannot see as orphans. That is what the flag carries.
-    let superfiles_complete = if let Some(superfiles) = manifest.complete_flat_superfiles() {
-        for sf in superfiles {
-            live.insert(sf.storage_path());
-        }
-        true
-    } else {
-        false
-    };
-
-    // Each resident superfile's tombstone sidecar. `superfiles/` is swept whatever the flag says,
-    // so these have to be named here or a sidecar past the gap is deleted and its deleted rows
-    // come back. The superfile paths repeat what the complete view above already inserted.
-    for sf in manifest.get_all_superfiles() {
+/// Name every one of `superfiles` and its tombstone sidecar in `live`. A sidecar missed here is
+/// deleted once past the gap, and its deleted rows read as live again.
+fn name_superfiles(live: &mut HashSet<String>, superfiles: &[Arc<SuperfileEntry>]) {
+    for sf in superfiles {
         live.insert(sf.storage_path());
         live.insert(WalStore::tombstones_path(sf.superfile_id));
     }
-
-    (live, superfiles_complete)
 }
 
 /// Every object a manifest's list references besides the list itself: the parts, their routing
@@ -153,6 +161,16 @@ fn list_refs(manifest: &ManifestSnapshot) -> impl Iterator<Item = &str> {
     .flatten();
 
     parts.chain(blobs)
+}
+
+/// The centroid graph heads `manifest` names: the stamped graph's, and the last one written when
+/// that differs. Each head names a base and steps (see [`centroid_graph_objects`]).
+fn centroid_graph_heads(manifest: &ManifestSnapshot) -> Vec<&RoutingRef> {
+    let stamped = manifest.slow_vector_state_centroid_graph_blob();
+    let last = manifest
+        .slow_vector_state_centroid_graph_last_blob()
+        .filter(|last| Some(*last) != stamped);
+    stamped.into_iter().chain(last).collect()
 }
 
 /// The base and steps a stored centroid graph names, when `reference` is the head of one. A
@@ -201,28 +219,28 @@ async fn term_index_slices(
 
     // Every slice and, beside it, its tier object: all named by the root,
     // so nothing but the root is read.
-    let uris: Vec<String> = loaded
-        .layers
-        .iter()
-        .flat_map(|layer| &layer.slices)
-        .flat_map(|slice| {
-            [Some(term_index::slice_uri(&slice.content_hash))]
-                .into_iter()
-                .chain([slice.tier.as_ref().map(term_index::tier_uri)])
-        })
-        .flatten()
-        .collect();
-    Ok(uris)
+    Ok(term_index::object_uris(&loaded).collect())
 }
 
-/// Delete `keys`, each one's cached local copy first, at most [`RECLAIM_CONCURRENCY`] in
-/// flight. `on_result` sees every key's outcome as it arrives. Both sweeps delete through here.
+/// Delete `keys`, the batch `sweeping` holds the fence for, each one's cached local copy first, at
+/// most [`RECLAIM_CONCURRENCY`] in flight. `on_result` sees every key's outcome as it arrives. Both
+/// sweeps delete through here. The batch is recorded before any delete, for every publish whose
+/// ticket is taken before the fence is let go, and the fence is let go only once the deletes are
+/// over or the sweep is cancelled part way.
 async fn delete_objects(
     inner: &SupertableInner,
     storage: &Arc<dyn StorageProvider>,
+    mut sweeping: Sweeping<'_>,
     keys: Vec<String>,
     mut on_result: impl FnMut(String, Result<(), StorageError>),
 ) {
+    let swept: Arc<HashSet<String>> = Arc::new(keys.iter().cloned().collect());
+    sweeping.deleting(Arc::clone(&swept));
+    let _batch = DeletingBatch {
+        inner,
+        keys: swept,
+        _sweeping: sweeping,
+    };
     erase_cached_copies(inner, &keys).await;
     stream::iter(keys)
         .map(|key| {
@@ -238,6 +256,25 @@ async fn delete_objects(
             future::ready(())
         })
         .await;
+}
+
+/// A batch of a sweep while its deletes run. Dropped, whether they finished or the sweep was
+/// cancelled part way, it forgets what this handle found stored of them, then lets the fence go.
+struct DeletingBatch<'i, 's> {
+    inner: &'i SupertableInner,
+    keys: Arc<HashSet<String>>,
+    _sweeping: Sweeping<'s>,
+}
+
+impl Drop for DeletingBatch<'_, '_> {
+    fn drop(&mut self) {
+        // Maintenance trusts the record of term-index objects found stored over asking storage
+        // again (see `check_objects`), and a root naming one the batch took must be found out and
+        // rebuilt rather than folded over. Only the batch's are forgotten, the rest stay trusted.
+        // After the deletes, so a record made while they ran goes with them; before the fence,
+        // which drops after this.
+        term_index::forget_seen_objects(&self.inner.term_index_objects_seen, self.keys.iter());
+    }
 }
 
 /// Drop the cached copies of the objects about to be deleted. A sweep's keys mix every kind of
@@ -320,11 +357,9 @@ impl Supertable {
     }
 }
 
-/// Everything one manifest version references, with the `manifest_id` it came from and whether its
-/// superfile membership was fully resident (see [`build_live_set`]).
+/// Everything one manifest version references, with the `manifest_id` it came from.
 struct LiveSet {
     uris: HashSet<String>,
-    superfiles_complete: bool,
     manifest_id: u64,
 }
 
@@ -348,64 +383,406 @@ async fn refresh_to_committed(inner: &SupertableInner) -> Result<(), GcError> {
     })
 }
 
+/// The keys an object names, kept with the reference `K` they were read from, so they are read
+/// again only once the reference moves.
+struct ByRef<K> {
+    read: Option<(K, Arc<HashSet<String>>)>,
+}
+
+impl<K> Default for ByRef<K> {
+    fn default() -> Self {
+        Self { read: None }
+    }
+}
+
+impl<K: PartialEq> ByRef<K> {
+    /// What was read for `reference`, reading it with `read` unless it was read for it last.
+    async fn get_or_read<F>(
+        &mut self,
+        reference: K,
+        read: F,
+    ) -> Result<Arc<HashSet<String>>, GcError>
+    where
+        F: Future<Output = Result<HashSet<String>, GcError>>,
+    {
+        if let Some((read_for, named)) = &self.read
+            && *read_for == reference
+        {
+            return Ok(Arc::clone(named));
+        }
+        let named = Arc::new(read.await?);
+        self.read = Some((reference, Arc::clone(&named)));
+        Ok(named)
+    }
+}
+
+/// What a manifest names through the objects its list points to: a pending drain's superfiles,
+/// the base and steps of its centroid graphs, its term-index root's slices. Each is kept by the
+/// references it was read from: the pending drain is multi-GiB work on a large table, and the
+/// root a request.
+#[derive(Default)]
+struct PointedTo {
+    pending_drain: ByRef<Option<String>>,
+    graphs: ByRef<Vec<String>>,
+    term_index: ByRef<Option<String>>,
+}
+
+impl PointedTo {
+    /// The superfiles `manifest`'s pending drain checkpoint names.
+    async fn pending_drain(
+        &mut self,
+        inner: &SupertableInner,
+        storage: &Arc<dyn StorageProvider>,
+        manifest: &ManifestSnapshot,
+    ) -> Result<Arc<HashSet<String>>, GcError> {
+        let blob = manifest.slow_vector_state_blob();
+        let reference = blob.map(|(uri, _)| uri.to_owned());
+        self.pending_drain
+            .get_or_read(reference, async {
+                let mut named = HashSet::new();
+                if let Some((uri, hash)) = blob
+                    && slow_vector_state::has_pending_drain(storage.as_ref(), uri)
+                        .await
+                        .unwrap_or(true)
+                {
+                    // An unreadable slow-state blob is a permanent storage-level failure
+                    // on that URI (missing, corrupt, or hash-mismatched bytes) — surface
+                    // it through the existing `Storage` variant rather than a dedicated
+                    // public error variant.
+                    let state = slow_vector_state::load_full_state(
+                        storage.as_ref(),
+                        inner.options.metadata_disk_cache.as_ref(),
+                        uri,
+                        &hash,
+                        &manifest.options.legacy_names(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        GcError::Storage(StorageError::Permanent {
+                            uri: uri.to_string(),
+                            source: Box::new(error),
+                        })
+                    })?;
+                    if let Some(pending) = state.pending_drain {
+                        named.extend(pending.entries.iter().map(|entry| entry.storage_path()));
+                    }
+                }
+                Ok(named)
+            })
+            .await
+    }
+
+    /// The base and steps of `manifest`'s stamped and last centroid graphs.
+    async fn graphs(
+        &mut self,
+        storage: &Arc<dyn StorageProvider>,
+        manifest: &ManifestSnapshot,
+    ) -> Result<Arc<HashSet<String>>, GcError> {
+        let heads = centroid_graph_heads(manifest);
+        let reference: Vec<String> = heads.iter().map(|head| head.uri.clone()).collect();
+        self.graphs
+            .get_or_read(reference, async {
+                let mut named = HashSet::new();
+                for head in heads {
+                    named.extend(centroid_graph_objects(storage.as_ref(), head).await?);
+                }
+                Ok(named)
+            })
+            .await
+    }
+
+    /// The slices and tier objects `manifest`'s term-index root names (the root itself is a list
+    /// ref).
+    async fn term_index(
+        &mut self,
+        storage: &Arc<dyn StorageProvider>,
+        manifest: &ManifestSnapshot,
+    ) -> Result<Arc<HashSet<String>>, GcError> {
+        let root = manifest.term_index_ref();
+        self.term_index
+            .get_or_read(root.map(|root| root.uri.clone()), async {
+                Ok(match root {
+                    Some(root) => term_index_slices(storage.as_ref(), root)
+                        .await?
+                        .into_iter()
+                        .collect(),
+                    None => HashSet::new(),
+                })
+            })
+            .await
+    }
+}
+
 /// Keep-set for the manifest this handle currently holds. Callers run [`refresh_to_committed`]
 /// first; this reads no pointer of its own.
 ///
 /// Not cheap on a table with a pending drain checkpoint: hydrating the pending drain re-fetches that
-/// blob and re-hashes it, which is multi-GiB work on a large table. Build it once per manifest
-/// version, never speculatively.
+/// blob and re-hashes it, which is multi-GiB work on a large table. `pointed` keeps it, so it is
+/// read once per checkpoint, never speculatively.
 async fn live_set(
     inner: &SupertableInner,
     storage: &Arc<dyn StorageProvider>,
+    pointed: &mut PointedTo,
 ) -> Result<LiveSet, GcError> {
     let manifest = inner.manifest.load_full();
-    let (mut uris, superfiles_complete) = build_live_set(&manifest);
-
-    if let Some((uri, hash)) = manifest.slow_vector_state_blob()
-        && slow_vector_state::has_pending_drain(storage.as_ref(), uri)
-            .await
-            .unwrap_or(true)
-    {
-        // An unreadable slow-state blob is a permanent storage-level failure
-        // on that URI (missing, corrupt, or hash-mismatched bytes) — surface
-        // it through the existing `Storage` variant rather than a dedicated
-        // public error variant.
-        let state = slow_vector_state::load_full_state(
-            storage.as_ref(),
-            inner.options.metadata_disk_cache.as_ref(),
-            uri,
-            &hash,
-            &manifest.options.legacy_names(),
-        )
+    // A lazily loaded handle holds only the parts it has read, so the rest are read here and
+    // dropped once named: the handle stays as small as it was, and the sweep holds names, not
+    // entries.
+    let mut uris = build_live_set(&manifest);
+    manifest
+        .visit_listed_superfiles(|superfiles| name_superfiles(&mut uris, superfiles))
         .await
         .map_err(|error| {
             GcError::Storage(StorageError::Permanent {
-                uri: uri.to_string(),
+                uri: manifest_uri(manifest.manifest_id),
                 source: Box::new(error),
             })
         })?;
-        if let Some(pending) = state.pending_drain {
-            uris.extend(pending.entries.iter().map(|entry| entry.storage_path()));
+    uris.extend(
+        pointed
+            .pending_drain(inner, storage, &manifest)
+            .await?
+            .iter()
+            .cloned(),
+    );
+    uris.extend(pointed.graphs(storage, &manifest).await?.iter().cloned());
+    uris.extend(
+        pointed
+            .term_index(storage, &manifest)
+            .await?
+            .iter()
+            .cloned(),
+    );
+    Ok(LiveSet {
+        uris,
+        manifest_id: manifest.manifest_id,
+    })
+}
+
+/// The table's pointer as stored now: one small read, and all a batch of deletes
+/// reads under the fence. `None` once the table has no pointer.
+async fn committed_pointer(storage: &dyn StorageProvider) -> Result<Option<PointerFile>, GcError> {
+    read_pointer(storage)
+        .await
+        .map(|pointer| pointer.map(|(pointer, _)| pointer))
+        .map_err(|error| {
+            GcError::Storage(StorageError::Permanent {
+                uri: POINTER_PATH.to_string(),
+                source: Box::new(error),
+            })
+        })
+}
+
+/// Drop from `candidates` what `manifest` names, counting it as kept live.
+async fn keep_named(
+    inner: &SupertableInner,
+    storage: &Arc<dyn StorageProvider>,
+    manifest: &ManifestSnapshot,
+    candidates: &mut Vec<(String, u64, SystemTime)>,
+    pointed: &mut PointedTo,
+    report: &mut GcReport,
+) -> Result<(), GcError> {
+    let keys: HashSet<&str> = candidates.iter().map(|(key, _, _)| key.as_str()).collect();
+    let named = named_among(inner, storage, manifest, &keys, pointed).await?;
+    drop(keys);
+    if !named.is_empty() {
+        debug!(
+            kept = named.len(),
+            manifest_id = manifest.manifest_id,
+            "gc: a commit landed mid-sweep; keeping objects it references"
+        );
+        report.objects_skipped_live += named.len() as u64;
+        candidates.retain(|(key, _, _)| !named.contains(key));
+    }
+    Ok(())
+}
+
+/// The fence for a sweep's batches of deletes, held once what is left to delete has been checked
+/// against the manifest the pointer names.
+///
+/// Under the fence a batch reads only the pointer. If it names the manifest last checked, nothing
+/// landed since and the batch deletes. If not, the fence is let go and the caller checks what is
+/// left against the latest manifest outside it, since commits wait on the fence; past
+/// [`BATCH_CHECKS_OUTSIDE_THE_FENCE`] such checks in a row, commits are landing faster than a check
+/// takes, and the next runs under the fence, which holds them off.
+///
+/// A table dropped and created again at this path is caught only when its pointer names a lower id
+/// than the one checked: the sweep then stops. One that has reached the same id is not told apart,
+/// since the manifest the handle holds does not keep the hash of its list to compare with the
+/// pointer's.
+pub(super) struct BatchFence<'a> {
+    inner: &'a SupertableInner,
+    /// The id of the manifest what is left was last checked against.
+    checked: Option<u64>,
+    checks_outside: usize,
+}
+
+/// What a batch does next.
+pub(super) enum Batch<'a> {
+    /// Nothing landed since the last check: delete.
+    Delete(Sweeping<'a>),
+    /// Check what is left against this manifest, outside the fence, then ask again.
+    Check(Arc<ManifestSnapshot>),
+    /// Check what is left against this manifest under the fence, then delete.
+    CheckThenDelete(Arc<ManifestSnapshot>, Sweeping<'a>),
+}
+
+impl<'a> BatchFence<'a> {
+    /// `checked` is the id of the manifest the handle holds and what is left was checked against,
+    /// if it was.
+    pub(super) fn new(inner: &'a SupertableInner, checked: Option<u64>) -> Self {
+        Self {
+            inner,
+            checked,
+            checks_outside: 0,
         }
     }
 
-    let stamped = manifest.slow_vector_state_centroid_graph_blob();
-    let last = manifest
-        .slow_vector_state_centroid_graph_last_blob()
-        .filter(|last| Some(*last) != stamped);
-    for reference in stamped.into_iter().chain(last) {
-        uris.extend(centroid_graph_objects(storage.as_ref(), reference).await?);
+    /// The id of the manifest what is left was last checked against.
+    pub(super) fn checked(&self) -> Option<u64> {
+        self.checked
     }
 
-    // Every slice the term-index root names (the root itself is a list ref, already in).
-    if let Some(reference) = manifest.term_index_ref() {
-        uris.extend(term_index_slices(storage.as_ref(), reference).await?);
+    pub(super) async fn next(
+        &mut self,
+        storage: &dyn StorageProvider,
+    ) -> Result<Batch<'a>, GcError> {
+        if let Some(checked) = self.checked {
+            let sweeping = self.inner.reclaim_fence.sweep().await;
+            if let Some(pointer) = committed_pointer(storage).await? {
+                // A commit stores the pointer before the handle takes its manifest, and ids never
+                // go back: a pointer below the checked id is a table dropped and created again at
+                // this path, its ids counted from the start. The handle refreshes only forward, so
+                // every check would run against the dropped table's manifest; nothing more is
+                // deleted through it.
+                if pointer.manifest_id < checked {
+                    sweeping.release();
+                    return Err(GcError::Storage(StorageError::Permanent {
+                        uri: POINTER_PATH.to_string(),
+                        source: format!(
+                            "the pointer went back from manifest {checked} to {}: the table was \
+                             replaced",
+                            pointer.manifest_id
+                        )
+                        .into(),
+                    }));
+                }
+                if pointer.manifest_id == checked {
+                    self.checks_outside = 0;
+                    return Ok(Batch::Delete(sweeping));
+                }
+            }
+            if self.checks_outside >= BATCH_CHECKS_OUTSIDE_THE_FENCE {
+                debug!(
+                    checks = self.checks_outside,
+                    "gc: commits kept landing during the check; checking under the fence"
+                );
+                self.checks_outside = 0;
+                let latest = self.refresh().await?;
+                return Ok(Batch::CheckThenDelete(latest, sweeping));
+            }
+            sweeping.release();
+        }
+        self.checks_outside += 1;
+        Ok(Batch::Check(self.refresh().await?))
     }
-    Ok(LiveSet {
-        uris,
-        superfiles_complete,
-        manifest_id: manifest.manifest_id,
-    })
+
+    async fn refresh(&mut self) -> Result<Arc<ManifestSnapshot>, GcError> {
+        refresh_to_committed(self.inner).await?;
+        let latest = self.inner.manifest.load_full();
+        self.checked = Some(latest.manifest_id);
+        Ok(latest)
+    }
+}
+
+/// Which of `keys` `manifest` names, found without building the keep-set. On a view holding every
+/// superfile it is what [`live_set`] keeps of them; on a partial view it keeps every superfile
+/// and sidecar key, where the keep-set reads every part to name them. A batch of deletes is
+/// checked this way against each manifest that lands while the sweep runs, outside the fence:
+/// walking the list and the superfiles costs no allocation per superfile, and an object the list
+/// points to is read again only once its reference moved.
+async fn named_among(
+    inner: &SupertableInner,
+    storage: &Arc<dyn StorageProvider>,
+    manifest: &ManifestSnapshot,
+    keys: &HashSet<&str>,
+    pointed: &mut PointedTo,
+) -> Result<HashSet<String>, GcError> {
+    let list = manifest_uri(manifest.manifest_id);
+    let mut named: HashSet<String> = list_refs(manifest)
+        .chain([POINTER_PATH, list.as_str()])
+        .filter(|uri| keys.contains(uri))
+        .map(str::to_owned)
+        .collect();
+
+    // Superfiles by the uuid their key carries, tombstone sidecars by the superfile's id: the two
+    // differ. A uuid match is confirmed against the entry's own key, which may carry a stem.
+    let mut data: HashMap<Uuid, Vec<&str>> = HashMap::new();
+    let mut tombstones: HashMap<Uuid, Vec<&str>> = HashMap::new();
+    for &key in keys {
+        if let Some(uri) = SuperfileUri::from_storage_path(key) {
+            data.entry(uri.0).or_default().push(key);
+        } else if let Some(id) = WalStore::tombstones_superfile(key) {
+            tombstones.entry(id).or_default().push(key);
+        }
+    }
+    if !data.is_empty() || !tombstones.is_empty() {
+        for sf in manifest.get_all_superfiles() {
+            if let Some(candidates) = data.get(&sf.uri.0) {
+                let path = sf.storage_path();
+                named.extend(
+                    candidates
+                        .iter()
+                        .filter(|key| **key == path)
+                        .map(|key| (*key).to_owned()),
+                );
+            }
+            if let Some(candidates) = tombstones.get(&sf.superfile_id) {
+                let path = WalStore::tombstones_path(sf.superfile_id);
+                named.extend(
+                    candidates
+                        .iter()
+                        .filter(|key| **key == path)
+                        .map(|key| (*key).to_owned()),
+                );
+            }
+        }
+        // A view that holds only some superfiles cannot tell an orphan, or its sidecar, from one
+        // it does not hold.
+        if manifest.complete_flat_superfiles().is_none() {
+            named.extend(data.values().flatten().map(|key| (*key).to_owned()));
+            named.extend(tombstones.values().flatten().map(|key| (*key).to_owned()));
+        }
+        let pending = pointed.pending_drain(inner, storage, manifest).await?;
+        named.extend(
+            keys.iter()
+                .filter(|key| pending.contains(**key))
+                .map(|key| (*key).to_owned()),
+        );
+    }
+    if keys
+        .iter()
+        .any(|key| key.starts_with(SLOW_VECTOR_STATE_STORAGE_PREFIX))
+    {
+        let graphs = pointed.graphs(storage, manifest).await?;
+        named.extend(
+            keys.iter()
+                .filter(|key| graphs.contains(**key))
+                .map(|key| (*key).to_owned()),
+        );
+    }
+    if keys
+        .iter()
+        .any(|key| key.starts_with(TERM_INDEX_STORAGE_PREFIX))
+    {
+        let slices = pointed.term_index(storage, manifest).await?;
+        named.extend(
+            keys.iter()
+                .filter(|key| slices.contains(**key))
+                .map(|key| (*key).to_owned()),
+        );
+    }
+    Ok(named)
 }
 
 /// Delete storage objects not referenced by the current manifest once they are
@@ -419,7 +796,7 @@ async fn live_set(
 ///
 /// The same listing doubles as an integrity check: a superfile the committed manifest references
 /// but storage does not hold is data already lost, and every read or compaction touching it fails
-/// from then on. It runs only over a fully resident membership, the one case `data/` is listed.
+/// from then on. It runs on every sweep, as the keep-set names every superfile the manifest lists.
 /// This sweep serves [`Supertable::gc`], which `optimize` calls once per table per maintenance
 /// pass; the deferred sweep a commit schedules never lists (see [`superseded`]), so ingest never
 /// pays for the check. On a healthy table it costs one pass over the keep-set and a counter:
@@ -449,11 +826,11 @@ pub(super) async fn gc_storage_sweep_for_inner(
 
     refresh_to_committed(inner).await?;
 
+    let mut pointed = PointedTo::default();
     let LiveSet {
         uris: live_uris,
-        superfiles_complete,
         manifest_id: live_manifest_id,
-    } = live_set(inner, &storage).await?;
+    } = live_set(inner, &storage, &mut pointed).await?;
 
     let cutoff = SystemTime::now()
         .checked_sub(safety_gap)
@@ -461,7 +838,7 @@ pub(super) async fn gc_storage_sweep_for_inner(
 
     let mut report = GcReport::default();
 
-    let mut prefixes = vec![
+    let prefixes = [
         MANIFEST_DIR,
         MANIFEST_PARTS_DIR,
         MANIFEST_SUMMARIES_DIR,
@@ -471,13 +848,8 @@ pub(super) async fn gc_storage_sweep_for_inner(
         // Tombstone sidecars under `superfiles/` (live set includes the
         // paths for current superfiles; orphans age out past the safety gap).
         SUPERFILES_DIR,
+        SUPERFILE_DATA_DIR,
     ];
-    if superfiles_complete {
-        prefixes.push(SUPERFILE_DATA_DIR);
-    }
-
-    // `data/` is only listed when membership is complete, so the check needs that too.
-    let check_integrity = superfiles_complete;
 
     let mut candidates: Vec<(String, u64, SystemTime)> = Vec::new();
     // Referenced superfiles the `data/` listing returned. Only a shortfall against the referenced
@@ -494,7 +866,7 @@ pub(super) async fn gc_storage_sweep_for_inner(
     .await?;
     for (prefix, entries) in prefixes.into_iter().zip(listings) {
         // Decided once per prefix. Every referenced key `data/` returns is a superfile.
-        let count_referenced = check_integrity && prefix == SUPERFILE_DATA_DIR;
+        let count_referenced = prefix == SUPERFILE_DATA_DIR;
         for (key, meta) in entries {
             if live_uris.contains(&key) {
                 if count_referenced {
@@ -515,14 +887,10 @@ pub(super) async fn gc_storage_sweep_for_inner(
     // Only superfile keys end in the suffix: the pointer, manifest lists and parts, sidecars and
     // index blobs never do. Were one to, the check would only re-list and HEAD it (finding it
     // present), never report it.
-    let referenced_superfiles = if check_integrity {
-        live_uris
-            .iter()
-            .filter(|key| key.ends_with(SUPERFILE_KEY_SUFFIX))
-            .count()
-    } else {
-        0
-    };
+    let referenced_superfiles = live_uris
+        .iter()
+        .filter(|key| key.ends_with(SUPERFILE_KEY_SUFFIX))
+        .count();
 
     let mut absent = if listed_referenced_superfiles < referenced_superfiles {
         absent_superfiles(&storage, &live_uris).await?
@@ -538,72 +906,106 @@ pub(super) async fn gc_storage_sweep_for_inner(
     // release it rather than carry it alongside the second.
     drop(live_uris);
 
-    // A commit may have landed while the listing ran, so re-read the pointer and put back anything
-    // the newer manifest references. Only the pointer is re-read up front: rebuilding the keep-set
-    // costs a slow-state fetch on a vector table, so it happens solely when the manifest actually
-    // moved. Candidates can only be removed here, never added, so a re-check that comes back with a
-    // partial view keeps more than it should rather than deleting something it cannot see.
-    //
-    // The same re-read vets the absent superfiles, which is why they alone can trigger it: the HEADs
-    // above already ran, so only a key the newer manifest still references is loss.
+    // Absent superfiles are loss only if the manifest still references them once the HEADs above
+    // ran: re-read the pointer and, if the manifest moved, rebuild the keep-set once, outside the
+    // fence, and keep what it references. A commit that landed while the listing ran is otherwise
+    // caught by the first batch's check below. A re-check can only remove candidates, never add,
+    // so a partial view keeps more than it should rather than deleting something it cannot see.
     let mut checked_manifest_id = live_manifest_id;
-    if !candidates.is_empty() || !absent.is_empty() {
+    if !absent.is_empty() {
         refresh_to_committed(inner).await?;
         if inner.manifest.load().manifest_id != live_manifest_id {
-            let recheck = live_set(inner, &storage).await?;
+            let recheck = live_set(inner, &storage, &mut pointed).await?;
             checked_manifest_id = recheck.manifest_id;
             absent.retain_referenced(&recheck.uris);
             let before = candidates.len();
             candidates.retain(|(key, _, _)| !recheck.uris.contains(key));
-
-            let rescued = before - candidates.len();
-            report.objects_skipped_live += rescued as u64;
-            if rescued > 0 {
-                debug!(
-                    rescued,
-                    from_manifest = live_manifest_id,
-                    to_manifest = recheck.manifest_id,
-                    "gc: a commit landed mid-sweep; keeping objects it references"
-                );
-            }
+            report.objects_skipped_live += (before - candidates.len()) as u64;
         }
     }
-
     absent.report(checked_manifest_id);
 
-    let now = SystemTime::now();
+    // A commit may also land between two batches of deletes: what is left is checked against
+    // each manifest that lands, outside the fence, before the batch it falls in is deleted. Under
+    // the fence a batch reads only the pointer (see `BatchFence`). A batch holds the fence until
+    // its slowest DELETE returns: a commit on the handle waits at most that one wave, and a sweep
+    // takes one wave per `RECLAIM_GATE_BATCH` objects, each as long as its slowest delete. That is
+    // slower than one stream over every object, which keeps `RECLAIM_CONCURRENCY` deletes in flight
+    // throughout.
+    let mut fence = BatchFence::new(inner, Some(checked_manifest_id));
     let mut young_superfiles_deleted = 0u64;
-    let mut listed: HashMap<String, (u64, SystemTime)> = HashMap::with_capacity(candidates.len());
-    let keys: Vec<String> = candidates
-        .into_iter()
-        .map(|(key, size, last_modified)| {
-            listed.insert(key.clone(), (size, last_modified));
-            key
-        })
-        .collect();
-    delete_objects(inner, &storage, keys, |key, result| match result {
-        Ok(()) => {
-            let (size, last_modified) = listed[&key];
-            report.objects_deleted += 1;
-            report.bytes_freed += size;
-            let age = now.duration_since(last_modified).unwrap_or_default();
-            if age < YOUNG_SUPERFILE_DELETE_AGE && key.ends_with(SUPERFILE_KEY_SUFFIX) {
-                young_superfiles_deleted += 1;
-                info!(
-                    object = %key,
-                    bytes = size,
-                    age_secs = age.as_secs(),
-                    manifest_id = checked_manifest_id,
-                    "gc: deleted a young superfile unreferenced by the committed manifest"
-                );
+    let now = SystemTime::now();
+    while !candidates.is_empty() {
+        let sweeping = loop {
+            match fence.next(storage.as_ref()).await? {
+                Batch::Delete(sweeping) => break sweeping,
+                Batch::Check(latest) => {
+                    keep_named(
+                        inner,
+                        &storage,
+                        &latest,
+                        &mut candidates,
+                        &mut pointed,
+                        &mut report,
+                    )
+                    .await?;
+                }
+                Batch::CheckThenDelete(latest, sweeping) => {
+                    keep_named(
+                        inner,
+                        &storage,
+                        &latest,
+                        &mut candidates,
+                        &mut pointed,
+                        &mut report,
+                    )
+                    .await?;
+                    break sweeping;
+                }
             }
+        };
+        let listed: HashMap<String, (u64, SystemTime)> = candidates
+            .drain(..candidates.len().min(RECLAIM_GATE_BATCH))
+            .map(|(key, size, last_modified)| (key, (size, last_modified)))
+            .collect();
+        // Empty only when the check took every candidate left, so the sweep is done.
+        if listed.is_empty() {
+            sweeping.release();
+            break;
         }
-        Err(e) => {
-            warn!(object = %key, error = %e, "gc: failed to delete orphan object");
-            report.delete_errors += 1;
-        }
-    })
-    .await;
+        checked_manifest_id = fence.checked().unwrap_or(checked_manifest_id);
+        let keys: Vec<String> = listed.keys().cloned().collect();
+        let manifest_id = checked_manifest_id;
+        delete_objects(
+            inner,
+            &storage,
+            sweeping,
+            keys,
+            |key, result| match result {
+                Ok(()) => {
+                    let (size, last_modified) = listed[&key];
+                    report.objects_deleted += 1;
+                    report.bytes_freed += size;
+                    let age = now.duration_since(last_modified).unwrap_or_default();
+                    if age < YOUNG_SUPERFILE_DELETE_AGE && key.ends_with(SUPERFILE_KEY_SUFFIX) {
+                        young_superfiles_deleted += 1;
+                        info!(
+                            object = %key,
+                            bytes = size,
+                            age_secs = age.as_secs(),
+                            manifest_id,
+                            "gc: deleted a young superfile unreferenced by the committed manifest"
+                        );
+                    }
+                }
+                Err(e) => {
+                    warn!(object = %key, error = %e, "gc: failed to delete orphan object");
+                    report.delete_errors += 1;
+                }
+            },
+        )
+        .await;
+    }
 
     // A routine sweep stays at `debug`. One that deleted a young superfile (only possible with a
     // gap shorter than a commit can take) or failed a delete is the one worth reading.
@@ -621,7 +1023,6 @@ pub(super) async fn gc_storage_sweep_for_inner(
             deleted = report.objects_deleted,
             bytes_freed = report.bytes_freed,
             manifest_id = checked_manifest_id,
-            superfiles_complete,
             "gc sweep complete"
         );
     }
@@ -720,6 +1121,7 @@ async fn absent_superfiles(
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
+    use bytes::Bytes;
     use tempfile::tempdir;
     use tracing::Level;
     use uuid::Uuid;
@@ -730,6 +1132,8 @@ mod tests {
         superfile::vector::hnsw::{Hnsw, HnswParams, Sq16Scorer},
         supertable::{
             SupertableOptions,
+            error::CommitError,
+            gc::fence::{PublishTicket, ReclaimFence},
             manifest::{
                 ManifestSnapshot, ScalarStats, SuperfileEntry, SuperfileUri,
                 list::{
@@ -743,7 +1147,7 @@ mod tests {
             schema::FieldId,
             slow_vector_state,
         },
-        test_helpers::{capture_logs, default_supertable_options},
+        test_helpers::{build_title_batch, capture_logs, default_supertable_options},
     };
 
     /// The hidden vector index sweeps through a `PrefixedStorageProvider`, which
@@ -783,12 +1187,53 @@ mod tests {
     /// ManifestSnapshot id for a single-list live-set fixture.
     const TEST_MANIFEST_ID: u64 = 0;
 
+    /// Vectors in, and dimensions of, the router graph [`write_router_head`] writes: one unit
+    /// vector per axis.
+    const TEST_GRAPH_DIM: u32 = 4;
+
+    /// Store a router graph head naming `base_hash` as its base and `step_hash` as its one step.
+    async fn write_router_head(
+        storage: &dyn StorageProvider,
+        base_hash: ContentHash,
+        step_hash: ContentHash,
+    ) -> RoutingRef {
+        let dim = TEST_GRAPH_DIM as usize;
+        let vectors: Vec<Vec<f32>> = (0..dim)
+            .map(|i| {
+                let mut v = vec![0.0; dim];
+                v[i] = 1.0;
+                v
+            })
+            .collect();
+        let graph = Hnsw::build_serial(
+            &Sq16Scorer::from_unit_vectors(&vectors, dim),
+            HnswParams::default(),
+        );
+        let keys = (0..TEST_GRAPH_DIM)
+            .map(|i| Some((Uuid::from_u128(1), None, i)))
+            .collect();
+        let base = GraphBase::new(keys, graph).expect("base");
+        let mut head = GraphHead::of_base(
+            GraphRole::Router,
+            FieldId(1),
+            TEST_GRAPH_DIM,
+            base_hash,
+            1,
+            &base,
+        );
+        head.steps.push((step_hash, 1));
+        slow_vector_state::write_resident_index_blob(storage, head.to_bytes())
+            .await
+            .expect("write head")
+    }
+
     fn opts() -> Arc<SupertableOptions> {
         Arc::new(default_supertable_options())
     }
 
     fn sf_entry(uri: SuperfileUri) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
+            constant_columns: None,
             physical_schema: None,
             stem: None,
             birth_version: 0,
@@ -807,11 +1252,18 @@ mod tests {
         })
     }
 
+    /// [`build_live_set`] with every superfile `manifest` holds named, as
+    /// the sweep names them.
+    fn keep_set(manifest: &ManifestSnapshot) -> HashSet<String> {
+        let mut live = build_live_set(manifest);
+        name_superfiles(&mut live, manifest.get_all_superfiles());
+        live
+    }
+
     #[test]
     fn build_live_set_contains_pointer_and_manifest_uri() {
         let manifest = ManifestSnapshot::empty(opts());
-        let (live, superfiles_complete) = build_live_set(&manifest);
-        assert!(superfiles_complete);
+        let live = keep_set(&manifest);
         assert!(live.contains(POINTER_PATH));
         assert!(live.contains(&manifest_uri(manifest.manifest_id)));
     }
@@ -820,8 +1272,7 @@ mod tests {
     fn build_live_set_contains_superfile_uris() {
         let uri = SuperfileUri::new_v4();
         let manifest = ManifestSnapshot::empty(opts()).with_appended(vec![sf_entry(uri)]);
-        let (live, superfiles_complete) = build_live_set(&manifest);
-        assert!(superfiles_complete);
+        let live = keep_set(&manifest);
         assert!(live.contains(&uri.storage_path()));
     }
 
@@ -839,8 +1290,7 @@ mod tests {
         assert_eq!(named_key, format!("data/customers-{}.sf.parquet", uri.0));
 
         let manifest = ManifestSnapshot::empty(opts()).with_appended(vec![Arc::new(entry)]);
-        let (live, superfiles_complete) = build_live_set(&manifest);
-        assert!(superfiles_complete);
+        let live = keep_set(&manifest);
         assert!(live.contains(&named_key), "the named key is what is kept");
         assert!(
             !live.contains(&uri.storage_path()),
@@ -905,24 +1355,13 @@ mod tests {
                     content_hash: ContentHash::of(b"part"),
                     routing: None,
                     id_range: (0, 0),
-                    scalar_stats_agg: HashMap::new(),
+                    scalar_stats_agg: Default::default(),
                     fts_summary_agg: Default::default(),
                     fts_length_totals: None,
                     summaries,
                 }],
             }),
         )
-    }
-
-    #[test]
-    fn build_live_set_marks_lazy_part_membership_incomplete() {
-        let dir = tempdir().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let manifest = lazy_part_manifest(storage, None, RollupsAt::Inline);
-
-        let (_, superfiles_complete) = build_live_set(&manifest);
-        assert!(!superfiles_complete);
     }
 
     /// A part's summaries section is live while the list names it: the
@@ -939,7 +1378,7 @@ mod tests {
         };
         let manifest = lazy_part_manifest(storage, Some(section.clone()), RollupsAt::Inline);
 
-        let (live, _) = build_live_set(&manifest);
+        let live = keep_set(&manifest);
         assert!(live.contains(&section.uri));
     }
 
@@ -964,7 +1403,7 @@ mod tests {
             };
             let manifest = lazy_part_manifest(storage, None, rollups);
 
-            let (live, _) = build_live_set(&manifest);
+            let live = keep_set(&manifest);
             assert!(live.contains(&reference.uri), "stored {stored}");
         }
     }
@@ -1000,8 +1439,7 @@ mod tests {
         let uri = SuperfileUri::new_v4();
         let manifest = ManifestSnapshot::empty(opts()).with_appended(vec![sf_entry(uri)]);
         assert_eq!(manifest.manifest_id, 1);
-        let (live, superfiles_complete) = build_live_set(&manifest);
-        assert!(superfiles_complete);
+        let live = keep_set(&manifest);
         assert!(!live.contains(&manifest_uri(0)));
         assert!(!live.contains(&manifest_uri(2)));
     }
@@ -1059,8 +1497,7 @@ mod tests {
                 parts: Vec::new(),
             }),
         );
-        let (live, superfiles_complete) = build_live_set(&manifest);
-        assert!(superfiles_complete);
+        let live = keep_set(&manifest);
         assert!(live.contains(&uri), "referenced blob must be live");
         assert!(
             live.contains(&section_uri),
@@ -1073,8 +1510,7 @@ mod tests {
 
         // A manifest without a ref keeps nothing under the prefix live.
         let bare = ManifestSnapshot::empty(opts());
-        let (live, superfiles_complete) = build_live_set(&bare);
-        assert!(superfiles_complete);
+        let live = keep_set(&bare);
         assert!(!live.contains(&uri));
     }
 
@@ -1105,6 +1541,8 @@ mod tests {
         let settled = slow_vector_state::write_state(storage.as_ref(), None, &[], None)
             .await
             .expect("settled");
+        // One across both: a moved blob is read again, not served from the first read.
+        let mut pointed = PointedTo::default();
         for (published, kept) in [(checkpoint, true), (settled, false)] {
             let manifest = st.inner().manifest.load_full().with_slow_vector_state(
                 published.uri,
@@ -1114,7 +1552,9 @@ mod tests {
                 None,
             );
             st.inner().manifest.store(Arc::new(manifest));
-            let live = live_set(st.inner(), &storage).await.expect("live set");
+            let live = live_set(st.inner(), &storage, &mut pointed)
+                .await
+                .expect("live set");
             assert_eq!(live.uris.contains(&pinned.storage_path()), kept);
         }
     }
@@ -1125,28 +1565,9 @@ mod tests {
     async fn a_centroid_graph_head_names_its_base_and_steps() {
         let dir = tempdir().expect("tempdir");
         let storage = LocalFsStorageProvider::new(dir.path()).expect("provider");
-        let vectors: Vec<Vec<f32>> = (0..4)
-            .map(|i| {
-                let mut v = vec![0.0; 4];
-                v[i] = 1.0;
-                v
-            })
-            .collect();
-        let graph = Hnsw::build_serial(
-            &Sq16Scorer::from_unit_vectors(&vectors, 4),
-            HnswParams::default(),
-        );
-        let keys = (0..4)
-            .map(|i| Some((Uuid::from_u128(1), None, i)))
-            .collect();
-        let base = GraphBase::new(keys, graph).expect("base");
         let base_hash = ContentHash::of(b"base");
         let step_hash = ContentHash::of(b"step");
-        let mut head = GraphHead::of_base(GraphRole::Router, FieldId(1), 4, base_hash, 1, &base);
-        head.steps.push((step_hash, 1));
-        let head_ref = slow_vector_state::write_resident_index_blob(&storage, head.to_bytes())
-            .await
-            .expect("write head");
+        let head_ref = write_router_head(&storage, base_hash, step_hash).await;
         assert_eq!(
             centroid_graph_objects(&storage, &head_ref)
                 .await
@@ -1176,6 +1597,110 @@ mod tests {
                 .expect("missing")
                 .is_empty()
         );
+    }
+
+    /// A swept graph base that the base manifest's head names too gives the attempt up once per
+    /// batch that deleted it: the caller puts it back, and a later batch that deletes it again is
+    /// checked again. One nobody puts back lands on the next attempt, as without the fence. Over a
+    /// base manifest naming no head, every attempt is given up. A base head that is gone, swept
+    /// with its graph by a sweep that did not see the base, is taken to name the graph base: given
+    /// up once, then it lands. Taking it to name nothing gave up every attempt.
+    #[test]
+    fn a_swept_object_the_base_names_gives_up_one_attempt_per_batch() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = table_with_superfiles(&storage, &["alpha"]);
+        let graph_base_hash = ContentHash::of(b"graph base");
+        let graph_base = slow_vector_state::storage_path(&graph_base_hash);
+        let (base_head, new_head) = st.block_on_query(async {
+            (
+                write_router_head(storage.as_ref(), graph_base_hash, ContentHash::of(b"old")).await,
+                write_router_head(storage.as_ref(), graph_base_hash, ContentHash::of(b"new")).await,
+            )
+        });
+        let without_head = st.inner().manifest.load_full();
+        let with_head = |head: &RoutingRef| {
+            let state = ContentHash::of(b"state");
+            let centroids = ContentHash::of(b"centroids");
+            without_head.with_slow_vector_state(
+                slow_vector_state::storage_path(&state),
+                state,
+                RoutingRef {
+                    uri: slow_vector_state::storage_path(&centroids),
+                    content_hash: centroids,
+                },
+                None,
+                Some(head.clone()),
+            )
+        };
+        let (base, manifest) = (with_head(&base_head), with_head(&new_head));
+        let fence = Arc::new(ReclaimFence::default());
+        let publish = |ticket: &PublishTicket, base: &ManifestSnapshot| {
+            st.block_on_query(
+                ticket.publish(storage.as_ref(), base, &manifest, &[], async {
+                    Ok::<_, CommitError>(())
+                }),
+            )
+        };
+        let refused = |result: Result<(), CommitError>, why: &str| {
+            assert!(
+                matches!(&result, Err(CommitError::SweptObject { uri }) if *uri == graph_base),
+                "{why}: {result:?}"
+            );
+        };
+        // A batch of a sweep deletes the graph base, stored or not.
+        let sweep = || {
+            st.block_on_query(async {
+                let mut sweeping = fence.sweep().await;
+                sweeping.deleting(Arc::new(HashSet::from([graph_base.clone()])));
+                if storage.head(&graph_base).await.is_ok() {
+                    storage.delete(&graph_base).await.expect("delete");
+                }
+            })
+        };
+        let put_back = || {
+            st.block_on_query(storage.put_overwrite(&graph_base, Bytes::from_static(b"base")))
+                .expect("put the graph base back")
+        };
+
+        let ticket = fence.ticket();
+        sweep();
+        refused(
+            publish(&ticket, &base),
+            "the first batch gives the attempt up",
+        );
+        put_back();
+        sweep();
+        refused(
+            publish(&ticket, &base),
+            "a later batch deleted what was put back",
+        );
+        put_back();
+        publish(&ticket, &base).expect("what was put back is stored");
+
+        let ticket = fence.ticket();
+        sweep();
+        refused(
+            publish(&ticket, &base),
+            "the batch gives the attempt up once",
+        );
+        publish(&ticket, &base).expect("nobody puts it back: it lands as without the fence");
+
+        let ticket = fence.ticket();
+        sweep();
+        refused(publish(&ticket, &without_head), "the base names no head");
+        refused(publish(&ticket, &without_head), "still a lost race");
+
+        st.block_on_query(storage.delete(&base_head.uri))
+            .expect("sweep the base's head");
+        let ticket = fence.ticket();
+        sweep();
+        refused(
+            publish(&ticket, &base),
+            "the base's head is gone: given up once",
+        );
+        publish(&ticket, &base).expect("then it lands as without the fence");
     }
 
     /// A referenced centroid-router section is live and survives a sweep. The
@@ -1231,7 +1756,7 @@ mod tests {
                 parts: Vec::new(),
             }),
         );
-        let (live, _) = build_live_set(&manifest);
+        let live = keep_set(&manifest);
         assert!(
             live.contains(&centroid_graph_uri),
             "referenced centroid-router section must be live"
@@ -1394,9 +1919,7 @@ mod tests {
             .expect("create");
         for title in titles {
             let mut writer = st.writer().expect("writer");
-            writer
-                .append(&crate::test_helpers::build_title_batch(&[title]))
-                .expect("append");
+            writer.append(&build_title_batch(&[title])).expect("append");
             writer.commit().expect("commit");
         }
         st
@@ -1425,6 +1948,263 @@ mod tests {
                 .block_on(gc_storage_sweep_for_inner(st.inner(), Duration::ZERO))
                 .expect("sweep")
         })
+    }
+
+    /// What a batch's re-check keeps of a set of keys is what the whole keep-set keeps of them:
+    /// every kind of object the table stores, referenced or not, superfiles and their tombstone
+    /// sidecars, orphans of each kind, and keys in no stored shape at all.
+    #[test]
+    fn a_batch_recheck_keeps_what_the_keep_set_keeps() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = table_with_superfiles(&storage, &["alphatoken marker", "betatoken marker"]);
+        let manifest = st.inner().manifest.load_full();
+        let live_id = manifest.get_all_superfiles()[0].superfile_id;
+        let orphan_id = Uuid::new_v4();
+
+        let mut keys: HashSet<String> = st
+            .block_on_query(storage.list_with_prefix_metadata(""))
+            .expect("list")
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        keys.extend([
+            WalStore::tombstones_path(live_id),
+            // The live superfile's id spelled another way: not its sidecar.
+            format!(
+                "{SUPERFILES_DIR}/{}.tombstones",
+                live_id.simple().to_string().to_uppercase()
+            ),
+            WalStore::tombstones_path(orphan_id),
+            SuperfileUri(orphan_id).storage_path(),
+            // A live superfile's uuid under a stem the manifest does not name.
+            format!(
+                "{SUPERFILE_DATA_DIR}/stem-{}{SUPERFILE_KEY_SUFFIX}",
+                manifest.get_all_superfiles()[0].uri.0
+            ),
+            format!("{SUPERFILES_DIR}/not-a-uuid.tombstones"),
+            format!("{TERM_INDEX_STORAGE_PREFIX}/slices/orphan"),
+            format!("{MANIFEST_PARTS_DIR}/orphan"),
+            manifest_uri(manifest.manifest_id + 1),
+        ]);
+
+        let (live, complete) = st.block_on_query(async {
+            let mut pointed = PointedTo::default();
+            let set = live_set(st.inner(), &storage, &mut pointed)
+                .await
+                .expect("live set");
+            let complete = st
+                .inner()
+                .manifest
+                .load()
+                .complete_flat_superfiles()
+                .is_some();
+            (set.uris, complete)
+        });
+        assert!(complete);
+        let named = st.block_on_query(async {
+            let mut pointed = PointedTo::default();
+            let keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            named_among(st.inner(), &storage, &manifest, &keys, &mut pointed)
+                .await
+                .expect("named")
+        });
+
+        let expected: HashSet<String> = keys.intersection(&live).cloned().collect();
+        assert_eq!(named, expected);
+        assert!(named.contains(&WalStore::tombstones_path(live_id)));
+        assert!(!named.contains(&WalStore::tombstones_path(orphan_id)));
+        assert!(
+            named
+                .iter()
+                .any(|key| key.starts_with(TERM_INDEX_STORAGE_PREFIX)),
+            "the fixture has a term index: {named:?}"
+        );
+    }
+
+    /// What [`named_among`] names of `keys` against the handle's manifest, what [`live_set`]
+    /// keeps for it, and whether that view holds every superfile. Each reads with its own
+    /// [`PointedTo`], so neither answers from the other's reads.
+    fn named_and_kept(
+        st: &Supertable,
+        storage: &Arc<dyn StorageProvider>,
+        keys: &HashSet<String>,
+    ) -> (HashSet<String>, HashSet<String>, bool) {
+        st.block_on_query(async {
+            let manifest = st.inner().manifest.load_full();
+            let kept = live_set(st.inner(), storage, &mut PointedTo::default())
+                .await
+                .expect("live set");
+            let keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            let named = named_among(
+                st.inner(),
+                storage,
+                &manifest,
+                &keys,
+                &mut PointedTo::default(),
+            )
+            .await
+            .expect("named");
+            let complete = manifest.complete_flat_superfiles().is_some();
+            (named, kept.uris, complete)
+        })
+    }
+
+    /// Every key under the table's storage root.
+    fn stored_keys(st: &Supertable, storage: &Arc<dyn StorageProvider>) -> HashSet<String> {
+        st.block_on_query(storage.list_with_prefix_metadata(""))
+            .expect("list")
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// The batch recheck agrees with the keep-set on what only objects the list points to name:
+    /// a pending drain's superfiles, a centroid graph head's base and steps, and a superfile
+    /// stored under a stem.
+    #[test]
+    fn a_batch_recheck_keeps_what_the_keep_set_keeps_through_pointed_objects() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = table_with_superfiles(&storage, &["alphatoken marker"]);
+        let pinned = sf_entry(SuperfileUri::new_v4());
+        let mut stemmed = (*sf_entry(SuperfileUri::new_v4())).clone();
+        stemmed.stem = Some("events".into());
+        let base_hash = ContentHash::of(b"base");
+        let step_hash = ContentHash::of(b"step");
+
+        let (checkpoint, head_ref) = st.block_on_query(async {
+            let pending = slow_vector_state::PendingDrainState {
+                metadata: b"epoch".to_vec(),
+                entries: vec![Arc::clone(&pinned)],
+            };
+            let checkpoint = slow_vector_state::write_state_for_stamp(
+                storage.as_ref(),
+                None,
+                &[],
+                Some(&pending),
+                None,
+                None,
+            )
+            .await
+            .expect("checkpoint");
+            let head_ref = write_router_head(storage.as_ref(), base_hash, step_hash).await;
+            (checkpoint, head_ref)
+        });
+        let manifest = st
+            .inner()
+            .manifest
+            .load_full()
+            .with_slow_vector_state(
+                checkpoint.uri,
+                checkpoint.content_hash,
+                checkpoint.centroids,
+                None,
+                Some(head_ref),
+            )
+            .with_appended(vec![Arc::new(stemmed.clone())]);
+        st.inner().manifest.store(Arc::new(manifest));
+
+        let base_key = slow_vector_state::storage_path(&base_hash);
+        let step_key = slow_vector_state::storage_path(&step_hash);
+        let orphan_state = slow_vector_state::storage_path(&ContentHash::of(b"orphan"));
+        let mut keys = stored_keys(&st, &storage);
+        keys.extend([
+            pinned.storage_path(),
+            base_key.clone(),
+            step_key.clone(),
+            orphan_state.clone(),
+            stemmed.storage_path(),
+            stemmed.uri.storage_path(),
+            WalStore::tombstones_path(stemmed.superfile_id),
+        ]);
+
+        let (named, kept, complete) = named_and_kept(&st, &storage, &keys);
+        assert!(
+            complete,
+            "a table with slow vector state lists every superfile"
+        );
+        let expected: HashSet<String> = keys.intersection(&kept).cloned().collect();
+        assert_eq!(named, expected);
+        for live in [
+            pinned.storage_path(),
+            base_key,
+            step_key,
+            stemmed.storage_path(),
+            WalStore::tombstones_path(stemmed.superfile_id),
+        ] {
+            assert!(named.contains(&live), "{live} is named: {named:?}");
+        }
+        assert!(
+            !named.contains(&stemmed.uri.storage_path()),
+            "the unstemmed key is not where the stemmed superfile's bytes are"
+        );
+        assert!(!named.contains(&orphan_state));
+    }
+
+    /// On a view holding only some superfiles, the batch recheck keeps at least what the
+    /// keep-set keeps, and every superfile and sidecar besides: it cannot tell an orphan from a
+    /// superfile in a part it has not loaded.
+    #[test]
+    fn a_batch_recheck_on_a_partial_view_keeps_every_superfile_and_sidecar() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let part_per_commit =
+            |options: SupertableOptions| options.with_part_size_threshold_bytes(1);
+        let st = Supertable::create(part_per_commit(
+            default_supertable_options().with_storage(Arc::clone(&storage)),
+        ))
+        .expect("create");
+        for title in ["alphatoken marker", "betatoken marker", "gammatoken marker"] {
+            let mut writer = st.writer().expect("writer");
+            writer.append(&build_title_batch(&[title])).expect("append");
+            writer.commit().expect("commit");
+        }
+        drop(st);
+        let lazy = Supertable::open(part_per_commit(
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_eager_load_threshold(0),
+        ))
+        .expect("open");
+
+        let orphan_id = Uuid::new_v4();
+        let orphan_part = format!("{MANIFEST_PARTS_DIR}/orphan");
+        let mut keys = stored_keys(&lazy, &storage);
+        keys.extend([
+            SuperfileUri(orphan_id).storage_path(),
+            WalStore::tombstones_path(orphan_id),
+            orphan_part.clone(),
+        ]);
+
+        let (named, kept, complete) = named_and_kept(&lazy, &storage, &keys);
+        assert!(!complete, "the lazy open holds only some superfiles");
+        let missing: Vec<&String> = keys
+            .intersection(&kept)
+            .filter(|key| !named.contains(*key))
+            .collect();
+        assert!(missing.is_empty(), "the keep-set keeps these: {missing:?}");
+        let superfile_objects: Vec<&String> = keys
+            .iter()
+            .filter(|key| {
+                SuperfileUri::from_storage_path(key).is_some()
+                    || WalStore::tombstones_superfile(key).is_some()
+            })
+            .collect();
+        assert!(
+            superfile_objects.len() > 3,
+            "the fixture stores superfiles: {keys:?}"
+        );
+        for key in superfile_objects {
+            assert!(named.contains(key), "{key} is kept on a partial view");
+        }
+        assert!(
+            !named.contains(&orphan_part),
+            "keys outside the superfiles are still checked"
+        );
     }
 
     /// Lines reporting loss, under the stable message operators alert on.
@@ -1458,6 +2238,55 @@ mod tests {
             "the present superfile is not named: {logs}"
         );
         assert!(dir.path().join(&kept).exists(), "{report:?}");
+    }
+
+    /// A handle that loads parts on demand still lists `data/` and checks it: an orphaned superfile
+    /// past the gap is deleted, the listed ones stay, and a listed one deleted behind the table's
+    /// back is reported as loss.
+    #[test]
+    fn a_lazy_sweep_reclaims_an_orphan_and_reports_a_lost_superfile() {
+        let dir = tempdir().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let part_per_commit = || {
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_part_size_threshold_bytes(1)
+        };
+        let st = Supertable::create(part_per_commit()).expect("create");
+        for title in ["alphatoken marker", "betatoken marker", "gammatoken marker"] {
+            let mut writer = st.writer().expect("writer");
+            writer.append(&build_title_batch(&[title])).expect("append");
+            writer.commit().expect("commit");
+        }
+        let [lost, listed @ ..] =
+            <[String; 3]>::try_from(superfile_keys(&st)).expect("three superfiles");
+        drop(st);
+        let lazy =
+            Supertable::open(part_per_commit().with_eager_load_threshold(0)).expect("open lazily");
+        assert!(
+            lazy.inner()
+                .manifest
+                .load()
+                .complete_flat_superfiles()
+                .is_none(),
+            "the lazy open holds only some superfiles"
+        );
+        let orphan = SuperfileUri::new_v4().storage_path();
+        let orphan_path = dir.path().join(&orphan);
+        std::fs::create_dir_all(orphan_path.parent().expect("data dir")).expect("data dir");
+        std::fs::write(&orphan_path, b"bytes no manifest lists").expect("orphan");
+        std::fs::remove_file(dir.path().join(&lost)).expect("delete behind the table");
+
+        let (report, logs) = sweep_logging(&lazy);
+
+        assert!(!orphan_path.exists(), "the orphan is deleted: {report:?}");
+        for key in &listed {
+            assert!(dir.path().join(key).exists(), "{key} stays: {report:?}");
+        }
+        let lines = loss_lines(&logs);
+        assert_eq!(lines.len(), 1, "exactly the lost superfile: {logs}");
+        assert!(lines[0].contains(&lost), "{logs}");
     }
 
     /// The race the ordering exists for: between the sweep's keep-set and its listing, a compaction

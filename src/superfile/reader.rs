@@ -29,7 +29,7 @@ use std::{
     str,
     sync::{
         Arc, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -141,6 +141,20 @@ pub(crate) fn vector_layout_from_kv(kv_map: &HashMap<String, String>) -> VectorL
         .get(kv::VEC_LAYOUT)
         .and_then(|s| VectorLayout::from_kv_value(s))
         .unwrap_or(VectorLayout::Ivf)
+}
+
+/// Whether the key-values describe a cell-packed file none of whose rows
+/// has a vector: the vector columns are declared, the packed cell list is
+/// recorded and empty, and there is no vector blob. Said outright by the
+/// file, so a blob lost from any other file still reads as malformed.
+pub(crate) fn packed_without_vectors(kv_map: &HashMap<String, String>) -> bool {
+    vector_layout_from_kv(kv_map) == VectorLayout::MultiCellIvf
+        && kv_map.contains_key(kv::VEC_COLUMNS)
+        && kv_map
+            .get(kv::VEC_CELLS)
+            .is_some_and(|cells| cells.trim() == "[]")
+        && !kv_map.contains_key(kv::VEC_OFFSET)
+        && !kv_map.contains_key(kv::VEC_LENGTH)
 }
 
 /// Per-open knobs for [`SuperfileReader::open_with`]. Defaults to
@@ -280,8 +294,12 @@ pub struct SuperfileReader {
     /// What a table scan reads off this file's footer on every statement, worked out by the first
     /// scan that asks ([`Self::scan_shape`]) and kept while the reader stays cached.
     scan_shape: OnceLock<Arc<ScanShape>>,
-    /// Whether a cache has counted what this reader keeps decoded ([`Self::first_heap_count`]).
-    heap_counted: AtomicBool,
+    /// The footer bytes a cache has counted for this reader: the most any count measured
+    /// ([`Self::footer_charge`]).
+    footer_counted: AtomicU64,
+    /// Whether that count measured the footer with its page index, after which a scan, which
+    /// measures that, asks no more.
+    footer_counted_indexed: AtomicBool,
     /// Whether a cache has counted the scan footer this reader keeps
     /// ([`Self::first_scan_footer_heap_count`]).
     scan_footer_heap_counted: AtomicBool,
@@ -297,6 +315,9 @@ pub struct SuperfileReader {
     schema: Arc<Schema>,
     id_column: String,
     n_docs: u64,
+    /// Whether the file is cell-packed with no row holding a vector
+    /// ([`packed_without_vectors`]), read off its footer at open.
+    packed_without_vectors: bool,
     fts: Option<FtsReader>,
     /// The most recently derived scored FTS view, kept so a query that
     /// scores against anything other than what the file baked in does
@@ -968,7 +989,7 @@ impl SuperfileReader {
         // misconfigurations fail fast (and don't trigger a
         // wasted range GET).
         let vec_present = all_present(&kv_map, kv::VEC_KEYS);
-        if !vec_present && any_present(&kv_map, kv::VEC_KEYS) {
+        if !vec_present && any_present(&kv_map, kv::VEC_KEYS) && !packed_without_vectors(&kv_map) {
             return Err(ReadError::MalformedKv(
                 "partial inf.vec.* keys present".into(),
             ));
@@ -1038,12 +1059,14 @@ impl SuperfileReader {
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
             scan_shape: OnceLock::new(),
-            heap_counted: AtomicBool::new(false),
+            footer_counted: AtomicU64::new(0),
+            footer_counted_indexed: AtomicBool::new(false),
             scan_footer_heap_counted: AtomicBool::new(false),
             source: Some(source),
             schema,
             id_column,
             n_docs,
+            packed_without_vectors: packed_without_vectors(&kv_map),
             fts,
             scored_fts: RwLock::new(None),
             vec,
@@ -1077,7 +1100,34 @@ impl SuperfileReader {
     pub fn open_with(bytes: Bytes, opts: OpenOptions) -> Result<Self, ReadError> {
         // 1. Read all KV metadata via the footer module.
         let kv_map = footer::read_kv_metadata(&bytes)?;
+        Self::open_resident(bytes, kv_map, opts, |bytes| {
+            ArrowReaderMetadata::load(bytes, ArrowReaderOptions::new())
+                .map_err(|e| ReadError::Footer(footer::FooterError::Parquet(e)))
+        })
+    }
 
+    /// [`Self::open_with`] over `bytes` whose footer `parquet` another reader of the same file
+    /// already decoded (see [`Self::parquet_metadata`]): the footer is shared, not parsed again,
+    /// and neither is its page index when that one loaded it. The tail of `bytes` is still
+    /// checked, so a copy with a damaged footer is refused.
+    pub(crate) fn open_with_footer(
+        bytes: Bytes,
+        parquet: Arc<ParquetMetaData>,
+        opts: OpenOptions,
+    ) -> Result<Self, ReadError> {
+        footer::footer_range(&bytes).map_err(ReadError::Footer)?;
+        let kv_map = footer::extract_kv_map(&parquet).map_err(ReadError::Footer)?;
+        Self::open_resident(bytes, kv_map, opts, |_| resolve_arrow(parquet))
+    }
+
+    /// The eager open after its key-value metadata is read; `parse_footer` gives the parsed footer
+    /// once the keys check out.
+    fn open_resident(
+        bytes: Bytes,
+        kv_map: footer::KvMap,
+        opts: OpenOptions,
+        parse_footer: impl FnOnce(&Bytes) -> Result<ArrowReaderMetadata, ReadError>,
+    ) -> Result<Self, ReadError> {
         // 2. Validate required keys + format version.
         for k in kv::REQUIRED {
             if !kv_map.contains_key(*k) {
@@ -1124,8 +1174,7 @@ impl SuperfileReader {
         //    on first use instead, from these same resident bytes, so the
         //    paths that need it see identical metadata and pay no I/O for
         //    it either way.
-        let arrow_meta = ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new())
-            .map_err(|e| ReadError::Footer(footer::FooterError::Parquet(e)))?;
+        let arrow_meta = parse_footer(&bytes)?;
         let schema = arrow_meta.schema().clone();
 
         // 4. If FTS keys present, slice + open FtsReader.
@@ -1167,7 +1216,7 @@ impl SuperfileReader {
                     },
                 )?)
             }
-        } else if any_present(&kv_map, kv::VEC_KEYS) {
+        } else if any_present(&kv_map, kv::VEC_KEYS) && !packed_without_vectors(&kv_map) {
             return Err(ReadError::MalformedKv(
                 "partial inf.vec.* keys present".into(),
             ));
@@ -1198,12 +1247,14 @@ impl SuperfileReader {
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
             scan_shape: OnceLock::new(),
-            heap_counted: AtomicBool::new(false),
+            footer_counted: AtomicU64::new(0),
+            footer_counted_indexed: AtomicBool::new(false),
             scan_footer_heap_counted: AtomicBool::new(false),
             source: None,
             schema,
             id_column,
             n_docs,
+            packed_without_vectors: packed_without_vectors(&kv_map),
             fts,
             scored_fts: RwLock::new(None),
             vec,
@@ -1223,7 +1274,8 @@ impl SuperfileReader {
     /// it), the scan's own copy when it is a separate parse, and what reads
     /// have loaded since open: the FTS doc-id map, norms and block tables,
     /// the scored view's decode tables, the vector columns' parsed quantizer
-    /// and norms, and the range directory. Grows as reads load more, so a
+    /// and norms, the range directory, and the id sidecar's directory and
+    /// block bounds. Grows as reads load more, so a
     /// holder that keeps the reader watches its loads ([`Self::watch_loads`])
     /// and weighs it again as each lands.
     ///
@@ -1283,6 +1335,15 @@ impl SuperfileReader {
                 .get()
                 .map_or(0, |directory| directory.held_bytes())
             + self.id_directory.get().map_or(0, Bytes::len)
+            + self.id_blocks_bytes()
+    }
+
+    /// Heap bytes of the id sidecar's block bounds and orders, once read
+    /// ([`Self::id_blocks`]).
+    fn id_blocks_bytes(&self) -> usize {
+        self.id_blocks.get().map_or(0, |blocks| {
+            blocks.bounds.len() * (size_of::<(i128, i128)>() + 2 * size_of::<u32>())
+        })
     }
 
     /// Call `listener` after each read that loads something this reader
@@ -1337,12 +1398,14 @@ impl SuperfileReader {
             page_index_loaded,
             scan_footer: self.scan_footer.clone(),
             scan_shape: self.scan_shape.clone(),
-            heap_counted: AtomicBool::new(false),
+            footer_counted: AtomicU64::new(0),
+            footer_counted_indexed: AtomicBool::new(false),
             scan_footer_heap_counted: AtomicBool::new(false),
             source: self.source.clone(),
             schema: Arc::clone(&self.schema),
             id_column: self.id_column.clone(),
             n_docs: self.n_docs,
+            packed_without_vectors: self.packed_without_vectors,
             fts: self.fts.as_ref().map(FtsReader::without_query_data),
             scored_fts: RwLock::new(None),
             vec: self.vec.as_ref().map(VectorReader::without_query_data),
@@ -1368,9 +1431,12 @@ impl SuperfileReader {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map_or(0, |(_, view)| view.held_bytes().max(1));
-        let id_blocks = self.id_blocks.get().map_or(0, |blocks| {
-            blocks.bounds.len().max(1) * size_of::<(i128, i128)>()
-        });
+        // A cache holding anything counts as a byte at least.
+        let id_blocks = if self.id_blocks.get().is_some() {
+            self.id_blocks_bytes().max(1)
+        } else {
+            0
+        };
         scored
             + id_blocks
             + self.fts.as_ref().map_or(0, FtsReader::query_data_bytes)
@@ -1407,6 +1473,12 @@ impl SuperfileReader {
             ));
         }
         ranges
+    }
+
+    /// Whether this file is cell-packed with no row holding a vector
+    /// ([`packed_without_vectors`]): it has no vector blob by design.
+    pub(crate) fn is_packed_without_vectors(&self) -> bool {
+        self.packed_without_vectors
     }
 
     /// The file's footer metadata: the parse made at open, or the
@@ -1515,15 +1587,31 @@ impl SuperfileReader {
         Ok(kept)
     }
 
-    /// True for the first caller only: the one that should count what this reader keeps decoded
-    /// against a cache's budget. Later callers pay one load.
-    pub(crate) fn first_heap_count(&self) -> bool {
-        !self.heap_counted.load(Ordering::Acquire)
-            && !self.heap_counted.swap(true, Ordering::AcqRel)
+    /// What its parsed footer holds on the heap, measured as a scan measures it
+    /// (`ScanShape::footer_bytes`), so either counts the same file the same. The Arrow schema is
+    /// counted on neither: a fraction of the footer on a wide table.
+    pub(crate) fn footer_heap_bytes(&self) -> u64 {
+        self.footer.load().parquet().memory_size() as u64
     }
 
-    /// [`Self::first_heap_count`] for the scan footer this reader keeps, which a later statement
-    /// may derive after the first one counted the parsed footer.
+    /// The bytes more to count for this reader's footer, measured now at `bytes`: what it grew by
+    /// since the most any count measured, so a page index loaded after a first count is counted
+    /// too. `indexed` says the footer measured holds its page index.
+    pub(crate) fn footer_charge(&self, bytes: u64, indexed: bool) -> u64 {
+        if indexed {
+            self.footer_counted_indexed.store(true, Ordering::Release);
+        }
+        bytes.saturating_sub(self.footer_counted.fetch_max(bytes, Ordering::AcqRel))
+    }
+
+    /// Whether a count measured this reader's footer with its page index: a scan, which measures
+    /// that, then pays this one load per file.
+    pub(crate) fn footer_counted_indexed(&self) -> bool {
+        self.footer_counted_indexed.load(Ordering::Acquire)
+    }
+
+    /// True for the first caller only, for the scan footer this reader keeps, which a later
+    /// statement may derive after the first one counted the parsed footer.
     pub(crate) fn first_scan_footer_heap_count(&self) -> bool {
         !self.scan_footer_heap_counted.load(Ordering::Acquire)
             && !self.scan_footer_heap_counted.swap(true, Ordering::AcqRel)
@@ -2012,7 +2100,9 @@ impl SuperfileReader {
         if !loc.packed || self.id_sidecar_broken.load(Ordering::Relaxed) {
             return None;
         }
-        self.id_blocks
+        let mut read_here = false;
+        let blocks = self
+            .id_blocks
             .get_or_try_init(|| async {
                 let sidecar = match self.resident_id_sidecar() {
                     Some(sidecar) => sidecar,
@@ -2027,7 +2117,10 @@ impl SuperfileReader {
                         })
                     });
                 match bounds {
-                    Ok(bounds) => Ok(Arc::new(IdBlocks::new(bounds))),
+                    Ok(bounds) => {
+                        read_here = true;
+                        Ok(Arc::new(IdBlocks::new(bounds)))
+                    }
                     Err(what) => {
                         self.mark_id_sidecar_broken();
                         Err(ReadError::MalformedKv(what))
@@ -2036,7 +2129,12 @@ impl SuperfileReader {
             })
             .await
             .ok()
-            .cloned()
+            .cloned();
+        // Reported once the cell holds the bounds, so the listener weighs them.
+        if read_here {
+            self.loads.loaded();
+        }
+        blocks
     }
 
     /// Record that this superfile's sidecar does not decode, so later reads
@@ -2501,6 +2599,14 @@ impl SuperfileReader {
             .counts(ranges, &boundary)
             .map(Some)
             .map_err(ReadError::Malformed)
+    }
+
+    /// Tell the source this reader reads through that it is about to decode rows (see
+    /// [`LazyByteSource::decoding_rows`]). A reader of resident bytes has nothing to download.
+    pub(crate) fn decoding_rows(&self) {
+        if let Some(source) = &self.source {
+            source.decoding_rows();
+        }
     }
 
     /// A [`LazyByteSource`] over the **entire** superfile, regardless of
@@ -3507,6 +3613,7 @@ impl SuperfileReader {
     /// For each of `terms`, the rows of `column` that hold the term as one
     /// of their tokens under `analyzer`, from the postings alone: every row
     /// proven, none doubtful. Delegates to [`FtsReader::term_rows`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn term_rows(
         &self,
         column: &str,
@@ -3515,12 +3622,13 @@ impl SuperfileReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
         space: SetSpace,
+        pool: Option<&ThreadPool>,
     ) -> Result<(Vec<ContainsRows>, MatchWork), ReadError> {
         let fts = self
             .fts()
             .ok_or_else(|| ReadError::MissingKv(kv::FTS_OFFSET))?;
         Ok(fts
-            .term_rows(column, analyzer, terms, prefetched, dict, space)
+            .term_rows(column, analyzer, terms, prefetched, dict, space, pool)
             .await?)
     }
 

@@ -14,7 +14,10 @@
 use std::{
     fs,
     hint::black_box,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -40,11 +43,14 @@ const BODY_BYTES: usize = 2048;
 const HEAVY_QUERY: &str = "SELECT b.name || a.body AS v FROM docs a CROSS JOIN docs b ORDER BY v";
 /// A statement that reads almost nothing.
 const SMALL_QUERY: &str = "SELECT name FROM docs WHERE name = 'doc 7'";
-/// Builds about 100 MiB of new strings, and sorts them: most of the heavy statement's headroom.
+/// Builds about 100 MiB of new strings, and sorts them on every core and merges the sorted parts,
+/// which takes more memory the more cores there are: most of the heavy statement's headroom.
 const MEDIUM_QUERY: &str = "SELECT b.name || a.body AS v FROM docs a \
      CROSS JOIN (SELECT name FROM docs LIMIT 12) b ORDER BY v";
-/// How far above the resting memory the limit sits for the heavy statement.
+/// How far above the resting memory the limit sits for the heavy statement at least, and how much
+/// more than the medium statement grows by it leaves room for.
 const HEAVY_HEADROOM: u64 = 512 * MIB;
+const MEDIUM_SHARE_DIVISOR: u64 = 2;
 /// The same for the cancelled statement, and how much of it the statement takes before it is
 /// cancelled: past half the limit, and far enough under it that no sample refuses it first.
 const CANCEL_HEADROOM: u64 = 3072 * MIB;
@@ -63,6 +69,8 @@ const HELD_FOR: Duration = Duration::from_millis(300);
 /// How long an idle process may take to give a cancelled statement's memory back.
 const IDLE_DEADLINE: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_millis(5);
+/// How often [`peak_while`] reads the process: often enough to catch a sort's peak.
+const PEAK_POLL: Duration = Duration::from_millis(2);
 
 fn rss_anon_bytes() -> u64 {
     let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
@@ -73,6 +81,25 @@ fn rss_anon_bytes() -> u64 {
         .and_then(|kb| kb.parse().ok())
         .expect("RssAnon in /proc/self/status");
     kb * KIB
+}
+
+/// The most the process held while `run` ran.
+fn peak_while(run: impl FnOnce()) -> u64 {
+    let done = Arc::new(AtomicBool::new(false));
+    let peak = Arc::new(AtomicU64::new(0));
+    let watcher = thread::spawn({
+        let (done, peak) = (Arc::clone(&done), Arc::clone(&peak));
+        move || {
+            while !done.load(Ordering::Relaxed) {
+                peak.fetch_max(rss_anon_bytes(), Ordering::Relaxed);
+                thread::sleep(PEAK_POLL);
+            }
+        }
+    });
+    run();
+    done.store(true, Ordering::Relaxed);
+    watcher.join().expect("watcher");
+    peak.load(Ordering::Relaxed)
 }
 
 /// The process's memory once everything freed is back with the OS.
@@ -139,7 +166,10 @@ fn a_statement_gives_unused_memory_back_before_it_is_refused() {
     run(&db, SMALL_QUERY).expect("no limit");
 
     // The statement right after a refused one is served, with no wait for the allocator.
-    set_process_memory_limit(Some(resting_bytes() + HEAVY_HEADROOM));
+    let resting = resting_bytes();
+    let medium = peak_while(|| run(&db, MEDIUM_QUERY).expect("no limit")) - resting;
+    let headroom = HEAVY_HEADROOM.max(medium + medium / MEDIUM_SHARE_DIVISOR);
+    set_process_memory_limit(Some(resting_bytes() + headroom));
     run(&db, MEDIUM_QUERY).expect("fits the limit in a process with nothing to give back");
     let err = run(&db, HEAVY_QUERY).expect_err("the joined text passes the limit");
     assert!(is_process_limit_refusal(&err), "got {err:?}");

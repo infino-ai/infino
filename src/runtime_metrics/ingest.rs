@@ -27,12 +27,24 @@ pub fn classify_batch_bytes(batch: &RecordBatch) -> (u64, u64) {
     for column in batch.columns() {
         let size = visible_array_bytes(column.as_ref());
         if matches!(column.data_type(), DataType::FixedSizeList(_, _)) {
-            vector_bytes = vector_bytes.saturating_add(size);
+            vector_bytes = vector_bytes.saturating_add(held_vector_bytes(column.as_ref(), size));
         } else {
             text_bytes = text_bytes.saturating_add(size);
         }
     }
     (text_bytes, vector_bytes)
+}
+
+/// The share of a vector column's `size` bytes its rows with a vector hold.
+/// A null row carries a filler slot it is not billed for: it holds no
+/// vector, and nothing is embedded, indexed or stored for one.
+fn held_vector_bytes(column: &dyn Array, size: u64) -> u64 {
+    let rows = column.len() as u64;
+    if rows == 0 {
+        return 0;
+    }
+    let held = rows - column.null_count() as u64;
+    ((u128::from(size) * u128::from(held)) / u128::from(rows)) as u64
 }
 
 /// One array's *visible* footprint: slice-aware, so an array that is a
@@ -225,7 +237,7 @@ fn list_window_bytes<O: OffsetSizeTrait>(column: &dyn Array) -> u64 {
 mod tests {
     use std::{ops::Range, sync::Arc};
 
-    use arrow::buffer::OffsetBuffer;
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow_array::{
         Array, ArrayRef, FixedSizeListArray, Float32Array, LargeStringArray, ListArray,
         RecordBatch, StringViewArray, StructArray,
@@ -453,6 +465,29 @@ mod tests {
         let (text, vector) = classify_batch_bytes(&batch);
         assert!(text > 0, "text columns must contribute bytes");
         assert!(vector > 0, "vector columns must contribute bytes");
+    }
+
+    /// A row without a vector is billed no vector bytes: half the rows null
+    /// bills half the bytes, and every row null bills none.
+    #[test]
+    fn rows_without_a_vector_bill_no_vector_bytes() {
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "emb",
+            DataType::FixedSizeList(Arc::clone(&item), 2),
+            true,
+        )]));
+        let emb = |nulls: Option<NullBuffer>| {
+            let flat = Float32Array::from(vec![1.0_f32, 2.0, 3.0, 4.0]);
+            let emb = FixedSizeListArray::new(Arc::clone(&item), 2, Arc::new(flat), nulls);
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(emb)]).expect("batch")
+        };
+        let (_, all) = classify_batch_bytes(&emb(Some(NullBuffer::from(vec![true, true]))));
+        let (_, half) = classify_batch_bytes(&emb(Some(NullBuffer::from(vec![true, false]))));
+        let (_, none) = classify_batch_bytes(&emb(Some(NullBuffer::from(vec![false, false]))));
+        assert!(all > 0);
+        assert_eq!(half, all / 2, "one of two rows holds a vector");
+        assert_eq!(none, 0, "no row holds a vector");
     }
 
     #[test]

@@ -20,6 +20,6 @@ retries = 2
 process-memory = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(process_memory_limit) | binary(process_memory_pressure) | binary(memory_given_back_before_refusal) | binary(freed_memory_given_back_before_refusal)'
+filter = 'binary(process_memory_limit) | binary(process_memory_pressure) | binary(memory_given_back_before_refusal) | binary(freed_memory_given_back_before_refusal) | binary(freed_memory_goes_back_at_once_near_the_limit)'
 test-group = 'process-memory'
 retries = 0

@@ -42,6 +42,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{
     storage::{StorageError, StorageProvider},
@@ -216,6 +217,17 @@ impl WalStore {
         // string we use everywhere else in the codebase for
         // superfile identifiers.
         format!("{SUPERFILES_DIR}/{superfile_id}.{TOMBSTONES_EXT}")
+    }
+
+    /// The superfile whose tombstone sidecar `key` is, the inverse of
+    /// [`Self::tombstones_path`].
+    pub(crate) fn tombstones_superfile(key: &str) -> Option<Uuid> {
+        let name = key
+            .strip_prefix(SUPERFILES_DIR)?
+            .strip_prefix('/')?
+            .strip_suffix(TOMBSTONES_EXT)?
+            .strip_suffix('.')?;
+        Uuid::parse_str(name).ok()
     }
 
     /// Enumerate every WAL state-doc currently in `wal/mutations/`

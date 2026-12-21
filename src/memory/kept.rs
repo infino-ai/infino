@@ -22,8 +22,9 @@ const UNPAID_BACKOFF: Duration = Duration::from_secs(10);
 /// A release paid off if the process shrank by at least this fraction of it.
 const PAID_DIVISOR: u64 = 2;
 
-/// When the last release that did not pay off was. Without mimalloc nothing hands freed memory
-/// back, so a release rarely pays off there, and at most one is tried per [`UNPAID_BACKOFF`].
+/// When the last release that did not pay off was. On an allocator `purge_allocator` cannot purge
+/// (the bindings on musl and macOS) a release rarely pays off, so at most one is tried per
+/// [`UNPAID_BACKOFF`].
 static UNPAID: Unpaid = Unpaid::new(UNPAID_BACKOFF);
 
 /// A cache that can give back part of what it keeps.
@@ -53,6 +54,11 @@ pub(crate) fn register_kept<C: KeptMemory + 'static>(cache: &Arc<C>) {
 /// Whether the process's caches together keep at least `needed` bytes.
 pub(crate) fn kept_covers(needed: u64) -> bool {
     covers(&live(&KEPT), needed)
+}
+
+/// Whether [`release_kept`] would let go of `needed` bytes now.
+pub(crate) fn release_could_cover(needed: u64) -> bool {
+    UNPAID.allows(let_go_since) && kept_covers(needed)
 }
 
 /// Let go of `needed + spare` bytes of what the process keeps, from the cache unused for longest
