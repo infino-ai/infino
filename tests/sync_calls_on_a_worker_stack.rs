@@ -11,12 +11,17 @@
 //! the process; it does not return an error.
 //!
 //! Each test here builds one table shape and makes every call a server makes on it (connect,
-//! create, open, append, update, delete, optimize, gc, the BM25, token, exact, vector and hybrid
-//! searches, SQL, reindex and drop) from a task, a blocking task and a plain thread, each with that
-//! test's budget: the stack its calls measured plus a margin, less than the default. A change that
-//! eats the caller's headroom fails here, before any caller reaches the limit. A multi-field BM25
-//! search shares the BM25 search's path, and the SQL search functions run inside the SQL statement,
-//! so neither is called apart. The threads are named after the call they run, so an overflow names
+//! create, open, append, append of JSON rows, a staged commit, update, delete, optimize, gc, the
+//! BM25, token, exact, sorted, vector and hybrid searches, SQL, the filtered counts and value counts,
+//! a schema change, reindex with its plan and staleness report, a bulk load and drop) from a task, a
+//! blocking task and a plain thread, each with that test's budget: the stack its calls measured
+//! plus a margin, less than the default. A call a shape refuses is left out of that shape: a staged
+//! commit with vector columns, a sorted search with no range index, and reindex and its reports on
+//! a connection that loads manifest parts on demand. A bulk load goes to a table of the shape's
+//! columns with no full-text or vector index, which is the only kind it loads. A change that eats
+//! the caller's headroom fails here, before any caller reaches the limit. A multi-field BM25 search
+//! shares the BM25 search's path, and the SQL search functions run inside the SQL statement, so
+//! neither is called apart. The threads are named after the call they run, so an overflow names
 //! the call and the shape that overflowed.
 //!
 //! To see each shape's headroom, run the ignored `smallest_stack_of_each_shape`: it reruns every
@@ -36,13 +41,16 @@ use std::{
 
 use datafusion::prelude::{col, lit};
 use infino::{
-    Bm25SearchOptions, BoolMode, CompactionSettings, ConnectOptions, Connection, IndexSpec,
-    InfinoError, Metric, OptimizeOptions, OptimizeSteps, ReindexOptions, Supertable,
+    Bm25SearchOptions, BoolMode, CompactionSettings, ConnectOptions, Connection, FieldPatch,
+    IndexSpec, InfinoError, Metric, OptimizeOptions, OptimizeSteps, ReindexOptions, SchemaPatch,
+    Supertable,
     arrow_array::{
         ArrayRef, FixedSizeListArray, Float32Array, Int64Array, LargeStringArray, RecordBatch,
+        RecordBatchIterator,
     },
     arrow_schema::{DataType, Field, Schema, SchemaRef},
     connect_with,
+    serde_json::{Map, Value, json},
     storage::{LocalFsStorageProvider, StorageProvider},
     supertable,
     test_helpers::{
@@ -75,7 +83,7 @@ struct Measured {
 
 #[cfg(not(feature = "detailed-tracing"))]
 const MEASURED: Measured = Measured {
-    wide: 768 << 10,
+    wide: 832 << 10,
     vector: 896 << 10,
     lazy: 896 << 10,
     many_part: 768 << 10,
@@ -86,9 +94,9 @@ const MEASURED: Measured = Measured {
 #[cfg(feature = "detailed-tracing")]
 const MEASURED: Measured = Measured {
     wide: 1024 << 10,
-    vector: 960 << 10,
-    lazy: 960 << 10,
-    many_part: 960 << 10,
+    vector: 1024 << 10,
+    lazy: 1024 << 10,
+    many_part: 1024 << 10,
 };
 
 /// Room over a test's measured stack, which with it is the test's budget: growth under it passes,
@@ -152,6 +160,15 @@ const UPDATED: &str = "commit 0 row 0";
 
 /// The row the delete removes.
 const DELETED: &str = "commit 0 row 1";
+
+/// The commit written as JSON rows.
+const JSON_COMMIT: usize = 1;
+
+/// The commit staged and then committed, on a table that stages.
+const STAGED_COMMIT: usize = 2;
+
+/// The column the schema change adds.
+const ADDED: &str = "note";
 
 /// Superfiles per manifest part of the many-part table: one, so every commit adds a part and a
 /// lazy handle walks them all.
@@ -269,6 +286,20 @@ fn wide_batch(commit: usize) -> RecordBatch {
     RecordBatch::try_new(wide_schema(), columns).expect("wide batch")
 }
 
+/// [`wide_batch`]'s rows as JSON documents.
+fn wide_rows(commit: usize) -> Vec<Value> {
+    (0..ROWS)
+        .map(|row| {
+            let mut doc = Map::new();
+            doc.insert("title".into(), json!(format!("commit {commit} row {row}")));
+            for c in 0..WIDE_COLUMNS {
+                doc.insert(format!("c{c}"), json!(commit * ROWS + row + c));
+            }
+            Value::Object(doc)
+        })
+        .collect()
+}
+
 fn embedding() -> DataType {
     DataType::FixedSizeList(
         Arc::new(Field::new("item", DataType::Float32, false)),
@@ -295,26 +326,41 @@ fn vector_batch(commit: usize) -> RecordBatch {
         .expect("vector batch")
 }
 
+/// [`vector_batch`]'s rows as JSON documents.
+fn vector_rows(commit: usize) -> Vec<Value> {
+    distinct_unit_vectors(ROWS, DIM, commit as u64 + 1)
+        .chunks(DIM)
+        .enumerate()
+        .map(|(row, emb)| json!({"title": format!("commit {commit} row {row}"), "emb": emb}))
+        .collect()
+}
+
 /// What one table shape is made of.
 struct Shape {
     name: &'static str,
     schema: fn() -> SchemaRef,
     indexes: fn() -> IndexSpec,
     batch: fn(usize) -> RecordBatch,
+    /// The same rows as JSON documents.
+    rows: fn(usize) -> Vec<Value>,
     /// A query that decodes rows and selects exactly one.
     query: &'static str,
     /// Whether the table has an `emb` vector column, which optimize drains into its hidden vector
-    /// index.
+    /// index. A table with vector columns refuses a staged commit.
     vectors: bool,
+    /// A range-indexed column, which a sorted search reads.
+    sorted: Option<&'static str>,
 }
 
 const WIDE: Shape = Shape {
     name: "wide",
     schema: wide_schema,
-    indexes: || IndexSpec::new().fts("title"),
+    indexes: || IndexSpec::new().fts("title").range("c0"),
     batch: wide_batch,
+    rows: wide_rows,
     query: "SELECT title, c0, c1999 FROM wide WHERE c0 = 9",
     vectors: false,
+    sorted: Some("c0"),
 };
 
 const VECTOR: Shape = Shape {
@@ -326,8 +372,10 @@ const VECTOR: Shape = Shape {
             .vector("emb", DIM, Metric::Cosine)
     },
     batch: vector_batch,
+    rows: vector_rows,
     query: "SELECT title FROM vector WHERE title = 'commit 1 row 1'",
     vectors: true,
+    sorted: None,
 };
 
 /// A connection over `dir` made from `caller`, with a disk cache as a server keeps one, loading
@@ -427,9 +475,9 @@ fn every_call(caller: Caller, dir: &Path, shape: &'static Shape, lazy: bool) {
     calls_on(caller, &connection(caller, dir, lazy), shape, lazy);
 }
 
-/// Open `shape`'s table through `db`, then append, update, delete, optimize, collect garbage,
-/// search, query, reindex and drop it, each from `caller`. A handle that loads parts on demand
-/// refuses compaction and reindex, so `lazy` leaves both out.
+/// Open `shape`'s table through `db`, then write, update, delete, optimize, collect garbage,
+/// search, count, query, evolve, reindex, bulk-load and drop it, each from `caller`. A handle that
+/// loads parts on demand refuses compaction and reindex, so `lazy` leaves both out.
 fn calls_on(caller: Caller, db: &Connection, shape: &'static Shape, lazy: bool) {
     let name = shape.name;
     let opening = db.clone();
@@ -438,11 +486,7 @@ fn calls_on(caller: Caller, db: &Connection, shape: &'static Shape, lazy: bool) 
     })
     .expect("open_table");
     for commit in 0..COMMITS {
-        let (table, batch) = (table.clone(), (shape.batch)(commit));
-        from_caller(caller, &format!("append {name}"), move || {
-            table.append(&batch, None)
-        })
-        .expect("append");
+        write(caller, &table, shape, commit);
     }
     let (updating, replacement) = (table.clone(), (shape.batch)(COMMITS).slice(0, 1));
     let updated = from_caller(caller, &format!("update {name}"), move || {
@@ -483,7 +527,17 @@ fn calls_on(caller: Caller, db: &Connection, shape: &'static Shape, lazy: bool) 
         collecting.gc(Duration::ZERO)
     })
     .expect("gc");
-    text_searches(caller, name, &table, COMMITS * ROWS - 1, KEPT);
+    let live = COMMITS * ROWS - 1;
+    text_searches(caller, name, &table, live, KEPT);
+    counts(caller, name, &table, live);
+    if let Some(column) = shape.sorted {
+        let searching = table.clone();
+        let found = from_caller(caller, &format!("sorted_search {name}"), move || {
+            searching.sorted_search(column, true, TOP_K, Some(&[column]))
+        })
+        .expect("sorted_search");
+        assert_eq!(rows(&found), TOP_K, "sorted_search {name}");
+    }
     if shape.vectors {
         let searching = table.clone();
         let found = from_caller(caller, &format!("vector_search {name}"), move || {
@@ -512,14 +566,24 @@ fn calls_on(caller: Caller, db: &Connection, shape: &'static Shape, lazy: bool) 
     })
     .expect("query_sql");
     assert_eq!(rows(&selected), 1, "{sql}");
+    let evolving = table.clone();
+    let evolved = from_caller(caller, &format!("apply_schema {name}"), move || {
+        let added = FieldPatch::named(ADDED)
+            .with_type(DataType::LargeUtf8)
+            .with_nullable(true);
+        evolving.apply_schema(&SchemaPatch::new(vec![added]), None)
+    })
+    .expect("apply_schema");
+    assert!(
+        evolved.fields().iter().any(|f| f.name == ADDED),
+        "{ADDED} added"
+    );
     if lazy {
         drop(table);
     } else {
-        from_caller(caller, &format!("reindex {name}"), move || {
-            table.reindex(&ReindexOptions::default())
-        })
-        .expect("reindex");
+        reindex(caller, name, table);
     }
+    load(caller, db, shape);
     let dropping = db.clone();
     from_caller(caller, &format!("drop_table {name}"), move || {
         dropping.drop_table(name, true)
@@ -541,6 +605,98 @@ fn a_vector_table_fits_a_worker_stack() {
         let dir = TempDir::new().expect("tempdir");
         every_call(caller, dir.path(), &VECTOR, false);
     }
+}
+
+/// Write commit `commit` of `shape` to `table` from `caller`: [`JSON_COMMIT`] as JSON rows,
+/// [`STAGED_COMMIT`] staged and then committed on a table with no vector columns, and every other
+/// commit appended. Each way lands the same rows.
+fn write(caller: Caller, table: &Supertable, shape: &'static Shape, commit: usize) {
+    let name = shape.name;
+    if commit == JSON_COMMIT {
+        let (table, docs) = (table.clone(), (shape.rows)(commit));
+        from_caller(caller, &format!("append_rows {name}"), move || {
+            table.append_rows(&docs, None)
+        })
+        .expect("append_rows");
+    } else if commit == STAGED_COMMIT && !shape.vectors {
+        let (staging, batch) = (table.clone(), (shape.batch)(commit));
+        let staged = from_caller(caller, &format!("stage {name}"), move || {
+            staging.stage(&batch)
+        })
+        .expect("stage");
+        let committing = table.clone();
+        from_caller(caller, &format!("commit_staged {name}"), move || {
+            committing.commit_staged(&[staged], None)
+        })
+        .expect("commit_staged");
+    } else {
+        let (table, batch) = (table.clone(), (shape.batch)(commit));
+        from_caller(caller, &format!("append {name}"), move || {
+            table.append(&batch, None)
+        })
+        .expect("append");
+    }
+}
+
+/// Count `table`'s `live` rows from `caller`: every row and the one titled [`KEPT`] in one call,
+/// and the rows per title, each held by one row.
+fn counts(caller: Caller, name: &str, table: &Supertable, live: usize) {
+    let counting = table.clone();
+    let counted = from_caller(caller, &format!("count_where {name}"), move || {
+        counting.count_where(&[lit(true), col("title").eq(lit(KEPT))])
+    })
+    .expect("count_where");
+    assert_eq!(counted, [live as u64, 1], "count_where {name}");
+    let counting = table.clone();
+    let titles = from_caller(caller, &format!("value_counts {name}"), move || {
+        counting.value_counts("title")
+    })
+    .expect("value_counts");
+    assert_eq!(titles.num_rows(), live, "value_counts {name}");
+}
+
+/// Ask `table` from `caller` how far behind its indexes are and what a reindex would repair, then
+/// reindex it.
+fn reindex(caller: Caller, name: &str, table: Supertable) {
+    let asking = table.clone();
+    from_caller(caller, &format!("index_staleness {name}"), move || {
+        asking.index_staleness(&ReindexOptions::default())
+    })
+    .expect("index_staleness");
+    let planning = table.clone();
+    from_caller(caller, &format!("reindex_plan {name}"), move || {
+        planning.reindex_plan(&ReindexOptions::default())
+    })
+    .expect("reindex_plan");
+    from_caller(caller, &format!("reindex {name}"), move || {
+        table.reindex(&ReindexOptions::default())
+    })
+    .expect("reindex");
+}
+
+/// Bulk-load `shape`'s commits from `caller` into a table of its columns with no index, then drop
+/// that table.
+fn load(caller: Caller, db: &Connection, shape: &'static Shape) {
+    let loaded = format!("{}_loaded", shape.name);
+    let (creating, table_name, schema) = (db.clone(), loaded.clone(), (shape.schema)());
+    let table = from_caller(caller, &format!("create_table {loaded}"), move || {
+        creating.create_table(&table_name, schema, IndexSpec::new())
+    })
+    .expect("create_table");
+    let batches = RecordBatchIterator::new(
+        (0..COMMITS).map(|commit| Ok((shape.batch)(commit))),
+        (shape.schema)(),
+    );
+    let n_rows = from_caller(caller, &format!("hydrate {loaded}"), move || {
+        table.hydrate(batches, COMMITS * ROWS)
+    })
+    .expect("hydrate");
+    assert_eq!(n_rows, COMMITS * ROWS, "hydrate {loaded}");
+    let dropping = db.clone();
+    from_caller(caller, &format!("drop_table {loaded}"), move || {
+        dropping.drop_table(&loaded, true)
+    })
+    .expect("drop_table");
 }
 
 /// A connection that loads manifest parts on demand writes, maintains and reads a table another
