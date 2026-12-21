@@ -19327,6 +19327,7 @@ mod tests {
             BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource,
             builder::{FtsConfig, VectorConfig},
             fts::reader::{Bm25SearchOptions, BoolMode},
+            reader::VectorSearchOptions,
             vector::{
                 cell_posting,
                 distance::Metric,
@@ -21490,7 +21491,7 @@ mod tests {
                     "emb",
                     &q,
                     2 * rows,
-                    crate::superfile::reader::VectorSearchOptions::new().with_nprobe(32),
+                    VectorSearchOptions::new().with_nprobe(32),
                     None,
                 )
                 .expect("vector search");
@@ -23567,8 +23568,6 @@ mod tests {
     /// the epoch differently.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn drain_resumes_with_recorded_batches_after_batch_size_change() {
-        use crate::superfile::reader::VectorSearchOptions;
-
         const COMMITS: usize = 3;
         let directory = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
@@ -23838,8 +23837,6 @@ mod tests {
     /// which names every shard: it builds the graph, publishes every row once, and a query finds
     /// them.
     async fn resume_after_last_shard(stop: StopAfterLastShard) {
-        use crate::superfile::reader::VectorSearchOptions;
-
         const SHARDS: usize = 2;
         const AXIS: usize = 3;
         // Cosine distance of a row along the query's axis, with room for the codec's error.
@@ -23961,6 +23958,86 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_drain_stopped_after_its_last_shard_lands_on_a_new_node() {
         resume_after_last_shard(StopAfterLastShard::CrashOnNewNode).await;
+    }
+
+    /// A drain stops after uploading one of its three superfiles. Before the next run, one of the
+    /// two not yet uploaded loses the rows it kept on local disk, while the local checkpoint stays
+    /// and still counts them. The next run stops with that superfile named instead of committing
+    /// without its rows, though the other one still has its rows to build from.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_drain_whose_superfile_lost_its_local_rows_stops_instead_of_dropping_them() {
+        const SUPERFILES: usize = 3;
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let table = Supertable::create(
+            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(storage)
+                .with_writer_pool(writer_pool_with(SUPERFILES))
+                .with_drain_batch_superfiles(1),
+        )
+        .expect("create");
+        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        inject_drain_test_failure(epoch_id.clone(), DrainTestFailurePhase::AfterShard, 1);
+        assert!(
+            drain_once(&table).await.is_err(),
+            "the drain stops after its first superfile"
+        );
+        let uploaded: HashSet<u32> = load_drain_remote_checkpoint(hidden.inner())
+            .await
+            .expect("load the drain checkpoint")
+            .expect("a pending drain")
+            .checkpoint
+            .completed_shards
+            .iter()
+            .map(|done| done.shard_id)
+            .collect();
+        assert_eq!(uploaded.len(), 1, "one superfile is uploaded");
+
+        let scratch = drain_scratch_dir(&table.inner().options, &epoch_id);
+        let mut local = load_drain_local_checkpoint(&scratch, &epoch_id)
+            .expect("load the local checkpoint")
+            .expect("a local checkpoint");
+        let superfile_of = |cell: u32| packed_cell_shard(cell, SUPERFILES) as u32;
+        let mut pending: Vec<u32> = local
+            .added_per_cell
+            .keys()
+            .map(|&cell| superfile_of(cell))
+            .filter(|superfile| !uploaded.contains(superfile))
+            .collect();
+        pending.sort_unstable();
+        pending.dedup();
+        assert_eq!(
+            pending.len(),
+            SUPERFILES - 1,
+            "both superfiles not yet uploaded have rows: {pending:?}"
+        );
+        let lost = pending[0];
+        let lost_cells: Vec<u32> = local
+            .added_per_cell
+            .keys()
+            .copied()
+            .filter(|&cell| superfile_of(cell) == lost)
+            .collect();
+        for cell in &lost_cells {
+            local.spills.remove(cell);
+            local.built_cells.remove(cell);
+            for kind in ["rows", "quants", "ivf", "ids"] {
+                let _ = fs::remove_file(scratch.join(format!("cell-{cell}.{kind}")));
+            }
+        }
+        save_drain_local_checkpoint(&scratch, &local).expect("save the local checkpoint");
+
+        let resumed = drain_once(&table).await;
+
+        let error = resumed.expect_err("a superfile whose rows are gone stops the drain");
+        assert!(
+            error.to_string().contains(&format!(
+                "drain shard {lost} has cell counts but no cell build sources"
+            )),
+            "the drain names the superfile that lost its rows: {error}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -24102,8 +24179,6 @@ mod tests {
     /// ingested doc must survive into the hidden cell index.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn splice_drain_concatenates_same_cell_across_batches() {
-        use crate::superfile::reader::VectorSearchOptions;
-
         let directory = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
