@@ -143,7 +143,9 @@ use crate::{
         fts::{
             fuzzy_term::FuzzyTerm,
             fuzzy_word::FuzzyWord,
-            json_path::{PathStep, UNINDEXED_TERM, encode_path},
+            json_path::{
+                POSITIONS_REVISION, PathStep, UNINDEXED_TERM, any_element_term, encode_path,
+            },
             reader::{
                 BoolMode, ContainsRows, MatchWork, POOL_MIN_POSTING_MASS, QueryDict, TermPattern,
             },
@@ -2819,6 +2821,36 @@ impl SupertableProvider {
             let whole = kind == LeafKind::Term;
             // The file's label for the column, its old name after a rename.
             let file_column = reader.fts_label(self.manifest.field_id(column), column);
+            // A file analyzed before the index wrote positioned paths holds
+            // no positioned term: each is read as its `[]` term there, whose
+            // rows hold the positioned term's and are all checked against
+            // their text.
+            let any_element: Vec<Option<String>> = match file_column {
+                Some(file_column)
+                    if matches!(
+                        kind,
+                        LeafKind::JsonPath | LeafKind::JsonValue | LeafKind::JsonPrefix
+                    ) && reader.fts().is_none_or(|fts| {
+                        fts.analysis_revision(file_column) < POSITIONS_REVISION
+                    }) =>
+                {
+                    needles
+                        .iter()
+                        .map(|needle| any_element_term(needle))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            let lookups: Vec<&str> = needles
+                .iter()
+                .enumerate()
+                .map(|(at, needle)| {
+                    any_element
+                        .get(at)
+                        .and_then(Option::as_deref)
+                        .unwrap_or(needle)
+                })
+                .collect();
             let read = match file_column {
                 // A file written without the flag index (before it existed,
                 // or by an engine that drops it) holds its flags only in
@@ -2848,7 +2880,7 @@ impl SupertableProvider {
                 }
                 Some(file_column) if matches!(kind, LeafKind::JsonPath | LeafKind::JsonValue) => {
                     let terms: Vec<Vec<&str>> =
-                        needles.iter().map(|needle| vec![*needle]).collect();
+                        lookups.iter().map(|lookup| vec![*lookup]).collect();
                     self.json_rows(reader, file_column, column, &terms, memos, &dict, space)
                         .await
                 }
@@ -2856,9 +2888,9 @@ impl SupertableProvider {
                     // Each prefix's strings, from the dictionary; past
                     // [`JSON_PREFIX_MAX_TERMS`] of them, every live row is
                     // checked against its text instead.
-                    let patterns: Vec<TermPattern<'_>> = needles
+                    let patterns: Vec<TermPattern<'_>> = lookups
                         .iter()
-                        .map(|needle| TermPattern::Prefix(needle))
+                        .map(|lookup| TermPattern::Prefix(lookup))
                         .collect();
                     let expanded = reader
                         .expand_terms(
@@ -2966,7 +2998,7 @@ impl SupertableProvider {
                         .await
                 }
             };
-            let (rows, column_work) = match read {
+            let (mut rows, column_work) = match read {
                 Ok(read) => read,
                 // A column this superfile holds no postings of
                 // the column's analyzer for (it was written before the
@@ -2998,6 +3030,11 @@ impl SupertableProvider {
                     rows.len(),
                     needles.len()
                 )));
+            }
+            for (rows, any_element) in rows.iter_mut().zip(&any_element) {
+                if any_element.is_some() {
+                    rows.doubtful |= std::mem::take(&mut rows.proven);
+                }
             }
             work.merge(column_work);
             leaf_rows.extend(

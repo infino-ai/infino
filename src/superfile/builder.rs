@@ -121,6 +121,7 @@ use crate::{
             },
             bm25,
             builder::{FrozenLanes, FtsBuilder, LaneView, TermHeadSink},
+            json_path::JsonPathTokenizer,
             reader::{ColumnLengthStats, ColumnMeta, FtsReader},
             reorder::{
                 BisectParams, ForwardIndex, as_atomic, bisect_order_reported, orient_shorter_first,
@@ -5857,7 +5858,13 @@ fn fts_builder_for(opts: &BuilderOptions) -> Result<Option<FtsBuilder>, BuildErr
         // The whole chain, not just the base: a column that declares a
         // stopword set or a stemmer must be indexed through them, or the
         // postings would hold unfiltered terms while every query filtered.
-        let tok = chain_tokenizer(fc.analyzer, fc.stopwords, fc.stemmer);
+        let tok = match fc.analyzer {
+            // The terms of the revision the column records: a build carrying
+            // an older one writes that revision's terms, which a query reads
+            // the file by.
+            Analyzer::JsonPath => Arc::new(JsonPathTokenizer::at_revision(fc.analysis_revision())),
+            _ => chain_tokenizer(fc.analyzer, fc.stopwords, fc.stemmer),
+        };
         let id =
             fb.register_column_with_tokenizer(fc.column.clone(), fc.positions, tok, fc.bm25)?;
         if let Some(corpus) = opts.fts_corpus_stats.get(&fc.column) {

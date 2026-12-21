@@ -101,7 +101,11 @@ use crate::{
 };
 #[cfg(test)]
 use crate::{
-    runtime_bridge::bridge_sync_to_async_send, superfile::SuperfileReader,
+    runtime_bridge::bridge_sync_to_async_send,
+    superfile::{
+        SuperfileReader,
+        fts::{analysis::Analyzer, json_path::POSITIONS_REVISION},
+    },
     supertable::manifest::SuperfileEntry,
 };
 
@@ -691,6 +695,12 @@ pub struct SupertableOptions {
     /// of the options, so a test can switch it mid-way.
     #[cfg(test)]
     pub(crate) writes_without_flag_index: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, the superfiles this table writes index its `json_path`
+    /// columns as the analysis before positioned paths did, and record its
+    /// revision, so a test can check what reads and repairs make of such
+    /// files. Shared by every copy of the options, as the flag above.
+    #[cfg(test)]
+    pub(crate) writes_json_path_without_positions: Arc<std::sync::atomic::AtomicBool>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
     /// once per manifest generation from the FULL manifest parts on the
     /// first stripped-summary rescore (consumers open with routing parts,
@@ -1078,6 +1088,8 @@ impl SupertableOptions {
             streamed_split_max_open_files: Arc::default(),
             #[cfg(test)]
             writes_without_flag_index: Arc::default(),
+            #[cfg(test)]
+            writes_json_path_without_positions: Arc::default(),
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
             partition_strategy: None,
@@ -1804,6 +1816,17 @@ pub(crate) fn builder_options_for(
         .load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(test))]
     let written_without = false;
+    #[cfg(test)]
+    if options
+        .writes_json_path_without_positions
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        for fc in &mut fts_configs {
+            if fc.analyzer == Analyzer::JsonPath {
+                fc.carried_analysis_revision = Some(POSITIONS_REVISION - 1);
+            }
+        }
+    }
     if keeps_flag_index(&scalar_schema) && !written_without {
         fts_configs.push(FtsConfig::flags());
         outside_schema.push((FLAGS_COLUMN.to_owned(), FieldId::FLAGS));

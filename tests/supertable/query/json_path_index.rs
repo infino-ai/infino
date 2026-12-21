@@ -104,6 +104,10 @@ const SEP: char = '\u{1f}';
 /// string is read alone.
 const JOINING_FIRST: &str = "\u{93f}";
 
+/// Kinds of document the fixture cycles through: row `i` is of kind
+/// `i % DOCUMENT_KINDS`.
+const DOCUMENT_KINDS: usize = 20;
+
 /// The shared start of the long strings.
 fn long_shared() -> String {
     "L".repeat(LONG_SHARED_BYTES)
@@ -124,7 +128,7 @@ fn document(i: usize) -> Option<String> {
     let tier = tiers[i % tiers.len()];
     let name = names[i % names.len()];
     let email = emails[i % emails.len()];
-    Some(match i % 17 {
+    Some(match i % DOCUMENT_KINDS {
         0 => format!(
             r#"{{"tier":"{tier}","user":{{"email":"{email}","name":"{name}"}},"tags":["red","blue"],"n":{i},"flag":true,"nul":null}}"#
         ),
@@ -163,6 +167,25 @@ fn document(i: usize) -> Option<String> {
         ),
         14 => String::new(),
         15 => format!(r#"{{"日本":{{"ключ":"Ünïcode {name}"}},"tier":"{tier}"}}"#),
+        // Arrays: of objects, nested, of mixed types, and an element whose
+        // own array holds a key the first element lacks.
+        16 => format!(
+            r#"{{"items":[{{"sku":"a{}","qty":1,"tags":["x","{tier}"]}},{{"sku":"b","qty":2}}],"m":[[1,"in"],["s",{{"k":"v"}}]],"mixed":["str",1,true,null,{{"o":"x"}},["n"]],"tags":["red","blue","green"]}}"#,
+            i % 3
+        ),
+        // Empty arrays, a first element without the key a later one holds,
+        // a key named as a position would be, and an escaped string first.
+        17 => format!(
+            r#"{{"items":[{{"qty":5}},{{"sku":"a{}"}}],"m":[[]],"mixed":[],"tags":["caf\u00e9","{tier}"],"o":{{"0":{{"sku":"key"}}}},"[0]":"bracket"}}"#,
+            i % 3
+        ),
+        // A root array, a long string first, and a key named twice in an
+        // element.
+        18 => format!(
+            r#"[{{"sku":"r{}","sku":"dup"}},["x",{{"sku":"deep"}}],"{}{i}"]"#,
+            i % 2,
+            long_shared()
+        ),
         _ => format!(r#"{{"tier":"{tier}","tags":["blue","{tier}"],"user":{{"name":"{name}"}}}}"#),
     })
 }
@@ -193,6 +216,28 @@ fn predicates() -> Vec<String> {
         "json_contains({c}, 'twice', 'inner')".to_owned(),
         "json_contains({c}, 'deep', 'k', 'z')".to_owned(),
         "json_contains({c}, 'flag')".to_owned(),
+        // Element positions: the first is looked up exactly, a later one as
+        // any element.
+        "json_contains({c}, 'items', 0, 'sku')".to_owned(),
+        "json_contains({c}, 'items', 1, 'sku')".to_owned(),
+        "json_contains({c}, 'items', 0)".to_owned(),
+        "json_contains({c}, 'items', 2)".to_owned(),
+        "json_contains({c}, 'items', 0, 'tags', 0)".to_owned(),
+        "json_contains({c}, 'items', 0, 'tags', 1)".to_owned(),
+        "json_contains({c}, 'm', 0, 0)".to_owned(),
+        "json_contains({c}, 'm', 1, 1, 'k')".to_owned(),
+        "json_contains({c}, 'mixed', 0)".to_owned(),
+        "json_contains({c}, 'mixed', 4, 'o')".to_owned(),
+        "json_contains({c}, 'tags', 2)".to_owned(),
+        "json_contains({c}, 'o', 0, 'sku')".to_owned(),
+        "json_contains({c}, 'o', '0', 'sku')".to_owned(),
+        "json_contains({c}, 0, 'sku')".to_owned(),
+        "json_contains({c}, 1, 1, 'sku')".to_owned(),
+        "json_contains({c}, 2)".to_owned(),
+        "json_contains({c}, 'items', -1)".to_owned(),
+        "NOT json_contains({c}, 'items', 0, 'sku')".to_owned(),
+        "json_contains({c}, 'items') AND NOT json_contains({c}, 'items', 0, 'sku')".to_owned(),
+        "json_contains({c}, 'tags', 0) OR json_contains({c}, 'items', 0, 'qty')".to_owned(),
         "json_contains({c}, 'user', 'name') AND NOT json_contains({c}, 'tags')".to_owned(),
         "json_contains({c}, 'tier') OR json_contains({c}, 'twice', 'inner')".to_owned(),
         // A `NOT` of a string comparison keeps no row without a string at
@@ -217,6 +262,28 @@ fn predicates() -> Vec<String> {
         "json_get_str({c}, 'tier') = 'dup'".to_owned(),
         "json_get_str({c}, 'tier') IN ('gold', 'silver', 'nope')".to_owned(),
         "json_get_str({c}, 'tier', 0) = 'gold'".to_owned(),
+        "json_get_str({c}, 'tags', 0) = 'red'".to_owned(),
+        "json_get_str({c}, 'tags', 1) = 'blue'".to_owned(),
+        "json_get_str({c}, 'tags', 0) = 'café'".to_owned(),
+        "json_get_str({c}, 'tags', 0, 'name') = 'zed'".to_owned(),
+        "json_get_str({c}, 'tags', 0, 'name') IN ('carol', 'Alice', 'zed')".to_owned(),
+        "json_get_str({c}, 'items', 0, 'sku') = 'a1'".to_owned(),
+        "json_get_str({c}, 'items', 0, 'sku') IN ('a0', 'a2', 'b')".to_owned(),
+        "json_get_str({c}, 'items', 0, 'sku') LIKE 'a%'".to_owned(),
+        "json_get_str({c}, 'items', 0, 'sku') IS NOT NULL".to_owned(),
+        "json_get_str({c}, 'items', 0, 'sku') NOT LIKE 'a%'".to_owned(),
+        "json_get_str({c}, 'items', 1, 'sku') = 'b'".to_owned(),
+        "json_get_str({c}, 'items', 0, 'tags', 0) = 'x'".to_owned(),
+        "json_get_str({c}, 'mixed', 0) = 'str'".to_owned(),
+        "json_get_str({c}, 'mixed', 1) = '1'".to_owned(),
+        "json_get_str({c}, 'm', 0, 1) = 'in'".to_owned(),
+        "json_get_str({c}, 'm', 1, 0) = 's'".to_owned(),
+        "json_get_str({c}, 0, 'sku') = 'r1'".to_owned(),
+        "json_get_str({c}, 0, 'sku') = 'dup'".to_owned(),
+        "json_get_str({c}, 1, 1, 'sku') = 'deep'".to_owned(),
+        format!("json_get_str({{c}}, 2) = '{long}18'"),
+        format!("json_get_str({{c}}, 2) LIKE '{long}%'"),
+        "json_get_str({c}, '[0]') = 'bracket'".to_owned(),
         "json_get_str({c}, 'a.b') = 'gold'".to_owned(),
         "json_get_str({c}, '') = 'empty key'".to_owned(),
         format!("json_get_str({{c}}, 'x{SEP}y') = 'v'"),
@@ -416,6 +483,15 @@ fn a_key_path_needs_no_function_above_the_scan() {
         "json_get_str({c}, 'user', 'email') LIKE 'ops@%'",
         "json_get_str({c}, 'user', 'email') LIKE 'ops@x.com'",
         "json_get_str({c}, 'tier') IS NOT NULL",
+        // The first element of an array is indexed by its position.
+        "json_contains({c}, 'tags', 0)",
+        "json_contains({c}, 'items', 0, 'sku')",
+        "json_contains({c}, 'm', 0, 0)",
+        "json_contains({c}, 'items') AND NOT json_contains({c}, 'items', 0, 'sku')",
+        "json_get_str({c}, 'tags', 0, 'name') = 'zed'",
+        "json_get_str({c}, 'items', 0, 'sku') IN ('a0', 'b')",
+        "json_get_str({c}, 'items', 0, 'sku') LIKE 'a%'",
+        "json_get_str({c}, 'items', 0, 'sku') IS NOT NULL",
     ] {
         let sql = format!(
             "SELECT count(*) FROM {TABLE} WHERE {}",
@@ -427,12 +503,13 @@ fn a_key_path_needs_no_function_above_the_scan() {
             "{predicate}:\n{plan}"
         );
     }
-    // An array position is read as any element, a superset, and a `NOT` of
-    // a string comparison keeps no row without the string: the function
-    // still runs above the scan.
+    // A later array position is read as any element, a superset, and a
+    // `NOT` of a string comparison keeps no row without the string: the
+    // function still runs above the scan.
     for predicate in [
-        "json_contains({c}, 'tags', 0)",
-        "json_get_str({c}, 'tags', 0, 'name') = 'zed'",
+        "json_contains({c}, 'tags', 1)",
+        "json_contains({c}, 'items', 0, 'tags', 1)",
+        "json_get_str({c}, 'tags', 1, 'name') = 'zed'",
         "json_contains({c}, 'user') AND NOT json_get_str({c}, 'tier') = 'gold'",
     ] {
         let sql = format!(
@@ -449,7 +526,7 @@ fn documents_past_a_bound_are_still_answered() {
     let (_dir, db) = seeded();
     let platinum = rows(&db, "json_get_str({c}, 'tier') = 'platinum'", JSON);
     let over_node_bound: Vec<i64> = (0..BATCHES * ROWS_PER_BATCH)
-        .filter(|i| i % 17 == 9)
+        .filter(|i| i % DOCUMENT_KINDS == 9)
         .map(|i| i as i64)
         .collect();
     assert_eq!(platinum, over_node_bound);
