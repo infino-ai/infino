@@ -109,18 +109,17 @@ use arrow_array::{
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::{
-    arrow::ArrowWriter, basic::Compression, errors::ParquetError,
-    file::properties::WriterProperties,
+    arrow::ArrowWriter,
+    basic::Compression,
+    errors::ParquetError,
+    file::{metadata::KeyValue, properties::WriterProperties},
 };
 
 #[cfg(test)]
-use crate::{
-    superfile::format::{u32_le_at, u64_le_at},
-    utils::varint::read_u64_varint,
-};
+use crate::utils::varint::read_u64_varint;
 use crate::{
     superfile::{
-        format::checksum::crc32c,
+        format::{checksum::crc32c, u32_le_at, u64_le_at},
         fts::json_path::{FlattenVisitor, JsonNode, decode_path, flatten},
         json_values::{Step, Values, find, node_values, read_values},
     },
@@ -212,6 +211,60 @@ impl Kind {
     }
 }
 
+/// The typed Parquet file's key-value entry that says, for each of its
+/// columns in order, which JSON column and path it holds and how the file
+/// answers each function there: what a scan needs to read the column in
+/// place of the function, without the dictionary.
+pub(crate) const ROUTES_KEY: &str = "inf.paths.routes";
+
+/// One typed column's place: the JSON column and path it holds, and how the
+/// file answers `json_get_int`, `json_get_float`, `json_get_bool` and
+/// `json_get_str` there, in that order. The column's own type is the
+/// function answered by [`Answer::Column`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub(crate) field_id: u32,
+    /// The encoded path.
+    pub(crate) path: String,
+    pub(crate) answers: [Answer; 4],
+}
+
+/// `routes` as the text of [`ROUTES_KEY`]: a JSON array with one
+/// `[field_id, path, answers]` per typed column, `answers` four digits.
+pub(crate) fn encode_routes(routes: &[Route]) -> String {
+    let rows: Vec<serde_json::Value> = routes
+        .iter()
+        .map(|r| {
+            let answers: String = r
+                .answers
+                .iter()
+                .map(|a| char::from(b'0' + *a as u8))
+                .collect();
+            serde_json::json!([r.field_id, r.path, answers])
+        })
+        .collect();
+    serde_json::Value::Array(rows).to_string()
+}
+
+/// The routes [`encode_routes`] wrote; `None` for text it did not write.
+pub(crate) fn decode_routes(text: &str) -> Option<Vec<Route>> {
+    let rows: Vec<(u32, String, String)> = serde_json::from_str(text).ok()?;
+    rows.into_iter()
+        .map(|(field_id, path, answers)| {
+            let mut tags = answers
+                .bytes()
+                .map(|b| Answer::from_tag(b.checked_sub(b'0')?));
+            let mut next = || tags.next().flatten();
+            let answers = [next()?, next()?, next()?, next()?];
+            Some(Route {
+                field_id,
+                path,
+                answers,
+            })
+        })
+        .collect()
+}
+
 /// How a file answers one function on one path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Answer {
@@ -228,8 +281,7 @@ pub(crate) enum Answer {
 }
 
 impl Answer {
-    #[cfg(test)]
-    fn from_tag(tag: u8) -> Option<Self> {
+    pub(crate) fn from_tag(tag: u8) -> Option<Self> {
         Some(match tag {
             0 => Answer::Parse,
             1 => Answer::Column,
@@ -1075,6 +1127,29 @@ where
                 "typed paths: {rows_written} rows read, the body's row groups hold {total_rows}"
             ))));
         }
+        let routes: Vec<Route> = leaves
+            .iter()
+            .enumerate()
+            .map(|(leaf, (c, path, kind))| {
+                let field_id = columns[*c].field_id;
+                let entry =
+                    leaf_stats[leaf].entry(field_id, path.to_string(), Some((*kind, leaf as u32)));
+                Route {
+                    field_id,
+                    path: path.to_string(),
+                    answers: [
+                        entry.int.answer,
+                        entry.float.answer,
+                        entry.bool.answer,
+                        entry.str.answer,
+                    ],
+                }
+            })
+            .collect();
+        writer.append_key_value_metadata(KeyValue::new(
+            ROUTES_KEY.to_string(),
+            encode_routes(&routes),
+        ));
         let mut file = writer.into_inner()?;
         let length = file.seek(SeekFrom::End(0))?;
         file.seek(SeekFrom::Start(0))?;
@@ -1281,13 +1356,13 @@ fn encode(totals: &[ColumnTotals], entries: &[PathEntry], typed_length: u64) -> 
 // ---------------------------------------------------------------------------
 
 /// The region is damaged or of a layout this engine does not read.
-#[cfg(test)]
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 #[error("typed JSON paths region: {0}")]
 pub(crate) struct Malformed(&'static str);
 
-/// One block's place in the region.
-#[cfg(test)]
+/// One block's place in the region. Only the region's own tests look a
+/// path up by its block yet: a scan reads the typed columns' statistics.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone)]
 struct BlockRef {
     offset: u64,
@@ -1298,7 +1373,7 @@ struct BlockRef {
 }
 
 /// A region's directory, decoded: enough to find any path's block.
-#[cfg(test)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) struct PathsDirectory {
     pub(crate) revision: u32,
@@ -1309,7 +1384,6 @@ pub(crate) struct PathsDirectory {
     blocks: Vec<BlockRef>,
 }
 
-#[cfg(test)]
 impl PathsDirectory {
     /// Decode the directory at the head of a region.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Malformed> {
@@ -1384,11 +1458,13 @@ impl PathsDirectory {
         })
     }
 
+    #[cfg(test)]
     /// The totals of the column with `field_id`.
     pub(crate) fn column(&self, field_id: u32) -> Option<&ColumnTotals> {
         self.columns.iter().find(|c| c.field_id == field_id)
     }
 
+    #[cfg(test)]
     /// The range of the region a path of `field_id` would be in, if any:
     /// its block's bytes, which [`PathsDirectory::find_in_block`] reads.
     pub(crate) fn block_of(&self, field_id: u32, path: &str) -> Option<Range<u64>> {
@@ -1401,6 +1477,7 @@ impl PathsDirectory {
         Some(b.offset..b.offset + u64::from(b.length))
     }
 
+    #[cfg(test)]
     /// The entry for `path` of `field_id` in `block`, the bytes
     /// [`PathsDirectory::block_of`] located.
     pub(crate) fn find_in_block(
@@ -1418,6 +1495,7 @@ impl PathsDirectory {
             .find(|e| e.field_id == field_id && e.path == path))
     }
 
+    #[cfg(test)]
     fn block_by_bytes(&self, block: &[u8], key: &[u8]) -> Option<&BlockRef> {
         let i = self
             .blocks
@@ -1427,6 +1505,7 @@ impl PathsDirectory {
         (b.length as usize == block.len() && crc32c(block) == b.crc).then_some(b)
     }
 
+    #[cfg(test)]
     /// Every entry of the region `bytes`, in key order.
     pub(crate) fn entries(&self, region: &[u8]) -> Result<Vec<PathEntry>, Malformed> {
         let mut out = Vec::new();

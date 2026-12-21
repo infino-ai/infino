@@ -22,6 +22,7 @@ use infino::{
     CompactionSettings, Connection, FtsField, IndexSpec, JsonPaths, OptimizeOptions, connect,
     superfile::format::{footer::read_kv_metadata, kv},
 };
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use tempfile::TempDir;
 
 /// Rows in each committed superfile.
@@ -263,4 +264,262 @@ fn typed_paths_on_a_column_they_cannot_apply_to_are_refused() {
     }
     db.create_table("t", schema, IndexSpec::new().json_paths("doc"))
         .expect("a text column takes typed paths");
+}
+
+/// Keys the differential documents use: a dot and a bracket inside a key
+/// are one key.
+const DIFF_KEYS: [&str; 6] = ["a", "b", "c", "x.y", "k[0]", "o"];
+
+/// A value whose type leans by `family`, so each superfile types a key its
+/// own way: integers in one, strings in another, floats in a third, booleans
+/// in a fourth. Every family also writes every other type now and then.
+fn diff_value(rng: &mut StdRng, family: u64, depth: u32) -> String {
+    let lean = rng.random_range(0..10) < 7;
+    let pick = if lean {
+        family % 4
+    } else {
+        rng.random_range(0..9)
+    };
+    match pick {
+        0 => rng.random_range(-60_i64..60).to_string(),
+        1 => format!(r#""s{}""#, rng.random_range(0..12)),
+        2 => format!("{:.3}", rng.random_range(-60.0..60.0)),
+        3 => ["true", "false"][rng.random_range(0..2)].to_string(),
+        4 => ["null", "[1,2]", r#""-7""#, r#""2.5""#, r#""true""#][rng.random_range(0..5)]
+            .to_string(),
+        5 => [
+            "9223372036854775807",
+            "-9223372036854775808",
+            "1e3",
+            "-0",
+            "2.0",
+        ][rng.random_range(0..5)]
+        .to_string(),
+        6 if depth > 0 => format!(
+            r#"{{"x":{},"y":{}}}"#,
+            diff_value(rng, family, depth - 1),
+            diff_value(rng, family, depth - 1)
+        ),
+        _ => rng.random_range(0_i64..20).to_string(),
+    }
+}
+
+/// A document of the differential table: an object over [`DIFF_KEYS`], now
+/// and then with a key repeated, text that stops parsing, or no document.
+fn diff_doc(rng: &mut StdRng, family: u64) -> Option<String> {
+    match rng.random_range(0..60) {
+        0 => return None,
+        1 => return Some(r#"{"a": 3, "b": tr"#.to_string()),
+        2 => return Some(r#"{"a": 1, "a": "s2", "o": {"x": 4}, "o": {"x": 5}}"#.to_string()),
+        _ => {}
+    }
+    let mut members = Vec::new();
+    for key in DIFF_KEYS {
+        if rng.random_range(0..10) < 8 {
+            members.push(format!(r#""{key}":{}"#, diff_value(rng, family, 1)));
+        }
+    }
+    Some(format!("{{{}}}", members.join(",")))
+}
+
+/// Rows in each superfile of the differential tables.
+const DIFF_ROWS: i64 = 1_500;
+/// Superfiles each differential table is written as, one family each.
+const DIFF_FILES: u64 = 4;
+
+fn diff_rows(file: u64) -> RecordBatch {
+    let mut rng = StdRng::seed_from_u64(0x6469_6666 ^ file);
+    let first = file as i64 * DIFF_ROWS;
+    let seqs: Vec<i64> = (first..first + DIFF_ROWS).collect();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(seqs.clone())),
+            Arc::new(LargeStringArray::from(
+                seqs.iter()
+                    .map(|_| diff_doc(&mut rng, file))
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("batch")
+}
+
+/// The differential tables: `plain` stores no typed paths, `few` types three
+/// paths per superfile and parses the rest, `all` types every path.
+const DIFF_TABLES: [&str; 3] = ["plain", "few", "all"];
+
+fn create_diff(db: &Connection) {
+    for (table, spec) in [
+        ("plain", IndexSpec::new()),
+        (
+            "few",
+            IndexSpec::new().json_paths(JsonPaths::new("doc").cap(3)),
+        ),
+        ("all", IndexSpec::new().json_paths("doc")),
+    ] {
+        let t = db.create_table(table, schema(), spec).expect("create");
+        for file in 0..DIFF_FILES {
+            t.append(&diff_rows(file), None).expect("append");
+        }
+    }
+}
+
+/// The key arguments of each path the differential queries read: every
+/// top-level key, both nested keys, and a path no document holds.
+const DIFF_PATHS: [&str; 9] = [
+    "'a'", "'b'", "'c'", "'x.y'", "'k[0]'", "'o', 'x'", "'o', 'y'", "'o'", "'zz'",
+];
+
+/// Every query of the differential test: each JSON function on each path as
+/// a projection, a filter, an aggregate and a group key.
+fn diff_queries() -> Vec<String> {
+    let mut out = Vec::new();
+    for path in DIFF_PATHS {
+        for f in ["json_get_int", "json_get_float"] {
+            let v = format!("{f}(doc, {path})");
+            out.extend([
+                format!("SELECT seq, {v} AS v FROM {{t}} ORDER BY seq"),
+                format!("SELECT count(*) AS c, sum(seq) AS s FROM {{t}} WHERE {v} > 0"),
+                format!("SELECT count(*) AS c FROM {{t}} WHERE {v} BETWEEN -10 AND 10"),
+                format!("SELECT count(*) AS c FROM {{t}} WHERE {v} = 7"),
+                // A sum or average in `f64` loses small values beside the
+                // extremes, by an amount that depends on the order it adds
+                // them: those two read values small enough to add exactly.
+                format!(
+                    "SELECT count({v}) AS n, min({v}) AS lo, max({v}) AS hi, \
+                     sum({v}) FILTER (WHERE {v} BETWEEN -1000000 AND 1000000) AS s, \
+                     avg({v}) FILTER (WHERE {v} BETWEEN -1000000 AND 1000000) AS m FROM {{t}}"
+                ),
+                format!(
+                    "SELECT {v} AS k, count(*) AS c FROM {{t}} GROUP BY k ORDER BY k NULLS FIRST"
+                ),
+            ]);
+        }
+        let b = format!("json_get_bool(doc, {path})");
+        out.extend([
+            format!("SELECT seq, {b} AS v FROM {{t}} ORDER BY seq"),
+            format!("SELECT count(*) AS c, sum(seq) AS s FROM {{t}} WHERE {b}"),
+            format!("SELECT count(*) AS c FROM {{t}} WHERE NOT {b}"),
+            format!("SELECT {b} AS k, count(*) AS c FROM {{t}} GROUP BY k ORDER BY k NULLS FIRST"),
+        ]);
+        let s = format!("json_get_str(doc, {path})");
+        out.extend([
+            format!("SELECT seq, {s} AS v FROM {{t}} ORDER BY seq"),
+            format!("SELECT count(*) AS c, sum(seq) AS s FROM {{t}} WHERE {s} = 's3'"),
+            format!("SELECT count(*) AS c FROM {{t}} WHERE {s} > 's5'"),
+            format!("SELECT count({s}) AS n, min({s}) AS lo, max({s}) AS hi FROM {{t}}"),
+            format!("SELECT {s} AS k, count(*) AS c FROM {{t}} GROUP BY k ORDER BY k NULLS FIRST"),
+        ]);
+    }
+    out
+}
+
+/// `query`'s rows on `table`, each cell as text.
+fn cells(db: &Connection, query: &str, table: &str) -> Vec<Vec<String>> {
+    let batches = db
+        .query_sql(&query.replace("{t}", table))
+        .unwrap_or_else(|e| panic!("{query} on {table}: {e}"));
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|c| arrow::util::display::array_value_to_string(c, row).expect("display"))
+                    .collect(),
+            );
+        }
+    }
+    rows
+}
+
+/// Two cells agree when equal as text, or, as floats, within rounding: a
+/// float sum or average adds its values in an order the scan's partitions
+/// decide.
+fn same_cell(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0),
+        _ => false,
+    }
+}
+
+fn assert_diff_answers(db: &Connection, when: &str) {
+    let queries = diff_queries();
+    for query in &queries {
+        let want = cells(db, query, "plain");
+        for table in ["few", "all"] {
+            let got = cells(db, query, table);
+            let same = got.len() == want.len()
+                && got.iter().zip(&want).all(|(g, w)| {
+                    g.len() == w.len() && g.iter().zip(w).all(|(a, b)| same_cell(a, b))
+                });
+            assert!(
+                same,
+                "{when}: {query} on {table}\n got: {:?}\nwant: {:?}",
+                &got[..got.len().min(8)],
+                &want[..want.len().min(8)]
+            );
+        }
+    }
+}
+
+/// Every JSON function on every path, as projection, filter, aggregate and
+/// group key, answers on tables that type some or all paths exactly as on a
+/// table that types none: over superfiles that type the same path as
+/// different types, with rows that repeat a key or stop parsing, through a
+/// delete, compaction and a reopen.
+#[test]
+fn every_json_function_answers_as_parsing_does_on_typed_tables() {
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().to_str().expect("utf-8 path");
+    let db = connect(path).expect("connect");
+    create_diff(&db);
+    assert_diff_answers(&db, "after load");
+    for table in DIFF_TABLES {
+        let t = db.open_table(table).expect("open");
+        t.delete(
+            (col("seq") % lit(7_i64))
+                .eq(lit(0_i64))
+                .or(col("seq").between(lit(1_400_i64), lit(1_650_i64))),
+        )
+        .expect("delete");
+    }
+    assert_diff_answers(&db, "after a delete");
+    for table in DIFF_TABLES {
+        db.open_table(table)
+            .expect("open")
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                target_superfile_size_mb: 1,
+                min_fill_percent: 1,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+    }
+    assert_diff_answers(&db, "after compaction");
+    drop(db);
+    let reopened = connect(path).expect("reconnect");
+    assert_diff_answers(&reopened, "after a reopen");
+}
+
+/// A filter's JSON function call on a column that stores its paths typed is
+/// computed in the scan, where each superfile reads the path's column; on a
+/// table that stores none, it stays above the scan, spread over partitions.
+#[test]
+fn a_filter_on_a_typed_column_computes_its_call_in_the_scan() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    create_diff(&db);
+    let explain = "EXPLAIN SELECT count(*) FROM {t} WHERE json_get_int(doc, 'a') > 3";
+    let above = |table: &str| {
+        answer(&db, explain, table)
+            .lines()
+            .any(|l| l.contains("ProjectionExec") && l.contains("json_get_int"))
+    };
+    assert!(above("plain"), "parsed above the scan");
+    assert!(!above("all"), "computed in the scan");
 }

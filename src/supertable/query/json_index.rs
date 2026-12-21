@@ -16,6 +16,12 @@
 //! | `json_get_str(col, k...) IS NOT NULL` | the path exists |
 //! | `text_match(json_get_str(col, k...), 'q' [, mode])` | the query's words in a string at the path |
 //!
+//! A superfile is also skipped by a predicate that holds only where a JSON
+//! function reads a value, when its blooms lack the path: a comparison
+//! (`=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN`) of `json_get_int`,
+//! `json_get_float`, `json_get_bool` or `json_get_str` with a literal,
+//! `IS NOT NULL` of one, or `json_get_bool` alone or under `NOT`.
+//!
 //! Each path argument must be a string literal (a key) or a non-negative
 //! integer literal (an array position, looked up as any element). Every
 //! lookup is `term OR unindexed`, the marker of a document the index left
@@ -75,6 +81,18 @@ const JSON_CONTAINS_UDF: &str = "json_contains";
 /// SQL name of the function that reads a string at a path.
 const JSON_GET_STR_UDF: &str = "json_get_str";
 
+/// SQL name of the function that reads a boolean at a path.
+const JSON_GET_BOOL_UDF: &str = "json_get_bool";
+
+/// The functions that read one value at a path, NULL where there is none:
+/// a predicate that holds only on a value holds only where the path exists.
+const JSON_GET_UDFS: [&str; 4] = [
+    "json_get_int",
+    "json_get_float",
+    JSON_GET_BOOL_UDF,
+    JSON_GET_STR_UDF,
+];
+
 /// What the lowering asks of the table: which columns have a full-text
 /// index, the tokenizer each is indexed by, and a column's table field id.
 pub(crate) struct JsonColumns<'a, 'b> {
@@ -120,6 +138,18 @@ impl JsonColumns<'_, '_> {
             path: encode_path(&steps),
             keys_only: steps.iter().all(|step| matches!(step, PathStep::Key(_))),
         })
+    }
+
+    /// `expr`, or the one expression a cast wraps, as a call of any of
+    /// [`JSON_GET_UDFS`]: a cast of NULL is NULL, so a comparison of the cast
+    /// holds only where the call reads a value.
+    fn value_call<'e>(&self, expr: &'e Expr) -> Option<JsonPathRef<'e>> {
+        let expr = match expr {
+            Expr::Cast(cast) => cast.expr.as_ref(),
+            Expr::TryCast(cast) => cast.expr.as_ref(),
+            expr => expr,
+        };
+        JSON_GET_UDFS.iter().find_map(|name| self.call(expr, name))
     }
 
     /// Rows of `column` holding any of `terms`, or a document the index left
@@ -317,6 +347,46 @@ pub(crate) fn json_leaf(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<Candi
     }
 }
 
+/// `expr`, a predicate that holds only where a JSON function reads a value
+/// at its path, lowered to that path's presence: a comparison of any of
+/// [`JSON_GET_UDFS`] with a literal, `IS NOT NULL` of one, or
+/// `json_get_bool` alone or under `NOT`. `None` for any other expression.
+///
+/// Only a superfile is skipped by it, one whose blooms lack the path: a
+/// path most rows hold would cost a row lookup and save little, while the
+/// typed column's statistics already bound the row groups it reads.
+fn value_presence(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<CandidatePlan> {
+    let call = match expr {
+        Expr::ScalarFunction(_) => cols.call(expr, JSON_GET_BOOL_UDF)?,
+        Expr::Not(inner) => cols.call(inner, JSON_GET_BOOL_UDF)?,
+        Expr::IsNotNull(inner) => cols.value_call(inner)?,
+        Expr::BinaryExpr(be)
+            if matches!(
+                be.op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+            ) =>
+        {
+            match (be.left.as_ref(), be.right.as_ref()) {
+                (call, Expr::Literal(..)) | (Expr::Literal(..), call) => cols.value_call(call)?,
+                _ => return None,
+            }
+        }
+        Expr::Between(between)
+            if matches!(between.low.as_ref(), Expr::Literal(..))
+                && matches!(between.high.as_ref(), Expr::Literal(..)) =>
+        {
+            cols.value_call(&between.expr)?
+        }
+        _ => return None,
+    };
+    Some(cols.holding(call.column, exists_term(&call.path)))
+}
+
 /// `json_get_str(col, k...) LIKE 'p%'`: a case-sensitive pattern that is
 /// one literal and a single trailing `%`, or a literal alone (an equality).
 fn like_leaf(like: &Like, cols: &JsonColumns<'_, '_>) -> Option<CandidatePlan> {
@@ -433,7 +503,9 @@ pub(crate) fn json_prune_leaves(
     filters
         .iter()
         .flat_map(split_conjunction)
-        .filter_map(|conjunct| json_leaf(conjunct, &cols))
+        .filter_map(|conjunct| {
+            json_leaf(conjunct, &cols).or_else(|| value_presence(conjunct, &cols))
+        })
         .flat_map(|lookup| lookup.survival_leaves())
         .collect()
 }
@@ -446,7 +518,10 @@ mod tests {
         logical_expr::{ScalarUDF, col, lit},
         prelude::Expr,
     };
-    use datafusion_functions_json::udfs::{json_contains_udf, json_get_str_udf};
+    use datafusion_functions_json::udfs::{
+        json_contains_udf, json_get_bool_udf, json_get_float_udf, json_get_int_udf,
+        json_get_str_udf,
+    };
 
     use super::*;
     use crate::{
@@ -708,6 +783,49 @@ mod tests {
         ];
         for expr in not_lowered {
             assert_eq!(lower(&expr), None, "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_value_read_at_a_path_skips_a_superfile_without_the_path() {
+        let fts = HashSet::from([DOC]);
+        let resolve = |_: &str| -> Option<Arc<dyn Tokenizer>> { Some(Arc::new(JsonPathTokenizer)) };
+        let leaves = |expr: Expr| json_prune_leaves(slice::from_ref(&expr), &fts, &resolve);
+        let int = json_get_int_udf().call(vec![col(DOC), lit("n")]);
+        let float = json_get_float_udf().call(vec![col(DOC), lit("f")]);
+        let flag = json_get_bool_udf().call(vec![col(DOC), lit("on")]);
+        let text = json_get_str_udf().call(vec![col(DOC), lit("s")]);
+        for holds_on_a_value in [
+            int.clone().gt(lit(3_i64)),
+            lit(3_i64).lt_eq(int.clone()),
+            int.clone().not_eq(lit(0_i64)),
+            int.clone().between(lit(1_i64), lit(9_i64)),
+            float.clone().lt(lit(-1.5)),
+            datafusion::logical_expr::cast(float.clone(), arrow_schema::DataType::Int64)
+                .eq(lit(2_i64)),
+            float.clone().is_not_null(),
+            flag.clone(),
+            Expr::Not(Box::new(flag.clone())),
+            text.clone().gt(lit("m")),
+        ] {
+            assert!(
+                !leaves(holds_on_a_value.clone()).is_empty(),
+                "{holds_on_a_value}"
+            );
+            // The row lookup is left to the scan's statistics.
+            assert_eq!(lower(&holds_on_a_value), None, "{holds_on_a_value}");
+        }
+        // A NULL read holds these too: no path, no skip.
+        for holds_without_a_value in [
+            int.clone().is_null(),
+            Expr::Not(Box::new(int.clone().gt(lit(3_i64)))),
+            int.clone().gt(col("n")),
+            flag.or(lit(true)),
+        ] {
+            assert!(
+                leaves(holds_without_a_value.clone()).is_empty(),
+                "{holds_without_a_value}"
+            );
         }
     }
 

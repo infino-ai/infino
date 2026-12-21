@@ -457,7 +457,7 @@ fn scan_footer_of(
             .column(column)
             .and_then(|stats| stats.min_max_values())
     };
-    Ok(if !statistics {
+    let footer = if !statistics {
         parquet_meta
     } else if entry.scalar_stats.is_unavailable() {
         // Derived here, not kept on the reader: a group that could not be
@@ -516,7 +516,10 @@ fn scan_footer_of(
             // A group read while deriving that failed: the same.
             || !entry.scalar_stats.is_unavailable(),
         )?
-    })
+    };
+    // The typed JSON paths' columns, which the scan reads in place of the
+    // JSON functions where the file answers them from one.
+    Ok(reader.with_typed_paths(footer))
 }
 
 /// The column statistics one scan's footer derives copy out of the groups they decode, for the
@@ -723,12 +726,13 @@ fn charge_footer(
 /// that byte range rather than whole. DataFusion sizes a scan and splits it
 /// into byte ranges across partitions by its files' ranges, and a split
 /// that holds only index bytes opens the file and reads no row. A superfile
-/// carrying a range index or a full-text index is handed as its row groups
-/// alone, so the index bytes it adds are not counted: a full-text index can
+/// carrying a range index, a full-text index or typed JSON paths is handed
+/// as its row groups alone, so the index bytes it adds are not counted: a
+/// full-text index can
 /// outweigh the rows, and counted, it leaves most of a scan's partitions
 /// idle. `None` for every other superfile, handed whole.
 fn rows_end(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> Option<u64> {
-    if !reader.has_range_index() && reader.fts().is_none() {
+    if !reader.has_range_index() && reader.fts().is_none() && !reader.has_typed_paths() {
         return None;
     }
     let end = parquet_meta
@@ -7600,10 +7604,18 @@ impl TableProvider for SupertableProvider {
             };
             meter.with_note(walk_note.clone().or_else(|| self.scan_note.clone()))
         };
+        let typed_json: Arc<[String]> = self
+            .manifest
+            .table_schema()
+            .json_paths_columns()
+            .into_iter()
+            .map(|(column, _)| column)
+            .collect();
         let parquet: Arc<dyn ExecutionPlan> = Arc::new(
             meter(scan)
                 .with_footers(Arc::clone(&self.scan_footers))
-                .with_read_ahead(read_ahead),
+                .with_read_ahead(read_ahead)
+                .with_typed_json(typed_json),
         );
 
         // With decoded columns kept across statements, the scan reads them

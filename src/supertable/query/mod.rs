@@ -41,6 +41,7 @@ pub(crate) mod id_order;
 pub(crate) mod join_build_size;
 pub(crate) mod json_functions;
 pub(crate) mod json_index;
+pub(crate) mod json_paths_scan;
 pub(crate) mod limit_stage;
 pub(crate) mod match_order;
 pub mod multi_field;
