@@ -32,7 +32,7 @@ use arrow_array::{
         UInt32Type, UInt64Type,
     },
 };
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use datafusion::scalar::ScalarValue;
 use rayon::prelude::*;
@@ -67,6 +67,7 @@ use crate::{
         opann::RERANK_LAW_POOL_CELLS,
         schema::{FieldId, LegacyNames, TableSchema, field_id_of, parse_wire_key, wire_key},
     },
+    utils::names::{Positions, positions_by_name},
 };
 
 /// Wire format version for the manifest list.
@@ -790,8 +791,12 @@ pub struct ManifestPartEntry {
     pub id_range: (i128, i128),
     /// Per-scalar-column aggregate min/max across all
     /// superfiles in this part. An empty map is interpreted as
-    /// "always-keep" by the list-level pruner.
-    pub scalar_stats_agg: HashMap<FieldId, ScalarStatsAgg>,
+    /// "always-keep" by the list-level pruner. Shared, not copied: a part's
+    /// rollups never change, and every commit carries each untouched part's
+    /// entry forward into the next list, which on a wide table would copy
+    /// one min/max per column per part. Replace the map, never edit it:
+    /// `Arc::make_mut` on a shared map copies it, and brings that copy back.
+    pub scalar_stats_agg: Arc<HashMap<FieldId, ScalarStatsAgg>>,
     /// Where those rollups live: inline in the list, or in an object of
     /// their own that the loader reads into `scalar_stats_agg`
     /// ([`super::rollups`]).
@@ -1469,6 +1474,55 @@ impl PartialEq for ScalarStatsAgg {
     }
 }
 
+/// Each of a schema's columns in each of several batches, found by name once per batch shape:
+/// a batch in another column order, or one that does not carry a column, never has one
+/// column's values counted as another's.
+struct BatchColumns<'a> {
+    batches: &'a [&'a RecordBatch],
+    /// Where each of the schema's columns sits, once per run of batches of one schema: a
+    /// commit's batches share their stored schema, so this holds one entry, not one per append.
+    shapes: Vec<Positions>,
+    /// Per batch, its entry in `shapes`.
+    shape_of: Vec<usize>,
+}
+
+impl<'a> BatchColumns<'a> {
+    fn new(schema: &Schema, batches: &'a [&'a RecordBatch]) -> Self {
+        let mut shapes = Vec::new();
+        let mut shape_of = Vec::with_capacity(batches.len());
+        let mut last: Option<&SchemaRef> = None;
+        for batch in batches {
+            let shape = batch.schema_ref();
+            if last.is_none_or(|l| !Arc::ptr_eq(l, shape) && l != shape) {
+                shapes.push(positions_by_name(
+                    schema.fields().iter().map(|f| f.name().as_str()),
+                    shape.fields().iter().map(|f| f.name().as_str()),
+                ));
+                last = Some(shape);
+            }
+            shape_of.push(shapes.len() - 1);
+        }
+        Self {
+            batches,
+            shapes,
+            shape_of,
+        }
+    }
+
+    /// The schema's column `at` in every batch, `None` if a batch lacks it.
+    fn of(&self, at: usize) -> Option<Vec<ArrayRef>> {
+        self.batches
+            .iter()
+            .zip(&self.shape_of)
+            .map(|(batch, &shape)| {
+                self.shapes[shape]
+                    .get(at)
+                    .map(|i| Arc::clone(batch.column(i)))
+            })
+            .collect()
+    }
+}
+
 impl ScalarStatsAgg {
     /// These statistics with each bound and sum in a buffer of its own (see
     /// [`detach_bound`]), so a copy kept past a summaries section's residency
@@ -1647,12 +1701,13 @@ impl ScalarStatsAgg {
         // been given.
         let mut stats = HashMap::new();
         let mut budget = ValueTableBudget::default();
-        for field in scalar_schema.fields() {
+        let columns = BatchColumns::new(scalar_schema, batches);
+        for (at, field) in scalar_schema.fields().iter().enumerate() {
             let Some(id) = field_id_of(field) else {
                 continue;
             };
             let limit = budget.keepable_bytes(id);
-            let Some((id, agg)) = ScalarStatsAgg::for_field(field, batches, limit) else {
+            let Some((id, agg)) = ScalarStatsAgg::for_field(field, columns.of(at), limit) else {
                 continue;
             };
             let bytes = agg.value_table_bytes();
@@ -1681,11 +1736,15 @@ impl ScalarStatsAgg {
         if batches.is_empty() {
             return HashMap::new();
         }
+        let columns = BatchColumns::new(scalar_schema, batches);
         scalar_schema
             .fields()
             .iter()
-            .filter_map(|field| {
-                ScalarStatsAgg::for_field(field, batches, VALUE_TABLES_BUDGET_BYTES)
+            .enumerate()
+            // A field without an id gets no stats, so its arrays are not gathered.
+            .filter(|(_, field)| field_id_of(field).is_some())
+            .filter_map(|(at, field)| {
+                ScalarStatsAgg::for_field(field, columns.of(at), VALUE_TABLES_BUDGET_BYTES)
             })
             .collect()
     }
@@ -1702,11 +1761,15 @@ impl ScalarStatsAgg {
         if batches.is_empty() {
             return HashMap::new();
         }
+        let columns = BatchColumns::new(scalar_schema, batches);
         let mut stats = scalar_schema
             .fields()
             .par_iter()
-            .filter_map(|field| {
-                ScalarStatsAgg::for_field(field, batches, VALUE_TABLES_BUDGET_BYTES)
+            .enumerate()
+            // A field without an id gets no stats, so its arrays are not gathered.
+            .filter(|(_, field)| field_id_of(field).is_some())
+            .filter_map(|(at, field)| {
+                ScalarStatsAgg::for_field(field, columns.of(at), VALUE_TABLES_BUDGET_BYTES)
             })
             .collect();
         Self::fit_value_tables(&mut stats);
@@ -1748,27 +1811,20 @@ impl ScalarStatsAgg {
         }
     }
 
-    /// One column's stats across `batches`, keyed by its field id, with no
-    /// value table past `limit` bytes. `None` when the field has no id, a
+    /// One column's stats across its `pieces`, one per batch ([`BatchColumns::of`]), keyed by
+    /// its field id, with no value table past `limit` bytes. `None` when the field has no id, a
     /// batch doesn't have the column, or the column's type has no stats.
     fn for_field(
         field: &Field,
-        batches: &[&RecordBatch],
+        pieces: Option<Vec<ArrayRef>>,
         limit: usize,
     ) -> Option<(FieldId, ScalarStatsAgg)> {
         // Stats are keyed by the field id stamped on the stored schema;
         // a field without one is not a column the table tracks.
         let id = field_id_of(field)?;
-        // Columns are looked up by name, so a batch in another column
-        // order, or one that does not carry this column at all, can never
-        // attribute one column's values to another. A column absent from
-        // any batch gets no stats, which the prune planner treats as
-        // "can't prune".
-        let pieces = batches
-            .iter()
-            .map(|b| b.column_by_name(field.name()).cloned())
-            .collect::<Option<Vec<ArrayRef>>>()?;
-        Some((id, ScalarStatsAgg::from_pieces_within(&pieces, limit)?))
+        // A column absent from any batch gets no stats, which the prune
+        // planner treats as "can't prune".
+        Some((id, ScalarStatsAgg::from_pieces_within(&pieces?, limit)?))
     }
 
     /// Merge `other` into `self` for the same column.
@@ -2778,7 +2834,7 @@ fn entry_from_dto(
                 })?;
             (lo, hi)
         },
-        scalar_stats_agg,
+        scalar_stats_agg: Arc::new(scalar_stats_agg),
         fts_summary_agg,
         fts_length_totals: d.fts_length_totals.map(|totals| {
             totals
@@ -3226,10 +3282,10 @@ mod tests {
 
     use arrow_array::{
         BinaryArray, BooleanArray, Decimal128Array, Float64Array, Int8Array, Int16Array,
-        Int32Array, Int64Array, LargeStringArray, StringArray, TimestampMicrosecondArray,
-        UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        Int32Array, Int64Array, LargeStringArray, StringArray, StructArray,
+        TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::{DataType, Field, Fields};
     use uuid::Uuid;
 
     use super::{
@@ -3414,7 +3470,7 @@ mod tests {
         let entry = rich_entry(2);
         let mut dto = entry_to_dto(&entry).expect("encode");
         dto.scalar_stats_agg_ipc = None;
-        for (id, agg) in &entry.scalar_stats_agg {
+        for (id, agg) in entry.scalar_stats_agg.iter() {
             let key = wire_key(*id);
             let bound = |array: &ArrayRef| {
                 encode_b64(&encode_length1_array(&key, array).expect("a length-one array"))
@@ -3456,11 +3512,11 @@ mod tests {
                 value_counts: None,
             },
         );
-        entry.scalar_stats_agg = stats;
+        entry.scalar_stats_agg = Arc::new(stats);
         assert_eq!(entry.birth_version_range(), Some((10, 20)));
 
         let mut bare = rich_entry(2);
-        bare.scalar_stats_agg = HashMap::new();
+        bare.scalar_stats_agg = Default::default();
         assert_eq!(bare.birth_version_range(), None);
     }
 
@@ -4471,6 +4527,60 @@ mod tests {
         );
     }
 
+    /// Columns are found by name: batches in another column order, a struct column among them,
+    /// give the same stats as the same batches in the table's order, on every build path.
+    #[test]
+    fn scalar_agg_from_batches_finds_columns_by_name_in_any_order() {
+        let inner = Fields::from(vec![Field::new("a", DataType::Int64, true)]);
+        let fields = vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("y", DataType::Utf8, true),
+            Field::new("n", DataType::Struct(inner.clone()), true),
+            Field::new("z", DataType::Float64, true),
+        ];
+        let schema = {
+            let user = Schema::new(fields.clone());
+            (*TableSchema::from_user_schema(&user).stamp_field_ids(&user, "_id")).clone()
+        };
+        let columns = |base: i64| -> Vec<ArrayRef> {
+            let a: ArrayRef = Arc::new(Int64Array::from(vec![base, base + 1]));
+            vec![
+                Arc::new(Int64Array::from(vec![base, base * 3])),
+                Arc::new(StringArray::from(vec![format!("s{base}"), "t".to_owned()])),
+                Arc::new(StructArray::new(inner.clone(), vec![a], None)),
+                Arc::new(Float64Array::from(vec![base as f64 / 2.0, 0.5])),
+            ]
+        };
+        let in_order = |base| {
+            RecordBatch::try_new(Arc::new(Schema::new(fields.clone())), columns(base))
+                .expect("in order")
+        };
+        let reversed = |base| {
+            let (mut f, mut c) = (fields.clone(), columns(base));
+            f.reverse();
+            c.reverse();
+            RecordBatch::try_new(Arc::new(Schema::new(f)), c).expect("reversed")
+        };
+        let (b1, b2, r2) = (in_order(1), in_order(10), reversed(10));
+        let expected = ScalarStatsAgg::from_batches(&schema, &[&b1, &b2]);
+        assert!(expected.len() >= 3, "x, y and z have stats: {expected:?}");
+        assert_eq!(ScalarStatsAgg::from_batches(&schema, &[&b1, &r2]), expected);
+        assert_eq!(
+            ScalarStatsAgg::from_batches_unbudgeted(&schema, &[&b1, &r2]),
+            ScalarStatsAgg::from_batches_unbudgeted(&schema, &[&b1, &b2])
+        );
+        assert_eq!(
+            ScalarStatsAgg::from_batches_par(&schema, &[&b1, &r2]),
+            expected
+        );
+        // A run of batches of one schema shares one map, as a commit of many appends hands
+        // them over: what the build holds does not grow with the appends.
+        let many: Vec<RecordBatch> = (0..100).map(in_order).collect();
+        let many: Vec<&RecordBatch> = many.iter().collect();
+        assert_eq!(BatchColumns::new(&schema, &many).shapes.len(), 1);
+        assert_eq!(BatchColumns::new(&schema, &[&b1, &r2, &b2]).shapes.len(), 3);
+    }
+
     // ---- merge: per-field branch coverage ----
 
     #[test]
@@ -4610,8 +4720,7 @@ mod tests {
         let mut list = empty_list();
         let mut entry = rich_entry(1);
         let bad: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
-        entry
-            .scalar_stats_agg
+        Arc::make_mut(&mut entry.scalar_stats_agg)
             .get_mut(&fid("ts"))
             .expect("ts present")
             .min = bad;
@@ -4753,7 +4862,7 @@ mod tests {
                 content_hash: ContentHash([seed ^ 0xff; 32]),
             }),
             id_range: (0, 245_678_901),
-            scalar_stats_agg: scalar,
+            scalar_stats_agg: Arc::new(scalar),
             fts_summary_agg: fts,
             fts_length_totals: None,
             summaries: Some(SummariesRef {

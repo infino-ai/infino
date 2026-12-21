@@ -111,12 +111,6 @@ use uuid::Uuid;
 /// cannot drift apart.
 const RANGED_KERNEL_POOL_MIN_TERMS: usize = OR_WINDOW_MIN_TERMS;
 
-/// Fewest summed term document frequencies for which the un-ranged
-/// clause kernel runs on the reader pool instead of inline. Measured
-/// masses split bimodal — cheap matches stay under 4,000, real scans
-/// start past 60,000 — so this sits in the gap.
-const UNRANGED_KERNEL_POOL_MIN_MASS: u64 = 20_000;
-
 /// The error a match's column take fails with once its consumer has gone.
 const MATCH_COLUMNS_CLOSED: &str = "token_match columns: the consumer stopped reading";
 
@@ -138,8 +132,9 @@ use crate::{
             reader::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
-                GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet, PreparedClauses,
-                QueryDict, QueryIdf, ScoringView,
+                GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet, POOL_MIN_POSTING_MASS,
+                PostingsAt, PreparedClauses, QueryDict, QueryIdf, ScoringView, TermsJoin,
+                distinct_members,
             },
             tokenize::{KEYWORD_TOKENIZER, Phrase},
         },
@@ -961,9 +956,38 @@ impl SharedTopK {
 pub(crate) struct LocatedTerms {
     terms: Vec<String>,
     by_superfile: HashMap<Uuid, Arc<Vec<(String, u64, term_index::Location)>>>,
+    /// The phrases whose members' positions a superfile's memo reads beside their postings,
+    /// where the index carries where they sit, each phrase's members sorted. A superfile reads a
+    /// phrase's ahead only where it holds every member, as only there will the phrase read them.
+    positions_for: Vec<Vec<String>>,
 }
 
 impl LocatedTerms {
+    /// `located` with `phrases`' members' positions read beside their postings (see
+    /// [`memo_from_locations`]), whose positions a phrase reads after their postings otherwise.
+    pub(crate) fn with_positions_for(
+        located: &IndexLocations,
+        phrases: &[Vec<&str>],
+    ) -> IndexLocations {
+        if phrases.is_empty() {
+            return Arc::clone(located);
+        }
+        let positions_for: Vec<Vec<String>> = phrases
+            .iter()
+            .map(|members| {
+                let mut members: Vec<String> = members.iter().map(|t| (*t).to_owned()).collect();
+                members.sort_unstable();
+                members.dedup();
+                members
+            })
+            .collect();
+        Arc::new(LocatedTerms {
+            terms: located.terms.clone(),
+            by_superfile: located.by_superfile.clone(),
+            positions_for,
+        })
+    }
+
     /// What the index lists for `superfile`, which for a superfile it covers is every asked term
     /// the superfile holds, none perhaps; `None` for a superfile it does not cover (not indexed
     /// yet), whose dictionary the caller reads.
@@ -989,6 +1013,38 @@ impl<'a> HeldTerms<'a> {
         held.binary_search_by(|(t, _, _)| t.as_str().cmp(term))
             .ok()
             .map(|i| &held[i])
+    }
+
+    /// The `df` of `term` here and its dictionary value, as the index
+    /// records them, when the superfile holds it and the index says where.
+    fn dict_entry(&self, term: &str) -> Option<(u64, DictEntry)> {
+        let (_, df, location) = self.entry(term)?;
+        Some((*df, location.to_dict_value()?))
+    }
+
+    /// Where `term`'s postings sit here when they are long-form, as the index
+    /// records them: `Some(None)` when the superfile does not hold it, and
+    /// `None` when it holds it in another form or the index does not say
+    /// where.
+    fn long_postings(&self, term: &str) -> Option<Option<PostingsAt>> {
+        if self.entry(term).is_none() {
+            return Some(None);
+        }
+        match self.dict_entry(term)? {
+            (
+                df,
+                DictEntry::Pfor {
+                    metadata_offset,
+                    postings_length,
+                    short: false,
+                },
+            ) => Some(Some(PostingsAt {
+                offset: metadata_offset,
+                len: postings_length as usize,
+                df,
+            })),
+            _ => None,
+        }
     }
 
     /// Bytes of `term`'s postings in this superfile, as the index records them: `0` when the
@@ -1061,6 +1117,7 @@ pub(crate) async fn index_locations_for(
         return Ok(Arc::new(LocatedTerms {
             terms: Vec::new(),
             by_superfile: HashMap::new(),
+            positions_for: Vec::new(),
         }));
     }
     let mut owned: Vec<String> = terms.iter().map(|t| (*t).to_owned()).collect();
@@ -1098,6 +1155,7 @@ pub(crate) async fn index_locations_for(
     Ok(Arc::new(LocatedTerms {
         terms: owned,
         by_superfile,
+        positions_for: Vec::new(),
     }))
 }
 
@@ -1148,6 +1206,77 @@ pub(crate) async fn memos_from_plan_locations_except(
     columns.into_iter().flatten().collect()
 }
 
+/// Each distinct bare term of a query with how often it appears, in first-appearance order: a
+/// repeated term weighs by its count in the kernels.
+fn bare_term_counts<'a>(terms: impl IntoIterator<Item = &'a String>) -> Vec<(String, u32)> {
+    let mut counts: Vec<(String, u32)> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for term in terms {
+        match at.get(term.as_str()) {
+            Some(&i) => counts[i].1 += 1,
+            None => {
+                at.insert(term, counts.len());
+                counts.push((term.clone(), 1));
+            }
+        }
+    }
+    counts
+}
+
+/// Whether a lone `term` has a block or less of postings in the superfile `held` describes:
+/// scoring then reads only those documents' length buckets (see `few_norms`), never the whole
+/// length array.
+fn few_postings(held: Option<HeldTerms<'_>>, term: &str) -> bool {
+    held.and_then(|held| held.df(term))
+        .is_some_and(|df| df as usize <= FEW_NORMS_MAX_DOCS)
+}
+
+/// The bare terms (with their counts) and phrases candidate norms score from in the superfile
+/// `held` describes, when the index says the postings to decode there are few: every query term
+/// the superfile holds, or a lone phrase's rarest word, over few terms. Only those terms go on:
+/// a prefix's other expansions, thousands of them, are absent here. `None` where the postings
+/// are not few, or the index cannot describe a term: scoring then reads the length array.
+fn cheap_candidate_terms<'q>(
+    held: &HeldTerms<'_>,
+    bare_counts: &'q [(String, u32)],
+    phrases: impl IntoIterator<Item = &'q [String]>,
+) -> Option<(Vec<(&'q str, u32)>, Vec<&'q [String]>)> {
+    let mut bare: Vec<(&str, u32)> = Vec::new();
+    let mut work = 0u64;
+    let mut distinct: HashSet<&str> = HashSet::new();
+    for (term, count) in bare_counts {
+        let df = held.df(term)?;
+        if df > 0 {
+            bare.push((term.as_str(), *count));
+            work += df;
+            distinct.insert(term.as_str());
+        }
+    }
+    let mut held_phrases: Vec<(&[String], Vec<u64>)> = Vec::new();
+    for phrase in phrases {
+        let dfs = phrase
+            .iter()
+            .map(|t| held.df(t))
+            .collect::<Option<Vec<u64>>>()?;
+        // A phrase missing a word here cannot match here.
+        if dfs.iter().all(|&df| df > 0) {
+            distinct.extend(phrase.iter().map(String::as_str));
+            held_phrases.push((phrase, dfs));
+        }
+    }
+    work = match (bare.is_empty(), held_phrases.as_slice()) {
+        (true, [(_, dfs)]) => dfs.iter().copied().min().unwrap_or(0),
+        _ => work + held_phrases.iter().flat_map(|(_, dfs)| dfs).sum::<u64>(),
+    };
+    let cheap = !distinct.is_empty()
+        && work <= CANDIDATE_MAX_POSTINGS
+        && work.saturating_mul(distinct.len() as u64) <= CANDIDATE_MAX_CELLS;
+    cheap.then(|| {
+        let phrases: Vec<&[String]> = held_phrases.into_iter().map(|(terms, _)| terms).collect();
+        (bare, phrases)
+    })
+}
+
 /// A prefetched-term memo for `superfile` built from the index's
 /// locations: the postings ranges are fetched, the dictionary is not, and
 /// a term the index lists no posting for in this superfile is recorded as
@@ -1164,6 +1293,32 @@ pub(crate) async fn memo_from_locations(
     memo_from_locations_except(r, locations, superfile, &|_| false).await
 }
 
+/// The positions runs `located`'s superfile reads beside its postings for `phrases`, as the
+/// index records them: a phrase member's, where the index says where they sit, so the phrase
+/// finds them read rather than reading them after the postings' header. Only a phrase the
+/// superfile holds every member of reads them, so only its members' go; a term `skip` names
+/// goes nowhere.
+fn positions_to_read_ahead(
+    located: &HeldTerms<'_>,
+    phrases: &[Vec<String>],
+    skip: &(dyn Fn(&str) -> bool + Sync),
+) -> Vec<(u64, u32)> {
+    let mut ahead: Vec<&str> = phrases
+        .iter()
+        .filter(|members| members.iter().all(|t| located.entry(t).is_some()))
+        .flatten()
+        .map(String::as_str)
+        .filter(|t| !skip(t))
+        .collect();
+    ahead.sort_unstable();
+    ahead.dedup();
+    ahead
+        .iter()
+        .filter_map(|t| located.entry(t))
+        .filter_map(|(_, _, loc)| loc.positions())
+        .collect()
+}
+
 /// [`memo_from_locations`] without the terms `skip` names, which stay out of the memo.
 async fn memo_from_locations_except(
     r: &SuperfileReader,
@@ -1178,7 +1333,16 @@ async fn memo_from_locations_except(
         .filter(|(t, _, _)| !skip(t))
         .filter_map(|(t, df, loc)| loc.to_dict_value().map(|v| (t.as_str(), *df, v)))
         .collect();
-    let mut memo = r.term_memo_from_dict_values(&pairs).await.ok()?;
+    let positions = positions_to_read_ahead(&located, &locations.positions_for, skip);
+    let read_positions = async {
+        if let Some(fts) = r.fts()
+            && !positions.is_empty()
+        {
+            fts.read_positions_ahead(&positions).await;
+        }
+    };
+    let (memo, ()) = join(r.term_memo_from_dict_values(&pairs), read_positions).await;
+    let mut memo = memo.ok()?;
     for term in located.asked {
         if !skip(term) && located.entry(term).is_none() {
             memo.note_absent(term);
@@ -1513,12 +1677,30 @@ impl SupertableReader {
     /// to the search, which reads the same runs itself.
     pub(crate) async fn prefetch_term_runs(&self, column: &str, query: &str, mode: BoolMode) {
         let manifest = self.manifest();
-        let (Some(tokenizer), Some(column_id)) = (
-            manifest.try_fts_tokenizer_for(column),
+        let (Some(terms), Some(column_id)) = (
+            self.query_terms(column, query, mode),
             manifest.field_id(column),
         ) else {
             return;
         };
+        let index = match manifest.term_index().await {
+            Ok(Some(index)) => index,
+            Ok(None) => return,
+            Err(error) => {
+                debug!(%error, "the term index did not load ahead of a search");
+                return;
+            }
+        };
+        let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+        if let Err(error) = index.runs_many(column_id, &refs).await {
+            debug!(%error, "a search's term runs were not read ahead of it");
+        }
+    }
+
+    /// The distinct terms `query` searches `column` for under `mode`, phrase members included,
+    /// sorted; `None` for a column with no full-text index or a query with no term.
+    fn query_terms(&self, column: &str, query: &str, mode: BoolMode) -> Option<Vec<String>> {
+        let tokenizer = self.manifest().try_fts_tokenizer_for(column)?;
         let clauses = tokenizer.parse(query).into_clauses(mode);
         let mut terms: Vec<String> = clauses
             .musts
@@ -1535,20 +1717,138 @@ impl SupertableReader {
             .collect();
         terms.sort_unstable();
         terms.dedup();
+        (!terms.is_empty()).then_some(terms)
+    }
+
+    /// Read ahead, for each of `superfiles` the term index says holds a term of `query`, what a
+    /// ranked search of `column` reads there besides scoring: the terms' postings, kept for the
+    /// query by the file's reader, the column's length array where the search would read it
+    /// whole, the id sidecar's directory, and with `rows_after` (the caller reads the hits' rows)
+    /// the page index. Meant to run while a `WHERE` resolves the search's scope, which reads
+    /// other postings: the search then starts from what this read. It reads nothing the search
+    /// would not: no file holding none of the terms, which the search never opens, and no length
+    /// array where the search could score from a few documents' lengths instead. At most
+    /// [`READ_AHEAD_MAX_FILES`] files; past that, files the search would rule out by their
+    /// ceilings would read more than the round trip saves. A failure reads nothing ahead, and
+    /// the search reads for itself.
+    pub(crate) async fn read_ahead_search(
+        &self,
+        column: &str,
+        query: &str,
+        mode: BoolMode,
+        superfiles: &[Arc<SuperfileEntry>],
+        rows_after: bool,
+    ) {
+        if superfiles.is_empty() || superfiles.len() > READ_AHEAD_MAX_FILES {
+            return;
+        }
+        let Some(tokenizer) = self.manifest().try_fts_tokenizer_for(column) else {
+            return;
+        };
+        let clauses = tokenizer.parse(query).into_clauses(mode);
+        let bare: Vec<String> = clauses
+            .musts
+            .iter()
+            .chain(clauses.shoulds.iter())
+            .map(|term| term.to_string())
+            .collect();
+        let phrases: Vec<Vec<String>> = clauses
+            .must_phrases
+            .iter()
+            .chain(clauses.should_phrases.iter())
+            .map(|phrase| phrase.terms.iter().map(|term| term.to_string()).collect())
+            .collect();
+        let mut terms: Vec<String> = bare
+            .iter()
+            .chain(phrases.iter().flatten())
+            .cloned()
+            .collect();
+        terms.sort_unstable();
+        terms.dedup();
         if terms.is_empty() {
             return;
         }
-        let index = match manifest.term_index().await {
-            Ok(Some(index)) => index,
-            Ok(None) => return,
+        // The search scores from a few documents' lengths only for a query with nothing negated,
+        // no fuzzy term and no sloppy phrase (see `cheap_candidate_terms` and `few_postings`).
+        let fuzzy = !clauses.must_fuzzies.is_empty()
+            || !clauses.should_fuzzies.is_empty()
+            || !clauses.negative_fuzzies.is_empty();
+        let sloppy = clauses
+            .must_phrases
+            .iter()
+            .chain(clauses.should_phrases.iter())
+            .any(|phrase| phrase.slop > 0);
+        let negated = !clauses.negatives.is_empty() || !clauses.negative_phrases.is_empty();
+        let few_norms_shape = !fuzzy && !sloppy && !negated;
+        let lone_term = few_norms_shape && bare.len() == 1 && phrases.is_empty();
+        let bare_counts = bare_term_counts(bare.iter());
+        let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
+        let locations = match self.index_locations(column, &refs, superfiles).await {
+            Ok(locations) => locations,
             Err(error) => {
-                debug!(%error, "the term index did not load ahead of a search");
+                debug!(%error, "a search's postings were not read ahead of it");
                 return;
             }
         };
-        let refs: Vec<&str> = terms.iter().map(String::as_str).collect();
-        if let Err(error) = index.runs_many(column_id, &refs).await {
-            debug!(%error, "a search's term runs were not read ahead of it");
+        // Each file holding a term, and whether the search would read its length array whole.
+        let units: Vec<(Arc<SuperfileEntry>, bool)> = superfiles
+            .iter()
+            .filter_map(|entry| {
+                let held = locations.held(entry.superfile_id)?;
+                if terms.iter().all(|term| held.df(term) == Some(0)) {
+                    return None;
+                }
+                let few = (lone_term && few_postings(Some(held), &bare[0]))
+                    || (few_norms_shape
+                        && locations.held(entry.superfile_id).is_some_and(|held| {
+                            cheap_candidate_terms(
+                                &held,
+                                &bare_counts,
+                                phrases.iter().map(Vec::as_slice),
+                            )
+                            .is_some()
+                        }));
+                Some((Arc::clone(entry), !few))
+            })
+            .collect();
+        let column: Arc<str> = Arc::from(column);
+        let read = dispatch::fanout_with(
+            self,
+            units,
+            false,
+            self.open_intent(),
+            move |r, entry, _sidecars, _now, read_norms| {
+                let (locations, column) = (Arc::clone(&locations), Arc::clone(&column));
+                async move {
+                    let norms = async {
+                        if read_norms
+                            && let Some(fts) = r.fts()
+                            && r.parquet_bytes().is_none()
+                            && let Err(error) = fts.prewarm_scoring(&column).await
+                        {
+                            debug!(%error, "a search's length array was not read ahead of it");
+                        }
+                    };
+                    let page_index = async {
+                        if rows_after && r.loaded_parquet_metadata_with_page_index().is_none() {
+                            let _ = r.parquet_metadata_with_page_index().await;
+                        }
+                    };
+                    join(
+                        join(
+                            memo_from_locations(&r, &locations, entry.superfile_id),
+                            norms,
+                        ),
+                        join(r.prewarm_id_directory(), page_index),
+                    )
+                    .await;
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        if let Err(error) = read {
+            debug!(%error, "a search's files were not read ahead of it");
         }
     }
 
@@ -1618,6 +1918,7 @@ impl SupertableReader {
             bm25: bm25_params,
             score_tolerance,
             rows_after,
+            ties_only_ids,
         } = opts;
         if let Some(p) = bm25_params {
             Self::validate_bm25_params(p)?;
@@ -1730,6 +2031,7 @@ impl SupertableReader {
             check,
             exact_count,
             rows_after,
+            ties_only_ids,
         )
         .await
     }
@@ -1944,6 +2246,7 @@ impl SupertableReader {
         check: Option<Arc<RowCheck>>,
         exact_count: bool,
         rows_after: bool,
+        ties_only_ids: bool,
     ) -> Result<(Vec<SuperfileHit>, u64), QueryError> {
         let ScoredClauses {
             musts,
@@ -2346,6 +2649,14 @@ impl SupertableReader {
             .index_locations(column, &located, &kept)
             .instrument(term_span.clone())
             .await?;
+        // A phrase's members' positions are read beside their postings. A negative phrase's
+        // are not: it reads them only where a row already matches, which most files may not hold.
+        let phrases: Vec<Vec<&str>> = must_phrases
+            .iter()
+            .chain(should_phrases.iter())
+            .map(|p| p.iter().map(String::as_str).collect())
+            .collect();
+        let index_locations = LocatedTerms::with_positions_for(&index_locations, &phrases);
         term_span.record("terms", located.len());
         trace::end(term_span);
         let kept_refs: Vec<&Arc<SuperfileEntry>> = kept.iter().collect();
@@ -2403,20 +2714,8 @@ impl SupertableReader {
             && (must_arc.len() + should_arc.len() >= 2
                 || !must_ph_arc.is_empty()
                 || !should_ph_arc.is_empty());
-        let bare_counts: Arc<Vec<(String, u32)>> = Arc::new({
-            let mut counts: Vec<(String, u32)> = Vec::new();
-            let mut at: HashMap<&str, usize> = HashMap::new();
-            for term in must_arc.iter().chain(should_arc.iter()) {
-                match at.get(term.as_str()) {
-                    Some(&i) => counts[i].1 += 1,
-                    None => {
-                        at.insert(term, counts.len());
-                        counts.push((term.clone(), 1));
-                    }
-                }
-            }
-            counts
-        });
+        let bare_counts: Arc<Vec<(String, u32)>> =
+            Arc::new(bare_term_counts(must_arc.iter().chain(should_arc.iter())));
         let column_field_id = self.manifest().field_id(column);
         let column_arc = Arc::new(column_owned);
         let total = Arc::new(AtomicU64::new(0));
@@ -2445,6 +2744,8 @@ impl SupertableReader {
         // later slice's candidates are among them. An un-ranged unit builds
         // its own and drops them once scored.
         let candidate_cells = SharedCandidateNorms::default();
+        // And the norms a query of a few terms reads by block, likewise.
+        let block_cells = SharedCandidateNorms::default();
         // Ranged kernels are multi-millisecond SYNC scans; run them as a
         // rayon wave on the reader pool, bridged with a oneshot, per the
         // concurrency contract. Inline on tokio workers they block the
@@ -2453,6 +2754,18 @@ impl SupertableReader {
         // queue — measured at 1M post-compact as one ~6 ms-starved slice
         // per query gating a 9.6 ms wall over ~6 ms of actual work.
         let reader_pool = Arc::clone(&manifest.options.reader_pool);
+        // Block scoring saves the length arrays' bytes for a round trip or two more. Its gain
+        // grows with the rows the query's files hold together, read side by side, while the
+        // rounds it costs stay the same: a query over a few files, where the arrays come in
+        // about one round's time anyway, reads them whole beside the postings.
+        let block_scoring_min_rows = manifest.options.block_scoring_min_rows;
+        let query_rows: u64 = kept_refs.iter().map(|entry| entry.n_docs).sum();
+        let block_scoring_min_rows = match query_rows
+            >= block_scoring_min_rows.saturating_mul(BLOCK_SCORING_MIN_QUERY_FILES)
+        {
+            true => block_scoring_min_rows,
+            false => u64::MAX,
+        };
 
         // One shared fan-out (`query::dispatch::fanout`) — the same
         // orchestrator the vector path uses. It warms the tombstone
@@ -2511,6 +2824,7 @@ impl SupertableReader {
             let shared = Arc::clone(&shared);
             let cursor_sets = Arc::clone(&cursor_sets);
             let candidate_cells = Arc::clone(&candidate_cells);
+            let block_cells = Arc::clone(&block_cells);
             let reader_pool = Arc::clone(&reader_pool);
             let tombstones = tombstones.clone();
             let deny_by_superfile = Arc::clone(&deny_by_superfile);
@@ -2537,18 +2851,6 @@ impl SupertableReader {
                 let column_arc = r.fts_column(column_field_id, &column_arc)?.to_owned();
                 let scoring = table_scoring(&column_arc, bm25_params, avgdl);
 
-                // This superfile's open-wave fetches (global stats): the
-                // cursor builds below serve the scored terms from the memo
-                // instead of re-reading what the df wave already fetched.
-                let memo = async {
-                    match prefetch_memos.as_ref().and_then(|m| m.get(&suid)).cloned() {
-                        Some(memo) => Some(memo),
-                        // No open-wave memo: build one from the term index's
-                        // locations, fetching postings only. A failure here
-                        // costs the dictionary read, never the answer.
-                        None => memo_from_locations(&r, &index_locations, suid).await,
-                    }
-                };
                 // What scoring reads besides the postings — the length buckets
                 // and the doc-id map — goes in the same wave as the postings,
                 // so a cold superfile costs one round trip before its kernel
@@ -2583,8 +2885,7 @@ impl SupertableReader {
                         .iter()
                         .chain(should_arc.iter())
                         .next()
-                        .and_then(|term| index_locations.held(suid)?.df(term))
-                        .is_some_and(|df| df as usize <= FEW_NORMS_MAX_DOCS);
+                        .is_some_and(|term| few_postings(index_locations.held(suid), term));
                 // Candidate norms are worth trying only where the term index
                 // says the postings to decode are few: all the query's terms
                 // this superfile holds, or a lone phrase's rarest word, over
@@ -2595,44 +2896,246 @@ impl SupertableReader {
                     .then(|| index_locations.held(suid))
                     .flatten()
                     .and_then(|held| {
-                        let mut bare: Vec<(&str, u32)> = Vec::new();
-                        let mut work = 0u64;
-                        let mut distinct: HashSet<&str> = HashSet::new();
-                        for (term, count) in bare_counts.iter() {
-                            let df = held.df(term)?;
-                            if df > 0 {
-                                bare.push((term.as_str(), *count));
-                                work += df;
-                                distinct.insert(term.as_str());
-                            }
-                        }
-                        let mut phrases: Vec<(&[String], Vec<u64>)> = Vec::new();
-                        for phrase in must_ph_arc.iter().chain(should_ph_arc.iter()) {
-                            let dfs = phrase
-                                .terms
+                        cheap_candidate_terms(
+                            &held,
+                            &bare_counts,
+                            must_ph_arc
                                 .iter()
-                                .map(|t| held.df(t))
-                                .collect::<Option<Vec<u64>>>()?;
-                            // A phrase missing a word here cannot match here.
-                            if dfs.iter().all(|&df| df > 0) {
-                                distinct.extend(phrase.terms.iter().map(String::as_str));
-                                phrases.push((phrase.terms.as_slice(), dfs));
-                            }
-                        }
-                        work = match (bare.is_empty(), phrases.as_slice()) {
-                            (true, [(_, dfs)]) => dfs.iter().copied().min().unwrap_or(0),
-                            _ => work + phrases.iter().flat_map(|(_, dfs)| dfs).sum::<u64>(),
-                        };
-                        let cheap = !distinct.is_empty()
-                            && work <= CANDIDATE_MAX_POSTINGS
-                            && work.saturating_mul(distinct.len() as u64) <= CANDIDATE_MAX_CELLS;
-                        cheap.then(|| {
-                            let phrases: Vec<&[String]> =
-                                phrases.into_iter().map(|(terms, _)| terms).collect();
-                            (bare, phrases)
+                                .chain(should_ph_arc.iter())
+                                .map(|phrase| phrase.terms.as_slice()),
+                        )
+                    });
+                // Candidate norms need a finite floor to name the candidates (see
+                // `candidate_norms`). A unit starting before any has been published, as every
+                // file of the first wave does, would read the whole length array anyway, after
+                // its postings: it reads the array beside them instead.
+                let candidate_cheap = candidate_terms.is_some() && shared.floor().is_finite();
+                // The set the merge read for this superfile, when every
+                // sidecar was readable then; else this unit's own lookup.
+                let tomb = match deny_by_superfile.get(&suid) {
+                    Some(set) => Some(Ok(Arc::clone(set))),
+                    None => tombstones.as_ref().map(|c| c.bitmap_for(suid, now)),
+                };
+                // Any other lone term, of more postings here than the paths above take, reads
+                // the buckets of only the blocks that can reach the floor (see `block_norms`),
+                // once its postings are in. It needs the floor to be the k-th best of every
+                // live row the unit ranks: not under an exact count, a score tolerance, a scope
+                // or check that ranks only some rows, or deletes it cannot count.
+                let deleted = match &tomb {
+                    None => Some(0),
+                    Some(Ok(bitmap)) => Some(bitmap.len()),
+                    Some(Err(_)) => None,
+                };
+                // Where block norms would only step aside once the postings are in, the whole
+                // array is read beside them instead, as for any other unit: the column or the
+                // query rules them out, or the index's count of the term here is under the
+                // hits this file must rank past its deletes with no floor yet to prune by.
+                let block_terms = (lone_term
+                    && !few_postings
+                    && !candidate_cheap
+                    && !exact_count
+                    && score_tolerance <= 0.0
+                    && range.is_none()
+                    && allow.is_none()
+                    && check.is_none()
+                    && r.n_docs() >= block_scoring_min_rows)
+                    .then(|| must_arc.iter().chain(should_arc.iter()).next())
+                    .flatten()
+                    .zip(deleted)
+                    .filter(|&(term, deleted)| {
+                        r.fts().is_some_and(|fts| {
+                            fts.may_score_by_block(
+                                &column_arc,
+                                &[term.as_str()],
+                                &global_idf,
+                                &scoring,
+                                k,
+                                deleted,
+                                index_locations.held(suid).and_then(|held| held.df(term)),
+                                shared.floor(),
+                            )
                         })
                     });
-                let candidate_cheap = candidate_terms.is_some();
+                // A query of a few distinct bare terms, every one required or any one, with
+                // nothing negated and no phrase, reads the buckets of only the spans of doc ids
+                // that can reach the floor (see `terms_block_norms`) once its postings are in,
+                // where a lone term would: the same floor, the same reasons to step aside.
+                let terms_join = match (must_arc.len(), should_arc.len()) {
+                    (0, 2..) => Some(TermsJoin::Any),
+                    (2.., 0) => Some(TermsJoin::All),
+                    _ => None,
+                };
+                let terms_by_block: Option<(Vec<&str>, TermsJoin, u64)> = terms_join
+                    .filter(|_| {
+                        neg_arc.is_empty()
+                            && must_ph_arc.is_empty()
+                            && should_ph_arc.is_empty()
+                            && neg_ph_arc.is_empty()
+                            && bare_counts.iter().all(|&(_, count)| count == 1)
+                            && !candidate_cheap
+                            && !exact_count
+                            && score_tolerance <= 0.0
+                            && allow.is_none()
+                            && check.is_none()
+                            && r.n_docs() >= block_scoring_min_rows
+                    })
+                    .zip(deleted)
+                    .map(|(join, deleted)| {
+                        let terms = must_arc.iter().chain(should_arc.iter());
+                        (terms.map(String::as_str).collect::<Vec<_>>(), join, deleted)
+                    })
+                    .filter(|(terms, join, deleted)| {
+                        // The most matches the index's counts allow: the rarest term's
+                        // documents when every term is required, all of them when any is.
+                        let matches = index_locations.held(suid).and_then(|held| {
+                            let dfs = terms.iter().map(|term| held.df(term));
+                            match join {
+                                TermsJoin::All => {
+                                    dfs.collect::<Option<Vec<u64>>>()?.into_iter().min()
+                                }
+                                TermsJoin::Any => dfs.sum(),
+                            }
+                        });
+                        r.fts().is_some_and(|fts| {
+                            fts.may_score_by_block(
+                                &column_arc,
+                                terms,
+                                &global_idf,
+                                &scoring,
+                                k,
+                                *deleted,
+                                matches,
+                                shared.floor(),
+                            )
+                        })
+                    });
+                // A query of one exact phrase of a few distinct words and nothing else reads
+                // the buckets of only the spans of its words' doc ids that can reach the floor
+                // (see `phrase_block_norms`) once its postings are in, where a query of its words
+                // all required would. It occurs in no more documents than its rarest word.
+                let phrase_by_block: Option<(&Phrase<String>, u64)> = (must_arc.is_empty()
+                    && should_arc.is_empty()
+                    && neg_arc.is_empty()
+                    && neg_ph_arc.is_empty()
+                    && must_ph_arc.len() + should_ph_arc.len() == 1
+                    && !candidate_cheap
+                    && !exact_count
+                    && score_tolerance <= 0.0
+                    && allow.is_none()
+                    && check.is_none()
+                    && r.n_docs() >= block_scoring_min_rows)
+                    .then(|| must_ph_arc.iter().chain(should_ph_arc.iter()).next())
+                    .flatten()
+                    .filter(|phrase| phrase.slop == 0)
+                    .zip(deleted)
+                    .filter(|&(phrase, deleted)| {
+                        let (words, _) = distinct_members(phrase);
+                        let matches = index_locations.held(suid).and_then(|held| {
+                            words
+                                .iter()
+                                .map(|word| held.df(word))
+                                .collect::<Option<Vec<u64>>>()
+                        });
+                        r.fts().is_some_and(|fts| {
+                            fts.may_score_by_block(
+                                &column_arc,
+                                &words,
+                                &global_idf,
+                                &scoring,
+                                k,
+                                deleted,
+                                matches.and_then(|dfs| dfs.into_iter().min()),
+                                shared.floor(),
+                            )
+                        })
+                    });
+                // This superfile's open-wave fetches (global stats): the
+                // cursor builds below serve the scored terms from the memo
+                // instead of re-reading what the df wave already fetched.
+                let memo = async {
+                    if let Some(memo) = prefetch_memos.as_ref().and_then(|m| m.get(&suid)) {
+                        return (Some(Arc::clone(memo)), None);
+                    }
+                    // A lone common term scored by block reads only the blocks that can reach
+                    // the floor, with their norms (see `block_postings`), where the index says
+                    // where its postings sit.
+                    if let Some((term, deleted)) = block_terms
+                        && let Some(fts) = r.fts()
+                        && r.parquet_bytes().is_none()
+                        && let Some(Some(at)) = index_locations
+                            .held(suid)
+                            .and_then(|held| held.long_postings(term))
+                    {
+                        match fts
+                            .block_postings(
+                                &column_arc,
+                                term,
+                                at,
+                                &global_idf,
+                                &scoring,
+                                k,
+                                deleted,
+                                shared.floor(),
+                                Some(&reader_pool),
+                            )
+                            .await
+                        {
+                            Ok(Some((slot, norms))) => {
+                                let memo = FetchedTermMemo::from_slots([(
+                                    term.as_str().into(),
+                                    Some(slot),
+                                )]);
+                                return (Some(Arc::new(memo)), Some(Arc::new(norms)));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                debug!(%error, "term unreadable by block; it is read whole");
+                            }
+                        }
+                    }
+                    // A query of a few such terms, on a unit that is the whole superfile, reads
+                    // only every term's blocks over the doc ids that can reach the floor, with
+                    // their norms (see `terms_block_postings`), where the index says where each
+                    // term's postings sit or that the superfile does not hold it.
+                    if let Some((terms, join, deleted)) = &terms_by_block
+                        && range.is_none()
+                        && let Some(fts) = r.fts()
+                        && r.parquet_bytes().is_none()
+                        && let Some(held) = index_locations.held(suid)
+                        && let Some(places) = terms
+                            .iter()
+                            .map(|&term| held.long_postings(term).map(|at| (term, at)))
+                            .collect::<Option<Vec<_>>>()
+                    {
+                        match fts
+                            .terms_block_postings(
+                                &column_arc,
+                                &places,
+                                *join,
+                                &global_idf,
+                                &scoring,
+                                k,
+                                *deleted,
+                                shared.floor(),
+                                Some(&reader_pool),
+                            )
+                            .await
+                        {
+                            Ok(Some((slots, norms))) => {
+                                let memo = FetchedTermMemo::from_slots(slots);
+                                return (Some(Arc::new(memo)), Some(Arc::new(norms)));
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                debug!(%error, "terms unreadable by block; they are read whole");
+                            }
+                        }
+                    }
+                    // No open-wave memo: build one from the term index's
+                    // locations, fetching postings only. A failure here
+                    // costs the dictionary read, never the answer.
+                    (memo_from_locations(&r, &index_locations, suid).await, None)
+                };
                 let prewarm = async {
                     if r.parquet_bytes().is_some() {
                         return;
@@ -2640,6 +3143,9 @@ impl SupertableReader {
                     let scoring = async {
                         if !few_postings
                             && !candidate_cheap
+                            && block_terms.is_none()
+                            && terms_by_block.is_none()
+                            && phrase_by_block.is_none()
                             && let Some(fts) = r.fts()
                             && let Err(error) = fts.prewarm_scoring(&column_arc).await
                         {
@@ -2650,7 +3156,8 @@ impl SupertableReader {
                     // superfile's hits costs one round trip for their blocks.
                     join(scoring, r.prewarm_id_directory()).await;
                 };
-                let (memo, ()): (Option<Arc<FetchedTermMemo>>, ()) = join(memo, prewarm).await;
+                let ((memo, by_block), ()): ((Option<Arc<FetchedTermMemo>>, _), ()) =
+                    join(memo, prewarm).await;
                 // Share the global kth-best floor with every superfile —
                 // single-term queries included — so each prunes its scored
                 // scan against the running top-k instead of returning a full
@@ -2673,7 +3180,9 @@ impl SupertableReader {
                 // `candidate_norms`). Anything it cannot read that way keeps
                 // the column's own norms.
                 let candidates = match (r.fts(), &candidate_terms) {
-                    (Some(fts), Some((bare, phrases))) if r.parquet_bytes().is_none() => {
+                    (Some(fts), Some((bare, phrases)))
+                        if r.parquet_bytes().is_none() && by_block.is_none() =>
+                    {
                         let build = || async {
                             fts.candidate_norms(
                                 &column_arc,
@@ -2707,6 +3216,99 @@ impl SupertableReader {
                     }
                     _ => None,
                 };
+                // A term read by block came with its norms; any other lone term past the paths
+                // above builds them now that its postings are in.
+                let candidates = match (
+                    r.fts(),
+                    by_block.or(candidates),
+                    block_terms,
+                    memo.as_deref(),
+                ) {
+                    (Some(fts), None, Some((term, deleted)), Some(memo))
+                        if r.parquet_bytes().is_none() =>
+                    {
+                        fts.block_norms(
+                            &column_arc,
+                            term,
+                            &global_idf,
+                            &scoring,
+                            k,
+                            deleted,
+                            shared.floor(),
+                            memo,
+                            Some(&reader_pool),
+                        )
+                        .await
+                        .unwrap_or_else(|error| {
+                            debug!(%error, "block norms unreadable; scoring reads the column's");
+                            None
+                        })
+                        .map(Arc::new)
+                    }
+                    (_, candidates, ..) => candidates,
+                };
+                // A query of a few terms scored by block builds its norms now that its
+                // postings are in. Its slices share them, as they share candidate norms.
+                let candidates = match (r.fts(), candidates, &terms_by_block, memo.as_deref()) {
+                    (Some(fts), None, Some((terms, join, deleted)), Some(memo))
+                        if r.parquet_bytes().is_none() =>
+                    {
+                        let build = || async {
+                            fts.terms_block_norms(
+                                &column_arc,
+                                terms,
+                                *join,
+                                &global_idf,
+                                &scoring,
+                                k,
+                                *deleted,
+                                shared.floor(),
+                                memo,
+                                Some(&reader_pool),
+                            )
+                            .await
+                            .unwrap_or_else(|error| {
+                                debug!(%error, "block norms unreadable; scoring reads the column's");
+                                None
+                            })
+                            .map(Arc::new)
+                        };
+                        match range.is_some() {
+                            true => cell_for(&block_cells, suid)
+                                .get_or_init(build)
+                                .await
+                                .clone(),
+                            false => build().await,
+                        }
+                    }
+                    (_, candidates, ..) => candidates,
+                };
+                // A query of one phrase scored by block builds its norms now that its words'
+                // postings are in. A phrase is scored a file at a time, never in slices.
+                let candidates = match (r.fts(), candidates, phrase_by_block, memo.as_deref()) {
+                    (Some(fts), None, Some((phrase, deleted)), Some(memo))
+                        if r.parquet_bytes().is_none() =>
+                    {
+                        fts.phrase_block_norms(
+                            &column_arc,
+                            phrase,
+                            &global_idf,
+                            &scoring,
+                            k,
+                            deleted,
+                            shared.floor(),
+                            memo,
+                            Some(&reader_pool),
+                        )
+                        .await
+                        .unwrap_or_else(|error| {
+                            debug!(%error, "block norms unreadable; scoring reads the column's");
+                            None
+                        })
+                        .map(Arc::new)
+                    }
+                    (_, candidates, ..) => candidates,
+                };
                 let scoring = ScoringView {
                     norms: candidates.as_ref().map(|norms| CandidateNorms {
                         column: &column_arc,
@@ -2715,12 +3317,6 @@ impl SupertableReader {
                     ..scoring
                 };
                 let (live_floor, allow) = {
-                    // The set the merge read for this superfile, when every
-                    // sidecar was readable then; else this unit's own lookup.
-                    let tomb = match deny_by_superfile.get(&suid) {
-                        Some(set) => Some(Ok(Arc::clone(set))),
-                        None => tombstones.as_ref().map(|c| c.bitmap_for(suid, now)),
-                    };
                     // The atom walks may also read the floor LIVE mid-walk and
                     // publish their own local kth into it — but a kernel heap
                     // is pre-tombstone-filter, so only a superfile with no
@@ -2838,7 +3434,7 @@ impl SupertableReader {
                             // Gate on posting mass, not term count: this scan
                             // isn't sliced, so a rare-term query with many
                             // terms can be cheaper than a common-term pair.
-                            prep if prep.posting_mass() >= UNRANGED_KERNEL_POOL_MIN_MASS => {
+                            prep if prep.posting_mass() >= POOL_MIN_POSTING_MASS => {
                                 let kernel_reader = Arc::clone(&r);
                                 let kernel_stats = op_stats.clone();
                                 let kernel_column = column_arc.clone();
@@ -3398,7 +3994,7 @@ impl SupertableReader {
         }
         let mut per_unit = per_unit;
         per_unit.extend(settled_before);
-        let hits = select_top_k_stable(self, per_unit, k, &id_mins).await?;
+        let hits = select_top_k_stable(self, per_unit, k, &id_mins, !ties_only_ids).await?;
         // Noted for the way the policy chose, whether or not the merge
         // then ran: a shape it declines every time is thereby measured as
         // the cost of asking, and the class settles on not asking. A merge
@@ -3668,7 +4264,7 @@ impl SupertableReader {
         // parameters they declared.
         let (hits, _) = self
             .bm25_search_clauses(
-                column, clauses, kept, k, None, 0.0, None, None, false, rows_after,
+                column, clauses, kept, k, None, 0.0, None, None, false, rows_after, false,
             )
             .await?;
         Ok(hits)
@@ -5198,6 +5794,11 @@ struct WorkUnit {
 /// row-shard) are well above this floor.
 const SUBRANGE_MIN_DOCS: u32 = 50_000;
 
+/// How many times the options' `block_scoring_min_rows` the files a ranked search reads
+/// must hold together before any is scored by block. Below it the whole length arrays, one byte a
+/// row and read side by side, take about the time of the round trip block scoring adds.
+const BLOCK_SCORING_MIN_QUERY_FILES: u64 = 64;
+
 /// How many times a checked unit grows the rows it scores after a round in
 /// which fewer than `k` of them passed the check.
 const CHECKED_UNIT_GROWTH: usize = 4;
@@ -5349,6 +5950,8 @@ fn build_work_units(
 /// Ties at the k-th score more than this many times the places left for
 /// them are narrowed by `_id` before every tie's `_id` is resolved.
 const TIE_NARROW_MIN_FACTOR: usize = 4;
+/// Most files a search reads ahead of its scope ([`SupertableReader::read_ahead_search`]).
+const READ_AHEAD_MAX_FILES: usize = 64;
 /// Most files a ranked search may cover for each to read its page index beside the search: past
 /// this, the files without a hit would read more than the round trip saves.
 const PAGE_INDEX_AHEAD_MAX_FILES: usize = 64;
@@ -5468,6 +6071,7 @@ pub(crate) async fn select_top_k_stable(
     per_unit: Vec<Vec<SuperfileHit>>,
     k: usize,
     id_mins: &HashMap<SuperfileUri, i128>,
+    every_id: bool,
 ) -> Result<Vec<SuperfileHit>, QueryError> {
     let mut cands: Vec<SuperfileHit> = per_unit.into_iter().flatten().collect();
     // Narrow to the top-k *by score plus its boundary ties* before touching
@@ -5484,33 +6088,40 @@ pub(crate) async fn select_top_k_stable(
         cands.retain(|c| c.score >= kth_score);
         cands = narrow_ties_by_id(tr, cands, k, kth_score, id_mins).await?;
     }
-    dispatch::attach_stable_ids_to_hits(tr, &mut cands).await?;
-    // Total order: score desc, then stable `_id` asc — deterministic and
-    // invariant across compaction (unlike physical superfile/offset keys).
-    // Hits from a single unit already arrive by descending score, so only
-    // the runs of tied scores need reordering by `_id`; anything else is
-    // sorted whole. `total_cmp` orders a never-NaN score as `partial_cmp`
-    // does, with an integer compare.
-    let by_score_desc = cands.windows(2).all(|w| w[0].score >= w[1].score);
-    match by_score_desc {
-        true => {
-            let mut i = 0;
-            while i < cands.len() {
-                let mut j = i + 1;
-                while j < cands.len() && cands[j].score == cands[i].score {
-                    j += 1;
-                }
-                if j - i > 1 {
-                    cands[i..j].sort_unstable_by_key(|c| c.stable_id);
-                }
-                i = j;
+    // By score, descending: `total_cmp` orders a never-NaN score as `partial_cmp` does. The
+    // sort is stable, so hits of one score keep their order until their `_id`s order them.
+    cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+    if every_id {
+        dispatch::attach_stable_ids_to_hits(tr, &mut cands).await?;
+    } else {
+        // Only the hits tied with another need an `_id`: the order among them is by it.
+        let tied: Vec<usize> = (0..cands.len())
+            .filter(|&i| {
+                (i > 0 && cands[i - 1].score == cands[i].score)
+                    || (i + 1 < cands.len() && cands[i + 1].score == cands[i].score)
+            })
+            .collect();
+        if !tied.is_empty() {
+            let mut stamped: Vec<SuperfileHit> = tied.iter().map(|&i| cands[i]).collect();
+            dispatch::attach_stable_ids_to_hits(tr, &mut stamped).await?;
+            for (&i, hit) in tied.iter().zip(stamped) {
+                cands[i] = hit;
             }
         }
-        false => cands.sort_unstable_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then(a.stable_id.cmp(&b.stable_id))
-        }),
+    }
+    // Total order: score desc, then stable `_id` asc — deterministic and
+    // invariant across compaction (unlike physical superfile/offset keys).
+    // Only the runs of tied scores need reordering by `_id`.
+    let mut i = 0;
+    while i < cands.len() {
+        let mut j = i + 1;
+        while j < cands.len() && cands[j].score == cands[i].score {
+            j += 1;
+        }
+        if j - i > 1 {
+            cands[i..j].sort_unstable_by_key(|c| c.stable_id);
+        }
+        i = j;
     }
     cands.truncate(k);
     Ok(cands)
@@ -6318,6 +6929,7 @@ mod tests {
     use bytes::Bytes;
     use datafusion::prelude::{col, lit};
     use object_store::MultipartUpload;
+    use rayon::ThreadPoolBuilder;
     use tempfile::TempDir;
     use tokio::runtime::Builder;
     use uuid::Uuid;
@@ -6325,7 +6937,7 @@ mod tests {
     use super::{
         BoolMode, CHECKED_UNIT_GROWTH, CHECKED_UNIT_MAX_ROWS, FEW_NORMS_MAX_DOCS, FanOut,
         FuzzyWeights, LocatedTerms, SharedTopK, SuperfileHit, SupertableReader, build_work_units,
-        ceilings_at_table_avgdl, fanout_for, next_checked_want, walk_dict,
+        ceilings_at_table_avgdl, fanout_for, next_checked_want, positions_to_read_ahead, walk_dict,
     };
     use crate::{
         Analyzer,
@@ -6357,7 +6969,9 @@ mod tests {
             },
             schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
         },
-        test_helpers::{brute_force_bm25::BruteForceBm25, default_tokenizer},
+        test_helpers::{
+            brute_force_bm25::BruteForceBm25, default_tokenizer, fault_storage::FaultStorage,
+        },
     };
 
     /// Manifest entry fixture for the work-unit tests. `n_docs` is the
@@ -6482,6 +7096,16 @@ mod tests {
     /// engages the BMW/MaxScore pruning path; a large `k` returns the
     /// whole match set.
     fn top_k_scored(st: &Supertable, query: &str, k: usize) -> Vec<(String, f32)> {
+        top_k_scored_in(st, query, k, BoolMode::Or)
+    }
+
+    /// [`top_k_scored`] with the query's terms joined as `mode` says.
+    fn top_k_scored_in(
+        st: &Supertable,
+        query: &str,
+        k: usize,
+        mode: BoolMode,
+    ) -> Vec<(String, f32)> {
         use arrow_array::{Float32Array, LargeStringArray};
         let batches = st
             .reader()
@@ -6490,7 +7114,7 @@ mod tests {
                 "title",
                 query,
                 k,
-                Bm25SearchOptions::new().with_mode(BoolMode::Or),
+                Bm25SearchOptions::new().with_mode(mode),
                 Some(&["title", "score"]),
             )
             .expect("bm25_search");
@@ -7149,6 +7773,286 @@ mod tests {
         let (titles, loaded) = rank_beside_a_bulk_superfile(true);
         assert_eq!(titles, [STRONG_BEST, BULK_BEST, BULK_TIED]);
         assert!(loaded, "the bulk superfile scores every tie from its array");
+    }
+
+    /// Documents in the read-by-block test's one commit: enough that the
+    /// common term's postings are too long to read whole, and that the
+    /// buckets of its best blocks are a small part of the length array.
+    const BY_BLOCK_DOCS: usize = 160_000;
+    /// One document in this many starts a cluster of short ones holding the
+    /// common term repeated: the term's best blocks, far apart.
+    const BY_BLOCK_CLUSTER_EVERY: usize = 5_000;
+    /// Documents in each cluster.
+    const BY_BLOCK_CLUSTER_RUN: usize = 300;
+    /// Outside the clusters the common term is in `BY_BLOCK_HELD` documents
+    /// of every `BY_BLOCK_EVERY`, which ones scattered by this odd stride:
+    /// a list of varied gaps.
+    const BY_BLOCK_SPREAD: usize = 7919;
+    const BY_BLOCK_EVERY: usize = 5;
+    const BY_BLOCK_HELD: usize = 3;
+    /// The common term repeats up to this many times in a cluster document.
+    const BY_BLOCK_MAX_TF: usize = 4;
+    /// Filler words in a document outside the clusters: at least the first,
+    /// fewer than the two summed.
+    const BY_BLOCK_MIN_FILLER: usize = 15;
+    const BY_BLOCK_FILLER_SPREAD: usize = 23;
+    /// The hit counts the read-by-block test ranks: as many as its clusters
+    /// seed from far apart.
+    const BY_BLOCK_KS: [usize; 2] = [1, 10];
+    /// Outside the clusters the second common term of the read-by-block
+    /// test of two terms is in `BY_BLOCK_HELD` documents of every
+    /// `BY_BLOCK_EVERY`, which ones scattered by this other odd stride, so
+    /// it shares some of the first term's documents and not others.
+    const BY_BLOCK_OTHER_SPREAD: usize = 104_729;
+    /// The second common term repeats up to this many times in a cluster
+    /// document.
+    const BY_BLOCK_OTHER_MAX_TF: usize = 3;
+
+    /// The titles of the read-by-block tests: `alpha` in clusters of short
+    /// documents, repeated, and scattered over the rest; with `beta` too
+    /// when `with_beta`, alike but scattered otherwise.
+    fn by_block_titles(with_beta: bool) -> Vec<String> {
+        (0..BY_BLOCK_DOCS)
+            .map(|i| {
+                let scattered = i * BY_BLOCK_SPREAD;
+                let other = i * BY_BLOCK_OTHER_SPREAD;
+                let words = match i % BY_BLOCK_CLUSTER_EVERY < BY_BLOCK_CLUSTER_RUN {
+                    true => {
+                        let mut words = vec!["alpha"; 1 + scattered % BY_BLOCK_MAX_TF];
+                        if with_beta {
+                            words.extend(vec!["beta"; 1 + other % BY_BLOCK_OTHER_MAX_TF]);
+                        }
+                        words
+                    }
+                    false => {
+                        let mut words = match scattered % BY_BLOCK_EVERY < BY_BLOCK_HELD {
+                            true => vec!["alpha"],
+                            false => Vec::new(),
+                        };
+                        if with_beta && other % BY_BLOCK_EVERY < BY_BLOCK_HELD {
+                            words.push("beta");
+                        }
+                        let filler = BY_BLOCK_MIN_FILLER + scattered % BY_BLOCK_FILLER_SPREAD;
+                        words.extend(vec!["f"; filler]);
+                        words
+                    }
+                };
+                format!("{} u{i}", words.join(" "))
+            })
+            .collect()
+    }
+
+    /// The table of `titles` in one commit behind `storage`, and the same
+    /// commit held in memory, where every byte is in hand.
+    fn stored_and_in_memory(storage: &Arc<dyn StorageProvider>, titles: &[String]) -> Supertable {
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        commit_each(storage, &[&refs]);
+        let memory = Supertable::create(options_one_superfile_per_commit()).expect("create");
+        let mut w = memory.writer().expect("writer");
+        w.append(&build_batch(0, &refs)).expect("append");
+        w.commit().expect("commit");
+        memory
+    }
+
+    /// `got` ranks as `want` does at `k`: the same scores, and the same
+    /// documents above the k-th; and every superfile of `stored` was read
+    /// from storage without its whole length array.
+    fn assert_ranks_by_block(
+        stored: &Supertable,
+        got: &[(String, f32)],
+        want: &[(String, f32)],
+        k: usize,
+        at: &str,
+    ) {
+        let scores = |hits: &[(String, f32)]| hits.iter().map(|h| h.1).collect::<Vec<_>>();
+        assert_eq!(scores(got), scores(want), "{at}");
+        let kth = want[k - 1].1;
+        let above = |hits: &[(String, f32)]| -> HashSet<String> {
+            hits.iter()
+                .filter(|h| h.1 > kth)
+                .map(|h| h.0.clone())
+                .collect()
+        };
+        assert_eq!(above(got), above(want), "{at}");
+        let reader = stored.reader().expect("reader");
+        for entry in reader.manifest().get_all_superfiles() {
+            let superfile = reader.open_superfile(entry).expect("open superfile");
+            assert!(superfile.parquet_bytes().is_none(), "read from storage");
+            assert!(
+                !superfile.fts().expect("fts index").norms_loaded("title"),
+                "{at}: the superfile read its whole length array"
+            );
+        }
+    }
+
+    /// A lone common term over a superfile read from storage reads only the
+    /// blocks of its postings that can reach the floor, with their norms,
+    /// and ranks as the same commit does in memory, where every byte is in
+    /// hand: the same scores, and the same documents above the k-th. The
+    /// superfile never reads its whole length array.
+    #[test]
+    fn a_lone_common_term_read_by_block_ranks_as_in_memory() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let memory = stored_and_in_memory(&storage, &by_block_titles(false));
+        for k in BY_BLOCK_KS {
+            // A fixture's files are far below the rows block scoring pays at.
+            let mut options = eager_options(&storage);
+            options.block_scoring_min_rows = 0;
+            let stored = Supertable::open(options).expect("open");
+            let got = top_k_scored(&stored, "alpha", k);
+            let want = top_k_scored(&memory, "alpha", k);
+            assert_ranks_by_block(&stored, &got, &want, k, &format!("k {k}"));
+        }
+    }
+
+    /// Two common terms over a superfile read from storage, every one
+    /// required or any one, read only the blocks of their postings over the
+    /// doc ids that can reach the floor, with their norms, and rank as the
+    /// same commit does in memory: the same scores, and the same documents
+    /// above the k-th. The superfile never reads its whole length array.
+    #[test]
+    fn common_terms_read_by_block_rank_as_in_memory() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let memory = stored_and_in_memory(&storage, &by_block_titles(true));
+        for mode in [BoolMode::And, BoolMode::Or] {
+            for k in BY_BLOCK_KS {
+                // One reader thread, so a union is ranked over the whole file
+                // rather than in slices of its doc ids, which read it whole.
+                let pool = ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("pool");
+                let mut options = eager_options(&storage).with_reader_pool(Arc::new(pool));
+                options.block_scoring_min_rows = 0;
+                let stored = Supertable::open(options).expect("open");
+                let got = top_k_scored_in(&stored, "alpha beta", k, mode);
+                let want = top_k_scored_in(&memory, "alpha beta", k, mode);
+                assert_ranks_by_block(&stored, &got, &want, k, &format!("{mode:?}, k {k}"));
+            }
+        }
+    }
+
+    /// Outside the clusters of the read-by-block phrase test, its two words
+    /// are in one document of every this many, as the phrase in one of every
+    /// [`BY_BLOCK_PHRASE_ADJACENT`] of those and apart in the rest.
+    const BY_BLOCK_PHRASE_EVERY: usize = 2;
+    const BY_BLOCK_PHRASE_ADJACENT: usize = 3;
+    /// The phrase the read-by-block phrase test ranks, and the prefix it
+    /// expands: two words, and the three words `charg` expands to there,
+    /// every one of which each cluster document holds, repeated, and no
+    /// other document does.
+    const BY_BLOCK_PHRASE: &str = "\"place order\"";
+    const BY_BLOCK_PREFIX: &str = "charg";
+    const BY_BLOCK_CHARGES: [&str; 3] = ["charge", "charged", "charges"];
+
+    /// [`eager_options`] with the `title` column positions-indexed.
+    fn positions_eager_options(storage: &Arc<dyn StorageProvider>) -> SupertableOptions {
+        options_positions_one_superfile_per_commit()
+            .with_storage(Arc::clone(storage))
+            .with_part_size_threshold_bytes(PART_PER_COMMIT_BYTES)
+            .with_eager_load_threshold(u32::MAX)
+    }
+
+    /// An exact phrase of two common words, and a prefix expanding to a few
+    /// common words, over a superfile read from storage read the length
+    /// buckets of only the spans of doc ids that can reach the floor, and
+    /// rank as the same commit does in memory: the same scores, and the same
+    /// documents above the k-th. The superfile never reads its whole length
+    /// array.
+    #[test]
+    fn a_common_phrase_and_prefix_scored_by_block_rank_as_in_memory() {
+        let titles: Vec<String> = (0..BY_BLOCK_DOCS)
+            .map(|i| {
+                let scattered = i * BY_BLOCK_SPREAD;
+                let words = match i % BY_BLOCK_CLUSTER_EVERY < BY_BLOCK_CLUSTER_RUN {
+                    true => {
+                        let mut words = Vec::new();
+                        for _ in 0..1 + scattered % BY_BLOCK_MAX_TF {
+                            words.extend(["place", "order"]);
+                        }
+                        for charge in BY_BLOCK_CHARGES {
+                            words.extend(vec![charge; 1 + scattered % BY_BLOCK_MAX_TF]);
+                        }
+                        words
+                    }
+                    false => {
+                        let filler = BY_BLOCK_MIN_FILLER + scattered % BY_BLOCK_FILLER_SPREAD;
+                        let mut words = vec!["f"; filler];
+                        if scattered.is_multiple_of(BY_BLOCK_PHRASE_EVERY) {
+                            match (scattered / BY_BLOCK_PHRASE_EVERY) % BY_BLOCK_PHRASE_ADJACENT {
+                                0 => words.extend(["place", "order"]),
+                                _ => words.extend(["order", "f", "place"]),
+                            }
+                        }
+                        words
+                    }
+                };
+                format!("{} u{i}", words.join(" "))
+            })
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let dir = TempDir::new().expect("tempdir");
+        // Named no local path, the directory reads as an object store: its
+        // readers keep the ranges they fetch, a phrase's positions included,
+        // so the phrase takes a floor of its own.
+        let storage: Arc<dyn StorageProvider> = FaultStorage::wrap(Arc::new(
+            LocalFsStorageProvider::new(dir.path()).expect("provider"),
+        ));
+        let st = Supertable::create(positions_eager_options(&storage)).expect("create");
+        let mut w = st.writer().expect("writer");
+        w.append(&build_batch(0, &refs)).expect("append");
+        w.commit().expect("commit");
+        let memory =
+            Supertable::create(options_positions_one_superfile_per_commit()).expect("create");
+        let mut w = memory.writer().expect("writer");
+        w.append(&build_batch(0, &refs)).expect("append");
+        w.commit().expect("commit");
+        // Each table is one superfile of the same rows, so a prefix hit's
+        // document names it in either.
+        let ranked = |st: &Supertable, query: &str, k: usize| match query {
+            BY_BLOCK_PREFIX => st
+                .reader()
+                .expect("reader")
+                .bm25_search_prefix("title", BY_BLOCK_PREFIX, k)
+                .expect("prefix search")
+                .into_iter()
+                .map(|hit| (hit.local_doc_id.to_string(), hit.score))
+                .collect::<Vec<_>>(),
+            _ => top_k_scored(st, query, k),
+        };
+        for query in [BY_BLOCK_PHRASE, BY_BLOCK_PREFIX] {
+            for k in BY_BLOCK_KS {
+                // A fixture's files are far below the rows block scoring pays at.
+                let mut options = positions_eager_options(&storage);
+                options.block_scoring_min_rows = 0;
+                let stored = Supertable::open(options).expect("open");
+                let got = ranked(&stored, query, k);
+                let want = ranked(&memory, query, k);
+                let scores = |hits: &[(String, f32)]| hits.iter().map(|h| h.1).collect::<Vec<_>>();
+                assert_eq!(scores(&got), scores(&want), "{query} k {k}");
+                let kth = want[k - 1].1;
+                let above = |hits: &[(String, f32)]| -> HashSet<String> {
+                    hits.iter()
+                        .filter(|h| h.1 > kth)
+                        .map(|h| h.0.clone())
+                        .collect()
+                };
+                assert_eq!(above(&got), above(&want), "{query} k {k}");
+                let reader = stored.reader().expect("reader");
+                for entry in reader.manifest().get_all_superfiles() {
+                    let superfile = reader.open_superfile(entry).expect("open superfile");
+                    assert!(superfile.parquet_bytes().is_none(), "read from storage");
+                    assert!(
+                        !superfile.fts().expect("fts index").norms_loaded("title"),
+                        "{query} k {k}: the superfile read its whole length array"
+                    );
+                }
+            }
+        }
     }
 
     /// Largest allowed gap between an engine score and the brute-force
@@ -9989,6 +10893,7 @@ mod tests {
                     ("delta".to_owned(), 0, Location::None),
                 ]),
             )]),
+            positions_for: Vec::new(),
         };
         let held = located.held(listed).expect("a listed superfile");
         let dfs: Vec<Option<u64>> = ["beta", "absent", "alpha", "delta", "gamma"]
@@ -9997,5 +10902,51 @@ mod tests {
             .collect();
         assert_eq!(dfs, vec![Some(3), Some(0), Some(7), None, None]);
         assert!(located.held(Uuid::from_u128(2)).is_none());
+    }
+
+    /// A superfile reads ahead the positions of a phrase's members only where it holds every
+    /// member, and once for a member two phrases share.
+    #[test]
+    fn positions_are_read_ahead_only_for_phrases_a_superfile_holds_whole() {
+        // One listed superfile holding `error`, `in` and `ok`, each with positions where the
+        // index says: phrases `"error in"`, `"ok in"` and `"error zyzzyva"`:
+        //  - `error`'s, `in`'s and `ok`'s runs are read ahead, `in`'s once;
+        //  - none for `"error zyzzyva"` alone, which the superfile cannot hold;
+        //  - none for a member `skip` names.
+        // This test pins that a phrase a superfile cannot match reads no positions there.
+        let listed = Uuid::from_u128(1);
+        let at = |offset: u64| Location::Pfor {
+            offset,
+            len: 1,
+            positions: Some((offset, 1)),
+        };
+        let located = LocatedTerms {
+            terms: vec!["error".into(), "in".into(), "ok".into(), "zyzzyva".into()],
+            by_superfile: HashMap::from([(
+                listed,
+                Arc::new(vec![
+                    ("error".to_owned(), 2, at(10)),
+                    ("in".to_owned(), 4, at(20)),
+                    ("ok".to_owned(), 2, at(30)),
+                ]),
+            )]),
+            positions_for: Vec::new(),
+        };
+        let held = located.held(listed).expect("a listed superfile");
+        let phrase =
+            |members: &[&str]| -> Vec<String> { members.iter().map(|m| (*m).to_owned()).collect() };
+        let none = |_: &str| false;
+        let both = [phrase(&["error", "in"]), phrase(&["in", "ok"])];
+        assert_eq!(
+            positions_to_read_ahead(&held, &both, &none),
+            vec![(10, 1), (20, 1), (30, 1)]
+        );
+        let unmatched = [phrase(&["error", "zyzzyva"])];
+        assert!(positions_to_read_ahead(&held, &unmatched, &none).is_empty());
+        let skip_in = |t: &str| t == "in";
+        assert_eq!(
+            positions_to_read_ahead(&held, &both, &skip_in),
+            vec![(10, 1), (30, 1)]
+        );
     }
 }

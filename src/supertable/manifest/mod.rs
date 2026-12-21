@@ -37,7 +37,7 @@ pub mod rollups;
 pub mod summaries;
 pub(crate) mod term_index;
 use arrow_schema::Schema;
-use term_index::{PermanentLoadFailure, TermIndex, TermIndexError};
+use term_index::{GoneObjects, PermanentLoadFailure, TermIndex, TermIndexError};
 
 use crate::{
     superfile::{
@@ -96,6 +96,7 @@ use tokio::{
     sync::{Mutex, OnceCell},
     task::{JoinError, block_in_place, spawn, spawn_blocking},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, warn};
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
@@ -378,6 +379,24 @@ fn sorted_id_mins<'a>(
         .collect::<Option<_>>()?;
     id_mins.sort_unstable();
     Some(id_mins)
+}
+
+/// The manifest parts [`ManifestSnapshot::listed_of`] reads on a lazily
+/// loaded manifest, which holds only the parts read so far.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PartScope<'a> {
+    /// Every part.
+    Every,
+    /// The parts written after the manifest with this id. A commit stamps
+    /// its superfiles with a birth version past its base's id, and a part's
+    /// list entry records the newest birth version among its superfiles, so
+    /// a superfile published after that manifest is in a part whose newest
+    /// is past it. A part whose entry records no birth versions is read.
+    WrittenAfter(u64),
+    /// The parts whose id range covers one of these sorted row ids. A
+    /// superfile holding one of them is in such a part, as a part's id range
+    /// spans its superfiles'.
+    Covering(&'a [i128]),
 }
 
 /// The parts whose id range holds at least one of `sorted_id_mins`: the
@@ -1271,7 +1290,12 @@ impl ManifestSnapshot {
             options.summary_centroids_from_superfiles,
             options.legacy_names(),
         )
-        .keeping(options.keep_between_queries);
+        .keeping(options.keep_between_queries)
+        .after(
+            current_manifest
+                .as_ref()
+                .and_then(|current| current.loader.as_deref()),
+        );
         // A load keeps the snapshot it loads over as it is, with or without statistics (a statistics
         // read swaps the handle's snapshot in place, `with_statistics`); a first load follows the
         // open. Without them it reads no rollups and no summaries section.
@@ -1633,11 +1657,28 @@ impl ManifestSnapshot {
     }
 
     /// Commit a new manifest version.
+    pub async fn write(
+        &self,
+        storage: &dyn StorageProvider,
+        expected_prev_etag: Option<&str>,
+        parts_to_write: &[(String, Bytes)],
+    ) -> Result<(), CommitError> {
+        self.write_beside(
+            storage,
+            expected_prev_etag,
+            parts_to_write,
+            future::ready(Ok(())),
+        )
+        .await
+    }
+
+    /// Commit a new manifest version, with `beside` (another write the list
+    /// names) run alongside the list and parts, before the pointer swap.
     ///
     /// Orchestrates the four-step sequence:
     ///
-    /// 1. **In parallel** — write each new manifest part + write
-    ///    the new manifest list. Independent of each other; the
+    /// 1. **In parallel** — write each new manifest part, the new
+    ///    manifest list and `beside`. Independent of each other; the
     ///    list references parts by URI (= blake3 of bytes,
     ///    computed before any I/O). Issued via
     ///    [`futures::future::join_all`].
@@ -1666,24 +1707,25 @@ impl ManifestSnapshot {
             )
         )
     )]
-    pub async fn write(
+    pub(crate) async fn write_beside(
         &self,
         storage: &dyn StorageProvider,
         expected_prev_etag: Option<&str>,
         parts_to_write: &[(String, Bytes)],
+        beside: impl Future<Output = Result<(), CommitError>>,
     ) -> Result<(), CommitError> {
         let Some(list_to_write) = self.list.as_ref() else {
-            return Ok(());
+            return beside.await;
         };
-        // Step 1+2: parallel write of (list, parts). `parts_to_write` is
+        // Step 1+2: parallel write of (list, parts, beside). `parts_to_write` is
         // every object the touched parts publish, by key: the parts, their
         // routing siblings, their summaries sections and rollups
         // (`EncodedPart::objects`), and the rollups objects untouched parts'
         // inline rollups moved to (`Self::store_inline_rollups`).
         //
-        // Both futures are independent — the list's references to
-        // each part's URI are content-addressable from the
-        // in-memory bytes before any I/O, so there's no
+        // The three are independent: the list's references to each
+        // part's URI, and to `beside`'s root, are content-addressable
+        // from the in-memory bytes before any I/O, so there's no
         // happens-before edge between them.
         let list_fut = write_manifest(storage, list_to_write);
         let part_futs = parts_to_write
@@ -1691,7 +1733,7 @@ impl ManifestSnapshot {
             .map(|(uri, encoded)| write_object_bytes(storage, uri, encoded.clone()));
         let part_join = future::join_all(part_futs);
 
-        let (list_res, part_results) = tokio::join!(list_fut, part_join);
+        let (list_res, part_results, beside_res) = tokio::join!(list_fut, part_join, beside);
         // Translate `Storage(PreconditionFailed)` from sub-writes
         // into `WriteContentionExhausted` so callers (and the
         // writer's OCC retry loop) can match on one variant
@@ -1701,9 +1743,14 @@ impl ManifestSnapshot {
                 record("lost", "list");
             }
         })?;
+        // A list that landed beside a failed part or root stays behind,
+        // unpublished: its id is reused by every writer, so deleting it could
+        // delete a peer's published list. The next commit at this id loses
+        // one try to it and steps past it (`orphaned_id_floor`); gc reclaims it.
         for part_result in part_results {
             part_result.map_err(translate_contention)?;
         }
+        beside_res?;
 
         // Step 3: build pointer.
         let pointer = PointerFile {
@@ -2248,13 +2295,34 @@ impl ManifestSnapshot {
     }
 
     /// The loaded term index for this snapshot: `None` when the list
-    /// carries no reference or no storage is attached, an error when the
-    /// referenced index cannot be loaded.
+    /// carries no reference or no storage is attached, or when an object
+    /// the index needs is gone from storage; an error when it cannot be
+    /// loaded otherwise.
+    ///
+    /// An index with an object gone is answered around rather than failed
+    /// on. Objects are content-addressed and never rewritten, so every later
+    /// read would fail the same way: every query, and every write that
+    /// queries first, until maintenance rebuilds the index
+    /// (`stamp_term_index`). The index only narrows which superfiles a query
+    /// reads, and a table without one reads them by their statistics, with
+    /// the same results. The loader logs it once per root. A corrupt root or
+    /// one in a layout this engine no longer reads still fails the read: that
+    /// is a fault, or a repair the caller is told to run.
     pub(crate) async fn term_index(&self) -> Result<Option<Arc<TermIndex>>, TermIndexError> {
         let (Some(reference), Some(loader)) = (self.term_index_ref(), self.loader.as_ref()) else {
             return Ok(None);
         };
-        loader.term_index(reference).await.map(Some)
+        match loader.term_index(reference).await {
+            Ok(index) => Ok(Some(index)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The term-index objects reads through this handle found gone; see
+    /// [`GoneObjects`].
+    pub(crate) fn term_index_gone(&self) -> Option<&GoneObjects> {
+        self.loader.as_ref().map(|loader| &loader.term_index_gone)
     }
 
     /// This manifest with the term-index root reference replaced, id
@@ -2908,6 +2976,11 @@ impl ManifestSnapshot {
     /// lists, if any. One pass over the listed superfiles; none when
     /// `entries` is empty.
     ///
+    /// Reads no part. On a lazily loaded manifest it sees the flat view and
+    /// the parts already loaded, not the whole table: a commit that retries
+    /// settles whether an earlier attempt landed through [`Self::listed_of`]
+    /// before it publishes again, and that check reads the parts.
+    ///
     /// Runs on every commit, so the ids go in an Fx set: its hash is several
     /// times cheaper per lookup than the default SipHash, and SipHash's
     /// protection against crafted keys buys nothing for engine-minted ids.
@@ -2916,58 +2989,275 @@ impl ManifestSnapshot {
             return None;
         }
         let ids: FxHashSet<Uuid> = entries.iter().map(|e| e.superfile_id).collect();
-        self.get_all_superfiles()
-            .iter()
-            .map(|e| e.superfile_id)
-            .find(|id| ids.contains(id))
+        let first_in = |listed: &[Arc<SuperfileEntry>]| {
+            listed
+                .iter()
+                .map(|e| e.superfile_id)
+                .find(|id| ids.contains(id))
+        };
+        if let Some(all) = self.complete_flat_superfiles() {
+            return first_in(all);
+        }
+        first_in(self.get_all_superfiles()).or_else(|| {
+            self.get_all_list_entries()
+                .iter()
+                .filter_map(|entry| self.get_cached_part_by_id(&entry.part_id))
+                .find_map(|part| first_in(&part.superfiles))
+        })
     }
 
-    /// Which of `ids` this manifest lists. Reads the resident superfiles when
-    /// they are the whole table, and loads the list's parts otherwise: a
-    /// lazily loaded manifest holds only the parts read so far, and an id in
-    /// a part not yet read is listed all the same. One pass, stopping once
+    /// Which of `ids` this manifest lists.
+    ///
+    /// Resident superfiles that are the whole table are scanned in memory,
+    /// whatever `scope` says. Otherwise the parts `scope` selects are read,
+    /// newest first, as an earlier attempt of a commit lands in the newest,
+    /// without being kept (see [`Self::visit_parts_unkept`]), stopping once
     /// every id is found.
+    /// An id in a part not yet read is listed all the same, so a scope
+    /// narrower than [`PartScope::Every`] must be one no listing of `ids`
+    /// can fall outside.
     pub(crate) async fn listed_of(
         &self,
         mut ids: FxHashSet<Uuid>,
+        scope: PartScope<'_>,
     ) -> Result<FxHashSet<Uuid>, ManifestLoadError> {
         let mut listed = FxHashSet::default();
         if ids.is_empty() {
             return Ok(listed);
         }
-        let all = match self.resident_superfiles() {
-            Some(all) => all,
-            None => Cow::Owned(self.get_all_superfiles_loaded().await?),
-        };
-        for entry in all.iter() {
-            if ids.remove(&entry.superfile_id) {
-                listed.insert(entry.superfile_id);
-                if ids.is_empty() {
-                    break;
+        let mut take = |entries: &[Arc<SuperfileEntry>]| {
+            for entry in entries {
+                if ids.remove(&entry.superfile_id) {
+                    listed.insert(entry.superfile_id);
+                    if ids.is_empty() {
+                        return true;
+                    }
                 }
             }
+            false
+        };
+        if let Some(all) = self.complete_flat_superfiles() {
+            take(all);
+            return Ok(listed);
         }
+        let covering: HashSet<PartId> = match scope {
+            PartScope::Covering(sorted_ids) => {
+                parts_covering(self.get_all_list_entries(), sorted_ids).collect()
+            }
+            PartScope::Every | PartScope::WrittenAfter(_) => HashSet::new(),
+        };
+        let selected = |part: &ManifestPartEntry| match scope {
+            PartScope::Every => true,
+            PartScope::WrittenAfter(after) => part
+                .birth_version_range()
+                .is_none_or(|(_, newest)| newest > after),
+            PartScope::Covering(_) => covering.contains(&part.part_id),
+        };
+        self.visit_parts_unkept(selected, false, |part| take(&part.superfiles))
+            .await?;
         Ok(listed)
     }
 
-    /// The parts that hold any of `ids`, found without loading a part. A
-    /// complete flat view lists every part's superfiles in list order, so
-    /// each run of `n_superfiles` entries is one part. `None` when the flat
-    /// view is incomplete, as on a lazily loaded manifest.
-    fn parts_holding(&self, ids: &HashSet<Uuid>) -> Option<HashSet<PartId>> {
-        let mut rest = self.complete_flat_superfiles()?;
-        let mut holding = HashSet::new();
-        for part in self.get_all_list_entries() {
-            let (in_part, after) = rest.split_at_checked(part.n_superfiles as usize)?;
-            if in_part
-                .iter()
-                .any(|entry| ids.contains(&entry.superfile_id))
-            {
-                holding.insert(part.part_id);
-            }
-            rest = after;
+    /// The content hash of every part this manifest lists. A commit rewrites
+    /// or drops each part whose superfiles it changes and carries the rest
+    /// over as they are, so two manifests list different superfiles only in
+    /// the parts whose hash one of them lacks.
+    pub(crate) fn part_hashes(&self) -> HashSet<ContentHash> {
+        self.get_all_list_entries()
+            .iter()
+            .map(|part| part.content_hash)
+            .collect()
+    }
+
+    /// The superfile ids of the parts whose content hash is not in `known`
+    /// (see [`Self::part_hashes`]): from the flat view when it is complete,
+    /// otherwise read without being kept. Each side of a comparison reads
+    /// only its changed parts, whichever of its parts are resident, so the
+    /// two sides always cover the same parts.
+    async fn superfile_ids_of_parts_outside(
+        &self,
+        known: &HashSet<ContentHash>,
+    ) -> Result<HashSet<Uuid>, ManifestLoadError> {
+        if let Some(by_part) = self.resident_superfiles_by_part() {
+            return Ok(by_part
+                .filter(|(part, _)| !known.contains(&part.content_hash))
+                .flat_map(|(_, in_part)| in_part.iter().map(|entry| entry.superfile_id))
+                .collect());
         }
-        Some(holding)
+        let mut ids = HashSet::new();
+        self.visit_parts_unkept(
+            |part| !known.contains(&part.content_hash),
+            false,
+            |part| {
+                ids.extend(part.superfiles.iter().map(|e| e.superfile_id));
+                false
+            },
+        )
+        .await?;
+        Ok(ids)
+    }
+
+    /// The superfile ids `before` lists and those this manifest lists, each
+    /// read only from the parts whose content hash the other lacks (see
+    /// [`Self::part_hashes`]), as `(before, now)`: an id in the first and not
+    /// the second left the listing.
+    pub(crate) async fn superfiles_changed_since(
+        &self,
+        before: &Self,
+    ) -> Result<(HashSet<Uuid>, HashSet<Uuid>), ManifestLoadError> {
+        let now = self
+            .superfile_ids_of_parts_outside(&before.part_hashes())
+            .await?;
+        let was = before
+            .superfile_ids_of_parts_outside(&self.part_hashes())
+            .await?;
+        Ok((was, now))
+    }
+
+    /// Hands `visit` every superfile the table lists: the resident
+    /// superfiles at once when they are the whole table, as reading them
+    /// costs no I/O (a slow vector state's flat view is the whole table even
+    /// where it does not split by part); otherwise each part's as it is
+    /// read, without being kept or its statistics read (see
+    /// [`Self::visit_parts_unkept`]), so a lazily loaded handle holds no more
+    /// than the parts in flight.
+    pub(crate) async fn visit_listed_superfiles(
+        &self,
+        mut visit: impl FnMut(&[Arc<SuperfileEntry>]),
+    ) -> Result<(), ManifestLoadError> {
+        if let Some(all) = self.resident_superfiles() {
+            visit(&all);
+            return Ok(());
+        }
+        self.visit_parts_unkept(
+            |_| true,
+            false,
+            |part| {
+                visit(&part.superfiles);
+                false
+            },
+        )
+        .await
+    }
+
+    /// The superfiles that can hold a row whose id is one of `sorted_ids`,
+    /// in manifest order: every superfile when the table is resident,
+    /// otherwise those of the parts whose id range covers one of the ids,
+    /// read without being kept (see [`Self::visit_parts_unkept`]).
+    pub(crate) async fn superfiles_covering_ids(
+        &self,
+        sorted_ids: &[i128],
+    ) -> Result<Cow<'_, [Arc<SuperfileEntry>]>, ManifestLoadError> {
+        if let Some(all) = self.resident_superfiles() {
+            return Ok(all);
+        }
+        let covering: HashSet<PartId> =
+            parts_covering(self.get_all_list_entries(), sorted_ids).collect();
+        self.superfiles_of_parts(|part| covering.contains(&part.part_id))
+            .await
+    }
+
+    /// The superfiles of the parts `select` keeps, in manifest order, read
+    /// without being kept (see [`Self::visit_parts_unkept`]).
+    async fn superfiles_of_parts(
+        &self,
+        select: impl Fn(&ManifestPartEntry) -> bool,
+    ) -> Result<Cow<'_, [Arc<SuperfileEntry>]>, ManifestLoadError> {
+        let mut newest_first = Vec::new();
+        self.visit_parts_unkept(select, true, |part| {
+            newest_first.push(part);
+            false
+        })
+        .await?;
+        Ok(Cow::Owned(
+            newest_first
+                .iter()
+                .rev()
+                .flat_map(|part| part.superfiles.iter().cloned())
+                .collect(),
+        ))
+    }
+
+    /// Hands each part `select` keeps to `visit`, newest part first, until
+    /// `visit` returns `true`. A resident part is read from
+    /// its cell; any other is fetched through the loader and dropped once
+    /// visited, so a lazily loaded handle keeps no extra part resident
+    /// however many parts this reads. Fetches up to
+    /// [`MANIFEST_PART_LOAD_CONCURRENCY`] parts at once. Without
+    /// `statistics`, a fetched part's summaries section is not read and its
+    /// superfiles' statistics read as unavailable (see
+    /// [`ManifestPartLoader::load_without_statistics`]).
+    async fn visit_parts_unkept(
+        &self,
+        select: impl Fn(&ManifestPartEntry) -> bool,
+        statistics: bool,
+        mut visit: impl FnMut(Arc<ManifestPart>) -> bool,
+    ) -> Result<(), ManifestLoadError> {
+        // Pick the parts up front so the fetch futures own their inputs and
+        // borrow neither `select` nor the list entries.
+        let selected: Vec<(PartId, Option<Arc<ManifestPart>>)> = self
+            .get_all_list_entries()
+            .iter()
+            .rev()
+            .filter(|entry| select(entry))
+            .map(|entry| (entry.part_id, self.get_cached_part_by_id(&entry.part_id)))
+            .collect();
+        let loader = self.loader.clone();
+        let mut parts = stream::iter(selected)
+            .map(move |(part_id, resident)| {
+                let loader = loader.clone();
+                async move {
+                    match (resident, loader) {
+                        (Some(part), _) => Ok(part),
+                        (None, Some(loader)) if statistics => loader.load(part_id).await,
+                        (None, Some(loader)) => loader.load_without_statistics(part_id).await,
+                        (None, None) => Err(ManifestLoadError::NoLoaderAttached),
+                    }
+                }
+            })
+            .buffered(MANIFEST_PART_LOAD_CONCURRENCY);
+        while let Some(part) = parts.next().await {
+            if visit(part?) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The parts that hold any of `ids`, found without loading a part (see
+    /// [`Self::resident_superfiles_by_part`]).
+    fn parts_holding(&self, ids: &HashSet<Uuid>) -> Option<HashSet<PartId>> {
+        Some(
+            self.resident_superfiles_by_part()?
+                .filter(|(_, in_part)| {
+                    in_part
+                        .iter()
+                        .any(|entry| ids.contains(&entry.superfile_id))
+                })
+                .map(|(part, _)| part.part_id)
+                .collect(),
+        )
+    }
+
+    /// Each part this manifest lists with its superfiles, read with no I/O.
+    /// A complete flat view lists every part's superfiles in list order, so
+    /// each run of `n_superfiles` entries is one part. `None` when the flat
+    /// view is incomplete, as on a lazily loaded manifest, or does not hold
+    /// exactly the superfiles the parts count.
+    fn resident_superfiles_by_part(
+        &self,
+    ) -> Option<impl Iterator<Item = (&ManifestPartEntry, &[Arc<SuperfileEntry>])>> {
+        let mut rest = self.complete_flat_superfiles()?;
+        let parts = self.get_all_list_entries();
+        let counted: u64 = parts.iter().map(|part| part.n_superfiles).sum();
+        if counted != rest.len() as u64 {
+            return None;
+        }
+        Some(parts.iter().map(move |part| {
+            let (in_part, after) = rest.split_at(part.n_superfiles as usize);
+            rest = after;
+            (part, in_part)
+        }))
     }
 
     async fn update_inner(
@@ -3517,7 +3807,8 @@ impl ManifestSnapshot {
                     false,
                     opts.legacy_names(),
                 )
-                .keeping(opts.keep_between_queries),
+                .keeping(opts.keep_between_queries)
+                .after(self.loader.as_deref()),
             )
         });
         // Inherit only the cached parts the new list still references —
@@ -3965,6 +4256,10 @@ pub struct ManifestPartLoader {
     /// new root and loads that instead. A root that can never load is kept
     /// as its failure.
     term_index: Arc<Mutex<Option<TermIndexSlot>>>,
+    /// Term-index objects reads found gone, shared with the loaders of the
+    /// manifests this handle loads after this one: a root that still names
+    /// one is read around from its first query (see [`GoneObjects`]).
+    term_index_gone: GoneObjects,
     /// The tier chunks read so far, shared by every root this loader goes
     /// through: a delta commit replaces the root, not the tiers.
     tier_chunks: term_index::TierChunkCache,
@@ -4055,6 +4350,7 @@ impl ManifestPartLoader {
             prefer_routing,
             open_blob_budget: Arc::new(OpenBlobBudget::new(DEFAULT_OPEN_BLOB_BUDGET_BYTES)),
             term_index: Arc::default(),
+            term_index_gone: GoneObjects::default(),
             tier_chunks: term_index::new_tier_chunk_cache(),
             legacy: Arc::new(legacy),
             statistics: true,
@@ -4065,6 +4361,14 @@ impl ManifestPartLoader {
     /// This loader keeping between queries what `keep` says.
     pub(crate) fn keeping(mut self, keep: KeepBetweenQueries) -> Self {
         self.keep = keep;
+        self
+    }
+
+    /// This loader sharing what `before`'s reads found gone of the term index.
+    fn after(mut self, before: Option<&ManifestPartLoader>) -> Self {
+        if let Some(before) = before {
+            self.term_index_gone = before.term_index_gone.clone();
+        }
         self
     }
 
@@ -4084,12 +4388,12 @@ impl ManifestPartLoader {
         }
     }
 
-    /// Bytes of tier chunks and of whole slices kept, and the decoded runs
+    /// Bytes of tier chunks, of whole slices and of prefix walks kept, and the decoded runs
     /// kept, for a test that a table keeping only metadata keeps
     /// none.
     #[cfg(test)]
-    pub(crate) fn query_data_held(&self) -> (usize, usize, usize) {
-        let (tiers, whole) = self
+    pub(crate) fn query_data_held(&self) -> (usize, usize, usize, usize) {
+        let (tiers, whole, walks) = self
             .tier_chunks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -4098,25 +4402,32 @@ impl ManifestPartLoader {
             Some(Some(TermIndexSlot::Loaded(index))) => index.kept_runs(),
             _ => 0,
         };
-        (tiers, whole, runs)
+        (tiers, whole, walks, runs)
     }
 
     /// The term index `reference` names, loaded on first use and reused
     /// while the reference is unchanged. A failure every retry would repeat
-    /// is kept too, so a broken root is fetched once.
+    /// is kept too, so a broken root is fetched once; an index a read found
+    /// an object of gone is dropped for that failure.
     pub(crate) async fn term_index(
         &self,
         reference: &RoutingRef,
     ) -> Result<Arc<TermIndex>, TermIndexError> {
         let mut slot = self.term_index.lock().await;
-        match slot.as_ref() {
+        let gone = match slot.as_ref() {
             Some(TermIndexSlot::Loaded(index)) if index.root_uri() == reference.uri => {
-                return Ok(Arc::clone(index));
+                match index.missing_object() {
+                    None => return Ok(Arc::clone(index)),
+                    Some(missing) => Some(missing.to_owned()),
+                }
             }
             Some(TermIndexSlot::Unusable { uri, failure }) if *uri == reference.uri => {
                 return Err(failure.clone().into());
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(missing) = gone {
+            return Err(Self::read_around(&mut slot, reference, missing));
         }
         match TermIndex::load(
             Arc::clone(&self.storage),
@@ -4126,7 +4437,25 @@ impl ManifestPartLoader {
         .await
         {
             Ok(index) => {
-                let mut index = index.with_tier_chunk_cache(Arc::clone(&self.tier_chunks));
+                // A root a commit wrote after a read found one of its objects gone. Storage that
+                // cannot be asked leaves the root in use: a read through a gone object still
+                // fails and notes it, as the first read did.
+                match self
+                    .term_index_gone
+                    .still_gone(self.storage.as_ref(), index.root())
+                    .await
+                {
+                    Ok(Some(missing)) => {
+                        return Err(Self::read_around(&mut slot, reference, missing));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(root = %reference.uri, %error, "term index: could not ask storage about an object a read found gone; using the root");
+                    }
+                }
+                let mut index = index
+                    .with_tier_chunk_cache(Arc::clone(&self.tier_chunks))
+                    .noting_gone_in(self.term_index_gone.clone());
                 if self.keep == KeepBetweenQueries::Metadata {
                     index = index.without_promotion();
                 }
@@ -4136,6 +4465,13 @@ impl ManifestPartLoader {
             }
             Err(e) => {
                 if let Some(failure) = e.as_permanent() {
+                    if e.is_not_found() {
+                        warn!(
+                            root = %reference.uri,
+                            error = %e,
+                            "term index: the root is gone; queries read without the index until maintenance rebuilds it"
+                        );
+                    }
                     *slot = Some(TermIndexSlot::Unusable {
                         uri: reference.uri.clone(),
                         failure,
@@ -4144,6 +4480,27 @@ impl ManifestPartLoader {
                 Err(e)
             }
         }
+    }
+
+    /// Keep the root at `reference` as unusable for `missing`, an object of it
+    /// that is gone, so queries read without the index until maintenance
+    /// rebuilds it; the failure to hand back.
+    fn read_around(
+        slot: &mut Option<TermIndexSlot>,
+        reference: &RoutingRef,
+        missing: String,
+    ) -> TermIndexError {
+        warn!(
+            root = %reference.uri,
+            object = %missing,
+            "term index: an object the root names is gone; queries read without the index until maintenance rebuilds it"
+        );
+        let failure = PermanentLoadFailure::NotFound(missing);
+        *slot = Some(TermIndexSlot::Unusable {
+            uri: reference.uri.clone(),
+            failure: failure.clone(),
+        });
+        failure.into()
     }
 
     /// This loader reading no summaries sections: every part's superfiles read as unavailable.
@@ -4159,7 +4516,21 @@ impl ManifestPartLoader {
     /// on a miss the freshly-fetched bytes are written back to the
     /// cache (best-effort) before decoding.
     pub async fn load(&self, part_id: PartId) -> Result<Arc<ManifestPart>, ManifestLoadError> {
-        self.load_with_form(part_id, self.prefer_routing).await
+        self.load_with_form(part_id, self.prefer_routing, self.statistics)
+            .await
+    }
+
+    /// [`Self::load`] without the part's summaries section, for a caller that
+    /// reads only which superfiles the part lists and where they are stored:
+    /// one GET instead of two, and no statistics decoded. The part's
+    /// superfiles read their statistics as unavailable, so it must not be
+    /// kept, served to a query or carried into a commit.
+    async fn load_without_statistics(
+        &self,
+        part_id: PartId,
+    ) -> Result<Arc<ManifestPart>, ManifestLoadError> {
+        self.load_with_form(part_id, self.prefer_routing, false)
+            .await
     }
 
     /// [`Self::load`] forced to the FULL wire form (fp32 summaries intact)
@@ -4167,7 +4538,7 @@ impl ManifestPartLoader {
     /// centroid hydration reads full parts once even on consumers that
     /// open with routing siblings.
     pub async fn load_full(&self, part_id: PartId) -> Result<Arc<ManifestPart>, ManifestLoadError> {
-        self.load_with_form(part_id, false).await
+        self.load_with_form(part_id, false, self.statistics).await
     }
 
     #[cfg_attr(
@@ -4187,6 +4558,7 @@ impl ManifestPartLoader {
         &self,
         part_id: PartId,
         prefer_routing: bool,
+        statistics: bool,
     ) -> Result<Arc<ManifestPart>, ManifestLoadError> {
         let refs = self.refs(part_id)?;
         // Routing decode lands in the stripped in-memory shape; both forms
@@ -4199,7 +4571,13 @@ impl ManifestPartLoader {
         // The part and its summaries section are fetched together: the
         // list entry names both, so the section's round trip overlaps the
         // part's instead of following its decode.
-        let (parsed, section) = join!(self.load_part_bytes(expected_hash, uri), self.section(refs));
+        let section = async {
+            match statistics {
+                true => self.section(refs).await,
+                false => Ok(None),
+            }
+        };
+        let (parsed, section) = join!(self.load_part_bytes(expected_hash, uri), section);
         let mut part = parsed?;
         if part.part_id != part_id {
             return Err(ManifestLoadError::PartIdMismatch {
@@ -4207,7 +4585,7 @@ impl ManifestPartLoader {
                 decoded: part.part_id,
             });
         }
-        if !self.statistics && refs.summaries.is_some() {
+        if !statistics && refs.summaries.is_some() {
             mark_statistics_unavailable(&mut part);
             return Ok(Arc::new(part));
         }
@@ -4689,7 +5067,7 @@ async fn fill_rollups(
         let entry = &mut list.parts[at];
         match result {
             Ok(rollups) => {
-                entry.scalar_stats_agg = rollups;
+                entry.scalar_stats_agg = Arc::new(rollups);
                 entry.rollups = RollupsAt::Stored(reference);
             }
             Err(error) if error.is_permission_denied() => return Err(error),
@@ -5561,7 +5939,8 @@ impl ScalarStats {
 pub(crate) async fn warm_section_groups(entries: &[Arc<SuperfileEntry>], columns: &[FieldId]) {
     let tasks = available_parallelism().map_or(1, NonZeroUsize::get);
     let unread = sections_to_warm(entries, columns);
-    drop(hold_unread(unread, columns, tasks, Hold::Nothing).await);
+    let stop = StopOnDrop::default();
+    drop(hold_unread(unread, columns, tasks, Hold::Nothing, &stop).await);
 }
 
 /// The sections of `entries` with a group of `columns` not kept, for a
@@ -5579,16 +5958,19 @@ fn sections_to_warm(
 
 /// [`warm_section_groups`] for one part of a streamed read, in one
 /// blocking task, holding every group it reads whether the budget keeps it
-/// or not: the caller reads them before it moves to the next part.
+/// or not: the caller reads them before it moves to the next part. Raising
+/// `stop` ends the load at its next section.
 pub(crate) async fn load_part_groups(
     entries: &[Arc<SuperfileEntry>],
     columns: &[FieldId],
+    stop: &StopOnDrop,
 ) -> HeldGroups {
     hold_unread(
         unkept_sections(entries, columns),
         columns,
         1,
         Hold::Everything,
+        stop,
     )
     .await
 }
@@ -5606,12 +5988,16 @@ enum Hold {
 
 /// Read, decode and hold the groups of `columns` in `unread`'s sections,
 /// over at most `tasks` blocking tasks ([`decode_tasks`]): a task holds a
-/// whole section's while it learns which of them are kept.
+/// whole section's while it learns which of them are kept. Each task stops
+/// at its next section once `stop` is raised: when the caller drops it
+/// (the statement is refused or cancelled), when the caller raises it, and
+/// when a warm-up finds a group not kept.
 async fn hold_unread(
     unread: Vec<Arc<SummariesSection>>,
     columns: &[FieldId],
     tasks: usize,
     hold: Hold,
+    stop: &StopOnDrop,
 ) -> HeldGroups {
     let mut held = HeldGroups::default();
     if unread.is_empty() {
@@ -5620,10 +6006,6 @@ async fn hold_unread(
     let tasks = decode_tasks(&unread, tasks);
     let per_task = unread.len().div_ceil(tasks.max(1));
     let columns: Arc<[FieldId]> = Arc::from(columns);
-    // Raised when the statement is dropped (refused or cancelled), and when
-    // a warm-up finds a group not kept: each task stops at its next
-    // section, rather than reading the rest.
-    let stop = StopOnDrop::default();
     let loads = unread.chunks(per_task).map(|chunk| {
         let chunk = chunk.to_vec();
         let columns = Arc::clone(&columns);
@@ -5686,6 +6068,7 @@ pub(crate) mod section_gate {
             Arc, Condvar, Mutex, PoisonError, Weak,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
+        thread,
         time::Duration,
     };
 
@@ -5706,12 +6089,27 @@ pub(crate) mod section_gate {
         changed: Condvar,
         /// Loads waiting at the gate now.
         inside: AtomicUsize,
+        /// How long a load the stop flag lets go stays, holding what it read.
+        linger: Duration,
     }
 
     impl Gate {
         /// A closed gate over `sections`.
         pub(crate) fn over(sections: &[Arc<SummariesSection>]) -> Arc<Self> {
             Self::register(sections, Self::default())
+        }
+
+        /// A closed gate over `sections` where a stopped load stays `linger` longer, as a load
+        /// stopped while it decodes a section does: the stop flag is looked at only between
+        /// sections.
+        pub(crate) fn lingering(sections: &[Arc<SummariesSection>], linger: Duration) -> Arc<Self> {
+            Self::register(
+                sections,
+                Self {
+                    linger,
+                    ..Self::default()
+                },
+            )
         }
 
         fn register(sections: &[Arc<SummariesSection>], gate: Self) -> Arc<Self> {
@@ -5777,7 +6175,11 @@ pub(crate) mod section_gate {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+        let stopped = !state.1;
         drop(state);
+        if stopped {
+            thread::sleep(gate.linger);
+        }
         gate.inside.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -5785,17 +6187,33 @@ pub(crate) mod section_gate {
 /// Raises its flag when it drops: blocking tasks a future started check the
 /// flag, so they stop once the future is dropped.
 #[derive(Default)]
-struct StopOnDrop(Arc<AtomicBool>);
+pub(crate) struct StopOnDrop {
+    /// What the blocking tasks read between sections: a load, never a lock.
+    flag: Arc<AtomicBool>,
+    /// Cancelled with the flag, for async work to wait on.
+    raised: CancellationToken,
+}
 
 impl StopOnDrop {
     fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.flag)
+    }
+
+    /// Stop the tasks now, before it drops.
+    pub(crate) fn raise(&self) {
+        self.flag.store(true, atomic::Ordering::Release);
+        self.raised.cancel();
+    }
+
+    /// Wait until it is raised.
+    pub(crate) async fn until_raised(&self) {
+        self.raised.cancelled().await;
     }
 }
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, atomic::Ordering::Release);
+        self.raise();
     }
 }
 
@@ -5928,7 +6346,8 @@ pub(crate) fn warm_section_groups_blocking(entries: &[Arc<SuperfileEntry>], colu
         Ok(handle) if matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread) => {
             let tasks = available_parallelism().map_or(1, NonZeroUsize::get);
             drop(block_in_place(|| {
-                handle.block_on(hold_unread(unread, columns, tasks, Hold::Nothing))
+                let stop = StopOnDrop::default();
+                handle.block_on(hold_unread(unread, columns, tasks, Hold::Nothing, &stop))
             }));
         }
         _ => drop(hold_sections(
@@ -11302,6 +11721,38 @@ mod tests {
         );
     }
 
+    /// A user part with no vector summaries encodes the same bytes in both
+    /// wire forms, so its routing sibling is the part's own object: the
+    /// commit PUTs it once, not twice under one key.
+    #[tokio::test]
+    async fn a_part_whose_sibling_is_its_own_bytes_is_written_once() {
+        let (entry, encoded_part) =
+            rebuild_part_and_entry(vec![], vec![make_new_entry(10)], None, false).expect("rebuild");
+        let routing = entry.routing.expect("sibling stamped");
+        assert_eq!(routing.uri, entry.uri, "no vector summaries: one encoding");
+        let keys: Vec<String> = encoded_part.objects().into_iter().map(|(k, _)| k).collect();
+        let distinct: HashSet<&String> = keys.iter().collect();
+        assert_eq!(distinct.len(), keys.len(), "each object PUT once: {keys:?}");
+        assert!(keys.contains(&entry.uri));
+    }
+
+    /// A part with vector summaries encodes a slimmer routing form, so its
+    /// sibling is an object of its own: the commit PUTs both.
+    #[tokio::test]
+    async fn a_part_whose_sibling_differs_writes_both() {
+        let (entry, encoded_part) =
+            rebuild_part_and_entry(vec![], vec![make_summary_entry(10)], None, false)
+                .expect("rebuild");
+        let routing = entry.routing.expect("sibling stamped");
+        assert_ne!(routing.uri, entry.uri, "vector summaries: two encodings");
+        let keys: Vec<String> = encoded_part.objects().into_iter().map(|(k, _)| k).collect();
+        assert!(keys.contains(&entry.uri), "the part is written: {keys:?}");
+        assert!(
+            keys.contains(&routing.uri),
+            "the sibling is written: {keys:?}"
+        );
+    }
+
     /// [`rebuild_part_and_entry`] stamps the routing sibling on USER
     /// manifests: the entry's ref addresses exactly the sibling bytes
     /// returned for the commit PUT. Hidden (VectorCell) manifests write
@@ -12215,7 +12666,9 @@ mod tests {
             runtime.block_on(async {
                 let load = async {
                     match one_part {
-                        true => drop(load_part_groups(&entries, &[amount]).await),
+                        true => drop(
+                            load_part_groups(&entries, &[amount], &StopOnDrop::default()).await,
+                        ),
                         false => warm_section_groups(&entries, &[amount]).await,
                     }
                 };
@@ -15529,6 +15982,83 @@ mod tests {
             commit_titles(&st, &[&format!("title {i}")]);
         }
         (dir, st)
+    }
+
+    /// A commit carries each part it leaves alone into the next list by
+    /// sharing that part's rollups, not copying them, gives the part it
+    /// writes rollups of its own that cover the new superfile, and the list it
+    /// then holds encodes to the same bytes as the one a fresh open reads back.
+    #[test]
+    fn a_commit_shares_untouched_parts_rollups_and_encodes_the_list_it_stored() {
+        let (dir, st) = multi_part_table();
+        let before = st.inner().manifest.load_full();
+        commit_titles(&st, &["one more title"]);
+        let after = st.inner().manifest.load_full();
+        let written: Vec<&ManifestPartEntry> = after
+            .get_all_list_entries()
+            .iter()
+            .filter(|new| {
+                !before
+                    .get_all_list_entries()
+                    .iter()
+                    .any(|old| old.part_id == new.part_id)
+            })
+            .collect();
+        assert_eq!(written.len(), 1, "the commit writes one part");
+        let written = written[0];
+        assert!(
+            !before
+                .get_all_list_entries()
+                .iter()
+                .any(|old| Arc::ptr_eq(&old.scalar_stats_agg, &written.scalar_stats_agg)),
+            "the written part's rollups are its own"
+        );
+        assert_eq!(
+            written.birth_version_range().map(|(_, newest)| newest),
+            Some(st.manifest_id()),
+            "the written part's rollups cover the new superfile"
+        );
+        let kept: Vec<(&ManifestPartEntry, &ManifestPartEntry)> = before
+            .get_all_list_entries()
+            .iter()
+            .filter_map(|old| {
+                let new = after
+                    .get_all_list_entries()
+                    .iter()
+                    .find(|new| new.part_id == old.part_id)?;
+                Some((old, new))
+            })
+            .collect();
+        assert!(kept.len() > 1, "the commit leaves older parts alone");
+        for (old, new) in &kept {
+            assert!(!old.scalar_stats_agg.is_empty(), "the part records rollups");
+            assert!(
+                Arc::ptr_eq(&old.scalar_stats_agg, &new.scalar_stats_agg),
+                "part {:?}: rollups shared, not copied",
+                old.part_id
+            );
+        }
+
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let reopened = Supertable::open(
+            default_supertable_options()
+                .with_target_superfiles_per_part(SUPERFILES_PER_PART)
+                .with_storage(storage),
+        )
+        .expect("open");
+        let held = list::encode(after.list.as_ref().expect("a stored list")).expect("encode");
+        let stored = list::encode(
+            reopened
+                .inner()
+                .manifest
+                .load()
+                .list
+                .as_ref()
+                .expect("a stored list"),
+        )
+        .expect("encode");
+        assert_eq!(held, stored, "the held list encodes as the stored one");
     }
 
     fn ids(manifest: &ManifestSnapshot) -> HashSet<Uuid> {

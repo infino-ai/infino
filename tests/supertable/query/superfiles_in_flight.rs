@@ -108,33 +108,38 @@ fn rows(batches: &[RecordBatch]) -> RecordBatch {
 }
 
 /// A reader opened cold, the slowed storage under it, and the directory of
-/// its disk cache, which lives as long as this does.
+/// its disk cache, if it has one, which lives as long as this does.
 struct ColdReader {
     storage: Arc<SlowStorage>,
     reader: SupertableReader,
-    _cache_dir: TempDir,
+    _cache_dir: Option<TempDir>,
 }
 
-/// A reader opened cold on `storage`, through slowed storage and a lazily
-/// filled disk cache, as production reads. It works on at most `cap` files at
-/// once, or the default when `None`.
+/// A reader opened cold on `storage`, through slowed storage and, with
+/// `cached`, a lazily filled disk cache, as production reads. It works on at
+/// most `cap` files at once, or the default when `None`.
+///
+/// Without the cache, every read is the query's own. The cache fills each file
+/// it opens on tasks of their own, which outlive the query's work on the file:
+/// a test counting the files the query reads at once cannot tell them apart.
 ///
 /// Its reader pool has a thread per file. A scan checks exact predicates on
 /// at most one file per pool thread, so a narrower pool could hold the scan
 /// to fewer files than the cap and hide whether the cap is what bounds it.
-fn cold_reader(storage: &Arc<dyn StorageProvider>, cap: Option<usize>) -> ColdReader {
+fn cold_reader(storage: &Arc<dyn StorageProvider>, cap: Option<usize>, cached: bool) -> ColdReader {
     let slow = SlowStorage::wrap(Arc::clone(storage), READ_LATENCY);
     let slowed: Arc<dyn StorageProvider> = slow.clone();
-    let cache_dir = TempDir::new().expect("cache tempdir");
-    let cache = lazy_foreground_disk_cache(Arc::clone(&slowed), cache_dir.path());
     let pool = ThreadPoolBuilder::new()
         .num_threads(FILES)
         .build()
         .expect("reader pool");
     let mut options = default_supertable_options()
-        .with_storage(slowed)
-        .with_disk_cache(cache)
+        .with_storage(Arc::clone(&slowed))
         .with_reader_pool(Arc::new(pool));
+    let cache_dir = cached.then(|| TempDir::new().expect("cache tempdir"));
+    if let Some(dir) = &cache_dir {
+        options = options.with_disk_cache(lazy_foreground_disk_cache(slowed, dir.path()));
+    }
     if let Some(cap) = cap {
         options = options.with_superfiles_in_flight(cap);
     }
@@ -157,7 +162,7 @@ fn cold_scan(
 ) -> (Vec<RecordBatch>, Vec<usize>) {
     let ColdReader {
         storage, reader, ..
-    } = cold_reader(storage, cap);
+    } = cold_reader(storage, cap, true);
     let mut results = Vec::with_capacity(queries.len());
     let mut reads = Vec::with_capacity(queries.len());
     for sql in queries {
@@ -222,12 +227,13 @@ fn count(reader: &SupertableReader, sql: &str) -> i64 {
 }
 
 /// The most superfiles a cold count of rows holding both [`EVEN_WORD`] and
-/// [`ODD_WORD`] read at once, from a reader that works on at most `cap` files
-/// at once, and the count. Every file holds both words, so none is pruned and
+/// [`ODD_WORD`] read at once, from a reader with no disk cache (whose fills
+/// would count as reads of their own) that works on at most `cap` files at
+/// once, and the count. Every file holds both words, so none is pruned and
 /// each one's dictionary is read to find its candidate rows; no row holds
 /// both, so there are none and no data is read after.
 fn peak_files_read(storage: &Arc<dyn StorageProvider>, cap: Option<usize>) -> (usize, i64) {
-    let cold = cold_reader(storage, cap);
+    let cold = cold_reader(storage, cap, false);
     let count = count(
         &cold.reader,
         &format!(
@@ -267,7 +273,7 @@ fn a_cold_scan_reads_at_most_the_cap_of_files_at_once() {
 /// The most delete sidecars a cold count read at once, from a reader that
 /// works on at most `cap` files at once, and the count.
 fn peak_sidecars_read(storage: &Arc<dyn StorageProvider>, cap: Option<usize>) -> (usize, i64) {
-    let cold = cold_reader(storage, cap);
+    let cold = cold_reader(storage, cap, true);
     let count = count(&cold.reader, "SELECT COUNT(*) AS n FROM supertable");
     (cold.storage.max_objects_in_flight_of(SIDECAR_SUFFIX), count)
 }

@@ -67,6 +67,10 @@ pub enum FaultKind {
     /// it to check that the condition survives every wrapper it passes
     /// through instead of arriving as a generic fault.
     PermissionDenied,
+    /// [`StorageError::NotFound`] — the object is not there. What a reader
+    /// of a key a sweep deleted sees, so a check that a staged object is
+    /// still in storage can be driven down its missing-object path.
+    NotFound,
     /// The call lands, but its response is lost and the caller gets what a
     /// re-issue of the same call returns. This is what a storage client's
     /// own retry sees after a write that succeeded but answered with a 500
@@ -139,6 +143,9 @@ pub struct FaultStorage {
     rules: Mutex<Vec<FaultRule>>,
     hooks: Mutex<Vec<Hook>>,
     fired: AtomicUsize,
+    /// Calls to [`StorageProvider::put_if_match`] with no expected etag,
+    /// including ones a backend refused: the caller's create-only writes.
+    create_only_puts: AtomicUsize,
     local_paths: Mutex<Option<LocalPaths>>,
     /// [`StorageProvider::delete`] calls under way, and the most there
     /// have been at once.
@@ -167,6 +174,7 @@ impl FaultStorage {
             rules: Mutex::new(Vec::new()),
             hooks: Mutex::new(Vec::new()),
             fired: AtomicUsize::new(0),
+            create_only_puts: AtomicUsize::new(0),
             local_paths: Mutex::new(None),
             deletes_in_flight: AtomicUsize::new(0),
             most_deletes_in_flight: AtomicUsize::new(0),
@@ -239,6 +247,12 @@ impl FaultStorage {
         self.fired.load(Ordering::SeqCst)
     }
 
+    /// Create-only [`StorageProvider::put_if_match`] calls made since
+    /// construction, including ones the backend refused.
+    pub fn create_only_puts(&self) -> usize {
+        self.create_only_puts.load(Ordering::SeqCst)
+    }
+
     /// The most [`StorageProvider::delete`] calls this wrapper has had under
     /// way at once.
     pub fn most_deletes_in_flight(&self) -> usize {
@@ -280,6 +294,9 @@ impl FaultStorage {
                         uri: uri.to_string(),
                     }),
                     FaultKind::PermissionDenied => Err(StorageError::PermissionDenied {
+                        uri: uri.to_string(),
+                    }),
+                    FaultKind::NotFound => Err(StorageError::NotFound {
                         uri: uri.to_string(),
                     }),
                 };
@@ -356,6 +373,9 @@ impl StorageProvider for FaultStorage {
         bytes: Bytes,
         expected_etag: Option<&str>,
     ) -> Result<Option<String>, StorageError> {
+        if expected_etag.is_none() {
+            self.create_only_puts.fetch_add(1, Ordering::SeqCst);
+        }
         let injected = self.check(FaultOp::PutIfMatch, uri)?;
         if injected.lands_first() {
             let _ = self

@@ -60,6 +60,13 @@ const REWRITES_PER_TERM_INDEX_REFRESH: usize = 16;
 /// storage, where this scan is one round trip per file.
 const SUPERFILES_ASSESSED_AT_ONCE: usize = 8;
 
+/// Why a handle that loads manifest parts on demand does not assess or
+/// reindex: both plan from every superfile the table lists, which it does not
+/// hold.
+const REINDEX_NEEDS_EVERY_PART: &str = "reindex assesses every superfile the table lists, and \
+     this handle loads manifest parts on demand; reindex from a connection that loads the whole \
+     manifest (the default)";
+
 /// One superfile that is behind, with what a job needs to rewrite it.
 #[derive(Debug, Clone)]
 pub(crate) struct StaleSuperfile {
@@ -439,8 +446,15 @@ impl Supertable {
     /// cache already holds cost nothing extra.
     ///
     /// Returns what it found against one snapshot, so a caller reports
-    /// every count against the same point in time.
+    /// every count against the same point in time. Refused on a handle that
+    /// loads manifest parts on demand, whose snapshot lists only some of the
+    /// table: it would report too few stale superfiles and repair too few.
     pub(crate) async fn stale_superfiles(&self) -> Result<Assessment, CompactionError> {
+        if self.inner().options.loads_parts_on_demand() {
+            return Err(CompactionError::Unsupported(
+                REINDEX_NEEDS_EVERY_PART.to_string(),
+            ));
+        }
         let manifest = self.inner().manifest.load_full();
         let store = manifest.options.store.clone();
         let disk_cache = manifest.options.disk_cache.clone();
@@ -510,7 +524,9 @@ impl Supertable {
     /// # Errors
     ///
     /// [`ReindexError::NoStorage`] without a durable backend, and
-    /// [`ReindexError::Assess`] if a superfile cannot be opened.
+    /// [`ReindexError::Assess`] if a superfile cannot be opened, and
+    /// [`ReindexError::Unsupported`] on a handle that loads manifest parts on
+    /// demand.
     pub fn reindex_plan(&self, opts: &ReindexOptions) -> Result<Vec<PlannedRepair>, ReindexError> {
         bridge_on_runtime(self.reindex_plan_async(opts), &self.inner().query_runtime())
     }
@@ -552,7 +568,9 @@ impl Supertable {
     /// # Errors
     ///
     /// [`ReindexError::NoStorage`] without a durable backend, and
-    /// [`ReindexError::Assess`] if a superfile cannot be opened.
+    /// [`ReindexError::Assess`] if a superfile cannot be opened, and
+    /// [`ReindexError::Unsupported`] on a handle that loads manifest parts on
+    /// demand.
     pub fn index_staleness(&self, opts: &ReindexOptions) -> Result<StalenessReport, ReindexError> {
         bridge_on_runtime(
             self.index_staleness_async(opts),
@@ -629,7 +647,8 @@ impl Supertable {
     ///
     /// [`ReindexError::NoStorage`] when the table has none,
     /// [`ReindexError::AlreadyRunning`] when a compaction or another
-    /// reindex holds the slot, and [`ReindexError::Rewrite`] when a
+    /// reindex holds the slot, [`ReindexError::Unsupported`] on a handle
+    /// that loads manifest parts on demand, and [`ReindexError::Rewrite`] when a
     /// superfile fails to rewrite. Superfiles another run has sealed are
     /// counted in [`ReindexReport::held_by_another_run`] rather than
     /// failing the run.
@@ -1020,6 +1039,35 @@ mod tests {
                 .expect("plan a third time")
                 .is_empty(),
             "a migrated table has nothing left to plan"
+        );
+    }
+
+    #[test]
+    fn a_handle_that_loads_parts_on_demand_refuses_to_assess_or_reindex() {
+        // Assessing plans from every superfile the table lists, which such a
+        // handle does not hold: it would find nothing stale and report the
+        // migration done. The same stale table, fully loaded, has a plan.
+        let dir = TempDir::new().expect("tempdir");
+        copy_dir_recursive(&old_format_fts_fixture(), dir.path());
+        let (_storage, lazy) =
+            open_old_format_fts_fixture(dir.path(), |o| o.with_eager_load_threshold(0));
+        let options = ReindexOptions::default();
+        let refused = |result: Result<(), ReindexError>| match result {
+            Err(ReindexError::Unsupported(reason)) => reason.contains("on demand"),
+            _ => false,
+        };
+        assert!(refused(lazy.reindex_plan(&options).map(drop)), "plan");
+        assert!(
+            refused(lazy.index_staleness(&options).map(drop)),
+            "staleness"
+        );
+        assert!(refused(lazy.reindex(&options).map(drop)), "reindex");
+        drop(lazy);
+
+        let (_storage, eager) = open_old_format_fts_fixture(dir.path(), |o| o);
+        assert!(
+            !eager.reindex_plan(&options).expect("plan").is_empty(),
+            "the table is stale and nothing was rewritten"
         );
     }
 

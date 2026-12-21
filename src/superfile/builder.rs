@@ -95,6 +95,7 @@ use parquet::{
 };
 use rayon::{join, prelude::*};
 use roaring::RoaringBitmap;
+use rustc_hash::FxHashMap;
 use tempfile::NamedTempFile;
 use tracing::{info, warn};
 
@@ -146,8 +147,9 @@ use crate::{
             rerank_codec::RerankCodec,
         },
     },
-    supertable::schema::{FieldId, PhysicalKind, field_id_of, map::FileSchemaMap, with_field_id},
+    supertable::schema::{FieldId, field_id_of, map::FileSchemaMap, with_field_id},
     utils::{
+        names::positions_by_name,
         nulls::{null_row_bytes, share_null_columns},
         terms::validate_column_name,
         trace::{detail_span, record},
@@ -6517,10 +6519,13 @@ fn read_rows<'a>(
     let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     let stored = input.stored_names(&names);
     let file_schema = metadata.schema();
-    let columns: Vec<usize> = stored
-        .iter()
-        .filter_map(|name| file_schema.index_of(name).ok())
-        .collect();
+    let columns: Vec<usize> = positions_by_name(
+        stored.iter().copied(),
+        file_schema.fields().iter().map(|f| f.name().as_str()),
+    )
+    .iter()
+    .flatten()
+    .collect();
     let read_names: HashSet<&str> = stored.iter().copied().collect();
     let batch_rows = window.batch_rows(&open.values, &schema, Some(&read_names));
     let adapter = input.adapter.as_ref();
@@ -6705,23 +6710,29 @@ impl MergeInput {
     pub(crate) fn populated_columns(&self, out: &Schema) -> HashSet<String> {
         let metadata = self.reader.parquet_metadata();
         let file_schema = self.reader.schema();
-        out.fields()
+        // Every lookup by name is one pass over all of `out`'s columns: one column at a time,
+        // each scans every column, once per input of a merge.
+        let names: Vec<&str> = out.fields().iter().map(|f| f.name().as_str()).collect();
+        let stored: Vec<(&str, &str)> = match &self.adapter {
+            Some(map) => names
+                .iter()
+                .zip(map.stored_columns(&names))
+                .filter_map(|(&name, physical)| Some((name, physical?.name.as_str())))
+                .collect(),
+            None => names.iter().map(|&name| (name, name)).collect(),
+        };
+        let in_file = positions_by_name(
+            stored.iter().map(|&(_, stored)| stored),
+            file_schema.fields().iter().map(|f| f.name().as_str()),
+        );
+        let null_throughout = NullThroughout::of(&metadata);
+        stored
             .iter()
-            .filter_map(|field| {
-                let stored = match &self.adapter {
-                    Some(map) => map
-                        .resolve(field.name())?
-                        .physical
-                        .as_ref()
-                        .filter(|p| p.kind == PhysicalKind::Stored)?
-                        .name
-                        .clone(),
-                    None => field.name().clone(),
-                };
-                let in_file = file_schema.field_with_name(&stored).ok()?;
-                let null_throughout =
-                    !in_file.data_type().is_nested() && column_null_throughout(&metadata, &stored);
-                (!null_throughout).then(|| field.name().clone())
+            .zip(in_file.iter())
+            .filter_map(|(&(name, stored), at)| {
+                let in_file = file_schema.field(at?);
+                let null = !in_file.data_type().is_nested() && null_throughout.holds(stored);
+                (!null).then(|| name.to_owned())
             })
             .collect()
     }
@@ -6744,22 +6755,50 @@ impl MergeInput {
     }
 }
 
-/// Whether the flat column `name` of the file `metadata` describes is null
-/// in every row: every row group records a null count equal to its rows.
-/// A row group with no null count, or no chunk for the column, says
-/// nothing, and the column is taken to hold values.
-fn column_null_throughout(metadata: &ParquetMetaData, name: &str) -> bool {
-    metadata.row_groups().iter().all(|rg| {
-        rg.columns()
-            .iter()
-            .find(|chunk| {
-                let parts = chunk.column_path().parts();
-                parts.len() == 1 && parts[0] == name
-            })
-            .and_then(|chunk| chunk.statistics())
-            .and_then(|stats| stats.null_count_opt())
-            .is_some_and(|nulls| i64::try_from(nulls).is_ok_and(|n| n == rg.num_rows()))
-    })
+/// Which flat columns of the file a [`ParquetMetaData`] describes are null in every row: every
+/// row group records a null count equal to its rows. A row group with no null count, or no chunk
+/// for the column, says nothing, and the column is taken to hold values. Built in one pass over
+/// the column chunks, so asking about each column does not scan them.
+struct NullThroughout<'m> {
+    row_groups: usize,
+    /// Per flat column, the last row group seen and how many record it null in every row.
+    null_in: FxHashMap<&'m str, (usize, usize)>,
+}
+
+impl<'m> NullThroughout<'m> {
+    fn of(metadata: &'m ParquetMetaData) -> Self {
+        let mut null_in: FxHashMap<&str, (usize, usize)> = FxHashMap::default();
+        for (g, rg) in metadata.row_groups().iter().enumerate() {
+            for chunk in rg.columns() {
+                let [name] = chunk.column_path().parts() else {
+                    continue;
+                };
+                // Only a name's first chunk in a row group counts, so one group counts once.
+                let (seen_in, null_groups) =
+                    null_in.entry(name.as_str()).or_insert((usize::MAX, 0));
+                if *seen_in == g {
+                    continue;
+                }
+                *seen_in = g;
+                let null = chunk
+                    .statistics()
+                    .and_then(|stats| stats.null_count_opt())
+                    .is_some_and(|nulls| i64::try_from(nulls).is_ok_and(|n| n == rg.num_rows()));
+                if null {
+                    *null_groups += 1;
+                }
+            }
+        }
+        Self {
+            row_groups: metadata.num_row_groups(),
+            null_in,
+        }
+    }
+
+    /// Whether the flat column `name` is null in every row of every row group.
+    fn holds(&self, name: &str) -> bool {
+        self.null_in.get(name).map_or(0, |&(_, groups)| groups) == self.row_groups
+    }
 }
 
 /// `batch` with only the columns `schema` names, in `schema`'s order, or
@@ -6768,12 +6807,22 @@ pub(crate) fn project_to(batch: &RecordBatch, schema: &Schema) -> Result<RecordB
     if same_shape(&batch.schema(), schema) {
         return Ok(batch.clone());
     }
-    let indices = schema
-        .fields()
-        .iter()
-        .map(|f| batch.schema().index_of(f.name()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| BuildError::Footer(e.into()))?;
+    // A commit's builder stores only the columns its rows fill, so on a sparse table the shapes
+    // differ on nearly every batch: the names are matched once, not scanned for one by one.
+    let input = batch.schema_ref().fields();
+    let indices = positions_by_name(
+        schema.fields().iter().map(|f| f.name().as_str()),
+        input.iter().map(|f| f.name().as_str()),
+    )
+    .iter()
+    .zip(schema.fields())
+    .map(|(at, f)| {
+        at.ok_or_else(|| {
+            ArrowError::SchemaError(format!("column {:?} is not in the batch", f.name()))
+        })
+    })
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| BuildError::Footer(e.into()))?;
     batch
         .project(&indices)
         .map_err(|e| BuildError::Footer(e.into()))
@@ -7111,7 +7160,14 @@ mod tests {
     use arrow_array::{Decimal128Array, Int64Array, LargeStringArray, StringArray, UInt64Array};
     use arrow_schema::Field;
     use bytes::Bytes;
-    use parquet::file::{metadata::ParquetMetaData, page_index::column_index::ColumnIndexMetaData};
+    use parquet::{
+        file::{
+            metadata::{ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData},
+            page_index::column_index::ColumnIndexMetaData,
+            statistics::Statistics,
+        },
+        schema::{parser::parse_message_type, types::SchemaDescriptor},
+    };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rayon::ThreadPoolBuilder;
     use roaring::RoaringBitmap;
@@ -7132,7 +7188,10 @@ mod tests {
                 rerank_codec::{RerankCodec, SQ8_FIXED_OFFSET, SQ8_FIXED_SCALE},
             },
         },
-        supertable::manifest::ScalarStatsAgg,
+        supertable::{
+            manifest::ScalarStatsAgg,
+            schema::{PhysicalSchema, TableSchema, change::SchemaChange},
+        },
         test_helpers::{decimal128_ids, default_vector_config},
         utils::terms::DictEntry,
     };
@@ -11108,6 +11167,330 @@ mod tests {
         let mut b = SuperfileBuilder::new(opts).expect("new SuperfileBuilder");
         b.add_batch(&batch, &[]).expect("add_batch");
         Arc::new(SuperfileReader::open(Bytes::from(b.finish().expect("finish"))).expect("open"))
+    }
+
+    /// What a merge input may hold values in, with and without an adapter: a column its file
+    /// sets counts; one the file stores null in every row, leaves out, or never had does not.
+    /// Renamed, a column is judged by what its file stores under the old name and answers to the
+    /// new one.
+    #[test]
+    fn an_input_holds_values_only_in_the_columns_its_file_sets() {
+        let out = Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, true),
+            Field::new("notes", DataType::LargeUtf8, true),
+            Field::new("late", DataType::Int64, true),
+        ]);
+        let table = TableSchema::from_user_schema(&out);
+        let rename = |from: &str, to: &str| SchemaChange::RenameColumn {
+            id: table.id_of(from).expect("a table column"),
+            to: to.to_string(),
+        };
+        let renamed = table
+            .apply(&[rename("title", "headline"), rename("notes", "remark")])
+            .expect("rename");
+        let renamed_out = Schema::new(vec![
+            Field::new("headline", DataType::LargeUtf8, true),
+            Field::new("remark", DataType::LargeUtf8, true),
+            Field::new("late", DataType::Int64, true),
+        ]);
+        for leaves_out in [false, true] {
+            let reader = notes_input(0, leaves_out);
+            let physical = PhysicalSchema::of_stored_schema(reader.schema());
+            let adapted = |table: &TableSchema| {
+                let mut input = MergeInput::same_shape(Arc::clone(&reader), None);
+                input.adapter = Some(FileSchemaMap::new(table, "doc_id", &physical));
+                input
+            };
+            let plain = MergeInput::same_shape(Arc::clone(&reader), None);
+            for (input, out, holds, how) in [
+                (plain, &out, "title", "as is"),
+                (adapted(&table), &out, "title", "adapted"),
+                (adapted(&renamed), &renamed_out, "headline", "renamed"),
+            ] {
+                assert_eq!(
+                    input.populated_columns(out),
+                    HashSet::from([holds.to_string()]),
+                    "{how}, notes left out: {leaves_out}"
+                );
+            }
+        }
+    }
+
+    /// Whether the flat column `name` is null in every row by a scan per row group: each group's
+    /// first chunk named `name` records a null count equal to the group's rows. The reference
+    /// [`NullThroughout`] is checked against.
+    fn column_null_throughout(metadata: &ParquetMetaData, name: &str) -> bool {
+        metadata.row_groups().iter().all(|rg| {
+            rg.columns()
+                .iter()
+                .find(|chunk| {
+                    let parts = chunk.column_path().parts();
+                    parts.len() == 1 && parts[0] == name
+                })
+                .and_then(|chunk| chunk.statistics())
+                .and_then(|stats| stats.null_count_opt())
+                .is_some_and(|nulls| i64::try_from(nulls).is_ok_and(|n| n == rg.num_rows()))
+        })
+    }
+
+    /// Rows in each row group of a hand-built footer.
+    const FOOTER_GROUP_ROWS: i64 = 10;
+
+    /// Most row groups the [`NullThroughout`] tests build a footer with.
+    const MOST_FOOTER_GROUPS: u32 = 3;
+
+    /// What one row group's chunk of a column records.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Recorded {
+        NullInEveryRow,
+        SetInSomeRow,
+        NoNullCount,
+        NoStatistics,
+    }
+
+    /// Every [`Recorded`].
+    const RECORDED: [Recorded; 4] = [
+        Recorded::NullInEveryRow,
+        Recorded::SetInSomeRow,
+        Recorded::NoNullCount,
+        Recorded::NoStatistics,
+    ];
+
+    /// A footer over the int64 leaves `names` (a name may repeat), where `groups[g][c]` is what
+    /// leaf `c`'s chunk records in row group `g`.
+    fn null_count_footer(names: &[String], groups: &[Vec<Recorded>]) -> ParquetMetaData {
+        let leaves: String = names
+            .iter()
+            .map(|name| format!("optional int64 {name}; "))
+            .collect();
+        let message = parse_message_type(&format!("message m {{ {leaves}}}")).expect("schema");
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(message)));
+        let null_count = |nulls| Statistics::int64(None, None, None, nulls, false);
+        let rows = FOOTER_GROUP_ROWS as u64;
+        let row_groups: Vec<RowGroupMetaData> = groups
+            .iter()
+            .map(|chunks| {
+                let columns = chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(c, recorded)| {
+                        let chunk = ColumnChunkMetaData::builder(schema.column(c));
+                        match recorded {
+                            Recorded::NullInEveryRow => {
+                                chunk.set_statistics(null_count(Some(rows)))
+                            }
+                            Recorded::SetInSomeRow => {
+                                chunk.set_statistics(null_count(Some(rows - 1)))
+                            }
+                            Recorded::NoNullCount => chunk.set_statistics(null_count(None)),
+                            Recorded::NoStatistics => chunk,
+                        }
+                        .build()
+                        .expect("chunk")
+                    })
+                    .collect();
+                RowGroupMetaData::builder(Arc::clone(&schema))
+                    .set_num_rows(FOOTER_GROUP_ROWS)
+                    .set_column_metadata(columns)
+                    .build()
+                    .expect("row group")
+            })
+            .collect();
+        let total_rows = FOOTER_GROUP_ROWS * groups.len() as i64;
+        ParquetMetaData::new(
+            FileMetaData::new(1, total_rows, None, None, schema, None),
+            row_groups,
+        )
+    }
+
+    /// Every sequence of `of` values from `values`.
+    fn every_sequence(of: u32, values: &[Recorded]) -> Vec<Vec<Recorded>> {
+        (0..values.len().pow(of))
+            .map(|mut n| {
+                (0..of)
+                    .map(|_| {
+                        let recorded = values[n % values.len()];
+                        n /= values.len();
+                        recorded
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Per footer of zero to three row groups, one column per sequence of what each group
+    /// records: a column is null throughout exactly when every group records it null in every
+    /// row, as the per-name scan found. A column null in one group and set in another, or without
+    /// a null count in some group, holds values; a name the footer lacks holds values unless
+    /// there is no row group at all.
+    #[test]
+    fn null_throughout_agrees_with_a_scan_per_name_on_every_row_group() {
+        for groups in 0..=MOST_FOOTER_GROUPS {
+            let sequences = every_sequence(groups, &RECORDED);
+            let names: Vec<String> = (0..sequences.len()).map(|c| format!("c{c}")).collect();
+            let by_group: Vec<Vec<Recorded>> = (0..groups as usize)
+                .map(|g| sequences.iter().map(|sequence| sequence[g]).collect())
+                .collect();
+            let metadata = null_count_footer(&names, &by_group);
+            let null_throughout = NullThroughout::of(&metadata);
+            let mut null = 0;
+            for (name, sequence) in names.iter().zip(&sequences) {
+                let expected = sequence.iter().all(|&r| r == Recorded::NullInEveryRow);
+                assert_eq!(
+                    column_null_throughout(&metadata, name),
+                    expected,
+                    "{sequence:?}"
+                );
+                assert_eq!(null_throughout.holds(name), expected, "{sequence:?}");
+                null += usize::from(expected);
+            }
+            assert_eq!(null, 1, "one column is null in every group of {groups}");
+            assert_eq!(
+                null_throughout.holds("absent"),
+                column_null_throughout(&metadata, "absent"),
+                "{groups} groups"
+            );
+        }
+    }
+
+    /// A leaf name twice in a footer: only the first chunk of the name in each row group counts,
+    /// whatever the second records, so a group whose two chunks are both null counts once.
+    #[test]
+    fn null_throughout_counts_only_a_names_first_chunk_in_each_row_group() {
+        let both = [Recorded::NullInEveryRow, Recorded::SetInSomeRow];
+        for groups in 1..=MOST_FOOTER_GROUPS {
+            // Per name, per group, what its first and its second chunk record.
+            let per_name: Vec<Vec<(Recorded, Recorded)>> = every_sequence(2 * groups, &both)
+                .into_iter()
+                .map(|sequence| sequence.chunks(2).map(|pair| (pair[0], pair[1])).collect())
+                .collect();
+            let names: Vec<String> = per_name
+                .iter()
+                .enumerate()
+                .flat_map(|(d, _)| [format!("d{d}"), format!("d{d}")])
+                .collect();
+            let by_group: Vec<Vec<Recorded>> = (0..groups as usize)
+                .map(|g| {
+                    per_name
+                        .iter()
+                        .flat_map(|chunks| [chunks[g].0, chunks[g].1])
+                        .collect()
+                })
+                .collect();
+            let metadata = null_count_footer(&names, &by_group);
+            let null_throughout = NullThroughout::of(&metadata);
+            for (d, chunks) in per_name.iter().enumerate() {
+                let name = format!("d{d}");
+                let expected = chunks
+                    .iter()
+                    .all(|&(first, _)| first == Recorded::NullInEveryRow);
+                assert_eq!(
+                    column_null_throughout(&metadata, &name),
+                    expected,
+                    "{chunks:?}"
+                );
+                assert_eq!(null_throughout.holds(&name), expected, "{chunks:?}");
+            }
+        }
+    }
+
+    /// Rows in each row group of [`a_column_set_in_a_later_row_group_holds_values`]'s file.
+    const LATER_GROUP_ROWS: usize = 20;
+
+    /// A file of two row groups: a column null in the first and set in the second holds values,
+    /// as one set in both does; one stored null in both does not.
+    #[test]
+    fn a_column_set_in_a_later_row_group_holds_values() {
+        let rows = 2 * LATER_GROUP_ROWS;
+        let ids = decimal128_ids(0..rows as u64);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("doc_id", ids.data_type().clone(), false),
+            Field::new("everywhere", DataType::Int64, true),
+            Field::new("later", DataType::Int64, true),
+            Field::new("never", DataType::Int64, true),
+        ]));
+        let mut opts = BuilderOptions::new(Arc::clone(&schema), "doc_id", vec![], vec![]);
+        opts.row_group_size = LATER_GROUP_ROWS;
+        let later = (0..rows).map(|r| (r >= LATER_GROUP_ROWS).then_some(r as i64));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(ids),
+                Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+                Arc::new(Int64Array::from_iter(later)),
+                Arc::new(Int64Array::from(vec![None::<i64>; rows])),
+            ],
+        )
+        .expect("batch");
+        let mut b = SuperfileBuilder::new(opts).expect("new SuperfileBuilder");
+        b.add_batch(&batch, &[]).expect("add_batch");
+        let reader = Arc::new(
+            SuperfileReader::open(Bytes::from(b.finish().expect("finish"))).expect("open"),
+        );
+        let metadata = reader.parquet_metadata();
+        assert_eq!(metadata.num_row_groups(), 2, "the file has two row groups");
+        let null_throughout = NullThroughout::of(&metadata);
+        assert!(
+            null_throughout.holds("never"),
+            "the file stores `never`, null"
+        );
+        for name in ["everywhere", "later", "never"] {
+            assert_eq!(
+                null_throughout.holds(name),
+                column_null_throughout(&metadata, name),
+                "{name}"
+            );
+        }
+        let out = Schema::new(schema.fields()[1..].to_vec());
+        assert_eq!(
+            MergeInput::same_shape(Arc::clone(&reader), None).populated_columns(&out),
+            HashSet::from(["everywhere".to_string(), "later".to_string()])
+        );
+    }
+
+    /// `project_to` takes each of the schema's columns, the batch's own array, from wherever
+    /// the batch holds it: a batch in another order, one with columns the schema leaves out, and
+    /// for a schema of fewer columns. A column the batch lacks is an error that names it.
+    #[test]
+    fn project_to_takes_each_column_from_where_the_batch_holds_it() {
+        let text = |name: &str| Field::new(name, DataType::LargeUtf8, true);
+        let names = ["c", "x", "a", "b"];
+        let arrays: Vec<ArrayRef> = names
+            .iter()
+            .map(|n| {
+                Arc::new(LargeStringArray::from(vec![
+                    format!("{n}1"),
+                    format!("{n}2"),
+                ])) as ArrayRef
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(
+                names.iter().map(|n| text(n)).collect::<Vec<_>>(),
+            )),
+            arrays.clone(),
+        )
+        .expect("batch");
+        let at = |name: &str| {
+            names
+                .iter()
+                .position(|n| *n == name)
+                .expect("a batch column")
+        };
+        for want in [vec!["a", "b", "c"], vec!["b"], vec!["c", "x", "a", "b"]] {
+            let schema = Schema::new(want.iter().map(|n| text(n)).collect::<Vec<_>>());
+            let got = project_to(&batch, &schema).expect("project");
+            assert_eq!(got.schema().fields(), schema.fields(), "{want:?}");
+            for (column, name) in got.columns().iter().zip(&want) {
+                assert!(Arc::ptr_eq(column, &arrays[at(name)]), "{name} in {want:?}");
+            }
+        }
+        let missing = Schema::new(vec![text("a"), text("gone")]);
+        let err = project_to(&batch, &missing).expect_err("a column the batch lacks");
+        assert!(
+            err.to_string().contains("\"gone\" is not in the batch"),
+            "{err}"
+        );
     }
 
     /// Options read back from a file that leaves a stored full-text column

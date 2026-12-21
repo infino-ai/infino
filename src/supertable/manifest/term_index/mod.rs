@@ -40,6 +40,7 @@ mod level_head_build_tests;
 pub(crate) mod tier;
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -50,7 +51,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
 };
@@ -59,7 +60,7 @@ use std::{
 use build::merge_layers;
 pub(crate) use build::{
     BuildPolicy, BuiltBytes, Contribution, ContributionWriter, HEAD_DEPTH, HEAD_DEPTH_MAX,
-    HeadSink, SliceFile, SliceSource, build_onto, scratch_dir, tier_path,
+    HeadSink, ScoringSource, SliceFile, SliceSource, build_onto, scratch_dir, tier_path,
 };
 #[cfg(test)]
 pub(crate) use build::{Built, build, first_contribution_difference};
@@ -116,6 +117,7 @@ use crate::{
         optimize::compact::MERGE_MEMORY_RESERVE_PERCENT,
         query::prune::PruneLeaf,
         schema::FieldId,
+        writer,
     },
     utils::{disk::disk_space, trace::detail_span},
 };
@@ -233,6 +235,11 @@ const HEAD_LEVELS_READ_BYTES: u64 = 128 * 1024;
 /// first, and the term's run alone after it.
 const BLOCK_RUNS_READ_MAX_BYTES: u64 = 64 * 1024;
 
+/// A prefix walk reads a slice by range when the prefix's blocks are at most one part in this
+/// many of the slice's bytes: past that, the two ranged rounds (blocks, then runs) cost more than
+/// reading the slice whole saves.
+const PREFIX_RANGED_MAX_SHARE: u64 = 2;
+
 /// Largest gap between two pieces of a slice that one read spans. Reading
 /// 256 KiB more costs less than the first byte of another request, so
 /// neighbouring terms share a read.
@@ -249,7 +256,7 @@ const SLICE_READ_MERGE_OVERFETCH_BYTES: usize = 1024 * 1024;
 /// client keeps far more warm connections than this. Each task holds one
 /// object at a time, so this many of the largest tier object bounds the
 /// transfer's memory.
-const LAYER_FETCH_CONCURRENCY: usize = 64;
+pub(crate) const LAYER_FETCH_CONCURRENCY: usize = 64;
 
 /// Objects of one kind a build writes at once; the write-side twin of
 /// [`LAYER_FETCH_CONCURRENCY`]. A build writes its tier objects and its
@@ -263,7 +270,7 @@ const LAYER_FETCH_CONCURRENCY: usize = 64;
 const SLICE_WRITE_CONCURRENCY: usize = 2 * LAYER_FETCH_CONCURRENCY;
 
 /// Fan-out of the tiered fold a commit applies to its root's layers (see
-/// [`fold_tail`]). A lookup opens one slice per layer, so a root that only
+/// [`tail_folds`]). A lookup opens one slice per layer, so a root that only
 /// ever appended would cost one slice per commit since the last optimize;
 /// folding every run of this many layers of one size level into one keeps
 /// fewer than this many per level, a logarithmic number in all, while a
@@ -404,6 +411,11 @@ impl TermIndexError {
         self.as_permanent().is_some()
     }
 
+    /// Whether the object is gone from storage.
+    pub(crate) fn is_not_found(&self) -> bool {
+        matches!(self, Self::Storage(StorageError::NotFound { .. }))
+    }
+
     /// Whether the artifact is in a layout this engine no longer reads.
     pub(crate) fn is_unsupported_version(&self) -> bool {
         matches!(self, Self::UnsupportedVersion { .. })
@@ -475,6 +487,101 @@ pub(crate) fn slice_uri(hash: &ContentHash) -> String {
     object_uri("slice", hash)
 }
 
+/// The term-index objects reads through one handle found gone from storage,
+/// by URI. Every root a commit writes after such a read still names the
+/// object (it carries the layers before it), so a handle that knew it only
+/// per root failed the first read of every new root. Objects are named by
+/// their bytes, and a rebuild can store one again under the same name, so
+/// this is a hint checked against storage, never a verdict.
+#[derive(Clone, Default)]
+pub(crate) struct GoneObjects(Arc<Mutex<HashSet<String>>>);
+
+impl GoneObjects {
+    fn set(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Record that a read found `uri` gone.
+    pub(crate) fn note(&self, uri: &str) {
+        self.set().insert(uri.to_owned());
+    }
+
+    /// The first object `root` names that a read found gone and storage
+    /// still does not hold. One storage holds again is forgotten. Asks
+    /// storage only about objects a read found gone, so it costs nothing
+    /// while none has been.
+    pub(crate) async fn still_gone(
+        &self,
+        storage: &dyn StorageProvider,
+        root: &Root,
+    ) -> Result<Option<String>, TermIndexError> {
+        let named: Vec<String> = {
+            let set = self.set();
+            if set.is_empty() {
+                return Ok(None);
+            }
+            object_uris(root).filter(|uri| set.contains(uri)).collect()
+        };
+        for uri in named {
+            match storage.head(&uri).await {
+                Ok(_) => {
+                    self.set().remove(&uri);
+                }
+                Err(StorageError::NotFound { .. }) => return Ok(Some(uri)),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Drop from `seen` the objects a read found gone, so the check that
+    /// trusts `seen` asks storage about them again (see [`check_objects`]).
+    pub(crate) fn forget_seen(&self, seen: &Mutex<HashSet<ContentHash>>) {
+        forget_seen_objects(seen, self.set().iter());
+    }
+}
+
+/// Drop from `seen` the slices and tier objects among `uris`, so the check that trusts `seen`
+/// asks storage about them again (see [`check_objects`]). The rest of `seen` stays trusted.
+pub(crate) fn forget_seen_objects<'a>(
+    seen: &Mutex<HashSet<ContentHash>>,
+    uris: impl IntoIterator<Item = &'a String>,
+) {
+    let hashes: HashSet<ContentHash> = uris
+        .into_iter()
+        .filter_map(|uri| object_hash(uri))
+        .collect();
+    if hashes.is_empty() {
+        return;
+    }
+    seen.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|hash| !hashes.contains(hash));
+}
+
+/// The content hash a slice or tier object's URI names, or `None` for any other URI.
+fn object_hash(uri: &str) -> Option<ContentHash> {
+    let (stem, _extension) = uri.rsplit_once('.')?;
+    let (_kind, hex) = stem.rsplit_once('-')?;
+    let hash = ContentHash::from_hex(hex)?;
+    (slice_uri(&hash) == uri || tier_uri(&hash) == uri).then_some(hash)
+}
+
+/// Storage URIs of every slice and tier object `root` names.
+pub(crate) fn object_uris(root: &Root) -> impl Iterator<Item = String> + '_ {
+    root.layers
+        .iter()
+        .flat_map(|layer| &layer.slices)
+        .flat_map(|slice| {
+            [
+                Some(slice_uri(&slice.content_hash)),
+                slice.tier.as_ref().map(tier_uri),
+            ]
+            .into_iter()
+            .flatten()
+        })
+}
+
 /// Storage URI of a slice's tier object with this content hash.
 /// One chunk of a tier as a merge reads it: its directory and every
 /// block's body, in block order.
@@ -531,6 +638,23 @@ pub(crate) struct TierChunks {
     /// reuses: promotion reads a slice whole only once lookups come back to it.
     /// As many as [`READ_WHOLE_SLICES`], like the sets above.
     preloaded: Resident<ContentHash, ()>,
+    /// A slice's terms under a prefix read by range, with their runs, by slice and the prefix's
+    /// key: a query that routes by a prefix and then expands it walks the prefix twice, and the
+    /// second walk reads nothing. Query data, like the slices kept whole.
+    prefix_walks: Resident<(ContentHash, Vec<u8>), PrefixTerms>,
+}
+
+/// A slice's terms under a prefix, in key order, each with its run (ordinals relative to the
+/// slice's layer).
+type PrefixTerms = Arc<Vec<(Vec<u8>, Run)>>;
+
+/// What a slice's terms under a prefix weigh against the resident budget.
+fn prefix_terms_weight(terms: &PrefixTerms) -> usize {
+    terms
+        .iter()
+        .map(|(key, run)| key.len() + run.decoded_bytes())
+        .sum::<usize>()
+        .max(1)
 }
 
 impl TierChunks {
@@ -552,12 +676,14 @@ impl TierChunks {
         for hash in whole {
             self.slices.remove(&hash);
         }
+        let walks = self.prefix_walks.budget;
+        self.prefix_walks = Resident::new(walks, prefix_terms_weight);
     }
 
-    /// Bytes of tier chunks kept, and of slices kept whole, which
+    /// Bytes of tier chunks kept, of slices kept whole, and of prefix walks read by range, which
     /// [`Self::forget_query_data`] drops.
     #[cfg(test)]
-    pub(crate) fn query_data_bytes(&self) -> (usize, usize) {
+    pub(crate) fn query_data_bytes(&self) -> (usize, usize, usize) {
         let whole: usize = self
             .slices
             .map
@@ -567,7 +693,8 @@ impl TierChunks {
                 ResidentSlice::Index(_) => None,
             })
             .sum();
-        (self.resident.total + self.resident.map.len(), whole)
+        let walks = self.prefix_walks.total + self.prefix_walks.map.len();
+        (self.resident.total + self.resident.map.len(), whole, walks)
     }
 
     /// The slice `hash` resident whole, if it is.
@@ -913,6 +1040,7 @@ fn tier_chunk_cache(budget: usize) -> TierChunkCache {
         disk_reads: HashMap::new(),
         index_reads: HashMap::new(),
         preloaded: Resident::new(READ_WHOLE_SLICES, |_| 1),
+        prefix_walks: Resident::new(budget, prefix_terms_weight),
     }))
 }
 
@@ -925,12 +1053,7 @@ async fn put_content_addressed(
     kind: &str,
     bytes: Vec<u8>,
 ) -> Result<RoutingRef, TermIndexError> {
-    Ok(crate::supertable::writer::put_content_addressed(
-        storage,
-        |hash| object_uri(kind, hash),
-        bytes.into(),
-    )
-    .await?)
+    Ok(writer::put_content_addressed(storage, |hash| object_uri(kind, hash), bytes.into()).await?)
 }
 
 /// Persist the root; idempotent by content hash. Call after every slice it
@@ -944,7 +1067,58 @@ pub(crate) async fn write_root(
     storage: &dyn StorageProvider,
     root: &Root,
 ) -> Result<RoutingRef, TermIndexError> {
-    put_content_addressed(storage, "root", root.encode()).await
+    RootToWrite::new(root).write(storage).await
+}
+
+/// A root encoded but not yet written, with the reference it is written
+/// under. Every object it names is already written, so it can be written
+/// at the same time as anything else that must land before the pointer
+/// swap: a commit writes it beside its manifest list.
+pub(crate) struct RootToWrite {
+    reference: RoutingRef,
+    bytes: Bytes,
+}
+
+impl RootToWrite {
+    fn new(root: &Root) -> Self {
+        let bytes = Bytes::from(root.encode());
+        let content_hash = ContentHash::of(&bytes);
+        Self {
+            reference: RoutingRef {
+                uri: object_uri("root", &content_hash),
+                content_hash,
+            },
+            bytes,
+        }
+    }
+
+    /// The reference a manifest records for this root.
+    pub(crate) fn reference(&self) -> &RoutingRef {
+        &self.reference
+    }
+
+    /// The root as the object its write uploads: its URI and bytes.
+    pub(crate) fn object(&self) -> (String, Bytes) {
+        (self.reference.uri.clone(), self.bytes.clone())
+    }
+
+    /// Write the root; idempotent by content hash.
+    pub(crate) async fn write(
+        &self,
+        storage: &dyn StorageProvider,
+    ) -> Result<RoutingRef, TermIndexError> {
+        Ok(writer::put_content_at(storage, self.reference.clone(), self.bytes.clone()).await?)
+    }
+
+    /// Keep the root in `disk_cache` once a manifest naming it is published:
+    /// the next commit, and the queries that read this root, find it there
+    /// instead of fetching back what this process just wrote. Not before, so
+    /// a commit that loses its swap does not cache a root nothing reads.
+    pub(crate) async fn keep_in(self, disk_cache: &Arc<MetadataDiskCache>) {
+        disk_cache
+            .put(self.reference.content_hash, self.bytes)
+            .await;
+    }
 }
 
 /// Persist every slice of a build; idempotent by content hash.
@@ -1258,14 +1432,9 @@ pub(crate) async fn write_built(
     write_root(storage.as_ref(), &built.root).await
 }
 
-/// Publish this commit's superfiles as a delta layer appended to `prior`
-/// (the root the current manifest references, or none): write the new
-/// slices, then a new root naming the prior layers plus this one, and
-/// return the root's reference for the manifest CAS. Ordinals continue
-/// from the prior root's superfile count, so earlier postings keep their
-/// meaning. Content-addressed throughout: a retry after a lost CAS
-/// re-derives the same slice hashes and re-PUTs them as no-ops. A fold the
-/// root's layers call for merges on `pool` ([`fold_tail`]).
+/// [`prepare_delta`] with its root written, for a test that publishes a
+/// layer on its own.
+#[cfg(test)]
 pub(crate) async fn append_delta(
     storage: &Arc<dyn StorageProvider>,
     prior: Option<Root>,
@@ -1273,11 +1442,33 @@ pub(crate) async fn append_delta(
     policy: &BuildPolicy,
     pool: Option<&ThreadPool>,
 ) -> Result<RoutingRef, TermIndexError> {
+    prepare_delta(storage, prior, contributions, policy, pool)
+        .await?
+        .write(storage.as_ref())
+        .await
+}
+
+/// Prepare this commit's superfiles as a delta layer appended to `prior`
+/// (the root the current manifest references, or none): write the new
+/// slices and fold a new root naming the prior layers plus this one, but
+/// do not write it. A commit writes the root beside its manifest list, both
+/// before the pointer swap that publishes them. Ordinals continue from the
+/// prior root's superfile count, so earlier postings keep their meaning.
+/// Content-addressed throughout: a retry after a lost CAS re-derives the
+/// same slice hashes and re-PUTs them as no-ops. A fold the root's layers
+/// call for merges on `pool` ([`fold_for_publish`]).
+pub(crate) async fn prepare_delta(
+    storage: &Arc<dyn StorageProvider>,
+    prior: Option<Root>,
+    contributions: &[Contribution],
+    policy: &BuildPolicy,
+    pool: Option<&ThreadPool>,
+) -> Result<RootToWrite, TermIndexError> {
     let prior = prior.unwrap_or_default();
     let named = prior.layers.len();
     let built = build_onto(prior, contributions, policy)?;
     write_tiers_and_slices(storage, built.tiers, built.slices).await?;
-    publish_root(storage, built.root, named, policy, pool).await
+    Ok(fold_for_publish(storage, built.root, named, policy, pool).await)
 }
 
 /// A delta layer built and written once, numbered from the length of the
@@ -1341,10 +1532,10 @@ pub(crate) async fn reserve_layer(
     })
 }
 
-/// [`append_delta`] for a commit that may retry: the layer is built once,
+/// A delta layer ([`prepare_delta`]) for a commit that may retry: the layer is built once,
 /// numbered from `prior`'s length, and kept in `reserved`. A call at that
 /// length appends it, writing only the root unless the root's layers make a
-/// run [`fold_tail`] merges, on `pool`. When `prior`'s list has grown since,
+/// run [`tail_folds`] picks, merged on `pool`. When `prior`'s list has grown since,
 /// the layer is moved to its length and the moved slices written; it is
 /// built again only when it cannot be moved, or the contributions are not
 /// the ones it was built from.
@@ -1392,6 +1583,22 @@ pub(crate) async fn append_reserved_run(
     run: &mut [ReservedSegment],
     pool: Option<&ThreadPool>,
 ) -> Result<RoutingRef, TermIndexError> {
+    prepare_reserved_run(storage, prior, contributions, policy, run, pool)
+        .await?
+        .write(storage.as_ref())
+        .await
+}
+
+/// [`append_reserved_run`] up to the root: the layer's objects are written
+/// and the root is folded, but not written, as for [`prepare_delta`].
+pub(crate) async fn prepare_reserved_run(
+    storage: &Arc<dyn StorageProvider>,
+    prior: Option<Root>,
+    contributions: &[Contribution],
+    policy: &BuildPolicy,
+    run: &mut [ReservedSegment],
+    pool: Option<&ThreadPool>,
+) -> Result<RootToWrite, TermIndexError> {
     let mut root = prior.unwrap_or_default();
     let named = root.layers.len();
     let mut rest = contributions;
@@ -1434,7 +1641,7 @@ pub(crate) async fn append_reserved_run(
             "a publish carries contributions no segment claims".into(),
         ));
     }
-    publish_root(storage, root, named, policy, pool).await
+    Ok(fold_for_publish(storage, root, named, policy, pool).await)
 }
 
 /// Delete the spilled copies among `objects`; a resident object has none.
@@ -1447,53 +1654,43 @@ fn remove_spilled(objects: &[(ContentHash, BuiltBytes)]) {
     }
 }
 
-/// Fold `root`'s layers where they have piled up, then write it and
-/// return its reference. What every delta writer ends with. A fold is only
+/// Fold `root`'s layers where they have piled up, and encode it for the
+/// write that publishes it. What every delta writer ends with. A fold is only
 /// an optimisation, so one that fails is logged and the root published as
 /// far as the folds before it took it, every layer still in it: the
 /// commit it is part of never fails on its account.
+///
 /// The first `named` of `root`'s layers are the ones the root it replaces
-/// named; the rest were written by this publish (see [`fold_tail`]).
-async fn publish_root(
+/// named; the rest were written by this publish (see [`tail_folds`]).
+async fn fold_for_publish(
     storage: &Arc<dyn StorageProvider>,
     mut root: Root,
     named: usize,
     policy: &BuildPolicy,
     pool: Option<&ThreadPool>,
-) -> Result<RoutingRef, TermIndexError> {
-    // A commit's policy knows its superfiles' scoring by id, not by
-    // ordinal — the ordinals are this root's; the fold's merge keys the
-    // tiers it rewrites by ordinal, so the table is laid out by the root
-    // here. A policy that already carries the ordinal table keeps it.
-    let fold_policy = match policy.scoring_by_ordinal.is_empty() {
-        true => BuildPolicy {
-            scoring_by_ordinal: Arc::new(
-                root.superfiles
-                    .iter()
-                    .map(|id| {
-                        policy
-                            .scoring_by_superfile
-                            .get(id)
-                            .cloned()
-                            .unwrap_or_default()
-                    })
-                    .collect(),
-            ),
-            ..policy.clone()
-        },
-        false => policy.clone(),
-    };
-    if let Err(error) = fold_tail(storage, &mut root, named, &fold_policy, pool).await {
-        warn!(%error, "term index: folding layers at commit failed; publishing the root unfolded");
+) -> RootToWrite {
+    let (runs, folded) = tail_folds(&root.layers, named, policy);
+    if !runs.is_empty() {
+        let folds = async {
+            let fold_policy = scoring_for_folds(&root, &folded, policy).await?;
+            fold_runs(storage, &mut root, &runs, &fold_policy, pool).await
+        };
+        if let Err(error) = folds.await {
+            warn!(
+                %error,
+                "term index: folding layers at commit failed; publishing the root unfolded"
+            );
+        }
     }
-    write_root(storage.as_ref(), &root).await
+    RootToWrite::new(&root)
 }
 
-/// Merge each run of layers [`next_fold`] picks into one, the merge on
-/// `pool`, until it picks none. Sizes are the slice bytes the root records,
-/// so no slice is read to decide. Ordinals are unchanged: a fold is the
-/// same postings in fewer slices, and its run is consecutive, so every
-/// reader of the folded root answers as it did, in the same order.
+/// The runs of `layers` a commit's publish folds, each merged into one
+/// ([`fold_runs`]), as [`next_fold`] picks them until it picks none. Sizes
+/// are the slice bytes the root records, so no slice is read to decide.
+/// Ordinals are unchanged: a fold is the same postings in fewer slices, and
+/// its run is consecutive, so every reader of the folded root answers as it
+/// did, in the same order.
 ///
 /// This is what keeps a lookup cheap on a table taking a stream of
 /// commits: each commit appends one layer and a lookup opens one slice per
@@ -1502,27 +1699,57 @@ async fn publish_root(
 /// commit pays is amortized to the same logarithm, as each posting is
 /// rewritten about once per level it climbs.
 ///
-/// `root` changes only once a fold's merged slices are written, so a fold
-/// that fails leaves it as the last one that succeeded made it.
-///
 /// Only the first `named` layers, the ones the root this publish replaces
 /// named, are folded, and a layer a fold made here is not folded again.
 /// The others' slices were written by this publish and no root names them
 /// yet: a fold that retired them would leave objects no root ever named,
 /// which the commit's sweep, reading what retired roots named, could not
 /// find. A publish that carries several appends adds a layer for each.
-pub(crate) async fn fold_tail(
+///
+/// So the runs follow from the recorded sizes alone, with nothing merged.
+/// Returned in fold order, each indexing the layers as the runs before it
+/// left them, with the ordinal range of every layer they fold.
+fn tail_folds(
+    layers: &[Layer],
+    named: usize,
+    policy: &BuildPolicy,
+) -> (Vec<Range<usize>>, Vec<Option<Range<u32>>>) {
+    // Most commits fold nothing, so the layers are copied only once a run
+    // is found. A merged layer never folds again here, so a placeholder
+    // stands in for it: its size is never read.
+    let mut layers = Cow::Borrowed(layers);
+    let mut foldable: Vec<bool> = (0..layers.len()).map(|i| i < named).collect();
+    let (mut runs, mut folded) = (Vec::new(), Vec::new());
+    while let Some(run) = next_fold(&layers, &foldable, policy) {
+        folded.extend(
+            layers[run.clone()]
+                .iter()
+                .map(|layer| layer.ordinals.clone()),
+        );
+        let planned = layers.to_mut();
+        planned.drain(run.clone());
+        planned.insert(run.start, Layer::default());
+        foldable.drain(run.clone());
+        foldable.insert(run.start, false);
+        runs.push(run);
+    }
+    (runs, folded)
+}
+
+/// Merge each of `runs` ([`tail_folds`]) of `root`'s layers into one, the
+/// merge on `pool`. `root` changes only once a fold's merged slices are
+/// written, so a fold that fails leaves it as the last one that succeeded
+/// made it.
+async fn fold_runs(
     storage: &Arc<dyn StorageProvider>,
     root: &mut Root,
-    named: usize,
+    runs: &[Range<usize>],
     policy: &BuildPolicy,
     pool: Option<&ThreadPool>,
 ) -> Result<(), TermIndexError> {
     // Every ordinal keeps its place: the fold renumbers nothing.
     let ordinals: Vec<Option<u32>> = (0..root.superfiles.len() as u32).map(Some).collect();
-    // Whether each layer is one the replaced root named.
-    let mut foldable: Vec<bool> = (0..root.layers.len()).map(|i| i < named).collect();
-    while let Some(run) = next_fold(root, &foldable, policy) {
+    for run in runs {
         let merged = fold_layers(
             storage,
             &root.layers[run.clone()],
@@ -1534,10 +1761,61 @@ pub(crate) async fn fold_tail(
         .await?;
         root.layers.drain(run.clone());
         root.layers.insert(run.start, merged);
-        foldable.drain(run.clone());
-        foldable.insert(run.start, false);
     }
     Ok(())
+}
+
+/// `policy` with the scoring the folds of `root` key the tiers they rewrite
+/// by, laid out by `root`'s ordinals. A commit's policy knows its
+/// superfiles' scoring by id, as the ordinals are this root's; one that
+/// already carries the ordinal table keeps it. A superfile of a folded
+/// layer (`folded`, each layer's ordinal range, `None` for any) that the
+/// policy leaves out is asked of its [`BuildPolicy::scoring_source`].
+async fn scoring_for_folds(
+    root: &Root,
+    folded: &[Option<Range<u32>>],
+    policy: &BuildPolicy,
+) -> Result<BuildPolicy, TermIndexError> {
+    if !policy.scoring_by_ordinal.is_empty() {
+        return Ok(policy.clone());
+    }
+    let known = &policy.scoring_by_superfile;
+    let mut asked = HashMap::new();
+    if let Some(source) = &policy.scoring_source {
+        let every = 0..root.superfiles.len() as u32;
+        let ordinals: BTreeSet<u32> = folded
+            .iter()
+            .flat_map(|range| range.clone().unwrap_or_else(|| every.clone()))
+            .collect();
+        // An ordinal past a malformed root's superfiles is skipped rather
+        // than panicking the commit.
+        let superfiles: Vec<(Uuid, i128)> = ordinals
+            .iter()
+            .filter_map(|&o| {
+                let id = *root.superfiles.get(o as usize)?;
+                let id_min = *root.id_mins.get(o as usize)?;
+                (!id.is_nil() && !known.contains_key(&id)).then_some((id, id_min))
+            })
+            .collect();
+        if !superfiles.is_empty() {
+            asked = source.scoring_of(&superfiles).await?;
+        }
+    }
+    let scoring_by_ordinal = root
+        .superfiles
+        .iter()
+        .map(|id| {
+            known
+                .get(id)
+                .or_else(|| asked.get(id))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    Ok(BuildPolicy {
+        scoring_by_ordinal: Arc::new(scoring_by_ordinal),
+        ..policy.clone()
+    })
 }
 
 /// One fold optimize makes of a root (see [`plan_fold_at_optimize`]): the
@@ -2388,7 +2666,7 @@ fn merged_ordinals(layers: &[Layer], ordinals: &[Option<u32>]) -> Option<Range<u
     Some(range.unwrap_or(0..0))
 }
 
-/// The run of layers [`fold_tail`] merges next: [`FOLD_FAN_OUT`]
+/// The run of layers [`tail_folds`] picks next: [`FOLD_FAN_OUT`]
 /// consecutive layers of one size level whose bytes together fit one
 /// slice of `policy`'s target size. `None` when there is no such run.
 ///
@@ -2409,18 +2687,18 @@ fn merged_ordinals(layers: &[Layer], ordinals: &[Option<u32>]) -> Option<Range<u
 /// A run lies within one stretch of consecutive `foldable` layers, the
 /// ones the root this publish replaces named, so the slices a fold retires
 /// are exactly the ones the sweep reclaims from that root (see
-/// [`fold_tail`]).
-fn next_fold(root: &Root, foldable: &[bool], policy: &BuildPolicy) -> Option<Range<usize>> {
+/// [`tail_folds`]).
+fn next_fold(layers: &[Layer], foldable: &[bool], policy: &BuildPolicy) -> Option<Range<usize>> {
     let mut start = 0;
-    while start < root.layers.len() {
+    while start < layers.len() {
         if !foldable[start] {
             start += 1;
             continue;
         }
-        let end = (start..root.layers.len())
+        let end = (start..layers.len())
             .find(|&i| !foldable[i])
-            .unwrap_or(root.layers.len());
-        if let Some(run) = fold_run(&root.layers[start..end], policy.slice_target_bytes as u64) {
+            .unwrap_or(layers.len());
+        if let Some(run) = fold_run(&layers[start..end], policy.slice_target_bytes as u64) {
             return Some(start + run.start..start + run.end);
         }
         start = end;
@@ -2627,7 +2905,7 @@ async fn list_objects(
 ///
 /// Those deltas name superfiles only by ordinals at or past `prior`'s
 /// length. The checks below cannot see posting ordinals; it holds because
-/// the delta writers, `append_delta` and `append_reserved`, number from at
+/// the delta writers, `prepare_delta` and `append_reserved`, number from at
 /// or past the length of the root they extend. A new root writer must keep
 /// it.
 pub(crate) fn layers_since<'a>(prior: &Root, current: &'a Root) -> Option<&'a [Layer]> {
@@ -3151,7 +3429,17 @@ pub(crate) async fn load_root(
     storage: &dyn StorageProvider,
     reference: &RoutingRef,
 ) -> Result<Root, TermIndexError> {
-    let bytes = fetch_verified(storage, None, &reference.uri, &reference.content_hash).await?;
+    load_root_through(storage, None, reference).await
+}
+
+/// [`load_root`] through the manifest disk cache, when one is attached.
+pub(crate) async fn load_root_through(
+    storage: &dyn StorageProvider,
+    disk_cache: Option<&Arc<MetadataDiskCache>>,
+    reference: &RoutingRef,
+) -> Result<Root, TermIndexError> {
+    let bytes =
+        fetch_verified(storage, disk_cache, &reference.uri, &reference.content_hash).await?;
     Root::decode(&bytes)
 }
 
@@ -3211,6 +3499,31 @@ pub(crate) struct TermIndex {
     /// Requests each batched lookup has in flight at most; see
     /// [`SLICE_REQUESTS_AT_ONCE`].
     requests_at_once: usize,
+    /// The first object of this index a read found gone from storage. Objects
+    /// are content-addressed and never rewritten, so one gone stays gone: the
+    /// index cannot answer for what it routes through that object, and the
+    /// manifest stops handing it out (see `ManifestPartLoader::term_index`).
+    missing: Arc<OnceLock<String>>,
+    /// Where every object a read finds gone is also noted, shared with the
+    /// handle's loaders, so the roots after this one are read around too.
+    gone: GoneObjects,
+}
+
+/// `result` of reading `asked`, which a `NotFound` keeps in `missing` and
+/// notes in `gone`. It is `asked`, not the key the error names: storage under
+/// a prefix (a companion table's) names the prefixed key, and the root names
+/// its objects without one.
+fn note_missing<T>(
+    missing: &OnceLock<String>,
+    gone: &GoneObjects,
+    asked: &str,
+    result: Result<T, TermIndexError>,
+) -> Result<T, TermIndexError> {
+    if let Err(TermIndexError::Storage(StorageError::NotFound { .. })) = &result {
+        gone.note(asked);
+        let _ = missing.set(asked.to_owned());
+    }
+    result
 }
 
 /// The first tick a use of a [`Resident`] entry takes. Entries taken in
@@ -3427,7 +3740,14 @@ impl TermIndex {
             promote,
             fetch_budget_bytes: SLICE_FETCH_BUDGET_BYTES,
             requests_at_once: SLICE_REQUESTS_AT_ONCE,
+            missing: Arc::default(),
+            gone: GoneObjects::default(),
         }
+    }
+
+    /// The first object of this index a read found gone from storage.
+    pub(crate) fn missing_object(&self) -> Option<&str> {
+        self.missing.get().map(String::as_str)
     }
 
     /// Whether a slice of length `len` is small enough to read whole in one
@@ -3522,6 +3842,12 @@ impl TermIndex {
     /// indexes of the roots before and after it.
     pub(crate) fn with_tier_chunk_cache(mut self, cache: TierChunkCache) -> Self {
         self.tier_chunks = cache;
+        self
+    }
+
+    /// This index noting the objects its reads find gone in `gone` as well.
+    pub(crate) fn noting_gone_in(mut self, gone: GoneObjects) -> Self {
+        self.gone = gone;
         self
     }
 
@@ -3961,50 +4287,18 @@ impl TermIndex {
         fuzzy: &FuzzyTerm,
         budget: &FetchBudget,
     ) -> Result<Vec<(Vec<u8>, u32, Vec<Posting>)>, TermIndexError> {
+        let ranged = self
+            .try_ranged(slice, budget, |index| async move {
+                self.similar_ranged(&slice.content_hash, &index, key_prefix, fuzzy, budget)
+                    .await
+                    .map(Some)
+            })
+            .await;
+        if let Some(found) = ranged {
+            return Ok(found);
+        }
         let hash = &slice.content_hash;
         let span = SliceSpan::of(slice);
-        let (resident, read_whole) = {
-            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
-            (
-                chunks.slices.get(hash),
-                chunks.read_whole.get(hash).is_some(),
-            )
-        };
-        let whole_resident = matches!(resident, Some(ResidentSlice::Whole(_)));
-        if let Some(index_end) = span.index_end
-            && !whole_resident
-            && !read_whole
-            && !self.is_small(span.len)
-        {
-            let index = match resident {
-                Some(ResidentSlice::Index(index)) => Ok(index),
-                _ => self.shared_index(hash, span.len, index_end, budget).await,
-            };
-            let ranged = match index {
-                Ok(index) => {
-                    self.similar_ranged(hash, &index, key_prefix, fuzzy, budget)
-                        .await
-                }
-                Err(error) => Err(error),
-            };
-            match ranged {
-                Ok(found) => return Ok(found),
-                Err(error @ (TermIndexError::Malformed(_) | TermIndexError::HashMismatch)) => {
-                    warn!(
-                        %error, slice = %hash,
-                        "term index: a slice failed its checks; reading it whole from now on"
-                    );
-                    self.tier_chunks
-                        .lock()
-                        .expect("tier chunk cache lock")
-                        .read_whole
-                        .insert(*hash, ());
-                }
-                Err(error) => {
-                    warn!(%error, slice = %hash, "term index: a ranged slice read failed");
-                }
-            }
-        }
         let (bytes, _held) = self.whole_slice(hash, span.len, budget).await?;
         let head = key_prefix.len();
         let mut walker = FuzzyWalker::new(fuzzy);
@@ -4052,7 +4346,30 @@ impl TermIndex {
                 },
             )
             .collect();
-        let block_ranges = kept
+        let found = self
+            .prefix_ranged(hash, index, key_prefix, &kept, budget, |key| {
+                term_of(key, head).and_then(|term| walker.edits(term))
+            })
+            .await?;
+        Ok(found
+            .into_iter()
+            .map(|(key, edits, run)| (key, edits, run.postings))
+            .collect())
+    }
+
+    /// The keys of checked slice `hash` starting with `key_prefix` in its blocks `blocks`, read
+    /// together through its block `index`, each that `keep` takes with what `keep` gave and its
+    /// run, read together after.
+    async fn prefix_ranged<T>(
+        &self,
+        hash: &ContentHash,
+        index: &SliceIndex,
+        key_prefix: &[u8],
+        blocks: &[usize],
+        budget: &FetchBudget,
+        mut keep: impl FnMut(&[u8]) -> Option<T>,
+    ) -> Result<Vec<(Vec<u8>, T, Run)>, TermIndexError> {
+        let block_ranges = blocks
             .iter()
             .map(|&b| {
                 index
@@ -4063,16 +4380,16 @@ impl TermIndex {
         let entries = self
             .read_merged(hash, &block_ranges, budget, |k, bytes| {
                 index
-                    .block(kept[k], bytes)?
+                    .block(blocks[k], bytes)?
                     .runs_where(|key| key.starts_with(key_prefix))
             })
             .await?;
-        let (matched, run_ranges): (Vec<(Vec<u8>, u32)>, Vec<Range<u64>>) = entries
+        let (matched, run_ranges): (Vec<(Vec<u8>, T)>, Vec<Range<u64>>) = entries
             .into_iter()
             .flatten()
             .filter_map(|(key, run)| {
-                let edits = term_of(&key, head).and_then(|term| walker.edits(term))?;
-                Some(((key, edits), run))
+                let kept = keep(&key)?;
+                Some(((key, kept), run))
             })
             .unzip();
         let runs = self
@@ -4083,8 +4400,112 @@ impl TermIndex {
         Ok(matched
             .into_iter()
             .zip(runs)
-            .map(|((key, edits), run)| (key, edits, run.postings))
+            .map(|((key, kept), run)| (key, kept, run))
             .collect())
+    }
+
+    /// `ranged`'s answer from checked slice `slice`'s block index, when the slice is read by
+    /// range: it records where its index ends, is neither resident whole, small nor marked to be
+    /// read whole, and its index is resident or reads. `None` when the slice is to be read whole:
+    /// then, and when `ranged` declines (`Ok(None)`) or fails. A slice failing its checks is
+    /// marked to be read whole from then on.
+    async fn try_ranged<'a, T, Fut>(
+        &'a self,
+        slice: &'a SliceRef,
+        budget: &'a FetchBudget,
+        ranged: impl FnOnce(Arc<SliceIndex>) -> Fut,
+    ) -> Option<T>
+    where
+        Fut: Future<Output = Result<Option<T>, TermIndexError>> + 'a,
+    {
+        let hash = &slice.content_hash;
+        let span = SliceSpan::of(slice);
+        let (resident, read_whole) = {
+            let mut chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
+            (
+                chunks.slices.get(hash),
+                chunks.read_whole.get(hash).is_some(),
+            )
+        };
+        let index_end = span.index_end?;
+        if matches!(resident, Some(ResidentSlice::Whole(_)))
+            || read_whole
+            || self.is_small(span.len)
+        {
+            return None;
+        }
+        let index = match resident {
+            Some(ResidentSlice::Index(index)) => Ok(index),
+            _ => self.shared_index(hash, span.len, index_end, budget).await,
+        };
+        match index {
+            Ok(index) => match ranged(index).await {
+                Ok(found) => found,
+                Err(error @ (TermIndexError::Malformed(_) | TermIndexError::HashMismatch)) => {
+                    self.read_whole_from_now_on(hash, &error);
+                    None
+                }
+                Err(error) => {
+                    warn!(%error, slice = %hash, "term index: a ranged slice read failed");
+                    None
+                }
+            },
+            Err(error @ (TermIndexError::Malformed(_) | TermIndexError::HashMismatch)) => {
+                self.read_whole_from_now_on(hash, &error);
+                None
+            }
+            Err(error) => {
+                warn!(%error, slice = %hash, "term index: a ranged slice read failed");
+                None
+            }
+        }
+    }
+
+    /// The runs of `wanted` of `keys` in slice `hash` from the prefix walks this query read of it
+    /// by range, when they cover every one: a key a walk under its prefix did not find is not in
+    /// the slice. `None` when some wanted key lies under no walk kept for the slice.
+    fn walked_runs(
+        &self,
+        hash: &ContentHash,
+        keys: &[Vec<u8>],
+        wanted: &[usize],
+    ) -> Option<Vec<(usize, Option<Run>)>> {
+        let chunks = self.tier_chunks.lock().expect("tier chunk cache lock");
+        if chunks.prefix_walks.map.is_empty() {
+            return None;
+        }
+        let walks: Vec<(&[u8], &PrefixTerms)> = chunks
+            .prefix_walks
+            .map
+            .iter()
+            .filter(|((walked, _), _)| walked == hash)
+            .map(|((_, prefix), (terms, _))| (prefix.as_slice(), terms))
+            .collect();
+        wanted
+            .iter()
+            .map(|&at| {
+                let key = keys.get(at)?;
+                let (_, terms) = walks.iter().find(|(prefix, _)| key.starts_with(prefix))?;
+                let run = terms
+                    .binary_search_by(|(term, _)| term.as_slice().cmp(key))
+                    .ok()
+                    .map(|i| terms[i].1.clone());
+                Some((at, run))
+            })
+            .collect()
+    }
+
+    /// Mark slice `hash`, which failed its checks with `error`, to be read whole from now on.
+    fn read_whole_from_now_on(&self, hash: &ContentHash, error: &TermIndexError) {
+        warn!(
+            %error, slice = %hash,
+            "term index: a slice failed its checks; reading it whole from now on"
+        );
+        self.tier_chunks
+            .lock()
+            .expect("tier chunk cache lock")
+            .read_whole
+            .insert(*hash, ());
     }
 
     /// The superfiles holding any term with `prefix` in `column`.
@@ -4141,6 +4562,9 @@ impl TermIndex {
         };
         if let Some(ResidentSlice::Whole(bytes)) = &resident {
             return runs_in(bytes, keys, wanted);
+        }
+        if let Some(found) = self.walked_runs(hash, keys, wanted) {
+            return Ok(found);
         }
         let small = self.is_small(span.len);
         if let Some(index_end) = span.index_end
@@ -4467,7 +4891,14 @@ impl TermIndex {
                 return Ok(Bytes::from(bytes));
             }
         }
-        Ok(self.storage.get_range(&slice_uri(hash), range).await?)
+        let uri = slice_uri(hash);
+        let read = self.storage.get_range(&uri, range).await;
+        note_missing(
+            &self.missing,
+            &self.gone,
+            &uri,
+            read.map_err(TermIndexError::from),
+        )
     }
 
     /// Reads bytes `range` of slice `hash` and returns `decode` of them, run
@@ -4575,9 +5006,9 @@ impl TermIndex {
                 let reading = SharedRead::join(&self.tier_chunks, *hash, disk_reads);
                 let read = reading.cell().get_or_try_init(fetch).await.cloned();
                 drop(reading);
-                read?
+                note_missing(&self.missing, &self.gone, &uri, read)?
             }
-            false => fetch().await?,
+            false => note_missing(&self.missing, &self.gone, &uri, fetch().await)?,
         };
         let (kept, evicted) = self
             .tier_chunks
@@ -4903,11 +5334,18 @@ impl TermIndex {
                 let end = chunks[last].offset.checked_add(chunks[last].len);
                 let storage = Arc::clone(&self.storage);
                 let cache = Arc::clone(&self.tier_chunks);
+                let missing = Arc::clone(&self.missing);
+                let gone = self.gone.clone();
                 let object = *object;
                 let keys: Vec<(ContentHash, u64)> =
                     refs.iter().map(|(_, c)| (object, c.offset)).collect();
                 task::spawn(async move {
-                    let read = read_span(storage, &uri, start, end, refs).await;
+                    let read = note_missing(
+                        &missing,
+                        &gone,
+                        &uri,
+                        read_span(storage, &uri, start, end, refs).await,
+                    );
                     let mut cache = cache.lock().expect("tier chunk cache lock");
                     for key in &keys {
                         cache.in_flight.remove(key);
@@ -4986,10 +5424,14 @@ impl TermIndex {
         let end = ahead
             .last()
             .map_or(level.offset, |last| last.offset + last.len);
-        let bytes = self
-            .storage
-            .get_range(&tier_uri(object), level.offset..end)
-            .await?;
+        let uri = tier_uri(object);
+        let read = self.storage.get_range(&uri, level.offset..end).await;
+        let bytes = note_missing(
+            &self.missing,
+            &self.gone,
+            &uri,
+            read.map_err(TermIndexError::from),
+        )?;
         // A read shorter than the level asked for fails it. One that ends in a
         // level read ahead keeps the levels that arrived whole: the rest are
         // read, and fail, only when a query reaches them.
@@ -5060,6 +5502,8 @@ impl TermIndex {
         mut visit: impl FnMut(&[u8], Vec<Posting>) -> bool,
     ) -> Result<(), TermIndexError> {
         let key_prefix = column.term_key(prefix);
+        // Every term of the column is the whole of its slices' share: read whole.
+        let by_range = !prefix.is_empty();
         let refs: Vec<(u32, SliceRef)> = self
             .root
             .based_slices_for_prefix(&key_prefix)
@@ -5076,7 +5520,7 @@ impl TermIndex {
         let bases: Vec<u32> = refs.iter().map(|(base, _)| *base).collect();
         let mut reads = Vec::with_capacity(refs.len());
         for (_, r) in &refs {
-            reads.push(self.whole_slice(&r.content_hash, SliceSpan::of(r).len, &budget));
+            reads.push(self.prefix_in_slice(r, &key_prefix, by_range, &budget));
         }
         let mut fetched = stream::iter(reads).buffered(refs.len().max(1));
         for base in bases {
@@ -5086,18 +5530,113 @@ impl TermIndex {
             let Some(read) = fetched.next().await else {
                 break;
             };
-            let (bytes, _decoding) = read?;
-            let slice = Slice::open(&bytes)?;
-            slice.for_each_prefix(&key_prefix, |k, mut run| {
-                for p in &mut run {
-                    p.superfile += base;
+            match read? {
+                PrefixRead::Whole(bytes, _decoding) => {
+                    let slice = Slice::open(&bytes)?;
+                    slice.for_each_prefix(&key_prefix, |k, mut run| {
+                        for p in &mut run {
+                            p.superfile += base;
+                        }
+                        keep_going = visit(k, run);
+                        keep_going
+                    })?;
                 }
-                keep_going = visit(k, run);
-                keep_going
-            })?;
+                PrefixRead::Ranged(found) => {
+                    for (k, run) in found.iter() {
+                        let mut run = run.postings.clone();
+                        for p in &mut run {
+                            p.superfile += base;
+                        }
+                        keep_going = visit(k, run);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
+
+    /// Slice `slice`'s terms starting with `key_prefix`: by range when `by_range` allows, the
+    /// slice can be read that way ([`Self::try_ranged`]) and the prefix's blocks are at most
+    /// [`PREFIX_RANGED_MAX_SHARE`] of the slice's bytes: its blocks, then their terms' runs, rather
+    /// than the whole slice in one read, kept for the query's next walk of the prefix. Otherwise
+    /// the slice whole.
+    async fn prefix_in_slice<'b>(
+        &self,
+        slice: &SliceRef,
+        key_prefix: &[u8],
+        by_range: bool,
+        budget: &'b FetchBudget,
+    ) -> Result<PrefixRead<'b>, TermIndexError> {
+        let span = SliceSpan::of(slice);
+        let walked = (slice.content_hash, key_prefix.to_vec());
+        if by_range
+            && let Some(found) = self
+                .tier_chunks
+                .lock()
+                .expect("tier chunk cache lock")
+                .prefix_walks
+                .get(&walked)
+        {
+            return Ok(PrefixRead::Ranged(found));
+        }
+        if by_range {
+            let ranged = self
+                .try_ranged(slice, budget, |index| async move {
+                    let Some(blocks) = index.prefix_blocks(key_prefix) else {
+                        return Ok(Some(Vec::new()));
+                    };
+                    let blocks: Vec<usize> = blocks.collect();
+                    let bytes: u64 = blocks
+                        .iter()
+                        .filter_map(|&b| index.block_byte_range(b))
+                        .map(|r| r.end - r.start)
+                        .sum();
+                    if span
+                        .len
+                        .is_some_and(|len| bytes.saturating_mul(PREFIX_RANGED_MAX_SHARE) > len)
+                    {
+                        return Ok(None);
+                    }
+                    self.prefix_ranged(
+                        &slice.content_hash,
+                        &index,
+                        key_prefix,
+                        &blocks,
+                        budget,
+                        |_| Some(()),
+                    )
+                    .await
+                    .map(Some)
+                })
+                .await;
+            if let Some(found) = ranged {
+                let found: PrefixTerms =
+                    Arc::new(found.into_iter().map(|(key, (), run)| (key, run)).collect());
+                let evicted = self
+                    .tier_chunks
+                    .lock()
+                    .expect("tier chunk cache lock")
+                    .prefix_walks
+                    .insert(walked, Arc::clone(&found));
+                drop(evicted);
+                return Ok(PrefixRead::Ranged(found));
+            }
+        }
+        let (bytes, held) = self
+            .whole_slice(&slice.content_hash, span.len, budget)
+            .await?;
+        Ok(PrefixRead::Whole(bytes, held))
+    }
+}
+
+/// A slice's terms under a prefix: the slice read whole, holding its share of the fetch budget
+/// until it is walked, or the terms read by range with their postings.
+enum PrefixRead<'b> {
+    Whole(Bytes, SemaphorePermit<'b>),
+    Ranged(PrefixTerms),
 }
 
 #[cfg(test)]
@@ -5138,7 +5677,7 @@ mod tests {
     use crate::{
         Bm25SearchOptions, CompactionSettings, InfinoError, OptimizeOptions, OptimizeSteps,
         memory::ConnectionMemoryBudget,
-        storage::{LocalFsStorageProvider, ObjectMeta},
+        storage::{LocalFsStorageProvider, ObjectMeta, PrefixedStorageProvider},
         superfile::{
             LazyByteSource, SuperfileReader,
             fts::{
@@ -5161,7 +5700,10 @@ mod tests {
                 prune::select_superfiles,
             },
             schema::{LegacyNames, TableSchema},
-            writer::{TERM_INDEX_BATCH_SUPERFILES, stamp_with_retries},
+            writer::{
+                CommitListMetadata, TERM_INDEX_BATCH_SUPERFILES, persist_list_metadata,
+                stamp_with_retries,
+            },
         },
         test_helpers::{
             copy_dir_recursive,
@@ -5201,6 +5743,7 @@ mod tests {
                 _ => Location::Pfor {
                     offset: i as u64 * 1000,
                     len: 800,
+                    positions: None,
                 },
             };
             w.push(key, *df, f32::INFINITY, location, 0.0, &[])
@@ -6149,7 +6692,7 @@ mod tests {
         let zed = slice.postings(&zed_key).expect("ok").expect("present");
         assert!(matches!(
             zed[0].location,
-            Location::Pfor { offset, len: 800 } if offset == zed_rank * 1000
+            Location::Pfor { offset, len: 800, .. } if offset == zed_rank * 1000
         ));
 
         assert_eq!(
@@ -7846,6 +8389,173 @@ mod tests {
             .collect()
     }
 
+    /// An optimize fold whose merged tiers a sweep deletes before the fold's
+    /// root is published is given up and built again: the retry uploads what
+    /// it publishes, so the index is whole and answers as before. No manifest
+    /// names a fold's new objects until its root lands, so a sweep with no
+    /// grace takes them, as the one here does. A retry that kept the fold it
+    /// had built only wrote its root again, naming the deleted tiers on every
+    /// attempt until it ran out of them.
+    #[test]
+    fn a_fold_writes_its_tiers_again_after_a_sweep_deleted_them() {
+        let (dir, faults, storage, st) = fault_table();
+        for layer in 0..FOLD_FAN_OUT {
+            commit_layer(&st, layer);
+        }
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let alpha = st
+            .reader()
+            .expect("reader")
+            .count("title", "alpha", BoolMode::Or)
+            .expect("count");
+        let (_, live_root) = live_and_covered(&st, &storage, &rt);
+        let live_root_uri = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .term_index_ref()
+            .expect("a term index")
+            .uri
+            .clone();
+        let live: HashSet<String> = object_uris(&live_root).chain([live_root_uri]).collect();
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("local fs"));
+
+        let fence = Arc::clone(&st.inner().reclaim_fence);
+        let swept = Arc::new(Mutex::new(HashSet::new()));
+        let hook_swept = Arc::clone(&swept);
+        faults.before(FaultOp::PutAtomic, ROOT_URI_FRAGMENT, move || {
+            let deleted = thread::spawn(move || {
+                tokio::runtime::Runtime::new()
+                    .expect("runtime")
+                    .block_on(async {
+                        let mut sweeping = fence.sweep().await;
+                        let unnamed: HashSet<String> = local
+                            .list_with_prefix(STORAGE_PREFIX)
+                            .await
+                            .expect("list")
+                            .into_iter()
+                            .filter(|key| !live.contains(key))
+                            .collect();
+                        sweeping.deleting(Arc::new(unnamed.clone()));
+                        for key in &unnamed {
+                            local.delete(key).await.expect("delete an unnamed object");
+                        }
+                        unnamed
+                    })
+            })
+            .join()
+            .expect("sweep");
+            *hook_swept.lock().expect("swept") = deleted;
+        });
+        maintenance_only_optimize(&st);
+
+        let (_, root) = live_and_covered(&st, &storage, &rt);
+        let swept = swept.lock().expect("swept").clone();
+        assert!(
+            object_uris(&root).any(|uri| swept.contains(&uri)),
+            "the fold names a tier the sweep deleted: swept {swept:?}, named {:?}",
+            object_uris(&root).collect::<Vec<_>>()
+        );
+        for uri in object_uris(&root) {
+            assert!(
+                dir.path().join(&uri).exists(),
+                "the root names {uri}, which is gone"
+            );
+        }
+        let reader = st.reader().expect("reader");
+        assert!(
+            st.block_on_query(reader.manifest().term_index())
+                .expect("the index loads")
+                .is_some(),
+            "reads go through the index"
+        );
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            alpha
+        );
+    }
+
+    /// An optimize that indexes a batch of superfiles, whose new layer a
+    /// sweep deletes before the batch's root is published, uploads the layer
+    /// again on the retry, so the index is whole and answers as before. The
+    /// index here is rebuilt with every object of the old one gone, so the
+    /// batch writes each slice anew, which no manifest names until its root
+    /// lands. A retry that kept the layer it had reserved only wrote its root
+    /// again, naming the deleted slices on every attempt.
+    #[test]
+    fn an_indexed_batch_writes_its_layer_again_after_a_sweep_deleted_it() {
+        let (dir, faults, storage, st) = fault_table();
+        for layer in 0..LAYERS {
+            commit_layer(&st, layer);
+        }
+        let alpha = st
+            .reader()
+            .expect("reader")
+            .count("title", "alpha", BoolMode::Or)
+            .expect("count");
+        drop(st);
+        fs::remove_dir_all(dir.path().join(STORAGE_PREFIX)).expect("remove the index");
+        let st = Supertable::open(fresh_options(&storage)).expect("open");
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("local fs"));
+
+        // No root loads, so the sweep finds every term-index object unnamed.
+        let fence = Arc::clone(&st.inner().reclaim_fence);
+        let swept = Arc::new(Mutex::new(HashSet::new()));
+        let hook_swept = Arc::clone(&swept);
+        faults.before(FaultOp::PutAtomic, ROOT_URI_FRAGMENT, move || {
+            let deleted = thread::spawn(move || {
+                tokio::runtime::Runtime::new()
+                    .expect("runtime")
+                    .block_on(async {
+                        let mut sweeping = fence.sweep().await;
+                        let unnamed: HashSet<String> = local
+                            .list_with_prefix(STORAGE_PREFIX)
+                            .await
+                            .expect("list")
+                            .into_iter()
+                            .collect();
+                        sweeping.deleting(Arc::new(unnamed.clone()));
+                        for key in &unnamed {
+                            local.delete(key).await.expect("delete an unnamed object");
+                        }
+                        unnamed
+                    })
+            })
+            .join()
+            .expect("sweep");
+            *hook_swept.lock().expect("swept") = deleted;
+        });
+        maintenance_only_optimize(&st);
+
+        let (_, root) = live_and_covered(&st, &storage, &rt);
+        let swept = swept.lock().expect("swept").clone();
+        assert!(
+            object_uris(&root).any(|uri| swept.contains(&uri)),
+            "the batch names a slice the sweep deleted: swept {swept:?}, named {:?}",
+            object_uris(&root).collect::<Vec<_>>()
+        );
+        for uri in object_uris(&root) {
+            assert!(
+                dir.path().join(&uri).exists(),
+                "the root names {uri}, which is gone"
+            );
+        }
+        let reader = st.reader().expect("reader");
+        assert!(
+            st.block_on_query(reader.manifest().term_index())
+                .expect("the index loads")
+                .is_some(),
+            "reads go through the index"
+        );
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            alpha
+        );
+    }
+
     /// A commit that lands while optimize folds the index is stacked on the
     /// fold as it was committed, not merged in: the retry writes no slice,
     /// the delta's ordinals still name its superfile, and the removed
@@ -8050,7 +8760,7 @@ mod tests {
             st.inner(),
             store,
             "unsized root",
-            |old| {
+            |old, _| {
                 let bytes = bytes.clone();
                 async move {
                     let reference = put_content_addressed(store.as_ref(), "root", bytes).await?;
@@ -9498,6 +10208,7 @@ mod tests {
                     Location::Pfor {
                         offset: 100 * i as u64,
                         len: 64,
+                        positions: None,
                     },
                     0.0,
                     &[],
@@ -9524,7 +10235,8 @@ mod tests {
                 p.location,
                 Location::Pfor {
                     offset: 100 * (i as u64 + 1),
-                    len: 64
+                    len: 64,
+                    positions: None,
                 },
                 "superfile {} keeps its location",
                 i + 1
@@ -11195,6 +11907,119 @@ mod tests {
                 assert_eq!(got, expected, "read whole: {target}~{edits}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_prefix_walk_reads_only_the_blocks_its_prefix_lies_in() {
+        // Prefixes present, absent, one character long and empty, expanded over a two-layer index
+        // of checked slices by range and read whole, with every superfile live and with superfile
+        // 2 alone:
+        //  - by range and read whole, each finds exactly the terms with the prefix that a live
+        //    superfile holds, by brute force over every term;
+        //  - by range, a long prefix reads a small share of the slices' bytes.
+        // This test pins that reading a prefix's blocks never drops a term.
+        let (local, root, terms, _store) = fuzzy_index().await;
+        let every: HashSet<Uuid> = root.superfiles.iter().copied().collect();
+        let second: HashSet<Uuid> = [Uuid::from_u128(2)].into();
+        let second_terms: HashSet<&str> = terms.iter().step_by(3).map(String::as_str).collect();
+        let slice_bytes: u64 = root
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.slices)
+            .map(|slice| slice.len)
+            .sum();
+        for prefix in ["conn", "connection", "pay", "xyzzy", "c", ""] {
+            for (live, held) in [(&every, None), (&second, Some(&second_terms))] {
+                let expected: BTreeSet<Vec<u8>> = terms
+                    .iter()
+                    .filter(|t| held.is_none_or(|h| h.contains(t.as_str())))
+                    .filter(|t| t.starts_with(prefix))
+                    .map(|t| t.as_bytes().to_vec())
+                    .collect();
+                let watched = WatchedReads::wrap(Arc::clone(&local), false);
+                let ranged = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>);
+                let got = ranged
+                    .prefix_terms(fid("body"), prefix, live)
+                    .await
+                    .expect("ranged");
+                assert_eq!(got, expected, "by range: {prefix}");
+                if prefix == "connection" {
+                    let read = watched.total_bytes.load(Ordering::SeqCst);
+                    assert!(
+                        (read as f64) < slice_bytes as f64 * FUZZY_RANGED_MAX_SHARE,
+                        "read {read} of {slice_bytes} bytes"
+                    );
+                }
+                let whole = TermIndex::new(root.clone(), String::new(), Arc::clone(&local), None)
+                    .with_small_slice_bytes(u64::MAX)
+                    .with_promote(Promote::Never);
+                let got = whole
+                    .prefix_terms(fid("body"), prefix, live)
+                    .await
+                    .expect("whole");
+                assert_eq!(got, expected, "read whole: {prefix}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prefix_walked_again_reads_nothing_until_the_query_data_goes() {
+        // A two-layer index of checked slices read by range, walked for `conn` three times: twice
+        // in a row, then once after the index forgets its query data.
+        //  - the second walk reads nothing and finds the first's terms, and a lookup of a term
+        //    under the prefix and of one the index lacks reads nothing and equals a whole read's;
+        //  - the walks leave query data, which forgetting drops, and the third walk reads again.
+        // This test pins the prefix walks kept within a query and dropped after it.
+        let (local, root, _terms, _store) = fuzzy_index().await;
+        let every: HashSet<Uuid> = root.superfiles.iter().copied().collect();
+        let watched = WatchedReads::wrap(Arc::clone(&local), false);
+        let index = ranged_index(&root, Arc::clone(&watched) as Arc<dyn StorageProvider>);
+        let first = index
+            .prefix_terms(fid("body"), "conn", &every)
+            .await
+            .expect("first");
+        assert!(!first.is_empty(), "the fixture has terms under the prefix");
+        let read = watched.total_bytes.load(Ordering::SeqCst);
+        assert!(read > 0);
+        let again = index
+            .prefix_terms(fid("body"), "conn", &every)
+            .await
+            .expect("again");
+        assert_eq!(again, first);
+        assert_eq!(
+            watched.total_bytes.load(Ordering::SeqCst),
+            read,
+            "read nothing again"
+        );
+        // A lookup of terms under the prefix, one held and one not, is answered from the walks.
+        let held_term =
+            String::from_utf8(first.iter().next().expect("a term").clone()).expect("utf8");
+        let asked = [held_term.as_str(), "connzzzz"];
+        let looked = index.runs_many(fid("body"), &asked).await.expect("lookup");
+        assert_eq!(
+            watched.total_bytes.load(Ordering::SeqCst),
+            read,
+            "the lookup read nothing"
+        );
+        let whole = TermIndex::new(root.clone(), String::new(), Arc::clone(&local), None)
+            .with_small_slice_bytes(u64::MAX)
+            .with_promote(Promote::Never);
+        let expected = whole.runs_many(fid("body"), &asked).await.expect("whole");
+        assert_eq!(found(&looked), found(&expected));
+        assert!(!looked[0].is_empty() && looked[1].is_empty());
+        let held = |index: &TermIndex| index.tier_chunks.lock().expect("lock").query_data_bytes().2;
+        assert!(held(&index) > 0, "the walks are query data");
+        index.tier_chunks.lock().expect("lock").forget_query_data();
+        assert_eq!(held(&index), 0);
+        let third = index
+            .prefix_terms(fid("body"), "conn", &every)
+            .await
+            .expect("third");
+        assert_eq!(third, first);
+        assert!(
+            watched.total_bytes.load(Ordering::SeqCst) > read,
+            "read again"
+        );
     }
 
     #[tokio::test]
@@ -14963,6 +15788,54 @@ mod tests {
         assert_routes_every_commit(&root, &local, unfolded + 1).await;
     }
 
+    /// A [`ScoringSource`] whose every ask fails, counting the asks.
+    #[derive(Debug, Default)]
+    struct FailingScoring {
+        asks: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ScoringSource for FailingScoring {
+        async fn scoring_of(
+            &self,
+            _superfiles: &[(Uuid, i128)],
+        ) -> Result<HashMap<Uuid, BTreeMap<FieldId, ColumnScoring>>, TermIndexError> {
+            self.asks.fetch_add(1, Ordering::SeqCst);
+            Err(TermIndexError::Build("scoring unavailable".into()))
+        }
+    }
+
+    /// A fold whose scoring cannot be read does not fail the commit either:
+    /// the root is published unfolded, every layer in it, and routes as
+    /// before.
+    #[tokio::test]
+    async fn a_fold_whose_scoring_cannot_be_read_publishes_the_root_unfolded() {
+        let dir = TempDir::new().expect("tempdir");
+        let policy = BuildPolicy::default();
+        let (_store_dir, local, base) = store_with_base(&dir, &policy).await;
+        let mut root = base;
+        let unfolded = FOLD_FAN_OUT as u128;
+        for id in 2..=unfolded {
+            root = commit_delta(&dir, &local, root, id, false, &policy).await;
+        }
+        assert_eq!(root.layers.len(), FOLD_FAN_OUT, "nothing folded yet");
+        // The next commit makes a run, and the scoring of the superfiles it
+        // would merge is known only to a source that fails.
+        let source = Arc::new(FailingScoring::default());
+        let asking = BuildPolicy {
+            scoring_source: Some(Arc::clone(&source) as Arc<dyn ScoringSource>),
+            ..policy.clone()
+        };
+        let root = commit_delta(&dir, &local, root, unfolded + 1, false, &asking).await;
+        assert_eq!(source.asks.load(Ordering::SeqCst), 1, "the fold asked");
+        assert_eq!(
+            root.layers.len(),
+            FOLD_FAN_OUT + 1,
+            "the root is published with every layer unfolded"
+        );
+        assert_routes_every_commit(&root, &local, unfolded + 1).await;
+    }
+
     /// A retry that appends its reserved layer onto a winner's root folds
     /// the run beneath it like any delta: the reserved layer, moved to the
     /// winner's length, stays newest, the root is not padded, and every
@@ -15717,7 +16590,7 @@ mod tests {
             st.inner(),
             storage,
             "old-layout root",
-            |old| {
+            |old, _| {
                 let bytes = bytes.clone();
                 async move {
                     let reference = put_content_addressed(storage.as_ref(), "root", bytes).await?;
@@ -15772,7 +16645,16 @@ mod tests {
                 "gc cannot derive the live set either"
             );
 
-            maintenance_only_optimize(&st);
+            // A handle that loads parts on demand refuses to compact, so it
+            // runs the maintenance passes with the compact step off.
+            let maintenance = match eager_load_threshold {
+                0 => maintenance_only_options().with_steps(OptimizeSteps {
+                    compact: false,
+                    ..OptimizeSteps::default()
+                }),
+                _ => maintenance_only_options(),
+            };
+            st.optimize(&maintenance).expect("optimize");
             let reader = st.reader().expect("reader");
             assert!(reader.count("title", "alpha", BoolMode::Or).expect("count") > 0);
             assert!(
@@ -15849,24 +16731,219 @@ mod tests {
         assert!(!optimize_writes_term_index(&st, &faults));
     }
 
-    /// A slice the root names that is gone fails the read.
+    /// A slice the root names that is gone is read around: the index only
+    /// narrows which superfiles a read opens, so reads answer as a table
+    /// without one does, with the rows they had before the slice went. The
+    /// read that finds it gone fails; every read after it works, and
+    /// optimize rebuilds the index.
     #[test]
-    fn a_missing_slice_fails_the_read() {
+    fn a_missing_slice_is_read_around_until_optimize_rebuilds_it() {
         let (dir, storage, st, _) = optimized_fragmented_table();
         let rt = tokio::runtime::Runtime::new().expect("runtime");
         let (_, root) = live_and_covered(&st, &storage, &rt);
+        let reader = st.reader().expect("reader");
+        let count = reader.count("title", "alpha", BoolMode::Or).expect("count");
+        let rows = reader
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect("token match")
+            .len();
+        assert!(count > 0);
+        drop(reader);
         drop(st);
         for slice in root.layers.iter().flat_map(|s| s.slices.iter()) {
             fs::remove_file(dir.path().join(slice_uri(&slice.content_hash))).expect("remove slice");
         }
         let st = Supertable::open(fresh_options(&storage)).expect("open");
         let reader = st.reader().expect("reader");
-        let e = InfinoError::from(
+        let first = reader
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect_err("the read that finds a slice gone fails");
+        assert!(first.to_string().contains("not found"), "{first}");
+        assert_eq!(
             reader
                 .token_match("title", "alpha", BoolMode::Or)
-                .expect_err("the read fails"),
+                .expect("the next read works")
+                .len(),
+            rows
         );
-        assert!(matches!(e, InfinoError::Backend(_)), "{e}");
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            count
+        );
+        drop(reader);
+
+        maintenance_only_optimize(&st);
+        let reader = st.reader().expect("reader");
+        assert!(
+            st.block_on_query(reader.manifest().term_index())
+                .expect("the rebuilt index loads")
+                .is_some()
+        );
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            count
+        );
+    }
+
+    /// A commit after a read found a slice gone does not hand the slice on:
+    /// it restarts the index from its own superfiles, so the first read
+    /// through each later root works, with every row, and optimize rebuilds
+    /// the rest. Carrying the gone slice into each new root failed the first
+    /// read after every commit.
+    #[test]
+    fn commits_after_a_read_found_a_slice_gone_do_not_carry_it() {
+        let (dir, storage, st, _) = optimized_fragmented_table();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (_, root) = live_and_covered(&st, &storage, &rt);
+        let mut alpha = st
+            .reader()
+            .expect("reader")
+            .count("title", "alpha", BoolMode::Or)
+            .expect("count");
+        drop(st);
+        let gone: HashSet<String> = root
+            .layers
+            .iter()
+            .flat_map(|layer| layer.slices.iter())
+            .map(|slice| slice_uri(&slice.content_hash))
+            .collect();
+        for uri in &gone {
+            fs::remove_file(dir.path().join(uri)).expect("remove slice");
+        }
+        let st = Supertable::open(fresh_options(&storage)).expect("open");
+        st.reader()
+            .expect("reader")
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect_err("the read that finds a slice gone fails");
+
+        for layer in 0..LAYERS {
+            alpha += commit_layer(&st, LAYERS + layer);
+            let reader = st.reader().expect("reader");
+            reader
+                .token_match("title", "alpha", BoolMode::Or)
+                .expect("the first read through the commit's root works");
+            assert_eq!(
+                reader.count("title", "alpha", BoolMode::Or).expect("count"),
+                alpha
+            );
+            let (_, latest) = live_and_covered(&st, &storage, &rt);
+            assert!(
+                object_uris(&latest).all(|uri| !gone.contains(&uri)),
+                "commit {layer} handed on a gone slice"
+            );
+            assert!(!reader.manifest().term_index_complete());
+        }
+
+        maintenance_only_optimize(&st);
+        let reader = st.reader().expect("reader");
+        assert!(reader.manifest().term_index_complete());
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            alpha
+        );
+    }
+
+    /// A commit that writes no term-index layer, here one carrying list
+    /// metadata only, keeps what reads found gone: the root it carries is read
+    /// around from the first read after it, and the next append does not hand
+    /// the gone slice on. Each commit used to start its manifest with nothing
+    /// noted, so the first read after it failed again.
+    #[test]
+    fn a_commit_with_no_layer_keeps_what_reads_found_gone() {
+        let (dir, storage, st, _) = optimized_fragmented_table();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (_, root) = live_and_covered(&st, &storage, &rt);
+        let mut alpha = st
+            .reader()
+            .expect("reader")
+            .count("title", "alpha", BoolMode::Or)
+            .expect("count");
+        drop(st);
+        let gone: HashSet<String> = root
+            .layers
+            .iter()
+            .flat_map(|layer| layer.slices.iter())
+            .map(|slice| slice_uri(&slice.content_hash))
+            .collect();
+        for uri in &gone {
+            fs::remove_file(dir.path().join(uri)).expect("remove slice");
+        }
+        let st = Supertable::open(fresh_options(&storage)).expect("open");
+        st.reader()
+            .expect("reader")
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect_err("the read that finds a slice gone fails");
+
+        let before = st.inner().manifest.load().manifest_id;
+        persist_list_metadata(st.inner(), CommitListMetadata::default()).expect("metadata commit");
+        let reader = st.reader().expect("reader");
+        assert!(reader.manifest().manifest_id > before, "the commit landed");
+        reader
+            .token_match("title", "alpha", BoolMode::Or)
+            .expect("the first read after the commit works");
+        assert_eq!(
+            reader.count("title", "alpha", BoolMode::Or).expect("count"),
+            alpha
+        );
+
+        alpha += commit_layer(&st, LAYERS);
+        let (_, latest) = live_and_covered(&st, &storage, &rt);
+        assert!(
+            object_uris(&latest).all(|uri| !gone.contains(&uri)),
+            "the append handed on a gone slice"
+        );
+        assert_eq!(
+            st.reader()
+                .expect("reader")
+                .count("title", "alpha", BoolMode::Or)
+                .expect("count"),
+            alpha
+        );
+    }
+
+    /// A read through storage under a prefix (a companion table's) notes a
+    /// gone object as the root names it, not as the prefixed key storage
+    /// reports, so a root that still names it is found out.
+    #[test]
+    fn a_gone_slice_read_under_a_prefix_is_noted_as_the_root_names_it() {
+        let (dir, storage, st, _) = optimized_fragmented_table();
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (_, root) = live_and_covered(&st, &storage, &rt);
+        drop(st);
+        let gone: HashSet<String> = root
+            .layers
+            .iter()
+            .flat_map(|layer| layer.slices.iter())
+            .map(|slice| slice_uri(&slice.content_hash))
+            .collect();
+        for uri in &gone {
+            fs::remove_file(dir.path().join(uri)).expect("remove slice");
+        }
+        // The same objects, reached through the parent directory with the
+        // table's directory as the prefix.
+        let parent = dir.path().parent().expect("parent");
+        let name = dir
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("dir name");
+        let prefixed: Arc<dyn StorageProvider> = Arc::new(PrefixedStorageProvider::new(
+            Arc::new(LocalFsStorageProvider::new(parent).expect("provider")),
+            name,
+        ));
+        let noted = GoneObjects::default();
+        let index = TermIndex::new(root.clone(), String::new(), Arc::clone(&prefixed), None)
+            .noting_gone_in(noted.clone());
+        rt.block_on(index.postings(title_id(), "alpha"))
+            .expect_err("a slice is gone");
+
+        let found = rt
+            .block_on(noted.still_gone(prefixed.as_ref(), &root))
+            .expect("storage answers");
+        assert!(
+            found.is_some_and(|uri| gone.contains(&uri)),
+            "the gone slice is noted by the name the root gives it"
+        );
     }
 
     /// A commit on a table whose root is in an old layout succeeds: the

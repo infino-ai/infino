@@ -22,7 +22,7 @@ use arrow_schema::{ArrowError, DataType, SchemaRef};
 use super::{
     FieldId, PhysicalColumn, PhysicalKind, PhysicalSchema, TableSchema, cast::cast_column,
 };
-use crate::utils::nulls::SharedNulls;
+use crate::utils::{names::positions_by_name, nulls::SharedNulls};
 
 /// Where a table column is in one file.
 #[derive(Debug, Clone, PartialEq)]
@@ -144,7 +144,9 @@ impl FileSchemaMap {
     }
 
     /// Where the table column named `name` is in the file; `None` for a
-    /// name the table does not have.
+    /// name the table does not have. Scans the columns: for the stored
+    /// columns of many names, [`Self::stored_columns`] matches them all in
+    /// one pass.
     pub fn resolve(&self, name: &str) -> Option<&Resolution> {
         self.columns.iter().find(|r| r.name == name)
     }
@@ -173,13 +175,29 @@ impl FileSchemaMap {
     /// in `names`: what to project out of the file. A column the file does
     /// not store contributes no name.
     pub fn stored_names<'a>(&'a self, names: &[&str]) -> Vec<&'a str> {
-        names
-            .iter()
-            .filter_map(|name| self.resolve(name))
-            .filter_map(|r| r.physical.as_ref())
-            .filter(|p| p.kind == PhysicalKind::Stored)
+        self.stored_columns(names)
+            .into_iter()
+            .flatten()
             .map(|p| p.name.as_str())
             .collect()
+    }
+
+    /// Per table column of `names`, the file column that stores it, `None` where the file
+    /// stores none (or `names` names no table column). The names are matched in one pass.
+    pub(crate) fn stored_columns<'a>(&'a self, names: &[&str]) -> Vec<Option<&'a PhysicalColumn>> {
+        positions_by_name(
+            names.iter().copied(),
+            self.columns.iter().map(|r| r.name.as_str()),
+        )
+        .iter()
+        .map(|at| self.stored_at(at))
+        .collect()
+    }
+
+    /// The file column that stores the table column at `at` of `self.columns`, if stored.
+    fn stored_at(&self, at: Option<usize>) -> Option<&PhysicalColumn> {
+        at.and_then(|i| self.columns[i].physical.as_ref())
+            .filter(|p| p.kind == PhysicalKind::Stored)
     }
 
     /// `batch`, read from the file with columns under their file names,
@@ -190,30 +208,51 @@ impl FileSchemaMap {
     /// costs one null array per type, not one per column.
     pub fn adapt(&self, batch: &RecordBatch, out: &SchemaRef) -> Result<RecordBatch, ArrowError> {
         let mut nulls = SharedNulls::new(batch.num_rows());
+        // Both lookups by name are done once for all of `out`'s columns: one at a time, each
+        // would scan every column.
+        let resolutions = positions_by_name(
+            out.fields().iter().map(|f| f.name().as_str()),
+            self.columns.iter().map(|r| r.name.as_str()),
+        );
+        let stored: Vec<Option<&PhysicalColumn>> =
+            resolutions.iter().map(|at| self.stored_at(at)).collect();
+        // Only the stored columns are looked for in the batch, in `out`'s order, so each
+        // stored column takes the next of these.
+        let stored_names: Vec<&str> = stored.iter().flatten().map(|p| p.name.as_str()).collect();
+        let in_batch = positions_by_name(
+            stored_names.iter().copied(),
+            batch
+                .schema_ref()
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str()),
+        );
+        let mut in_batch = in_batch.iter();
         let columns = out
             .fields()
             .iter()
-            .map(|field| -> Result<ArrayRef, ArrowError> {
-                let resolution = self.resolve(field.name()).ok_or_else(|| {
-                    ArrowError::SchemaError(format!(
+            .zip(resolutions.iter().zip(&stored))
+            .map(|(field, (at, physical))| -> Result<ArrayRef, ArrowError> {
+                if at.is_none() {
+                    return Err(ArrowError::SchemaError(format!(
                         "column `{}` is not a table column",
                         field.name()
-                    ))
-                })?;
-                let Some(physical) = resolution
-                    .physical
-                    .as_ref()
-                    .filter(|p| p.kind == PhysicalKind::Stored)
-                else {
+                    )));
+                }
+                let Some(physical) = physical else {
                     return Ok(nulls.of(field.data_type()));
                 };
-                let array = batch.column_by_name(&physical.name).ok_or_else(|| {
-                    ArrowError::SchemaError(format!(
-                        "file column `{}` was not read for table column `{}`",
-                        physical.name,
-                        field.name()
-                    ))
-                })?;
+                let array = in_batch
+                    .next()
+                    .flatten()
+                    .map(|i| batch.column(i))
+                    .ok_or_else(|| {
+                        ArrowError::SchemaError(format!(
+                            "file column `{}` was not read for table column `{}`",
+                            physical.name,
+                            field.name()
+                        ))
+                    })?;
                 if array.data_type() == field.data_type() {
                     Ok(Arc::clone(array))
                 } else {
@@ -367,6 +406,78 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .expect("i64");
         assert_eq!(score.values(), &[7, 9]);
+
+        // A name that is no table column, and a stored column the read left out, are errors
+        // naming the column, whichever of `out`'s columns they are.
+        let stranger: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("score", DataType::Int64, true),
+            Field::new("bonus", DataType::Int64, true),
+        ]));
+        let err = map.adapt(&read, &stranger).expect_err("not a table column");
+        assert!(
+            err.to_string().contains("`bonus` is not a table column"),
+            "{err}"
+        );
+        let unread = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "other",
+                DataType::Int64,
+                true,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![7, 9]))],
+        )
+        .expect("batch");
+        let err = map
+            .adapt(&unread, &out)
+            .expect_err("stored column not read");
+        assert!(
+            err.to_string()
+                .contains("file column `points` was not read for table column `score`"),
+            "{err}"
+        );
+    }
+
+    /// Each stored column takes its own file column's array, wherever the read put it: a read
+    /// in another order than `out`'s, around a column the file predates, under an old name.
+    #[test]
+    fn each_stored_column_takes_its_own_array_whatever_order_the_read_holds() {
+        let t = TableSchema::from_user_schema(&Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("c", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let id = |name: &str| t.id_of(name).expect("table column");
+        let file = physical(vec![
+            column(
+                "_id",
+                Some(FieldId::ID_COLUMN),
+                TableSchema::id_field("_id").data_type().clone(),
+            ),
+            column("old_b", Some(id("b")), DataType::Int64),
+            column("a", Some(id("a")), DataType::Int64),
+        ]);
+        let map = FileSchemaMap::new(&t, "_id", &file);
+        let arrays: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![20, 21])),
+            Arc::new(Int64Array::from(vec![10, 11])),
+        ];
+        let read = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("old_b", DataType::Int64, true),
+                Field::new("a", DataType::Int64, true),
+            ])),
+            arrays.clone(),
+        )
+        .expect("batch");
+        let out: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("c", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ]));
+        let adapted = map.adapt(&read, &out).expect("adapt");
+        assert!(Arc::ptr_eq(adapted.column(0), &arrays[1]), "a");
+        assert_eq!(adapted.column(1).null_count(), 2, "c predates the file");
+        assert!(Arc::ptr_eq(adapted.column(2), &arrays[0]), "b");
     }
 
     #[test]
