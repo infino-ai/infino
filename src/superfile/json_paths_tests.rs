@@ -30,6 +30,7 @@ use datafusion::{
     logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF},
     prelude::SessionContext,
 };
+use futures::executor::block_on;
 use jiter::{Jiter, Peek};
 use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, basic::Compression};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -42,6 +43,7 @@ use crate::{
         format::{footer::read_kv_metadata, kv},
         fts::json_path::MAX_DEPTH,
         json_values::{field_text, field_texts, read_bool, read_float, read_int, read_str},
+        reader::FieldWords,
     },
     supertable::query::json_functions::register_json_functions,
 };
@@ -819,6 +821,73 @@ fn a_superfile_carries_the_region_beside_its_body() {
         *by_kind.entry(entry.typed.expect("typed").0).or_default() += 1;
     }
     assert_eq!(by_kind.values().sum::<usize>(), built.typed.len());
+}
+
+/// A superfile's count of a field's words comes from its path dictionary;
+/// one whose dictionary is of another version reports it, which a field
+/// search refuses, and one with no dictionary says so.
+#[test]
+fn a_superfile_reports_its_field_words_or_why_it_has_none() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("_id", DataType::Decimal128(38, 0), false),
+        Field::new("doc", DataType::LargeUtf8, true),
+    ]));
+    let docs = [
+        Some(r#"{"a":"one two","b":1}"#),
+        Some(r#"{"a":"three"}"#),
+        Some(r#"{"b":2}"#),
+    ];
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(
+                Decimal128Array::from_iter_values(0..docs.len() as i128)
+                    .with_precision_and_scale(38, 0)
+                    .expect("decimal"),
+            ),
+            Arc::new(LargeStringArray::from(docs.to_vec())),
+        ],
+    )
+    .expect("batch");
+    let finish = |typed: bool| {
+        let mut opts = BuilderOptions::new(
+            Arc::clone(&schema),
+            "_id",
+            vec![FtsConfig::new("doc")],
+            vec![],
+        );
+        if typed {
+            opts = opts.with_json_paths(vec![("doc".into(), 64)]);
+        }
+        let field_id = opts.field_id_of_column("doc").expect("field id").0;
+        let mut builder = SuperfileBuilder::new(opts).expect("builder");
+        builder.add_batch(&batch, &[]).expect("rows");
+        (field_id, builder.finish().expect("finish"))
+    };
+    let words = |bytes: Vec<u8>, field_id: u32, path: &str| {
+        let reader = SuperfileReader::open(Bytes::from(bytes)).expect("open");
+        block_on(reader.json_field_words(field_id, path)).expect("words")
+    };
+
+    let (field_id, typed) = finish(true);
+    assert_eq!(
+        words(typed.clone(), field_id, ".a"),
+        FieldWords::Counted(TextCounts { rows: 2, words: 3 })
+    );
+    assert_eq!(
+        words(typed.clone(), field_id, ".nowhere"),
+        FieldWords::Counted(TextCounts::default())
+    );
+
+    let mut older = typed;
+    let kv_map = read_kv_metadata(&older).expect("kv");
+    let offset: usize = kv_map[kv::PATHS_OFFSET].parse().expect("offset");
+    assert_eq!(PathsDirectory::version_of(&older[offset..]), Some(VERSION));
+    older[offset + MAGIC.len()..offset + MAGIC.len() + 4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(words(older, field_id, ".a"), FieldWords::OtherVersion(1));
+
+    let (field_id, plain) = finish(false);
+    assert_eq!(words(plain, field_id, ".a"), FieldWords::NoDictionary);
 }
 
 #[test]

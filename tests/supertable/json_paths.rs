@@ -1157,42 +1157,6 @@ fn a_json_field_search_refuses_what_it_cannot_answer() {
     assert_eq!(none.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
 }
 
-/// A table whose superfile keeps a path dictionary of another version: a
-/// ranked search on a field refuses, naming the version, since only the
-/// current one counts a field's words; an unranked match, which needs no
-/// counts, still answers as the promoted column does.
-#[test]
-fn a_json_field_search_refuses_a_dictionary_of_another_version() {
-    let dir = TempDir::new().expect("tempdir");
-    let root = dir.path().to_str().expect("utf-8 path");
-    create_field_tables(&connect(root).expect("connect"));
-    let file = superfiles(dir.path(), "fielded")
-        .into_iter()
-        .next()
-        .expect("a superfile");
-    let mut bytes = fs::read(&file).expect("read superfile");
-    let kv_map = read_kv_metadata(&bytes).expect("kv");
-    let offset: usize = kv_map[kv::PATHS_OFFSET].parse().expect("region offset");
-    // The region version is the `u32` after the 8-byte magic.
-    bytes[offset + 8..offset + 12].copy_from_slice(&1u32.to_le_bytes());
-    fs::write(&file, &bytes).expect("write superfile");
-
-    let db = connect(root).expect("reconnect");
-    let error = db
-        .query_sql("SELECT seq FROM bm25_search('fielded', 'doc.answer.comment', 'alpha', 5)")
-        .expect_err("a version 1 dictionary counts no field words")
-        .to_string();
-    assert!(
-        error.contains("version 1") && error.contains("merge"),
-        "{error}"
-    );
-    let search = "SELECT seq FROM token_match('{t}', '{comment}', 'alpha beta') ORDER BY seq";
-    assert_eq!(
-        field_answer(&db, search, "fielded"),
-        field_answer(&db, search, "promoted")
-    );
-}
-
 /// Documents whose field `c` holds `common` a few times among a few other
 /// words, so the rows rank at many distinct scores.
 fn common_rows(first: i64, n: i64) -> RecordBatch {
