@@ -551,19 +551,26 @@ pub(crate) fn string_head(value: &str) -> &str {
     &value[..end]
 }
 
-/// Whether `value` is the head of no longer string, so a string term with
-/// its head holds exactly the strings equal to it. A longer string's head
-/// ends on the last character boundary at or before [`STRING_HEAD_BYTES`],
-/// at most three bytes short of it.
-pub(crate) fn string_is_its_head(value: &str) -> bool {
-    value.len() + QUOTED_CHAR_BYTES - 1 <= STRING_HEAD_BYTES
+test_visible! {
+    /// Whether `value` is the head of no longer string, so a string term with
+    /// its head holds exactly the strings equal to it. A longer string's head
+    /// ends on the last character boundary at or before [`STRING_HEAD_BYTES`],
+    /// at most three bytes short of it.
+    fn string_is_its_head(value: &str) -> bool {
+        value.len() + QUOTED_CHAR_BYTES - 1 <= STRING_HEAD_BYTES
+    }
 }
 
-/// The term of the string `value` at `path`.
-pub(crate) fn string_term(path: &str, value: &str) -> String {
-    let mut term = term_head(path, KIND_STRING);
-    term.push_str(string_head(value));
-    term
+test_visible! {
+    /// The term of the string `value` at `path`. With an empty `value` it is
+    /// the prefix every string term of the path starts with, which a walk of
+    /// a superfile's dictionary lists the path's strings by: each term past
+    /// it is one string's head.
+    fn string_term(path: &str, value: &str) -> String {
+        let mut term = term_head(path, KIND_STRING);
+        term.push_str(string_head(value));
+        term
+    }
 }
 
 /// How the strings at a path that start with a prefix are found in the

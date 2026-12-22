@@ -26,6 +26,7 @@ use infino::{
     superfile::{
         SuperfileReader,
         format::{footer::read_kv_metadata, kv},
+        fts::json_path::{string_is_its_head, string_term},
     },
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -1130,4 +1131,67 @@ fn a_superfile_lists_what_its_path_dictionary_records_of_each_path() {
         .expect("the title every document holds");
     assert_eq!((title.0, title.2), (documents, documents));
     assert!(summed.contains_key(".answer.comment"));
+}
+
+/// A walk of a superfile's dictionary from a path's string-term prefix lists
+/// the strings the path holds, each by its head, and each term's document
+/// frequency is the rows holding that string there: summed over the table's
+/// superfiles, every title and its rows, as the promoted table counts them.
+#[test]
+fn a_paths_strings_and_their_rows_are_read_from_its_string_terms() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    create_field_tables(&db);
+    let prefix = string_term(".title", "");
+    let mut walked: BTreeMap<String, u64> = BTreeMap::new();
+    for file in superfiles(dir.path(), "fielded") {
+        let reader = SuperfileReader::open(Bytes::from(fs::read(&file).expect("read superfile")))
+            .expect("open superfile");
+        let fts = reader.fts().expect("an FTS index");
+        let heads: Vec<String> = fts
+            .iter_terms_with_prefix("doc", prefix.as_bytes())
+            .expect("walk")
+            .into_iter()
+            .map(|term| {
+                String::from_utf8(term[prefix.len()..].to_vec()).expect("a string's head is UTF-8")
+            })
+            .collect();
+        assert!(!heads.is_empty(), "every superfile holds titles");
+        assert!(heads.iter().all(|head| string_is_its_head(head)));
+        let terms: Vec<String> = heads
+            .iter()
+            .map(|head| string_term(".title", head))
+            .collect();
+        let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+        let (rows, _) = block_on(fts.term_dfs("doc", &terms)).expect("document frequencies");
+        for (head, rows) in heads.into_iter().zip(rows) {
+            *walked.entry(head).or_default() += rows;
+        }
+    }
+    let batches = db
+        .query_sql(
+            "SELECT title, CAST(COUNT(*) AS BIGINT) AS n FROM promoted \
+             WHERE title IS NOT NULL GROUP BY title",
+        )
+        .expect("titles");
+    let mut counted: BTreeMap<String, u64> = BTreeMap::new();
+    for batch in &batches {
+        let titles = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .expect("title text");
+        let rows = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("a count");
+        for row in 0..batch.num_rows() {
+            counted.insert(
+                titles.value(row).to_string(),
+                u64::try_from(rows.value(row)).expect("a count is not negative"),
+            );
+        }
+    }
+    assert_eq!(walked, counted);
 }
