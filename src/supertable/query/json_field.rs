@@ -870,7 +870,10 @@ impl SupertableReader {
             total.rows += counted.rows;
             total.words += counted.words;
         }
-        if total.rows == 0 {
+        // No row has words at the field, unless a superfile keeps no
+        // dictionary to say so: that one is read, and refused below if it
+        // holds the field's words.
+        if total.rows == 0 && counts.iter().all(Option::is_some) {
             return Ok((Vec::new(), 0));
         }
         // The average length a text column of these rows would score at.
