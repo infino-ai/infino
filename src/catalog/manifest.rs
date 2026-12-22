@@ -25,13 +25,11 @@ use arrow_schema::Schema;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+pub(crate) use crate::storage::CATALOG_PATH;
 use crate::{
     InfinoError,
     storage::{StorageError, StorageProvider},
 };
-
-/// Object key (relative to the catalog root storage) holding the catalog.
-pub(crate) const CATALOG_PATH: &str = "_catalog/current";
 
 /// Bound on OCC retries before a contended commit gives up.
 const MAX_CATALOG_RETRIES: u32 = 16;
