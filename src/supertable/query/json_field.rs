@@ -43,10 +43,7 @@
 //! Not taken: fuzzy terms (`word~N`) and phrases with a slop, which are
 //! refused.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
 use arrow_schema::DataType;
@@ -705,9 +702,9 @@ impl SupertableReader {
                         })?;
                         let column = Arc::clone(batch.column(0));
                         let field = Arc::clone(&field);
-                        let query = Arc::clone(&query);
+                        let pooled_query = Arc::clone(&query);
                         let fields = run_on_pool(Some(pool), "JSON field read", move || {
-                            read_fields(&column, &field, &query)
+                            read_fields(&column, &field, &pooled_query)
                         })
                         .await
                         .map_err(QueryError::internal)??;
