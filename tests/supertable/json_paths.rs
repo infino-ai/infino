@@ -1061,6 +1061,40 @@ fn a_json_field_searches_as_a_column_of_its_text() {
     assert_fields_answer_as_columns(&db, "after a merge");
 }
 
+/// `json_field_text` reads each field as the promoted column holds it: a
+/// string unescaped, a number as written, a list of strings one to a line,
+/// and null where the field is null or missing, row for row.
+#[test]
+fn json_field_text_reads_a_field_as_its_promoted_column() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    create_field_tables(&db);
+    let rows = |sql: &str| {
+        let batches = db.query_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        pretty_format_batches(&batches).expect("format").to_string()
+    };
+    for (read, column) in [
+        ("json_field_text(doc, 'answer', 'comment')", "comment"),
+        ("json_field_text(doc, 'title')", "title"),
+    ] {
+        let fielded = rows(&format!(
+            "SELECT seq, {read} AS v FROM fielded ORDER BY seq"
+        ));
+        assert_eq!(
+            fielded,
+            rows(&format!(
+                "SELECT seq, {column} AS v FROM promoted ORDER BY seq"
+            )),
+            "{read}"
+        );
+    }
+    assert_eq!(
+        rows("SELECT count(json_field_text(doc, 'answer')) AS c FROM fielded"),
+        rows("SELECT 0 AS c"),
+        "an object is no field's text"
+    );
+}
+
 #[test]
 fn a_json_field_search_refuses_what_it_cannot_answer() {
     let dir = TempDir::new().expect("tempdir");
