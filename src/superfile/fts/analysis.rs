@@ -233,9 +233,11 @@ const PATTERN_REVISION: u32 = 1;
 /// the same reason as [`KEYWORD_REVISION`].
 const SPLIT_BY_NON_ALPHA_REVISION: u32 = 1;
 
-/// The `json_path` tokenizer's analysis revision. Starts at 1 for the same
-/// reason as [`KEYWORD_REVISION`].
-const JSON_PATH_REVISION: u32 = 1;
+/// The `json_path` tokenizer's analysis revision. Started at 1 for the same
+/// reason as [`KEYWORD_REVISION`]. At 2: a node below an array is also
+/// written under its positioned path
+/// ([`POSITIONS_REVISION`](super::json_path::POSITIONS_REVISION)).
+const JSON_PATH_REVISION: u32 = 2;
 
 /// The base tokenizer a column's analysis starts from. A column names it
 /// with [`FtsField::analyzer`](crate::FtsField::analyzer); see there for
@@ -592,7 +594,7 @@ pub(crate) fn chain_tokenizer(
         Analyzer::Keyword => return Arc::new(KeywordTokenizer),
         Analyzer::Pattern => return Arc::new(PatternTokenizer),
         Analyzer::SplitByNonAlpha => return Arc::new(SplitByNonAlphaTokenizer),
-        Analyzer::JsonPath => return Arc::new(JsonPathTokenizer),
+        Analyzer::JsonPath => return Arc::new(JsonPathTokenizer::default()),
         Analyzer::Standard => {}
     }
     if stopwords == Stopwords::None && stemmer == Stemmer::None {

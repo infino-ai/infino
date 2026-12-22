@@ -103,8 +103,9 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use futures::{
-    FutureExt,
+    FutureExt, StreamExt,
     future::{BoxFuture, join, join_all, try_join_all},
+    stream,
 };
 use object_store::ObjectStore as OsObjectStore;
 use parquet::{
@@ -142,7 +143,9 @@ use crate::{
         fts::{
             fuzzy_term::FuzzyTerm,
             fuzzy_word::FuzzyWord,
-            json_path::UNINDEXED_TERM,
+            json_path::{
+                POSITIONS_REVISION, PathStep, UNINDEXED_TERM, any_element_term, encode_path,
+            },
             reader::{
                 BoolMode, ContainsRows, MatchWork, POOL_MIN_POSTING_MASS, QueryDict, TermPattern,
             },
@@ -150,6 +153,7 @@ use crate::{
             word_pattern::WordPattern,
         },
         id_space::Admitted,
+        json_paths_scan::PathStats,
         range::KeyKind,
         reader::ScanShape,
     },
@@ -191,7 +195,7 @@ use crate::{
                 memos_from_plan_locations, memos_from_plan_locations_except, plan_locations_for,
             },
             group_counts::GroupCounts,
-            json_index::json_prune_leaves,
+            json_index::{json_prune_leaves, reads_path_value},
             nan_bounds::{float_columns, without_nan_blind_bounds},
             prune::{PruneLeaf, select_superfiles_with},
             range_counts::{RangeBucket, RangeCounts},
@@ -204,6 +208,7 @@ use crate::{
                 OpenTierCounts, superfile_reader_in_memory, superfile_reader_tiered,
             },
             text_match::{FuzzyExpansions, text_match_call, text_match_terms},
+            typed_path_agg::{TYPED_FUNCTIONS, TYPED_STATS_OPENS, TypedCall},
             value_count_carry::ValueCountCarry,
         },
         reader_cache::{
@@ -457,7 +462,7 @@ fn scan_footer_of(
             .column(column)
             .and_then(|stats| stats.min_max_values())
     };
-    Ok(if !statistics {
+    let footer = if !statistics {
         parquet_meta
     } else if entry.scalar_stats.is_unavailable() {
         // Derived here, not kept on the reader: a group that could not be
@@ -516,7 +521,10 @@ fn scan_footer_of(
             // A group read while deriving that failed: the same.
             || !entry.scalar_stats.is_unavailable(),
         )?
-    })
+    };
+    // The typed JSON paths' columns, which the scan reads in place of the
+    // JSON functions where the file answers them from one.
+    Ok(reader.with_typed_paths(footer))
 }
 
 /// The column statistics one scan's footer derives copy out of the groups they decode, for the
@@ -723,12 +731,13 @@ fn charge_footer(
 /// that byte range rather than whole. DataFusion sizes a scan and splits it
 /// into byte ranges across partitions by its files' ranges, and a split
 /// that holds only index bytes opens the file and reads no row. A superfile
-/// carrying a range index or a full-text index is handed as its row groups
-/// alone, so the index bytes it adds are not counted: a full-text index can
+/// carrying a range index, a full-text index or typed JSON paths is handed
+/// as its row groups alone, so the index bytes it adds are not counted: a
+/// full-text index can
 /// outweigh the rows, and counted, it leaves most of a scan's partitions
 /// idle. `None` for every other superfile, handed whole.
 fn rows_end(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> Option<u64> {
-    if !reader.has_range_index() && reader.fts().is_none() {
+    if !reader.has_range_index() && reader.fts().is_none() && !reader.has_typed_paths() {
         return None;
     }
     let end = parquet_meta
@@ -1009,6 +1018,11 @@ pub(crate) struct SupertableProvider {
     /// whether the equality is read from the postings (see
     /// [`Self::exact_filter`]). An entry, once in, never changes.
     value_frequencies: Arc<DashMap<(String, String), ValueFrequency>>,
+    /// What a JSON function reads at a typed path over each superfile, from
+    /// the typed column's statistics, by superfile and call: read before a
+    /// statement is optimized, for the aggregates that answer from them (see
+    /// [`typed_path_agg`]). `None` where the superfile does not answer it.
+    typed_path_stats: Arc<DashMap<(Uuid, TypedCall), Option<PathStats>>>,
     /// Whether every file of the snapshot holds the flag index: asked once, the
     /// first time a filter names a flag, as it walks every file.
     flags_indexed: Arc<OnceLock<bool>>,
@@ -1157,6 +1171,7 @@ impl SupertableProvider {
             scan_footers: Arc::new(DashMap::new()),
             scalar_value_counts: Arc::new(DashMap::new()),
             value_frequencies: Arc::default(),
+            typed_path_stats: Arc::default(),
             flags_indexed: Arc::default(),
             dictionary_walks: Arc::default(),
             fuzzy_expansions: Arc::default(),
@@ -1499,6 +1514,7 @@ impl SupertableProvider {
             scan_footers: Arc::clone(&self.scan_footers),
             scalar_value_counts: Arc::clone(&self.scalar_value_counts),
             value_frequencies: Arc::clone(&self.value_frequencies),
+            typed_path_stats: Arc::clone(&self.typed_path_stats),
             flags_indexed: Arc::clone(&self.flags_indexed),
             dictionary_walks: Arc::clone(&self.dictionary_walks),
             fuzzy_expansions: Arc::clone(&self.fuzzy_expansions),
@@ -1721,6 +1737,110 @@ impl SupertableProvider {
             &|col| manifest.try_fts_tokenizer_for(col),
             &|col| manifest.field_id(col),
         )
+    }
+
+    /// `expr` as a call of `json_get_int`, `json_get_float` or `json_get_bool`
+    /// on a column whose paths this table types, at a path of literal keys;
+    /// `None` for any other expression.
+    pub(crate) fn typed_call(&self, expr: &Expr) -> Option<TypedCall> {
+        let Expr::ScalarFunction(call) = expr else {
+            return None;
+        };
+        let function = TYPED_FUNCTIONS
+            .iter()
+            .position(|name| *name == call.func.name())?;
+        let (Expr::Column(column), keys) = call.args.split_first()? else {
+            return None;
+        };
+        let schema = self.manifest.table_schema();
+        if keys.is_empty()
+            || !schema
+                .json_paths_columns()
+                .iter()
+                .any(|(name, _)| *name == column.name)
+        {
+            return None;
+        }
+        let steps = keys
+            .iter()
+            .map(|key| match key {
+                Expr::Literal(
+                    ScalarValue::Utf8(Some(k))
+                    | ScalarValue::LargeUtf8(Some(k))
+                    | ScalarValue::Utf8View(Some(k)),
+                    _,
+                ) => Some(PathStep::Key(k)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(TypedCall {
+            field_id: self.manifest.field_id(&column.name)?.0,
+            path: encode_path(&steps),
+            function,
+        })
+    }
+
+    /// Read what each of `calls` reads in each superfile of the snapshot from
+    /// its typed column's statistics, once per superfile and call, for
+    /// [`Self::typed_path_stats`]. Each superfile's typed footer is read
+    /// once by its reader, which the scan opens anyway; no page is read.
+    pub(crate) async fn read_typed_path_stats(&self, calls: &[TypedCall]) {
+        let Some(superfiles) = self.manifest.complete_flat_superfiles() else {
+            return;
+        };
+        let wanted: Vec<(&Arc<SuperfileEntry>, Vec<&TypedCall>)> = superfiles
+            .iter()
+            .filter_map(|entry| {
+                let calls: Vec<&TypedCall> = calls
+                    .iter()
+                    .filter(|call| {
+                        !self
+                            .typed_path_stats
+                            .contains_key(&(entry.superfile_id, (*call).clone()))
+                    })
+                    .collect();
+                (!calls.is_empty()).then_some((entry, calls))
+            })
+            .collect();
+        stream::iter(wanted)
+            .for_each_concurrent(TYPED_STATS_OPENS, |(entry, calls)| async move {
+                // A superfile that fails to open is asked again next time.
+                let Ok(reader) = self.scan_reader(entry).await else {
+                    return;
+                };
+                for call in calls {
+                    let stats = match reader.has_typed_paths() {
+                        true => {
+                            reader
+                                .typed_path_stats(call.field_id, &call.path, call.function)
+                                .await
+                        }
+                        false => None,
+                    };
+                    self.typed_path_stats
+                        .insert((entry.superfile_id, call.clone()), stats);
+                }
+            })
+            .await;
+    }
+
+    /// What `call` reads over every row of `superfile`, from its typed
+    /// column's statistics, when [`Self::read_typed_path_stats`] read them and
+    /// they answer it.
+    pub(crate) fn typed_path_stats(&self, superfile: Uuid, call: &TypedCall) -> Option<PathStats> {
+        self.typed_path_stats
+            .get(&(superfile, call.clone()))
+            .and_then(|stats| stats.value().clone())
+    }
+
+    /// Whether `expr` reads a value at a literal path of a column this table
+    /// indexes with `json_path`, so the path's presence bounds the rows
+    /// where it is not NULL.
+    pub(crate) fn reads_indexed_json_value(&self, expr: &Expr) -> bool {
+        let manifest = &self.manifest;
+        reads_path_value(expr, &self.fts_cols_set(), &|col| {
+            manifest.try_fts_tokenizer_for(col)
+        })
     }
 
     /// The set of FTS-indexed column names — used by the candidate
@@ -2701,6 +2821,36 @@ impl SupertableProvider {
             let whole = kind == LeafKind::Term;
             // The file's label for the column, its old name after a rename.
             let file_column = reader.fts_label(self.manifest.field_id(column), column);
+            // A file analyzed before the index wrote positioned paths holds
+            // no positioned term: each is read as its `[]` term there, whose
+            // rows hold the positioned term's and are all checked against
+            // their text.
+            let any_element: Vec<Option<String>> = match file_column {
+                Some(file_column)
+                    if matches!(
+                        kind,
+                        LeafKind::JsonPath | LeafKind::JsonValue | LeafKind::JsonPrefix
+                    ) && reader.fts().is_none_or(|fts| {
+                        fts.analysis_revision(file_column) < POSITIONS_REVISION
+                    }) =>
+                {
+                    needles
+                        .iter()
+                        .map(|needle| any_element_term(needle))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            let lookups: Vec<&str> = needles
+                .iter()
+                .enumerate()
+                .map(|(at, needle)| {
+                    any_element
+                        .get(at)
+                        .and_then(Option::as_deref)
+                        .unwrap_or(needle)
+                })
+                .collect();
             let read = match file_column {
                 // A file written without the flag index (before it existed,
                 // or by an engine that drops it) holds its flags only in
@@ -2730,7 +2880,7 @@ impl SupertableProvider {
                 }
                 Some(file_column) if matches!(kind, LeafKind::JsonPath | LeafKind::JsonValue) => {
                     let terms: Vec<Vec<&str>> =
-                        needles.iter().map(|needle| vec![*needle]).collect();
+                        lookups.iter().map(|lookup| vec![*lookup]).collect();
                     self.json_rows(reader, file_column, column, &terms, memos, &dict, space)
                         .await
                 }
@@ -2738,9 +2888,9 @@ impl SupertableProvider {
                     // Each prefix's strings, from the dictionary; past
                     // [`JSON_PREFIX_MAX_TERMS`] of them, every live row is
                     // checked against its text instead.
-                    let patterns: Vec<TermPattern<'_>> = needles
+                    let patterns: Vec<TermPattern<'_>> = lookups
                         .iter()
-                        .map(|needle| TermPattern::Prefix(needle))
+                        .map(|lookup| TermPattern::Prefix(lookup))
                         .collect();
                     let expanded = reader
                         .expand_terms(
@@ -2848,7 +2998,7 @@ impl SupertableProvider {
                         .await
                 }
             };
-            let (rows, column_work) = match read {
+            let (mut rows, column_work) = match read {
                 Ok(read) => read,
                 // A column this superfile holds no postings of
                 // the column's analyzer for (it was written before the
@@ -2880,6 +3030,11 @@ impl SupertableProvider {
                     rows.len(),
                     needles.len()
                 )));
+            }
+            for (rows, any_element) in rows.iter_mut().zip(&any_element) {
+                if any_element.is_some() {
+                    rows.doubtful |= std::mem::take(&mut rows.proven);
+                }
             }
             work.merge(column_work);
             leaf_rows.extend(
@@ -7600,10 +7755,18 @@ impl TableProvider for SupertableProvider {
             };
             meter.with_note(walk_note.clone().or_else(|| self.scan_note.clone()))
         };
+        let typed_json: Arc<[String]> = self
+            .manifest
+            .table_schema()
+            .json_paths_columns()
+            .into_iter()
+            .map(|(column, _)| column)
+            .collect();
         let parquet: Arc<dyn ExecutionPlan> = Arc::new(
             meter(scan)
                 .with_footers(Arc::clone(&self.scan_footers))
-                .with_read_ahead(read_ahead),
+                .with_read_ahead(read_ahead)
+                .with_typed_json(typed_json),
         );
 
         // With decoded columns kept across statements, the scan reads them

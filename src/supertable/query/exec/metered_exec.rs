@@ -105,6 +105,10 @@ pub(crate) struct MeteredExec {
     /// What the wrapped scan stands for, shown after the node's name in
     /// `EXPLAIN`.
     note: Option<Arc<str>>,
+    /// The scanned table's columns that store their JSON paths typed:
+    /// `JsonPathsIntoScan` moves a JSON function call on one of them into
+    /// the scan, where each file reads it from its typed column.
+    typed_json: Option<Arc<[String]>>,
 }
 
 impl MeteredExec {
@@ -123,6 +127,7 @@ impl MeteredExec {
             read_ahead: None,
             limits: Limits::Pass,
             note: None,
+            typed_json: None,
         }
     }
 
@@ -149,6 +154,7 @@ impl MeteredExec {
             read_ahead: None,
             limits: Limits::Refuse,
             note: None,
+            typed_json: None,
         }
     }
 
@@ -162,6 +168,19 @@ impl MeteredExec {
     pub(crate) fn with_read_ahead(mut self, read_ahead: Arc<ScanReadAhead>) -> Self {
         self.read_ahead = Some(read_ahead);
         self
+    }
+
+    /// This meter, over a scan of a table whose `columns` store their JSON
+    /// paths typed.
+    pub(crate) fn with_typed_json(mut self, columns: Arc<[String]>) -> Self {
+        self.typed_json = (!columns.is_empty()).then_some(columns);
+        self
+    }
+
+    /// The columns of the scanned table that store their JSON paths typed,
+    /// if any.
+    pub(crate) fn typed_json(&self) -> Option<&[String]> {
+        self.typed_json.as_deref()
     }
 
     /// This meter, showing `note` after its name in `EXPLAIN`.
@@ -238,6 +257,7 @@ impl MeteredExec {
             read_ahead: self.read_ahead.clone(),
             limits: self.limits,
             note: self.note.clone(),
+            typed_json: self.typed_json.clone(),
         }
     }
 }

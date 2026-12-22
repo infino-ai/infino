@@ -16,6 +16,15 @@
 //! | `json_get_str(col, k...) IS NOT NULL` | the path exists |
 //! | `text_match(json_get_str(col, k...), 'q' [, mode])` | the query's words in a string at the path |
 //!
+//! A predicate that holds only where a JSON function reads a value is looked
+//! up as the path's presence: a comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`,
+//! `BETWEEN`) of `json_get_int`, `json_get_float`, `json_get_bool` or
+//! `json_get_str` with a literal, `IS NOT NULL` of one, or `json_get_bool`
+//! alone or under `NOT`. A superfile whose blooms lack the path is skipped,
+//! and where few of a superfile's rows hold the path, the function runs on
+//! those rows alone; where most do, the scan's selectivity gate reads every
+//! row instead.
+//!
 //! Each path argument must be a string literal (a key) or a non-negative
 //! integer literal (an array position, looked up as any element). Every
 //! lookup is `term OR unindexed`, the marker of a document the index left
@@ -24,18 +33,23 @@
 //! runs above the scan on the rows looked up, and a query returns exactly
 //! the rows it returns without the index.
 //!
-//! On a path of keys only, four shapes are answered exactly instead
+//! On a path of keys and of positions the index spells, those of the
+//! first elements of an array (a positioned path, see
+//! `superfile::fts::json_path`), these four shapes are answered exactly instead
 //! ([`exact_json`]): `json_contains`, a `json_get_str` equality or list of
-//! values no longer than a string's head less a character, a prefix
-//! `LIKE`, and `IS NOT NULL` (any string at the path). A presence term is written for every node, of any kind, and a
-//! string term for every string, under exactly the keys the function steps
-//! through, so a row holding the term holds the path or the value, and a
-//! row without it does not, unless the index left the row partly unread.
-//! Those rows, the ones holding [`UNINDEXED_TERM`], are checked against
-//! their text, and the rest need no function above the scan: a count of
-//! them reads no JSON. A row with no string at the path makes
-//! `json_get_str` NULL, which a `NOT` of the comparison does not keep, so
-//! those two are never negated by the index (see [`LeafKind::negates`]).
+//! values no longer than a string's head less a character, a prefix `LIKE`,
+//! and `IS NOT NULL` (any string at the path). A presence term is written
+//! for every node, of any kind, and a string term for every string, under
+//! exactly the steps the function takes, so a row holding the term holds the
+//! path or the value, and a row without it does not, unless the index left
+//! the row partly unread. Those rows, the ones holding [`UNINDEXED_TERM`],
+//! are checked against their text, and the rest need no function above the
+//! scan: a count of them reads no JSON. A file analyzed before the index
+//! wrote positioned paths reads a positioned term's `[]` term in its place,
+//! and checks all of its rows against their text. A row with no string at
+//! the path makes `json_get_str` NULL, which a `NOT` of the comparison does
+//! not keep, so those two are never negated by the index (see
+//! [`LeafKind::negates`]).
 
 use std::{collections::HashSet, sync::Arc};
 
@@ -52,8 +66,9 @@ use crate::{
     superfile::fts::{
         analysis::Analyzer,
         json_path::{
-            JSON_PATH_TOKENIZER, PathStep, PrefixLookup, UNINDEXED_TERM, encode_path, escaped_term,
-            exists_term, string_is_its_head, string_prefix, string_term,
+            JSON_PATH_TOKENIZER, PathStep, PrefixLookup, UNINDEXED_TERM, encode_path,
+            encode_positioned_path, escaped_term, exists_term, string_is_its_head, string_prefix,
+            string_term,
         },
         tokenize::Tokenizer,
     },
@@ -75,6 +90,18 @@ const JSON_CONTAINS_UDF: &str = "json_contains";
 /// SQL name of the function that reads a string at a path.
 const JSON_GET_STR_UDF: &str = "json_get_str";
 
+/// SQL name of the function that reads a boolean at a path.
+const JSON_GET_BOOL_UDF: &str = "json_get_bool";
+
+/// The functions that read one value at a path, NULL where there is none:
+/// a predicate that holds only on a value holds only where the path exists.
+const JSON_GET_UDFS: [&str; 4] = [
+    "json_get_int",
+    "json_get_float",
+    JSON_GET_BOOL_UDF,
+    JSON_GET_STR_UDF,
+];
+
 /// What the lowering asks of the table: which columns have a full-text
 /// index, the tokenizer each is indexed by, and a column's table field id.
 pub(crate) struct JsonColumns<'a, 'b> {
@@ -86,10 +113,11 @@ pub(crate) struct JsonColumns<'a, 'b> {
 /// A JSON function's column and path, read off its arguments.
 struct JsonPathRef<'e> {
     column: &'e str,
+    /// Every position read as any element: a superset of the rows.
     path: String,
-    /// Whether every step is a key: no array position, which the index
-    /// reads as any element.
-    keys_only: bool,
+    /// The path as the function steps it, its positions spelled: `None`
+    /// when a position is past those the index spells.
+    positioned: Option<String>,
 }
 
 impl JsonColumns<'_, '_> {
@@ -118,8 +146,20 @@ impl JsonColumns<'_, '_> {
         Some(JsonPathRef {
             column: &column.name,
             path: encode_path(&steps),
-            keys_only: steps.iter().all(|step| matches!(step, PathStep::Key(_))),
+            positioned: encode_positioned_path(&steps),
         })
+    }
+
+    /// `expr`, or the one expression a cast wraps, as a call of any of
+    /// [`JSON_GET_UDFS`]: a cast of NULL is NULL, so a comparison of the cast
+    /// holds only where the call reads a value.
+    fn value_call<'e>(&self, expr: &'e Expr) -> Option<JsonPathRef<'e>> {
+        let expr = match expr {
+            Expr::Cast(cast) => cast.expr.as_ref(),
+            Expr::TryCast(cast) => cast.expr.as_ref(),
+            expr => expr,
+        };
+        JSON_GET_UDFS.iter().find_map(|name| self.call(expr, name))
     }
 
     /// Rows of `column` holding any of `terms`, or a document the index left
@@ -154,8 +194,8 @@ fn path_step(arg: &Expr) -> Option<PathStep<'_>> {
             | ScalarValue::Utf8View(Some(key)),
             _,
         ) => Some(PathStep::Key(key)),
-        Expr::Literal(ScalarValue::Int64(Some(i)), _) if *i >= 0 => Some(PathStep::Element),
-        Expr::Literal(ScalarValue::UInt64(Some(_)), _) => Some(PathStep::Element),
+        Expr::Literal(ScalarValue::Int64(Some(i)), _) => u64::try_from(*i).ok().map(PathStep::At),
+        Expr::Literal(ScalarValue::UInt64(Some(i)), _) => Some(PathStep::At(*i)),
         _ => None,
     }
 }
@@ -174,10 +214,11 @@ fn string_literal(expr: &Expr) -> Option<&str> {
 }
 
 /// `expr` as an exact filter on a `json_path` column, when it is one of
-/// the shapes the index answers exactly on a path of keys (see the module
-/// docs): `json_contains`, a string equality or list, and a prefix `LIKE`.
-/// `None` for anything else, and for a path with an array position, which
-/// the index reads as any element, a superset of the rows.
+/// the shapes the index answers exactly on a positioned path (see the
+/// module docs): `json_contains`, a string equality or list, and a prefix
+/// `LIKE`. `None` for anything else, and for a path with a position past
+/// those the index spells, which it reads as any element, a superset of
+/// the rows.
 pub(crate) fn exact_json(
     expr: &Expr,
     fts: &HashSet<&str>,
@@ -205,7 +246,7 @@ pub(crate) fn exact_json(
     };
     match expr {
         Expr::ScalarFunction(_) => {
-            let call = keys_call(&cols, expr, JSON_CONTAINS_UDF)?;
+            let call = positioned_call(&cols, expr, JSON_CONTAINS_UDF)?;
             Some(leaf(&call, exists_term(&call.path), LeafKind::JsonPath))
         }
         Expr::BinaryExpr(be) if be.op == Operator::Eq => {
@@ -214,7 +255,7 @@ pub(crate) fn exact_json(
                 (Expr::Literal(..), call) => (call, be.left.as_ref()),
                 _ => return None,
             };
-            let call = keys_call(&cols, call, JSON_GET_STR_UDF)?;
+            let call = positioned_call(&cols, call, JSON_GET_STR_UDF)?;
             value(&call, string_literal(literal)?)
         }
         Expr::InList(InList {
@@ -222,7 +263,7 @@ pub(crate) fn exact_json(
             list,
             negated: false,
         }) => {
-            let call = keys_call(&cols, expr, JSON_GET_STR_UDF)?;
+            let call = positioned_call(&cols, expr, JSON_GET_STR_UDF)?;
             let mut values = list
                 .iter()
                 .map(|item| value(&call, string_literal(item)?))
@@ -239,7 +280,7 @@ pub(crate) fn exact_json(
             escape_char,
             case_insensitive: false,
         }) => {
-            let call = keys_call(&cols, expr, JSON_GET_STR_UDF)?;
+            let call = positioned_call(&cols, expr, JSON_GET_STR_UDF)?;
             let (literal, open) = like_prefix(string_literal(pattern)?, *escape_char)?;
             if !open {
                 return value(&call, &literal);
@@ -255,7 +296,7 @@ pub(crate) fn exact_json(
         }
         // Any string at the path: the strings starting with nothing.
         Expr::IsNotNull(inner) => {
-            let call = keys_call(&cols, inner, JSON_GET_STR_UDF)?;
+            let call = positioned_call(&cols, inner, JSON_GET_STR_UDF)?;
             match string_prefix(&call.path, "") {
                 PrefixLookup::Prefix(head) => Some(leaf(&call, head, LeafKind::JsonPrefix)),
                 PrefixLookup::Exact(_) => None,
@@ -265,14 +306,19 @@ pub(crate) fn exact_json(
     }
 }
 
-/// `expr` as a call of `name` on a `json_path` column with a path of keys
-/// only.
-fn keys_call<'e>(
+/// `expr` as a call of `name` on a `json_path` column whose path has a
+/// positioned spelling, that spelling as its `path`.
+fn positioned_call<'e>(
     cols: &JsonColumns<'_, '_>,
     expr: &'e Expr,
     name: &str,
 ) -> Option<JsonPathRef<'e>> {
-    cols.call(expr, name).filter(|call| call.keys_only)
+    let call = cols.call(expr, name)?;
+    Some(JsonPathRef {
+        column: call.column,
+        path: call.positioned?,
+        positioned: None,
+    })
 }
 
 /// `expr` lowered to a lookup on a `json_path` column's index, or `None`
@@ -315,6 +361,46 @@ pub(crate) fn json_leaf(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<Candi
         }
         _ => None,
     }
+}
+
+/// `expr`, a predicate that holds only where a JSON function reads a value
+/// at its path, lowered to that path's presence: a comparison of any of
+/// [`JSON_GET_UDFS`] with a literal, `IS NOT NULL` of one, or
+/// `json_get_bool` alone or under `NOT`. `None` for any other expression.
+///
+/// It skips a superfile whose blooms lack the path, and selects the rows
+/// holding the path in one where few do: a path the superfile did not type
+/// is then parsed on those rows only.
+pub(crate) fn value_presence(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<CandidatePlan> {
+    let call = match expr {
+        Expr::ScalarFunction(_) => cols.call(expr, JSON_GET_BOOL_UDF)?,
+        Expr::Not(inner) => cols.call(inner, JSON_GET_BOOL_UDF)?,
+        Expr::IsNotNull(inner) => cols.value_call(inner)?,
+        Expr::BinaryExpr(be)
+            if matches!(
+                be.op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+            ) =>
+        {
+            match (be.left.as_ref(), be.right.as_ref()) {
+                (call, Expr::Literal(..)) | (Expr::Literal(..), call) => cols.value_call(call)?,
+                _ => return None,
+            }
+        }
+        Expr::Between(between)
+            if matches!(between.low.as_ref(), Expr::Literal(..))
+                && matches!(between.high.as_ref(), Expr::Literal(..)) =>
+        {
+            cols.value_call(&between.expr)?
+        }
+        _ => return None,
+    };
+    Some(cols.holding(call.column, exists_term(&call.path)))
 }
 
 /// `json_get_str(col, k...) LIKE 'p%'`: a case-sensitive pattern that is
@@ -416,6 +502,22 @@ fn text_match_leaf(expr: &Expr, cols: &JsonColumns<'_, '_>) -> Option<CandidateP
     ))
 }
 
+/// Whether `expr`, or the one expression a cast wraps, reads a value at a
+/// literal path of a `json_path` column with one of [`JSON_GET_UDFS`].
+pub(crate) fn reads_path_value(
+    expr: &Expr,
+    fts: &HashSet<&str>,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> bool {
+    JsonColumns {
+        fts,
+        resolve,
+        field_id: &|_| None,
+    }
+    .value_call(expr)
+    .is_some()
+}
+
 /// The manifest prune leaves of every JSON lookup among the conjuncts of
 /// `filters`: the term blooms of the terms each looks up (and the lex range
 /// of a value prefix), so a superfile that cannot hold a match is skipped
@@ -433,7 +535,9 @@ pub(crate) fn json_prune_leaves(
     filters
         .iter()
         .flat_map(split_conjunction)
-        .filter_map(|conjunct| json_leaf(conjunct, &cols))
+        .filter_map(|conjunct| {
+            json_leaf(conjunct, &cols).or_else(|| value_presence(conjunct, &cols))
+        })
         .flat_map(|lookup| lookup.survival_leaves())
         .collect()
 }
@@ -446,7 +550,10 @@ mod tests {
         logical_expr::{ScalarUDF, col, lit},
         prelude::Expr,
     };
-    use datafusion_functions_json::udfs::{json_contains_udf, json_get_str_udf};
+    use datafusion_functions_json::udfs::{
+        json_contains_udf, json_get_bool_udf, json_get_float_udf, json_get_int_udf,
+        json_get_str_udf,
+    };
 
     use super::*;
     use crate::{
@@ -468,7 +575,7 @@ mod tests {
         let fts = HashSet::from([DOC, TEXT]);
         let resolve = |column: &str| -> Option<Arc<dyn Tokenizer>> {
             match column {
-                DOC => Some(Arc::new(JsonPathTokenizer)),
+                DOC => Some(Arc::new(JsonPathTokenizer::default())),
                 TEXT => Some(Arc::new(StandardTokenizer)),
                 _ => None,
             }
@@ -515,7 +622,7 @@ mod tests {
         let fts = HashSet::from([DOC, TEXT]);
         let resolve = |column: &str| -> Option<Arc<dyn Tokenizer>> {
             match column {
-                DOC => Some(Arc::new(JsonPathTokenizer)),
+                DOC => Some(Arc::new(JsonPathTokenizer::default())),
                 TEXT => Some(Arc::new(StandardTokenizer)),
                 _ => None,
             }
@@ -540,9 +647,23 @@ mod tests {
             exact(&contains),
             Some(doc_leaf(exists_term(&name_path()), LeafKind::JsonPath))
         );
-        // An array position reads as any element: a superset, not exact.
-        let element = json_contains_udf().call(vec![col(DOC), lit("tags"), lit(0_i64)]);
-        assert_eq!(exact(&element), None);
+        // The first element of an array is looked up under its position,
+        // given as either integer type.
+        let first = encode_positioned_path(&[PathStep::Key("tags"), PathStep::At(0)])
+            .expect("the first element is positioned");
+        assert_eq!(first, ".tags[0]");
+        for position in [lit(0_i64), lit(0_u64)] {
+            let element = json_contains_udf().call(vec![col(DOC), lit("tags"), position]);
+            assert_eq!(
+                exact(&element),
+                Some(doc_leaf(exists_term(&first), LeafKind::JsonPath))
+            );
+        }
+        // A later position reads as any element: a superset, not exact.
+        let later = json_contains_udf().call(vec![col(DOC), lit("tags"), lit(1_i64)]);
+        assert_eq!(exact(&later), None);
+        let nested = json_contains_udf().call(vec![col(DOC), lit("m"), lit(0_i64), lit(1_i64)]);
+        assert_eq!(exact(&nested), None);
         // Nor is a column of another analyzer, a path read off a column, or
         // another function.
         let standard = json_contains_udf().call(vec![col(TEXT), lit("user")]);
@@ -586,17 +707,37 @@ mod tests {
         // holding one long value: not exact.
         assert_eq!(exact(&name_of(DOC).ilike(lit("go%"))), None);
         assert_eq!(exact(&name_of(DOC).like(lit("g%d"))), None);
-        let element = json_get_str_udf().call(vec![col(DOC), lit("tags"), lit(0_i64)]);
-        assert_eq!(exact(&element.eq(lit("red"))), None);
+        let later = json_get_str_udf().call(vec![col(DOC), lit("tags"), lit(1_i64)]);
+        assert_eq!(exact(&later.eq(lit("red"))), None);
+        // The first element's string is looked up under its position.
+        let first = json_get_str_udf().call(vec![col(DOC), lit("tags"), lit(0_i64)]);
+        assert_eq!(
+            exact(&first.clone().eq(lit("red"))),
+            Some(doc_leaf(
+                string_term(".tags[0]", "red"),
+                LeafKind::JsonValue
+            ))
+        );
+        let PrefixLookup::Prefix(head) = string_prefix(".tags[0]", "re") else {
+            panic!("a short prefix walks the dictionary");
+        };
+        assert_eq!(
+            exact(&first.like(lit("re%"))),
+            Some(doc_leaf(head, LeafKind::JsonPrefix))
+        );
         let list = name_of(DOC).in_list(vec![lit("gold"), lit(at_head.as_str())], false);
         assert_eq!(exact(&list), None);
     }
 
     #[test]
     fn presence_is_the_path_or_the_marker() {
-        let contains = json_contains_udf().call(vec![col(DOC), lit("tags"), lit(2_i64)]);
-        let path = encode_path(&[PathStep::Key("tags"), PathStep::Element]);
-        assert_eq!(lower(&contains), Some(any(&[exists_term(&path)])));
+        // Any position bounds the rows by its `[]` path, which every file
+        // holds, whatever its analysis.
+        let path = encode_path(&[PathStep::Key("tags"), PathStep::At(0)]);
+        for position in [0_i64, 2] {
+            let contains = json_contains_udf().call(vec![col(DOC), lit("tags"), lit(position)]);
+            assert_eq!(lower(&contains), Some(any(&[exists_term(&path)])));
+        }
     }
 
     #[test]
@@ -712,9 +853,56 @@ mod tests {
     }
 
     #[test]
+    fn a_value_read_at_a_path_skips_a_superfile_without_the_path() {
+        let fts = HashSet::from([DOC]);
+        let resolve = |_: &str| -> Option<Arc<dyn Tokenizer>> {
+            Some(Arc::new(JsonPathTokenizer::default()))
+        };
+        let leaves = |expr: Expr| json_prune_leaves(slice::from_ref(&expr), &fts, &resolve);
+        let int = json_get_int_udf().call(vec![col(DOC), lit("n")]);
+        let float = json_get_float_udf().call(vec![col(DOC), lit("f")]);
+        let flag = json_get_bool_udf().call(vec![col(DOC), lit("on")]);
+        let text = json_get_str_udf().call(vec![col(DOC), lit("s")]);
+        for holds_on_a_value in [
+            int.clone().gt(lit(3_i64)),
+            lit(3_i64).lt_eq(int.clone()),
+            int.clone().not_eq(lit(0_i64)),
+            int.clone().between(lit(1_i64), lit(9_i64)),
+            float.clone().lt(lit(-1.5)),
+            datafusion::logical_expr::cast(float.clone(), arrow_schema::DataType::Int64)
+                .eq(lit(2_i64)),
+            float.clone().is_not_null(),
+            flag.clone(),
+            Expr::Not(Box::new(flag.clone())),
+            text.clone().gt(lit("m")),
+        ] {
+            assert!(
+                !leaves(holds_on_a_value.clone()).is_empty(),
+                "{holds_on_a_value}"
+            );
+            // The row lookup is left to the scan's statistics.
+            assert_eq!(lower(&holds_on_a_value), None, "{holds_on_a_value}");
+        }
+        // A NULL read holds these too: no path, no skip.
+        for holds_without_a_value in [
+            int.clone().is_null(),
+            Expr::Not(Box::new(int.clone().gt(lit(3_i64)))),
+            int.clone().gt(col("n")),
+            flag.or(lit(true)),
+        ] {
+            assert!(
+                leaves(holds_without_a_value.clone()).is_empty(),
+                "{holds_without_a_value}"
+            );
+        }
+    }
+
+    #[test]
     fn a_lookup_asks_the_blooms_of_its_terms() {
         let fts = HashSet::from([DOC]);
-        let resolve = |_: &str| -> Option<Arc<dyn Tokenizer>> { Some(Arc::new(JsonPathTokenizer)) };
+        let resolve = |_: &str| -> Option<Arc<dyn Tokenizer>> {
+            Some(Arc::new(JsonPathTokenizer::default()))
+        };
         let presence = json_contains_udf().call(vec![col(DOC), lit("tier")]);
         let leaves = json_prune_leaves(&[presence.and(col("n").gt(lit(1_i64)))], &fts, &resolve);
         assert!(!leaves.is_empty());
@@ -747,5 +935,151 @@ mod tests {
             lower(&name_of(DOC).is_not_null()),
             Some(any(&[exists_term(&name_path())]))
         );
+    }
+
+    /// A table holding a file analyzed before positioned paths and one
+    /// after. A positioned lookup on the older file reads its `[]` terms and
+    /// checks those rows against their text, so the table answers as the
+    /// text does, before a re-analysis repairs that file and after.
+    #[test]
+    fn a_file_without_positioned_paths_reads_them_as_any_element() {
+        use std::{ops::Range, sync::atomic::Ordering};
+
+        use arrow_array::{Int64Array, LargeStringArray, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use tempfile::TempDir;
+
+        use crate::{
+            ReindexOptions,
+            storage::{LocalFsStorageProvider, StorageProvider},
+            superfile::{builder::FtsConfig, fts::analysis::Analyzer},
+            supertable::{Supertable, SupertableOptions},
+        };
+
+        /// Rows of each file.
+        const ROWS: i64 = 40;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new(DOC, DataType::LargeUtf8, true),
+            Field::new("raw", DataType::LargeUtf8, true),
+        ]));
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options = SupertableOptions::new(
+            Arc::clone(&schema),
+            vec![FtsConfig::new(DOC).analyzer(Analyzer::JsonPath)],
+            vec![],
+        )
+        .expect("options")
+        .with_storage(storage);
+        let table = Supertable::create(options).expect("create");
+        let document = |n: i64| match n % 5 {
+            0 => format!(r#"{{"items":[{{"sku":"a{}"}},{{"sku":"b"}}]}}"#, n % 3),
+            // The first element lacks the key a later one holds.
+            1 => r#"{"items":[{"qty":1},{"sku":"a1"}],"tags":["blue","red"]}"#.to_owned(),
+            2 => r#"{"items":[],"m":[["a"],["b"]]}"#.to_owned(),
+            3 => r#"{"tags":["red","blue"],"items":{"0":{"sku":"a0"}}}"#.to_owned(),
+            _ => r#"{"m":[["b"],["a"]],"items":[{"sku":"b"}]}"#.to_owned(),
+        };
+        let append = |rows: Range<i64>| {
+            let docs: Vec<String> = rows.clone().map(document).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows)),
+                    Arc::new(LargeStringArray::from_iter_values(docs.iter())),
+                    Arc::new(LargeStringArray::from_iter_values(docs.iter())),
+                ],
+            )
+            .expect("batch");
+            let mut writer = table.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        };
+        let positions = &table.options().writes_json_path_without_positions;
+        positions.store(true, Ordering::Relaxed);
+        append(0..ROWS);
+        positions.store(false, Ordering::Relaxed);
+        append(ROWS..2 * ROWS);
+        let stale = table
+            .index_staleness(&ReindexOptions::default())
+            .expect("assess");
+        assert_eq!(
+            (stale.superfiles, stale.awaiting_reanalysis),
+            (2, 1),
+            "one file of each analysis: {stale:?}"
+        );
+
+        let predicates = [
+            "json_contains({c}, 'items', 0, 'sku')",
+            "NOT json_contains({c}, 'items', 0, 'sku')",
+            "json_contains({c}, 'm', 0, 0)",
+            "json_get_str({c}, 'items', 0, 'sku') = 'a1'",
+            "json_get_str({c}, 'items', 0, 'sku') IN ('a0', 'b')",
+            "json_get_str({c}, 'items', 0, 'sku') LIKE 'a%'",
+            "json_get_str({c}, 'items', 0, 'sku') IS NOT NULL",
+            "json_get_str({c}, 'tags', 0) = 'red'",
+            "json_get_str({c}, 'm', 0, 0) = 'b'",
+        ];
+        let rows = |sql: &str| -> Vec<i64> {
+            let batches = table
+                .reader()
+                .expect("reader")
+                .query_sql(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            batches
+                .iter()
+                .flat_map(|b| {
+                    let n = b
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("an Int64 column");
+                    n.values().to_vec()
+                })
+                .collect()
+        };
+        let check = |stage: &str| {
+            for predicate in predicates {
+                let on = |column: &str| predicate.replace("{c}", column);
+                let want = rows(&format!(
+                    "SELECT n FROM supertable WHERE {} ORDER BY n",
+                    on("raw")
+                ));
+                // Each predicate holds on rows of both files, so a lookup
+                // that found nothing in the older one would be caught.
+                assert!(
+                    want.iter().any(|&n| n < ROWS) && want.iter().any(|&n| n >= ROWS),
+                    "{predicate}: {want:?}"
+                );
+                let got = rows(&format!(
+                    "SELECT n FROM supertable WHERE {} ORDER BY n",
+                    on(DOC)
+                ));
+                assert_eq!(got, want, "{stage}: {predicate}");
+                let count = rows(&format!(
+                    "SELECT count(*) FROM supertable WHERE {}",
+                    on(DOC)
+                ));
+                assert_eq!(
+                    count,
+                    vec![want.len() as i64],
+                    "{stage}: count of {predicate}"
+                );
+            }
+        };
+        check("mixed");
+        table
+            .reindex(&ReindexOptions::reanalyzing())
+            .expect("re-analyze");
+        assert!(
+            table
+                .index_staleness(&ReindexOptions::default())
+                .expect("assess")
+                .is_current(),
+            "the older file is re-analyzed"
+        );
+        check("repaired");
     }
 }

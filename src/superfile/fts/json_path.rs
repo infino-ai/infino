@@ -49,8 +49,19 @@
 //! key) and the JSON functions name keys one by one. A key is `.` followed by
 //! the key with `\`, `.`, `[`, `]` and [`SEPARATOR`] escaped by a backslash
 //! ([`push_key`]); an array step is `[]`, every element of an array under the
-//! same step. The bracket is where an element's ordinal can go later without
-//! changing these terms.
+//! same step.
+//!
+//! A node below an array is also written under its **positioned path**, the
+//! same steps with each array step spelled as the element's position (`[0]`),
+//! when every element on the way is among the first [`POSITIONED_ELEMENTS`]
+//! of its array: its presence term, and its string term if it is a string. A
+//! JSON function names a position at every array step, so a call whose
+//! positions are all that low is looked up exactly, and a node has at most
+//! two paths however its arrays nest: a path spelling some positions and not
+//! others is never looked up, and is not written. A later element is found
+//! by its `[]` path alone, as is a word search, which reads the escaped mark
+//! there. A file analyzed before [`POSITIONS_REVISION`] holds no positioned
+//! path.
 //!
 //! The encoding is injective: an unescaped `.` or `[` always starts a step,
 //! and an escape is always two characters. And an encoded path never holds
@@ -81,7 +92,8 @@
 //! together (they share `SEP path SEP`, and [`SEPARATOR`] sorts below every
 //! character a path continues with), so the paths of a superfile are a walk
 //! of its dictionary from [`SEPARATOR`] that reads one term per path and
-//! seeks past the rest of the path's terms ([`dictionary_paths`]). The
+//! seeks past the rest of the path's terms ([`dictionary_paths`]); a
+//! positioned path is passed over, as its `[]` path is listed. The
 //! presence term's document frequency is the number of rows holding the
 //! path, and the marker's the number of rows the index left partly unread
 //! ([`ColumnPaths`]). The table-level term index holds the same terms, with
@@ -148,6 +160,18 @@ pub(crate) const MAX_DEPTH: usize = 64;
 /// Longest path term, the longest term any column takes.
 pub(crate) const MAX_TERM_BYTES: usize = KEYWORD_TERM_MAX_BYTES;
 
+/// Elements at the start of each array whose nodes are also written under
+/// their positioned paths (see the module docs). Each writes its subtree's
+/// presence and string terms a second time, so the bound keeps the added
+/// terms to those of each array's first element, the one a reader of an
+/// array most often names.
+pub(crate) const POSITIONED_ELEMENTS: usize = 1;
+
+/// The first revision of the `json_path` analysis that writes positioned
+/// paths. A file analyzed at an older one holds none, so a lookup there
+/// reads the `[]` path instead and checks its rows against their text.
+pub(crate) const POSITIONS_REVISION: u32 = 2;
+
 /// Bytes of a quote and one character after it, the most UTF-8 takes.
 const QUOTED_CHAR_BYTES: usize = 1 + 4;
 
@@ -161,10 +185,29 @@ const SEPARATOR_BYTE: u8 = 0x1F;
 const PAST_EVERY_TERM: u8 = 0xFF;
 
 /// Indexes a text column of JSON documents by path; see the module docs.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct JsonPathTokenizer;
+#[derive(Debug, Clone, Copy)]
+pub struct JsonPathTokenizer {
+    /// Whether nodes below an array are also written under their positioned
+    /// paths: from [`POSITIONS_REVISION`] on.
+    positions: bool,
+}
+
+impl Default for JsonPathTokenizer {
+    /// The analysis this engine writes.
+    fn default() -> Self {
+        Self { positions: true }
+    }
+}
 
 impl JsonPathTokenizer {
+    /// The analysis as revision `revision` of it wrote a document: with
+    /// positioned paths from [`POSITIONS_REVISION`] on.
+    pub(crate) fn at_revision(revision: u32) -> Self {
+        Self {
+            positions: revision >= POSITIONS_REVISION,
+        }
+    }
+
     /// Every term of `text` with its position: the bare words first, at
     /// their `standard` positions, then the path terms numbered from 0 on
     /// their own. A path term's positions are never read: a query is
@@ -177,7 +220,7 @@ impl JsonPathTokenizer {
             position += 1;
         });
         position = 0;
-        path_terms(text, |term| {
+        path_terms(text, self.positions, |term| {
             f(term, position);
             position += 1;
         });
@@ -244,9 +287,10 @@ pub(crate) fn is_path_term(term: &str) -> bool {
 
 /// Whether the table-level term index lists `term`, of a `json_path`
 /// column: every bare word, and of the path terms the presence and escaped
-/// terms (at most one each per path) and the unindexed marker. A string's
-/// value term stays in the superfile's own dictionary: they are many, nearly
-/// every one in one document, and the SQL scan finds them there.
+/// terms (at most one each per path, a positioned path's included) and the
+/// unindexed marker. A string's value term stays in the superfile's own
+/// dictionary: they are many, nearly every one in one document, and the SQL
+/// scan finds them there.
 ///
 /// Written for a `json_path` column only, and read for every column: a
 /// reader that finds a term it says is not listed asks the superfile, as it
@@ -285,9 +329,8 @@ pub(crate) fn path_term_kind(term: &[u8]) -> Option<Option<char>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathStep<'a> {
     Key(&'a str),
-    /// Any element of an array: the index keeps no ordinal, so every
-    /// position reads the same step.
-    Element,
+    /// The element at this position of an array, counted from 0.
+    At(u64),
 }
 
 /// Append `key` to `path` as one object step.
@@ -310,21 +353,86 @@ fn push_element(path: &mut String) {
     path.push_str("[]");
 }
 
-/// The encoded path of `steps`, as the index spells it.
+/// Append the array step to the element at `position` to `path`, as a
+/// positioned path spells it.
+fn push_position(path: &mut String, position: u64) {
+    path.push('[');
+    path.push_str(&position.to_string());
+    path.push(']');
+}
+
+/// The encoded path of `steps`, as the index spells it, every array step
+/// any element: a position reads as any element.
 pub(crate) fn encode_path(steps: &[PathStep<'_>]) -> String {
     let mut path = String::new();
     for step in steps {
         match step {
             PathStep::Key(key) => push_key(&mut path, key),
-            PathStep::Element => push_element(&mut path),
+            PathStep::At(_) => push_element(&mut path),
         }
     }
     path
 }
 
+/// The positioned path of `steps` (see the module docs): a path of keys is
+/// its own. `None` when a position is past the first
+/// [`POSITIONED_ELEMENTS`], which no positioned path spells.
+pub(crate) fn encode_positioned_path(steps: &[PathStep<'_>]) -> Option<String> {
+    let mut path = String::new();
+    for step in steps {
+        match *step {
+            PathStep::Key(key) => push_key(&mut path, key),
+            PathStep::At(position) if position < POSITIONED_ELEMENTS as u64 => {
+                push_position(&mut path, position);
+            }
+            PathStep::At(_) => return None,
+        }
+    }
+    Some(path)
+}
+
+/// `path` with each position read as any element; `None` when it names no
+/// position. A `[` not escaped always opens an array step, and the step
+/// runs to the next `]`.
+fn any_element_path(path: &str) -> Option<String> {
+    let mut out = String::with_capacity(path.len());
+    let mut positioned = false;
+    let mut chars = path.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        match c {
+            '\\' => out.extend(chars.next()),
+            '[' => {
+                for c in chars.by_ref() {
+                    if c == ']' {
+                        break;
+                    }
+                    positioned = true;
+                }
+                out.push(']');
+            }
+            _ => {}
+        }
+    }
+    positioned.then_some(out)
+}
+
+/// `term` with the positions of its path read as any element: the term a
+/// file analyzed before [`POSITIONS_REVISION`] holds in its place, holding
+/// every row `term` holds there. `None` when `term` is no path term or its
+/// path names no position.
+pub(crate) fn any_element_term(term: &str) -> Option<String> {
+    let rest = term.strip_prefix(SEPARATOR)?;
+    let (path, payload) = rest.split_at(rest.find(SEPARATOR)?);
+    let mut out = String::with_capacity(term.len());
+    out.push(SEPARATOR);
+    out.push_str(&any_element_path(path)?);
+    out.push_str(payload);
+    Some(out)
+}
+
 /// The steps of an encoded path, a key as `Some` and an array step as
 /// `None`; `None` for text [`encode_path`] does not write.
-#[cfg(any(test, feature = "test-helpers"))]
 pub fn decode_path(path: &str) -> Option<Vec<Option<String>>> {
     let mut steps = Vec::new();
     let mut chars = path.chars();
@@ -397,6 +505,7 @@ pub(crate) fn dictionary_paths(dict: &TermBlocks<'_>, column: &str) -> Vec<Strin
         // The empty path is the marker's: the root is not a path.
         if let Ok(path) = from_utf8(path)
             && !path.is_empty()
+            && any_element_path(path).is_none()
         {
             paths.push(path.to_owned());
         }
@@ -526,6 +635,18 @@ pub(crate) trait FlattenVisitor {
     /// order), at the encoded `path`.
     fn node(&mut self, path: &str, node: JsonNode<'_>, ordinal: usize);
 
+    /// Whether the walk also reports nodes at their positioned paths, to
+    /// [`Self::positioned`].
+    fn positions(&self) -> bool {
+        false
+    }
+
+    /// The node [`Self::node`] was just given, at its positioned `path`
+    /// (see the module docs): reported for a node below an array whose every
+    /// element on the way is among the first [`POSITIONED_ELEMENTS`], when
+    /// [`Self::positions`] asks for it.
+    fn positioned(&mut self, _path: &str, _node: JsonNode<'_>, _ordinal: usize) {}
+
     /// A node at `path` nested past [`MAX_DEPTH`]: the walk does not enter
     /// it, so neither it nor anything below it is reported as a node.
     fn too_deep(&mut self, path: &str);
@@ -554,6 +675,10 @@ pub(crate) fn flatten<V: FlattenVisitor>(text: &str, visitor: &mut V) {
     }
     let mut walk = Walk {
         path: String::new(),
+        positions: visitor.positions(),
+        positioned: String::new(),
+        elements: 0,
+        past: 0,
         nodes: 0,
         visitor,
     };
@@ -608,6 +733,16 @@ impl SeenKeys {
 /// the nodes read so far.
 struct Walk<'v, V> {
     path: String,
+    /// Whether positioned paths are reported.
+    positions: bool,
+    /// The node's positioned path, while no element on the way is past the
+    /// first [`POSITIONED_ELEMENTS`].
+    positioned: String,
+    /// Array steps on the node's path.
+    elements: usize,
+    /// Array steps on the node's path to an element past the first
+    /// [`POSITIONED_ELEMENTS`]: a node with any has no positioned path.
+    past: usize,
     nodes: usize,
     visitor: &'v mut V,
 }
@@ -616,6 +751,7 @@ impl<V: FlattenVisitor> Walk<'_, V> {
     /// Read the children of the object or array `peek` starts, at `depth`.
     fn children(&mut self, jiter: &mut Jiter<'_>, peek: Peek, depth: usize) -> Result<(), Broken> {
         let base = self.path.len();
+        let positioned_base = self.positioned.len();
         if peek == Peek::Object {
             // One repeat is reported per object; past it the keys are not
             // tracked.
@@ -628,21 +764,50 @@ impl<V: FlattenVisitor> Walk<'_, V> {
                     repeated = true;
                 }
                 push_key(&mut self.path, k);
+                if self.positions && self.past == 0 {
+                    self.positioned.push_str(&self.path[base..]);
+                }
                 let child = jiter.peek()?;
                 self.node(jiter, child, depth + 1)?;
                 self.path.truncate(base);
+                self.positioned.truncate(positioned_base);
                 key = jiter.next_key()?;
             }
         } else {
             let mut item = jiter.known_array()?;
+            let mut position = 0u64;
             while let Some(child) = item {
                 push_element(&mut self.path);
+                let past = position >= POSITIONED_ELEMENTS as u64;
+                if self.positions {
+                    self.elements += 1;
+                    if past {
+                        self.past += 1;
+                    } else if self.past == 0 {
+                        push_position(&mut self.positioned, position);
+                    }
+                }
                 self.node(jiter, child, depth + 1)?;
                 self.path.truncate(base);
+                if self.positions {
+                    self.elements -= 1;
+                    self.past -= usize::from(past);
+                    self.positioned.truncate(positioned_base);
+                }
+                position += 1;
                 item = jiter.array_step()?;
             }
         }
         Ok(())
+    }
+
+    /// Report the node `node` at the current path, and at its positioned
+    /// path when it has one that differs.
+    fn report(&mut self, node: JsonNode<'_>, ordinal: usize) {
+        self.visitor.node(&self.path, node, ordinal);
+        if self.positions && self.elements > 0 && self.past == 0 {
+            self.visitor.positioned(&self.positioned, node, ordinal);
+        }
     }
 
     /// Read the node `peek` starts, at `self.path` and `depth`, and all
@@ -657,11 +822,11 @@ impl<V: FlattenVisitor> Walk<'_, V> {
         let ordinal = self.nodes;
         match peek {
             Peek::Object => {
-                self.visitor.node(&self.path, JsonNode::Object, ordinal);
+                self.report(JsonNode::Object, ordinal);
                 self.children(jiter, peek, depth)
             }
             Peek::Array => {
-                self.visitor.node(&self.path, JsonNode::Array, ordinal);
+                self.report(JsonNode::Array, ordinal);
                 self.children(jiter, peek, depth)
             }
             Peek::String => {
@@ -679,7 +844,7 @@ impl<V: FlattenVisitor> Walk<'_, V> {
                         value,
                         escaped: true,
                     };
-                    self.visitor.node(&self.path, node, ordinal);
+                    self.report(node, ordinal);
                 } else {
                     let body = raw
                         .strip_prefix(b"\"")
@@ -690,25 +855,23 @@ impl<V: FlattenVisitor> Walk<'_, V> {
                         value,
                         escaped: false,
                     };
-                    self.visitor.node(&self.path, node, ordinal);
+                    self.report(node, ordinal);
                 }
                 Ok(())
             }
             Peek::True | Peek::False => {
                 let value = jiter.known_bool(peek)?;
-                self.visitor
-                    .node(&self.path, JsonNode::Bool(value), ordinal);
+                self.report(JsonNode::Bool(value), ordinal);
                 Ok(())
             }
             Peek::Null => {
                 jiter.known_null()?;
-                self.visitor.node(&self.path, JsonNode::Null, ordinal);
+                self.report(JsonNode::Null, ordinal);
                 Ok(())
             }
             _ if peek.is_num() => {
                 let raw = jiter.known_number_bytes(peek)?;
-                self.visitor
-                    .node(&self.path, JsonNode::Number(raw), ordinal);
+                self.report(JsonNode::Number(raw), ordinal);
                 Ok(())
             }
             _ => Err(Broken),
@@ -716,11 +879,14 @@ impl<V: FlattenVisitor> Walk<'_, V> {
     }
 }
 
-/// Call `f` with every path term of `text` (see the module docs).
-pub(crate) fn path_terms<F: FnMut(&str)>(text: &str, f: F) {
+/// Call `f` with every path term of `text` (see the module docs), those of
+/// the positioned paths too when `positions`.
+pub(crate) fn path_terms<F: FnMut(&str)>(text: &str, positions: bool, f: F) {
     let mut emitter = TermEmitter {
         term: String::new(),
         emit: f,
+        positions,
+        node_unindexed: false,
     };
     flatten(text, &mut emitter);
 }
@@ -729,6 +895,11 @@ pub(crate) fn path_terms<F: FnMut(&str)>(text: &str, f: F) {
 struct TermEmitter<F> {
     term: String,
     emit: F,
+    /// Whether nodes are written under their positioned paths too.
+    positions: bool,
+    /// Whether the node last reported was counted as unindexed, so its
+    /// positioned path does not count it again.
+    node_unindexed: bool,
 }
 
 impl<F: FnMut(&str)> TermEmitter<F> {
@@ -778,7 +949,28 @@ impl<F: FnMut(&str)> FlattenVisitor for TermEmitter<F> {
         // Past the node bound a node keeps its presence, so its path stays
         // listed and looked up, and is counted as unindexed for its value.
         let valued = ordinal <= MAX_NODES && self.value(path, node);
-        if !exists || !valued {
+        self.node_unindexed = !exists || !valued;
+        if self.node_unindexed {
+            self.unindexed();
+        }
+    }
+
+    fn positions(&self) -> bool {
+        self.positions
+    }
+
+    /// The node's presence, and its string's head: what a positioned lookup
+    /// reads. A word search reads the `[]` path, so the escaped mark is not
+    /// written again.
+    fn positioned(&mut self, path: &str, node: JsonNode<'_>, ordinal: usize) {
+        let exists = self.term(path, KIND_EXISTS, "");
+        let valued = match node {
+            JsonNode::String { value, .. } if ordinal <= MAX_NODES => {
+                self.term(path, KIND_STRING, string_head(value))
+            }
+            _ => true,
+        };
+        if (!exists || !valued) && !self.node_unindexed {
             self.unindexed();
         }
     }
@@ -815,7 +1007,7 @@ mod tests {
     /// The path terms of `doc`, in emission order.
     fn paths(doc: &str) -> Vec<String> {
         let mut out = Vec::new();
-        path_terms(doc, |t| out.push(t.to_owned()));
+        path_terms(doc, true, |t| out.push(t.to_owned()));
         out
     }
 
@@ -832,7 +1024,8 @@ mod tests {
     /// Every term `doc` is indexed under, with positions.
     fn all_terms(doc: &str) -> Vec<(String, u64)> {
         let mut out = Vec::new();
-        JsonPathTokenizer.tokenize_each_positioned(doc, &mut |t, p| out.push((t.to_owned(), p)));
+        JsonPathTokenizer::default()
+            .tokenize_each_positioned(doc, &mut |t, p| out.push((t.to_owned(), p)));
         out
     }
 
@@ -853,10 +1046,124 @@ mod tests {
             term(".tags[]", KIND_EXISTS, ""),
             term(".tags[]", KIND_STRING, "a"),
             term(".tags[]", KIND_STRING, "b"),
+            // The first element again, under its position.
+            term(".tags[0]", KIND_EXISTS, ""),
+            term(".tags[0]", KIND_STRING, "a"),
         ]
         .into_iter()
         .collect();
         assert_eq!(got, want);
+    }
+
+    /// A node below arrays is written under its positioned path while every
+    /// element on the way is among the first [`POSITIONED_ELEMENTS`], and
+    /// under no path that spells some positions and not others.
+    #[test]
+    fn the_first_elements_are_also_indexed_by_position() {
+        assert_eq!(POSITIONED_ELEMENTS, 1, "the expectations below spell it");
+        let doc = r#"{"m":[[{"k":"a"},"b"],["c",{"k":"d"}]],"e":[],"s":["a\nb"]}"#;
+        let got: BTreeSet<String> = path_set(doc)
+            .into_iter()
+            .filter(|t| t.contains('[') && !t.contains("[]"))
+            .collect();
+        let want: BTreeSet<String> = [
+            term(".m[0]", KIND_EXISTS, ""),
+            term(".m[0][0]", KIND_EXISTS, ""),
+            term(".m[0][0].k", KIND_EXISTS, ""),
+            term(".m[0][0].k", KIND_STRING, "a"),
+            // A string written with an escape: its value, and no mark.
+            term(".s[0]", KIND_EXISTS, ""),
+            term(".s[0]", KIND_STRING, "a\nb"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(got, want);
+        // Every node keeps its `[]` path, the second elements included.
+        let all = path_set(doc);
+        for any in [".m[][]", ".m[][].k"] {
+            assert!(all.contains(&exists_term(any)), "{any}");
+        }
+        assert!(all.contains(&string_term(".m[][].k", "d")));
+        assert!(all.contains(&escaped_term(".s[]")));
+        assert!(!all.contains(&escaped_term(".s[0]")));
+        // A root array's elements are positioned from the root.
+        assert!(path_set(r#"[{"a":1},2]"#).contains(&exists_term("[0].a")));
+        assert!(!path_set(r#"[{"a":1},2]"#).contains(&exists_term("[1]")));
+        // An analysis before positioned paths writes none of these.
+        let mut older = BTreeSet::new();
+        JsonPathTokenizer::at_revision(POSITIONS_REVISION - 1).tokenize_each(doc, &mut |t| {
+            older.insert(t.to_owned());
+        });
+        let mut current = BTreeSet::new();
+        JsonPathTokenizer::default().tokenize_each(doc, &mut |t| {
+            current.insert(t.to_owned());
+        });
+        let added: BTreeSet<String> = current.difference(&older).cloned().collect();
+        assert_eq!(added, want);
+    }
+
+    /// A positioned path's lookups find their `[]` terms on a file that
+    /// has none of its own, and every other term is left alone.
+    #[test]
+    fn a_positioned_term_reads_as_any_element() {
+        let steps = [
+            PathStep::Key("items"),
+            PathStep::At(0),
+            PathStep::Key("a[0]"),
+            PathStep::At(0),
+        ];
+        let positioned = encode_positioned_path(&steps).expect("positions within the first");
+        assert_eq!(positioned, r".items[0].a\[0\][0]");
+        let any = encode_path(&steps);
+        assert_eq!(any, r".items[].a\[0\][]");
+        assert_eq!(
+            any_element_term(&exists_term(&positioned)),
+            Some(exists_term(&any))
+        );
+        // A value holding what reads as a position is the value's own.
+        assert_eq!(
+            any_element_term(&string_term(&positioned, "[0]")),
+            Some(string_term(&any, "[0]"))
+        );
+        let PrefixLookup::Prefix(prefix) = string_prefix(&positioned, "x[1") else {
+            panic!("a short prefix");
+        };
+        let PrefixLookup::Prefix(any_prefix) = string_prefix(&any, "x[1") else {
+            panic!("a short prefix");
+        };
+        assert_eq!(any_element_term(&prefix), Some(any_prefix));
+        // A path without positions, and a term of no path, have none.
+        for term in [
+            exists_term(&any),
+            exists_term(".a"),
+            UNINDEXED_TERM.to_owned(),
+            "word".to_owned(),
+        ] {
+            assert_eq!(any_element_term(&term), None, "{term:?}");
+        }
+        // A position past the first has no positioned path; keys alone are
+        // their own.
+        assert_eq!(
+            encode_positioned_path(&[PathStep::Key("a"), PathStep::At(1)]),
+            None
+        );
+        assert_eq!(
+            encode_positioned_path(&[PathStep::Key("a"), PathStep::Key("b")]),
+            Some(".a.b".to_owned())
+        );
+        assert_eq!(encode_path(&[PathStep::At(3)]), "[]");
+    }
+
+    /// Files written today record the revision that writes positioned
+    /// paths, or a lookup on them would read the `[]` terms needlessly.
+    #[test]
+    fn this_engine_writes_positioned_paths() {
+        use crate::superfile::fts::analysis::{Analyzer, Stemmer, Stopwords, chain_revision};
+        assert!(
+            chain_revision(Analyzer::JsonPath, Stopwords::None, Stemmer::None)
+                >= POSITIONS_REVISION
+        );
+        assert!(JsonPathTokenizer::default().positions);
     }
 
     /// A string written without an escape holds exactly the bare words its
@@ -927,7 +1234,9 @@ mod tests {
             .collect();
         assert_eq!(path, (0..path.len() as u64).collect::<Vec<_>>());
         // The query side is `standard`'s.
-        let query: Vec<String> = JsonPathTokenizer.tokenize("Renewal DUE").collect();
+        let query: Vec<String> = JsonPathTokenizer::default()
+            .tokenize("Renewal DUE")
+            .collect();
         assert_eq!(query, vec!["renewal", "due"]);
     }
 
@@ -949,9 +1258,12 @@ mod tests {
         let string_terms: Vec<String> = docs
             .iter()
             .map(|doc| {
+                // Under its `[]` path: an array's first element is written
+                // under its positioned path too.
                 let strings: Vec<String> = paths(doc)
                     .into_iter()
                     .filter(|t| t.ends_with(&format!("{SEP}{KIND_STRING}v")))
+                    .filter(|t| any_element_term(t).is_none())
                     .collect();
                 assert_eq!(strings.len(), 1, "{doc}: {strings:?}");
                 strings.into_iter().next().expect("one")
@@ -979,7 +1291,7 @@ mod tests {
         let path = encode_path(&[
             PathStep::Key("a.b"),
             PathStep::Key(""),
-            PathStep::Element,
+            PathStep::At(0),
             PathStep::Key("c]"),
         ]);
         assert_eq!(path, r".a\.b.[].c\]");
@@ -1126,7 +1438,7 @@ mod tests {
         ];
         let mut terms = BTreeSet::new();
         for doc in docs {
-            path_terms(doc, |t| {
+            path_terms(doc, true, |t| {
                 terms.insert(t.to_owned());
             });
             StandardTokenizer.tokenize_each_inline(doc, |t| {
@@ -1177,7 +1489,7 @@ mod tests {
 
     fn steps(v: &[Option<String>]) -> Vec<PathStep<'_>> {
         v.iter()
-            .map(|s| s.as_deref().map_or(PathStep::Element, PathStep::Key))
+            .map(|s| s.as_deref().map_or(PathStep::At(0), PathStep::Key))
             .collect()
     }
 

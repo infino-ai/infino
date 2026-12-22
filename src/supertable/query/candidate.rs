@@ -161,7 +161,7 @@ use crate::{
         manifest::{SuperfileEntry, SuperfileUri},
         query::{
             fts::{IndexedSuperfile, PlanLocations, memos_for_plan},
-            json_index::{JsonColumns, exact_json, json_leaf},
+            json_index::{JsonColumns, exact_json, json_leaf, value_presence},
             prune::PruneLeaf,
             text_match::{TextMatchCall, TextMatchMode, TextQuery, text_match_call},
             word_distance::word_within_call,
@@ -1623,7 +1623,8 @@ fn lower(
         resolve,
         field_id: cols.field_id,
     };
-    if let Some(lookup) = json_leaf(expr, &json) {
+    // So is a comparison of one's value, as the rows holding its path.
+    if let Some(lookup) = json_leaf(expr, &json).or_else(|| value_presence(expr, &json)) {
         return lookup;
     }
     match expr {

@@ -256,6 +256,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableOptions", "writes_without_flag_index", NotACache),
     c(
         "SupertableOptions",
+        "writes_json_path_without_positions",
+        NotACache,
+    ),
+    c(
+        "SupertableOptions",
         "user_centroid_cache",
         Metadata("the table's fine centroids, from its manifest parts: routing"),
     ),
@@ -573,6 +578,19 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("the id sidecar's directory"),
     ),
     c("SuperfileReader", "range_region", NotACache),
+    c("SuperfileReader", "paths_region", NotACache),
+    c(
+        "SuperfileReader",
+        "typed_paths",
+        Metadata("the typed JSON paths' footer and the routes it names"),
+    ),
+    c(
+        "SuperfileReader",
+        "typed_scan_footer",
+        Metadata(
+            "the scan footer spliced with the typed JSON paths' footer, derived from the two alone",
+        ),
+    ),
     c(
         "SuperfileReader",
         "range_directory",

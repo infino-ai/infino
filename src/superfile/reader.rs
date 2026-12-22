@@ -28,7 +28,7 @@ use std::{
     ops::{Deref, Range},
     str,
     sync::{
-        Arc, OnceLock, PoisonError, RwLock,
+        Arc, Mutex, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -92,6 +92,8 @@ use crate::{
         held_buffer_bytes, held_table_bytes,
         id_space::{Admitted, FtsDocId, RowId, SetSpace, row_bitmap},
         ids::{self, PackedIds},
+        json_paths::{self, PathsDirectory},
+        json_paths_scan::{self, PathStats, TypedPaths},
         load_watch::{LoadListener, LoadWatch},
         range::{BLOCK_VALUES, KeyKind, RangeDirectory, same_keys, signed_key},
         vector::{
@@ -364,6 +366,19 @@ pub struct SuperfileReader {
     /// The region's directory, fetched and parsed on the first range read
     /// and kept for the reader's life: a few kilobytes per million rows.
     range_directory: OnceCell<Arc<RangeDirectory>>,
+    /// Where the typed JSON paths region sits, when the superfile carries
+    /// one (`superfile::json_paths`): absent on a table that stores no JSON
+    /// column's paths typed, and on superfiles written before the region
+    /// existed.
+    paths_region: Option<PathsRegionLocation>,
+    /// The region's typed Parquet file, read with the page index
+    /// ([`Self::parquet_metadata_with_page_index`] reads it beside the
+    /// body's), for splicing into the scan footer. `None` inside when the
+    /// region types no path, or could not be read: the scan then parses.
+    typed_paths: OnceCell<Option<Arc<TypedPaths>>>,
+    /// The last scan footer [`Self::with_typed_paths`] spliced, and the one
+    /// it was spliced from: every query over the superfile shares one.
+    typed_scan_footer: Mutex<Option<(Arc<ParquetMetaData>, Arc<ParquetMetaData>)>>,
     /// The `(offset, len)` the resident bytes do not hold, when they are a
     /// local copy with a hole ([`install_resident_parquet`]); every other byte
     /// of them is the file's own.
@@ -1052,6 +1067,11 @@ impl SuperfileReader {
             warn!(%error, "ignoring the range index of a lazily opened superfile");
             None
         });
+        // And the typed paths: the scan parses where they are unusable.
+        let paths_region = paths_region_location(&kv_map, source.size()).unwrap_or_else(|error| {
+            warn!(%error, "ignoring the typed JSON paths of a lazily opened superfile");
+            None
+        });
 
         Ok(Self {
             bytes: None,
@@ -1078,6 +1098,9 @@ impl SuperfileReader {
             id_blocks: OnceCell::new(),
             range_region,
             range_directory: OnceCell::new(),
+            paths_region,
+            typed_paths: OnceCell::new(),
+            typed_scan_footer: Mutex::new(None),
             id_directory: OnceCell::new(),
             resident_hole: None,
             loads: LoadWatch::default(),
@@ -1240,6 +1263,14 @@ impl SuperfileReader {
         //    parsed on the first range read.
         let range_region = range_region_location(&kv_map, bytes.len() as u64)?;
 
+        // 8. Typed JSON paths region (optional): located here, read with the
+        //    page index. A scan parses where it is unusable.
+        let paths_region =
+            paths_region_location(&kv_map, bytes.len() as u64).unwrap_or_else(|error| {
+                warn!(%error, "ignoring the typed JSON paths of a superfile");
+                None
+            });
+
         Ok(Self {
             bytes: Some(bytes),
             footer: ArcSwap::from_pointee(Footer::Resident(arrow_meta)),
@@ -1263,6 +1294,9 @@ impl SuperfileReader {
             id_blocks: OnceCell::new(),
             range_region,
             range_directory: OnceCell::new(),
+            paths_region,
+            typed_paths: OnceCell::new(),
+            typed_scan_footer: Mutex::new(None),
             id_directory: OnceCell::new(),
             resident_hole: None,
             loads: LoadWatch::default(),
@@ -1282,6 +1316,9 @@ impl SuperfileReader {
     /// The Arrow schema counts too: each reader parses its own, field names
     /// and the footer's key-value metadata included, so on a wide table it
     /// rivals the parsed footer.
+    ///
+    /// A superfile with typed JSON paths also counts their footer, and the
+    /// scan footer spliced with it.
     ///
     /// A lazy reader also counts the buffers its sources keep: the open
     /// batch (the file's tail, which carries the footer, and the vector and
@@ -1303,6 +1340,18 @@ impl SuperfileReader {
             .get()
             .filter(|scan| !Arc::ptr_eq(*scan, parquet))
             .map_or(0, |scan| scan.memory_size());
+        // The typed JSON paths' footer, and the scan footer spliced with it.
+        let typed = self
+            .typed_paths
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(0, |typed| typed.memory_size())
+            + self
+                .typed_scan_footer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .map_or(0, |(_, spliced)| spliced.memory_size());
         let scored = self
             .scored_fts
             .read()
@@ -1325,6 +1374,7 @@ impl SuperfileReader {
         parquet.memory_size()
             + schema_heap_bytes(&self.schema)
             + scan
+            + typed
             + scored
             + held_buffer_bytes(&mut buffers)
             + held_table_bytes(&mut tables)
@@ -1415,6 +1465,14 @@ impl SuperfileReader {
             id_directory: self.id_directory.clone(),
             range_region: self.range_region,
             range_directory: self.range_directory.clone(),
+            paths_region: self.paths_region,
+            typed_paths: self.typed_paths.clone(),
+            typed_scan_footer: Mutex::new(
+                self.typed_scan_footer
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ),
             resident_hole: self.resident_hole,
             loads: LoadWatch::default(),
         }
@@ -1498,7 +1556,10 @@ impl SuperfileReader {
         let loaded = self.page_index_loaded.initialized();
         let footer = self.footer.load();
         let parquet = footer.parquet();
-        (loaded || parquet.offset_index().is_some()).then(|| Arc::clone(parquet))
+        // The typed paths load with the page index: until they have, the
+        // load is still to do.
+        let typed = self.paths_region.is_none() || self.typed_paths.initialized();
+        ((loaded || parquet.offset_index().is_some()) && typed).then(|| Arc::clone(parquet))
     }
 
     /// Parquet metadata with the page indexes (column + offset) loaded
@@ -1551,7 +1612,105 @@ impl SuperfileReader {
                 Ok::<_, ReadError>(())
             })
             .await?;
+        self.typed_paths().await;
         Ok(self.parquet_metadata())
+    }
+
+    /// The region's typed Parquet file, read once per reader: its directory,
+    /// then its footer and page index. `None` when the superfile has no
+    /// region, the region types no path or is of another revision of the
+    /// JSON functions, or it cannot be read; the scan then parses, so a
+    /// failure here is logged, not returned.
+    async fn typed_paths(&self) -> Option<Arc<TypedPaths>> {
+        let loc = self.paths_region?;
+        self.typed_paths
+            .get_or_init(|| async {
+                match self.read_typed_paths(loc).await {
+                    Ok(typed) => typed.map(Arc::new),
+                    Err(error) => {
+                        warn!(%error, "ignoring the typed JSON paths of a superfile");
+                        None
+                    }
+                }
+            })
+            .await
+            .clone()
+    }
+
+    /// What JSON function `function` reads at `path` of the JSON column with
+    /// table id `field_id` over every row, from the typed column's
+    /// statistics ([`TypedPaths::stats`]). `None` when the superfile has no
+    /// typed paths or they do not answer it.
+    pub(crate) async fn typed_path_stats(
+        &self,
+        field_id: u32,
+        path: &str,
+        function: usize,
+    ) -> Option<PathStats> {
+        self.typed_paths().await?.stats(field_id, path, function)
+    }
+
+    async fn read_typed_paths(
+        &self,
+        loc: PathsRegionLocation,
+    ) -> Result<Option<TypedPaths>, Box<dyn std::error::Error + Send + Sync>> {
+        let source = self.byte_source();
+        let head = source.range(loc.offset, loc.directory_len).await?;
+        let directory = PathsDirectory::parse(&head)?;
+        if directory.revision != json_paths::REVISION {
+            return Ok(None);
+        }
+        let Some(typed) = directory.typed else {
+            return Ok(None);
+        };
+        if typed.end > loc.len {
+            return Err("typed paths file past the region".into());
+        }
+        let base = loc.offset + typed.start;
+        let len = typed.end - typed.start;
+        let mut fetch = LazyMetadataFetch {
+            source: Arc::new(LazySubSource::new(source, base, len)),
+        };
+        let meta = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .load_and_finish(&mut fetch, len)
+            .await?;
+        Ok(Some(TypedPaths::new(meta, base)?))
+    }
+
+    /// `footer`, this superfile's scan footer, with the typed JSON paths'
+    /// columns spliced in when the superfile has them
+    /// ([`json_paths_scan::splice`]); `footer` itself otherwise. The splice
+    /// is made once per scan footer and shared.
+    pub(crate) fn with_typed_paths(&self, footer: Arc<ParquetMetaData>) -> Arc<ParquetMetaData> {
+        let Some(Some(typed)) = self.typed_paths.get() else {
+            return footer;
+        };
+        let mut slot = self
+            .typed_scan_footer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((from, spliced)) = slot.as_ref()
+            && Arc::ptr_eq(from, &footer)
+        {
+            return Arc::clone(spliced);
+        }
+        match json_paths_scan::splice(&footer, typed) {
+            Ok(spliced) => {
+                let spliced = Arc::new(spliced);
+                *slot = Some((footer, Arc::clone(&spliced)));
+                spliced
+            }
+            Err(error) => {
+                warn!(%error, "ignoring the typed JSON paths of a superfile");
+                footer
+            }
+        }
+    }
+
+    /// Whether the superfile carries a typed JSON paths region.
+    pub(crate) fn has_typed_paths(&self) -> bool {
+        self.paths_region.is_some()
     }
 
     /// The footer a table's scans of this superfile prune by: `derive`
@@ -4506,6 +4665,44 @@ fn range_region_location(
         ));
     }
     Ok(Some(RangeRegionLocation {
+        offset,
+        len,
+        directory_len,
+    }))
+}
+
+/// Where a superfile's typed JSON paths region lives, from the footer
+/// key-values: its range in the file and the length of the directory at its
+/// head. Checked against the file length when it was parsed
+/// ([`paths_region_location`]).
+#[derive(Debug, Clone, Copy)]
+struct PathsRegionLocation {
+    offset: u64,
+    len: u64,
+    directory_len: u64,
+}
+
+fn paths_region_location(
+    kv_map: &footer::KvMap,
+    file_len: u64,
+) -> Result<Option<PathsRegionLocation>, ReadError> {
+    if !all_present(kv_map, kv::PATHS_KEYS) {
+        if any_present(kv_map, kv::PATHS_KEYS) {
+            return Err(ReadError::MalformedKv(
+                "partial inf.paths.* keys present".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    let offset = parse_u64(kv_map, kv::PATHS_OFFSET)?;
+    let len = parse_u64(kv_map, kv::PATHS_LENGTH)?;
+    let directory_len = parse_u64(kv_map, kv::PATHS_DIRECTORY_LENGTH)?;
+    if offset.checked_add(len).is_none_or(|end| end > file_len) || directory_len > len {
+        return Err(ReadError::MalformedKv(
+            "typed JSON paths region out of bounds".into(),
+        ));
+    }
+    Ok(Some(PathsRegionLocation {
         offset,
         len,
         directory_len,

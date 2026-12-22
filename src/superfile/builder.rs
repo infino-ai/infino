@@ -121,6 +121,7 @@ use crate::{
             },
             bm25,
             builder::{FrozenLanes, FtsBuilder, LaneView, TermHeadSink},
+            json_path::JsonPathTokenizer,
             reader::{ColumnLengthStats, ColumnMeta, FtsReader},
             reorder::{
                 BisectParams, ForwardIndex, as_atomic, bisect_order_reported, orient_shorter_first,
@@ -129,6 +130,7 @@ use crate::{
         },
         id_space::{FtsDocId, RowId},
         ids::{self, PackedIdEncoder, PackedIdOutput},
+        json_paths::{self, JsonPathsColumn, PathsRegion},
         range::{self, KeyKind, RangeColumnSpec},
         reader::{KeptRead, KeptRows, interleave_rows},
         stats::SuperfileStats,
@@ -1314,6 +1316,12 @@ pub struct BuilderOptions {
     /// range index region over them (`superfile::range`), built from the
     /// rows as the Parquet body stores them. May be empty.
     pub(crate) range_columns: Vec<String>,
+    /// Columns whose JSON paths the superfile stores typed, by name, each
+    /// with the most paths it types: each must be a stored text column of
+    /// `schema`. The superfile carries the typed JSON paths region over them
+    /// (`superfile::json_paths`), built from the rows as the Parquet body
+    /// stores them. May be empty.
+    pub(crate) json_paths: Vec<(String, usize)>,
     /// Finish on the calling thread alone: no join or parallel encode
     /// inside the pool. Set for a build that is itself one of many pool
     /// tasks running side by side, such as a piece of an append, where a
@@ -1478,6 +1486,7 @@ pub(crate) fn with_raw_id_sidecar_from_self(bytes: &bytes::Bytes) -> bytes::Byte
         raw_ids.as_slice(),
         raw_ids.len() as u64,
         RangeStream::none(),
+        PathsRegion::none(),
         &kvs,
         &mut out,
     )
@@ -1526,6 +1535,7 @@ impl BuilderOptions {
             field_ids_outside_schema: HashMap::new(),
             merge_input_mb: None,
             range_columns: Vec::new(),
+            json_paths: Vec::new(),
             finish_serial: false,
             scratch: None,
             body_omits: HashSet::new(),
@@ -1548,6 +1558,29 @@ impl BuilderOptions {
     pub(crate) fn with_range_columns(mut self, columns: Vec<String>) -> Self {
         self.range_columns = columns;
         self
+    }
+
+    /// Store typed JSON paths for `columns`, each with its cap (see
+    /// [`BuilderOptions::json_paths`]).
+    pub(crate) fn with_json_paths(mut self, columns: Vec<(String, usize)>) -> Self {
+        self.json_paths = columns;
+        self
+    }
+
+    /// The typed-paths columns as the region builder takes them, those of
+    /// them `schema` holds: each with its field id and cap.
+    fn json_paths_columns_in(&self, schema: &Schema) -> Vec<JsonPathsColumn> {
+        self.json_paths
+            .iter()
+            .filter(|(name, _)| schema.index_of(name).is_ok())
+            .filter_map(|(name, cap)| {
+                Some(JsonPathsColumn {
+                    name: name.clone(),
+                    field_id: self.field_id_of_column(name)?.0,
+                    cap: *cap,
+                })
+            })
+            .collect()
     }
 
     /// The range-indexed columns as the region builder takes them: each
@@ -5005,6 +5038,8 @@ impl SuperfileBuilder {
                 ids_length: 0,
                 range_offset: 0,
                 range_length: 0,
+                paths_offset: 0,
+                paths_length: 0,
             });
         }
         let n_docs = self.next_local_doc_id as u64;
@@ -5087,7 +5122,13 @@ impl SuperfileBuilder {
             &self.opts.id_column,
         ));
         let range = range_region_of_batches(&self.batches, &self.parquet_schema, &self.opts)?;
-        splice_body_and_blobs_to(body, fts_file, vec_file, ids, range, &kvs, output)
+        let paths = paths_region_of_batches(
+            &self.batches,
+            &self.parquet_schema,
+            &body.row_group_rows(),
+            &self.opts,
+        )?;
+        splice_body_and_blobs_to(body, fts_file, vec_file, ids, range, paths, &kvs, output)
     }
 
     /// Finish the build with a Parquet body the caller **already encoded** —
@@ -5137,7 +5178,8 @@ impl SuperfileBuilder {
         // the range region reads its columns back from the body.
         let (rows, metadata) = body.rows_source().map_err(BuildError::Io)?;
         let range = range_region_of_body(rows, metadata, &self.opts)?;
-        splice_body_and_blobs_to(body, fts_file, vec_file, ids, range, &kvs, output)
+        let paths = paths_region_of_body(|| body.rows_source(), &self.opts)?;
+        splice_body_and_blobs_to(body, fts_file, vec_file, ids, range, paths, &kvs, output)
     }
 
     /// Rebuild the FTS index from `source`'s stored text, touching nothing
@@ -5292,7 +5334,7 @@ impl SuperfileBuilder {
                 .ok_or_else(malformed)?;
             Ok((len > 0).then_some(at..end))
         };
-        // Blobs follow the body (FTS, vector, ids, range), so it ends at the first one the file
+        // Blobs follow the body (FTS, vector, ids, range, typed paths), so it ends at the first one the file
         // holds; a file with none, such as an old boolean-only one, ends at the footer.
         let vec_region = region(kv::VEC_OFFSET, kv::VEC_LENGTH)?;
         let ids_region = region(kv::IDS_OFFSET, kv::IDS_LENGTH)?;
@@ -5301,6 +5343,7 @@ impl SuperfileBuilder {
             vec_region.clone(),
             ids_region.clone(),
             region(kv::RANGE_OFFSET, kv::RANGE_LENGTH)?,
+            region(kv::PATHS_OFFSET, kv::PATHS_LENGTH)?,
         ]
         .into_iter()
         .flatten()
@@ -5366,6 +5409,8 @@ impl SuperfileBuilder {
         // again from the carried rows, so a column range-indexed since the
         // source was written gets its region here.
         let range = range_region_of_body(body.clone(), source.parquet_metadata(), &self.opts)?;
+        let paths =
+            paths_region_of_body(|| Ok((body.clone(), source.parquet_metadata())), &self.opts)?;
         splice_carried_body_to(
             Cursor::new(&body),
             body.len() as u64,
@@ -5377,6 +5422,7 @@ impl SuperfileBuilder {
             Cursor::new(&ids_bytes),
             ids_bytes.len() as u64,
             range,
+            paths,
             &kvs,
             output,
         )
@@ -5472,6 +5518,7 @@ impl SuperfileBuilder {
             // A hidden vector-index file holds the ids alone: no column to
             // range-index.
             RangeStream::none(),
+            PathsRegion::none(),
             &kvs,
             &mut output,
         )?;
@@ -5811,7 +5858,13 @@ fn fts_builder_for(opts: &BuilderOptions) -> Result<Option<FtsBuilder>, BuildErr
         // The whole chain, not just the base: a column that declares a
         // stopword set or a stemmer must be indexed through them, or the
         // postings would hold unfiltered terms while every query filtered.
-        let tok = chain_tokenizer(fc.analyzer, fc.stopwords, fc.stemmer);
+        let tok = match fc.analyzer {
+            // The terms of the revision the column records: a build carrying
+            // an older one writes that revision's terms, which a query reads
+            // the file by.
+            Analyzer::JsonPath => Arc::new(JsonPathTokenizer::at_revision(fc.analysis_revision())),
+            _ => chain_tokenizer(fc.analyzer, fc.stopwords, fc.stemmer),
+        };
         let id =
             fb.register_column_with_tokenizer(fc.column.clone(), fc.positions, tok, fc.bm25)?;
         if let Some(corpus) = opts.fts_corpus_stats.get(&fc.column) {
@@ -6259,6 +6312,80 @@ fn range_region_of_body<R: ChunkReader + 'static>(
     )
 }
 
+/// The typed JSON paths region over rows the build holds decoded: `batches`,
+/// in the order the body encodes them, under `schema`, cut into the body's
+/// row groups of `row_groups` rows. No region when `opts` stores no column's
+/// paths typed, or the rows hold no JSON path.
+fn paths_region_of_batches(
+    batches: &[RecordBatch],
+    schema: &Schema,
+    row_groups: &[usize],
+    opts: &BuilderOptions,
+) -> Result<PathsRegion, BuildError> {
+    let columns = opts.json_paths_columns_in(schema);
+    if columns.is_empty() {
+        return Ok(PathsRegion::none());
+    }
+    json_paths::build_region(
+        || Ok(batches.iter().cloned().map(Ok)),
+        row_groups,
+        &columns,
+        opts.compression,
+        &opts.scratch_dir(),
+    )
+    .map_err(|e| BuildError::Io(e.into()))
+}
+
+/// The typed JSON paths region over the rows of a Parquet body, for the
+/// columns `opts` stores typed paths of: for a body whose rows the build no
+/// longer holds, or never decoded. `open` gives the body and its metadata;
+/// the rows are read twice, projecting those columns alone, and the
+/// region's row groups repeat the body's.
+fn paths_region_of_body<R, O>(open: O, opts: &BuilderOptions) -> Result<PathsRegion, BuildError>
+where
+    R: ChunkReader + 'static,
+    O: Fn() -> io::Result<(R, Arc<ParquetMetaData>)>,
+{
+    if opts.json_paths.is_empty() {
+        return Ok(PathsRegion::none());
+    }
+    let parquet = |e: ParquetError| BuildError::Io(Error::other(e));
+    let (_, metadata) = open().map_err(BuildError::Io)?;
+    let row_groups: Vec<usize> = metadata
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows() as usize)
+        .collect();
+    let arrow_meta =
+        ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new()).map_err(parquet)?;
+    let columns = opts.json_paths_columns_in(arrow_meta.schema());
+    if columns.is_empty() {
+        return Ok(PathsRegion::none());
+    }
+    let roots: Vec<usize> = columns
+        .iter()
+        .filter_map(|c| arrow_meta.schema().index_of(&c.name).ok())
+        .collect();
+    let projection = ProjectionMask::roots(arrow_meta.parquet_schema(), roots);
+    let read = || -> Result<_, json_paths::RegionError> {
+        let (body, metadata) = open()?;
+        let arrow_meta = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new())?;
+        Ok(
+            ParquetRecordBatchReaderBuilder::new_with_metadata(body, arrow_meta)
+                .with_projection(projection.clone())
+                .build()?,
+        )
+    };
+    json_paths::build_region(
+        read,
+        &row_groups,
+        &columns,
+        opts.compression,
+        &opts.scratch_dir(),
+    )
+    .map_err(|e| BuildError::Io(e.into()))
+}
+
 /// Splice an encoded body, the two on-disk blobs, the packed stable-id
 /// sidecar and the range index region to `output`, streaming the blobs
 /// off disk so neither is ever resident. Cheap relative to the encode —
@@ -6269,6 +6396,7 @@ fn splice_body_and_blobs_to<W: Write, R: Read>(
     vec_file: NamedTempFile,
     ids: PackedIdOutput<R>,
     range: RangeRegion,
+    paths: PathsRegion,
     kvs: &[(String, String)],
     output: W,
 ) -> Result<ParquetLayout, BuildError> {
@@ -6289,6 +6417,7 @@ fn splice_body_and_blobs_to<W: Write, R: Read>(
         Cursor::new(directory).chain(blocks),
         ids_length,
         range,
+        paths,
         &kvs,
         output,
     )?;
@@ -12553,6 +12682,7 @@ mod tests {
             raw_ids.as_slice(),
             raw_ids.len() as u64,
             RangeStream::none(),
+            PathsRegion::none(),
             &kvs,
             &mut out,
         )

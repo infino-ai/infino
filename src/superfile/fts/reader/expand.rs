@@ -1864,7 +1864,7 @@ mod tests {
         b.register_column_with_tokenizer(
             "body".into(),
             false,
-            Arc::new(JsonPathTokenizer),
+            Arc::new(JsonPathTokenizer::default()),
             Bm25Params::STANDARD,
         )
         .expect("register column");
@@ -1879,7 +1879,7 @@ mod tests {
         let key = PathStep::Key;
         let mut want = vec![
             (encode_path(&[key("tags")]), 2),
-            (encode_path(&[key("tags"), PathStep::Element]), 1),
+            (encode_path(&[key("tags"), PathStep::At(0)]), 1),
             (encode_path(&[key("user")]), 3),
             (encode_path(&[key("user"), key("age")]), 1),
             (encode_path(&[key("user"), key("name")]), 2),
