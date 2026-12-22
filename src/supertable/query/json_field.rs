@@ -38,14 +38,18 @@
 //! and ties are ordered by `_id`.
 //!
 //! The cost is the rows read: those holding the path and one of the query's
-//! words. A word common across the documents reads many rows.
+//! words. A word common across the documents reads many rows. A ranked
+//! search of more than one word or phrase, a prefix's words among them,
+//! reads them twice: once for the document frequencies its order waits on,
+//! then to keep each superfile's best rows. Whatever it reads, a ranked
+//! search keeps at most about `k` rows of each superfile.
 //!
 //! Not taken: fuzzy terms (`word~N`) and phrases with a slop, which are
 //! refused.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, mem::size_of, sync::Arc};
 
-use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
+use arrow_array::{Array, ArrayRef, Decimal128Array, RecordBatch, cast::AsArray};
 use arrow_schema::DataType;
 use datafusion::error::Result as DfResult;
 use rayon::ThreadPool;
@@ -236,6 +240,11 @@ struct FieldQuery {
     negative_phrases: Vec<Phrase<String>>,
     /// For an exact match, the value the field's text must equal.
     exact: Option<String>,
+    /// Each term's number in `terms`.
+    numbers: HashMap<String, usize>,
+    /// By term number, the atoms ([`Self::atoms`]' order) the term is
+    /// scored as on its own: a must, a should, or both.
+    term_atoms: Vec<Vec<usize>>,
 }
 
 impl FieldQuery {
@@ -294,7 +303,27 @@ impl FieldQuery {
             .iter()
             .map(|p| p.map(|t| t.to_string()))
             .collect();
-        Ok(q)
+        Ok(q.numbered())
+    }
+
+    /// `self` with its terms' numbers and atoms filled in.
+    fn numbered(mut self) -> Self {
+        self.numbers = self
+            .terms
+            .iter()
+            .enumerate()
+            .map(|(t, term)| (term.clone(), t))
+            .collect();
+        let mut term_atoms = vec![Vec::new(); self.terms.len()];
+        for (atom, &t) in self.musts.iter().enumerate() {
+            term_atoms[t].push(atom);
+        }
+        let shoulds_at = self.musts.len() + self.must_phrases.len();
+        for (i, &t) in self.shoulds.iter().enumerate() {
+            term_atoms[t].push(shoulds_at + i);
+        }
+        self.term_atoms = term_atoms;
+        self
     }
 
     /// `query` as a search parses it; `None` when it holds no word at all.
@@ -321,6 +350,7 @@ impl FieldQuery {
             exact: Some(value.to_owned()),
             ..Self::default()
         }
+        .numbered()
     }
 
     fn has_musts(&self) -> bool {
@@ -376,12 +406,26 @@ impl FieldQuery {
             });
         FieldRead {
             words: words.len() as u64,
-            tfs: self.terms.iter().map(|t| tf(t)).collect(),
+            tfs: self.term_tfs(&at),
             must_phrases: self.must_phrases.iter().map(numbered_tf).collect(),
             should_phrases: self.should_phrases.iter().map(numbered_tf).collect(),
             excluded,
             equals: self.exact.as_deref() == Some(text),
         }
+    }
+
+    /// Each of the query's terms that `at` (a text's words and their
+    /// positions) holds, by number, with its frequency.
+    fn term_tfs(&self, at: &HashMap<&str, Vec<u32>>) -> Vec<(usize, u32)> {
+        let mut tfs: Vec<(usize, u32)> = at
+            .iter()
+            .filter_map(|(word, positions)| {
+                let tf = u32::try_from(positions.len()).unwrap_or(u32::MAX);
+                self.numbers.get(*word).map(|&t| (t, tf))
+            })
+            .collect();
+        tfs.sort_unstable();
+        tfs
     }
 
     /// Whether a row whose field read as `read` is a match.
@@ -392,11 +436,11 @@ impl FieldQuery {
         if read.excluded {
             return false;
         }
-        if self.musts.iter().any(|&t| read.tfs[t] == 0) || read.must_phrases.contains(&0) {
+        if self.musts.iter().any(|&t| read.tf(t) == 0) || read.must_phrases.contains(&0) {
             return false;
         }
         self.has_musts()
-            || self.shoulds.iter().any(|&t| read.tfs[t] > 0)
+            || self.shoulds.iter().any(|&t| read.tf(t) > 0)
             || read.should_phrases.iter().any(|&tf| tf > 0)
     }
 
@@ -407,13 +451,31 @@ impl FieldQuery {
         self.musts.len() + self.must_phrases.len() + self.shoulds.len() + self.should_phrases.len()
     }
 
-    /// Each atom's frequency in `read`, in [`Self::atoms`]' order, pushed to
-    /// `out`.
-    fn atom_tfs(&self, read: &FieldRead, out: &mut Vec<u32>) {
-        out.extend(self.musts.iter().map(|&t| read.tfs[t]));
-        out.extend_from_slice(&read.must_phrases);
-        out.extend(self.shoulds.iter().map(|&t| read.tfs[t]));
-        out.extend_from_slice(&read.should_phrases);
+    /// The atoms `read` holds, in [`Self::atoms`]' order, each with its
+    /// frequency. A prefix's query has an atom per word, and a row holds
+    /// few of them, so only those it holds are listed.
+    fn atom_tfs(&self, read: &FieldRead) -> Vec<(usize, u32)> {
+        let mut tfs: Vec<(usize, u32)> = read
+            .tfs
+            .iter()
+            .flat_map(|&(t, tf)| self.term_atoms[t].iter().map(move |&atom| (atom, tf)))
+            .collect();
+        let must_phrases_at = self.musts.len();
+        let should_phrases_at = must_phrases_at + self.must_phrases.len() + self.shoulds.len();
+        let phrases = read
+            .must_phrases
+            .iter()
+            .enumerate()
+            .map(|(i, &tf)| (must_phrases_at + i, tf))
+            .chain(
+                read.should_phrases
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &tf)| (should_phrases_at + i, tf)),
+            );
+        tfs.extend(phrases.filter(|&(_, tf)| tf > 0));
+        tfs.sort_unstable();
+        tfs
     }
 
     /// Each atom's idf, in [`Self::atoms`]' order, from each term's `idf`:
@@ -431,16 +493,22 @@ impl FieldQuery {
     }
 }
 
-/// A matching row's score from its atoms' frequencies `tfs`: each atom it
-/// holds adds `idf · tf / (tf + norm)`.
-fn score(idfs: &[f32], tfs: &[u32], norm: f32) -> f32 {
+/// A matching row's score from the atoms it holds, `tfs`
+/// ([`FieldQuery::atom_tfs`]): each adds `idf · tf / (tf + norm)`.
+fn score(idfs: &[f32], tfs: &[(usize, u32)], norm: f32) -> f32 {
     let mut score = 0.0f32;
-    for (&idf, &tf) in idfs.iter().zip(tfs) {
-        if tf > 0 {
-            score += idf * tf as f32 / (tf as f32 + norm);
-        }
+    for &(atom, tf) in tfs {
+        score += idfs[atom] * tf as f32 / (tf as f32 + norm);
     }
     score
+}
+
+/// The length a text column stores and scores a row read as `read` at.
+fn stored_len(read: &FieldRead) -> u32 {
+    let words = u32::try_from(read.words)
+        .unwrap_or(u32::MAX)
+        .min(DOC_LENGTH_STORED_MAX);
+    bm25::stored_len(words)
 }
 
 /// A row's field text, read against a query.
@@ -448,8 +516,8 @@ fn score(idfs: &[f32], tfs: &[u32], norm: f32) -> f32 {
 struct FieldRead {
     /// The field's words.
     words: u64,
-    /// Each scored term's frequency.
-    tfs: Vec<u32>,
+    /// Each scored term the text holds, by number, with its frequency.
+    tfs: Vec<(usize, u32)>,
     /// Each must phrase's frequency.
     must_phrases: Vec<u32>,
     /// Each should phrase's frequency.
@@ -460,43 +528,71 @@ struct FieldRead {
     equals: bool,
 }
 
+impl FieldRead {
+    /// The frequency of term `t`.
+    fn tf(&self, t: usize) -> u32 {
+        self.tfs
+            .binary_search_by_key(&t, |&(term, _)| term)
+            .map_or(0, |at| self.tfs[at].1)
+    }
+}
+
 /// What a field search keeps of the rows that match.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Keep {
     /// Every matching row, unranked.
     Rows,
-    /// The rows to rank, at the table's average field length `avgdl`. A
-    /// query of one atom keeps only each superfile's `k` best rows, and the
-    /// rows tied with the last of them: its rows' order is the order of
-    /// `tf / (tf + norm)`, whatever the atom's idf. A query of several atoms
-    /// keeps every matching row, since their order waits on the table's
-    /// document frequencies.
-    Ranked {
+    /// No row: a read only for the rows whose field has words and each
+    /// term's document frequency.
+    Counts,
+    /// A query of one atom, whose idf is not known yet: each superfile's
+    /// `k` best rows, by `tf / (tf + norm)` at the table's average field
+    /// length `avgdl`, the order its score gives them whatever the idf
+    /// ([`Kept::cut`]).
+    OneAtom {
         k: usize,
         avgdl: f32,
         params: Bm25Params,
     },
+    /// Each superfile's `k` best rows by their score at the atoms' idfs
+    /// `idfs`, then by `_id`, the order the search returns them in.
+    Scored {
+        k: usize,
+        avgdl: f32,
+        params: Bm25Params,
+        idfs: Arc<[f32]>,
+    },
 }
 
-/// Rows a single-atom search keeps of a superfile before it cuts them to
-/// the best `k`, unless `k` is larger.
+impl Keep {
+    /// Whether rows are kept to rank, and so with their `_id`.
+    fn ranked(&self) -> bool {
+        matches!(self, Self::OneAtom { .. } | Self::Scored { .. })
+    }
+}
+
+/// Rows a ranked search keeps of a superfile before it cuts them to the
+/// best `k`, unless `k` is larger.
 const KEPT_ROWS: usize = 4096;
 
-/// The relative margin a single-atom cut keeps below its `k`-th key, so
-/// that float rounding in the score never drops a row the score would
-/// place in the top `k`.
+/// The relative margin a one-atom cut keeps below its `k`-th key, so that
+/// float rounding in the score never drops a row the score would place in
+/// the top `k`.
 const CUT_MARGIN: f32 = 1e-4;
 
 /// The rows of one superfile a field search keeps: their row numbers and,
-/// to rank, each row's stored length and its atoms' frequencies
-/// ([`FieldQuery::atom_tfs`]), laid flat.
+/// to rank, their `_id`s and what they are ranked by ([`Keep`]).
 #[derive(Debug, Default)]
 struct Kept {
-    /// Atoms per row: 0 when unranked.
-    atoms: usize,
     rows: Vec<u32>,
+    /// Ranked: each row's `_id`.
+    ids: Vec<i128>,
+    /// One atom: each row's stored length.
     lens: Vec<u32>,
+    /// One atom: each row's frequency of the atom.
     tfs: Vec<u32>,
+    /// Scored: each row's score.
+    scores: Vec<f32>,
     /// Rows at the front of `rows` the search's row check has passed.
     checked: usize,
     /// Matching rows that passed the check, cut or not.
@@ -510,21 +606,41 @@ impl Kept {
 
     /// Bytes held.
     fn bytes(&self) -> usize {
-        (self.rows.capacity() + self.lens.capacity() + self.tfs.capacity())
-            * std::mem::size_of::<u32>()
+        (self.rows.capacity() + self.lens.capacity() + self.tfs.capacity()) * size_of::<u32>()
+            + self.ids.capacity() * size_of::<i128>()
+            + self.scores.capacity() * size_of::<f32>()
     }
 
-    /// Keep `row`, whose field read as `read`.
-    fn push(&mut self, row: u32, read: &FieldRead, query: &FieldQuery) {
-        self.rows.push(row);
-        if self.atoms > 0 {
-            // The length a text column stores and scores a row at.
-            let words = u32::try_from(read.words)
-                .unwrap_or(u32::MAX)
-                .min(DOC_LENGTH_STORED_MAX);
-            self.lens.push(bm25::stored_len(words));
-            query.atom_tfs(read, &mut self.tfs);
+    /// Keep `row`, with `_id` `id` when ranked, whose field read as `read`,
+    /// as `keep` keeps it.
+    fn push(
+        &mut self,
+        row: u32,
+        id: Option<i128>,
+        read: &FieldRead,
+        query: &FieldQuery,
+        keep: &Keep,
+    ) {
+        match keep {
+            Keep::Counts => return,
+            Keep::Rows => {}
+            Keep::OneAtom { .. } => {
+                self.lens.push(stored_len(read));
+                let tf = query.atom_tfs(read).first().map_or(0, |&(_, tf)| tf);
+                self.tfs.push(tf);
+            }
+            Keep::Scored {
+                avgdl,
+                params,
+                idfs,
+                ..
+            } => {
+                let norm = params.dl_norm_k1(stored_len(read), *avgdl);
+                self.scores.push(score(idfs, &query.atom_tfs(read), norm));
+            }
         }
+        self.rows.push(row);
+        self.ids.extend(id);
     }
 
     /// Keep, of the rows not yet checked, those `check` passes.
@@ -555,27 +671,46 @@ impl Kept {
 
     /// Keep the rows whose index `keep` marks, in their order.
     fn retain(&mut self, keep: &[bool]) {
-        let atoms = self.atoms;
-        let mut to = 0;
-        for (i, _) in keep.iter().enumerate().filter(|(_, keep)| **keep) {
-            self.rows[to] = self.rows[i];
-            if atoms > 0 {
-                self.lens[to] = self.lens[i];
-                self.tfs.copy_within(i * atoms..(i + 1) * atoms, to * atoms);
-            }
-            to += 1;
-        }
-        self.rows.truncate(to);
-        self.lens.truncate(if atoms > 0 { to } else { 0 });
-        self.tfs.truncate(to * atoms);
+        retain_marked(&mut self.rows, keep);
+        retain_marked(&mut self.ids, keep);
+        retain_marked(&mut self.lens, keep);
+        retain_marked(&mut self.tfs, keep);
+        retain_marked(&mut self.scores, keep);
     }
 
-    /// Cut a single-atom search's rows, every one checked, to the `k` best
-    /// and every row within [`CUT_MARGIN`] of the `k`-th ([`Keep::Ranked`]).
-    fn cut(&mut self, k: usize, avgdl: f32, params: &Bm25Params) {
+    /// Cut a ranked search's rows, every one checked, to those that may
+    /// place in its top `k` ([`Keep`]).
+    fn cut(&mut self, keep: &Keep) {
         debug_assert_eq!(self.checked, self.len());
-        if self.atoms != 1 || self.len() <= k {
+        let marks = match keep {
+            Keep::OneAtom { k, avgdl, params } => self.best_of_one_atom(*k, *avgdl, params),
+            Keep::Scored { k, .. } => self.best_scored(*k),
+            Keep::Rows | Keep::Counts => None,
+        };
+        let Some(marks) = marks else {
             return;
+        };
+        self.retain(&marks);
+        self.checked = self.len();
+        let room = self.len().max(KEPT_ROWS);
+        self.rows.shrink_to(room);
+        self.ids.shrink_to(room);
+        self.lens.shrink_to(room);
+        self.tfs.shrink_to(room);
+        self.scores.shrink_to(room);
+    }
+
+    /// Of a one-atom search's rows, those that may place in its top `k`:
+    /// every row whose key `tf / (tf + norm)` is within [`CUT_MARGIN`] of
+    /// the `k`-th best, and of the rows with one frequency and one length,
+    /// which score the same whatever the idf and so order by `_id`, only
+    /// the first `k`. `None` when every row may.
+    fn best_of_one_atom(&self, k: usize, avgdl: f32, params: &Bm25Params) -> Option<Vec<bool>> {
+        if self.len() <= k {
+            return None;
+        }
+        if k == 0 {
+            return Some(vec![false; self.len()]);
         }
         let keys: Vec<f32> = (0..self.len())
             .map(|i| {
@@ -583,21 +718,62 @@ impl Kept {
                 tf / (tf + params.dl_norm_k1(self.lens[i], avgdl))
             })
             .collect();
-        let keep: Vec<bool> = match k {
-            0 => vec![false; keys.len()],
-            k => {
-                let mut sorted = keys.clone();
-                let (_, &mut kth, _) = sorted.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
-                let floor = kth * (1.0 - CUT_MARGIN);
-                keys.iter().map(|&key| key >= floor).collect()
+        let mut sorted = keys.clone();
+        let (_, &mut kth, _) = sorted.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+        let floor = kth * (1.0 - CUT_MARGIN);
+        let mut near: Vec<usize> = (0..self.len()).filter(|&i| keys[i] >= floor).collect();
+        near.sort_unstable_by_key(|&i| (self.tfs[i], self.lens[i], self.ids[i]));
+        let mut marks = vec![false; self.len()];
+        let mut group = None;
+        let mut taken = 0;
+        for i in near {
+            let at = (self.tfs[i], self.lens[i]);
+            if group != Some(at) {
+                group = Some(at);
+                taken = 0;
             }
-        };
-        self.retain(&keep);
-        self.checked = self.len();
-        self.rows.shrink_to(self.len().max(KEPT_ROWS));
-        self.lens.shrink_to(self.len().max(KEPT_ROWS));
-        self.tfs.shrink_to(self.len().max(KEPT_ROWS));
+            if taken < k {
+                marks[i] = true;
+                taken += 1;
+            }
+        }
+        Some(marks)
     }
+
+    /// Of a scored search's rows, its `k` best by score, then `_id`.
+    /// `None` when every row is.
+    fn best_scored(&self, k: usize) -> Option<Vec<bool>> {
+        if self.len() <= k {
+            return None;
+        }
+        let mut marks = vec![false; self.len()];
+        if k > 0 {
+            let mut order: Vec<usize> = (0..self.len()).collect();
+            order.select_nth_unstable_by(k - 1, |&a, &b| {
+                self.scores[b]
+                    .total_cmp(&self.scores[a])
+                    .then(self.ids[a].cmp(&self.ids[b]))
+            });
+            for &i in &order[..k] {
+                marks[i] = true;
+            }
+        }
+        Some(marks)
+    }
+}
+
+/// Keep the values of `values` whose index `keep` marks, in their order;
+/// an empty `values` (one a search does not keep) stays empty.
+fn retain_marked<T: Copy>(values: &mut Vec<T>, keep: &[bool]) {
+    if values.is_empty() {
+        return;
+    }
+    let mut to = 0;
+    for (i, _) in keep.iter().enumerate().filter(|(_, keep)| **keep) {
+        values[to] = values[i];
+        to += 1;
+    }
+    values.truncate(to);
 }
 
 /// What one superfile gave a field search.
@@ -697,7 +873,8 @@ impl SupertableReader {
             shoulds: (0..terms.len()).collect(),
             terms,
             ..FieldQuery::default()
-        };
+        }
+        .numbered();
         let (hits, _) = self
             .bm25_field_ranked(field, query, k, None, None, None, false)
             .await?;
@@ -883,9 +1060,25 @@ impl SupertableReader {
         };
         let avgdl = bm25::stored_avgdl(corpus.avgdl());
         let scoring = Arc::new(query);
-        let keep = Keep::Ranked { k, avgdl, params };
+        let atoms = scoring.atoms();
+        // One atom's rows order by `tf / (tf + norm)` whatever its idf, so
+        // one read counts the rows and keeps the best of them. More atoms'
+        // order waits on every term's document frequency: a first read
+        // counts them, and a second keeps each superfile's best rows by
+        // score.
+        let (first, first_scope, first_check) = match atoms {
+            1 => (Keep::OneAtom { k, avgdl, params }, scope, check.clone()),
+            _ => (Keep::Counts, None, None),
+        };
         let reads = self
-            .read_field(&field, superfiles, Arc::clone(&scoring), scope, check, keep)
+            .read_field(
+                &field,
+                superfiles.clone(),
+                Arc::clone(&scoring),
+                first_scope,
+                first_check,
+                first,
+            )
             .await?;
         // A row whose field has words is counted by its file's dictionary;
         // more of them than it counts means the dictionary and the rows
@@ -918,48 +1111,52 @@ impl SupertableReader {
         }
         let idf: Vec<f32> = df.iter().map(|&df| bm25::idf(total.rows, df)).collect();
         let idfs = scoring.atom_idfs(&idf);
-        let atoms = idfs.len();
+        let reads = match atoms {
+            1 => reads,
+            _ => {
+                drop(reads);
+                let keep = Keep::Scored {
+                    k,
+                    avgdl,
+                    params,
+                    idfs: Arc::from(idfs.as_slice()),
+                };
+                self.read_field(&field, superfiles, scoring, scope, check, keep)
+                    .await?
+            }
+        };
         let count = match exact_count {
             true => reads.iter().map(|read| read.kept.matched).sum(),
             false => 0,
         };
-        let mut hits: Vec<(f32, usize, u32)> = Vec::new();
-        for (file, read) in reads.iter().enumerate() {
+        let mut hits: Vec<(f32, i128, SuperfileUri, u32)> = Vec::new();
+        for read in &reads {
             let kept = &read.kept;
             for (i, &row) in kept.rows.iter().enumerate() {
-                let norm = params.dl_norm_k1(kept.lens[i], avgdl);
-                let tfs = &kept.tfs[i * atoms..(i + 1) * atoms];
-                hits.push((score(&idfs, tfs, norm), file, row));
+                let score = match atoms {
+                    1 => {
+                        let norm = params.dl_norm_k1(kept.lens[i], avgdl);
+                        score(&idfs, &[(0, kept.tfs[i])], norm)
+                    }
+                    _ => kept.scores[i],
+                };
+                hits.push((score, kept.ids[i], read.entry.uri, row));
             }
         }
-        // The best `k`, and every hit tied with the last of them: ties are
-        // ordered by `_id`, as a column's search orders them, and every hit
-        // carries its `_id` (hybrid search joins its two lists on it).
-        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
-        if let Some(&(kth, _, _)) = hits.get(k.saturating_sub(1))
-            && k > 0
-        {
-            hits.retain(|hit| hit.0 >= kth);
-        } else if k == 0 {
-            hits.clear();
-        }
-        let mut hits: Vec<SuperfileHit> = hits
+        // Ties are ordered by `_id`, as a column's search orders them, and
+        // every hit carries its `_id` (hybrid search joins its two lists on
+        // it).
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        hits.truncate(k);
+        let hits = hits
             .into_iter()
-            .map(|(score, file, row)| SuperfileHit {
-                superfile: reads[file].entry.uri,
+            .map(|(score, id, superfile, row)| SuperfileHit {
+                superfile,
                 local_doc_id: row,
                 score,
-                stable_id: None,
+                stable_id: Some(id),
             })
             .collect();
-        drop(reads);
-        dispatch::attach_stable_ids_to_hits(self, &mut hits).await?;
-        hits.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then(a.stable_id.cmp(&b.stable_id))
-        });
-        hits.truncate(k);
         Ok((hits, count))
     }
 
@@ -978,8 +1175,15 @@ impl SupertableReader {
     ) -> Result<Vec<FileRead>, QueryError> {
         let manifest = Arc::clone(self.manifest());
         let stored = manifest.stored_schema();
-        let out_schema =
-            hit_output_schema(&stored, &[field.column.as_str()]).map_err(QueryError::DataFusion)?;
+        // A ranked read takes each row's `_id` beside its text: ties order
+        // by it, and a superfile keeps only the rows that may place.
+        let mut names = vec![field.column.clone()];
+        if keep.ranked() {
+            names.push(self.options().id_column.clone());
+        }
+        let names = Arc::new(names);
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let out_schema = hit_output_schema(&stored, &name_refs).map_err(QueryError::DataFusion)?;
 
         // Where a hit may come from: every superfile, or the scope's
         // superfiles and, where it bounds them, its rows.
@@ -1016,6 +1220,8 @@ impl SupertableReader {
                 let op_stats = op_stats.clone();
                 let eligible = eligible.clone();
                 let check = check.clone();
+                let keep = keep.clone();
+                let names = Arc::clone(&names);
                 async move {
                     let pool: &ThreadPool = &manifest.options.reader_pool;
                     let (candidates, _) = plan
@@ -1052,20 +1258,16 @@ impl SupertableReader {
                             "while keeping a JSON field search's matching rows, {over}"
                         ))
                     })?;
-                    let (atoms, mut cut_at) = match keep {
-                        Keep::Rows => (0, None),
-                        Keep::Ranked { k, .. } => {
-                            let atoms = query.atoms();
-                            let cut_at = (atoms == 1).then(|| k.saturating_mul(2).max(KEPT_ROWS));
-                            (atoms, cut_at)
+                    let mut cut_at = match keep {
+                        Keep::OneAtom { k, .. } | Keep::Scored { k, .. } => {
+                            Some(k.saturating_mul(2).max(KEPT_ROWS))
                         }
+                        Keep::Rows | Keep::Counts => None,
                     };
+                    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
                     let mut texts = 0u64;
                     let mut df = vec![0u64; query.terms.len()];
-                    let mut kept = Kept {
-                        atoms,
-                        ..Kept::default()
-                    };
+                    let mut kept = Kept::default();
                     let mut rows = candidates.iter();
                     loop {
                         let chunk: Vec<u32> = rows.by_ref().take(READ_ROWS).collect();
@@ -1076,7 +1278,7 @@ impl SupertableReader {
                             &manifest,
                             &r,
                             chunk.clone(),
-                            &[field.column.as_str()],
+                            &name_refs,
                             &out_schema,
                             &op_stats,
                         )
@@ -1090,21 +1292,34 @@ impl SupertableReader {
                         })?;
                         let column = Arc::clone(batch.column(0));
                         let pooled_field = Arc::clone(&field);
+                        let ids = match keep.ranked() {
+                            true => Some(
+                                batch
+                                    .column(1)
+                                    .as_any()
+                                    .downcast_ref::<Decimal128Array>()
+                                    .ok_or_else(|| {
+                                        QueryError::Internal("_id column missing".into())
+                                    })?
+                                    .clone(),
+                            ),
+                            false => None,
+                        };
                         let pooled_query = Arc::clone(&query);
                         let fields = run_on_pool(Some(pool), "JSON field read", move || {
                             read_fields(&column, &pooled_field, &pooled_query)
                         })
                         .await
                         .map_err(QueryError::internal)??;
-                        for (&row, field_read) in chunk.iter().zip(fields) {
+                        for (at, (&row, field_read)) in chunk.iter().zip(fields).enumerate() {
                             let Some(field_read) = field_read else {
                                 continue;
                             };
                             if field_read.words > 0 {
                                 texts += 1;
                             }
-                            for (df, &tf) in df.iter_mut().zip(&field_read.tfs) {
-                                *df += u64::from(tf > 0);
+                            for &(t, _) in &field_read.tfs {
+                                df[t] += 1;
                             }
                             let in_scope = match &hit_rows {
                                 None => false,
@@ -1114,22 +1329,21 @@ impl SupertableReader {
                             let hit =
                                 in_scope && !deleted.as_ref().is_some_and(|d| d.contains(row));
                             if hit && query.matches(&field_read) {
-                                kept.push(row, &field_read, &query);
+                                let id = ids.as_ref().map(|ids| ids.value(at));
+                                kept.push(row, id, &field_read, &query, &keep);
                             }
                         }
-                        if let (Some(at), Keep::Ranked { k, avgdl, params }) = (cut_at, keep)
+                        if let Some(at) = cut_at
                             && kept.len() >= at
                         {
                             kept.check(check.as_deref(), &r).await?;
-                            kept.cut(k, avgdl, &params);
+                            kept.cut(&keep);
                             cut_at = Some(at.max(kept.len().saturating_mul(2)));
                         }
                         hold(&mut held, kept.bytes())?;
                     }
                     kept.check(check.as_deref(), &r).await?;
-                    if let Keep::Ranked { k, avgdl, params } = keep {
-                        kept.cut(k, avgdl, &params);
-                    }
+                    kept.cut(&keep);
                     hold(&mut held, kept.bytes())?;
                     Ok(FileRead {
                         entry,

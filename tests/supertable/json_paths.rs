@@ -11,6 +11,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    iter::repeat_n,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -19,7 +20,7 @@ use arrow::{
     compute::{cast, concat_batches, sort_to_indices, take},
     util::pretty::pretty_format_batches,
 };
-use arrow_array::{Int64Array, LargeStringArray, RecordBatch, cast::AsArray};
+use arrow_array::{Int64Array, LargeStringArray, RecordBatch, cast::AsArray, types::Int64Type};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use datafusion::prelude::{col, lit};
@@ -1157,16 +1158,43 @@ fn a_json_field_search_refuses_what_it_cannot_answer() {
     assert_eq!(none.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
 }
 
+/// Rows the memory-budget table holds.
+const BUDGET_ROWS: i64 = 60_000;
+/// The connection budget its bounded searches run under: far less than its
+/// matching rows would take kept whole.
+const BUDGET_BYTES: u64 = 768 * 1024;
+/// A budget for the SQL prefix search: SQL's own share of a query's budget
+/// and room for the rows a ranked search keeps, far below the rows its
+/// words match.
+const SQL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+/// A budget below what an unranked match of every row keeps.
+const TIGHT_BUDGET_BYTES: u64 = 64 * 1024;
+/// Most times a row's field `c` holds `common`.
+const COMMON_REPEATS: i64 = 13;
+/// Most times a row's field `c` holds `filler`.
+const FILLER_REPEATS: i64 = 11;
+/// Distinct `w…` words across the rows' field `c`, for a prefix to expand
+/// to.
+const PREFIX_WORDS: i64 = 97;
+
 /// Documents whose field `c` holds `common` a few times among a few other
-/// words, so the rows rank at many distinct scores.
+/// words, so the rows rank at many distinct scores, and whose field `s`
+/// holds `ok` in every row, so every row ties.
 fn common_rows(first: i64, n: i64) -> RecordBatch {
     let seqs: Vec<i64> = (first..first + n).collect();
     let docs: Vec<Option<String>> = seqs
         .iter()
         .map(|&seq| {
-            let mut words = vec!["common"; (seq % 13 + 1) as usize];
-            words.extend(std::iter::repeat_n("filler", (seq % 11) as usize));
-            Some(format!(r#"{{"c":"{}","n":{seq}}}"#, words.join(" ")))
+            let mut words = vec!["common".to_owned(); (seq % COMMON_REPEATS + 1) as usize];
+            words.extend(repeat_n(
+                "filler".to_owned(),
+                (seq % FILLER_REPEATS) as usize,
+            ));
+            words.push(format!("w{}", seq % PREFIX_WORDS));
+            Some(format!(
+                r#"{{"c":"{}","s":"ok","n":{seq}}}"#,
+                words.join(" ")
+            ))
         })
         .collect();
     RecordBatch::try_new(
@@ -1180,13 +1208,13 @@ fn common_rows(first: i64, n: i64) -> RecordBatch {
 }
 
 /// What a field search keeps of a superfile's matching rows is charged to
-/// the connection's memory budget. A search of one word keeps each
-/// superfile's best `k` rows, and fits a budget that a search of two words,
-/// whose ranking needs every matching row, does not.
+/// the connection's memory budget, and a ranked search keeps about `k` of
+/// them whatever it matches: a search of one word, of several words, of a
+/// phrase or of a prefix, and one whose every row ties, each fits a budget
+/// far below its matching rows and answers as it does unbounded. Unranked,
+/// a match keeps every matching row, and does not fit a tighter one.
 #[test]
 fn a_json_field_search_keeps_its_rows_within_the_memory_budget() {
-    const ROWS: i64 = 60_000;
-    const BUDGET_BYTES: u64 = 768 * 1024;
     let dir = TempDir::new().expect("tempdir");
     let root = dir.path().to_str().expect("utf-8 path");
     {
@@ -1200,7 +1228,9 @@ fn a_json_field_search_keeps_its_rows_within_the_memory_budget() {
                     .json_paths(JsonPaths::new("doc").cap(CAP)),
             )
             .expect("create");
-        table.append(&common_rows(0, ROWS), None).expect("append");
+        table
+            .append(&common_rows(0, BUDGET_ROWS), None)
+            .expect("append");
     }
     let unbounded = connect(root).expect("connect");
     let bounded = connect_with(
@@ -1208,30 +1238,69 @@ fn a_json_field_search_keeps_its_rows_within_the_memory_budget() {
         ConnectOptions::new().with_connection_memory_budget_bytes(BUDGET_BYTES),
     )
     .expect("connect with a budget");
-    let seqs = |db: &Connection, query: &str| -> Result<Vec<i64>, String> {
-        let batches = db
-            .open_table("t")
-            .expect("open")
-            .bm25_search("doc.c", query, 10, Bm25SearchOptions::new(), Some(&["seq"]))
-            .map_err(|e| e.to_string())?;
-        Ok(batches
+    let column = |batches: Vec<RecordBatch>| -> Vec<i64> {
+        batches
             .iter()
-            .flat_map(|b| {
-                b.column(0)
-                    .as_primitive::<arrow_array::types::Int64Type>()
-                    .values()
-                    .to_vec()
-            })
-            .collect())
+            .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+            .collect()
     };
-    let best = seqs(&bounded, "common").expect("one word fits the budget");
-    assert_eq!(best.len(), 10);
-    assert_eq!(best, seqs(&unbounded, "common").expect("unbounded"));
-    let error = seqs(&bounded, "common filler").expect_err("two words keep every row");
-    assert!(error.contains("matching rows"), "{error}");
+    let ranked = |db: &Connection, field: &str, query: &str| -> Result<Vec<i64>, String> {
+        db.open_table("t")
+            .expect("open")
+            .bm25_search(field, query, 10, Bm25SearchOptions::new(), Some(&["seq"]))
+            .map(column)
+            .map_err(|e| e.to_string())
+    };
+    for (field, query) in [
+        ("doc.c", "common"),
+        ("doc.c", "common filler"),
+        ("doc.c", "\"common filler\" w3"),
+        ("doc.s", "ok"),
+    ] {
+        let best = ranked(&bounded, field, query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        assert_eq!(best.len(), 10, "{query}");
+        assert_eq!(
+            best,
+            ranked(&unbounded, field, query).expect("unbounded"),
+            "{query}"
+        );
+    }
+    // SQL reserves its own share of the budget before it runs, so the
+    // prefix search, which only SQL offers, runs under a budget that holds
+    // that share and far less than the rows its words match.
+    let sql_bounded = connect_with(
+        root,
+        ConnectOptions::new().with_connection_memory_budget_bytes(SQL_BUDGET_BYTES),
+    )
+    .expect("connect with a budget for SQL");
+    let prefix =
+        "SELECT seq FROM bm25_search_prefix('t', 'doc.c', 'w', 10) ORDER BY score DESC, seq";
+    let best = sql_bounded
+        .query_sql(prefix)
+        .map(column)
+        .unwrap_or_else(|e| panic!("prefix: {e}"));
+    assert_eq!(best.len(), 10, "prefix");
     assert_eq!(
-        seqs(&unbounded, "common filler").expect("unbounded").len(),
-        10
+        best,
+        column(unbounded.query_sql(prefix).expect("unbounded"))
+    );
+    let tight = connect_with(
+        root,
+        ConnectOptions::new().with_connection_memory_budget_bytes(TIGHT_BUDGET_BYTES),
+    )
+    .expect("connect with a tight budget");
+    let every = |db: &Connection| {
+        db.open_table("t")
+            .expect("open")
+            .token_match("doc.s", "ok", BoolMode::Or, Some(&["seq"]))
+            .map(column)
+            .map_err(|e| e.to_string())
+    };
+    let error = every(&tight).expect_err("an unranked match keeps every row");
+    assert!(error.contains("JSON field"), "{error}");
+    assert_eq!(
+        every(&unbounded).expect("unbounded").len(),
+        BUDGET_ROWS as usize
     );
 }
 
