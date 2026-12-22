@@ -943,9 +943,11 @@ fn create_field_tables(db: &Connection) -> usize {
         .create_table(
             "promoted",
             Arc::clone(&promoted),
+            // With positions, as the JSON column's path words have them, so
+            // a phrase is answered on both.
             IndexSpec::new()
-                .fts(FtsField::new("comment"))
-                .fts(FtsField::new("title")),
+                .fts(FtsField::new("comment").positions(true))
+                .fts(FtsField::new("title").positions(true)),
         )
         .expect("create promoted");
     let mut rng = StdRng::seed_from_u64(7);
