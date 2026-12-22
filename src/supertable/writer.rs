@@ -28824,10 +28824,18 @@ mod tests {
         }];
 
         // What the batch holds: its own bytes, before any IPC round trip.
+        // Arrow counts a string column's offset past its last row, which the
+        // engine's sizes leave out (see `runtime_metrics`).
         let own_bytes: usize = batch
             .columns()
             .iter()
-            .map(|c| c.to_data().get_slice_memory_size().expect("slice size"))
+            .map(|c| {
+                let trailing = match c.data_type() {
+                    DataType::Utf8 => size_of::<i32>(),
+                    _ => 0,
+                };
+                c.to_data().get_slice_memory_size().expect("slice size") - trailing
+            })
             .sum();
         let measured = commit_buffered_bytes(&buffered);
         assert_eq!(
