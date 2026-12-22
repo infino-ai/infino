@@ -4761,11 +4761,6 @@ fn range_region_location(
     }))
 }
 
-/// Where a superfile's typed JSON paths region lives, from the footer
-/// key-values: its range in the file and the length of the directory at its
-/// head. Checked against the file length when it was parsed
-/// ([`paths_region_location`]).
-#[derive(Debug, Clone, Copy)]
 /// What a superfile's JSON path dictionary records of one path of a
 /// column: the rows holding it, and per JSON function the rows it reads a
 /// value on and the bounds of those values.
@@ -4816,6 +4811,11 @@ impl PathSummary {
     }
 }
 
+/// Where a superfile's typed JSON paths region lives, from the footer
+/// key-values: its range in the file and the length of the directory at its
+/// head. Checked against the file length when it was parsed
+/// ([`paths_region_location`]).
+#[derive(Debug, Clone, Copy)]
 struct PathsRegionLocation {
     offset: u64,
     len: u64,
