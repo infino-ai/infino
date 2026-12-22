@@ -15,7 +15,6 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fmt::Write as _,
     sync::{Arc, LazyLock, Mutex, PoisonError, Weak},
 };
 
@@ -76,15 +75,13 @@ fn keep<T>(stores: &mut HashMap<String, Weak<T>>, key: String, store: T) -> Arc<
 
 /// The key of the store for `bucket` under `opts`. The options choose the
 /// account, region, endpoint and credentials behind a bucket name, so two
-/// stores share only when all of them match. The key holds credentials: it
-/// stays in this process's memory and is never logged.
+/// stores share only when all of them match. Each name and value is written
+/// quoted and escaped, so no two different sets of options give one key,
+/// whatever characters a value holds. The key holds credentials: it stays in
+/// this process's memory and is never logged.
 pub(crate) fn key(bucket: &str, opts: &StorageOptions) -> String {
     let sorted: BTreeMap<_, _> = opts.iter().collect();
-    let mut key = String::from(bucket);
-    for (name, value) in sorted {
-        let _ = write!(key, "\n{name}={value}");
-    }
-    key
+    format!("{bucket:?} {sorted:?}")
 }
 
 #[cfg(test)]
@@ -138,6 +135,14 @@ mod tests {
             .get_or_build("k".to_string(), || Ok(7))
             .expect("build");
         assert_eq!(*built, 7);
+    }
+
+    #[test]
+    fn options_that_differ_never_share_a_key_whatever_their_values_hold() {
+        let joined = opts(&[("account", "one\nkey=two")]);
+        let split = opts(&[("account", "one"), ("key", "two")]);
+        assert_ne!(key("bucket", &joined), key("bucket", &split));
+        assert_ne!(key("a\nb", &opts(&[])), key("a", &opts(&[("b", "")])));
     }
 
     #[test]
