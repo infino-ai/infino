@@ -15,14 +15,18 @@ use std::{
     sync::Arc,
 };
 
-use arrow::util::pretty::pretty_format_batches;
-use arrow_array::{Int64Array, LargeStringArray, RecordBatch};
+use arrow::{
+    compute::{cast, concat_batches, sort_to_indices, take},
+    util::pretty::pretty_format_batches,
+};
+use arrow_array::{Int64Array, LargeStringArray, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use datafusion::prelude::{col, lit};
 use futures::executor::block_on;
 use infino::{
-    CompactionSettings, Connection, FtsField, IndexSpec, JsonPaths, OptimizeOptions, connect,
+    BoolMode, CompactionSettings, Connection, FtsField, IndexSpec, JsonPaths, OptimizeOptions,
+    connect,
     superfile::{
         SuperfileReader,
         format::{footer::read_kv_metadata, kv},
@@ -1125,6 +1129,66 @@ fn a_json_field_search_refuses_what_it_cannot_answer() {
         .query_sql("SELECT seq FROM bm25_search('fielded', 'doc.nowhere', 'alpha', 5)")
         .expect("search a field no row holds");
     assert_eq!(none.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+}
+
+/// A search returns a field named in its projection as the promoted
+/// column holds it, row for row, whichever column it searched.
+#[test]
+fn a_search_projects_a_json_field_as_its_promoted_column() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    create_field_tables(&db);
+    let rows = |table: &str, search: &str, projection: &[&str]| {
+        let mut batches = db
+            .open_table(table)
+            .expect("open")
+            .token_match(search, "alpha", BoolMode::Or, Some(projection))
+            .unwrap_or_else(|e| panic!("{table} {projection:?}: {e}"));
+        batches.retain(|batch| batch.num_rows() > 0);
+        let rows = concat_batches(&batches[0].schema(), &batches).expect("concat");
+        let order = sort_to_indices(rows.column(0), None, None).expect("order by seq");
+        let sorted: Vec<_> = rows
+            .columns()
+            .iter()
+            .map(|column| take(column, &order, None).expect("take"))
+            .collect();
+        let values: Vec<Vec<Option<String>>> = sorted[1..]
+            .iter()
+            .map(|column| {
+                let text = cast(column, &DataType::LargeUtf8).expect("as text");
+                text.as_string::<i64>()
+                    .iter()
+                    .map(|v| v.map(str::to_owned))
+                    .collect()
+            })
+            .collect();
+        (rows.num_rows(), values)
+    };
+    let (fielded_rows, fielded) = rows(
+        "fielded",
+        "doc.answer.comment",
+        &["seq", "doc.answer.comment", "doc.title"],
+    );
+    let (promoted_rows, promoted) = rows("promoted", "comment", &["seq", "comment", "title"]);
+    assert!(
+        fielded_rows > 0,
+        "the search matched no row, so it compares nothing"
+    );
+    assert_eq!(fielded_rows, promoted_rows);
+    assert_eq!(fielded, promoted);
+
+    let error = db
+        .open_table("fielded")
+        .expect("open")
+        .token_match(
+            "doc.answer.comment",
+            "alpha",
+            BoolMode::Or,
+            Some(&["doc.answer[]"]),
+        )
+        .expect_err("an array step names no field")
+        .to_string();
+    assert!(error.contains("array step"), "{error}");
 }
 
 /// What the path dictionaries of a table's superfiles record of one path,

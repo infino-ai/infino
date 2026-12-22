@@ -303,7 +303,7 @@ fn field_keys(path: &[ColumnarValue]) -> DfResult<Option<Vec<&str>>> {
 
 /// The text of the field at `keys` in every document of `json`; all null
 /// when `keys` is `None`.
-fn field_texts_of(json: &ArrayRef, keys: Option<&[&str]>) -> DfResult<ArrayRef> {
+pub(crate) fn field_texts_of(json: &ArrayRef, keys: Option<&[&str]>) -> DfResult<ArrayRef> {
     if let DataType::Dictionary(..) = json.data_type() {
         // Read each distinct document once, then spread the results by key.
         let dictionary = json.as_any_dictionary();
