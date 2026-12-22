@@ -1754,6 +1754,109 @@ impl SuperfileReader {
         self.paths_region.is_some()
     }
 
+    /// The words of the field at the key path `path` of the JSON column
+    /// `field_id`, as the superfile's path dictionary counts them
+    /// ([`json_paths::TextCounts`]): zero counts when the dictionary does not
+    /// list the path. A dictionary that cannot be read is an error.
+    pub(crate) async fn json_field_words(
+        &self,
+        field_id: u32,
+        path: &str,
+    ) -> Result<FieldWords, ReadError> {
+        let Some(loc) = self.paths_region else {
+            return Ok(FieldWords::NoDictionary);
+        };
+        let fetch = |source| ReadError::RangeFetch {
+            what: "JSON path dictionary fetch",
+            source,
+        };
+        let malformed = |error: json_paths::Malformed| ReadError::Malformed(error.to_string());
+        let source = self.byte_source();
+        let head = source
+            .range(loc.offset, loc.directory_len)
+            .await
+            .map_err(fetch)?;
+        match PathsDirectory::version_of(&head) {
+            Some(json_paths::VERSION) => {}
+            Some(version) => return Ok(FieldWords::OtherVersion(version)),
+            None => return Err(malformed(json_paths::Malformed::NO_MAGIC)),
+        }
+        let directory = PathsDirectory::parse(&head).map_err(malformed)?;
+        if directory.column(field_id).is_none() {
+            return Ok(FieldWords::NoDictionary);
+        }
+        let Some(block) = directory.block_of(field_id, path) else {
+            return Ok(FieldWords::Counted(json_paths::TextCounts::default()));
+        };
+        if block.end > loc.len {
+            return Err(ReadError::Malformed(
+                "a JSON path dictionary block past its region".to_owned(),
+            ));
+        }
+        let bytes = source
+            .range(loc.offset + block.start, block.end - block.start)
+            .await
+            .map_err(fetch)?;
+        let entry = directory
+            .find_in_block(&bytes, field_id, path)
+            .map_err(malformed)?;
+        Ok(FieldWords::Counted(
+            entry.map(|entry| entry.text).unwrap_or_default(),
+        ))
+    }
+
+    test_visible! {
+        /// Every path the superfile's JSON path dictionary records for
+        /// `column`, in the dictionary's order, with what it records of each
+        /// ([`PathSummary`]). `None` when the superfile keeps no dictionary
+        /// for the column: the column stores no paths typed, or none of the
+        /// superfile's rows holds a path. A dictionary that cannot be read
+        /// is an error.
+        #[cfg(any(test, feature = "test-helpers"))]
+        async fn json_path_summaries(
+            &self,
+            column: &str,
+        ) -> Result<Option<Vec<PathSummary>>, ReadError> {
+            let Some(loc) = self.paths_region else {
+                return Ok(None);
+            };
+            let Some(field_id) = self
+                .schema()
+                .fields()
+                .iter()
+                .find(|field| field.name() == column)
+                .and_then(|field| field_id_of(field))
+            else {
+                return Ok(None);
+            };
+            let malformed = |error: json_paths::Malformed| ReadError::Malformed(error.to_string());
+            let region = self
+                .byte_source()
+                .range(loc.offset, loc.len)
+                .await
+                .map_err(|source| ReadError::RangeFetch {
+                    what: "JSON path dictionary fetch",
+                    source,
+                })?;
+            let head = region.get(..loc.directory_len as usize).ok_or_else(|| {
+                ReadError::Malformed("a JSON path directory past its region".to_owned())
+            })?;
+            let directory = PathsDirectory::parse(head).map_err(malformed)?;
+            if directory.column(field_id.0).is_none() {
+                return Ok(None);
+            }
+            Ok(Some(
+                directory
+                    .entries(&region)
+                    .map_err(malformed)?
+                    .into_iter()
+                    .filter(|entry| entry.field_id == field_id.0)
+                    .map(PathSummary::of)
+                    .collect(),
+            ))
+        }
+    }
+
     /// The footer a table's scans of this superfile prune by: `derive`
     /// applied to `indexed`, the page-indexed footer
     /// ([`Self::parquet_metadata_with_page_index`]), on the first call, and
@@ -4708,6 +4811,73 @@ fn range_region_location(
         len,
         directory_len,
     }))
+}
+
+/// What a superfile's path dictionary says of a JSON field's words
+/// ([`SuperfileReader::json_field_words`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldWords {
+    /// The rows whose text at the field has a word, and their words.
+    Counted(json_paths::TextCounts),
+    /// The superfile keeps no dictionary for the column.
+    NoDictionary,
+    /// The dictionary is of another region version, which does not count a
+    /// field's words.
+    OtherVersion(u32),
+}
+
+/// What a superfile's JSON path dictionary records of one path of a
+/// column: the rows holding it, by the type of their value there, and the
+/// bounds of the values the JSON functions read there.
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathSummary {
+    /// The path, as the path index encodes it.
+    pub path: String,
+    /// Rows holding the path.
+    pub rows: u64,
+    /// Rows whose text at the path has a word, and their words.
+    pub text_rows: u64,
+    pub text_words: u64,
+    /// Rows whose value at the path is an integer that fits `i64`, any
+    /// other number, a boolean, a string, or an array. An object or a null
+    /// is not counted.
+    pub integers: u64,
+    pub floats: u64,
+    pub bools: u64,
+    pub strings: u64,
+    pub arrays: u64,
+    /// The least and greatest `json_get_int` value (which reads a string
+    /// that spells an integer, too).
+    pub int_bounds: Option<(i64, i64)>,
+    /// The least and greatest `json_get_float` value.
+    pub float_bounds: Option<(f64, f64)>,
+    /// The least and greatest `json_get_str` value, each `None` where the
+    /// dictionary keeps only a bound cut short.
+    pub str_bounds: Option<(Option<String>, Option<String>)>,
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+impl PathSummary {
+    fn of(entry: json_paths::PathEntry) -> Self {
+        Self {
+            rows: entry.rows_present,
+            text_rows: entry.text.rows,
+            text_words: entry.text.words,
+            integers: entry.types.integers,
+            floats: entry.types.floats,
+            bools: entry.types.bools,
+            strings: entry.types.strings,
+            arrays: entry.types.arrays,
+            int_bounds: entry.int.bounds.map(|b| (b.min, b.max)),
+            float_bounds: entry.float.bounds.map(|b| (b.min, b.max)),
+            str_bounds: entry
+                .str
+                .bounds
+                .map(|b| (b.min_exact.then_some(b.min), b.max_exact.then_some(b.max))),
+            path: entry.path,
+        }
+    }
 }
 
 /// Where a superfile's typed JSON paths region lives, from the footer

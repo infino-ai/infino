@@ -86,8 +86,8 @@ use datafusion::{
     },
     functions_aggregate::{count::count_all, expr_fn::count},
     logical_expr::{
-        Expr, ExprFunctionExt, LogicalPlan, LogicalTableSource, ScalarUDF, TableScan, lit,
-        simplify::SimplifyContext, utils::split_conjunction,
+        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, ScalarUDF,
+        TableScan, lit, simplify::SimplifyContext, utils::split_conjunction,
     },
     optimizer::simplify_expressions::ExprSimplifier,
 };
@@ -141,10 +141,13 @@ use crate::{
 /// - `scalar`: id + scalar + FTS columns, no vectors. What the search TVFs bind to.
 /// - `scan`: `scalar` with non-FTS strings viewed as `Utf8View`
 ///   (`view_string_schema`). What the provider plans against.
+/// - `scan_columns`: each `scan` column's index by name, so a lookup of the
+///   few columns a predicate names does not search a wide schema by name.
 #[derive(Clone)]
 pub(crate) struct SqlSchemas {
     scalar: SchemaRef,
     scan: SchemaRef,
+    scan_columns: Arc<HashMap<String, usize>>,
 }
 
 impl SqlSchemas {
@@ -156,6 +159,12 @@ impl SqlSchemas {
     /// String-viewed schema the provider plans against.
     pub(crate) fn scan(&self) -> &SchemaRef {
         &self.scan
+    }
+
+    /// The index in [`Self::scan`] of the column `name`, the first of that
+    /// name as [`Schema::index_of`] finds it; `None` when it has none.
+    pub(crate) fn scan_column(&self, name: &str) -> Option<usize> {
+        self.scan_columns.get(name).copied()
     }
 }
 
@@ -171,7 +180,15 @@ pub(crate) fn build_sql_schemas(manifest: &ManifestSnapshot) -> SqlSchemas {
     let fts_configs = manifest.fts_configs();
     let fts: HashSet<&str> = fts_configs.iter().map(|c| c.column.as_str()).collect();
     let scan = view_string_schema(&scalar, &fts);
-    SqlSchemas { scalar, scan }
+    let mut scan_columns = HashMap::with_capacity(scan.fields().len());
+    for (i, field) in scan.fields().iter().enumerate() {
+        scan_columns.entry(field.name().clone()).or_insert(i);
+    }
+    SqlSchemas {
+        scalar,
+        scan,
+        scan_columns: Arc::new(scan_columns),
+    }
 }
 
 /// Name of the count column in [`SupertableReader::value_counts`]'s rows:
@@ -1051,7 +1068,7 @@ impl SupertableReader {
         if predicates.is_empty() {
             return Ok(Vec::new());
         }
-        let (_, simplifier) = self.scan_simplifier()?;
+        let (schema, simplifier) = self.scan_simplifier(predicates)?;
         // A predicate already one interval on a range-indexed column counts
         // as it is: simplifying it, a pass of the optimizer's rules each,
         // would cost a histogram of thousands of buckets more than counting.
@@ -1067,6 +1084,17 @@ impl SupertableReader {
         if let Some(counts) = self.count_where_from_index(&provider, &predicates)? {
             return Ok(counts);
         }
+        // A predicate the table's statistics rule out on every superfile, as
+        // its scan would before reading a file ([`Self::may_match`]), holds
+        // no live row: it counts 0 with no statement planned. One condition
+        // counted over many tables holds no row of most of them.
+        let ruled_out: Vec<bool> = predicates
+            .iter()
+            .map(|predicate| self.statistics_rule_out(&provider, &schema, &simplifier, predicate))
+            .collect::<Result<_, _>>()?;
+        if ruled_out.iter().all(|&out| out) {
+            return Ok(vec![0; predicates.len()]);
+        }
         // A FILTER clause cannot hold a subquery: a predicate that reads
         // another relation is counted under its own WHERE. So is one with a
         // `text_match`, which the scan answers from the postings under a
@@ -1079,7 +1107,11 @@ impl SupertableReader {
         {
             return predicates
                 .into_iter()
-                .map(|predicate| {
+                .zip(ruled_out)
+                .map(|(predicate, ruled_out)| {
+                    if ruled_out {
+                        return Ok(0);
+                    }
                     let counted = count_where_exprs([lit(true)]).map_err(QueryError::DataFusion)?;
                     let batches = self.count_where_aggregate(Some(predicate), counted)?;
                     Ok(count_where_row(&batches, 1)?[0])
@@ -1104,26 +1136,74 @@ impl SupertableReader {
     /// superfile's range that it does not hold, still count as possible.
     pub(crate) fn may_match(&self, predicate: &Expr) -> Result<bool, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
-        let (schema, simplifier) = self.scan_simplifier()?;
+        let (schema, simplifier) = self.scan_simplifier(std::slice::from_ref(predicate))?;
         let predicate = simplifier
             .coerce(predicate.clone(), &schema)
             .and_then(|coerced| simplifier.simplify(coerced))
             .map_err(|e| QueryError::InvalidQuery(format!("may_match: {e}")))?;
-        let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
         let provider = op_stats::suppressed(|| self.sql_provider());
+        self.statistics_keep_any(&provider, &predicate)
+    }
+
+    /// Whether some superfile survives the prune of `predicate`, coerced
+    /// and simplified: [`Self::may_match`]'s answer.
+    fn statistics_keep_any(
+        &self,
+        provider: &SupertableProvider,
+        predicate: &Expr,
+    ) -> Result<bool, QueryError> {
+        let filters: Vec<Expr> = split_conjunction(predicate).into_iter().cloned().collect();
         let survivors = self
             .block_on(provider.select_survivors(&filters))
             .map_err(QueryError::DataFusion)?;
         Ok(!survivors.is_empty())
     }
 
-    /// The scan's schema, and a simplifier over it: what [`Self::count_where`]
-    /// and [`Self::may_match`] simplify a predicate against, as a
-    /// statement's `WHERE` is.
-    fn scan_simplifier(&self) -> Result<(Arc<DFSchema>, ExprSimplifier), QueryError> {
+    /// Whether the table's statistics prove that no live row holds
+    /// `predicate`, as [`Self::may_match`] answers `false`. A predicate that
+    /// reads another relation or the token index, or that does not coerce to
+    /// the scan's types, is not ruled out here: its statement counts it, and
+    /// reports what it cannot plan.
+    fn statistics_rule_out(
+        &self,
+        provider: &SupertableProvider,
+        schema: &DFSchema,
+        simplifier: &ExprSimplifier,
+        predicate: &Expr,
+    ) -> Result<bool, QueryError> {
+        if holds_subquery(predicate)
+            || crate::supertable::query::text_match::holds_text_match(predicate)
+        {
+            return Ok(false);
+        }
+        let Ok(predicate) = simplifier
+            .coerce(predicate.clone(), schema)
+            .and_then(|coerced| simplifier.simplify(coerced))
+        else {
+            return Ok(false);
+        };
+        Ok(!self.statistics_keep_any(provider, &predicate)?)
+    }
+
+    /// The scan's schema over the columns `predicates` read, and a
+    /// simplifier over it: what [`Self::count_where`] and
+    /// [`Self::may_match`] simplify a predicate against, as a statement's
+    /// `WHERE` is. Only the columns a predicate names decide its types and
+    /// nullability, and a schema of every column, built for each call, cost
+    /// a wide table more than the count.
+    fn scan_simplifier(
+        &self,
+        predicates: &[Expr],
+    ) -> Result<(Arc<DFSchema>, ExprSimplifier), QueryError> {
+        let schemas = self.sql_schemas();
+        let scan = Arc::clone(schemas.scan());
+        let read = scan_columns_read(|name| schemas.scan_column(name), predicates);
         let schema = Arc::new(
-            DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
-                .map_err(QueryError::DataFusion)?,
+            DFSchema::try_from(
+                scan.project(&read)
+                    .map_err(|e| QueryError::DataFusion(e.into()))?,
+            )
+            .map_err(QueryError::DataFusion)?,
         );
         let simplifier = ExprSimplifier::new(
             SimplifyContext::builder()
@@ -1143,10 +1223,26 @@ impl SupertableReader {
         let ctx = self.sql_session_context()?;
         let op_stats = op_stats::current();
         let collector = op_stats.clone();
+        // A subquery may read this table's columns from inside it, where
+        // the columns a predicate names are not seen: its scan keeps them all.
+        let read: Option<Vec<Expr>> = (!filter.iter().chain(&aggregates).any(holds_subquery))
+            .then(|| filter.iter().chain(&aggregates).cloned().collect());
         let drive = async move {
+            // The scan is planned over the columns the counts read: every
+            // optimizer pass rebuilds the plan's schemas, and over every
+            // column of a wide table that rebuilding cost more than the count.
             let df = ctx
-                .table(TABLE_NAME)
+                .table_provider(TABLE_NAME)
                 .await
+                .and_then(|provider| {
+                    let projection = read.as_deref().map(|read| {
+                        let schema = provider.schema();
+                        scan_columns_read(|name| schema.index_of(name).ok(), read)
+                    });
+                    LogicalPlanBuilder::scan(TABLE_NAME, provider_as_source(provider), projection)?
+                        .build()
+                })
+                .map(|plan| DataFrame::new(ctx.state(), plan))
                 .and_then(|table| match filter {
                     Some(filter) => table.filter(filter),
                     None => Ok(table),
@@ -1534,11 +1630,77 @@ impl Supertable {
 
     /// Whether some live row may hold `predicate` over the current snapshot,
     /// as the table's statistics tell it — see [`SupertableReader::may_match`].
+    ///
+    /// The snapshot is checked for freshness first, as every read is; an
+    /// answer this handle already gave for `predicate` over that same
+    /// snapshot is then returned without planning again (see
+    /// [`MayMatchAnswers`]).
     pub fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
-        self.reader()?
+        let reader = self.reader()?;
+        let answers = &self.inner().may_match_answers;
+        if let Some(answer) = answers.get(reader.manifest(), predicate) {
+            return Ok(answer);
+        }
+        let answer = reader
             .may_match(predicate)
             .map_err(InfinoError::from)
-            .map_err(|e| e.with_context("may_match", None))
+            .map_err(|e| e.with_context("may_match", None))?;
+        answers.keep(reader.manifest(), predicate, answer);
+        Ok(answer)
+    }
+}
+
+/// Most [`Supertable::may_match`] answers a handle keeps for one snapshot;
+/// past it the kept ones are dropped and keeping starts again.
+const MAX_KEPT_MAY_MATCH_ANSWERS: usize = 256;
+
+/// The answers a handle's [`Supertable::may_match`] gave over its latest
+/// snapshot, by predicate. An answer is a pure function of the snapshot and
+/// the predicate: the snapshot is immutable, and the prune reads only it
+/// (its manifest, schema, statistics and term index). Reading statistics or
+/// moving to a newer commit swaps in another snapshot, which starts a new
+/// set. The snapshot is held weakly, so the set never keeps a manifest
+/// alive; a `Weak` keeps its allocation, so another snapshot cannot take
+/// its address while the set names it.
+#[derive(Default)]
+pub(crate) struct MayMatchAnswers(Mutex<Option<KeptAnswers>>);
+
+/// [`MayMatchAnswers`] for one snapshot.
+struct KeptAnswers {
+    snapshot: Weak<ManifestSnapshot>,
+    answers: HashMap<Expr, bool>,
+}
+
+impl MayMatchAnswers {
+    /// The answer kept for `predicate` over `snapshot`, if any.
+    fn get(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr) -> Option<bool> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = kept.as_ref()?;
+        if kept.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
+            return None;
+        }
+        kept.answers.get(predicate).copied()
+    }
+
+    /// Keep `answer` for `predicate` over `snapshot`. The answers of any
+    /// other snapshot are dropped, and so are this one's once
+    /// [`MAX_KEPT_MAY_MATCH_ANSWERS`] are kept.
+    fn keep(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr, answer: bool) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let snapshot = Arc::downgrade(snapshot);
+        let adds_to_kept = kept.as_ref().is_some_and(|kept| {
+            Weak::ptr_eq(&kept.snapshot, &snapshot)
+                && kept.answers.len() < MAX_KEPT_MAY_MATCH_ANSWERS
+        });
+        if !adds_to_kept {
+            *kept = Some(KeptAnswers {
+                snapshot,
+                answers: HashMap::new(),
+            });
+        }
+        if let Some(kept) = kept.as_mut() {
+            kept.answers.insert(predicate.clone(), answer);
+        }
     }
 }
 
@@ -1546,6 +1708,21 @@ impl Supertable {
 /// its `i`-th predicate; a hosted table's statement names them the same way.
 fn count_where_name(i: usize) -> String {
     format!("count_{i}")
+}
+
+/// The indices of the columns `exprs` name, as `index_of` finds them in
+/// the schema they are planned against, in the schema's order. A name the
+/// schema does not hold is left out, for planning against the narrowed
+/// schema to report as it would against the whole one.
+fn scan_columns_read(index_of: impl Fn(&str) -> Option<usize>, exprs: &[Expr]) -> Vec<usize> {
+    let mut read: Vec<usize> = exprs
+        .iter()
+        .flat_map(Expr::column_refs)
+        .filter_map(|column| index_of(&column.name))
+        .collect();
+    read.sort_unstable();
+    read.dedup();
+    read
 }
 
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
@@ -2407,6 +2584,39 @@ mod tests {
         );
     }
 
+    /// [`Supertable::may_match`] keeps its answer for a predicate over the
+    /// snapshot it read, and a commit's new snapshot answers afresh: a value
+    /// the first snapshot ruled out may match once a commit adds it.
+    #[test]
+    fn a_kept_may_match_answer_lasts_until_the_next_commit() {
+        let table = rating_table(&[0, 5, 9]);
+        let past_range = col("rating").gt(lit(100_i64));
+        assert!(!table.may_match(&past_range).expect("may_match"));
+        let snapshot = Arc::clone(table.reader().expect("reader").manifest());
+        assert_eq!(
+            table.inner().may_match_answers.get(&snapshot, &past_range),
+            Some(false),
+            "the answer is kept for its snapshot"
+        );
+        assert!(!table.may_match(&past_range).expect("kept may_match"));
+
+        let mut writer = table.writer().expect("rating writer");
+        let batch = RecordBatch::try_new(
+            table.schema(),
+            vec![Arc::new(Int64Array::from(vec![150_i64]))],
+        )
+        .expect("rating batch");
+        writer.append(&batch).expect("append rating");
+        writer.commit().expect("commit rating");
+        drop(writer);
+        assert!(
+            table
+                .may_match(&past_range)
+                .expect("may_match after commit"),
+            "the new snapshot holds a rating past 100"
+        );
+    }
+
     #[test]
     fn may_match_is_false_only_where_the_statement_returns_no_row() {
         // Each answer is checked against its statement: `false` only when the
@@ -2750,6 +2960,25 @@ mod tests {
             Arc::ptr_eq(&a, &b),
             "sql_schemas must be cached (same Arc), not recomputed per call",
         );
+    }
+
+    /// Each scan column's cached index is the one `Schema::index_of` finds,
+    /// and a name the scan does not hold has none.
+    #[test]
+    fn scan_column_finds_each_column_as_index_of_does() {
+        let st = Supertable::create(options_id_cat_title()).expect("create");
+        let schemas = st.reader().expect("reader").sql_schemas();
+        let scan = schemas.scan();
+        assert!(!scan.fields().is_empty());
+        for field in scan.fields() {
+            assert_eq!(
+                schemas.scan_column(field.name()),
+                scan.index_of(field.name()).ok(),
+                "{}",
+                field.name()
+            );
+        }
+        assert_eq!(schemas.scan_column("no_such_column"), None);
     }
 
     /// A NULL string value survives the view scan + output coercion.

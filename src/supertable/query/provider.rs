@@ -216,7 +216,7 @@ use crate::{
             DiskCacheStore, OpenTier, ReadIntent, SuperfileReaderCache,
             block_source::ArmingStatement, disk::HeapBudget,
         },
-        schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
+        schema::{ColumnIndex, DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
         tombstones::SidecarCache,
     },
     utils::{
@@ -8459,8 +8459,23 @@ pub(crate) fn prune_leaves_for_filters(
     schema: &SchemaRef,
     filters: &[Expr],
 ) -> Vec<PruneLeaf> {
-    let fts_configs = manifest.fts_configs();
-    let fts_cols: HashSet<&str> = fts_configs.iter().map(|c| c.column.as_str()).collect();
+    if filters.is_empty() {
+        return Vec::new();
+    }
+    // The full-text columns among those the filters read: a leaf is lowered
+    // only for a column a filter names, and listing every full-text column
+    // of a wide table, for each query, cost more than the prune.
+    let table_schema = manifest.table_schema();
+    let fts_cols: HashSet<&str> = filters
+        .iter()
+        .flat_map(Expr::column_refs)
+        .map(|column| column.name.as_str())
+        .filter(|name| {
+            table_schema
+                .field_named(name)
+                .is_some_and(|field| matches!(field.index, Some(ColumnIndex::Fts { .. })))
+        })
+        .collect();
     let resolve = |col: &str| manifest.try_fts_tokenizer_for(col);
     let mut leaves = PruneLowering {
         schema,

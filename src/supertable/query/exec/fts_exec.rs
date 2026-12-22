@@ -86,6 +86,7 @@ use crate::{
                 output_schema_with_score, scope_to_call, top_k_statistics, traced_tvf,
                 widening_ended_short,
             },
+            json_field::JsonField,
         },
     },
     utils::trace::detail_span,
@@ -489,6 +490,27 @@ impl ExecutionPlan for Bm25Exec {
                 output_schema: &output_schema,
                 projection: projection.as_deref(),
             };
+            // A JSON field's search reads every row it may rank whatever `k`
+            // it is asked for. With a check it ranks within the scope and
+            // checks the predicate on every row it ranks, so one round fills
+            // `k`; otherwise it ranks once, at the ceiling, and each widening
+            // round takes a longer prefix of those hits.
+            if JsonField::resolve(reader.manifest(), &column)?.is_some() {
+                if let (Some(scope), Some(check), Bm25Query::Terms { query: text, mode }) =
+                    (scope.as_ref(), check.as_ref(), &query)
+                {
+                    return call
+                        .checked_rows(scope, Arc::clone(check), text, *mode)
+                        .await;
+                }
+                return call
+                    .rows_ranked_once(
+                        scope.as_ref(),
+                        checked_when_short,
+                        plans.ceiling(&reader, k),
+                    )
+                    .await;
+            }
             // Widen within the scope first, up to the fill's ceiling: the
             // rounds stop as soon as `k` of the kernel's best pass the
             // predicate, which for a predicate most top-ranked rows satisfy
@@ -655,6 +677,43 @@ impl RankedCall<'_> {
                     scope,
                     Arc::clone(&check),
                 )
+            },
+        )
+        .await
+    }
+
+    /// [`Self::rows`] for a search whose cost does not depend on how many
+    /// hits it is asked for: it runs once, for `ceiling` hits when a
+    /// predicate may widen the rounds and for `k` when none does, and each
+    /// round takes the first of those hits. A search asked for more hits
+    /// returns the fewer it would return for fewer first, in their order, so
+    /// a round's prefix is what the round would have asked for.
+    async fn rows_ranked_once(
+        &self,
+        scope: Option<&RankScope>,
+        checked_when_short: bool,
+        ceiling: usize,
+    ) -> DfResult<RecordBatch> {
+        let ranked: tokio::sync::OnceCell<Vec<SuperfileHit>> = tokio::sync::OnceCell::new();
+        let once = match self.predicate {
+            Some(_) => ceiling.max(self.k),
+            None => self.k,
+        };
+        fill_top_k_within(
+            self.reader,
+            self.k,
+            self.predicate,
+            self.scalar_schema,
+            self.output_schema,
+            self.projection,
+            ceiling,
+            checked_when_short,
+            |want: usize| {
+                let ranked = &ranked;
+                async move {
+                    let hits = ranked.get_or_try_init(|| self.hits(once, scope)).await?;
+                    Ok(hits[..want.min(hits.len())].to_vec())
+                }
             },
         )
         .await
