@@ -1482,6 +1482,11 @@ fn encode(totals: &[ColumnTotals], entries: &[PathEntry], typed_length: u64) -> 
 #[error("typed JSON paths region: {0}")]
 pub(crate) struct Malformed(&'static str);
 
+impl Malformed {
+    /// The bytes do not start with the region's magic.
+    pub(crate) const NO_MAGIC: Self = Self("no region magic");
+}
+
 /// One block's place in the region.
 #[derive(Debug, Clone)]
 struct BlockRef {
@@ -1504,11 +1509,20 @@ pub(crate) struct PathsDirectory {
 }
 
 impl PathsDirectory {
+    /// The region version a directory's head records; `None` for bytes too
+    /// short to hold one or without the region's magic.
+    pub(crate) fn version_of(bytes: &[u8]) -> Option<u32> {
+        if bytes.get(..MAGIC.len()) != Some(MAGIC.as_slice()) {
+            return None;
+        }
+        u32_le_at(bytes, MAGIC.len())
+    }
+
     /// Decode the directory at the head of a region.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Malformed> {
         let short = Malformed("directory is cut short");
         if bytes.len() < HEADER_BYTES + CRC_BYTES || &bytes[..8] != MAGIC {
-            return Err(Malformed("no region magic"));
+            return Err(Malformed::NO_MAGIC);
         }
         // Every read below is inside the length checked against `bytes`
         // before it is made.

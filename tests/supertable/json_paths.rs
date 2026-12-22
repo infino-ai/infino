@@ -25,8 +25,8 @@ use bytes::Bytes;
 use datafusion::prelude::{col, lit};
 use futures::executor::block_on;
 use infino::{
-    BoolMode, CompactionSettings, Connection, FtsField, IndexSpec, JsonPaths, OptimizeOptions,
-    connect,
+    Bm25SearchOptions, BoolMode, CompactionSettings, ConnectOptions, Connection, FtsField,
+    IndexSpec, JsonPaths, OptimizeOptions, connect, connect_with,
     superfile::{
         SuperfileReader,
         format::{footer::read_kv_metadata, kv},
@@ -874,7 +874,7 @@ fn field_row(rng: &mut StdRng) -> FieldRow {
     // The comment in each shape a field takes: a string (sometimes with
     // escapes, sometimes one fixed value an exact match finds whole), a list
     // of strings, a number, null, or nothing.
-    let (json, comment) = match rng.random_range(0..10) {
+    let (json, comment) = match rng.random_range(0..12) {
         0 => (None, None),
         1 => (Some("null".to_string()), None),
         2 => (Some("42".to_string()), Some("42".to_string())),
@@ -896,6 +896,17 @@ fn field_row(rng: &mut StdRng) -> FieldRow {
         5 => (
             Some(r#""alpha beta""#.to_string()),
             Some("alpha beta".to_string()),
+        ),
+        // A list of numbers written with no space: one word of the
+        // document (`7,42,3`), one word per item of the field.
+        6 => {
+            let n = rng.random_range(0..5);
+            (Some(format!("[7,42,{n}]")), Some(format!("7\n42\n{n}")))
+        }
+        // A word only an escape reaches: the document reads `nzeta`.
+        7 => (
+            Some(r#""x\nzeta""#.to_string()),
+            Some("x\nzeta".to_string()),
         ),
         _ => {
             let text = words.join(" ");
@@ -1012,6 +1023,14 @@ const FIELD_SEARCHES: &[&str] = &[
     "SELECT seq FROM token_match('{t}', '{comment}', 'omega') WHERE seq < 500 ORDER BY seq",
     "SELECT seq FROM exact_match('{t}', '{comment}', 'alpha beta') ORDER BY seq",
     "SELECT seq FROM exact_match('{t}', '{comment}', '42') ORDER BY seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', '42', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', '3 alpha', {all}) ORDER BY s DESC, seq",
+    "SELECT seq FROM token_match('{t}', '{comment}', '7') ORDER BY seq",
+    "SELECT seq FROM token_match('{t}', '{comment}', 'zeta') ORDER BY seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search_prefix('{t}', '{comment}', 'ze', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search_prefix('{t}', '{comment}', '4', {all}) ORDER BY s DESC, seq",
+    "SELECT round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha', 10)",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'gamma', 10) WHERE seq % 3 = 0 ORDER BY s DESC, seq",
 ];
 
 fn field_answer(db: &Connection, search: &str, table: &str) -> String {
@@ -1136,6 +1155,120 @@ fn a_json_field_search_refuses_what_it_cannot_answer() {
         .query_sql("SELECT seq FROM bm25_search('fielded', 'doc.nowhere', 'alpha', 5)")
         .expect("search a field no row holds");
     assert_eq!(none.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+}
+
+/// A table whose superfile keeps a path dictionary of another version: a
+/// ranked search on a field refuses, naming the version, since only the
+/// current one counts a field's words; an unranked match, which needs no
+/// counts, still answers as the promoted column does.
+#[test]
+fn a_json_field_search_refuses_a_dictionary_of_another_version() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().to_str().expect("utf-8 path");
+    create_field_tables(&connect(root).expect("connect"));
+    let file = superfiles(dir.path(), "fielded")
+        .into_iter()
+        .next()
+        .expect("a superfile");
+    let mut bytes = fs::read(&file).expect("read superfile");
+    let kv_map = read_kv_metadata(&bytes).expect("kv");
+    let offset: usize = kv_map[kv::PATHS_OFFSET].parse().expect("region offset");
+    // The region version is the `u32` after the 8-byte magic.
+    bytes[offset + 8..offset + 12].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&file, &bytes).expect("write superfile");
+
+    let db = connect(root).expect("reconnect");
+    let error = db
+        .query_sql("SELECT seq FROM bm25_search('fielded', 'doc.answer.comment', 'alpha', 5)")
+        .expect_err("a version 1 dictionary counts no field words")
+        .to_string();
+    assert!(
+        error.contains("version 1") && error.contains("merge"),
+        "{error}"
+    );
+    let search = "SELECT seq FROM token_match('{t}', '{comment}', 'alpha beta') ORDER BY seq";
+    assert_eq!(
+        field_answer(&db, search, "fielded"),
+        field_answer(&db, search, "promoted")
+    );
+}
+
+/// Documents whose field `c` holds `common` a few times among a few other
+/// words, so the rows rank at many distinct scores.
+fn common_rows(first: i64, n: i64) -> RecordBatch {
+    let seqs: Vec<i64> = (first..first + n).collect();
+    let docs: Vec<Option<String>> = seqs
+        .iter()
+        .map(|&seq| {
+            let mut words = vec!["common"; (seq % 13 + 1) as usize];
+            words.extend(std::iter::repeat_n("filler", (seq % 11) as usize));
+            Some(format!(r#"{{"c":"{}","n":{seq}}}"#, words.join(" ")))
+        })
+        .collect();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(seqs)),
+            Arc::new(LargeStringArray::from(docs)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// What a field search keeps of a superfile's matching rows is charged to
+/// the connection's memory budget. A search of one word keeps each
+/// superfile's best `k` rows, and fits a budget that a search of two words,
+/// whose ranking needs every matching row, does not.
+#[test]
+fn a_json_field_search_keeps_its_rows_within_the_memory_budget() {
+    const ROWS: i64 = 60_000;
+    const BUDGET_BYTES: u64 = 768 * 1024;
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().to_str().expect("utf-8 path");
+    {
+        let db = connect(root).expect("connect");
+        let table = db
+            .create_table(
+                "t",
+                schema(),
+                IndexSpec::new()
+                    .fts(json_path_index())
+                    .json_paths(JsonPaths::new("doc").cap(CAP)),
+            )
+            .expect("create");
+        table.append(&common_rows(0, ROWS), None).expect("append");
+    }
+    let unbounded = connect(root).expect("connect");
+    let bounded = connect_with(
+        root,
+        ConnectOptions::new().with_connection_memory_budget_bytes(BUDGET_BYTES),
+    )
+    .expect("connect with a budget");
+    let seqs = |db: &Connection, query: &str| -> Result<Vec<i64>, String> {
+        let batches = db
+            .open_table("t")
+            .expect("open")
+            .bm25_search("doc.c", query, 10, Bm25SearchOptions::new(), Some(&["seq"]))
+            .map_err(|e| e.to_string())?;
+        Ok(batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect())
+    };
+    let best = seqs(&bounded, "common").expect("one word fits the budget");
+    assert_eq!(best.len(), 10);
+    assert_eq!(best, seqs(&unbounded, "common").expect("unbounded"));
+    let error = seqs(&bounded, "common filler").expect_err("two words keep every row");
+    assert!(error.contains("matching rows"), "{error}");
+    assert_eq!(
+        seqs(&unbounded, "common filler").expect("unbounded").len(),
+        10
+    );
 }
 
 /// A search returns a field named in its projection as the promoted

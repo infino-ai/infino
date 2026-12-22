@@ -53,6 +53,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::mpsc::Sender;
 
 use crate::{
+    memory::Reservation,
     runtime_bridge::run_on_pool,
     superfile::{
         SuperfileReader,
@@ -67,8 +68,9 @@ use crate::{
             tokenize::{Phrase, StandardTokenizer, Tokenizer},
         },
         id_space::{Admitted, FtsDocId},
-        json_paths::{TextCounts, key_path, key_steps},
+        json_paths::{self, TextCounts, key_path, key_steps},
         json_values::field_text,
+        reader::FieldWords,
     },
     supertable::{
         error::QueryError,
@@ -171,26 +173,45 @@ impl JsonField {
 
     /// The rows of a superfile whose field may hold any of `words`: rows
     /// holding the path and a word anywhere in the document (every row
-    /// holding the path when `words` is empty), a string at the field
-    /// written with an escape (its words are not the document's), or a part
-    /// the index left unread.
+    /// holding the path when `words` is empty), and the rows whose field's
+    /// words the document's may not hold ([`Self::apart`]).
     fn candidates(&self, words: &[String]) -> CandidatePlan {
-        let any = |terms: Vec<String>| CandidatePlan::TermsAny {
-            column: self.column.clone(),
-            field: Some(self.column_id),
-            terms,
+        let holding = self.any(vec![exists_term(&self.path)]);
+        let anchored = match words.is_empty() {
+            true => holding,
+            false => CandidatePlan::And(vec![holding, self.any(sorted(words.to_vec()))]),
         };
-        let unread = sorted(vec![
+        let digits = words
+            .iter()
+            .any(|word| word.bytes().any(|b| b.is_ascii_digit()));
+        CandidatePlan::Or(vec![anchored, self.apart(digits)])
+    }
+
+    /// The rows whose field's words the document's words may not hold: a
+    /// string at the field written with an escape (`"x\nbeta"` reads
+    /// `nbeta` in the document), a part the index left unread and, when
+    /// `digits`, an array at the field. A list of numbers written with no
+    /// space, `[1,2,3]`, is one word of the document, `1,2,3`, and one word
+    /// per item of the field.
+    fn apart(&self, digits: bool) -> CandidatePlan {
+        let mut terms = vec![
             escaped_term(&self.path),
             escaped_term(&self.element_path()),
             UNINDEXED_TERM.to_owned(),
-        ]);
-        let holding = any(vec![exists_term(&self.path)]);
-        let anchored = match words.is_empty() {
-            true => holding,
-            false => CandidatePlan::And(vec![holding, any(sorted(words.to_vec()))]),
-        };
-        CandidatePlan::Or(vec![anchored, any(unread)])
+        ];
+        if digits {
+            terms.push(exists_term(&self.element_path()));
+        }
+        self.any(sorted(terms))
+    }
+
+    /// The rows of the column holding any of `terms`.
+    fn any(&self, terms: Vec<String>) -> CandidatePlan {
+        CandidatePlan::TermsAny {
+            column: self.column.clone(),
+            field: Some(self.column_id),
+            terms,
+        }
     }
 }
 
@@ -379,32 +400,47 @@ impl FieldQuery {
             || read.should_phrases.iter().any(|&tf| tf > 0)
     }
 
-    /// A matching row's score: each atom it holds, a term or a phrase,
-    /// `idf · tf / (tf + norm)`, a phrase's idf the sum of its members'.
-    fn score(&self, read: &FieldRead, idf: &[f32], norm: f32) -> f32 {
-        let part = |idf: f32, tf: u32| -> f32 {
-            match tf {
-                0 => 0.0,
-                tf => idf * tf as f32 / (tf as f32 + norm),
-            }
-        };
+    /// The atoms a row is scored by, in the order their parts are summed:
+    /// the must terms, the must phrases, the should terms, the should
+    /// phrases.
+    fn atoms(&self) -> usize {
+        self.musts.len() + self.must_phrases.len() + self.shoulds.len() + self.should_phrases.len()
+    }
+
+    /// Each atom's frequency in `read`, in [`Self::atoms`]' order, pushed to
+    /// `out`.
+    fn atom_tfs(&self, read: &FieldRead, out: &mut Vec<u32>) {
+        out.extend(self.musts.iter().map(|&t| read.tfs[t]));
+        out.extend_from_slice(&read.must_phrases);
+        out.extend(self.shoulds.iter().map(|&t| read.tfs[t]));
+        out.extend_from_slice(&read.should_phrases);
+    }
+
+    /// Each atom's idf, in [`Self::atoms`]' order, from each term's `idf`:
+    /// a phrase's is the sum of its members'.
+    fn atom_idfs(&self, idf: &[f32]) -> Vec<f32> {
         let phrase_idf =
             |phrase: &Phrase<usize>| -> f32 { phrase.terms.iter().map(|&t| idf[t]).sum() };
-        let mut score = 0.0f32;
-        for &t in &self.musts {
-            score += part(idf[t], read.tfs[t]);
-        }
-        for (phrase, &tf) in self.must_phrases.iter().zip(&read.must_phrases) {
-            score += part(phrase_idf(phrase), tf);
-        }
-        for &t in &self.shoulds {
-            score += part(idf[t], read.tfs[t]);
-        }
-        for (phrase, &tf) in self.should_phrases.iter().zip(&read.should_phrases) {
-            score += part(phrase_idf(phrase), tf);
-        }
-        score
+        self.musts
+            .iter()
+            .map(|&t| idf[t])
+            .chain(self.must_phrases.iter().map(phrase_idf))
+            .chain(self.shoulds.iter().map(|&t| idf[t]))
+            .chain(self.should_phrases.iter().map(phrase_idf))
+            .collect()
     }
+}
+
+/// A matching row's score from its atoms' frequencies `tfs`: each atom it
+/// holds adds `idf · tf / (tf + norm)`.
+fn score(idfs: &[f32], tfs: &[u32], norm: f32) -> f32 {
+    let mut score = 0.0f32;
+    for (&idf, &tf) in idfs.iter().zip(tfs) {
+        if tf > 0 {
+            score += idf * tf as f32 / (tf as f32 + norm);
+        }
+    }
+    score
 }
 
 /// A row's field text, read against a query.
@@ -424,25 +460,181 @@ struct FieldRead {
     equals: bool,
 }
 
-/// A row that matches, may be a hit, and waits for the table's statistics
-/// to be scored.
-struct Matched {
-    row: u32,
-    read: FieldRead,
+/// What a field search keeps of the rows that match.
+#[derive(Debug, Clone, Copy)]
+enum Keep {
+    /// Every matching row, unranked.
+    Rows,
+    /// The rows to rank, at the table's average field length `avgdl`. A
+    /// query of one atom keeps only each superfile's `k` best rows, and the
+    /// rows tied with the last of them: its rows' order is the order of
+    /// `tf / (tf + norm)`, whatever the atom's idf. A query of several atoms
+    /// keeps every matching row, since their order waits on the table's
+    /// document frequencies.
+    Ranked {
+        k: usize,
+        avgdl: f32,
+        params: Bm25Params,
+    },
+}
+
+/// Rows a single-atom search keeps of a superfile before it cuts them to
+/// the best `k`, unless `k` is larger.
+const KEPT_ROWS: usize = 4096;
+
+/// The relative margin a single-atom cut keeps below its `k`-th key, so
+/// that float rounding in the score never drops a row the score would
+/// place in the top `k`.
+const CUT_MARGIN: f32 = 1e-4;
+
+/// The rows of one superfile a field search keeps: their row numbers and,
+/// to rank, each row's stored length and its atoms' frequencies
+/// ([`FieldQuery::atom_tfs`]), laid flat.
+#[derive(Debug, Default)]
+struct Kept {
+    /// Atoms per row: 0 when unranked.
+    atoms: usize,
+    rows: Vec<u32>,
+    lens: Vec<u32>,
+    tfs: Vec<u32>,
+    /// Rows at the front of `rows` the search's row check has passed.
+    checked: usize,
+    /// Matching rows that passed the check, cut or not.
+    matched: u64,
+}
+
+impl Kept {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Bytes held.
+    fn bytes(&self) -> usize {
+        (self.rows.capacity() + self.lens.capacity() + self.tfs.capacity())
+            * std::mem::size_of::<u32>()
+    }
+
+    /// Keep `row`, whose field read as `read`.
+    fn push(&mut self, row: u32, read: &FieldRead, query: &FieldQuery) {
+        self.rows.push(row);
+        if self.atoms > 0 {
+            // The length a text column stores and scores a row at.
+            let words = u32::try_from(read.words)
+                .unwrap_or(u32::MAX)
+                .min(DOC_LENGTH_STORED_MAX);
+            self.lens.push(bm25::stored_len(words));
+            query.atom_tfs(read, &mut self.tfs);
+        }
+    }
+
+    /// Keep, of the rows not yet checked, those `check` passes.
+    async fn check(
+        &mut self,
+        check: Option<&RowCheck>,
+        r: &Arc<SuperfileReader>,
+    ) -> Result<(), QueryError> {
+        if self.checked == self.len() {
+            return Ok(());
+        }
+        let Some(check) = check else {
+            self.matched += (self.len() - self.checked) as u64;
+            self.checked = self.len();
+            return Ok(());
+        };
+        let pending: RoaringBitmap = self.rows[self.checked..].iter().copied().collect();
+        let passed = check.keep(r, &pending).await?;
+        self.matched += passed.len();
+        let checked = self.checked;
+        let keep: Vec<bool> = (0..self.len())
+            .map(|i| i < checked || passed.contains(self.rows[i]))
+            .collect();
+        self.retain(&keep);
+        self.checked = self.len();
+        Ok(())
+    }
+
+    /// Keep the rows whose index `keep` marks, in their order.
+    fn retain(&mut self, keep: &[bool]) {
+        let atoms = self.atoms;
+        let mut to = 0;
+        for (i, _) in keep.iter().enumerate().filter(|(_, keep)| **keep) {
+            self.rows[to] = self.rows[i];
+            if atoms > 0 {
+                self.lens[to] = self.lens[i];
+                self.tfs.copy_within(i * atoms..(i + 1) * atoms, to * atoms);
+            }
+            to += 1;
+        }
+        self.rows.truncate(to);
+        self.lens.truncate(if atoms > 0 { to } else { 0 });
+        self.tfs.truncate(to * atoms);
+    }
+
+    /// Cut a single-atom search's rows, every one checked, to the `k` best
+    /// and every row within [`CUT_MARGIN`] of the `k`-th ([`Keep::Ranked`]).
+    fn cut(&mut self, k: usize, avgdl: f32, params: &Bm25Params) {
+        debug_assert_eq!(self.checked, self.len());
+        if self.atoms != 1 || self.len() <= k {
+            return;
+        }
+        let keys: Vec<f32> = (0..self.len())
+            .map(|i| {
+                let tf = self.tfs[i] as f32;
+                tf / (tf + params.dl_norm_k1(self.lens[i], avgdl))
+            })
+            .collect();
+        let keep: Vec<bool> = match k {
+            0 => vec![false; keys.len()],
+            k => {
+                let mut sorted = keys.clone();
+                let (_, &mut kth, _) = sorted.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+                let floor = kth * (1.0 - CUT_MARGIN);
+                keys.iter().map(|&key| key >= floor).collect()
+            }
+        };
+        self.retain(&keep);
+        self.checked = self.len();
+        self.rows.shrink_to(self.len().max(KEPT_ROWS));
+        self.lens.shrink_to(self.len().max(KEPT_ROWS));
+        self.tfs.shrink_to(self.len().max(KEPT_ROWS));
+    }
 }
 
 /// What one superfile gave a field search.
 struct FileRead {
     entry: Arc<SuperfileEntry>,
-    /// Its path dictionary's count of the field's words; `None` when it
-    /// keeps no dictionary for the column.
-    counts: Option<TextCounts>,
     /// Rows read whose field has a word.
     texts: u64,
     /// Each scored term's document frequency among the rows read.
     df: Vec<u64>,
-    /// Rows that match and may be hits.
-    matched: Vec<Matched>,
+    /// The rows that match, may be hits and pass the search's check, as
+    /// [`Keep`] keeps them.
+    kept: Kept,
+    /// The budget held for `kept`, for as long as the search holds it.
+    _held: Reservation,
+}
+
+impl FileRead {
+    /// The rows kept, as a set.
+    fn rows(&self) -> RoaringBitmap {
+        self.kept.rows.iter().copied().collect()
+    }
+}
+
+/// Grow or shrink `held` to `bytes`.
+fn hold(held: &mut Reservation, bytes: usize) -> Result<(), QueryError> {
+    match bytes.checked_sub(held.size()) {
+        Some(0) => Ok(()),
+        Some(more) => held.try_grow(more).map_err(|over| {
+            QueryError::OverBudget(format!(
+                "while keeping a JSON field search's matching rows, {over}"
+            ))
+        }),
+        None => {
+            held.shrink(held.size() - bytes);
+            Ok(())
+        }
+    }
 }
 
 impl SupertableReader {
@@ -469,30 +661,35 @@ impl SupertableReader {
             .await
     }
 
-    /// The `k` best rows for `prefix` on `field`: every word of the column
-    /// starting with `prefix`, ranked as one OR query over the field, as
-    /// `bm25_search_prefix` ranks a column. The words are the column's, so
-    /// some may be in no row's field; those match nothing and add nothing.
+    /// The `k` best rows for `prefix` on `field`: every word starting with
+    /// `prefix` that the column's term index holds or that a field read
+    /// apart from the index holds ([`Self::field_words_apart`]), ranked as
+    /// one OR query over the field, as `bm25_search_prefix` ranks a column.
+    /// The index's words are the column's, so some may be in no row's
+    /// field; those match nothing and add nothing.
     pub(crate) async fn bm25_field_prefix(
         &self,
         field: JsonField,
         prefix: &str,
         k: usize,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
+        let prefix = prefix.to_ascii_lowercase();
         let prefix_leaf = PruneLeaf::Prefix {
             column: field.column.clone(),
-            prefix: prefix.to_ascii_lowercase().into_bytes(),
+            prefix: prefix.clone().into_bytes(),
         };
         let kept = self
             .select_scored(&field.column, &prefix_leaf, None)
             .await?;
         // A path term starts with the separator, which no word does.
-        let terms: Vec<String> = self
+        let mut terms: Vec<String> = self
             .expand_prefix(&field.column, &prefix_leaf, kept)
             .await?
             .into_iter()
             .filter(|term| !term.starts_with(SEPARATOR))
             .collect();
+        terms.extend(self.field_words_apart(&field, &prefix).await?);
+        let terms = sorted(terms);
         if terms.is_empty() {
             return Ok(Vec::new());
         }
@@ -505,6 +702,151 @@ impl SupertableReader {
             .bm25_field_ranked(field, query, k, None, None, None, false)
             .await?;
         Ok(hits)
+    }
+
+    /// The words starting with `prefix` of the field's texts the column's
+    /// words may not hold: those of the rows [`JsonField::apart`] names.
+    async fn field_words_apart(
+        &self,
+        field: &JsonField,
+        prefix: &str,
+    ) -> Result<Vec<String>, QueryError> {
+        let words_with_digits = prefix.is_empty() || prefix.bytes().any(|b| b.is_ascii_digit());
+        let plan = Arc::new(field.apart(words_with_digits));
+        let manifest = Arc::clone(self.manifest());
+        let stored = manifest.stored_schema();
+        let out_schema =
+            hit_output_schema(&stored, &[field.column.as_str()]).map_err(QueryError::DataFusion)?;
+        let superfiles = self.field_superfiles(field).await?;
+        let units: Vec<_> = superfiles.into_iter().map(|entry| (entry, ())).collect();
+        let field = Arc::new(field.clone());
+        let prefix: Arc<str> = Arc::from(prefix);
+        let op_stats = self.op_stats.clone();
+        let words = dispatch::fanout_with(
+            self,
+            units,
+            false,
+            self.open_intent(),
+            move |r, _entry, _tombstones, _now, ()| {
+                let manifest = Arc::clone(&manifest);
+                let field = Arc::clone(&field);
+                let plan = Arc::clone(&plan);
+                let out_schema = Arc::clone(&out_schema);
+                let prefix = Arc::clone(&prefix);
+                let op_stats = op_stats.clone();
+                async move {
+                    let pool: &ThreadPool = &manifest.options.reader_pool;
+                    let (candidates, _) = plan
+                        .evaluate(&r, Some(pool), &TermMemos::new(), &QueryDict::default())
+                        .await?;
+                    let Some(candidates) = candidates else {
+                        return Ok(Vec::new());
+                    };
+                    let budget = Arc::clone(&manifest.options.connection_memory_budget);
+                    let mut words: Vec<String> = Vec::new();
+                    let mut rows = candidates.iter();
+                    loop {
+                        let chunk: Vec<u32> = rows.by_ref().take(READ_ROWS).collect();
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let batch = take_file_columns(
+                            &manifest,
+                            &r,
+                            chunk,
+                            &[field.column.as_str()],
+                            &out_schema,
+                            &op_stats,
+                        )
+                        .await
+                        .map_err(QueryError::DataFusion)?;
+                        let _held =
+                            budget
+                                .try_reserve(batch.get_array_memory_size())
+                                .map_err(|over| {
+                                    QueryError::OverBudget(format!(
+                                        "while reading a JSON field's text, {over}"
+                                    ))
+                                })?;
+                        let column = Arc::clone(batch.column(0));
+                        let field = Arc::clone(&field);
+                        let prefix = Arc::clone(&prefix);
+                        let found = run_on_pool(Some(pool), "JSON field words", move || {
+                            field_words(&column, &field, &prefix)
+                        })
+                        .await
+                        .map_err(QueryError::internal)??;
+                        words.extend(found);
+                        words = sorted(words);
+                    }
+                    Ok(words)
+                }
+            },
+        )
+        .await?;
+        Ok(words.into_iter().flatten().collect())
+    }
+
+    /// Every live superfile that indexes `field`'s column: the collection
+    /// size and the document frequencies are the whole table's.
+    async fn field_superfiles(
+        &self,
+        field: &JsonField,
+    ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
+        let mut superfiles = select_superfiles(self.manifest().as_ref(), &[]).await?;
+        superfiles.retain(|entry| entry.holds_fts_column(field.column_id));
+        Ok(superfiles)
+    }
+
+    /// Each of `superfiles`' path dictionary's count of `field`'s words, in
+    /// their order. A superfile whose dictionary is of another version does
+    /// not count them, and is refused.
+    async fn field_counts(
+        &self,
+        field: &JsonField,
+        superfiles: &[Arc<SuperfileEntry>],
+    ) -> Result<Vec<Option<TextCounts>>, QueryError> {
+        let units: Vec<_> = superfiles
+            .iter()
+            .map(|entry| (Arc::clone(entry), ()))
+            .collect();
+        let field_id = field.column_id.0;
+        let path: Arc<str> = Arc::from(field.path.as_str());
+        let words = dispatch::fanout_with(
+            self,
+            units,
+            false,
+            self.open_intent(),
+            move |r, entry, _tombstones, _now, ()| {
+                let path = Arc::clone(&path);
+                async move { Ok((entry, r.json_field_words(field_id, &path).await?)) }
+            },
+        )
+        .await?;
+        let by_uri: HashMap<SuperfileUri, FieldWords> = words
+            .into_iter()
+            .map(|(entry, words)| (entry.uri, words))
+            .collect();
+        superfiles
+            .iter()
+            .map(|entry| match by_uri.get(&entry.uri) {
+                Some(FieldWords::Counted(counts)) => Ok(Some(*counts)),
+                Some(FieldWords::NoDictionary) => Ok(None),
+                Some(FieldWords::OtherVersion(version)) => Err(QueryError::Unsupported(format!(
+                    "a search on the JSON field '{}{}' ranks by the words a version {} path \
+                     dictionary counts, and superfile {:?} keeps a version {version} one; a \
+                     merge rewrites it",
+                    field.column,
+                    field.path,
+                    json_paths::VERSION,
+                    entry.uri,
+                ))),
+                None => Err(QueryError::Internal(format!(
+                    "no path dictionary read for superfile {:?}",
+                    entry.uri
+                ))),
+            })
+            .collect()
     }
 
     /// The `k` best rows for a parsed `query` on `field`; see
@@ -521,43 +863,72 @@ impl SupertableReader {
         exact_count: bool,
     ) -> Result<(Vec<SuperfileHit>, u64), QueryError> {
         let params = params.unwrap_or_default();
-        let scoring = Arc::new(query);
-        let reads = self
-            .read_field(field, Arc::clone(&scoring), scope, check)
-            .await?;
+        let superfiles = self.field_superfiles(&field).await?;
+        let counts = self.field_counts(&field, &superfiles).await?;
         let mut total = TextCounts::default();
-        let mut df = vec![0u64; scoring.terms.len()];
-        for read in &reads {
-            let counted = read.counts.unwrap_or_default();
+        for counted in counts.iter().flatten() {
             total.rows += counted.rows;
             total.words += counted.words;
-            for (sum, n) in df.iter_mut().zip(&read.df) {
-                *sum += n;
-            }
         }
         if total.rows == 0 {
             return Ok((Vec::new(), 0));
         }
-        // The average length and the idf a text column of these rows would
-        // score at.
+        // The average length a text column of these rows would score at.
         let corpus = ColumnLengthStats {
             total_tokens: total.words,
             n_scored_docs: total.rows,
         };
         let avgdl = bm25::stored_avgdl(corpus.avgdl());
-        let idf: Vec<f32> = df.iter().map(|&df| bm25::idf(total.rows, df)).collect();
-        let mut hits: Vec<(f32, usize, u32)> = Vec::new();
-        for (file, read) in reads.iter().enumerate() {
-            for matched in &read.matched {
-                // The length a text column stores and scores a row at.
-                let words = u32::try_from(matched.read.words)
-                    .unwrap_or(u32::MAX)
-                    .min(DOC_LENGTH_STORED_MAX);
-                let norm = params.dl_norm_k1(bm25::stored_len(words), avgdl);
-                hits.push((scoring.score(&matched.read, &idf, norm), file, matched.row));
+        let scoring = Arc::new(query);
+        let keep = Keep::Ranked { k, avgdl, params };
+        let reads = self
+            .read_field(&field, superfiles, Arc::clone(&scoring), scope, check, keep)
+            .await?;
+        // A row whose field has words is counted by its file's dictionary;
+        // more of them than it counts means the dictionary and the rows
+        // disagree, and no statistic taken from it can be trusted.
+        for (read, counted) in reads.iter().zip(&counts) {
+            match counted {
+                Some(counted) if read.texts > counted.rows => {
+                    return Err(QueryError::Internal(format!(
+                        "superfile {:?} holds {} rows with words at the JSON field, but its \
+                         path dictionary counts {}",
+                        read.entry.uri, read.texts, counted.rows,
+                    )));
+                }
+                None if read.texts > 0 => {
+                    return Err(QueryError::Unsupported(format!(
+                        "a search on the JSON field '{}{}' ranks by the words each superfile's \
+                         path dictionary counts, and superfile {:?} holds the field's words but \
+                         keeps no path dictionary for '{}'; a merge rewrites it",
+                        field.column, field.path, read.entry.uri, field.column,
+                    )));
+                }
+                _ => {}
             }
         }
-        let count = if exact_count { hits.len() as u64 } else { 0 };
+        let mut df = vec![0u64; scoring.terms.len()];
+        for read in &reads {
+            for (sum, n) in df.iter_mut().zip(&read.df) {
+                *sum += n;
+            }
+        }
+        let idf: Vec<f32> = df.iter().map(|&df| bm25::idf(total.rows, df)).collect();
+        let idfs = scoring.atom_idfs(&idf);
+        let atoms = idfs.len();
+        let count = match exact_count {
+            true => reads.iter().map(|read| read.kept.matched).sum(),
+            false => 0,
+        };
+        let mut hits: Vec<(f32, usize, u32)> = Vec::new();
+        for (file, read) in reads.iter().enumerate() {
+            let kept = &read.kept;
+            for (i, &row) in kept.rows.iter().enumerate() {
+                let norm = params.dl_norm_k1(kept.lens[i], avgdl);
+                let tfs = &kept.tfs[i * atoms..(i + 1) * atoms];
+                hits.push((score(&idfs, tfs, norm), file, row));
+            }
+        }
         // The best `k`, and every hit tied with the last of them: ties are
         // ordered by `_id`, as a column's search orders them, and every hit
         // carries its `_id` (hybrid search joins its two lists on it).
@@ -578,6 +949,7 @@ impl SupertableReader {
                 stable_id: None,
             })
             .collect();
+        drop(reads);
         dispatch::attach_stable_ids_to_hits(self, &mut hits).await?;
         hits.sort_by(|a, b| {
             b.score
@@ -588,27 +960,23 @@ impl SupertableReader {
         Ok((hits, count))
     }
 
-    /// Every live superfile's read of `field` for `query`: its path
-    /// dictionary's counts, and over the rows the path index names, the
-    /// rows whose field has words, each term's document frequency, and the
-    /// rows that match, may be hits (within `scope`, not deleted) and pass
-    /// `check`.
+    /// Each of `superfiles`' read of `field` for `query`: over the rows the
+    /// path index names, the rows whose field has words, each term's
+    /// document frequency, and the rows that match, may be hits (within
+    /// `scope`, not deleted) and pass `check`, kept as `keep` says.
     async fn read_field(
         &self,
-        field: JsonField,
+        field: &JsonField,
+        superfiles: Vec<Arc<SuperfileEntry>>,
         query: Arc<FieldQuery>,
         scope: Option<&RankScope>,
         check: Option<Arc<RowCheck>>,
+        keep: Keep,
     ) -> Result<Vec<FileRead>, QueryError> {
         let manifest = Arc::clone(self.manifest());
         let stored = manifest.stored_schema();
         let out_schema =
             hit_output_schema(&stored, &[field.column.as_str()]).map_err(QueryError::DataFusion)?;
-
-        // Every live superfile that indexes the column: the collection size
-        // and the document frequencies are the whole table's.
-        let mut superfiles = select_superfiles(manifest.as_ref(), &[]).await?;
-        superfiles.retain(|entry| entry.holds_fts_column(field.column_id));
 
         // Where a hit may come from: every superfile, or the scope's
         // superfiles and, where it bounds them, its rows.
@@ -628,10 +996,10 @@ impl SupertableReader {
         });
 
         let plan = Arc::new(field.candidates(&query.terms));
-        let field = Arc::new(field);
+        let field = Arc::new(field.clone());
         let op_stats = self.op_stats.clone();
         let units: Vec<_> = superfiles.into_iter().map(|entry| (entry, ())).collect();
-        let reads = dispatch::fanout_with(
+        dispatch::fanout_with(
             self,
             units,
             true,
@@ -647,7 +1015,6 @@ impl SupertableReader {
                 let check = check.clone();
                 async move {
                     let pool: &ThreadPool = &manifest.options.reader_pool;
-                    let counts = r.json_field_words(field.column_id.0, &field.path).await?;
                     let (candidates, _) = plan
                         .evaluate(&r, Some(pool), &TermMemos::new(), &QueryDict::default())
                         .await?;
@@ -655,7 +1022,7 @@ impl SupertableReader {
                         Some(rows) => rows,
                         None => {
                             let n = u32::try_from(r.n_docs()).map_err(QueryError::internal)?;
-                            (0..n).collect()
+                            RoaringBitmap::from_iter(0..n)
                         }
                     };
                     let deleted = match &tombstones {
@@ -677,19 +1044,35 @@ impl SupertableReader {
                         },
                     };
                     let budget = Arc::clone(&manifest.options.connection_memory_budget);
-                    let mut read = FileRead {
-                        entry: Arc::clone(&entry),
-                        counts,
-                        texts: 0,
-                        df: vec![0; query.terms.len()],
-                        matched: Vec::new(),
+                    let mut held = budget.try_reserve(0).map_err(|over| {
+                        QueryError::OverBudget(format!(
+                            "while keeping a JSON field search's matching rows, {over}"
+                        ))
+                    })?;
+                    let (atoms, mut cut_at) = match keep {
+                        Keep::Rows => (0, None),
+                        Keep::Ranked { k, .. } => {
+                            let atoms = query.atoms();
+                            let cut_at = (atoms == 1).then(|| k.saturating_mul(2).max(KEPT_ROWS));
+                            (atoms, cut_at)
+                        }
                     };
-                    let rows: Vec<u32> = candidates.iter().collect();
-                    for chunk in rows.chunks(READ_ROWS) {
+                    let mut texts = 0u64;
+                    let mut df = vec![0u64; query.terms.len()];
+                    let mut kept = Kept {
+                        atoms,
+                        ..Kept::default()
+                    };
+                    let mut rows = candidates.iter();
+                    loop {
+                        let chunk: Vec<u32> = rows.by_ref().take(READ_ROWS).collect();
+                        if chunk.is_empty() {
+                            break;
+                        }
                         let batch = take_file_columns(
                             &manifest,
                             &r,
-                            chunk.to_vec(),
+                            chunk.clone(),
                             &[field.column.as_str()],
                             &out_schema,
                             &op_stats,
@@ -697,16 +1080,16 @@ impl SupertableReader {
                         .await
                         .map_err(QueryError::DataFusion)?;
                         let bytes = batch.get_array_memory_size();
-                        let _held = budget.try_reserve(bytes).map_err(|over| {
+                        let _batch_held = budget.try_reserve(bytes).map_err(|over| {
                             QueryError::OverBudget(format!(
                                 "while reading a JSON field's text, {over}"
                             ))
                         })?;
                         let column = Arc::clone(batch.column(0));
-                        let field = Arc::clone(&field);
+                        let pooled_field = Arc::clone(&field);
                         let pooled_query = Arc::clone(&query);
                         let fields = run_on_pool(Some(pool), "JSON field read", move || {
-                            read_fields(&column, &field, &pooled_query)
+                            read_fields(&column, &pooled_field, &pooled_query)
                         })
                         .await
                         .map_err(QueryError::internal)??;
@@ -715,9 +1098,9 @@ impl SupertableReader {
                                 continue;
                             };
                             if field_read.words > 0 {
-                                read.texts += 1;
+                                texts += 1;
                             }
-                            for (df, &tf) in read.df.iter_mut().zip(&field_read.tfs) {
+                            for (df, &tf) in df.iter_mut().zip(&field_read.tfs) {
                                 *df += u64::from(tf > 0);
                             }
                             let in_scope = match &hit_rows {
@@ -728,42 +1111,34 @@ impl SupertableReader {
                             let hit =
                                 in_scope && !deleted.as_ref().is_some_and(|d| d.contains(row));
                             if hit && query.matches(&field_read) {
-                                read.matched.push(Matched {
-                                    row,
-                                    read: field_read,
-                                });
+                                kept.push(row, &field_read, &query);
                             }
                         }
+                        if let (Some(at), Keep::Ranked { k, avgdl, params }) = (cut_at, keep)
+                            && kept.len() >= at
+                        {
+                            kept.check(check.as_deref(), &r).await?;
+                            kept.cut(k, avgdl, &params);
+                            cut_at = Some(at.max(kept.len().saturating_mul(2)));
+                        }
+                        hold(&mut held, kept.bytes())?;
                     }
-                    if let Some(check) = check
-                        && !read.matched.is_empty()
-                    {
-                        let rows: RoaringBitmap = read.matched.iter().map(|m| m.row).collect();
-                        let kept = check.keep(&r, &rows).await?;
-                        read.matched.retain(|m| kept.contains(m.row));
+                    kept.check(check.as_deref(), &r).await?;
+                    if let Keep::Ranked { k, avgdl, params } = keep {
+                        kept.cut(k, avgdl, &params);
                     }
-                    Ok(read)
+                    hold(&mut held, kept.bytes())?;
+                    Ok(FileRead {
+                        entry,
+                        texts,
+                        df,
+                        kept,
+                        _held: held,
+                    })
                 }
             },
         )
-        .await?;
-        // A row whose field has words is counted by its file's dictionary;
-        // more of them than it counts means the dictionary and the rows
-        // disagree, and no statistic taken from it can be trusted.
-        for read in &reads {
-            let counted = read.counts.unwrap_or_default();
-            if read.texts > counted.rows {
-                let counted = match read.counts {
-                    Some(counts) => format!("its path dictionary counts {}", counts.rows),
-                    None => "it keeps no path dictionary for the column".to_owned(),
-                };
-                return Err(QueryError::Internal(format!(
-                    "superfile {:?} holds {} rows with words at the JSON field, but {counted}",
-                    read.entry.uri, read.texts,
-                )));
-            }
-        }
-        Ok(reads)
+        .await
     }
 
     /// The live rows `query` matches on `field`, unranked: what
@@ -779,13 +1154,16 @@ impl SupertableReader {
         let Some(query) = query.query()? else {
             return Ok(Vec::new());
         };
-        let reads = self.read_field(field, Arc::new(query), None, None).await?;
+        let superfiles = self.field_superfiles(&field).await?;
+        let reads = self
+            .read_field(&field, superfiles, Arc::new(query), None, None, Keep::Rows)
+            .await?;
         let mut hits: Vec<SuperfileHit> = reads
             .iter()
             .flat_map(|read| {
-                read.matched.iter().map(|matched| SuperfileHit {
+                read.kept.rows.iter().map(|&row| SuperfileHit {
                     superfile: read.entry.uri,
-                    local_doc_id: matched.row,
+                    local_doc_id: row,
                     score: 0.0,
                     stable_id: None,
                 })
@@ -819,7 +1197,10 @@ impl SupertableReader {
         let Some(query) = query.query()? else {
             return Ok(0);
         };
-        let reads = self.read_field(field, Arc::new(query), None, None).await?;
+        let superfiles = self.field_superfiles(&field).await?;
+        let reads = self
+            .read_field(&field, superfiles, Arc::new(query), None, None, Keep::Rows)
+            .await?;
         let manifest = Arc::clone(self.manifest());
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let out_schema =
@@ -828,11 +1209,8 @@ impl SupertableReader {
         let op_stats = self.op_stats.clone();
         let units: Vec<(Arc<SuperfileEntry>, Vec<u32>)> = reads
             .into_iter()
-            .filter(|read| !read.matched.is_empty())
-            .map(|read| {
-                let rows = read.matched.iter().map(|m| m.row).collect();
-                (read.entry, rows)
-            })
+            .filter(|read| read.kept.len() > 0)
+            .map(|read| (Arc::clone(&read.entry), read.kept.rows.clone()))
             .collect();
         let sent = dispatch::fanout_with(
             self,
@@ -877,17 +1255,24 @@ impl SupertableReader {
         let Some(query) = FieldQuery::searched(query, mode)? else {
             return Ok(CandidateScope::empty());
         };
+        let superfiles = self.field_superfiles(&field).await?;
         let reads = self
-            .read_field(field, Arc::new(query), Some(scope), None)
+            .read_field(
+                &field,
+                superfiles,
+                Arc::new(query),
+                Some(scope),
+                None,
+                Keep::Rows,
+            )
             .await?;
         let mut superfiles = Vec::new();
         let mut allow = HashMap::new();
         for read in reads {
-            if read.matched.is_empty() {
+            if read.kept.len() == 0 {
                 continue;
             }
-            let rows: RoaringBitmap = read.matched.iter().map(|m| m.row).collect();
-            allow.insert(read.entry.uri, Arc::new(rows));
+            allow.insert(read.entry.uri, Arc::new(read.rows()));
             superfiles.push(read.entry);
         }
         Ok(CandidateScope {
@@ -966,4 +1351,36 @@ fn read_fields(
             )));
         }
     })
+}
+
+/// The words starting with `prefix` of each row's text at `field` in
+/// `column`, each once.
+fn field_words(
+    column: &ArrayRef,
+    field: &JsonField,
+    prefix: &str,
+) -> Result<Vec<String>, QueryError> {
+    let keys: Vec<&str> = field.keys.iter().map(String::as_str).collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut add = |json: Option<&str>| {
+        if let Some(text) = json.and_then(|json| field_text(json, &keys)) {
+            StandardTokenizer.tokenize_each_inline(&text, |word| {
+                if word.starts_with(prefix) {
+                    words.push(word.to_owned());
+                }
+            });
+        }
+    };
+    match column.data_type() {
+        DataType::Utf8 => column.as_string::<i32>().iter().for_each(&mut add),
+        DataType::LargeUtf8 => column.as_string::<i64>().iter().for_each(&mut add),
+        DataType::Utf8View => column.as_string_view().iter().for_each(&mut add),
+        other => {
+            return Err(QueryError::Internal(format!(
+                "the JSON column '{}' reads as {other}, not text",
+                field.column
+            )));
+        }
+    }
+    Ok(sorted(words))
 }

@@ -1714,17 +1714,16 @@ impl SuperfileReader {
     }
 
     /// The words of the field at the key path `path` of the JSON column
-    /// `field_id`, from the superfile's path dictionary
-    /// ([`json_paths::TextCounts`]). `None` when the superfile keeps no
-    /// dictionary for the column; zero counts when it keeps one that does
-    /// not list the path. A dictionary that cannot be read is an error.
+    /// `field_id`, as the superfile's path dictionary counts them
+    /// ([`json_paths::TextCounts`]): zero counts when the dictionary does not
+    /// list the path. A dictionary that cannot be read is an error.
     pub(crate) async fn json_field_words(
         &self,
         field_id: u32,
         path: &str,
-    ) -> Result<Option<json_paths::TextCounts>, ReadError> {
+    ) -> Result<FieldWords, ReadError> {
         let Some(loc) = self.paths_region else {
-            return Ok(None);
+            return Ok(FieldWords::NoDictionary);
         };
         let fetch = |source| ReadError::RangeFetch {
             what: "JSON path dictionary fetch",
@@ -1736,12 +1735,17 @@ impl SuperfileReader {
             .range(loc.offset, loc.directory_len)
             .await
             .map_err(fetch)?;
+        match PathsDirectory::version_of(&head) {
+            Some(json_paths::VERSION) => {}
+            Some(version) => return Ok(FieldWords::OtherVersion(version)),
+            None => return Err(malformed(json_paths::Malformed::NO_MAGIC)),
+        }
         let directory = PathsDirectory::parse(&head).map_err(malformed)?;
         if directory.column(field_id).is_none() {
-            return Ok(None);
+            return Ok(FieldWords::NoDictionary);
         }
         let Some(block) = directory.block_of(field_id, path) else {
-            return Ok(Some(json_paths::TextCounts::default()));
+            return Ok(FieldWords::Counted(json_paths::TextCounts::default()));
         };
         if block.end > loc.len {
             return Err(ReadError::Malformed(
@@ -1755,7 +1759,9 @@ impl SuperfileReader {
         let entry = directory
             .find_in_block(&bytes, field_id, path)
             .map_err(malformed)?;
-        Ok(Some(entry.map(|entry| entry.text).unwrap_or_default()))
+        Ok(FieldWords::Counted(
+            entry.map(|entry| entry.text).unwrap_or_default(),
+        ))
     }
 
     test_visible! {
@@ -4766,6 +4772,19 @@ fn range_region_location(
         len,
         directory_len,
     }))
+}
+
+/// What a superfile's path dictionary says of a JSON field's words
+/// ([`SuperfileReader::json_field_words`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldWords {
+    /// The rows whose text at the field has a word, and their words.
+    Counted(json_paths::TextCounts),
+    /// The superfile keeps no dictionary for the column.
+    NoDictionary,
+    /// The dictionary is of another region version, which does not count a
+    /// field's words.
+    OtherVersion(u32),
 }
 
 /// What a superfile's JSON path dictionary records of one path of a
