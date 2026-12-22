@@ -825,7 +825,7 @@ impl TermCursor {
         let (idf, bounds) = match purpose.scores() {
             false => (0.0, BoundDecoder::unscored()),
             true => {
-                let local_idf = bm25::idf(col.scored_doc_count(), term_meta.df);
+                let local_idf = bm25::file_idf(col.scored_doc_count(), term_meta.df);
                 let idf = idf.resolve(col, term_meta.df)? * weight as f32;
                 (idf, BoundDecoder::new(col, idf, local_idf))
             }
