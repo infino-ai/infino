@@ -123,6 +123,28 @@ impl<'a> HeadNorms<'a> {
         }
     }
 
+    /// The cursors a head is read from: scored over a per-document table.
+    /// A column whose documents all have length zero has no table to score
+    /// against, so its cursors only match, and still decode their tfs.
+    fn cursor_use(self) -> CursorUse {
+        match self {
+            Self::Table(_) => CursorUse::Score,
+            Self::ZeroLength(_) => CursorUse::Match,
+        }
+    }
+
+    /// What a head ranks a document by: its score over the table. Over
+    /// zero-length documents, its key: every document there shares one
+    /// norm and the file's own idf is positive (see `bm25::file_idf`), so
+    /// the key ranks as the score does.
+    #[inline]
+    fn rank(self, idf_weight: f32, tf: u32, doc: u32) -> f32 {
+        match self {
+            Self::Table(table) => bm25::score_with_dl_norm_k1(idf_weight, tf, table.get(doc)),
+            Self::ZeroLength(norm) => bm25::tf_factor(tf, norm),
+        }
+    }
+
     #[inline]
     fn norm(self, doc: u32) -> f32 {
         match self {
@@ -929,19 +951,19 @@ impl FtsReader {
             .iter()
             .map(|token| dict.lookup(&make_key(&col_meta.name, token)))
             .collect();
+        let norms = HeadNorms::of(col_meta);
         let cursors = self
             .build_term_cursors_opt(
                 column_id,
                 tokens,
                 QueryIdf::ThisFile,
-                CursorUse::Score,
+                norms.cursor_use(),
                 None,
                 None,
                 TermLookup::Whole(dict_bytes),
                 false,
             )
             .await?;
-        let norms = HeadNorms::of(col_meta);
         Ok(entries
             .into_iter()
             .zip(cursors)
@@ -994,7 +1016,7 @@ impl FtsReader {
             let tf = cursor.current_tf();
             let slot = &mut bucket_max[usize::from(norms.bucket(doc))];
             *slot = (*slot).max(tf);
-            let score = bm25::score_with_dl_norm_k1(cursor.idf_weight, tf, norms.norm(doc));
+            let score = norms.rank(cursor.idf_weight, tf, doc);
             if heap.len() <= depth {
                 heap.push(TopKEntry(score, (FtsDocId::new(doc), tf)));
             } else if let Some(mut worst) = heap.peek_mut()
