@@ -82,7 +82,7 @@ use futures::{
 /// Re-export the per-column skip aggregates so callers can refer to them as
 /// `manifest::ScalarStatsAgg` / `manifest::FtsSummaryAgg` (the value types of
 /// `SuperfileEntry.scalar_stats` / `SuperfileEntry.fts_summary`).
-pub use list::{FtsSummaryAgg, GlobalVectorIndex, RoutingRef, ScalarStatsAgg};
+pub use list::{FtsSummaryAgg, GlobalVectorIndex, MergeFreeze, RoutingRef, ScalarStatsAgg};
 use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
@@ -122,7 +122,7 @@ use crate::{
     },
     supertable::{
         CommitError,
-        error::ManifestError,
+        error::{BuildError, ManifestError},
         idempotency::{self, IdempotencyToken, OwnedToken, TokenStatus},
         manifest::{
             commit::{
@@ -717,6 +717,7 @@ impl ManifestSnapshot {
             partition_strategy: strategy,
             vector_index_storage_prefix,
             companions,
+            merge_freeze: None,
             global_vector_index: None,
             drained_ranges: Default::default(),
             deleted_user_ids_inline: None,
@@ -1057,6 +1058,26 @@ impl ManifestSnapshot {
     /// transposed centroid cache stays resident across warm queries.
     pub fn get_global_vector_index(&self) -> Option<list::GlobalVectorIndex> {
         self.global_vector_index().cloned()
+    }
+
+    /// The token of the commit that wrote this manifest; `None` for one never persisted.
+    pub(crate) fn commit_token(&self) -> Option<Uuid> {
+        self.list.as_ref().map(|l| l.commit_token)
+    }
+
+    /// The merge that froze this table, if one did.
+    pub(crate) fn merge_freeze(&self) -> Option<MergeFreeze> {
+        self.list.as_ref().and_then(|l| l.merge_freeze)
+    }
+
+    /// Whether the table was frozen for a merge and takes no more writes.
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.merge_freeze().is_some()
+    }
+
+    /// Successor manifest (bumped id) frozen by `freeze`.
+    pub(crate) fn with_frozen(&self, freeze: MergeFreeze) -> Self {
+        self.with_list_edited(true, |list| list.merge_freeze = Some(freeze))
     }
 
     /// Borrow the global vector cell-index (no clone — keeps the transposed
@@ -1824,6 +1845,13 @@ impl ManifestSnapshot {
         let Some(list_to_write) = self.list.as_ref() else {
             return beside.await;
         };
+        // A merge copied a frozen table's rows; a tombstone stamped on it now
+        // would remove rows from the table but not from the merge's target.
+        // A freeze needs a table without tombstones, so none is ever frozen
+        // with one.
+        if list_to_write.merge_freeze.is_some() && !list_to_write.tombstone_seqs.is_empty() {
+            return Err(CommitError::Build(BuildError::TableFrozen));
+        }
         // Step 1+2: parallel write of (list, parts, beside). `parts_to_write` is
         // every object the touched parts publish, by key: the parts, their
         // routing siblings, their summaries sections and rollups
@@ -3818,6 +3846,7 @@ impl ManifestSnapshot {
 
         let opts_hash = options_hash::compute_options_hash(opts.as_ref(), &strategy);
         let new_list = Manifest {
+            merge_freeze: self.merge_freeze(),
             // Carry/advance the hidden drain watermark via the stamp (the drain
             // sets it with `with_drained_ranges` in the same commit). Empty on
             // the user manifest.
@@ -9410,6 +9439,7 @@ mod tests {
 
         fn fresh_list(entries: Vec<ManifestPartEntry>) -> Manifest {
             Manifest {
+                merge_freeze: None,
                 drained_ranges: Default::default(),
                 global_vector_index: None,
                 tombstone_seqs: Default::default(),
@@ -10368,6 +10398,7 @@ mod tests {
         use list::{Manifest, PartitionStrategy};
         let entry = part::PartId::new_v4();
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -10562,6 +10593,7 @@ mod tests {
         Arc::new(ManifestSnapshot {
             superfile_list: SuperfileList::empty(opts.clone()),
             list: Some(Manifest {
+                merge_freeze: None,
                 drained_ranges: Default::default(),
                 global_vector_index: None,
                 tombstone_seqs: Default::default(),
@@ -10745,6 +10777,7 @@ mod tests {
         };
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -10830,6 +10863,7 @@ mod tests {
             make_superfile_entry(50, hash_bucket_0_pk()),
         ];
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -11511,6 +11545,7 @@ mod tests {
             None => (None, None),
         };
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -11730,6 +11765,7 @@ mod tests {
             .await
             .expect("put routing part");
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -13397,6 +13433,7 @@ mod tests {
         let opts = Arc::new(base_opts);
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -13581,6 +13618,7 @@ mod tests {
             .expect("write part");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -13750,6 +13788,7 @@ mod tests {
         // (rewrite candidate under option-B); part_0 and part_1 are
         // frozen earlier parts.
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -13971,6 +14010,7 @@ mod tests {
             .expect("write part");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -14087,6 +14127,7 @@ mod tests {
             .expect("write part");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -14230,6 +14271,7 @@ mod tests {
             .expect("write part");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -14363,6 +14405,7 @@ mod tests {
         // Old manifest with TWO entries for same partition (result of prior split)
         // Second one is the "latest" for that partition
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -14515,6 +14558,7 @@ mod tests {
             .expect("write part_b");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -14677,6 +14721,7 @@ mod tests {
             .expect("write part_b");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -14853,6 +14898,7 @@ mod tests {
 
         // List order: [a_old, a_latest, b_old, b_latest]
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -15097,6 +15143,7 @@ mod tests {
             .expect("write part");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -15210,6 +15257,7 @@ mod tests {
             .expect("write part");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -15339,6 +15387,7 @@ mod tests {
             .expect("write part_b");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -15494,6 +15543,7 @@ mod tests {
             .expect("write part_a_latest");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -15646,6 +15696,7 @@ mod tests {
             .expect("write part");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -15749,6 +15800,7 @@ mod tests {
             .expect("write part");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -15871,6 +15923,7 @@ mod tests {
             .expect("write part_a_latest");
 
         let list = Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),
@@ -16022,6 +16075,7 @@ mod tests {
             })
             .collect();
         Manifest {
+            merge_freeze: None,
             drained_ranges: Default::default(),
             global_vector_index: None,
             tombstone_seqs: Default::default(),

@@ -1846,7 +1846,13 @@ impl Supertable {
     /// through the same pointer swap as an append's. Running mutations of
     /// one handle one at a time keeps a later one's predicate resolving
     /// after an earlier one's rows are retired.
+    ///
+    /// Refused on a table a merge froze, as far as this handle has seen; a
+    /// freeze it has not seen yet refuses the mutation's tombstone stamp.
     fn mutation_writer(&self) -> Result<SupertableWriter, BuildError> {
+        if self.inner().manifest.load().is_frozen() {
+            return Err(BuildError::TableFrozen);
+        }
         self.acquire_writer(SlotKind::Mutation)
     }
 
@@ -16290,9 +16296,13 @@ struct KeptFold {
 /// passes are bounded by what the first one finds (see `budget`), so
 /// writers that keep adding superfiles without postings, or commits that
 /// keep a fold due, do not keep one call going.
+///
+/// With `folds` false no layers fold: a merge leaves the layers it stacked
+/// for the next optimize.
 pub(in crate::supertable) async fn stamp_term_index(
     inner: &SupertableInner,
     unmeasured_fold_max_bytes: u64,
+    folds: bool,
 ) -> Result<(), BuildError> {
     let Some(storage) = inner.options.storage.clone() else {
         return Ok(());
@@ -16418,8 +16428,8 @@ pub(in crate::supertable) async fn stamp_term_index(
                     };
                     let mut fold_max_bytes = term_index::fold_disk_bound(reuse_path, disk_per_slice, held)
                         .unwrap_or(unmeasured_fold_max_bytes);
-                    let mut planned = plan(fold_max_bytes);
-                    if planned.is_none() && held > 0 && plan(u64::MAX).is_some() {
+                    let mut planned = if folds { plan(fold_max_bytes) } else { None };
+                    if folds && planned.is_none() && held > 0 && plan(u64::MAX).is_some() {
                         let evict_dir = reuse_path.clone();
                         let freed = tokio::task::spawn_blocking(move || term_index::evict_kept(&evict_dir))
                             .await
@@ -17530,7 +17540,7 @@ pub(in crate::supertable) async fn persist_commit_async(
 }
 
 /// How a commit settled.
-enum CommitLanding {
+pub(in crate::supertable) enum CommitLanding {
     /// This call published the manifest.
     Published(Arc<ManifestSnapshot>),
     /// The table already records the commit's idempotency token from an
@@ -17551,7 +17561,7 @@ impl CommitLanding {
 
 /// [`persist_commit_async`] appending `reserved_layer`, when given, as the
 /// commit's term-index delta (see `term_index::append_reserved`).
-async fn persist_commit_with_layer_async(
+pub(in crate::supertable) async fn persist_commit_with_layer_async(
     inner: &SupertableInner,
     storage: Arc<dyn StorageProvider>,
     new_entries: Vec<Arc<SuperfileEntry>>,
@@ -18326,6 +18336,11 @@ async fn commit_attempt(
     recheck_pointer: bool,
     lost_at_list: Option<&mut bool>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
+    // A merge listed this table's superfiles; adding or rewriting any would let a later merge
+    // copy rows it already has.
+    if current_manifest.is_frozen() && (!new_entries.is_empty() || !entries_to_remove.is_empty()) {
+        return Err(BuildError::TableFrozen.into());
+    }
     // 3. Read the prior pointer's etag for the CAS, while step 1 runs:
     //    neither needs the other. Every storage-backed
     //    table has a pointer by now — `create` publishes one before any

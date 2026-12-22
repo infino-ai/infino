@@ -1750,6 +1750,7 @@ impl Supertable {
         self.block_on_query(super::writer::stamp_term_index(
             &self.inner,
             unmeasured_fold_max_bytes,
+            true,
         ))
     }
 

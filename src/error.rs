@@ -659,6 +659,7 @@ impl From<SupertableBuildError> for InfinoError {
             // A commit that found its table dropped and purged: the name no
             // longer resolves, the same answer the read path gives.
             SupertableBuildError::TableGone => InfinoError::NotFound(message),
+            SupertableBuildError::TableFrozen => InfinoError::Unsupported(message),
             // Decided by the checks above, named here for completeness.
             SupertableBuildError::OverBudget(_) => InfinoError::OverBudget(message),
             SupertableBuildError::PermissionDenied(_) => InfinoError::PermissionDenied(message),
@@ -689,6 +690,12 @@ impl From<SupertableCommitError> for InfinoError {
         }
         if e.is_permission_denied() {
             return InfinoError::PermissionDenied(msg);
+        }
+        if matches!(
+            e,
+            SupertableCommitError::Build(SupertableBuildError::TableFrozen)
+        ) {
+            return InfinoError::Unsupported(msg);
         }
         match e {
             // Reached by commit paths that surface the typed error directly
@@ -724,6 +731,9 @@ impl From<MutationError> for InfinoError {
         }
         if e.is_permission_denied() {
             return InfinoError::PermissionDenied(msg);
+        }
+        if e.is_table_frozen() {
+            return InfinoError::Unsupported(msg);
         }
         match e {
             // Routes over-budget through From<QueryError> when the predicate
@@ -765,6 +775,9 @@ impl From<MutationCommitError> for InfinoError {
             MutationCommitError::AppendFlush(SupertableBuildError::TableGone)
         ) {
             return InfinoError::NotFound(e.to_string());
+        }
+        if e.is_table_frozen() {
+            return InfinoError::Unsupported(e.to_string());
         }
         // A buffer the table's schema refuses at commit (a peer froze a
         // column in another type first) classifies as the same batch would

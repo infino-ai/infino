@@ -37,8 +37,10 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::{StreamExt, TryStreamExt, stream, stream::FuturesUnordered};
 use object_store::{
-    ObjectMeta as StoreMeta, ObjectStore, Result as ObjectStoreResult, path::Path as ObjPath,
+    Error as ObjectStoreError, MultipartUpload, ObjectMeta as StoreMeta, ObjectStore, PutPayload,
+    Result as ObjectStoreResult, path::Path as ObjPath,
 };
 use thiserror::Error;
 
@@ -58,6 +60,12 @@ pub use azure::AzureStorageProvider;
 pub use gcs::GcsStorageProvider;
 pub use local_fs::LocalFsStorageProvider;
 pub(crate) use options::StorageOptions;
+
+/// Bytes a copy through this process reads and sends as one multipart part.
+const COPY_PART_BYTES: u64 = 8 << 20;
+/// Parts one copy through this process reads ahead, and as many again it
+/// sends at once, so a copy holds at most twice this many parts.
+const COPY_PARTS_IN_FLIGHT: usize = 4;
 pub use s3::S3StorageProvider;
 
 use crate::runtime_metrics::io::UsageMeter;
@@ -630,6 +638,27 @@ pub trait StorageProvider: Send + Sync + fmt::Debug {
         self.delete(uri).await
     }
 
+    /// `uri` as `(bucket, object key)` on a store that copies between its providers server side;
+    /// `None` where this provider can't. A wrapper forwards it.
+    fn server_side_key(&self, _uri: &str) -> Option<(String, String)> {
+        None
+    }
+
+    /// Places `from`'s object `from_uri` at `uri` here unless one is there already (`false`).
+    /// The default reads it through this process a part at a time, so memory stays bounded
+    /// whatever the object's size; a store that copies server side overrides it, and a
+    /// wrapper forwards it. `size` is the object's size when the caller knows it, which saves
+    /// reading it from `from`.
+    async fn copy_in(
+        &self,
+        uri: &str,
+        from: &dyn StorageProvider,
+        from_uri: &str,
+        size: Option<u64>,
+    ) -> Result<bool, StorageError> {
+        copy_through(self, uri, from, from_uri, size).await
+    }
+
     /// List object URIs under `prefix`. Returns the full URI of
     /// every object whose path starts with `prefix` (caller is
     /// responsible for slash-aware boundary checks if they want
@@ -788,6 +817,73 @@ impl PrefixedStorageProvider {
     }
 }
 
+/// [`StorageProvider::copy_in`] by reading `from_uri` through this process.
+///
+/// An object of one part is written create-only. A bigger one streams as a
+/// multipart upload that replaces what is at `uri`. It is skipped when an
+/// object of the same size is there; anything else there can only be a
+/// concurrent copy of the same object, so the bytes it replaces match.
+pub(crate) async fn copy_through<P: StorageProvider + ?Sized>(
+    to: &P,
+    uri: &str,
+    from: &dyn StorageProvider,
+    from_uri: &str,
+    size: Option<u64>,
+) -> Result<bool, StorageError> {
+    let size = match size {
+        Some(size) => size,
+        None => from.head(from_uri).await?.size,
+    };
+    if size <= COPY_PART_BYTES {
+        let (bytes, _) = from.get(from_uri).await?;
+        return match to.put_atomic(uri, bytes).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_conflict() => Ok(false),
+            Err(e) => Err(e),
+        };
+    }
+    if to.head(uri).await.is_ok_and(|meta| meta.size == size) {
+        return Ok(false);
+    }
+    let mut upload = to.put_multipart(uri).await?;
+    match stream_parts(upload.as_mut(), uri, from, from_uri, size).await {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            // Best effort: a store that keeps unfinished uploads expires them.
+            let _ = upload.abort().await;
+            Err(e)
+        }
+    }
+}
+
+/// Reads `from_uri` in parts of [`COPY_PART_BYTES`] and sends each to `upload`,
+/// then completes it.
+async fn stream_parts(
+    upload: &mut dyn MultipartUpload,
+    uri: &str,
+    from: &dyn StorageProvider,
+    from_uri: &str,
+    size: u64,
+) -> Result<(), StorageError> {
+    let permanent = |e: ObjectStoreError| StorageError::Permanent {
+        uri: uri.into(),
+        source: Box::new(e),
+    };
+    let mut parts = stream::iter((0..size).step_by(COPY_PART_BYTES as usize))
+        .map(|start| from.get_range(from_uri, start..(start + COPY_PART_BYTES).min(size)))
+        .buffered(COPY_PARTS_IN_FLIGHT);
+    let mut sending = FuturesUnordered::new();
+    while let Some(part) = parts.try_next().await? {
+        if sending.len() == COPY_PARTS_IN_FLIGHT {
+            sending.try_next().await.map_err(permanent)?;
+        }
+        sending.push(upload.put_part(PutPayload::from_bytes(part)));
+    }
+    while sending.try_next().await.map_err(permanent)?.is_some() {}
+    upload.complete().await.map_err(permanent)?;
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl StorageProvider for PrefixedStorageProvider {
     async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
@@ -867,6 +963,22 @@ impl StorageProvider for PrefixedStorageProvider {
         self.inner.delete_once(&self.prefixed(uri)).await
     }
 
+    fn server_side_key(&self, uri: &str) -> Option<(String, String)> {
+        self.inner.server_side_key(&self.prefixed(uri))
+    }
+
+    async fn copy_in(
+        &self,
+        uri: &str,
+        from: &dyn StorageProvider,
+        from_uri: &str,
+        size: Option<u64>,
+    ) -> Result<bool, StorageError> {
+        self.inner
+            .copy_in(&self.prefixed(uri), from, from_uri, size)
+            .await
+    }
+
     async fn list_with_prefix(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         let full = self.prefixed(prefix);
         let results = self.inner.list_with_prefix(&full).await?;
@@ -924,11 +1036,16 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use object_store::MultipartUpload;
+    use tempfile::TempDir;
 
     use super::*;
 
     /// Fixed etag the mock reports for any stored object.
     const MOCK_ETAG: &str = "mock-etag";
+
+    /// Size of the object the streamed-copy test copies: two and a half parts,
+    /// so the last part is short.
+    const STREAMED_COPY_BYTES: u64 = COPY_PART_BYTES * 5 / 2;
 
     /// A two-link error chain over a source, standing in for the wrappers a
     /// storage error picks up on its way through the query path.
@@ -1514,6 +1631,34 @@ mod tests {
                 .await
                 .expect("prefixed list"),
             vec!["data".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_bigger_than_a_part_streams_whole_and_is_skipped_once_there() {
+        let (from_dir, to_dir) = (
+            TempDir::new().expect("tempdir"),
+            TempDir::new().expect("tempdir"),
+        );
+        let from = LocalFsStorageProvider::new(from_dir.path()).expect("localfs");
+        let to = LocalFsStorageProvider::new(to_dir.path()).expect("localfs");
+        let bytes: Bytes = (0..STREAMED_COPY_BYTES).map(|i| (i % 251) as u8).collect();
+        from.put_atomic("data/big.bin", bytes.clone())
+            .await
+            .expect("put");
+
+        assert!(
+            to.copy_in("data/big.bin", &from, "data/big.bin", None)
+                .await
+                .expect("copy")
+        );
+        let (copied, _) = to.get("data/big.bin").await.expect("get");
+        assert_eq!(copied, bytes);
+        assert!(
+            !to.copy_in("data/big.bin", &from, "data/big.bin", None)
+                .await
+                .expect("copy again"),
+            "an object already there is not copied again"
         );
     }
 }
