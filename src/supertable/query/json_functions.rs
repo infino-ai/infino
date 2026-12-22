@@ -16,7 +16,11 @@
 //! that fits in `i64` but that the JSON parser hands back as a big integer.
 //! The engine's two functions behave as the extension's 0.55 release does:
 //! both read as their value. Everything else about them (argument types,
-//! path handling, what reads as null) matches the extension.
+//! path handling, what reads as null) matches the extension, but for one
+//! later change the engine does not follow: from its 0.56 release the
+//! extension's `json_get_int` reads an integral number written with an
+//! exponent (`1e3`) as an integer, where the engine's reads it as null, as
+//! every fraction and exponent is.
 //!
 //! The list is spelled out rather than taken whole from the extension, so a
 //! version bump cannot add a function to the SQL surface on its own.
@@ -562,6 +566,11 @@ mod tests {
     /// What `json_get_int` must read, given the extension's reading and the
     /// value's text.
     fn expected_int(extension: Option<i64>, text: Option<&str>) -> Option<i64> {
+        // A fraction or an exponent is no integer, though the extension
+        // reads `1e3` as one from its 0.56 release on.
+        if text.is_some_and(|text| text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))) {
+            return None;
+        }
         if extension.is_some() {
             return extension;
         }
@@ -703,14 +712,16 @@ mod tests {
             );
         }
 
-        // The run reaches the values the extension drops.
+        // The run reaches the integers the two read differently (an
+        // exponent, which the extension reads as an integer). Every float
+        // the extension reads as the engine does, from its 0.55 release on.
         assert!(
             fixed.int > 0,
             "no integer read differently from the extension"
         );
-        assert!(
-            fixed.float > 0,
-            "no float read differently from the extension"
+        assert_eq!(
+            fixed.float, 0,
+            "a float read differently from the extension"
         );
     }
 

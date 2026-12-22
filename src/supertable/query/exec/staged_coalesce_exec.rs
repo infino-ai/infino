@@ -59,15 +59,18 @@ use std::{
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::{
+    common::tree_node::TreeNodeRecursion,
     datasource::{
         physical_plan::{FileGroup, FileScanConfig},
         source::DataSourceExec,
     },
     error::{DataFusionError, Result as DfResult},
     execution::TaskContext,
+    physical_expr::PhysicalExpr,
     physical_plan::{
-        DisplayAs, DisplayFormatType, EmptyRecordBatchStream, ExecutionPlan, PlanProperties,
-        RecordBatchStream, SendableRecordBatchStream, coalesce_partitions::CoalescePartitionsExec,
+        DisplayAs, DisplayFormatType, EmptyRecordBatchStream, ExecutionPlan, LimitBehavior,
+        PlanProperties, RecordBatchStream, SendableRecordBatchStream,
+        coalesce_partitions::CoalescePartitionsExec, replace_children_if_necessary,
         stream::RecordBatchStreamAdapter,
     },
 };
@@ -125,6 +128,13 @@ impl ExecutionPlan for StagedCoalesceExec {
     fn name(&self) -> &'static str {
         "StagedCoalesceExec"
     }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         self.gather.properties()
@@ -155,9 +165,10 @@ impl ExecutionPlan for StagedCoalesceExec {
         self.gather.maintains_input_order()
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        // Rows pass straight through, as through the gather it wraps.
-        true
+    /// Rows pass straight through, as through the gather it wraps: a limit
+    /// above may be copied below as an early stop, and stays above.
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::CopyToChildren
     }
 
     fn fetch(&self) -> Option<usize> {
@@ -237,8 +248,7 @@ impl ScanGateExec {
         // A fresh scan each run: DataFusion keeps a scan's queue of files on
         // the node, and a second run must read the file again.
         let scan = DataSourceExec::from_data_source(first.clone());
-        let batches = Arc::clone(&self.input)
-            .with_new_children(vec![scan])?
+        let batches = replace_children_if_necessary(Arc::clone(&self.input), vec![scan])?
             .execute(0, Arc::clone(&context))?;
         let lead = match &gate {
             Some(gate) => {
@@ -298,6 +308,13 @@ impl ExecutionPlan for ScanGateExec {
     fn name(&self) -> &'static str {
         "ScanGateExec"
     }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         self.input.properties()
@@ -327,9 +344,10 @@ impl ExecutionPlan for ScanGateExec {
         vec![true]
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        // Rows pass straight through.
-        true
+    /// Rows pass straight through: a limit above may be copied below as an
+    /// early stop, and stays above.
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::CopyToChildren
     }
 
     fn execute(
@@ -459,11 +477,12 @@ mod tests {
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use datafusion::{
-        common::ScalarValue,
+        common::{ScalarValue, tree_node::TreeNodeRecursion},
         datasource::memory::MemorySourceConfig,
         error::{DataFusionError, Result as DfResult},
         execution::TaskContext,
         logical_expr::Operator,
+        physical_expr::PhysicalExpr,
         physical_plan::{
             DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
             collect,
@@ -544,6 +563,13 @@ mod tests {
     impl ExecutionPlan for Tracked {
         fn name(&self) -> &'static str {
             "Tracked"
+        }
+        /// Evaluates no expressions of its own.
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+        ) -> DfResult<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
         }
 
         fn properties(&self) -> &Arc<PlanProperties> {

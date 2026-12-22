@@ -34,6 +34,7 @@ use datafusion::{
     execution::context::ExecutionProps,
     logical_expr::{
         Expr,
+        physical_planning_context::PhysicalPlanningContext,
         simplify::SimplifyContext,
         utils::{conjunction, split_conjunction},
     },
@@ -696,7 +697,12 @@ impl SupertableReader {
         else {
             return Ok(None);
         };
-        let Ok(predicate) = create_physical_expr(&coerced, &schema, &ExecutionProps::new()) else {
+        let Ok(predicate) = create_physical_expr(
+            &coerced,
+            &schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        ) else {
             return Ok(None);
         };
         // Up to a window of rows: run it on the reader pool, and count its time as the query's.
@@ -1707,8 +1713,13 @@ mod tests {
             .block_on(resolve_hits_named(&reader, &hits, Some(&["seq"])))
             .expect("rows");
         let schema = DFSchema::try_from(rows.schema().as_ref().clone()).expect("schema");
-        let predicate =
-            create_physical_expr(&costly, &schema, &ExecutionProps::new()).expect("predicate");
+        let predicate = create_physical_expr(
+            &costly,
+            &schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )
+        .expect("predicate");
         let (((), alone), _) = with_op_stats(|| {
             timed_section(|| {
                 for _ in 0..CPU_RUNS {

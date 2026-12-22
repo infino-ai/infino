@@ -49,7 +49,10 @@ use datafusion::{
     datasource::provider_as_source,
     error::{DataFusionError, Result as DfResult},
     execution::{TaskContext, context::ExecutionProps},
-    logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType},
+    logical_expr::{
+        Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType,
+        physical_planning_context::PhysicalPlanningContext,
+    },
     physical_expr::{PhysicalExpr, create_physical_expr},
     physical_plan::{ExecutionPlan, execute_stream},
     scalar::ScalarValue,
@@ -67,7 +70,7 @@ use parquet::{
             ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
             RowSelectionPolicy, statistics::StatisticsConverter,
         },
-        async_reader::{AsyncFileReader, ParquetObjectReader, ParquetRecordBatchStreamBuilder},
+        async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder},
     },
     errors::{ParquetError, Result as ParquetResult},
     file::{
@@ -124,6 +127,7 @@ use crate::{
             },
             provider::dictionary_walk_pays,
             read_ahead::BUDGET_SHARE_PERCENT,
+            store_reader::StoreReader,
             superfile_reader::superfile_reader,
             vector::row_id_from_manifest_entry,
             widening::{OVER_FETCH_GROWTH_NONE_PASSED, next_want},
@@ -351,7 +355,7 @@ impl TableProvider for CallScopedTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -999,8 +1003,13 @@ impl PushedPredicate {
     /// that carries every column in `self.columns`.
     pub(crate) fn bind(&self, schema: &SchemaRef) -> DfResult<BoundPredicate> {
         let df_schema = DFSchema::try_from(Arc::clone(schema))?;
-        create_physical_expr(&self.conjunction, &df_schema, &ExecutionProps::new())
-            .map(BoundPredicate)
+        create_physical_expr(
+            &self.conjunction,
+            &df_schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )
+        .map(BoundPredicate)
     }
 }
 
@@ -2427,10 +2436,8 @@ fn hit_pages(
 ) -> bool {
     let (offset, len) = metadata.row_group(index).column(c).byte_range();
     let pages = metadata
-        .offset_index()
-        .and_then(|oi| oi.get(index))
-        .and_then(|cols| cols.get(c))
-        .map(|oi| oi.page_locations())
+        .page_index()
+        .and_then(|pages| pages.page_locations(index, c))
         .filter(|pages| !pages.is_empty());
     let Some(pages) = pages else {
         spans.push(offset..offset + len);
@@ -3001,7 +3008,7 @@ pub(crate) async fn take_rows_object_store(
     local_doc_ids: &[u32],
     names: &[&str],
 ) -> DfResult<RecordBatch> {
-    let mut object_reader = ParquetObjectReader::new(store, path).with_preload_offset_index(true);
+    let mut object_reader = StoreReader::new(store, path).with_preload_offset_index(true);
     if let Some(size) = file_size.filter(|&s| s > 0) {
         // Skip the size-discovery HEAD when the manifest already knows it.
         object_reader = object_reader.with_file_size(size);
@@ -3613,8 +3620,12 @@ mod tests {
             .with_page_index_policy(PageIndexPolicy::Required)
             .parse_and_finish(&Bytes::from(bytes))
             .expect("metadata");
-        let pages =
-            |rg: usize| metadata.offset_index().expect("page index")[rg][0].page_locations();
+        let pages = |rg: usize| {
+            metadata
+                .page_index()
+                .and_then(|i| i.page_locations(rg, 0))
+                .expect("page index")
+        };
         assert_eq!(pages(0).len(), 10, "ten pages a row group");
 
         let rows = [5u32, 37, 150];

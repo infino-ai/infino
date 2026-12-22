@@ -384,7 +384,8 @@ impl Group {
 fn copied(array: &dyn Array, start: usize, len: usize) -> ArrayData {
     let data = array.to_data();
     let mut copy = MutableArrayData::new(vec![&data], false, len);
-    copy.extend(0, start, start + len);
+    copy.try_extend(0, start, start + len)
+        .expect("the caller checked the range against the array's rows");
     copy.freeze()
 }
 

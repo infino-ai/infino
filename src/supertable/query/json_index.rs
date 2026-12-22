@@ -26,7 +26,9 @@
 //! row instead.
 //!
 //! Each path argument must be a string literal (a key) or a non-negative
-//! integer literal (an array position, looked up as any element). Every
+//! integer literal (an array position, looked up as any element). A string
+//! that spells an integer is left to the function: where it reaches an array
+//! the functions read it as a position, so it may be either step. Every
 //! lookup is `term OR unindexed`, the marker of a document the index left
 //! partly unread, so the rows looked up hold every row the predicate does.
 //! The scan reports these filters `Inexact`, so the function itself still
@@ -185,7 +187,9 @@ impl JsonColumns<'_, '_> {
 /// One path argument as the JSON functions read it: a string is a key, a
 /// non-negative integer an array position. `None` for anything else (a
 /// null, a negative or other-typed number, an expression), which the
-/// function itself answers.
+/// function itself answers, and for a string that spells an integer: the
+/// functions read it as a position where it reaches an array, so it is
+/// either step, which one only the document says.
 fn path_step(arg: &Expr) -> Option<PathStep<'_>> {
     match arg {
         Expr::Literal(
@@ -193,11 +197,17 @@ fn path_step(arg: &Expr) -> Option<PathStep<'_>> {
             | ScalarValue::LargeUtf8(Some(key))
             | ScalarValue::Utf8View(Some(key)),
             _,
-        ) => Some(PathStep::Key(key)),
+        ) if !spells_position(key) => Some(PathStep::Key(key)),
         Expr::Literal(ScalarValue::Int64(Some(i)), _) => u64::try_from(*i).ok().map(PathStep::At),
         Expr::Literal(ScalarValue::UInt64(Some(i)), _) => Some(PathStep::At(*i)),
         _ => None,
     }
+}
+
+/// Whether a key spells an array position, which the JSON functions read it
+/// as where it reaches an array.
+pub(crate) fn spells_position(key: &str) -> bool {
+    key.parse::<i64>().is_ok()
 }
 
 /// A non-null string literal's text.

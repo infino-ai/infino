@@ -88,6 +88,7 @@ use datafusion::{
     execution::{context::ExecutionProps, object_store::ObjectStoreUrl},
     logical_expr::{
         BinaryExpr, Expr, Like, Operator, TableProviderFilterPushDown, TableType,
+        physical_planning_context::PhysicalPlanningContext,
         utils::{conjunction, split_binary, split_conjunction},
     },
     object_store::path::Path as ObjPath,
@@ -195,7 +196,7 @@ use crate::{
                 memos_from_plan_locations, memos_from_plan_locations_except, plan_locations_for,
             },
             group_counts::GroupCounts,
-            json_index::{json_prune_leaves, reads_path_value},
+            json_index::{json_prune_leaves, reads_path_value, spells_position},
             nan_bounds::{float_columns, without_nan_blind_bounds},
             prune::{PruneLeaf, select_superfiles_with},
             range_counts::{RangeBucket, RangeCounts},
@@ -229,14 +230,8 @@ use crate::{
 /// `FROM supertable`.
 pub(crate) const TABLE_NAME: &str = "supertable";
 
-/// Distance between the endpoints of a min/max range that covers a
-/// 64-bit column type's entire domain (`0 ..= u64::MAX` for `UInt64`,
-/// `i64::MIN ..= i64::MAX` for `Int64`, and the same span for `Date64`
-/// / `Timestamp`). See [`spans_full_domain`].
 /// Message for a scan that needs its table's reader after the table closed.
 const TABLE_CLOSED_MSG: &str = "the table was closed while a query read it";
-
-const FULL_DOMAIN_ENDPOINT_DISTANCE: u64 = u64::MAX;
 
 /// What one scan's copies of its files' column statistics may hold, as a fraction of the
 /// planning share: `1 / DERIVED_STATS_SHARE_DIVISOR` of it. A file whose copy would pass it is
@@ -395,12 +390,14 @@ fn register_scan_file(
 /// rows per row group, where the row groups end, data pages per column and bytes per column part.
 fn scan_shape(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> ScanShape {
     let mut pages: HashMap<String, u64> = HashMap::new();
-    if let Some(offsets) = parquet_meta.offset_index() {
+    if let Some(index) = parquet_meta.page_index() {
         let leaves = parquet_meta.file_metadata().schema_descr();
-        for row_group in offsets {
-            for (leaf, chunk) in row_group.iter().enumerate() {
-                if let Some(name) = leaves.column(leaf).path().parts().first() {
-                    *pages.entry(name.clone()).or_default() += chunk.page_locations().len() as u64;
+        for row_group in 0..parquet_meta.num_row_groups() {
+            for leaf in 0..leaves.num_columns() {
+                if let Some(chunk) = index.page_locations(row_group, leaf)
+                    && let Some(name) = leaves.column(leaf).path().parts().first()
+                {
+                    *pages.entry(name.clone()).or_default() += chunk.len() as u64;
                 }
             }
         }
@@ -1643,7 +1640,7 @@ impl SupertableProvider {
     /// count only when the index has not `looked_up` the words already.
     async fn slower_to_match_than_scan(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         files: &[Arc<SuperfileEntry>],
         min_holders: usize,
@@ -1710,7 +1707,7 @@ impl SupertableProvider {
     /// `None` where a column's size is not known from the statistics.
     fn scan_tokens<'f>(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         files: impl Iterator<Item = &'f Arc<SuperfileEntry>> + Clone,
     ) -> Option<u64> {
         let fields = projection?.iter().map(|&at| self.schema.field(at));
@@ -1769,7 +1766,9 @@ impl SupertableProvider {
                     | ScalarValue::LargeUtf8(Some(k))
                     | ScalarValue::Utf8View(Some(k)),
                     _,
-                ) => Some(PathStep::Key(k)),
+                    // A key spelling a position may read an array element,
+                    // which no key path stores.
+                ) if !spells_position(k) => Some(PathStep::Key(k)),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()?;
@@ -2098,7 +2097,7 @@ impl SupertableProvider {
     /// statements (whose scan serves them).
     async fn handed_rows_exec(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         files: &[Arc<SuperfileEntry>],
         rows: &HashMap<Uuid, RoaringBitmap>,
         note: Option<Arc<str>>,
@@ -2175,7 +2174,7 @@ impl SupertableProvider {
     /// A scan of no file: one partition of no rows, in `projection`'s schema, so `COUNT(*)` is 0
     /// and a `SELECT` has the right empty shape. DataFusion checks the physical schema against
     /// the logical one, so the projection is kept, a `COUNT(*)`'s of no column included.
-    fn empty_scan(&self, projection: Option<&Vec<usize>>) -> DfResult<Arc<dyn ExecutionPlan>> {
+    fn empty_scan(&self, projection: Option<&[usize]>) -> DfResult<Arc<dyn ExecutionPlan>> {
         let projected = match projection {
             // DataFusion projects only columns this table has.
             Some(indices) => Arc::new(self.schema.project(indices).map_err(QueryError::internal)?),
@@ -2227,7 +2226,7 @@ impl SupertableProvider {
     /// its selection.
     fn decoded_conjuncts(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Option<DecodedConjuncts> {
@@ -4199,7 +4198,7 @@ impl SupertableProvider {
         let column = self.schema.index_of(&range.column)?;
         let scanned = self
             .restricted_to(unindexed)
-            .scan(state, Some(&vec![column]), filters, None)
+            .scan(state, Some(&[column]), filters, None)
             .await?;
         let predicate = filters
             .iter()
@@ -4209,7 +4208,12 @@ impl SupertableProvider {
             .transpose()?
             .unwrap_or_else(|| Expr::Literal(ScalarValue::Boolean(Some(true)), None));
         let df_schema = DFSchema::try_from(scanned.schema())?;
-        let predicate = create_physical_expr(&predicate, &df_schema, &ExecutionProps::new())?;
+        let predicate = create_physical_expr(
+            &predicate,
+            &df_schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )?;
         let filtered = Arc::new(FilterExec::try_new(predicate, scanned)?);
         Ok(Arc::new(ProjectionExec::try_new(
             Vec::<ProjectionExpr>::new(),
@@ -5097,7 +5101,7 @@ impl SupertableProvider {
     }
 
     /// The names of the columns `projection` picks, or `None` for every column.
-    fn projected_names(&self, projection: Option<&Vec<usize>>) -> Option<HashSet<&str>> {
+    fn projected_names(&self, projection: Option<&[usize]>) -> Option<HashSet<&str>> {
         projection.map(|indices| {
             indices
                 .iter()
@@ -5430,11 +5434,7 @@ impl SupertableProvider {
                     return stats;
                 }
                 let folded = fold.finish();
-                // A range covering the column type's whole domain is
-                // withheld rather than reported (see `spans_full_domain`).
-                if let Some((min, max)) = folded.min_max
-                    && !spans_full_domain(&min, &max)
-                {
+                if let Some((min, max)) = folded.min_max {
                     stats.min_value = wrap(min);
                     stats.max_value = wrap(max);
                 }
@@ -5682,36 +5682,6 @@ fn read_column(entries: &[Arc<SuperfileEntry>], column: FieldId) -> Vec<Option<C
         .iter()
         .map(|entry| entry.scalar_stats.column(column))
         .collect()
-}
-
-/// Whether `[min, max]` covers the column type's entire domain, the one
-/// range shape whose bounds are withheld from the reported statistics.
-///
-/// The planner counts the values an interval holds as `max - min + 1`. A
-/// whole-domain range needs `u64::MAX + 1`, which wraps to zero, and the
-/// row estimate then divides by that count: every `<`, `>`, and `BETWEEN`
-/// on the column fails an assertion before it runs. Withholding the bounds
-/// routes the estimate through the planner's "range unknown" fallback and
-/// costs nothing for filtering, since a range holding every representable
-/// value skips no superfile, row group, or page.
-///
-/// Any 64-bit integer or temporal type qualifies once both endpoints
-/// appear, hence a span test rather than a type test. Floats are excluded
-/// deliberately: the planner counts them by bit pattern and already guards
-/// that path, while the value distance used here saturates on a wide
-/// range, so without the exclusion an ordinary `Float64` column would
-/// match and lose its bounds for nothing.
-///
-/// TODO: delete on the move to DataFusion 55, which carries the upstream
-/// fix (checked add, no count on overflow):
-/// <https://github.com/apache/datafusion/pull/22309>
-fn spans_full_domain(min: &ScalarValue, max: &ScalarValue) -> bool {
-    // Never returns `None` for a reason a caller must handle: a missing or
-    // uncountable distance simply means "not whole-domain", and the bounds
-    // are reported as before. `usize` widens to `u64` losslessly on every
-    // supported target, so the comparison cannot fail either.
-    !min.data_type().is_floating()
-        && max.distance(min).map(|d| d as u64) == Some(FULL_DOMAIN_ENDPOINT_DISTANCE)
 }
 
 /// The expression `filter` negates, if it is a negation: `NOT e`, or a `NOT LIKE`
@@ -6654,7 +6624,7 @@ impl TableProvider for SupertableProvider {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -6723,7 +6693,7 @@ impl TableProvider for SupertableProvider {
                 ranked: false,
                 ..self.sibling()
             };
-            let scanned = below.scan(state, widened.as_ref(), &rest, None).await?;
+            let scanned = below.scan(state, widened.as_deref(), &rest, None).await?;
             let predicate = moved
                 .iter()
                 .map(|&at| filters[at].clone())
@@ -6732,14 +6702,19 @@ impl TableProvider for SupertableProvider {
                 .transpose()?
                 .unwrap_or_else(|| Expr::Literal(ScalarValue::Boolean(Some(true)), None));
             let df_schema = DFSchema::try_from(scanned.schema())?;
-            let predicate = create_physical_expr(&predicate, &df_schema, state.execution_props())?;
+            let predicate = create_physical_expr(
+                &predicate,
+                &df_schema,
+                state.execution_props(),
+                &PhysicalPlanningContext::default(),
+            )?;
             let filtered: Arc<dyn ExecutionPlan> =
                 Arc::new(FilterExec::try_new(predicate, scanned)?);
             if read.is_empty() {
                 return Ok(filtered);
             }
             // The columns read for the check alone are the last; the scan returns the rest.
-            let returned = projection.map_or(0, Vec::len);
+            let returned = projection.map_or(0, <[usize]>::len);
             let schema = filtered.schema();
             let kept: Vec<ProjectionExpr> = schema
                 .fields()
@@ -7713,7 +7688,7 @@ impl TableProvider for SupertableProvider {
             });
         let cached_stats = cached_files
             .is_some()
-            .then(|| scan_stats.clone().project(projection));
+            .then(|| scan_stats.clone().project(projection.as_ref()));
 
         let url = self.store_url.clone();
         state
@@ -7731,7 +7706,7 @@ impl TableProvider for SupertableProvider {
         }
         let config = builder
             .with_statistics(scan_stats)
-            .with_projection_indices(projection.cloned())?
+            .with_projection_indices(projection.map(<[usize]>::to_vec))?
             .with_limit(effective_limit)
             .build();
         // Meter the scan's own poll time on the thread clock. DataFusion
@@ -7784,7 +7759,13 @@ impl TableProvider for SupertableProvider {
             let filter = conjunction(filters.iter().cloned())
                 .zip(DFSchema::try_from(Arc::clone(&self.schema)).ok())
                 .and_then(|(conjunction, schema)| {
-                    create_physical_expr(&conjunction, &schema, state.execution_props()).ok()
+                    create_physical_expr(
+                        &conjunction,
+                        &schema,
+                        state.execution_props(),
+                        &PhysicalPlanningContext::default(),
+                    )
+                    .ok()
                 })
                 .map(|predicate| RowGroupFilter {
                     predicate,
@@ -9325,6 +9306,7 @@ pub(crate) mod tests {
                 analysis::{Analyzer, Stemmer, Stopwords, chain_tokenizer},
                 tokenize::StandardTokenizer,
             },
+            reader::overall_selection,
             vector::layout::VectorLayout,
         },
         supertable::{
@@ -9453,9 +9435,7 @@ pub(crate) mod tests {
             .metadata()
             .clone();
         let row_groups = plan.row_group_indexes();
-        let selection = plan
-            .into_overall_row_selection(meta.row_groups())
-            .expect("overall selection");
+        let selection = overall_selection(plan, meta.row_groups()).expect("overall selection");
         let mut builder = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
             .expect("builder")
             .with_row_groups(row_groups);
@@ -11429,58 +11409,6 @@ pub(crate) mod tests {
         assert_eq!(cs.null_count, Precision::Exact(1));
     }
 
-    /// A whole-domain min/max range is withheld from the reported
-    /// statistics; anything narrower is reported as usual. See
-    /// [`spans_full_domain`] for why the widest range is the harmful one.
-    #[test]
-    fn whole_domain_bounds_are_withheld_from_reported_statistics() {
-        let full = [
-            (
-                ScalarValue::UInt64(Some(0)),
-                ScalarValue::UInt64(Some(u64::MAX)),
-            ),
-            (
-                ScalarValue::Int64(Some(i64::MIN)),
-                ScalarValue::Int64(Some(i64::MAX)),
-            ),
-        ];
-        for (min, max) in &full {
-            assert!(spans_full_domain(min, max), "{min} .. {max}");
-        }
-
-        let narrower = [
-            (
-                ScalarValue::UInt64(Some(0)),
-                ScalarValue::UInt64(Some(u64::MAX - 1)),
-            ),
-            (
-                ScalarValue::UInt64(Some(1)),
-                ScalarValue::UInt64(Some(u64::MAX)),
-            ),
-            (
-                ScalarValue::Int64(Some(i64::MIN + 1)),
-                ScalarValue::Int64(Some(i64::MAX)),
-            ),
-            (ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(20))),
-            // A float range wider than any integer domain: the planner
-            // counts float intervals by bit pattern, not by value, and
-            // already guards that path.
-            (
-                ScalarValue::Float64(Some(f64::MIN)),
-                ScalarValue::Float64(Some(f64::MAX)),
-            ),
-            // A singleton, and a type the planner never counts anyway.
-            (ScalarValue::UInt64(Some(7)), ScalarValue::UInt64(Some(7))),
-            (
-                ScalarValue::LargeUtf8(Some("alpha".into())),
-                ScalarValue::LargeUtf8(Some("omega".into())),
-            ),
-        ];
-        for (min, max) in &narrower {
-            assert!(!spans_full_domain(min, max), "{min} .. {max}");
-        }
-    }
-
     /// A one-document superfile entry carrying `scalar_stats` and nothing
     /// else.
     fn entry_with_stats(scalar_stats: HashMap<FieldId, ScalarStatsAgg>) -> Arc<SuperfileEntry> {
@@ -11804,7 +11732,13 @@ pub(crate) mod tests {
             .with_parquet_file_reader_factory(Arc::new(factory));
         let df_schema = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
         let planned = |filter: &Expr| {
-            create_physical_expr(filter, &df_schema, &ExecutionProps::new()).expect("predicate")
+            create_physical_expr(
+                filter,
+                &df_schema,
+                &ExecutionProps::new(),
+                &PhysicalPlanningContext::default(),
+            )
+            .expect("predicate")
         };
         let top_k = shape.top_k.map(|_| {
             Arc::new(DynamicFilterPhysicalExpr::new(
@@ -12015,7 +11949,9 @@ pub(crate) mod tests {
                     );
                 }
             }
-            assert!(held > 0, "{name}: reads ahead");
+            // A top-k's filter may rule out every row group left before
+            // read-ahead starts; the scan then skips them, and so does it.
+            assert!(held > 0 || shape.top_k.is_some(), "{name}: reads ahead");
         }
     }
 
@@ -12030,8 +11966,8 @@ pub(crate) mod tests {
         //    never downloaded;
         //  - either way the scan keeps exactly the two pages' rows.
         let file = fixture::wide_file(SPREAD_ROWS_PER_GROUP, WIDE_PAGE_ROWS);
-        let offsets = file.1.offset_index().expect("page index");
-        let b_pages = offsets[1][1].page_locations();
+        let offsets = file.1.page_index().expect("page index");
+        let b_pages = offsets.page_locations(1, 1).expect("page index");
         let page = |p: usize| {
             let start = b_pages[p].offset as u64;
             start..start + b_pages[p].compressed_page_size as u64
@@ -12105,12 +12041,13 @@ pub(crate) mod tests {
         // gap runs across a chunk boundary, so each page comes down in a GET
         // of its own.
         let file = fixture::wide_file(SPREAD_ROWS_PER_GROUP, WIDE_PAGE_ROWS);
-        let offsets = file.1.offset_index().expect("page index");
+        let offsets = file.1.page_index().expect("page index");
+        let locations = |column: usize| offsets.page_locations(1, column).expect("page index");
         let page = |column: usize, p: usize| {
-            let at = &offsets[1][column].page_locations()[p];
+            let at = &locations(column)[p];
             at.offset as u64..at.offset as u64 + at.compressed_page_size as u64
         };
-        let kept = (0..offsets[1][0].page_locations().len())
+        let kept = (0..locations(0).len())
             .find(|&p| {
                 let gap = page(1, p).start - page(0, p).end;
                 OBJECT_STORE_COALESCE_DEFAULT < gap && gap <= PAGE_READ_THROUGH_BYTES
@@ -12386,9 +12323,13 @@ pub(crate) mod tests {
             Arc::clone(&schema),
         ));
         let df_schema = DFSchema::try_from(Arc::clone(&schema)).expect("schema");
-        let predicate =
-            create_physical_expr(&col("a").lt(lit(5i64)), &df_schema, &ExecutionProps::new())
-                .expect("predicate");
+        let predicate = create_physical_expr(
+            &col("a").lt(lit(5i64)),
+            &df_schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )
+        .expect("predicate");
         let source = ParquetSource::new(Arc::clone(&schema)).with_predicate(Arc::clone(&predicate));
         let url = ObjectStoreUrl::parse("infino-test://t/").expect("url");
         let config = FileScanConfigBuilder::new(url.clone(), Arc::new(source))
@@ -12572,8 +12513,13 @@ pub(crate) mod tests {
             .block_on(provider.prepared_scan_file(Arc::clone(entry)))
             .expect("prepare");
         let schema = DFSchema::try_from(Arc::clone(&provider.schema)).expect("schema");
-        let predicate =
-            create_physical_expr(filter, &schema, &ExecutionProps::new()).expect("predicate");
+        let predicate = create_physical_expr(
+            filter,
+            &schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )
+        .expect("predicate");
         let adapter: Arc<dyn PhysicalExprAdapterFactory> =
             Arc::new(TableExprAdapterFactory::new(provider.manifest()));
         let pruning = file_pruning(
@@ -14835,7 +14781,7 @@ pub(crate) mod tests {
         let ctx = SessionContext::new();
         let returned: usize = rt.block_on(async {
             let plan = provider
-                .scan(&ctx.state(), Some(&vec![body]), &filters, Some(1))
+                .scan(&ctx.state(), Some(&[body]), &filters, Some(1))
                 .await
                 .expect("scan");
             let rows = collect(plan, ctx.task_ctx()).await.expect("rows");
@@ -16524,7 +16470,7 @@ pub(crate) mod tests {
         let n = provider.schema().index_of("n").expect("n");
         let mut got: Vec<i64> = rt.block_on(async {
             let plan = provider
-                .scan(&ctx.state(), Some(&vec![n]), from_ref(&filter), None)
+                .scan(&ctx.state(), Some(&[n]), from_ref(&filter), None)
                 .await
                 .expect("scan");
             // What the pushdown left inexact, the plan filters above the scan.

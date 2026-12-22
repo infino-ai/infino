@@ -663,6 +663,8 @@ fn a_value_at_a_rare_path_reads_only_the_rows_holding_it() {
         }
     }
     // The filter reads the value the aggregate does: the call runs once a row.
+    // The planner may compute it in the scan's projection; the scan's
+    // `predicate=` only prunes, so it is not counted.
     let plan = answer(
         &db,
         "EXPLAIN SELECT avg(json_get_int(doc, 'r')) AS a FROM {t}",
@@ -670,8 +672,14 @@ fn a_value_at_a_rare_path_reads_only_the_rows_holding_it() {
     );
     let computed = plan
         .lines()
-        .filter(|line| !line.contains("DataSourceExec") && line.contains("Exec"))
-        .map(|line| line.matches("json_get_int(").count())
+        .filter(|line| line.contains("Exec"))
+        .map(|line| {
+            let line = match line.find("DataSourceExec") {
+                Some(_) => scan_projection(line),
+                None => line,
+            };
+            line.matches("json_get_int(").count()
+        })
         .sum::<usize>();
     assert_eq!(computed, 1, "{plan}");
     // An aggregate a NULL value counts in, or one per group, reads every row.
@@ -812,4 +820,15 @@ fn min_max_and_count_on_a_typed_path_read_no_rows() {
             "{query}: {plan}"
         );
     }
+}
+
+/// The `projection=[...]` of a scan's line in an `EXPLAIN`, or nothing when
+/// the scan projects plain columns only.
+fn scan_projection(line: &str) -> &str {
+    line.find("projection=[")
+        .map(|start| {
+            let rest = &line[start..];
+            &rest[..rest.find(']').map_or(rest.len(), |end| end + 1)]
+        })
+        .unwrap_or("")
 }

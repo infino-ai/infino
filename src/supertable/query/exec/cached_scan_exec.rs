@@ -97,7 +97,7 @@ use datafusion::{
     },
     common::{
         Column as StatsColumn, ScalarValue, Statistics, config::ConfigOptions,
-        pruning::PruningStatistics,
+        pruning::PruningStatistics, tree_node::TreeNodeRecursion,
     },
     datasource::physical_plan::parquet::ParquetAccessPlan,
     error::{DataFusionError, Result as DfResult},
@@ -112,10 +112,10 @@ use datafusion::{
         physical_expr::{snapshot_generation, snapshot_physical_expr},
         utils::scatter,
     },
-    physical_optimizer::pruning::PruningPredicate,
+    physical_optimizer::pruning::{PruningPredicate, PruningPredicateBuilder},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
-        SendableRecordBatchStream,
+        SendableRecordBatchStream, apply_expression_roots,
         execution_plan::{Boundedness, EmissionType},
         filter_pushdown::{
             ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
@@ -810,7 +810,12 @@ impl IdGate {
                     *generation = Some(now);
                     *pruning = snapshot_physical_expr(Arc::clone(filter))
                         .ok()
-                        .and_then(|expr| PruningPredicate::try_new(expr, Arc::clone(schema)).ok())
+                        .and_then(|expr| {
+                            PruningPredicateBuilder::new()
+                                .with_file_schema(Arc::clone(schema))
+                                .try_build(expr)
+                                .ok()
+                        })
                         .filter(|pruning| !pruning.always_true());
                 }
                 pruning
@@ -2052,6 +2057,16 @@ impl ExecutionPlan for CachedScanExec {
     fn name(&self) -> &'static str {
         "CachedScanExec"
     }
+    /// The scan's `WHERE` and the live filters a parent pushed down: both are
+    /// evaluated here, and a join or aggregate that pushed a dynamic filter
+    /// looks for it this way to learn that the filter is still in use.
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        let live = self.live.iter().flat_map(|live| live.filters.iter());
+        apply_expression_roots(self.context.predicate.iter().chain(live), f)
+    }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
@@ -2400,7 +2415,7 @@ impl ExecutionPlan for CachedScanExec {
 /// The scan schema's projection by `indices`, every column when `None`.
 pub(crate) fn projected_schema(
     schema: &SchemaRef,
-    indices: Option<&Vec<usize>>,
+    indices: Option<&[usize]>,
 ) -> DfResult<SchemaRef> {
     Ok(match indices {
         Some(indices) => Arc::new(schema.project(indices).map_err(QueryError::internal)?),
@@ -2428,7 +2443,7 @@ mod tests {
     use datafusion::{
         common::DFSchema,
         execution::context::ExecutionProps,
-        logical_expr::{Expr, cast as cast_to},
+        logical_expr::{Expr, cast as cast_to, physical_planning_context::PhysicalPlanningContext},
         physical_expr::create_physical_expr,
         prelude::{col, lit},
     };
@@ -2781,8 +2796,13 @@ mod tests {
         let every_row = BooleanArray::new(BooleanBuffer::new_set(KERNEL_ROWS), None);
         let some_rows = BooleanArray::from(KERNEL_PASSING.to_vec());
         for conjunct in &conjuncts {
-            let expr =
-                create_physical_expr(conjunct, &df_schema, &ExecutionProps::new()).expect("expr");
+            let expr = create_physical_expr(
+                conjunct,
+                &df_schema,
+                &ExecutionProps::new(),
+                &PhysicalPlanningContext::default(),
+            )
+            .expect("expr");
             let used: Vec<usize> = collect_columns(&expr)
                 .iter()
                 .map(|column| column.index())

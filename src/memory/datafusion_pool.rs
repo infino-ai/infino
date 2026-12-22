@@ -33,7 +33,8 @@
 //!
 
 use std::{
-    fmt,
+    error::Error,
+    fmt, io,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -53,6 +54,7 @@ use tracing::warn;
 
 use crate::{
     memory::ConnectionMemoryBudget,
+    storage::error_chain,
     supertable::{
         query::{
             filter_in_scan::FilterIntoCachedScan,
@@ -99,6 +101,22 @@ const SQL_SPILL_SUBDIR: &str = "_sql-spill";
 /// spill to, in divisor form (`total / this`). The spill is never allowed
 /// more than DataFusion's own default.
 const SQL_SPILL_DISK_SHARE_DIVISOR: u64 = 10;
+
+/// How DataFusion's spill files begin the error they fail a write with once
+/// the spill folder's limit is reached. DataFusion raises it as an I/O error
+/// from inside the file's writer, with no variant of its own, so this is how
+/// a refusal is told apart from a write that failed.
+const SPILL_LIMIT_MESSAGE: &str =
+    "The used disk space during the spilling process has exceeded the allowable limit";
+
+/// Whether `e` is a refusal by the spill folder's limit: a query that needs
+/// more spill room than its connection allows, not a failed write.
+pub(crate) fn is_spill_limit_refusal(e: &(dyn Error + 'static)) -> bool {
+    error_chain(e).any(|link| {
+        link.downcast_ref::<io::Error>()
+            .is_some_and(|io| io.to_string().starts_with(SPILL_LIMIT_MESSAGE))
+    })
+}
 
 /// Where a connection's SQL spills when it has a disk cache folder: a folder
 /// of this process's own under it, removed when the connection closes and,
@@ -342,6 +360,8 @@ pub(crate) fn budgeted_session_context(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use datafusion::{
         arrow::{
             array::{AsArray, Int64Array, StringArray, StringViewArray},
@@ -605,10 +625,7 @@ mod tests {
                 Some(&spill),
             ))
             .expect_err("a sort that spills past the limit");
-        assert!(
-            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        );
+        assert!(is_spill_limit_refusal(&error), "{error}");
         let (rows, sorted, spills) = runtime
             .block_on(sort_through(
                 &schema,
@@ -647,17 +664,19 @@ mod tests {
 
         // What another query of the connection holds on disk mid-sort.
         let disk_manager = spill.disk_manager().expect("spill folder");
-        let mut held = disk_manager
+        let held = disk_manager
             .create_tmp_file("another query's spill")
             .expect("spill file");
-        std::fs::write(held.path(), vec![0u8; SPILL_LIMIT_BYTES as usize]).expect("fill");
-        held.update_disk_usage().expect("count the spill");
+        // Bytes written through the spill file's writer count against the limit.
+        let mut writer = held.open_writer().expect("spill writer");
+        writer
+            .write_all(&vec![0u8; SPILL_LIMIT_BYTES as usize])
+            .expect("fill");
+        writer.finish().expect("count the spill");
+        drop(writer);
 
         let error = sort().expect_err("the limit is already spilled");
-        assert!(
-            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        );
+        assert!(is_spill_limit_refusal(&error), "{error}");
         drop(held);
         let (rows, sorted, spills) = sort().expect("room once the other spill is gone");
         assert_eq!((rows, sorted), (ROWS, true));
@@ -972,9 +991,10 @@ mod tests {
     }
 
     /// An aggregate's result feeding a hash join's build side fits a 64 MiB
-    /// budget only with `RightSizeJoinBuild`, with the join collecting one
-    /// build and with it partitioned: without the rule every 8,192-row slice
-    /// of the aggregate's result is charged for the whole buffers behind it.
+    /// budget with `RightSizeJoinBuild`, with the join collecting one build
+    /// and with it partitioned. Before DataFusion 55, without the rule every
+    /// 8,192-row slice of the aggregate's result was charged for the whole
+    /// buffers behind it:
     /// The outer query reads both `g.k` and `g.s`, so the build holds both
     /// columns:
     ///
@@ -984,14 +1004,12 @@ mod tests {
     ///   gate              57.6 MiB (90% of 64 MiB configured)
     ///
     /// The second session is plain DataFusion, with none of our rules or
-    /// settings, on a budget that only measures: its build charges more than
-    /// the gate, so the budget is too small for the uncopied build. It measures
-    /// rather than refuses because a refusal makes the aggregates give memory
-    /// back, and then whether the partitioned build crosses the gate, by about
-    /// a megabyte, turns on what else is held at that instant. On DataFusion
-    /// 55, which counts a buffer shared by several batches once, the charge
-    /// falls under the gate and this half fails; revisit the rule then (see
-    /// its module docs).
+    /// settings, on a budget that only measures. DataFusion 55 and later count
+    /// a buffer shared by several build batches once, so its build now fits
+    /// the gate too: aggregate slices no longer need the rule's copy (see its
+    /// module docs). It measures rather than refuses because a refusal makes
+    /// the aggregates give memory back, and then what the build is charged
+    /// turns on what else is held at that instant.
     #[test]
     fn an_aggregate_feeding_a_join_build_fits_once_its_slices_are_copied() {
         const GROUPS: usize = 300_000;
@@ -1058,7 +1076,7 @@ mod tests {
                     .await
                     .unwrap_or_else(|e| panic!("{mode}: a measured budget refuses nothing: {e}"));
                 assert!(
-                    charged > gate,
+                    charged <= gate,
                     "{mode}: without the rule the build charges {charged} B, over the {gate} B gate"
                 );
             }

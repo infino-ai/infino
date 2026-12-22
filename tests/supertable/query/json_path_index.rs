@@ -231,6 +231,14 @@ fn predicates() -> Vec<String> {
         "json_contains({c}, 'tags', 2)".to_owned(),
         "json_contains({c}, 'o', 0, 'sku')".to_owned(),
         "json_contains({c}, 'o', '0', 'sku')".to_owned(),
+        // A key spelling a position is the position where it reaches an
+        // array, and a negative position counts from the end.
+        "json_contains({c}, 'tags', '1')".to_owned(),
+        "json_contains({c}, 'items', '0', 'sku')".to_owned(),
+        "json_get_str({c}, 'tags', '1') = 'blue'".to_owned(),
+        "json_get_str({c}, 'items', '1', 'sku') = 'b'".to_owned(),
+        "json_get_str({c}, 'tags', -1) = 'green'".to_owned(),
+        "json_contains({c}, 'items', -1, 'sku')".to_owned(),
         "json_contains({c}, 0, 'sku')".to_owned(),
         "json_contains({c}, 1, 1, 'sku')".to_owned(),
         "json_contains({c}, 2)".to_owned(),

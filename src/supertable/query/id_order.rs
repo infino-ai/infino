@@ -36,7 +36,8 @@ use datafusion::{
     physical_expr::expressions::Column,
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
-        ExecutionPlan, filter::FilterExec, projection::ProjectionExec, sorts::sort::SortExec,
+        ExecutionPlan, filter::FilterExec, projection::ProjectionExec,
+        replace_children_if_necessary, sorts::sort::SortExec,
     },
 };
 
@@ -71,9 +72,10 @@ impl PhysicalOptimizerRule for IdOrderUnderTopK {
             let Some(input) = in_id_order(sort.input(), column.index(), descending, fetch)? else {
                 return Ok(Transformed::no(node));
             };
-            Ok(Transformed::yes(
-                Arc::clone(&node).with_new_children(vec![input])?,
-            ))
+            Ok(Transformed::yes(replace_children_if_necessary(
+                Arc::clone(&node),
+                vec![input],
+            )?))
         })
         .map(|t| t.data)
     }
@@ -128,7 +130,7 @@ fn in_id_order(
     let Some(child) = in_id_order(child, below, descending, fetch)? else {
         return Ok(None);
     };
-    let rebuilt = Arc::clone(plan).with_new_children(vec![child])?;
+    let rebuilt = replace_children_if_necessary(Arc::clone(plan), vec![child])?;
     Ok(Some(match rebuilt.downcast_ref::<FilterExec>() {
         Some(filter) => {
             let rows = fetch.clamp(1, filter.batch_size());

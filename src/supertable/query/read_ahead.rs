@@ -88,6 +88,7 @@ use std::{
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use datafusion::{
+    common::parquet_config::RowGroupRangeAssignment,
     datasource::{
         listing::PartitionedFile,
         physical_plan::parquet::{
@@ -98,16 +99,15 @@ use datafusion::{
     object_store::path::Path as ObjPath,
     physical_expr::{PhysicalExpr, PhysicalExprSimplifier},
     physical_expr_adapter::{DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory},
-    physical_optimizer::pruning::PruningPredicate,
+    physical_expr_common::physical_expr::snapshot_generation,
+    physical_optimizer::pruning::{PruningPredicate, PruningPredicateBuilder},
     physical_plan::metrics::ExecutionPlanMetricsSet,
 };
 use futures::{FutureExt, future::BoxFuture};
 use object_store::{ObjectStore, Result as OsResult};
 use parquet::{
     arrow::{
-        arrow_reader::ArrowReaderOptions,
-        async_reader::{AsyncFileReader, ParquetObjectReader},
-        parquet_to_arrow_schema,
+        arrow_reader::ArrowReaderOptions, async_reader::AsyncFileReader, parquet_to_arrow_schema,
     },
     errors::{ParquetError, Result as ParquetResult},
     file::metadata::{ParquetMetaData, RowGroupMetaData},
@@ -121,7 +121,10 @@ use tracing::Instrument;
 use crate::{
     memory::{ConnectionMemoryBudget, Reclaim, Reservation},
     superfile::CacheBlocks,
-    supertable::query::df_object_store::{SuperfileObjectStore, merged_ranges},
+    supertable::query::{
+        df_object_store::{SuperfileObjectStore, merged_ranges},
+        store_reader::StoreReader,
+    },
 };
 
 /// Row groups a batch looks at before half the reader's cap can end it, so a
@@ -302,9 +305,9 @@ impl ScanReadAhead {
         &self,
         file: &PartitionedFile,
         footer_size_hint: Option<usize>,
-    ) -> ParquetObjectReader {
+    ) -> StoreReader {
         let store: Arc<dyn ObjectStore> = Arc::clone(&self.store) as Arc<dyn ObjectStore>;
-        let reader = ParquetObjectReader::new(store, file.object_meta.location.clone())
+        let reader = StoreReader::new(store, file.object_meta.location.clone())
             .with_file_size(file.object_meta.size);
         match footer_size_hint {
             Some(hint) => reader.with_footer_size_hint(hint),
@@ -331,6 +334,7 @@ impl ScanReadAhead {
             batches: Vec::new(),
             columns: BTreeSet::new(),
             decoding: false,
+            admitted: None,
             file,
         }
     }
@@ -733,6 +737,9 @@ pub(crate) struct ReadAhead {
     /// the scan's first read does (see
     /// [`LazyByteSource::decoding_rows`](crate::superfile::LazyByteSource::decoding_rows)).
     decoding: bool,
+    /// The row groups the filter admits as it stands, with the filter's
+    /// generation they were worked out at ([`ReadAhead::admitted_now`]).
+    admitted: Option<(u64, Vec<bool>)>,
 }
 
 impl AsyncFileReader for ReadAhead {
@@ -834,7 +841,7 @@ impl ReadAhead {
                     (_, None) => (State::Unplanned(Some(at)), None),
                     (None, Some(_)) => (State::Unplanned(Some(offset)), None),
                     (Some(was), Some(rg)) if rg == was => (State::Unplanned(Some(at)), None),
-                    (Some(was), Some(rg)) if order.after(was).next() == Some(rg) => (
+                    (Some(was), Some(rg)) if self.next_read(was, rg) => (
                         State::InOrder {
                             last: rg,
                             read_count: ENTERED_ORDER_ROW_GROUPS,
@@ -849,7 +856,7 @@ impl ReadAhead {
                 match order.row_group_of(offset) {
                     None => return None,
                     Some(rg) if rg == last => return None,
-                    Some(rg) if order.after(last).next() == Some(rg) => (
+                    Some(rg) if self.next_read(last, rg) => (
                         State::InOrder {
                             last: rg,
                             read_count: read_count + 1,
@@ -868,6 +875,60 @@ impl ReadAhead {
         };
         self.state = state;
         entered
+    }
+
+    /// Whether the scan reading `rg` after `last` keeps to the planned order:
+    /// `rg` is the next planned row group, or every planned one between them
+    /// is ruled out by the filter as it stands now. A top-k's or a join's
+    /// filter tightens while the scan runs, and DataFusion's opener skips the
+    /// row groups it rules out at each row group boundary.
+    fn next_read(&mut self, last: usize, rg: usize) -> bool {
+        let between: Vec<usize> = match &self.order {
+            Some(order) => order.after(last).take_while(|&r| r < rg).collect(),
+            None => return false,
+        };
+        let planned = self
+            .order
+            .as_ref()
+            .is_some_and(|order| order.after(last).any(|r| r == rg));
+        planned
+            && (between.is_empty() || {
+                let admitted = self.admitted_now();
+                between
+                    .iter()
+                    .all(|&r| admitted.is_some_and(|admitted| !admitted[r]))
+            })
+    }
+
+    /// Per row group, whether the filter as it stands now admits it by its
+    /// statistics; `None` without a filter. Worked out again only when the
+    /// filter's generation moves, as DataFusion's opener does.
+    fn admitted_now(&mut self) -> Option<&[bool]> {
+        let (predicate, _) = self.scan.predicate.get()?;
+        let generation = snapshot_generation(predicate);
+        if self
+            .admitted
+            .as_ref()
+            .is_none_or(|(at, _)| *at != generation)
+        {
+            let groups = self.meta.num_row_groups();
+            let admitted = match self.scan.pruning(&self.meta) {
+                Some(pruning) => {
+                    let plan = statistics_pruned(
+                        ParquetAccessPlan::new_all(groups),
+                        &self.meta,
+                        &pruning,
+                        self.file.object_meta.location.as_ref(),
+                    );
+                    (0..groups).map(|rg| plan.should_scan(rg)).collect()
+                }
+                None => vec![true; groups],
+            };
+            self.admitted = Some((generation, admitted));
+        }
+        self.admitted
+            .as_ref()
+            .map(|(_, admitted)| admitted.as_slice())
     }
 
     /// The planned order, built on first use.
@@ -1011,6 +1072,11 @@ impl ReadAhead {
         if !self.scan.is_enabled() || self.batches.iter().any(Batch::unreached) {
             return;
         }
+        if self.order.is_none() {
+            return;
+        }
+        // Row groups the filter rules out as it stands, the scan skips.
+        let admitted: Option<Vec<bool>> = self.admitted_now().map(<[bool]>::to_vec);
         let Some(order) = &self.order else {
             return;
         };
@@ -1036,7 +1102,8 @@ impl ReadAhead {
         } else {
             usize::MAX
         };
-        for (walked, rg) in order.after(after).enumerate() {
+        let kept = |rg: &usize| admitted.as_ref().is_none_or(|admitted| admitted[*rg]);
+        for (walked, rg) in order.after(after).filter(kept).enumerate() {
             let meta = self.meta.row_group(rg);
             if !order.reads_whole(rg, meta.num_rows() as usize) || row_groups.len() >= most_unread {
                 break;
@@ -1240,7 +1307,10 @@ pub(crate) fn pruning_for(
         .rewrite(Arc::clone(predicate))
         .ok()?;
     let simplified = PhysicalExprSimplifier::new(schema).simplify(mapped).ok()?;
-    PruningPredicate::try_new(simplified, Arc::clone(schema)).ok()
+    PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(schema))
+        .try_build(simplified)
+        .ok()
 }
 
 /// The row-group pruning for a file whose own Arrow schema is `file`: its
@@ -1300,7 +1370,9 @@ fn planned_order(scan: &ScanReadAhead, file: &PartitionedFile, meta: &ParquetMet
     // throwaway set so they aren't counted twice.
     let metrics = ParquetFileMetrics::new(0, location, &ExecutionPlanMetricsSet::new());
     if let Some((predicate, file_schema)) = &pruning
-        && meta.offset_index().is_some()
+        && meta
+            .page_index()
+            .is_some_and(|index| index.has_offset_indexes())
     {
         plan = PagePruningAccessPlanFilter::new(predicate.orig_expr(), Arc::clone(file_schema))
             .prune_plan_with_page_index(
@@ -1315,8 +1387,10 @@ fn planned_order(scan: &ScanReadAhead, file: &PartitionedFile, meta: &ParquetMet
     // also know which row groups the other partitions read.
     let everywhere: Vec<bool> = (0..groups.len()).map(|rg| plan.should_scan(rg)).collect();
     if let Some(range) = &file.range {
+        // The scan's `ParquetSource` is built with default options, whose
+        // opener assigns a row group to the range holding its start offset.
         let mut filter = RowGroupAccessPlanFilter::new(plan);
-        filter.prune_by_range(groups, range);
+        filter.prune_by_range(groups, range, RowGroupRangeAssignment::StartOffset);
         plan = filter.build();
     }
     let elsewhere = everywhere
@@ -1784,7 +1858,9 @@ mod tests {
             physical_plan::parquet::ParquetAccessPlan,
         },
         execution::context::ExecutionProps,
-        logical_expr::{Expr, col, lit, utils::conjunction},
+        logical_expr::{
+            Expr, col, lit, physical_planning_context::PhysicalPlanningContext, utils::conjunction,
+        },
         object_store::path::Path as ObjPath,
         physical_expr::{
             PhysicalExpr, create_physical_expr,
@@ -1923,7 +1999,13 @@ mod tests {
     /// `filter` planned over `table`.
     fn predicate(filter: &Expr, table: SchemaRef) -> Arc<dyn PhysicalExpr> {
         let schema = DFSchema::try_from(table).expect("schema");
-        create_physical_expr(filter, &schema, &ExecutionProps::new()).expect("predicate")
+        create_physical_expr(
+            filter,
+            &schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )
+        .expect("predicate")
     }
 
     /// The file as DataFusion hands it to the reader, with the provider's

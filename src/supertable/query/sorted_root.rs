@@ -57,7 +57,7 @@ use datafusion::{
     physical_optimizer::{PhysicalOptimizerRule, output_requirements::OutputRequirements},
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties, Partitioning, repartition::RepartitionExec,
-        scalar_subquery::ScalarSubqueryExec,
+        replace_children_if_necessary, scalar_subquery::ScalarSubqueryExec,
     },
 };
 
@@ -122,7 +122,10 @@ fn unsplit_sorted_stream(
         return Ok(None);
     }
     match unsplit_sorted_stream(child)? {
-        Some(child) => Ok(Some(Arc::clone(plan).with_new_children(vec![child])?)),
+        Some(child) => Ok(Some(replace_children_if_necessary(
+            Arc::clone(plan),
+            vec![child],
+        )?)),
         None => Ok(None),
     }
 }
@@ -169,5 +172,5 @@ fn with_query_input(
 ) -> DfResult<Arc<dyn ExecutionPlan>> {
     let mut children: Vec<_> = plan.children().into_iter().cloned().collect();
     children[0] = input;
-    Arc::clone(plan).with_new_children(children)
+    replace_children_if_necessary(Arc::clone(plan), children)
 }

@@ -1614,7 +1614,8 @@ impl Connection {
                     .filter(|r| !calls.contains(*r))
                     .map(|r| r.table().to_string())
                     .collect();
-                let describes_catalog = references_information_schema(&refs);
+                let describes_catalog =
+                    references_information_schema(&refs) || shows_catalog(&statement);
                 let declared_types = describes_table(&statement) || describes_catalog;
                 let tables = KeptTables {
                     names,
@@ -2231,7 +2232,7 @@ impl Connection {
 /// (`ALTER TABLE`, an `INSERT` inside a CTE): planning fails on those before the plan check
 /// runs, and they would otherwise read as SQL a later version might support.
 fn read_only_statement(state: &SessionState, sql: &str) -> Result<DFStatement, InfinoError> {
-    let recursion_limit = state.config().options().sql_parser.recursion_limit;
+    let recursion_limit = state.config().options().sql_parser.recursion_limit.get();
 
     let mut statements = DFParserBuilder::new(sql)
         .with_dialect(&GenericDialect {})
@@ -2275,7 +2276,6 @@ fn exact_wide_integers(statement: &mut DFStatement) {
                             MAX_EXACT_INTEGER_DIGITS as u64,
                             0,
                         )),
-                        array: false,
                         format: None,
                     };
                 }
@@ -2733,12 +2733,33 @@ fn table_function_calls(statement: &DFStatement, normalize: bool) -> HashSet<Tab
     called.difference(&bare).cloned().collect()
 }
 
-/// Whether any resolved relation lives in `information_schema`. A `SHOW`
-/// statement resolves to these views, and a direct
-/// `SELECT ... FROM information_schema.columns` names one, so either way the
-/// query is introspecting the catalog and wants every table registered.
+/// Whether any resolved relation lives in `information_schema`: a direct
+/// `SELECT ... FROM information_schema.columns` names one, so the query is
+/// introspecting the catalog and wants every table registered.
 fn references_information_schema(refs: &[TableReference]) -> bool {
     refs.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA))
+}
+
+/// Whether `statement` is a `SHOW` form (or an `EXPLAIN` of one), which
+/// introspects the catalog as `information_schema` does: it wants every
+/// table registered. Its table references don't say so, since the planner
+/// answers it from the catalog without naming the views.
+fn shows_catalog(statement: &DFStatement) -> bool {
+    match statement {
+        DFStatement::Statement(statement) => matches!(
+            statement.as_ref(),
+            SqlStatement::ShowFunctions { .. }
+                | SqlStatement::ShowVariable { .. }
+                | SqlStatement::ShowStatus { .. }
+                | SqlStatement::ShowVariables { .. }
+                | SqlStatement::ShowCreate { .. }
+                | SqlStatement::ShowColumns { .. }
+                | SqlStatement::ShowTables { .. }
+                | SqlStatement::ShowCollation { .. }
+        ),
+        DFStatement::Explain(explain) => shows_catalog(&explain.statement),
+        _ => false,
+    }
 }
 
 /// Whether running `statement` reads table data: a query does, and so does
@@ -2753,7 +2774,9 @@ fn reads_table_data(statement: &DFStatement) -> bool {
             } => *analyze && matches!(statement.as_ref(), SqlStatement::Query(_)),
             _ => false,
         },
-        DFStatement::Explain(explain) => explain.analyze && reads_table_data(&explain.statement),
+        DFStatement::Explain(explain) => {
+            explain.options.analyze && reads_table_data(&explain.statement)
+        }
         _ => false,
     }
 }
@@ -16239,9 +16262,12 @@ mod tests {
             | LogicalPlan::Analyze(_)
             | LogicalPlan::Extension(_)
             | LogicalPlan::Distinct(_)
-            | LogicalPlan::DescribeTable(_)
             | LogicalPlan::Unnest(_)
-            | LogicalPlan::RecursiveQuery(_) => false,
+            | LogicalPlan::RecursiveQuery(_)
+            | LogicalPlan::AsOfJoin(_)
+            | LogicalPlan::MaterializedCte(_)
+            // `SHOW` and `DESCRIBE` read the catalog and session settings.
+            | LogicalPlan::Show(_) => false,
         }
     }
 
