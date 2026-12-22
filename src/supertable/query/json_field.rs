@@ -163,7 +163,9 @@ impl JsonField {
     /// The path of any element of an array at the field.
     fn element_path(&self) -> String {
         let mut steps: Vec<PathStep<'_>> = self.keys.iter().map(|key| PathStep::Key(key)).collect();
-        steps.push(PathStep::Element);
+        // `encode_path` spells every array step as any element, whatever
+        // its position.
+        steps.push(PathStep::At(0));
         encode_path(&steps)
     }
 
