@@ -58,6 +58,7 @@ use crate::{
             filter_in_scan::FilterIntoCachedScan,
             id_order::IdOrderUnderTopK,
             join_build_size::RightSizeJoinBuild,
+            json_paths_scan::JsonPathsIntoScan,
             limit_stage::StageLimitGathers,
             read_ahead_rule::ReadAheadUnderLimit,
             scan_order::ScanOrderUnderLimit,
@@ -297,6 +298,9 @@ pub(crate) fn budgeted_session_context(
     //    earlier onto the probe side. It copies build columns whose buffers
     //    are much larger than their rows, so the join is charged for the rows
     //    it keeps.
+    //  - `JsonPathsIntoScan` after DataFusion's rules, once its projection
+    //    pushdown has left a filter's JSON function calls above the scan, to
+    //    compute them in the scan, where a file reads a typed path's column.
     //  - `FilterIntoCachedScan` after DataFusion's rules, once filters sit
     //    over the scans they read, to check a `WHERE` in a scan of kept
     //    columns on the columns as kept.
@@ -318,6 +322,7 @@ pub(crate) fn budgeted_session_context(
     rules.insert(1, Arc::new(IdOrderUnderTopK));
     rules.insert(2, Arc::new(OrderUnderScalarSubquery));
     rules.push(Arc::new(RightSizeJoinBuild));
+    rules.push(Arc::new(JsonPathsIntoScan));
     rules.push(Arc::new(FilterIntoCachedScan));
     rules.push(Arc::new(KeepSortedRoot));
     rules.push(Arc::new(ScanOrderUnderLimit));

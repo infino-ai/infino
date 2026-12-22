@@ -71,7 +71,7 @@ use std::{
     str::from_utf8,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver as StdReceiver, sync_channel as std_sync_channel},
     },
     thread::available_parallelism,
@@ -156,6 +156,7 @@ use crate::{
                 DEFAULT_SPILL_THRESHOLD_BYTES, FrozenLane, FrozenLanes, FtsBuilder, MAX_LANES,
                 Stretch, doc_lengths_entry_size, freeze_lanes,
             },
+            json_path::{JSON_PATH_TOKENIZER, headed_in_term_index, listed_in_term_index},
         },
         reader::vector_layout_from_kv,
         vector::{
@@ -511,7 +512,7 @@ const BUILD_SCRATCH_DENOM: usize = 2;
 
 /// Most attempts one commit makes while other writers keep publishing
 /// ahead of it. A lost race only counts against `max_commit_retries` when
-/// nobody published (see `persist_commit_with_layer_async`), so this is
+/// the table looks stuck (see `persist_commit_with_layer_async`), so this is
 /// what bounds how long a writer that keeps losing to a busy table waits.
 /// Every lost race backs off (`backoff_delay`: 10 ms doubling to about
 /// 640 ms from the seventh), so the bound is about 2.7 minutes of backoff
@@ -6088,11 +6089,14 @@ async fn write_superfile_terms(
     let Some(fts) = reader.fts() else {
         return Ok(());
     };
-    let mut columns: Vec<(Vec<u8>, String, FieldId)> = fts
+    // A `json_path` column lists only some of its terms (see
+    // `listed_in_term_index`), as the builder's own gathering does.
+    let mut columns: Vec<(Vec<u8>, String, FieldId, bool)> = fts
         .fts_columns_config()
         .filter_map(|c| {
             let id = legacy.resolve_stored(c.field_id, &c.name)?;
-            Some((id.term_key(""), c.name.clone(), id))
+            let json_path = c.tokenizer.name() == JSON_PATH_TOKENIZER;
+            Some((id.term_key(""), c.name.clone(), id, json_path))
         })
         .collect();
     columns.sort();
@@ -6103,7 +6107,7 @@ async fn write_superfile_terms(
             what: "term walk",
             source,
         })?;
-    for (_, column, column_id) in &columns {
+    for (_, column, column_id, json_path) in &columns {
         if let (Some(avgdl), Some(params)) =
             (fts.column_baked_avgdl(column), fts.column_params(column))
         {
@@ -6134,18 +6138,32 @@ async fn write_superfile_terms(
             let n_in_chunk = chunk.len();
             let last_term = chunk.last().map(|(term, _)| term.clone());
             for (term, fact) in chunk {
+                if *json_path && !listed_in_term_index(&term) {
+                    continue;
+                }
                 let term =
                     from_utf8(&term).map_err(|_| TermIndexError::Build("non-utf8 term".into()))?;
                 // A term the dictionary lists but no cursor could describe
                 // keeps its presence and is given the ceiling that prunes
                 // nothing rather than one that could be wrong.
+                // A path term is listed without a head, as the builder lists
+                // it (see `headed_in_term_index`).
+                let headed = !*json_path || headed_in_term_index(term.as_bytes());
                 let (df, bound, location, tail, head, buckets) = match fact {
-                    Some(f) => (
+                    Some(f) if headed => (
                         f.df,
                         f.bound,
                         term_index::Location::from_dict_value(f.entry).with_positions(f.positions),
                         f.head.tail,
                         f.head.docs,
+                        Some(f.head.buckets),
+                    ),
+                    Some(f) => (
+                        f.df,
+                        f.bound,
+                        term_index::Location::from_dict_value(f.entry).with_positions(f.positions),
+                        f.bound,
+                        Vec::new(),
                         Some(f.head.buckets),
                     ),
                     None => (
@@ -7165,7 +7183,7 @@ pub(super) async fn persist_superfile_publish_batch_async(
             list_metadata,
             batch.term_contributions,
             reserved_layers,
-            ticket,
+            ticket.as_ref(),
         )
         .await
         .map_err(BuildError::from)?;
@@ -8052,6 +8070,61 @@ async fn recorded_drain_starts_over(
     .await
 }
 
+/// Every superfile `manifest` lists, each once, hydrating its parts: a
+/// cold-open manifest's flat view may be empty.
+async fn drain_sources_listed(
+    manifest: &ManifestSnapshot,
+) -> Result<Vec<Arc<SuperfileEntry>>, BuildError> {
+    Ok(listed_once(
+        manifest
+            .get_all_superfiles_loaded()
+            .await
+            .map_err(|e| BuildError::Store(e.to_string()))?,
+        |entry| entry.superfile_id,
+    )
+    .collect())
+}
+
+/// The user superfiles a recorded drain reads, in its order, looked up in
+/// `listed` (the user table's superfiles now), or the ids of those `listed`
+/// no longer holds as the drain recorded them: gone, or at another uri or
+/// version.
+///
+/// A drain commits its cells and marks its sources drained in one commit at
+/// its end, so a recorded drain has committed nothing, and a source that has
+/// left the table can never be read: resuming would fail on every attempt,
+/// and since a pass drains before it merges, the table would never merge
+/// again. The caller starts a new drain over what the table lists instead,
+/// which drains the rows of a source that was merged into another superfile
+/// where they now are.
+fn recorded_drain_sources(
+    listed: &[Arc<SuperfileEntry>],
+    recorded: &[DrainCheckpointSource],
+) -> Result<Vec<Arc<SuperfileEntry>>, Vec<String>> {
+    let by_id: HashMap<String, &Arc<SuperfileEntry>> = listed
+        .iter()
+        .map(|entry| (entry.superfile_id.to_string(), entry))
+        .collect();
+    let mut found = Vec::with_capacity(recorded.len());
+    let mut gone = Vec::new();
+    for source in recorded {
+        match by_id.get(&source.superfile_id) {
+            Some(entry)
+                if entry.uri.0.to_string() == source.uri
+                    && entry.birth_version == source.birth_version =>
+            {
+                found.push(Arc::clone(entry));
+            }
+            _ => gone.push(source.superfile_id.clone()),
+        }
+    }
+    if gone.is_empty() {
+        Ok(found)
+    } else {
+        Err(gone)
+    }
+}
+
 /// [`recorded_drain_starts_over`] against the batch limit `batch_limit`.
 async fn recorded_drain_starts_over_within(
     options: &SupertableOptions,
@@ -8590,20 +8663,13 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
     // A batch holds at most `vector.drain_batch_superfiles` superfiles (`0` =
     // skip, `-1` = no count) and at most the rows the memory budget holds
     // (see [`drain_batch_limit`]).
-    let user_manifest = user_inner.manifest.load_full();
+    let mut user_manifest = user_inner.manifest.load_full();
     // A cold-open user manifest is parts-backed and may have an empty flat
     // view. Drain must hydrate the authoritative user parts; reading only
     // `get_all_superfiles()` silently turns drain into a no-op after reopen.
     // Each superfile once: the per-batch row dedupe below can't see a copy
     // listed in another batch.
-    let sources: Vec<Arc<SuperfileEntry>> = listed_once(
-        user_manifest
-            .get_all_superfiles_loaded()
-            .await
-            .map_err(|e| BuildError::Store(e.to_string()))?,
-        |entry| entry.superfile_id,
-    )
-    .collect();
+    let mut sources = drain_sources_listed(&user_manifest).await?;
     if sources.is_empty() {
         return Ok(());
     }
@@ -8620,6 +8686,12 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         .ok_or_else(|| BuildError::Store("hidden drain requires storage".into()))?;
     let drain_pool = maint_pool()?;
     let consolidate = user_inner.options.drain_consolidate;
+    // Before the drain finds stored or uploads anything its commit names: a resumed drain's
+    // finished shards and a graph blob found stored were uploaded earlier, and a sweep may delete
+    // them before the commit that names them. Held until the drain's commit, it keeps in the
+    // fence's log what this handle's sweeps delete meanwhile: the drain's own reclaims and any gc
+    // run on this handle. Another handle's sweeps are not logged. See `ReclaimFence`.
+    let ticket = hidden_inner.reclaim_fence.ticket();
 
     // A remote checkpoint pins the exact source epoch. New user commits can
     // land while it is in progress; they are intentionally left for the next
@@ -8628,6 +8700,9 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
     let user_strategy = user_manifest.get_partition_strategy();
     let current_options_hash =
         options_hash::compute_options_hash(user_inner.options.as_ref(), &user_strategy).to_hex();
+    // The recorded drain this pass gave up on, if any: its pending state
+    // stays recorded until a new drain's checkpoint or a settle replaces it.
+    let mut abandoned: Option<String> = None;
     let resumed = if let Some(remote_state) = load_drain_remote_checkpoint(&hidden_inner).await? {
         // The recorded shard count, not this process's writer pool width,
         // decides the shards: the width follows the machine, and a drain
@@ -8652,8 +8727,11 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             .filter(|source| drained.contains(source.birth_version))
             .count();
         if n_drained == remote_state.checkpoint.sources.len() {
-            let scratch = drain_scratch_dir(&user_inner.options, &remote_state.checkpoint.epoch_id);
-            DrainScratch::remove_folder(&user_inner.options, scratch);
+            for folder in
+                drain_spill_folders(&user_inner.options, &remote_state.checkpoint.epoch_id)
+            {
+                DrainScratch::remove_folder(&user_inner.options, folder);
+            }
             refresh_slow_vector_state(&hidden_inner, false).await?;
             schedule_background_storage_reclaim(Arc::clone(&hidden_inner));
             return Ok(());
@@ -8664,44 +8742,45 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             ));
         }
 
-        let source_by_id: HashMap<String, Arc<SuperfileEntry>> = sources
-            .iter()
-            .map(|entry| (entry.superfile_id.to_string(), Arc::clone(entry)))
-            .collect();
-        let mut selected = Vec::with_capacity(remote_state.checkpoint.sources.len());
-        for source in &remote_state.checkpoint.sources {
-            let entry = source_by_id.get(&source.superfile_id).ok_or_else(|| {
-                BuildError::Store(format!(
-                    "drain checkpoint source {} is missing from the user manifest",
-                    source.superfile_id
-                ))
-            })?;
-            if entry.uri.0.to_string() != source.uri || entry.birth_version != source.birth_version
-            {
-                return Err(BuildError::Store(format!(
-                    "drain checkpoint source {} no longer matches the user manifest",
-                    source.superfile_id
-                )));
-            }
-            selected.push(Arc::clone(entry));
+        let mut recorded = recorded_drain_sources(&sources, &remote_state.checkpoint.sources);
+        if recorded.is_err() {
+            // This process's view of the user table may be older than the
+            // drain, recorded by another process over superfiles committed
+            // since. Only the table as it stands now can say a source is gone.
+            let user_storage = user_inner
+                .options
+                .storage
+                .clone()
+                .ok_or_else(|| BuildError::Store("drain requires user storage".into()))?;
+            refresh_inner_state_async(&user_inner, &user_storage)
+                .await
+                .map_err(BuildError::from)?;
+            user_manifest = user_inner.manifest.load_full();
+            sources = drain_sources_listed(&user_manifest).await?;
+            recorded = recorded_drain_sources(&sources, &remote_state.checkpoint.sources);
         }
-        if recorded_drain_starts_over(
-            &user_inner.options,
-            &column,
-            &remote_state.checkpoint,
-            &selected,
-        )
-        .await?
-        {
-            // What the epoch spilled goes with it: nothing resumes from it,
-            // and the disk it holds is what the smaller drain needs.
-            for folder in
-                drain_spill_folders(&user_inner.options, &remote_state.checkpoint.epoch_id)
-            {
-                DrainScratch::remove_folder(&user_inner.options, folder);
+        let resumable = match recorded {
+            Ok(selected) => {
+                let starts_over = recorded_drain_starts_over(
+                    &user_inner.options,
+                    &column,
+                    &remote_state.checkpoint,
+                    &selected,
+                )
+                .await?;
+                (!starts_over).then_some(selected)
             }
-            None
-        } else {
+            Err(gone) => {
+                warn!(
+                    epoch_id = %remote_state.checkpoint.epoch_id,
+                    recorded_superfiles = remote_state.checkpoint.sources.len(),
+                    gone = ?gone,
+                    "[supertable drain] the recorded drain reads superfiles the user table no longer lists as it recorded them; starting a new drain"
+                );
+                None
+            }
+        };
+        if let Some(selected) = resumable {
             // The recorded layout, not the current `drain_batch_superfiles`,
             // decides the batches: batch size is a tuning knob outside the
             // options hash, and the epoch already committed to these batches.
@@ -8720,6 +8799,19 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 ));
             }
             Some((batches, remote_state))
+        } else {
+            // What the epoch spilled goes with it: nothing resumes from it,
+            // and the disk it holds is what the new drain needs. Its uploaded
+            // shards were never committed: the new drain's checkpoint, or the
+            // settle below when there is nothing to drain, replaces the
+            // pending state that pins them, and gc collects them.
+            for folder in
+                drain_spill_folders(&user_inner.options, &remote_state.checkpoint.epoch_id)
+            {
+                DrainScratch::remove_folder(&user_inner.options, folder);
+            }
+            abandoned = Some(remote_state.checkpoint.epoch_id.clone());
+            None
         }
     } else {
         None
@@ -8737,6 +8829,17 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 "[supertable drain] nothing to drain: all {} user superfile(s) already drained",
                 sources.len()
             );
+            if let Some(epoch_id) = abandoned {
+                // No new checkpoint replaces the abandoned one: settle without
+                // it, or every pass finds it again and keeps its sources out of
+                // merges and its uploaded shards pinned.
+                info!(
+                    %epoch_id,
+                    "[supertable drain] clearing the abandoned drain; nothing is left to drain"
+                );
+                refresh_slow_vector_state(&hidden_inner, false).await?;
+                schedule_background_storage_reclaim(Arc::clone(&hidden_inner));
+            }
             return Ok(());
         }
         selected.sort_unstable_by(|left, right| {
@@ -9703,13 +9806,19 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 );
             }
         }
-        if sources.is_empty() && !added_per_cell.is_empty() {
-            return Err(BuildError::Store(
-                "drain has cell counts but no cell build sources".into(),
-            ));
-        }
         let mut shard_sources = group_cells_by_packed_shard(sources, n_superfiles);
         shard_sources.retain(|(shard_id, _)| !completed_shards.contains(shard_id));
+        // A shard keeps its rows on local disk until it is uploaded, so a shard not yet uploaded
+        // with nothing to build from has lost them. A resumed drain whose every shard was uploaded
+        // builds nothing here and goes on to the graph and the commit with the shards its
+        // checkpoint names.
+        if let Some(shard) = cell_counts_by_shard.keys().find(|shard| {
+            !completed_shards.contains(*shard) && !shard_sources.iter().any(|(id, _)| id == *shard)
+        }) {
+            return Err(BuildError::Store(format!(
+                "drain shard {shard} has cell counts but no cell build sources"
+            )));
+        }
         let checkpoint = Arc::new(Mutex::new(local_checkpoint));
         let vector_config = hidden_inner
             .options
@@ -10229,7 +10338,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // Commit A (membership). Visibility-gating state MUST land here,
         // atomically with `drained_ranges`: cells, watermark, and the resident
         // graph in one CAS. Do not defer any of it to the settle below.
-        let new_manifest = persist_commit_async(
+        let new_manifest = persist_commit_with_layer_async(
             &hidden_inner,
             Arc::clone(&storage),
             new_entries,
@@ -10238,10 +10347,13 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             Vec::new(),
             list_metadata,
             Vec::new(),
+            None,
+            Some(&ticket),
         )
         .instrument(detail_span!("drain.commit"))
         .await
-        .map_err(BuildError::from)?;
+        .map_err(BuildError::from)?
+        .into_manifest(&hidden_inner);
         hidden_inner.advance_manifest(new_manifest);
         drop(cached_ahead);
         // Simulate a crash AFTER the membership commit landed but BEFORE settle.
@@ -10294,6 +10406,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             );
         }
     }
+    // The drain's commit has landed; the settle below takes a ticket of its own.
+    drop(ticket);
 
     info!(
         "[supertable drain] done ({}, {} batch(es), budget {} sf): total {:.1}ms; RSS {} -> {} MiB",
@@ -15379,6 +15493,8 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             None,
             None,
             Some((&ticket, &manifest)),
+            &inner.commit_contention,
+            None,
         ))
         .await
         {
@@ -15413,8 +15529,9 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
 
 // OCC retry budget — read from
 // `SupertableOptions::max_commit_retries` (default 10): lost races in a
-// row with no other writer publishing. `MAX_COMMIT_ATTEMPTS` bounds the
-// attempts in all, so the loop ends whatever the configured value.
+// row that look stuck (see `persist_commit_with_layer_async`).
+// `MAX_COMMIT_ATTEMPTS` bounds the attempts in all, so the loop ends
+// whatever the configured value.
 
 /// Jittered exponential backoff between OCC retries.
 ///
@@ -15463,7 +15580,8 @@ pub(super) fn backoff_delay(attempt: u32) -> time::Duration {
 ///     response: return it. Otherwise sleep with jittered backoff that
 ///     grows with the races this commit has lost, and loop.
 ///  5. After `opts.max_commit_retries` lost races in a row with nobody
-///     publishing between them, or `MAX_COMMIT_ATTEMPTS` attempts in all: surface
+///     publishing between them, not counting a list PUT lost to a list the
+///     retry finds at that id, or `MAX_COMMIT_ATTEMPTS` attempts in all: surface
 ///     `CommitError::WriteContentionExhausted`.
 ///
 /// **Idempotency across retries.** Superfile URIs are UUID v4 —
@@ -17426,10 +17544,7 @@ pub(in crate::supertable) async fn persist_commit_async(
         None,
     )
     .await
-    .map(|landing| match landing {
-        CommitLanding::Published(manifest) => manifest,
-        CommitLanding::TokenHeld => inner.manifest.load_full(),
-    })
+    .map(|landing| landing.into_manifest(inner))
 }
 
 /// How a commit settled.
@@ -17439,6 +17554,17 @@ enum CommitLanding {
     /// The table already records the commit's idempotency token from an
     /// earlier call, which committed these rows; this one published nothing.
     TokenHeld,
+}
+
+impl CommitLanding {
+    /// The manifest the table is at once the commit settled: the one it published, or the current
+    /// one when an earlier call held its token.
+    fn into_manifest(self, inner: &SupertableInner) -> Arc<ManifestSnapshot> {
+        match self {
+            CommitLanding::Published(manifest) => manifest,
+            CommitLanding::TokenHeld => inner.manifest.load_full(),
+        }
+    }
 }
 
 /// [`persist_commit_async`] appending `reserved_layer`, when given, as the
@@ -17453,8 +17579,9 @@ async fn persist_commit_with_layer_async(
     list_metadata: CommitListMetadata,
     term_contributions: Vec<TermContribution>,
     mut reserved_layers: Option<&mut [ReservedSegment]>,
-    // Taken before `reserved_layers` were uploaded, when they were; see `ReclaimFence`.
-    ticket: Option<PublishTicket>,
+    // Taken before the caller uploaded or found stored any object the commit names, when it did
+    // either; see `ReclaimFence`.
+    ticket: Option<&PublishTicket>,
 ) -> Result<CommitLanding, SupertableCommitError> {
     let storage_async = Arc::clone(&storage);
     let opts = Arc::clone(&inner.options);
@@ -17466,19 +17593,29 @@ async fn persist_commit_with_layer_async(
         // published at or before it, so the check for an earlier attempt that
         // landed reads only the parts written since.
         let mut published_after: Option<u64> = None;
-        // A lost race spends the retry budget only when no other writer
-        // published: then the table is stuck (a crash-orphaned list, a
-        // store that refuses the swap). When another writer did publish,
-        // the table made progress and the attempt is not counted; a busy
-        // table would otherwise exhaust the budget while committing fine.
+        // A lost race spends the retry budget only when the table looks stuck:
+        // nobody published since the last loss, and the race was not lost at the
+        // list PUT to a list still publishing (or crash-orphaned) that the floor
+        // walk found at that id. Those list losses go uncounted only up to the
+        // budget between two publishes: on a store that refuses every pointer
+        // swap, each of k writers loses the list to a peer on most rounds, and
+        // must still fail after about `max_retries` attempts, not k times that.
         // Every lost race still backs off, by how many this commit has lost:
         // writers that all lost to one publish and retried at once would
         // collide again and spend the CPU the next winner needs.
         let max_attempts = MAX_COMMIT_ATTEMPTS.max(max_retries);
         let mut stalled: u32 = 0;
+        let mut lost_to_lists: u32 = 0;
         let mut seen_at_last_loss = inner.manifest.load().get_manifest_id();
         // Before the first attempt writes anything its manifest names; see `ReclaimFence`.
-        let ticket = ticket.unwrap_or_else(|| inner.reclaim_fence.ticket());
+        let own;
+        let ticket = match ticket {
+            Some(ticket) => ticket,
+            None => {
+                own = inner.reclaim_fence.ticket();
+                &own
+            }
+        };
         for lost in 0..max_attempts {
             let old = inner.manifest.load_full();
             published_after.get_or_insert(old.get_manifest_id());
@@ -17536,6 +17673,7 @@ async fn persist_commit_with_layer_async(
                 .await?;
             let pending_writes = &mut pending_storage_writes;
             let pending_replaces = &mut pending_storage_replaces;
+            let mut lost_at_list = false;
             // Boxed, as the commit paths box it ([`try_commit_attempt`]).
             match Box::pin(try_commit_attempt(
                 Arc::clone(&storage_async),
@@ -17551,7 +17689,9 @@ async fn persist_commit_with_layer_async(
                 reserved_layers.as_deref_mut(),
                 None,
                 None,
-                Some((&ticket, &committed)),
+                Some((ticket, &committed)),
+                &inner.commit_contention,
+                Some(&mut lost_at_list),
             ))
             .await
             {
@@ -17563,8 +17703,9 @@ async fn persist_commit_with_layer_async(
                     e @ (SupertableCommitError::WriteContentionExhausted
                     | SupertableCommitError::SweptObject { .. }),
                 ) => {
-                    // A sweep deleted an object the attempt named: its layers are built and
-                    // written again rather than appended as stored.
+                    // A sweep deleted an object the attempt named: its layers, when it has them,
+                    // are built and written again. Nothing else is, so a swept object the caller
+                    // wrote itself, such as a drain's graph, gives every attempt up.
                     if matches!(e, SupertableCommitError::SweptObject { .. })
                         && let Some(segments) = reserved_layers.as_deref_mut()
                     {
@@ -17572,9 +17713,9 @@ async fn persist_commit_with_layer_async(
                             segment.layer = None;
                         }
                     }
-                    next_id_floor = next_id_floor.max(
-                        refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?,
-                    );
+                    let floor =
+                        refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?;
+                    next_id_floor = next_id_floor.max(floor);
                     // Progress since the last lost race, not since this
                     // attempt's base: a writer that published while this one
                     // waited moved the base, and losing the next attempt to
@@ -17582,7 +17723,17 @@ async fn persist_commit_with_layer_async(
                     let seen_now = inner.manifest.load().get_manifest_id();
                     let progressed = seen_now > seen_at_last_loss;
                     seen_at_last_loss = seen_now;
-                    stalled = if progressed { 0 } else { stalled + 1 };
+                    // `floor > 0` iff the walk found a list at `attempted_id` that no
+                    // pointer holds; a failed probe reads 0, a stall, by design.
+                    let lost_to_a_list = lost_at_list && floor > 0;
+                    if progressed {
+                        stalled = 0;
+                        lost_to_lists = 0;
+                    } else if lost_to_a_list && lost_to_lists < max_retries {
+                        lost_to_lists += 1;
+                    } else {
+                        stalled += 1;
+                    }
                     // A refreshed list that records the token settles it: an
                     // earlier attempt, or an earlier call, published these rows.
                     let refreshed = inner.manifest.load_full();
@@ -18063,14 +18214,106 @@ pub(crate) trait CommitFence: Send {
 /// few percent at most; a one-document commit uploads well within it and pays nothing.
 const REREAD_POINTER_AFTER: time::Duration = time::Duration::from_secs(1);
 
-/// One attempt at publishing a commit. Its future is hundreds of KB, so
-/// the commit and compaction paths await it boxed
+/// How many commits after a lost race read the pointer again after their manifest update, however
+/// short their uploads (see [`CommitContention`]). Each pays one serial GET, so this only bounds
+/// how long a handle keeps paying it once contention stops. It is not fitted to a table or
+/// workload.
+const RECHECK_COMMITS_AFTER_LOSS: u32 = 8;
+
+/// Whether this handle lost a commit race recently. A lost race means another writer is
+/// committing to the table, and it usually goes on committing, so the attempts after it are
+/// likely to lose too. While this is set, every attempt reads the pointer again after its manifest
+/// update, so one that lost finds out before it writes its index, part and list objects, which on a wide
+/// table are several MB. A loss sets it for the next [`RECHECK_COMMITS_AFTER_LOSS`] commits, the
+/// retry included, and each commit that wins counts one off, so a table no longer contended
+/// stops paying the extra read.
+#[derive(Debug, Default)]
+pub(crate) struct CommitContention {
+    /// Commits still to read the pointer again after their manifest update.
+    commits_left: AtomicU32,
+}
+
+impl CommitContention {
+    fn recent(&self) -> bool {
+        self.commits_left.load(Ordering::Relaxed) > 0
+    }
+
+    fn note<T>(&self, outcome: &Result<T, SupertableCommitError>) {
+        match outcome {
+            Ok(_) => {
+                let _ = self
+                    .commits_left
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            }
+            Err(SupertableCommitError::WriteContentionExhausted) => self
+                .commits_left
+                .store(RECHECK_COMMITS_AFTER_LOSS, Ordering::Relaxed),
+            Err(_) => {}
+        }
+    }
+}
+
+/// One commit attempt on `current_manifest`. It reads the pointer again after its manifest update
+/// when `contention` says this handle lost a race recently, and records in `contention` whether it won.
+///
+/// Its future is hundreds of KB, so the commit and compaction paths await it boxed
 /// (`Box::pin(try_commit_attempt(..))`):
 /// held inline, it makes each enclosing future that size too, and a debug
 /// build copies those onto the stack at every poll frame up the chain,
 /// past a 2 MiB thread's stack on the compaction path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_commit_attempt(
+    storage: Arc<dyn StorageProvider>,
+    opts: Arc<SupertableOptions>,
+    current_manifest: Arc<ManifestSnapshot>,
+    new_entries: &[Arc<SuperfileEntry>],
+    entries_to_remove: &[Arc<SuperfileEntry>],
+    birth_versions: NewEntryBirthVersions,
+    sidecar_to_register: Option<Uuid>,
+    pending_storage_writes: &mut Vec<(String, Bytes)>,
+    pending_storage_replaces: &mut Vec<(String, Bytes)>,
+    term_contributions: &[TermContribution],
+    reserved_layers: Option<&mut [ReservedSegment]>,
+    rebuilt_parts: Option<&mut RebuiltParts>,
+    fence: Option<&mut dyn CommitFence>,
+    ticket: Option<(&PublishTicket, &ManifestSnapshot)>,
+    contention: &CommitContention,
+    // Out: set when the attempt lost at its list PUT; see `persist_commit_with_layer_async`.
+    lost_at_list: Option<&mut bool>,
+) -> Result<ManifestSnapshot, SupertableCommitError> {
+    let outcome = commit_attempt(
+        storage,
+        opts,
+        current_manifest,
+        new_entries,
+        entries_to_remove,
+        birth_versions,
+        sidecar_to_register,
+        pending_storage_writes,
+        pending_storage_replaces,
+        term_contributions,
+        reserved_layers,
+        rebuilt_parts,
+        fence,
+        ticket,
+        contention.recent(),
+        lost_at_list,
+    )
+    .await;
+    contention.note(&outcome);
+    outcome
+}
+
+/// Records a lost race under `at`, the pointer read that found it, when `e` is the contention
+/// error.
+fn note_lost(e: &SupertableCommitError, at: &'static str) {
+    if matches!(e, SupertableCommitError::WriteContentionExhausted) {
+        record("lost", at);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_attempt(
     storage: Arc<dyn StorageProvider>,
     opts: Arc<SupertableOptions>,
     current_manifest: Arc<ManifestSnapshot>,
@@ -18096,6 +18339,10 @@ pub(crate) async fn try_commit_attempt(
     // `current_manifest` was built from, before the caller's stamps: the stamps can name this
     // commit's own objects (a drain's new graph), which the check must not take as published.
     ticket: Option<(&PublishTicket, &ManifestSnapshot)>,
+    // Read the pointer again after the update, however short the uploads; see
+    // [`CommitContention`].
+    recheck_pointer: bool,
+    lost_at_list: Option<&mut bool>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
     // 3. Read the prior pointer's etag for the CAS, while step 1 runs:
     //    neither needs the other. Every storage-backed
@@ -18142,29 +18389,14 @@ pub(crate) async fn try_commit_attempt(
     };
     let ((written, upload_took), (prev_etag, prior_root)) = tokio::join!(upload, reads);
     written?;
-    // 3a. That read went out as the uploads started, so a commit that landed or a purge that ran
-    //     while they were in flight is still unseen. After a long upload, read the pointer again
-    //     before anything else is written: a lost race then writes no index, part or list
-    //     objects, and a purged table gets none under its prefix. A short upload, such as one
-    //     document's, skips the read, as does an attempt whose first read already lost. The swap
-    //     still fences on the etag read above. Awaited alone, like the update below, so no other
-    //     pending read can wake this thread during the update's bridge.
-    if prev_etag.is_ok() && upload_took >= REREAD_POINTER_AFTER {
-        get_current_manifest_etag(&storage, Arc::clone(&current_manifest))
-            .await
-            .inspect_err(|e| {
-                if matches!(e, SupertableCommitError::WriteContentionExhausted) {
-                    record("lost", "pointer_recheck");
-                }
-            })?;
-    }
-
+    // An attempt whose first read already lost skips the update and its part reads.
+    let prev_etag = prev_etag.inspect_err(|e| note_lost(e, "pointer_check"))?;
     // 2. The manifest update runs only once the reads are back. On a handle
     //    whose summaries are not loaded it reads them with a nested blocking
     //    bridge on this thread; a read still pending beside it could wake
     //    the thread during that bridge, which would take the wakeup, and
     //    this commit would wait for it forever.
-    let (mut new_manifest, parts_to_write) = async {
+    let updated = async {
         match birth_versions {
             NewEntryBirthVersions::StampCommit => {
                 current_manifest
@@ -18187,7 +18419,37 @@ pub(crate) async fn try_commit_attempt(
         added = new_entries.len(),
         removed = entries_to_remove.len(),
     ))
-    .await?;
+    .await;
+    // A purge during the uploads deletes the parts an update on a lazily loaded handle reads, so a
+    // failed update reports the pointer's state again (the first read was checked above): a
+    // purged table refuses as purged. Any failure rereads it: on a base a peer has moved, the
+    // retry is what the caller needs.
+    let (mut new_manifest, parts_to_write) = match updated {
+        Ok(updated) => updated,
+        Err(e) => {
+            get_current_manifest_etag(&storage, Arc::clone(&current_manifest))
+                .await
+                .inspect_err(|read| {
+                    note_lost(read, "pointer_recheck");
+                    debug!(update_error = ?e, "the pointer reread replaces the update's error");
+                })?;
+            return Err(e.into());
+        }
+    };
+
+    // 3a. The pointer read went out as the uploads started, so a commit that landed or a purge
+    //     that ran during the uploads or this update is still unseen. After a long upload, or on
+    //     a handle that lost a race recently, read the pointer again here, before the first
+    //     storage write after the uploads (the slow-state blob in 2b, the term index in 3b): a
+    //     lost race then writes no index, part or list objects, and a purged table gets none
+    //     under its prefix. Otherwise a short upload, such as one document's, skips the read. The
+    //     swap still fences on the etag read beside the uploads. Awaited alone, after the
+    //     update's bridge, so no other pending read can wake this thread during it.
+    if recheck_pointer || upload_took >= REREAD_POINTER_AFTER {
+        get_current_manifest_etag(&storage, Arc::clone(&current_manifest))
+            .await
+            .inspect_err(|e| note_lost(e, "pointer_recheck"))?;
+    }
 
     // 2a. Name any already-written sidecar in this same successor; a later
     //     manifest would leave its tombstones unreadable in between.
@@ -18248,11 +18510,6 @@ pub(crate) async fn try_commit_attempt(
     // 2c. Rollups an earlier list left inline past the cap move into objects
     //     of their own, written in step 4 with the parts, before the list.
     let stored_rollups = new_manifest.store_inline_rollups()?;
-    let prev_etag = prev_etag.inspect_err(|e| {
-        if matches!(e, SupertableCommitError::WriteContentionExhausted) {
-            record("lost", "pointer_check");
-        }
-    })?;
 
     // 3b. The term index: this commit's superfiles publish their postings
     //     in the SAME CAS as their entries — a delta layer appended to
@@ -18264,11 +18521,11 @@ pub(crate) async fn try_commit_attempt(
     //     a reserved layer: then the retry appends the layer it already
     //     built and writes only a new root.
     //
-    //     Its writes run after the pointer read above. That read goes out
-    //     beside step 1, so after a long upload the pointer is read again
-    //     (3a): a table purged or a commit lost while it uploaded is
-    //     refused before any of them. After a short upload it is refused
-    //     only at the pointer PUT. A prior root that cannot
+    //     Its writes run after the pointer reads above. After a long upload,
+    //     or on a handle that lost a race recently, the pointer is read again
+    //     after the update (3a): a table purged or a commit lost before then
+    //     is refused before any of them. Otherwise it is refused only at the
+    //     pointer PUT. A prior root that cannot
     //     be loaded is not fatal to the commit — membership is the commit's
     //     job, routing is derived. A root that is gone or corrupt restarts
     //     the index from this commit's superfiles alone, marked incomplete;
@@ -18439,6 +18696,7 @@ pub(crate) async fn try_commit_attempt(
                         None => Ok(()),
                     }
                 },
+                lost_at_list,
             )
             .await
     };
@@ -18529,9 +18787,8 @@ pub(in crate::supertable) async fn refresh_inner_state_async(
 ///   crash orphan), or is mid-commit. Lists are conditional-create and
 ///   never overwritten, so re-deriving the same id can never publish;
 ///   walk the occupied run (bounded per retry) and return the first free
-///   id, so a retry escapes a whole run in chunks instead of one id per
-///   retry, which would exhaust `max_commit_retries` on a run longer than
-///   the budget. The occupants are left untouched — an orphan stays
+///   id, so a retry escapes a whole run in chunks instead of spending an
+///   attempt per occupied id. The occupants are left untouched: an orphan stays
 ///   unreferenced and ages into the GC sweep, while a live mid-commit
 ///   writer keeps its candidate: its pointer CAS and ours are fenced on
 ///   the same prior etag, so exactly one wins and the loser retries as
@@ -19109,7 +19366,12 @@ mod tests {
         superfile::{
             BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource,
             builder::{FtsConfig, VectorConfig},
-            fts::reader::{Bm25SearchOptions, BoolMode},
+            fts::{
+                analysis::Analyzer,
+                json_path::{escaped_term, exists_term, string_term},
+                reader::{Bm25SearchOptions, BoolMode},
+            },
+            reader::VectorSearchOptions,
             vector::{
                 cell_posting,
                 distance::Metric,
@@ -19153,12 +19415,21 @@ mod tests {
             decimal128_ids, default_supertable_options, distinct_unit_vectors,
             fault_storage::{FaultKind, FaultOp, FaultStorage},
         },
-        utils::nulls::test_support::distinct_buffer_bytes,
+        utils::{nulls::test_support::distinct_buffer_bytes, terms::KEY_SEPARATOR},
     };
 
     /// The name of the column a tightening schema document adds in
     /// [`a_schema_commit_that_tightens_a_column_is_refused_once_the_table_holds_rows`].
     const REQUIRED_COLUMN: &str = "required";
+    /// Commits each of two writers takes turns at in the interleaving tests.
+    const WRITER_TURNS: usize = 6;
+    /// Parts the writer in
+    /// [`a_writer_that_loses_races_after_its_own_commits_reads_only_the_new_parts`] commits, more
+    /// than a commit keeps decoded, and the races it then loses, each to one new part.
+    const OWN_PARTS: usize = 8;
+    const LOST_RACES: usize = 3;
+    /// Part reads counted per part the table holds, far more than any refresh needs.
+    const COUNTED_READS_PER_PART: usize = 64;
 
     #[test]
     fn a_schema_commit_that_tightens_a_column_is_refused_once_the_table_holds_rows() {
@@ -20077,7 +20348,7 @@ mod tests {
         )
     }
 
-    fn fp_entry(id: u128) -> Arc<SuperfileEntry> {
+    pub(super) fn fp_entry(id: u128) -> Arc<SuperfileEntry> {
         Arc::new(SuperfileEntry {
             constant_columns: None,
             physical_schema: None,
@@ -21264,7 +21535,7 @@ mod tests {
                     "emb",
                     &q,
                     2 * rows,
-                    crate::superfile::reader::VectorSearchOptions::new().with_nprobe(32),
+                    VectorSearchOptions::new().with_nprobe(32),
                     None,
                 )
                 .expect("vector search");
@@ -21347,6 +21618,268 @@ mod tests {
                 .is_none(),
             "settled slow-CAS state contains no pending drain"
         );
+    }
+
+    /// The rows the hidden index holds, over every cell it lists.
+    async fn hidden_rows(hidden: &Supertable) -> u64 {
+        hidden
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_superfiles_loaded()
+            .await
+            .expect("hidden superfiles")
+            .iter()
+            .map(|entry| entry.n_docs)
+            .sum()
+    }
+
+    /// A table of `commits` commits of [`COMMIT_AS_DRAIN_TEST_ROWS`] rows each,
+    /// drained one superfile per batch.
+    fn drain_test_table(directory: &TempDir, commits: usize) -> Supertable {
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let options = options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+            .with_storage(storage)
+            .with_writer_pool(writer_pool_with(2))
+            .with_drain_batch_superfiles(1);
+        let table = Supertable::create(options).expect("create");
+        for _ in 0..commits {
+            append_drain_test_commit(&table);
+        }
+        table
+    }
+
+    fn append_drain_test_commit(table: &Supertable) {
+        let mut writer = table.writer().expect("writer");
+        writer
+            .append(&build_axis_vector_batch(
+                COMMIT_AS_DRAIN_TEST_ROWS,
+                COMMIT_AS_DRAIN_TEST_DIM,
+            ))
+            .expect("append");
+        writer.commit().expect("commit");
+    }
+
+    /// Records the drain on `hidden` as reading a superfile the user table
+    /// does not list, in place of its first source, and returns the drain.
+    async fn record_a_gone_source(hidden: &Supertable) -> DrainRemoteState {
+        let mut recorded = load_drain_remote_checkpoint(hidden.inner())
+            .await
+            .expect("load checkpoint")
+            .expect("a drain is recorded");
+        recorded.checkpoint.sources[0].superfile_id = Uuid::new_v4().to_string();
+        save_drain_remote_checkpoint(hidden.inner(), &mut recorded)
+            .await
+            .expect("record the gone source");
+        recorded
+    }
+
+    /// A recorded drain one of whose sources the user table no longer lists
+    /// (merged away by a build that did not keep a drain's sources out of
+    /// merges) starts a new drain over what the table lists, rather than
+    /// fail on every pass: a pass drains before it merges, so the failure
+    /// also kept the table from ever merging again. The new drain covers a
+    /// commit the recorded one did not, so it is a different epoch, and the
+    /// recorded epoch's spill is removed; every row lands once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recorded_drain_whose_source_left_the_table_starts_over() {
+        let directory = TempDir::new().expect("tempdir");
+        let table = drain_test_table(&directory, 2);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        inject_drain_test_failure(epoch_id.clone(), DrainTestFailurePhase::AfterBatch, 1);
+        let first = drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await;
+        assert!(first.is_err(), "first drain must stop at the failpoint");
+        record_a_gone_source(&hidden).await;
+        let abandoned_spill = drain_scratch_dir(&table.inner().options, &epoch_id);
+        assert!(
+            abandoned_spill.exists(),
+            "the recorded drain spilled before it stopped"
+        );
+
+        append_drain_test_commit(&table);
+        let (_, new_epoch) = current_drain_epoch(&table).await;
+        assert_ne!(new_epoch, epoch_id, "the new drain is another epoch");
+        drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await
+        .expect("a drain whose source left the table starts over and finishes");
+        assert!(
+            !abandoned_spill.exists(),
+            "the abandoned drain's spill is removed"
+        );
+        assert!(
+            load_drain_remote_checkpoint(hidden.inner())
+                .await
+                .expect("load settled slow state")
+                .is_none(),
+            "no drain is left recorded"
+        );
+        let drained = hidden.inner().manifest.load_full().get_drained_ranges();
+        let listed = table
+            .inner()
+            .manifest
+            .load_full()
+            .get_all_superfiles_loaded()
+            .await
+            .expect("user superfiles");
+        assert!(
+            listed
+                .iter()
+                .all(|entry| drained.contains(entry.birth_version)),
+            "every superfile the table lists is drained"
+        );
+        assert_eq!(
+            hidden_rows(&hidden).await,
+            3 * COMMIT_AS_DRAIN_TEST_ROWS as u64,
+            "every row lands in the hidden cells exactly once"
+        );
+    }
+
+    /// A recorded drain that had uploaded a shard before it stopped, and
+    /// whose source then left the table: the new drain lands every row once,
+    /// not the abandoned shard's rows as well, and once it settles the
+    /// abandoned shard is no longer pinned, so gc collects it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_drain_with_an_uploaded_shard_is_not_counted_and_is_collected() {
+        let directory = TempDir::new().expect("tempdir");
+        let table = drain_test_table(&directory, 2);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        inject_drain_test_failure(epoch_id, DrainTestFailurePhase::AfterShard, 1);
+        let first = drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await;
+        assert!(first.is_err(), "first drain must stop after one shard");
+        let recorded = record_a_gone_source(&hidden).await;
+        assert!(
+            !recorded.checkpoint.completed_shards.is_empty(),
+            "the abandoned drain uploaded a shard"
+        );
+        let abandoned_shard = recorded.entries[0].uri.storage_path();
+
+        drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await
+        .expect("the new drain finishes");
+        assert_eq!(
+            hidden_rows(&hidden).await,
+            2 * COMMIT_AS_DRAIN_TEST_ROWS as u64,
+            "every row lands once, and none from the abandoned shard"
+        );
+        hidden
+            .gc_async(Duration::ZERO)
+            .await
+            .expect("gc after the new drain");
+        assert!(
+            hidden
+                .options()
+                .storage
+                .as_ref()
+                .expect("hidden storage")
+                .head(&abandoned_shard)
+                .await
+                .is_err(),
+            "the abandoned shard is no longer pinned, and gc collects it"
+        );
+    }
+
+    /// A recorded drain whose only undrained source left the table, with
+    /// nothing else to drain: the pass clears the recorded drain instead of
+    /// finding it again on every pass, which would keep its sources out of
+    /// merges and its uploads pinned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_drain_with_nothing_left_to_drain_is_cleared() {
+        let directory = TempDir::new().expect("tempdir");
+        let table = drain_test_table(&directory, 1);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        inject_drain_test_failure(epoch_id, DrainTestFailurePhase::AfterBatch, 1);
+        let first = drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await;
+        assert!(first.is_err(), "first drain must stop at the failpoint");
+        let mut stale = load_drain_remote_checkpoint(hidden.inner())
+            .await
+            .expect("load checkpoint")
+            .expect("a drain is recorded");
+        // Drain the table in full, then record the stopped drain again over a
+        // superfile the table does not list, at a version not drained.
+        drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await
+        .expect("the stopped drain resumes and finishes");
+        stale.checkpoint.sources[0].superfile_id = Uuid::new_v4().to_string();
+        stale.checkpoint.sources[0].birth_version = u64::MAX / 2;
+        save_drain_remote_checkpoint(hidden.inner(), &mut stale)
+            .await
+            .expect("record the gone source");
+        assert!(
+            !pending_drain_sources(hidden.inner())
+                .await
+                .expect("pending sources")
+                .is_empty()
+        );
+
+        drain_user_superfiles_to_hidden_cells(
+            Arc::clone(table.inner()),
+            Arc::clone(hidden.inner()),
+        )
+        .await
+        .expect("a pass with nothing to drain");
+        assert!(
+            load_drain_remote_checkpoint(hidden.inner())
+                .await
+                .expect("load settled slow state")
+                .is_none(),
+            "the abandoned drain is cleared"
+        );
+        assert!(
+            pending_drain_sources(hidden.inner())
+                .await
+                .expect("pending sources")
+                .is_empty(),
+            "no source is held out of merges"
+        );
+        assert_eq!(hidden_rows(&hidden).await, COMMIT_AS_DRAIN_TEST_ROWS as u64);
+    }
+
+    #[test]
+    fn recorded_drain_sources_names_every_source_the_table_no_longer_lists_as_recorded() {
+        let listed = vec![drain_source(1, 1, 10), drain_source(2, 2, 10)];
+        let as_recorded = |entry: &Arc<SuperfileEntry>| drain_checkpoint_source(entry);
+        let both = vec![as_recorded(&listed[0]), as_recorded(&listed[1])];
+        let found = recorded_drain_sources(&listed, &both).expect("both listed");
+        assert_eq!(
+            found
+                .iter()
+                .map(|entry| entry.superfile_id)
+                .collect::<Vec<_>>(),
+            vec![listed[0].superfile_id, listed[1].superfile_id],
+            "in the recorded order"
+        );
+
+        let mut moved = as_recorded(&listed[1]);
+        moved.birth_version += 1;
+        let gone_source = as_recorded(&drain_source(3, 3, 10));
+        let gone = recorded_drain_sources(
+            &listed,
+            &[as_recorded(&listed[0]), moved.clone(), gone_source.clone()],
+        )
+        .expect_err("two are not listed as recorded");
+        assert_eq!(gone, vec![moved.superfile_id, gone_source.superfile_id]);
     }
 
     /// A source with `rows` rows committed at `birth_version`.
@@ -23079,8 +23612,6 @@ mod tests {
     /// the epoch differently.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn drain_resumes_with_recorded_batches_after_batch_size_change() {
-        use crate::superfile::reader::VectorSearchOptions;
-
         const COMMITS: usize = 3;
         let directory = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
@@ -23335,6 +23866,224 @@ mod tests {
         );
     }
 
+    /// How a drain stops after it uploads its last shard, before its commit lands.
+    #[derive(Clone, Copy, Debug)]
+    enum StopAfterLastShard {
+        /// The commit's pointer write fails.
+        CommitFails,
+        /// The process stops right after the last shard's checkpoint.
+        Crash,
+        /// As `Crash`, and the next drain runs on a node without the drain's local scratch.
+        CrashOnNewNode,
+    }
+
+    /// A drain stops after uploading its last shard. The next drain resumes from the checkpoint,
+    /// which names every shard: it builds the graph, publishes every row once, and a query finds
+    /// them.
+    async fn resume_after_last_shard(stop: StopAfterLastShard) {
+        const SHARDS: usize = 2;
+        const AXIS: usize = 3;
+        // Cosine distance of a row along the query's axis, with room for the codec's error.
+        const EXACT_MATCH: f32 = 0.05;
+        const NPROBE: usize = 32;
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let table = Supertable::create(
+            options_title_emb_sq16(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(Arc::<FaultStorage>::clone(&faults) as Arc<dyn StorageProvider>)
+                .with_writer_pool(writer_pool_with(SHARDS))
+                .with_drain_batch_superfiles(1),
+        )
+        .expect("create");
+        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        build_index_in_drain_for_test(epoch_id.clone(), config::VectorSearchMode::HnswIvf);
+        match stop {
+            StopAfterLastShard::CommitFails => {
+                // Armed once every shard is uploaded, just before the graph and the commit.
+                let armed = Arc::clone(&faults);
+                probe_drain_before_commit(
+                    epoch_id.clone(),
+                    Box::new(move || {
+                        armed.fail_with(FaultKind::Transient, FaultOp::PutIfMatch, POINTER_PATH, 1);
+                    }),
+                );
+            }
+            StopAfterLastShard::Crash | StopAfterLastShard::CrashOnNewNode => {
+                inject_drain_test_failure(
+                    epoch_id.clone(),
+                    DrainTestFailurePhase::AfterShard,
+                    SHARDS,
+                );
+            }
+        }
+
+        let stopped = drain_once(&table).await;
+
+        assert!(
+            stopped.is_err(),
+            "{stop:?}: the drain stops before its commit"
+        );
+        if matches!(stop, StopAfterLastShard::CommitFails) {
+            assert_eq!(
+                faults.fired(),
+                1,
+                "the drain's commit fails once: {stopped:?}"
+            );
+        }
+        let checkpoint = load_drain_remote_checkpoint(hidden.inner())
+            .await
+            .expect("load the drain checkpoint")
+            .expect("a pending drain");
+        assert_eq!(
+            checkpoint.checkpoint.completed_shards.len(),
+            SHARDS,
+            "{stop:?}: every shard is uploaded before the drain stops"
+        );
+        if matches!(stop, StopAfterLastShard::CrashOnNewNode) {
+            fs::remove_dir_all(drain_scratch_dir(&table.inner().options, &epoch_id))
+                .expect("drop local scratch");
+        }
+        let (_, epoch_id) = current_drain_epoch(&table).await;
+        build_index_in_drain_for_test(epoch_id, config::VectorSearchMode::HnswIvf);
+        drain_once(&table)
+            .await
+            .unwrap_or_else(|error| panic!("{stop:?}: the next drain resumes and lands: {error}"));
+
+        assert!(
+            hidden
+                .inner()
+                .manifest
+                .load_full()
+                .resident_vector_index_blob()
+                .is_some(),
+            "{stop:?}: the drain publishes its graph"
+        );
+        assert_eq!(
+            hidden_index_rows(&hidden).await,
+            GRAPH_DRAIN_TEST_ROWS as u64,
+            "{stop:?}: the drain publishes every row once"
+        );
+        // Rows cycle over the axes, so a query along one axis finds exactly that axis's rows.
+        let per_axis = GRAPH_DRAIN_TEST_ROWS / COMMIT_AS_DRAIN_TEST_DIM;
+        let mut query = vec![0.0f32; COMMIT_AS_DRAIN_TEST_DIM];
+        query[AXIS] = 1.0;
+        let hits = table
+            .reader()
+            .expect("reader")
+            .vector_hits(
+                "emb",
+                &query,
+                per_axis,
+                VectorSearchOptions::new().with_nprobe(NPROBE),
+                None,
+            )
+            .expect("vector search");
+        let scores: Vec<f32> = hits.iter().map(|hit| hit.score).collect();
+        assert_eq!(
+            scores.iter().filter(|&&score| score < EXACT_MATCH).count(),
+            per_axis,
+            "{stop:?}: a query along one axis finds that axis's rows: {scores:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_whose_commit_fails_after_its_last_shard_lands_on_the_next_run() {
+        resume_after_last_shard(StopAfterLastShard::CommitFails).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_stopped_after_its_last_shard_lands_on_the_next_run() {
+        resume_after_last_shard(StopAfterLastShard::Crash).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_stopped_after_its_last_shard_lands_on_a_new_node() {
+        resume_after_last_shard(StopAfterLastShard::CrashOnNewNode).await;
+    }
+
+    /// A drain stops after uploading one of its three superfiles. Before the next run, one of the
+    /// two not yet uploaded loses the rows it kept on local disk, while the local checkpoint stays
+    /// and still counts them. The next run stops with that superfile named instead of committing
+    /// without its rows, though the other one still has its rows to build from.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_drain_whose_superfile_lost_its_local_rows_stops_instead_of_dropping_them() {
+        const SUPERFILES: usize = 3;
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let table = Supertable::create(
+            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(storage)
+                .with_writer_pool(writer_pool_with(SUPERFILES))
+                .with_drain_batch_superfiles(1),
+        )
+        .expect("create");
+        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        inject_drain_test_failure(epoch_id.clone(), DrainTestFailurePhase::AfterShard, 1);
+        assert!(
+            drain_once(&table).await.is_err(),
+            "the drain stops after its first superfile"
+        );
+        let uploaded: HashSet<u32> = load_drain_remote_checkpoint(hidden.inner())
+            .await
+            .expect("load the drain checkpoint")
+            .expect("a pending drain")
+            .checkpoint
+            .completed_shards
+            .iter()
+            .map(|done| done.shard_id)
+            .collect();
+        assert_eq!(uploaded.len(), 1, "one superfile is uploaded");
+
+        let scratch = drain_scratch_dir(&table.inner().options, &epoch_id);
+        let mut local = load_drain_local_checkpoint(&scratch, &epoch_id)
+            .expect("load the local checkpoint")
+            .expect("a local checkpoint");
+        let superfile_of = |cell: u32| packed_cell_shard(cell, SUPERFILES) as u32;
+        let mut pending: Vec<u32> = local
+            .added_per_cell
+            .keys()
+            .map(|&cell| superfile_of(cell))
+            .filter(|superfile| !uploaded.contains(superfile))
+            .collect();
+        pending.sort_unstable();
+        pending.dedup();
+        assert_eq!(
+            pending.len(),
+            SUPERFILES - 1,
+            "both superfiles not yet uploaded have rows: {pending:?}"
+        );
+        let lost = pending[0];
+        let lost_cells: Vec<u32> = local
+            .added_per_cell
+            .keys()
+            .copied()
+            .filter(|&cell| superfile_of(cell) == lost)
+            .collect();
+        for cell in &lost_cells {
+            local.spills.remove(cell);
+            local.built_cells.remove(cell);
+            for kind in ["rows", "quants", "ivf", "ids"] {
+                let _ = fs::remove_file(scratch.join(format!("cell-{cell}.{kind}")));
+            }
+        }
+        save_drain_local_checkpoint(&scratch, &local).expect("save the local checkpoint");
+
+        let resumed = drain_once(&table).await;
+
+        let error = resumed.expect_err("a superfile whose rows are gone stops the drain");
+        assert!(
+            error.to_string().contains(&format!(
+                "drain shard {lost} has cell counts but no cell build sources"
+            )),
+            "the drain names the superfile that lost its rows: {error}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn drain_preserves_uploaded_shard_across_node_replacement() {
         let directory = TempDir::new().expect("tempdir");
@@ -23474,8 +24223,6 @@ mod tests {
     /// ingested doc must survive into the hidden cell index.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn splice_drain_concatenates_same_cell_across_batches() {
-        use crate::superfile::reader::VectorSearchOptions;
-
         let directory = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
@@ -23676,12 +24423,29 @@ mod tests {
 
     /// Storage that runs a hook, once armed, before the next PUT under the vector-state prefix:
     /// in a vector-state stamp, that is after the stamp took its ticket and before it builds the
-    /// router again. A hook armed in `after_put` runs once the PUT of its object has stored it,
-    /// matched by its key's end: the hidden table writes under a prefix of its own.
+    /// router again. A hook armed in `after_put` runs once a PUT whose key holds its text has
+    /// stored the object, and is given the key: the hidden table writes under a prefix of its own.
     struct StatePutHook {
         inner: Arc<dyn StorageProvider>,
         hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        after_put: Mutex<Option<(String, Box<dyn FnOnce() + Send>)>>,
+        after_put: Mutex<Option<(String, Box<dyn FnOnce(&str) + Send>)>>,
+    }
+
+    /// Delete `uri` in a sweep batch on `fence`, on a runtime of its own: run from a hook's thread,
+    /// as a sweep on another task would.
+    fn sweep_apart(fence: &ReclaimFence, storage: &dyn StorageProvider, uri: &str) {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let mut sweeping = fence.sweep().await;
+                sweeping.deleting(Arc::new(HashSet::from([uri.to_owned()])));
+                storage
+                    .delete(uri)
+                    .await
+                    .expect("the sweep deletes its object");
+            });
     }
 
     /// Run `hook` on its own thread, as a sweep on another task would, and wait for it.
@@ -23739,9 +24503,10 @@ mod tests {
                 .after_put
                 .lock()
                 .expect("after-put slot")
-                .take_if(|(object, _)| uri.ends_with(object.as_str()));
+                .take_if(|(object, _)| uri.contains(object.as_str()));
             if let Some((_, hook)) = after {
-                run_apart(hook).await;
+                let uri = uri.to_owned();
+                run_apart(Box::new(move || hook(&uri))).await;
             }
             Ok(stored)
         }
@@ -23925,20 +24690,7 @@ mod tests {
                 Arc::clone(&storage),
                 victim.clone(),
             );
-            move || {
-                Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("runtime")
-                    .block_on(async move {
-                        let mut sweeping = fence.sweep().await;
-                        sweeping.deleting(Arc::new(HashSet::from([victim.clone()])));
-                        sweep_storage
-                            .delete(&victim)
-                            .await
-                            .expect("sweep the router object");
-                    });
-            }
+            move || sweep_apart(&fence, sweep_storage.as_ref(), &victim)
         };
         let after_put = Arc::clone(&hooked);
         let sweep_again = sweep.clone();
@@ -23946,7 +24698,7 @@ mod tests {
             sweep();
             if again {
                 *after_put.after_put.lock().expect("after-put slot") =
-                    Some((victim, Box::new(sweep_again)));
+                    Some((victim, Box::new(move |_| sweep_again())));
             }
         }));
 
@@ -23976,6 +24728,67 @@ mod tests {
                 panic!("{object} the published router names is gone: {error}")
             });
         }
+    }
+
+    /// A sweep on the hidden table deletes the graph a drain has just stored, before the drain's
+    /// commit names it. The drain took its ticket before it built the graph, so the publish finds
+    /// the graph gone and is given up. Taking the ticket in the commit, after the sweep, the drain
+    /// published a manifest naming the deleted graph, and queries lost the index.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_graph_swept_before_its_commit_is_not_published() {
+        let directory = TempDir::new().expect("tempdir");
+        let hooked = Arc::new(StatePutHook {
+            inner: Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider")),
+            hook: Mutex::new(None),
+            after_put: Mutex::new(None),
+        });
+        let table = Supertable::create(
+            options_title_emb_sq16(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(Arc::clone(&hooked) as Arc<dyn StorageProvider>)
+                .with_drain_batch_superfiles(1),
+        )
+        .expect("create");
+        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        let (hidden, epoch_id) = current_drain_epoch(&table).await;
+        build_index_in_drain_for_test(epoch_id.clone(), config::VectorSearchMode::HnswIvf);
+        let storage = hidden.inner().options.storage.clone().expect("storage");
+        let swept = Arc::new(StdMutex::new(None));
+        let sweep = {
+            let (fence, sweep_storage, swept) = (
+                Arc::clone(&hidden.inner().reclaim_fence),
+                Arc::clone(&storage),
+                Arc::clone(&swept),
+            );
+            move |key: &str| {
+                // The key under the hidden table's prefix, as the hidden table names it.
+                let start = key
+                    .find(SLOW_VECTOR_STATE_STORAGE_PREFIX)
+                    .expect("a vector-state key");
+                let graph = key[start..].to_owned();
+                sweep_apart(&fence, sweep_storage.as_ref(), &graph);
+                *swept.lock().expect("swept graph") = Some(graph);
+            }
+        };
+        // Armed just before the build: the graph is the first vector-state object stored after.
+        let armed = Arc::clone(&hooked);
+        probe_drain_before_commit(
+            epoch_id,
+            Box::new(move || {
+                *armed.after_put.lock().expect("after-put slot") =
+                    Some((SLOW_VECTOR_STATE_STORAGE_PREFIX.to_owned(), Box::new(sweep)));
+            }),
+        );
+
+        let drained = drain_once(&table).await;
+
+        assert!(
+            swept.lock().expect("swept graph").is_some(),
+            "the sweep ran on the drain's graph"
+        );
+        assert!(
+            matches!(drained, Err(BuildError::WriteContention)),
+            "every attempt of the drain's commit is given up: {drained:?}"
+        );
     }
 
     /// A drain stamps its new graph onto the base its attempt builds on. A sweep that deleted
@@ -24027,6 +24840,8 @@ mod tests {
                 None,
                 None,
                 Some((&ticket, &committed)),
+                &st.inner().commit_contention,
+                None,
             )
             .await;
 
@@ -24622,7 +25437,7 @@ mod tests {
 
     /// A pointer swap that keeps failing with nobody publishing still ends
     /// the commit after `max_commit_retries` attempts: only a race lost to
-    /// a writer that published goes uncounted.
+    /// a writer that published, or to a list already at the id, goes uncounted.
     #[test]
     fn a_pointer_that_never_moves_still_exhausts_the_retries() {
         let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
@@ -24653,6 +25468,248 @@ mod tests {
             faults.fired(),
             STUCK_POINTER_RETRIES as usize,
             "one pointer swap per counted attempt"
+        );
+    }
+
+    /// Retry budget for [`a_race_lost_to_a_list_still_publishing_is_not_a_stall`]: the two
+    /// list losses it stages would spend it if counted.
+    const RACING_LIST_RETRIES: u32 = 2;
+
+    /// Longest a held peer, or the test, waits on the other: for the peer to start, to reach
+    /// its pointer swap, or to be released there. Each comes at once.
+    const PEER_AT_SWAP_BOUND: Duration = Duration::from_secs(60);
+
+    /// A peer handle on `local` committing `LOST_RESPONSE_ROWS` rows on its own thread, held
+    /// at its pointer swap until `release` fires. It says when it is held on the returned
+    /// receiver. With `go`, it starts only once that fires.
+    fn peer_held_at_its_swap(
+        local: &Arc<dyn StorageProvider>,
+        go: Option<mpsc::Receiver<()>>,
+        release: mpsc::Receiver<()>,
+    ) -> (mpsc::Receiver<()>, thread::JoinHandle<Result<(), String>>) {
+        let faults = FaultStorage::wrap(Arc::clone(local));
+        let (at_swap, held) = mpsc::channel();
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            at_swap.send(()).expect("the test waits for the swap");
+            release
+                .recv_timeout(PEER_AT_SWAP_BOUND)
+                .expect("the test releases the swap");
+        });
+        let storage: Arc<dyn StorageProvider> = faults;
+        let peer = Supertable::open(options_id_title_serial().with_storage(storage)).expect("open");
+        let committing = thread::spawn(move || {
+            if let Some(go) = go {
+                go.recv_timeout(PEER_AT_SWAP_BOUND)
+                    .expect("the test starts the peer");
+            }
+            let mut w = peer.writer().expect("writer");
+            w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                .expect("append buffers");
+            w.commit().map(drop).map_err(|e| format!("{e:?}"))
+        });
+        (held, committing)
+    }
+
+    /// Writers racing for one id lose at the list PUT to a writer still publishing: its list
+    /// holds the id, its pointer swap has not landed. Such a loss is no stall, so two in a
+    /// row leave a budget of two unspent and the commit publishes past both lists.
+    #[test]
+    fn a_race_lost_to_a_list_still_publishing_is_not_a_stall() {
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st = Supertable::create(
+            options_id_title_serial()
+                .with_storage(storage)
+                .with_max_commit_retries(RACING_LIST_RETRIES),
+        )
+        .expect("create");
+        let next = st.inner().manifest.load().get_manifest_id() + 1;
+
+        // The first peer's list takes `next`, and it waits at its swap.
+        let (release_first, first_release) = mpsc::channel();
+        let (first_held, first) = peer_held_at_its_swap(&local, None, first_release);
+        first_held
+            .recv_timeout(PEER_AT_SWAP_BOUND)
+            .expect("the first peer reaches its swap");
+        // Losing there, this commit steps to `next + 1`. Before it writes that list, a second
+        // peer, which lost at `next` too, writes its own there and waits at its swap.
+        let (start_second, second_go) = mpsc::channel();
+        let (release_second, second_release) = mpsc::channel();
+        let (second_held, second) = peer_held_at_its_swap(&local, Some(second_go), second_release);
+        faults.before(FaultOp::PutAtomic, &manifest_uri(next + 1), move || {
+            start_second
+                .send(())
+                .expect("the second peer waits to start");
+            second_held
+                .recv_timeout(PEER_AT_SWAP_BOUND)
+                .expect("the second peer reaches its swap");
+        });
+
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        let committed = w.commit();
+        let published = st.inner().manifest.load().get_manifest_id();
+        release_first.send(()).expect("the first peer is held");
+        release_second.send(()).expect("the second peer is held");
+        // Before joining: a commit that never reached `next + 1` never started the second peer.
+        committed.expect("two list losses to writers still publishing spend no retries");
+        assert_eq!(
+            published,
+            next + 2,
+            "the commit lost the lists at `next` and `next + 1`, and published past them"
+        );
+        let first = first.join().expect("first peer");
+        let second = second.join().expect("second peer");
+        first.expect("the first peer commits once released");
+        second.expect("the second peer commits once released");
+        let reopened =
+            Supertable::open(options_id_title_serial().with_storage(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    /// A list PUT that keeps losing while no list holds its id, as a store whose conditional
+    /// create is broken answers, is a stall: the commit ends after `max_commit_retries`.
+    #[test]
+    fn a_list_put_that_loses_to_no_list_still_exhausts_the_retries() {
+        let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st = Supertable::create(options().with_storage(storage)).expect("create");
+        let next = st.inner().manifest.load().get_manifest_id() + 1;
+
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutAtomic,
+            &manifest_uri(next),
+            usize::MAX,
+        );
+        let err = w
+            .commit()
+            .expect_err("a list PUT that never lands fails the commit");
+        assert!(
+            format!("{err:?}").contains("WriteContention"),
+            "a lost race: {err:?}"
+        );
+        assert_eq!(
+            faults.fired(),
+            STUCK_POINTER_RETRIES as usize,
+            "one list PUT per counted attempt"
+        );
+    }
+
+    /// Of every this many ids on the stuck store, peers land their lists on all but the last.
+    const STUCK_STORE_ID_CYCLE: u64 = 3;
+
+    /// Bytes a peer's list holds on the stuck store: only that a list is at the id is read.
+    const PEER_LIST_BYTES: &[u8] = b"a peer's list";
+
+    /// On a store that refuses every pointer swap, peers keep landing their lists at the ids
+    /// this commit tries, two in every three here, as several writers do on such a store. Those
+    /// losses go uncounted only up to `max_commit_retries` between publishes, so the commit
+    /// still ends after twice that many attempts, not after one per list a peer lands.
+    #[test]
+    fn writers_landing_lists_on_a_stuck_store_still_exhaust_the_retries() {
+        let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st = Supertable::create(options().with_storage(storage)).expect("create");
+        let next = st.inner().manifest.load().get_manifest_id() + 1;
+
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            usize::MAX,
+        );
+        // A peer's list lands at the id just before this commit's list PUT there.
+        let landed = Arc::new(AtomicUsize::new(0));
+        for i in 0..u64::from(MAX_COMMIT_ATTEMPTS) {
+            if i % STUCK_STORE_ID_CYCLE == STUCK_STORE_ID_CYCLE - 1 {
+                continue;
+            }
+            let uri = manifest_uri(next + i);
+            let path = directory.path().join(&uri);
+            let landing = Arc::clone(&landed);
+            faults.before(FaultOp::PutAtomic, &uri, move || {
+                fs::write(&path, PEER_LIST_BYTES).expect("a peer's list lands");
+                landing.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        let err = w
+            .commit()
+            .expect_err("a stuck store fails the commit however many lists peers land");
+        assert!(
+            format!("{err:?}").contains("WriteContention"),
+            "a lost race: {err:?}"
+        );
+        let budget = STUCK_POINTER_RETRIES as usize;
+        assert_eq!(
+            landed.load(Ordering::SeqCst) + faults.fired(),
+            2 * budget,
+            "{budget} list losses go uncounted, then every loss counts"
+        );
+        assert_eq!(
+            landed.load(Ordering::SeqCst),
+            budget + 1,
+            "the last uncounted list loss is the {budget}th; the one after it counts"
+        );
+    }
+
+    /// A list PUT that loses while no list holds its id still counts after an earlier attempt
+    /// lost to a list that did: whether a loss went uncounted is decided by that attempt's own
+    /// id, not by any id this commit stepped past.
+    #[test]
+    fn a_list_put_that_loses_to_no_list_counts_after_one_lost_to_a_list() {
+        let options = || options_id_title_serial().with_max_commit_retries(STUCK_POINTER_RETRIES);
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st = Supertable::create(options().with_storage(storage)).expect("create");
+        let next = st.inner().manifest.load().get_manifest_id() + 1;
+
+        let path = directory.path().join(manifest_uri(next));
+        faults.before(FaultOp::PutAtomic, &manifest_uri(next), move || {
+            fs::write(&path, PEER_LIST_BYTES).expect("a peer's list lands");
+        });
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutAtomic,
+            &manifest_uri(next + 1),
+            usize::MAX,
+        );
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        let err = w
+            .commit()
+            .expect_err("a list PUT that never lands fails the commit");
+        assert!(
+            format!("{err:?}").contains("WriteContention"),
+            "a lost race: {err:?}"
+        );
+        assert_eq!(
+            faults.fired(),
+            STUCK_POINTER_RETRIES as usize,
+            "one list PUT per counted attempt at `next + 1`"
         );
     }
 
@@ -26295,6 +27352,274 @@ mod tests {
                 < LAZY_MAINTENANCE_TITLES.len(),
             "the same pass merges from a fully loaded handle"
         );
+    }
+
+    /// The superfile ids of `st`'s flat view, in its order.
+    fn flat_ids(st: &Supertable) -> Vec<Uuid> {
+        st.inner()
+            .manifest
+            .load()
+            .get_all_superfiles()
+            .iter()
+            .map(|entry| entry.superfile_id)
+            .collect()
+    }
+
+    /// Brings `st` up to the table's latest manifest.
+    fn refreshed(st: &Supertable) {
+        let runtime = st.inner().query_runtime();
+        bridge_on_runtime(st.inner().refresh(), &runtime).expect("refresh");
+    }
+
+    /// Count every read of a manifest part through `faults` into `reads`, up to `limit` of them.
+    fn count_part_reads(faults: &Arc<FaultStorage>, reads: &Arc<AtomicUsize>, limit: usize) {
+        for _ in 0..limit {
+            for op in [FaultOp::Get, FaultOp::GetRange] {
+                let reads = Arc::clone(reads);
+                faults.before(op, "manifest-parts/", move || {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        }
+    }
+
+    /// Before each of this handle's next `races` pointer writes, `rival` commits one part, so the
+    /// write loses its race to a manifest naming a part this handle has not read.
+    fn lose_races_to(faults: &Arc<FaultStorage>, rival: Arc<Supertable>, races: usize) {
+        if races == 0 {
+            return;
+        }
+        let next = Arc::clone(faults);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            let committer = Arc::clone(&rival);
+            thread::spawn(move || {
+                committer
+                    .append(&build_simple_batch(0, 4))
+                    .expect("the rival's append")
+            })
+            .join()
+            .expect("rival thread");
+            lose_races_to(&next, rival, races - 1);
+        });
+    }
+
+    #[test]
+    fn a_writer_that_loses_races_after_its_own_commits_reads_only_the_new_parts() {
+        // The writer commits every part itself, and a commit keeps only the newest few decoded.
+        // It then loses three races in a row, each to a commit that adds one part. Its flat view
+        // still lists every part it let go, so each race reads only the part the rival wrote;
+        // reading the let-go parts again costs a contended writer a GET per part.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let options = |storage: Arc<dyn StorageProvider>| {
+            options_id_title_serial()
+                .with_storage(storage)
+                .with_part_size_threshold_bytes(1)
+        };
+        let st = Supertable::create(options(Arc::<FaultStorage>::clone(&faults))).expect("create");
+        for _ in 0..OWN_PARTS {
+            st.append(&build_simple_batch(0, 4)).expect("append");
+        }
+        let held = st.inner().manifest.load_full();
+        assert!(
+            held.get_num_parts_loaded() < held.get_num_parts(),
+            "the writer's commits let its older parts go"
+        );
+        let rival = Arc::new(Supertable::open(options(Arc::clone(&local))).expect("rival"));
+        let reads = Arc::new(AtomicUsize::new(0));
+        count_part_reads(&faults, &reads, COUNTED_READS_PER_PART * OWN_PARTS);
+        lose_races_to(&faults, rival, LOST_RACES);
+
+        st.append(&build_simple_batch(0, 4))
+            .expect("the contended append lands");
+
+        let read = reads.load(Ordering::SeqCst);
+        assert!(
+            read <= LOST_RACES,
+            "only the {LOST_RACES} parts the rival wrote are read, not the parts the writer let go: read {read}"
+        );
+        // The refreshed handle lists every file in its flat view, so a file it does not list is
+        // not looked for in the parts it took from there.
+        let runtime = st.inner().query_runtime();
+        let unlisted = bridge_on_runtime(
+            st.inner()
+                .manifest
+                .load_full()
+                .lookup_superfile_entry(SuperfileUri(Uuid::new_v4())),
+            &runtime,
+        )
+        .expect("lookup");
+        assert!(unlisted.is_none(), "an unlisted file is not found");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            read,
+            "looking up an unlisted file reads no part"
+        );
+        let reopened = Supertable::open(options(local)).expect("reopen");
+        assert_eq!(
+            reopened
+                .inner()
+                .manifest
+                .load()
+                .get_all_list_entries()
+                .len(),
+            OWN_PARTS + LOST_RACES + 1,
+            "every commit landed in its own part"
+        );
+    }
+
+    /// The deferred reclaim refreshes to the committed manifest before it
+    /// deletes, and another writer may have published since. That refresh
+    /// takes the parts this handle has seen from its flat view, as a lost
+    /// commit race does: here they are gone from storage, so reading any of
+    /// them fails the reclaim.
+    #[test]
+    fn a_reclaim_after_another_writer_publishes_loads_only_its_parts() {
+        let directory = TempDir::new().expect("tempdir");
+        let writer = Supertable::create(part_per_commit_options(&directory)).expect("create");
+        for title in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
+            writer.append(&row(title)).expect("append");
+        }
+        let seen = writer.inner().manifest.load_full();
+        assert!(
+            seen.get_num_parts_loaded() < seen.get_num_parts(),
+            "a commit lets the older parts go"
+        );
+        let superseded = writer.inner().take_superseded();
+        assert!(!superseded.is_empty(), "the commits dropped objects");
+        let other = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        other
+            .append(&row("golf"))
+            .expect("the other writer commits");
+        for entry in seen.get_all_list_entries() {
+            fs::remove_file(directory.path().join(&entry.uri)).expect("drop a part");
+        }
+
+        let runtime = writer.inner().query_runtime();
+        bridge_on_runtime(reclaim(writer.inner(), superseded), &runtime)
+            .expect("the refresh reads only the part the other writer wrote");
+        assert_eq!(
+            flat_ids(&writer),
+            flat_ids(&other),
+            "both list the same files"
+        );
+        assert_eq!(flat_ids(&writer).len(), 7, "every row is listed");
+    }
+
+    #[test]
+    fn two_writers_taking_turns_list_what_a_fresh_open_lists() {
+        // Each commit finds the other writer moved the table, so every one
+        // refreshes first; whatever each takes from its own flat view, both
+        // end with the files, order and rows a fresh open reads.
+        let directory = TempDir::new().expect("tempdir");
+        let first = Supertable::create(part_per_commit_options(&directory)).expect("create");
+        let second = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        for turn in 0..WRITER_TURNS {
+            first
+                .append(&row(&format!("first{turn} shared")))
+                .expect("append");
+            second
+                .append(&row(&format!("second{turn} shared")))
+                .expect("append");
+        }
+        refreshed(&first);
+        refreshed(&second);
+        let fresh = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        let expected = flat_ids(&fresh);
+        assert_eq!(expected.len(), 2 * WRITER_TURNS, "every commit is listed");
+        assert_eq!(flat_ids(&first), expected, "first writer's files");
+        assert_eq!(flat_ids(&second), expected, "second writer's files");
+        let rows = hit_titles(&fresh, "shared", 4 * WRITER_TURNS);
+        assert_eq!(rows.len(), 2 * WRITER_TURNS, "every row is found");
+        assert_eq!(hit_titles(&first, "shared", 4 * WRITER_TURNS), rows);
+        assert_eq!(hit_titles(&second, "shared", 4 * WRITER_TURNS), rows);
+    }
+
+    /// One writer deletes, updates and merges right after the other moved the
+    /// table, so each of those refreshes first and takes the parts it has
+    /// seen from its flat view; both end with the files and rows a fresh open
+    /// reads.
+    #[test]
+    fn deletes_updates_and_merges_between_two_writers_leave_what_a_fresh_open_reads() {
+        let directory = TempDir::new().expect("tempdir");
+        let first = Supertable::create(part_per_commit_options(&directory)).expect("create");
+        let second = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        for turn in 0..WRITER_TURNS {
+            first
+                .append(&row(&format!("first{turn} shared")))
+                .expect("append");
+            second
+                .append(&row(&format!("second{turn} shared")))
+                .expect("append");
+        }
+        let deleted = first
+            .delete(col("title").eq(lit("first0 shared")))
+            .expect("delete");
+        assert_eq!((deleted.matched(), deleted.n_tombstoned()), (1, 1));
+        second.append(&row("late shared")).expect("append");
+        let updated = first
+            .update(
+                col("title").eq(lit("second1 shared")),
+                &row("updated shared"),
+            )
+            .expect("update");
+        assert_eq!((updated.matched(), updated.n_tombstoned()), (1, 1));
+        second.append(&row("later shared")).expect("append");
+        let files_before = flat_ids(&second).len();
+        first
+            .compact(&CompactionSettings {
+                target_superfile_size_mb: 1,
+                min_fill_percent: 1,
+                ..CompactionSettings::default()
+            })
+            .expect("compact");
+
+        refreshed(&first);
+        refreshed(&second);
+        let fresh = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        let expected = flat_ids(&fresh);
+        assert!(expected.len() < files_before, "the merge landed");
+        assert_eq!(flat_ids(&first), expected, "first writer's files");
+        assert_eq!(flat_ids(&second), expected, "second writer's files");
+        let rows = hit_titles(&fresh, "shared", 4 * WRITER_TURNS);
+        assert_eq!(
+            rows.len(),
+            2 * WRITER_TURNS + 1,
+            "two more appended, one deleted, one replaced"
+        );
+        assert!(rows.contains("updated shared") && !rows.contains("first0 shared"));
+        assert_eq!(hit_titles(&first, "shared", 4 * WRITER_TURNS), rows);
+        assert_eq!(hit_titles(&second, "shared", 4 * WRITER_TURNS), rows);
+    }
+
+    #[test]
+    fn a_lazily_opened_writer_refreshes_and_finds_rows_in_parts_it_never_loaded() {
+        // A refresh on a handle that loads parts on demand reads no part; a
+        // search and a delete after it still reach every row.
+        let directory = TempDir::new().expect("tempdir");
+        let (lazy, _) = lazily_reopened(&directory, &["alpha shared", "bravo shared"]);
+        let other = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        other.append(&row("charlie shared")).expect("append");
+        lazy.append(&row("delta shared"))
+            .expect("commit after a lost race");
+        assert_eq!(
+            hit_titles(&lazy, "shared", 8).len(),
+            4,
+            "every row is found after the refresh"
+        );
+        let deleted = lazy
+            .delete(col("title").eq(lit("charlie shared")))
+            .expect("delete");
+        assert_eq!(
+            (deleted.matched(), deleted.n_tombstoned()),
+            (1, 1),
+            "a row in a part the handle never loaded is deleted"
+        );
+        drop((lazy, other));
+        let fresh = Supertable::open(part_per_commit_options(&directory)).expect("open");
+        assert_eq!(hit_titles(&fresh, "shared", 8).len(), 3, "one row deleted");
     }
 
     #[test]
@@ -29058,17 +30383,24 @@ supertable:
     #[test]
     fn a_builder_gathered_contribution_is_the_reader_derived_one() {
         for positions in [false, true] {
-            gathered_matches_derived(positions);
+            gathered_matches_derived(positions, false);
         }
+        // A `json_path` column lists only some of its terms, the same ones
+        // either way.
+        gathered_matches_derived(false, true);
     }
 
     /// One run of the comparison, with the column's positions on or off:
     /// positions change which single-posting terms inline and give short
-    /// terms the positional form.
-    fn gathered_matches_derived(positions: bool) {
+    /// terms the positional form. With `json` the column is indexed by
+    /// `json_path` and each title is a JSON document holding the words.
+    fn gathered_matches_derived(positions: bool, json: bool) {
         const DOCS: usize = 300;
         const HEAD_DEPTH: usize = 64;
         let mut fts = FtsConfig::new("title");
+        if json {
+            fts = fts.analyzer(Analyzer::JsonPath);
+        }
         fts.positions = positions;
         let options =
             SupertableOptions::new(schema_id_title(), vec![fts], vec![]).expect("valid options");
@@ -29084,7 +30416,14 @@ supertable:
                 if i == 17 {
                     words.push("gamma");
                 }
-                words.join(" ")
+                let text = words.join(" ");
+                match json {
+                    true => format!(
+                        r#"{{"w":"{text}","n":{i},"tags":["t{}","esc\\n{i}"]}}"#,
+                        i % 3
+                    ),
+                    false => text,
+                }
             })
             .collect();
         let ids = Decimal128Array::from_iter_values((1..=DOCS as i128).collect::<Vec<_>>())
@@ -29141,6 +30480,63 @@ supertable:
             a == b,
             "positions {positions}: the gathered contribution is the derived one, byte for byte; first difference: {difference:?}"
         );
+        if json {
+            // Bare words, presence and escaped terms are listed; string values are not.
+            let terms: Vec<Vec<u8>> = term_index::contribution_keys(&gathered.path)
+                .expect("keys")
+                .into_iter()
+                .map(|key| {
+                    let at = key
+                        .iter()
+                        .position(|b| *b == KEY_SEPARATOR)
+                        .expect("separator");
+                    key[at + 1..].to_vec()
+                })
+                .collect();
+            assert!(
+                terms.iter().all(|t| listed_in_term_index(t)),
+                "only listed terms"
+            );
+            for term in [
+                b"alpha".to_vec(),
+                exists_term(".w").into_bytes(),
+                escaped_term(".tags[]").into_bytes(),
+            ] {
+                assert!(
+                    terms.contains(&term),
+                    "{:?} is listed",
+                    String::from_utf8_lossy(&term)
+                );
+            }
+            let value = string_term(".tags[]", "t1").into_bytes();
+            assert!(!terms.contains(&value), "a string value term is not listed");
+
+            // A word keeps a head of its best documents for BM25; a path
+            // term, never scored, is listed with its rows and bound but no
+            // head, its tail the bound.
+            let records = term_index::contribution_heads(&gathered.path).expect("records");
+            let record = |term: &[u8]| {
+                records
+                    .iter()
+                    .find(|(key, ..)| key.ends_with(term))
+                    .unwrap_or_else(|| panic!("{:?} is listed", String::from_utf8_lossy(term)))
+            };
+            let (_, df, _, _, head) = record(b"alpha");
+            assert!(*df > 0 && *head > 0, "a word has a head");
+            for term in [
+                exists_term(".w").into_bytes(),
+                escaped_term(".tags[]").into_bytes(),
+            ] {
+                let (_, df, bound, tail, head) = record(&term);
+                assert_eq!(
+                    (*df, *head),
+                    (DOCS as u64, 0),
+                    "{:?}: every row, no head",
+                    String::from_utf8_lossy(&term)
+                );
+                assert_eq!(tail.to_bits(), bound.to_bits(), "every document left out");
+            }
+        }
     }
 
     /// The contribution a merge gathers as it writes the merged superfile
@@ -31014,7 +32410,10 @@ mod lost_write_span_tests {
     use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
     use uuid::Uuid;
 
-    use super::{CommitFence, NewEntryBirthVersions, SupertableCommitError, try_commit_attempt};
+    use super::{
+        CommitContention, CommitFence, NewEntryBirthVersions, SupertableCommitError,
+        try_commit_attempt,
+    };
     use crate::{
         storage::{LocalFsStorageProvider, StorageProvider},
         supertable::{
@@ -31116,6 +32515,8 @@ mod lost_write_span_tests {
                 None,
                 fence,
                 None,
+                &CommitContention::default(),
+                None,
             )
             .instrument(attempt_span()),
         );
@@ -31184,7 +32585,7 @@ mod pointer_reread_tests {
         path::PathBuf,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicBool, Ordering},
         },
         thread,
     };
@@ -31192,15 +32593,19 @@ mod pointer_reread_tests {
     use bytes::Bytes;
     use object_store::MultipartUpload;
     use tempfile::TempDir;
-    use tokio::runtime::Builder;
+    use tokio::{runtime::Builder, sync::watch, time::timeout};
 
     use crate::{
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
         supertable::{
             Supertable,
-            manifest::commit::POINTER_PATH,
+            manifest::{
+                SuperfileEntry,
+                commit::{MANIFEST_PARTS_DIR, POINTER_PATH},
+            },
             writer::{
-                NewEntryBirthVersions, REREAD_POINTER_AFTER, SupertableCommitError, time,
+                CommitContention, NewEntryBirthVersions, RECHECK_COMMITS_AFTER_LOSS,
+                REREAD_POINTER_AFTER, SupertableCommitError, tests::fp_entry, time,
                 try_commit_attempt,
             },
         },
@@ -31212,17 +32617,25 @@ mod pointer_reread_tests {
     /// How long a slow upload or pointer read takes: past [`REREAD_POINTER_AFTER`].
     const PAST_REREAD: time::Duration = time::Duration::from_millis(1200);
     const _: () = assert!(PAST_REREAD.as_millis() > REREAD_POINTER_AFTER.as_millis());
+    /// How long the upload waits for the attempt's pointer read beside it before `during` runs.
+    const READ_WAIT: time::Duration = time::Duration::from_secs(30);
 
     /// Storage whose PUT of [`UPLOAD`] lands and then, when `slow`, takes past
-    /// [`REREAD_POINTER_AFTER`] and runs `during` before it answers: another process acting while
-    /// a long upload is in flight. Every write after that is recorded, and pointer reads counted.
+    /// [`REREAD_POINTER_AFTER`], and runs `during` once the pointer read beside it has gone out,
+    /// before it answers: another process acting while the upload is in flight. Or, set by
+    /// `during_update`, runs it on the first manifest-part read after the upload, which the
+    /// attempt's manifest update makes. Every write after the upload, other than the action's
+    /// own, is recorded, and pointer reads counted.
     struct SlowUpload {
         inner: LocalFsStorageProvider,
         slow: bool,
-        during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// The action, and the pointer reads made when it was set.
+        during: Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>,
+        /// The action to run on the first manifest-part read after the upload.
+        on_part_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         uploaded: AtomicBool,
         writes_after: Mutex<Vec<String>>,
-        pointer_reads: AtomicUsize,
+        pointer_reads: watch::Sender<usize>,
         /// When set, the next pointer read takes past [`REREAD_POINTER_AFTER`].
         slow_pointer: AtomicBool,
     }
@@ -31239,11 +32652,37 @@ mod pointer_reread_tests {
                 inner: LocalFsStorageProvider::new(dir.path()).expect("provider"),
                 slow,
                 during: Mutex::new(None),
+                on_part_read: Mutex::new(None),
                 uploaded: AtomicBool::new(false),
                 writes_after: Mutex::new(Vec::new()),
-                pointer_reads: AtomicUsize::new(0),
+                pointer_reads: watch::Sender::new(0),
                 slow_pointer: AtomicBool::new(false),
             })
+        }
+
+        /// Runs `action` during the next upload of [`UPLOAD`].
+        fn during_upload(&self, action: impl FnOnce() + Send + 'static) {
+            let reads = *self.pointer_reads.borrow();
+            *self.during.lock().expect("during") = Some((reads, Box::new(action)));
+        }
+
+        /// Runs `action` on the first manifest-part read after the upload of [`UPLOAD`].
+        fn during_update(&self, action: impl FnOnce() + Send + 'static) {
+            *self.on_part_read.lock().expect("on part read") = Some(Box::new(action));
+        }
+
+        /// Runs the `during_update` action if `uri` is the first manifest part read after the
+        /// upload, recording none of its writes.
+        fn read_part(&self, uri: &str) {
+            if !uri.starts_with(MANIFEST_PARTS_DIR) || !self.uploaded.load(Ordering::SeqCst) {
+                return;
+            }
+            let action = self.on_part_read.lock().expect("on part read").take();
+            if let Some(action) = action {
+                self.uploaded.store(false, Ordering::SeqCst);
+                action();
+                self.uploaded.store(true, Ordering::SeqCst);
+            }
         }
 
         fn note(&self, uri: &str) {
@@ -31262,15 +32701,19 @@ mod pointer_reread_tests {
             self.inner.head(uri).await
         }
         async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
-            if uri == POINTER_PATH {
-                self.pointer_reads.fetch_add(1, Ordering::SeqCst);
-                if self.slow_pointer.swap(false, Ordering::SeqCst) {
-                    tokio::time::sleep(PAST_REREAD).await;
-                }
+            if uri == POINTER_PATH && self.slow_pointer.swap(false, Ordering::SeqCst) {
+                tokio::time::sleep(PAST_REREAD).await;
             }
-            self.inner.get(uri).await
+            self.read_part(uri);
+            let read = self.inner.get(uri).await;
+            // Counted once answered, so `during` runs after the read it waits for.
+            if uri == POINTER_PATH {
+                self.pointer_reads.send_modify(|reads| *reads += 1);
+            }
+            read
         }
         async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
+            self.read_part(uri);
             self.inner.get_range(uri, range).await
         }
         async fn put_atomic(
@@ -31289,9 +32732,16 @@ mod pointer_reread_tests {
             self.inner.put_overwrite(uri, bytes).await?;
             if self.slow {
                 tokio::time::sleep(PAST_REREAD).await;
-                if let Some(during) = self.during.lock().expect("during").take() {
-                    during();
-                }
+            }
+            let during = self.during.lock().expect("during").take();
+            if let Some((reads, during)) = during {
+                let mut pointer_reads = self.pointer_reads.subscribe();
+                // The guard `wait_for` returns is dropped here: the peer's own reads update it.
+                let read = timeout(READ_WAIT, pointer_reads.wait_for(|now| *now > reads))
+                    .await
+                    .is_ok_and(|seen| seen.is_ok());
+                assert!(read, "the pointer is read beside the upload");
+                during();
             }
             self.uploaded.store(true, Ordering::SeqCst);
             Ok(())
@@ -31323,6 +32773,18 @@ mod pointer_reread_tests {
         table
     }
 
+    /// The table over `storage`, opened so its parts load on demand: an update that adds a
+    /// superfile reads the latest part.
+    fn lazily_opened(storage: &Arc<SlowUpload>) -> Supertable {
+        let storage: Arc<dyn StorageProvider> = Arc::<SlowUpload>::clone(storage);
+        Supertable::open(
+            default_supertable_options()
+                .with_storage(storage)
+                .with_eager_load_threshold(0),
+        )
+        .expect("open")
+    }
+
     fn commit_titles(table: &Supertable, titles: &[&str]) {
         let mut writer = table.writer().expect("writer");
         writer.append(&build_title_batch(titles)).expect("append");
@@ -31330,7 +32792,19 @@ mod pointer_reread_tests {
     }
 
     /// One attempt on the table's current manifest that uploads [`UPLOAD`].
-    fn attempt(table: &Supertable) -> Result<(), SupertableCommitError> {
+    fn attempt(
+        table: &Supertable,
+        contention: &CommitContention,
+    ) -> Result<(), SupertableCommitError> {
+        attempt_adding(table, &[], contention)
+    }
+
+    /// [`attempt`], listing `new_entries`.
+    fn attempt_adding(
+        table: &Supertable,
+        new_entries: &[Arc<SuperfileEntry>],
+        contention: &CommitContention,
+    ) -> Result<(), SupertableCommitError> {
         let storage = table.inner().options.storage.clone().expect("storage");
         let opts = Arc::clone(&table.inner().options);
         let base = table.inner().manifest.load_full();
@@ -31342,7 +32816,7 @@ mod pointer_reread_tests {
             storage,
             opts,
             base,
-            &[],
+            new_entries,
             &[],
             NewEntryBirthVersions::StampCommit,
             None,
@@ -31352,6 +32826,8 @@ mod pointer_reread_tests {
             None,
             None,
             None,
+            None,
+            contention,
             None,
         ))
         .map(drop)
@@ -31380,9 +32856,34 @@ mod pointer_reread_tests {
         let dir = TempDir::new().expect("tempdir");
         let storage = SlowUpload::new(&dir, true);
         let st = table(&storage);
+        refused_as_purged(&dir, &storage, || {
+            attempt(&st, &CommitContention::default())
+        });
+    }
+
+    /// The same after a short upload on a handle that loads parts lazily: its update reads a part
+    /// the purge deleted, and the attempt still refuses as purged.
+    #[test]
+    fn a_purge_during_an_upload_refuses_a_lazily_loaded_handle_as_purged() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, false);
+        drop(table(&storage));
+        let lazy = lazily_opened(&storage);
+        refused_as_purged(&dir, &storage, || {
+            attempt_adding(&lazy, &[fp_entry(1)], &CommitContention::default())
+        });
+    }
+
+    /// Purges the table during `attempt`'s upload: the attempt refuses as purged and writes
+    /// nothing under the prefix.
+    fn refused_as_purged(
+        dir: &TempDir,
+        storage: &SlowUpload,
+        attempt: impl FnOnce() -> Result<(), SupertableCommitError>,
+    ) {
         let root = dir.path().to_path_buf();
         let purge_root = root.clone();
-        *storage.during.lock().expect("during") = Some(Box::new(move || {
+        storage.during_upload(move || {
             for entry in fs::read_dir(&purge_root).expect("read dir") {
                 let path = entry.expect("entry").path();
                 match path.is_dir() {
@@ -31390,9 +32891,9 @@ mod pointer_reread_tests {
                     false => fs::remove_file(&path).expect("purge file"),
                 }
             }
-        }));
+        });
 
-        let err = attempt(&st).expect_err("a purged table refuses the commit");
+        let err = attempt().expect_err("a purged table refuses the commit");
         assert!(
             matches!(err, SupertableCommitError::PointerVanished),
             "{err:?}"
@@ -31413,28 +32914,36 @@ mod pointer_reread_tests {
     /// it writes an index root, part, list or pointer.
     #[test]
     fn a_commit_during_a_long_upload_is_lost_before_anything_else_is_written() {
+        lost_during_upload(true, &CommitContention::default());
+    }
+
+    /// A handle that lost a race recently reads the pointer again after its manifest update,
+    /// however short the upload: a peer that commits during the update, after the upload, is
+    /// seen before the attempt writes an index root, part, list or pointer.
+    #[test]
+    fn a_commit_during_the_update_after_a_lost_race_is_lost_before_anything_else_is_written() {
         let dir = TempDir::new().expect("tempdir");
-        let storage = SlowUpload::new(&dir, true);
-        let st = table(&storage);
-        let peer_storage: Arc<dyn StorageProvider> = Arc::<SlowUpload>::clone(&storage);
-        let peer = Arc::new(
-            Supertable::open(default_supertable_options().with_storage(peer_storage))
-                .expect("open"),
-        );
+        let storage = SlowUpload::new(&dir, false);
+        drop(table(&storage));
+        let lazy = lazily_opened(&storage);
+        let peer = Arc::new(lazily_opened(&storage));
         let committed = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&committed);
-        *storage.during.lock().expect("during") = Some(Box::new(move || {
+        storage.during_update(move || {
             // The sync API runs its own runtime, so the peer commits on a thread of its own.
             thread::spawn(move || commit_titles(&peer, &["peer"]))
                 .join()
                 .expect("peer commit");
             done.store(true, Ordering::SeqCst);
-        }));
+        });
+        let contention = CommitContention::default();
+        contention.note::<()>(&Err(SupertableCommitError::WriteContentionExhausted));
 
-        let err = attempt(&st).expect_err("the attempt loses to the peer");
+        let err = attempt_adding(&lazy, &[fp_entry(1)], &contention)
+            .expect_err("the attempt loses to the peer");
         assert!(
             committed.load(Ordering::SeqCst),
-            "the peer committed mid-upload"
+            "the peer committed during the update"
         );
         assert!(
             matches!(err, SupertableCommitError::WriteContentionExhausted),
@@ -31447,15 +32956,110 @@ mod pointer_reread_tests {
         );
     }
 
+    /// A peer commits while an attempt's upload, long when `slow`, is in flight: the attempt
+    /// loses after the upload, before it writes an index root, part, list or pointer.
+    fn lost_during_upload(slow: bool, contention: &CommitContention) {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, slow);
+        let st = table(&storage);
+        let peer_storage: Arc<dyn StorageProvider> = Arc::<SlowUpload>::clone(&storage);
+        let peer = Arc::new(
+            Supertable::open(default_supertable_options().with_storage(peer_storage))
+                .expect("open"),
+        );
+        let committed = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&committed);
+        storage.during_upload(move || {
+            // The sync API runs its own runtime, so the peer commits on a thread of its own.
+            thread::spawn(move || commit_titles(&peer, &["peer"]))
+                .join()
+                .expect("peer commit");
+            done.store(true, Ordering::SeqCst);
+        });
+
+        let err = attempt(&st, contention).expect_err("the attempt loses to the peer");
+        assert!(
+            committed.load(Ordering::SeqCst),
+            "the peer committed mid-upload"
+        );
+        assert!(contention.recent(), "the lost attempt marks the handle");
+        assert!(
+            matches!(err, SupertableCommitError::WriteContentionExhausted),
+            "{err:?}"
+        );
+        assert_eq!(
+            *storage.writes_after.lock().expect("writes"),
+            Vec::<String>::new(),
+            "nothing written after the peer's commit"
+        );
+    }
+
+    /// A lost race makes the next [`RECHECK_COMMITS_AFTER_LOSS`] commits read the pointer again,
+    /// each win counting one off; other errors change nothing.
+    #[test]
+    fn a_lost_race_rechecks_until_that_many_commits_have_won() {
+        let contention = CommitContention::default();
+        assert!(!contention.recent(), "a handle that never lost");
+        contention.note::<()>(&Err(SupertableCommitError::WriteContentionExhausted));
+        for _ in 0..RECHECK_COMMITS_AFTER_LOSS {
+            assert!(contention.recent());
+            contention.note::<()>(&Err(SupertableCommitError::PointerVanished));
+            contention.note(&Ok(()));
+        }
+        assert!(!contention.recent(), "every commit after the loss has won");
+        contention.note(&Ok(()));
+        assert!(!contention.recent());
+    }
+
+    /// An attempt whose first pointer read already lost returns before its manifest update, so a
+    /// lazily opened handle reads no part for it.
+    #[test]
+    fn an_attempt_on_a_stale_base_skips_the_update() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, false);
+        let st = table(&storage);
+        let lazy = lazily_opened(&storage);
+        commit_titles(&st, &["peer"]);
+        let part_read = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&part_read);
+        storage.during_update(move || seen.store(true, Ordering::SeqCst));
+
+        let err = attempt_adding(&lazy, &[fp_entry(1)], &CommitContention::default())
+            .expect_err("the base is stale");
+        assert!(
+            matches!(err, SupertableCommitError::WriteContentionExhausted),
+            "{err:?}"
+        );
+        assert!(
+            !part_read.load(Ordering::SeqCst),
+            "the update read a manifest part after the first read lost"
+        );
+    }
+
+    /// A winning attempt on a handle that lost a race counts one commit off the mark.
+    #[test]
+    fn a_winning_attempt_counts_one_off_a_lost_race() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = SlowUpload::new(&dir, false);
+        let st = table(&storage);
+        let contention = CommitContention::default();
+        contention.note::<()>(&Err(SupertableCommitError::WriteContentionExhausted));
+        attempt(&st, &contention).expect("the attempt publishes");
+        assert_eq!(
+            contention.commits_left.load(Ordering::Relaxed),
+            RECHECK_COMMITS_AFTER_LOSS - 1
+        );
+    }
+
     /// A short upload, one document's, reads the pointer once.
     #[test]
     fn a_short_upload_reads_the_pointer_once() {
         let dir = TempDir::new().expect("tempdir");
         let storage = SlowUpload::new(&dir, false);
         let st = table(&storage);
-        let before = storage.pointer_reads.load(Ordering::SeqCst);
-        attempt(&st).expect("the attempt publishes");
-        assert_eq!(storage.pointer_reads.load(Ordering::SeqCst) - before, 1);
+        let before = *storage.pointer_reads.borrow();
+        attempt(&st, &CommitContention::default()).expect("the attempt publishes");
+        assert_eq!(*storage.pointer_reads.borrow() - before, 1);
     }
 
     /// A slow pointer read beside a short upload reads the pointer once: the
@@ -31465,9 +33069,9 @@ mod pointer_reread_tests {
         let dir = TempDir::new().expect("tempdir");
         let storage = SlowUpload::new(&dir, false);
         let st = table(&storage);
-        let before = storage.pointer_reads.load(Ordering::SeqCst);
+        let before = *storage.pointer_reads.borrow();
         storage.slow_pointer.store(true, Ordering::SeqCst);
-        attempt(&st).expect("the attempt publishes");
-        assert_eq!(storage.pointer_reads.load(Ordering::SeqCst) - before, 1);
+        attempt(&st, &CommitContention::default()).expect("the attempt publishes");
+        assert_eq!(*storage.pointer_reads.borrow() - before, 1);
     }
 }

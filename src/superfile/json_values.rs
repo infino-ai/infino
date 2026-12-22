@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Infino Authors
+
+//! What each JSON function reads from one value of a document.
+//!
+//! `json_get_int`, `json_get_float`, `json_get_bool` and `json_get_str` each
+//! read a value as one type, and read null where the value is not of it.
+//! This module is the one place those conversions are written: the engine's
+//! own `json_get_int` and `json_get_float` read through it, and so does the
+//! superfile writer that stores each path's values typed, so a stored value
+//! is the function's value by construction. `json_get_bool` and
+//! `json_get_str` are the DataFusion JSON extension's; [`read_bool`] and
+//! [`read_str`] mirror them, and a differential test holds them to it.
+//!
+//! | value | int | float | bool | str |
+//! | --- | --- | --- | --- | --- |
+//! | integer literal | itself, if it fits in `i64` | itself | null | null |
+//! | other number | null | itself | null | null |
+//! | string | parsed as `i64` | parsed as `f64` | `"true"`, `"false"` | itself |
+//! | `true`, `false` | null | null | itself | null |
+//! | null, object, array | null | null | null | null |
+
+use jiter::{Jiter, NumberAny, NumberInt, Peek};
+
+use crate::superfile::fts::json_path::JsonNode;
+
+/// Reads the value at the JSON parser's position, given what it peeked.
+pub(crate) type ReadValue<N> = fn(&mut Jiter<'_>, Peek) -> Option<N>;
+
+/// An `i64`: an integer that fits, or a string that parses as one.
+pub(crate) fn read_int(jiter: &mut Jiter<'_>, peek: Peek) -> Option<i64> {
+    match peek {
+        Peek::String => int_of_str(jiter.known_str().ok()?),
+        // Every other peek, `Minus` included, starts a number.
+        Peek::Null
+        | Peek::True
+        | Peek::False
+        | Peek::Infinity
+        | Peek::NaN
+        | Peek::Array
+        | Peek::Object => None,
+        _ => match jiter.known_int(peek).ok()? {
+            NumberInt::Int(value) => Some(value),
+            // The parser hands back a big integer for some values that fit.
+            NumberInt::BigInt(value) => i64::try_from(value).ok(),
+        },
+    }
+}
+
+/// An `f64`: any number, or a string that parses as one.
+pub(crate) fn read_float(jiter: &mut Jiter<'_>, peek: Peek) -> Option<f64> {
+    match peek {
+        Peek::String => float_of_str(jiter.known_str().ok()?),
+        // Every other peek, `Minus` included, starts a number.
+        Peek::Null
+        | Peek::True
+        | Peek::False
+        | Peek::Infinity
+        | Peek::NaN
+        | Peek::Array
+        | Peek::Object => None,
+        _ => match jiter.known_number(peek).ok()? {
+            NumberAny::Float(value) => Some(value),
+            NumberAny::Int(value) => Some(value.into()),
+        },
+    }
+}
+
+/// A boolean: `true` or `false`, or a string that is one of them.
+#[cfg(test)]
+pub(crate) fn read_bool(jiter: &mut Jiter<'_>, peek: Peek) -> Option<bool> {
+    match peek {
+        Peek::True | Peek::False => jiter.known_bool(peek).ok(),
+        Peek::String => bool_of_str(jiter.known_str().ok()?),
+        _ => None,
+    }
+}
+
+/// A string, unescaped.
+#[cfg(test)]
+pub(crate) fn read_str(jiter: &mut Jiter<'_>, peek: Peek) -> Option<String> {
+    match peek {
+        Peek::String => jiter.known_str().ok().map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// A string as `json_get_int` reads it.
+fn int_of_str(value: &str) -> Option<i64> {
+    value.parse().ok()
+}
+
+/// A string as `json_get_float` reads it.
+fn float_of_str(value: &str) -> Option<f64> {
+    value.parse().ok()
+}
+
+/// A string as `json_get_bool` reads it.
+fn bool_of_str(value: &str) -> Option<bool> {
+    value.parse().ok()
+}
+
+/// What the four functions read from one value.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Values<S> {
+    pub(crate) int: Option<i64>,
+    pub(crate) float: Option<f64>,
+    pub(crate) bool: Option<bool>,
+    pub(crate) str: Option<S>,
+}
+
+/// What the four functions read from the number written as `raw`.
+fn number_values<S>(raw: &[u8]) -> Values<S> {
+    fn read<N>(raw: &[u8], read: ReadValue<N>) -> Option<N> {
+        let mut jiter = Jiter::new(raw);
+        let peek = jiter.peek().ok()?;
+        read(&mut jiter, peek)
+    }
+    Values {
+        int: read(raw, read_int),
+        float: read(raw, read_float),
+        bool: None,
+        str: None,
+    }
+}
+
+/// What the four functions read from `node`, as the document walk reports
+/// it.
+pub(crate) fn node_values<'a>(node: &JsonNode<'a>) -> Values<&'a str> {
+    match *node {
+        JsonNode::Number(raw) => number_values(raw),
+        JsonNode::String { value, .. } => Values {
+            int: int_of_str(value),
+            float: float_of_str(value),
+            bool: bool_of_str(value),
+            str: Some(value),
+        },
+        JsonNode::Bool(value) => Values {
+            bool: Some(value),
+            ..Values::default()
+        },
+        JsonNode::Null | JsonNode::Object | JsonNode::Array => Values::default(),
+    }
+}
+
+/// What the four functions read from the value at the JSON parser's
+/// position.
+pub(crate) fn read_values(jiter: &mut Jiter<'_>, peek: Peek) -> Option<Values<String>> {
+    Some(match peek {
+        Peek::String => {
+            let value = jiter.known_str().ok()?;
+            Values {
+                int: int_of_str(value),
+                float: float_of_str(value),
+                bool: bool_of_str(value),
+                str: Some(value.to_owned()),
+            }
+        }
+        Peek::True | Peek::False => Values {
+            bool: Some(jiter.known_bool(peek).ok()?),
+            ..Values::default()
+        },
+        Peek::Null | Peek::Infinity | Peek::NaN | Peek::Array | Peek::Object => Values::default(),
+        _ => number_values(jiter.known_number_bytes(peek).ok()?),
+    })
+}
+
+/// One step of a path: an object key or an array position.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Step<'a> {
+    Key(&'a str),
+    Index(usize),
+    /// A null or negative step, which no document has.
+    Nowhere,
+}
+
+impl From<i64> for Step<'_> {
+    fn from(index: i64) -> Self {
+        usize::try_from(index).map_or(Step::Nowhere, Step::Index)
+    }
+}
+
+impl From<u64> for Step<'_> {
+    fn from(index: u64) -> Self {
+        usize::try_from(index).map_or(Step::Nowhere, Step::Index)
+    }
+}
+
+/// The value at `steps` in `json`, as `read` reads it, or `None` where the
+/// path is missing or `json` is not JSON. Of two equal keys in one object,
+/// the first is read, as the JSON functions read it.
+pub(crate) fn find<N>(json: &str, steps: &[Step<'_>], read: ReadValue<N>) -> Option<N> {
+    let mut jiter = Jiter::new(json.as_bytes());
+    let mut peek = jiter.peek().ok()?;
+    for step in steps {
+        match (step, peek) {
+            (Step::Key(key), Peek::Object) => {
+                let mut next = jiter.known_object().ok()??;
+                while next != *key {
+                    jiter.next_skip().ok()?;
+                    next = jiter.next_key().ok()??;
+                }
+                peek = jiter.peek().ok()?;
+            }
+            (Step::Index(index), Peek::Array) => {
+                let mut item = jiter.known_array().ok()??;
+                for _ in 0..*index {
+                    jiter.known_skip(item).ok()?;
+                    item = jiter.array_step().ok()??;
+                }
+                peek = item;
+            }
+            _ => return None,
+        }
+    }
+    read(&mut jiter, peek)
+}

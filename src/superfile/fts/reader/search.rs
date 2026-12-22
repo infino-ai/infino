@@ -156,7 +156,7 @@ impl FetchedTermMemo {
         self.map.get(term).cloned()
     }
 
-    fn contains(&self, term: &str) -> bool {
+    pub(crate) fn contains(&self, term: &str) -> bool {
         self.map.contains_key(term)
     }
 
@@ -2290,7 +2290,16 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
     ) -> Result<Vec<TermCursor>, FtsError> {
         Ok(self
-            .build_term_cursors_opt(column_id, terms, idf, purpose, qtf, prefetched, None, false)
+            .build_term_cursors_opt(
+                column_id,
+                terms,
+                idf,
+                purpose,
+                qtf,
+                prefetched,
+                TermLookup::Read,
+                false,
+            )
             .await?
             .into_iter()
             .flatten()
@@ -2311,7 +2320,16 @@ impl FtsReader {
     ) -> Result<Vec<TermCursor>, FtsError> {
         let purpose = CursorUse::Score;
         Ok(self
-            .build_term_cursors_opt(column_id, terms, idf, purpose, qtf, prefetched, None, true)
+            .build_term_cursors_opt(
+                column_id,
+                terms,
+                idf,
+                purpose,
+                qtf,
+                prefetched,
+                TermLookup::Read,
+                true,
+            )
             .await?
             .into_iter()
             .flatten()
@@ -2427,7 +2445,7 @@ impl FtsReader {
         purpose: CursorUse,
         qtf: Option<&[u32]>,
         prefetched: Option<&FetchedTermMemo>,
-        dict_bytes: Option<&[u8]>,
+        lookup: TermLookup<'_>,
         in_part: bool,
     ) -> Result<Vec<Option<TermCursor>>, FtsError> {
         let col_meta = &self.columns[column_id as usize];
@@ -2464,17 +2482,17 @@ impl FtsReader {
         }
         let all_prefetched = prefetched.is_some_and(|m| terms.iter().all(|t| m.contains(t)));
         let fetched;
-        let dict = match (all_prefetched, dict_bytes) {
-            (true, _) => None,
-            (false, Some(b)) => Some(Self::open_dict(b)?),
-            (false, None) => {
+        let dict = match (all_prefetched, lookup) {
+            (true, _) | (false, TermLookup::Entries(_)) => None,
+            (false, TermLookup::Whole(b)) => Some(Self::open_dict(b)?),
+            (false, TermLookup::Read) => {
                 fetched = self.dict_bytes_async().await?;
                 Some(Self::open_dict(&fetched)?)
             }
         };
         let mut resolved: Vec<Option<Resolved>> = Vec::with_capacity(terms.len());
         let mut pfor_offsets: Vec<(usize, usize)> = Vec::new();
-        for term in terms {
+        for (at, term) in terms.iter().enumerate() {
             let gidf = idf.term(term);
             match prefetched.and_then(|m| m.lookup(term)) {
                 // A term read only in part serves a ranked walk that takes its
@@ -2505,11 +2523,14 @@ impl FtsReader {
                 }
                 None => {}
             }
-            let dict = dict
-                .as_ref()
-                .expect("dictionary opened for un-memoed terms");
-            let key = make_key(&col_meta.name, term);
-            let Some(packed) = dict.lookup(&key) else {
+            let packed = match lookup {
+                TermLookup::Entries(entries) => entries.get(at).copied().flatten(),
+                TermLookup::Read | TermLookup::Whole(_) => dict
+                    .as_ref()
+                    .expect("dictionary opened for un-memoed terms")
+                    .lookup(&make_key(&col_meta.name, term)),
+            };
+            let Some(packed) = packed else {
                 resolved.push(None);
                 continue;
             };
@@ -2904,6 +2925,19 @@ impl SingleTermWalk<'_> {
         }
         heap.into_sorted()
     }
+}
+
+/// Where [`FtsReader::build_term_cursors_opt`] finds the dictionary entries of the terms the memo
+/// does not hold.
+#[derive(Clone, Copy)]
+pub(super) enum TermLookup<'a> {
+    /// The whole dictionary, which the build reads.
+    Read,
+    /// The whole dictionary, already read.
+    Whole(&'a [u8]),
+    /// Each term's entry, in the terms' order, already looked up: `None` for a term the memo
+    /// holds or the dictionary lacks.
+    Entries(&'a [Option<DictEntry>]),
 }
 
 #[cfg(test)]
@@ -5053,7 +5087,7 @@ mod tests {
         let budget = roomy(Some(0));
         let r = open_charged(blob, &json, budget).await;
         let (found, _) = r
-            .contains_rows("body", &["lph"], None, None, SetSpace::Rows)
+            .contains_rows("body", &["lph"], true, None, None, SetSpace::Rows)
             .await
             .expect("contains");
         let every_row: RoaringBitmap = (0..order.len() as u32).collect();
@@ -5184,7 +5218,14 @@ mod tests {
             async move {
                 let connection = ConnectionMemoryBudget::measured();
                 let (found, _) = r
-                    .contains_rows("body", &[needle], None, Some(&connection), SetSpace::Rows)
+                    .contains_rows(
+                        "body",
+                        &[needle],
+                        true,
+                        None,
+                        Some(&connection),
+                        SetSpace::Rows,
+                    )
                     .await
                     .expect("contains");
                 (found[0].proven.len(), connection.peak())
@@ -5226,7 +5267,7 @@ mod tests {
         let (blob, json, order, _) = dense_translation();
         let r = open_charged(blob, &json, roomy(Some(0))).await;
         let (found, _) = r
-            .contains_rows("body", &[LAST_DOC_TERM], None, None, SetSpace::Rows)
+            .contains_rows("body", &[LAST_DOC_TERM], true, None, None, SetSpace::Rows)
             .await
             .expect("contains");
         let last_row = order.len() as u32 - 1;
@@ -5259,13 +5300,13 @@ mod tests {
         assert!(refused(built.map(drop)), "the sliced match");
         let r = open_charged(damaged, &json, roomy(Some(0))).await;
         let found = r
-            .contains_rows("body", &["lph"], None, None, SetSpace::Rows)
+            .contains_rows("body", &["lph"], true, None, None, SetSpace::Rows)
             .await;
         assert!(refused(found.map(drop)), "the contains");
         let (gapped, json) = damaged_gapped_blob().await;
         let r = open_charged(gapped, &json, roomy(Some(0))).await;
         let found = r
-            .contains_rows("body", &[GAP_TERM], None, None, SetSpace::Rows)
+            .contains_rows("body", &[GAP_TERM], true, None, None, SetSpace::Rows)
             .await;
         assert!(refused(found.map(drop)), "the gapped contains");
     }

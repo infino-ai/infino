@@ -127,6 +127,10 @@ use crate::{
         fts::{
             analysis::ChainTokenizer,
             bm25,
+            json_path::{
+                JSON_PATH_TOKENIZER, JsonPathTokenizer, headed_in_term_index, is_path_term,
+                listed_in_term_index,
+            },
             positions::{TermRuns, encode_group_runs, encode_run, skip_run},
             posting::{BLOCK_LEN, Block, EncodedBlock, block_lanes, encode_block_with},
             reader::{ColumnLengthStats, TopKEntry, finish_head, select_head},
@@ -1943,6 +1947,9 @@ pub(crate) struct TermHeadFacts<'a> {
     pub(crate) positions: Option<(u64, u32)>,
 }
 
+/// A head of no documents as [`push_head`] encodes one: its count, zero.
+const EMPTY_HEAD: &[u8] = &[0];
+
 /// A term's head as the encoder gathers it.
 #[derive(Default, Clone)]
 struct HeadOut {
@@ -2539,6 +2546,12 @@ impl FtsBuilder {
             .as_ref()
             .as_any()
             .downcast_ref::<SplitByNonAlphaTokenizer>();
+        // `json_path` emits path terms beside its bare words, and a document's
+        // length counts only the bare words (see `is_path_term`).
+        let json_tok = tokenizer
+            .as_ref()
+            .as_any()
+            .downcast_ref::<JsonPathTokenizer>();
         let positional = self.columns[col_idx].positions;
         let lane_mode = self.lane_mode;
         let mut tokens_in_doc: u64 = 0;
@@ -2590,6 +2603,13 @@ impl FtsBuilder {
                     pattern.tokenize_each_inline(text, &mut on_token);
                 } else if let Some(split) = split_tok {
                     split.tokenize_each_inline(text, &mut on_token);
+                } else if let Some(json) = json_tok {
+                    let mut path_terms: u64 = 0;
+                    json.tokenize_each_inline_positioned(text, |tok, _| {
+                        path_terms += u64::from(is_path_term(tok));
+                        on_token(tok);
+                    });
+                    tokens_in_doc -= path_terms;
                 } else {
                     tokenizer.tokenize_each(text, &mut on_token);
                 }
@@ -2685,6 +2705,15 @@ impl FtsBuilder {
                     split.tokenize_each_inline(text, |tok| {
                         record(tok, tokens_in_doc);
                         tokens_in_doc += 1;
+                    });
+                } else if let Some(json) = json_tok {
+                    // Its bare words sit at their `standard` positions and
+                    // its path terms are numbered on their own; only the bare
+                    // words count toward the length, so the column scores as
+                    // `standard`.
+                    json.tokenize_each_inline_positioned(text, |tok, position| {
+                        record(tok, position);
+                        tokens_in_doc += u64::from(!is_path_term(tok));
                     });
                 } else {
                     // A custom tokenizer reports its own gap-inclusive
@@ -3407,6 +3436,7 @@ impl FtsBuilder {
                 col_name: &col_name,
                 col_name_bytes,
                 col_positions,
+                col_json_path: column_tokenizers[orig_col_idx].name() == JSON_PATH_TOKENIZER,
                 key_buf: &mut key_buf,
                 postings_writer: &mut postings_writer,
                 postings_crc_acc: &mut postings_crc_acc,
@@ -3606,6 +3636,7 @@ impl FtsBuilder {
                 col_name: &col_name,
                 col_name_bytes,
                 col_positions,
+                col_json_path: column_tokenizers[orig_col_idx].name() == JSON_PATH_TOKENIZER,
                 key_buf: &mut key_buf,
                 postings_writer: &mut postings_writer,
                 postings_crc_acc: &mut postings_crc_acc,
@@ -4991,6 +5022,9 @@ struct TermSink<'a, W> {
     /// Whether the column keeps positions: only then does a term carry
     /// runs into the positions region.
     col_positions: bool,
+    /// Whether the column is indexed by `json_path`, whose term index lists
+    /// only some of its terms (see [`listed_in_term_index`]).
+    col_json_path: bool,
     key_buf: &'a mut Vec<u8>,
     postings_writer: &'a mut W,
     postings_crc_acc: &'a mut u32,
@@ -5476,7 +5510,10 @@ fn write_term<W: Write>(
         }
     };
 
-    if let Some(head_sink) = sink.head_sink.as_mut() {
+    if let Some(head_sink) = sink.head_sink.as_mut()
+        && (!sink.col_json_path || listed_in_term_index(term.as_bytes()))
+    {
+        let scored = !sink.col_json_path || headed_in_term_index(term.as_bytes());
         head_sink.term(
             sink.col_name,
             term,
@@ -5484,8 +5521,8 @@ fn write_term<W: Write>(
                 df: head.df,
                 bound: head.bound,
                 entry: dict_entry,
-                head: &head.facts,
-                tail: head.tail,
+                head: if scored { &head.facts } else { EMPTY_HEAD },
+                tail: if scored { head.tail } else { head.bound },
                 avgdl: head.avgdl,
                 params: head.params,
                 buckets: &head.buckets,

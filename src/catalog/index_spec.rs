@@ -8,7 +8,7 @@
 
 use std::{collections::HashSet, sync::Arc};
 
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 
 use crate::{
     InfinoError,
@@ -20,6 +20,7 @@ use crate::{
             bm25::Bm25Params,
             tokenize::STANDARD_TOKENIZER,
         },
+        json_paths::DEFAULT_CAP,
         range::KeyKind,
         vector::{builder::VectorConfig, distance::Metric, rerank_codec::RerankCodec},
     },
@@ -43,6 +44,53 @@ struct VectorIndex {
     rot_seed: u64,
     /// Likewise the rerank codec; `None` leaves the engine's default.
     rerank_codec: Option<RerankCodec>,
+}
+
+/// The most JSON paths of one column a superfile may store typed.
+const MAX_JSON_PATHS_CAP: usize = 16_384;
+
+/// A text column of JSON documents whose paths each superfile stores as
+/// typed columns.
+///
+/// Passed to [`IndexSpec::json_paths`]. A plain column name converts with
+/// the default cap.
+///
+/// ```
+/// use infino::{FtsField, IndexSpec, JsonPaths};
+/// let spec = IndexSpec::new()
+///     .fts(FtsField::new("doc").analyzer("json_path"))
+///     .json_paths(JsonPaths::new("doc").cap(512));
+/// # let _ = spec;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonPaths {
+    column: String,
+    cap: usize,
+}
+
+impl JsonPaths {
+    /// Store typed paths of `column`, at most 1,024 per superfile.
+    pub fn new(column: impl Into<String>) -> Self {
+        Self {
+            column: column.into(),
+            cap: DEFAULT_CAP,
+        }
+    }
+
+    /// Type at most `cap` paths per superfile: the paths whose values the
+    /// most of the superfile's rows hold. Every other path is read by
+    /// parsing the documents. `create_table` refuses 0 and anything over
+    /// 16,384.
+    pub fn cap(mut self, cap: usize) -> Self {
+        self.cap = cap;
+        self
+    }
+}
+
+impl<S: Into<String>> From<S> for JsonPaths {
+    fn from(column: S) -> Self {
+        JsonPaths::new(column)
+    }
 }
 
 /// One full-text (BM25) indexed column, with its per-column options.
@@ -91,8 +139,8 @@ impl FtsField {
     }
 
     /// Set the column's base tokenizer: `"standard"` (the default),
-    /// `"keyword"`, `"pattern"` or `"split_by_non_alpha"`. `create_table`
-    /// refuses any other name.
+    /// `"keyword"`, `"pattern"`, `"split_by_non_alpha"` or `"json_path"`.
+    /// `create_table` refuses any other name.
     ///
     /// `keyword` indexes each value as one term, exactly as written. It
     /// does not split, lowercase or trim, so `Foo`, `foo` and `foo.` are
@@ -123,6 +171,22 @@ impl FtsField {
     /// to `k`): `Café` is `café`, `CAFÉ` is `cafÉ`. A run longer than 255
     /// characters is cut into pieces, as `standard` cuts one. It takes no
     /// stopwords or stemmer.
+    ///
+    /// `json_path` is for a column whose values are JSON documents. It
+    /// indexes every node of each document under its path: that the path
+    /// exists, for a string the value it holds there, and the words of a
+    /// string. `json_contains(col, 'a', 'b')`,
+    /// `json_get_str(col, 'a', 'b') = 'v'` (and `IN`),
+    /// `json_get_str(col, 'a', 'b') LIKE 'prefix%'`,
+    /// `json_get_str(col, 'a', 'b') IS NOT NULL` and
+    /// `text_match(json_get_str(col, 'a', 'b'), 'words')` then read only the
+    /// rows the index names, and return the same rows they return without
+    /// it. Every key is indexed alike, however many distinct keys the column
+    /// holds. The column also holds the words `standard` gives the whole
+    /// text, so a search on it finds and scores the rows a `standard` column
+    /// does. A document is indexed up to 10,000 nodes and 64 levels deep;
+    /// past that, or where its text stops parsing, the JSON functions read it
+    /// from its text. It takes no stopwords or stemmer.
     pub fn analyzer(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
         match Analyzer::from_name(&name) {
@@ -278,6 +342,7 @@ pub struct IndexSpec {
     fts: Vec<FtsField>,
     vectors: Vec<VectorIndex>,
     ranges: Vec<String>,
+    json_paths: Vec<JsonPaths>,
     companions: Vec<Companion>,
 }
 
@@ -354,6 +419,90 @@ impl IndexSpec {
     pub fn range(mut self, column: impl Into<String>) -> Self {
         self.ranges.push(column.into());
         self
+    }
+
+    /// Store `column`'s JSON paths as typed columns: each superfile keeps,
+    /// beside the documents, one typed column for each of the paths its own
+    /// rows hold most (at most the cap, 1,024 by default), with each path's
+    /// statistics. A JSON function on such a path (`json_get_int`,
+    /// `json_get_float`, `json_get_bool`, `json_get_str`) can then read the
+    /// column instead of parsing every document, and returns the same
+    /// values either way.
+    ///
+    /// The table schema keeps the one text column, however many distinct
+    /// paths its documents hold. It composes with a `json_path` full-text
+    /// index on the same column, which finds rows by path and value; this
+    /// stores the values typed, for ranges and aggregates. The cost is the
+    /// typed copy of the values, in every superfile.
+    ///
+    /// The column must be a UTF-8 string column whose text is stored, and
+    /// carry no range or vector index.
+    ///
+    /// ```
+    /// use infino::IndexSpec;
+    /// let spec = IndexSpec::new().json_paths("doc");
+    /// # let _ = spec;
+    /// ```
+    pub fn json_paths(mut self, column: impl Into<JsonPaths>) -> Self {
+        self.json_paths.push(column.into());
+        self
+    }
+
+    /// The typed-paths columns, each with its cap, in declaration order.
+    pub(crate) fn json_paths_columns(&self) -> Vec<(String, usize)> {
+        self.json_paths
+            .iter()
+            .map(|j| (j.column.clone(), j.cap))
+            .collect()
+    }
+
+    /// Whether the spec stores any column's JSON paths typed.
+    pub(crate) fn has_json_paths(&self) -> bool {
+        !self.json_paths.is_empty()
+    }
+
+    /// Refuses typed JSON paths the table cannot carry: on a column `schema`
+    /// does not have, one that is not text, one whose text is not stored,
+    /// one with a range or vector index, one declared twice, or a cap of 0
+    /// or past the most a superfile may type.
+    pub(crate) fn check_json_paths(&self, schema: &Schema) -> Result<(), InfinoError> {
+        let mut seen = HashSet::new();
+        for JsonPaths { column, cap } in &self.json_paths {
+            let refuse = |reason: String| {
+                Err(InfinoError::Config(format!(
+                    "typed JSON paths on {column:?}: {reason}"
+                )))
+            };
+            let Ok(field) = schema.field_with_name(column) else {
+                return refuse("the schema has no such column".into());
+            };
+            if !matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) {
+                return refuse(format!(
+                    "the column must hold text, not `{}`",
+                    field.data_type()
+                ));
+            }
+            if !seen.insert(column.as_str()) {
+                return refuse("declared twice".into());
+            }
+            if *cap == 0 || *cap > MAX_JSON_PATHS_CAP {
+                return refuse(format!(
+                    "the cap must be from 1 to {MAX_JSON_PATHS_CAP}, not {cap}"
+                ));
+            }
+            if self.fts.iter().any(|f| &f.column == column && !f.stored) {
+                return refuse(
+                    "the column's text is not stored, and typed paths are derived from it".into(),
+                );
+            }
+            if self.ranges.contains(column) || self.vectors.iter().any(|v| &v.column == column) {
+                return refuse("the column carries a range or vector index".into());
+            }
+        }
+        Ok(())
     }
 
     /// The range-indexed columns, in declaration order.
@@ -489,10 +638,10 @@ impl IndexSpec {
                     companion.purpose
                 )));
             }
-            if !companion.indexes.ranges.is_empty() {
+            if !companion.indexes.ranges.is_empty() || companion.indexes.has_json_paths() {
                 return Err(InfinoError::Config(format!(
-                    "companion {:?} declares a range index; a companion takes full-text and \
-                     vector indexes only",
+                    "companion {:?} declares a range index or typed JSON paths; a companion \
+                     takes full-text and vector indexes only",
                     companion.purpose
                 )));
             }
@@ -542,7 +691,7 @@ impl IndexSpec {
     }
 
     /// Refuses an FTS column that names an unknown analyzer, or a
-    /// `keyword`, `pattern` or `split_by_non_alpha` column with stopwords
+    /// `keyword`, `pattern`, `split_by_non_alpha` or `json_path` column with stopwords
     /// or a stemmer. Every path that builds a table from a spec runs this
     /// first.
     pub(crate) fn check_analyzers(&self) -> Result<(), InfinoError> {
@@ -550,11 +699,12 @@ impl IndexSpec {
             if let Some(name) = &f.unknown_analyzer {
                 return Err(InfinoError::Config(format!(
                     "FTS column {:?}: unsupported analyzer {name:?}; the analyzers are \
-                     {STANDARD_TOKENIZER:?}, {:?}, {:?} and {:?}",
+                     {STANDARD_TOKENIZER:?}, {:?}, {:?}, {:?} and {:?}",
                     f.column,
                     Analyzer::Keyword.as_str(),
                     Analyzer::Pattern.as_str(),
-                    Analyzer::SplitByNonAlpha.as_str()
+                    Analyzer::SplitByNonAlpha.as_str(),
+                    Analyzer::JsonPath.as_str()
                 )));
             }
             check_chain(f.analyzer, f.stopwords, f.stemmer).map_err(|reason| {

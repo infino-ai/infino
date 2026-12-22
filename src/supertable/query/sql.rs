@@ -72,7 +72,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     catalog::{CatalogProviderList, MemoryCatalogProviderList},
     common::{
-        Column, DFSchema, ScalarValue,
+        Column, DFSchema, ScalarValue, TableReference,
         tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     dataframe::DataFrame,
@@ -118,12 +118,14 @@ use crate::{
                 match_exec::{MatchTopK, register_match},
                 vector_exec::register_vector_search,
             },
+            json_aggregate_presence::AggregatePathPresence,
             json_functions::register_json_functions,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
             range_counts::RangeBucket,
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
             text_match::{BindTextMatch, register_text_match},
+            typed_path_agg::TypedPathStatsAggregate,
             word_distance::WordDistanceRewrite,
         },
         reader_cache::disk::ForegroundQueryGuard,
@@ -378,14 +380,18 @@ const HASH_SET_TRAILING_CONTROL_BYTES: usize = 16;
 /// What a kept statement's parse found about its tables, for a later run to
 /// register them as the parse would have: the catalog tables it names,
 /// whether running it reads their data, whether it can use their column
-/// statistics, whether it shows their columns' declared types, and the
-/// columns it may name.
+/// statistics, whether it shows their columns' declared types, whether it
+/// describes the whole catalog, and the columns it may name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeptTables {
     pub(crate) names: Vec<String>,
     pub(crate) reads_data: bool,
     pub(crate) statistics: bool,
     pub(crate) declared_types: bool,
+    /// Whether the statement reads `information_schema`, directly or through
+    /// a `SHOW` statement the planner rewrites into it. Never true in a kept
+    /// entry: such a statement is planned afresh each time.
+    pub(crate) describes_catalog: bool,
     /// The columns the statement may name, when it can only read those
     /// (see [`NamedColumns`]); `None` when it may read every column.
     pub(crate) columns: Option<Arc<NamedColumns>>,
@@ -645,6 +651,12 @@ pub(crate) fn sql_session_context(
     // of the rules below and of the next pass's filter pushdown.
     ctx.add_optimizer_rule(Arc::new(WordDistanceRewrite));
     ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
+    // The same for a JSON value on a typed path, from the typed footers'
+    // statistics, ahead of the presence filter below.
+    ctx.add_optimizer_rule(Arc::new(TypedPathStatsAggregate));
+    // An aggregate of a JSON value that skips its nulls reads only the rows
+    // holding the value's path, filtered ahead of the next pass's pushdown.
+    ctx.add_optimizer_rule(Arc::new(AggregatePathPresence));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
     ctx.add_optimizer_rule(Arc::new(MatchTopK));
     // Each `text_match` call split by the analyzer of the column it reads,
@@ -1491,7 +1503,9 @@ impl Supertable {
             None => provider,
         };
         // Registering the table we just built is ours to get right.
-        ctx.register_table(name, Arc::new(provider))
+        // By its exact name, the one the statement resolved: `"Docs"` reads
+        // `Docs`. A `&str` is parsed as SQL, which would fold it to `docs`.
+        ctx.register_table(TableReference::bare(name), Arc::new(provider))
             .map_err(QueryError::internal)?;
         Ok(reader)
     }
@@ -1751,6 +1765,7 @@ mod tests {
 
     /// Titles whose case-folding is where `ILIKE` and lowercasing part
     /// ways: a long s (`ſun riſe`, which Arrow matches against `sun`), a
+    /// dotted capital I (`İ`, two characters once lowercased), a
     /// Kelvin sign U+212A (written as an escape — the glyph passes for an
     /// ASCII `K`, which would make every Kelvin case here vacuous: `Kelvin
     /// K`, matched against `k`; `K b`, whose only `k` is the sign), and
@@ -1768,6 +1783,7 @@ mod tests {
         "nothing here",
         "ΟΔΟΣ ΟΔΟΣΑ",
         "οδος",
+        "İ İstanbul",
     ];
 
     /// The row committed as a second superfile of the `ILIKE` oracle:
@@ -1816,6 +1832,47 @@ mod tests {
         ("ILIKE", "ΟΔΟΣ%"),
         ("ILIKE", "%"),
         ("ILIKE", "%zzq%"),
+    ];
+
+    /// Filters on `lower(title)`, judged against DataFusion itself: equalities
+    /// either way round, `IN`, an `OR`, `LIKE`s with open and closed edges, and
+    /// literals whose own case or non-ASCII letters the index cannot require.
+    const LOWER_FILTERS: &[&str] = &[
+        "lower(title) = 'peter parker'",
+        "'peter parker' = lower(title)",
+        "lower(title) = 'Peter Parker'",
+        "lower(title) = 'sun rise'",
+        "lower(title) = 'ſun riſe'",
+        "lower(title) = 'ſun ſet'",
+        "lower(title) = 'kelvin k'",
+        "lower(title) = lower('ΟΔΟΣ ΟΔΟΣΑ')",
+        "lower(title) = lower('İ İstanbul')",
+        "lower(title) = ''",
+        "lower(title) <> 'peter parker'",
+        "lower(title) IN ('peter parker', 'sun set', 'zzq', 'a sun', 'kelvin k')",
+        "lower(title) NOT IN ('peter parker', 'sun set', 'zzq', 'a sun', 'kelvin k')",
+        "lower(title) IN ('sun set', NULL)",
+        "lower(title) LIKE '%sun%' AND NOT lower(title) LIKE '%set%'",
+        "lower(title) LIKE '%sun%' AND NOT title ILIKE '%set%'",
+        "lower(title) LIKE '%sun%' OR title ILIKE '%parker%'",
+        "lower(title) = 'sun set' OR lower(title) = 'a sun'",
+        "lower(title) = 'sun set' OR title = 'οδος'",
+        "lower(title) LIKE 'sun%'",
+        "lower(title) LIKE '%parker'",
+        "lower(title) LIKE '%sun%'",
+        "lower(title) LIKE '% sun %'",
+        "lower(title) LIKE 'peter %'",
+        "lower(title) LIKE 'k %'",
+        "lower(title) LIKE 'i%'",
+        "lower(title) LIKE '%istanbul'",
+        "lower(title) LIKE '%i%'",
+        "lower(title) LIKE '%οδος%'",
+        "lower(title) LIKE '%Parker'",
+        "lower(title) NOT LIKE '%parker'",
+        "lower(title) ILIKE '%SET'",
+        "lower(title) ILIKE '%i%'",
+        "lower(title) ILIKE '%sun%'",
+        "upper(title) = 'PETER PARKER'",
     ];
 
     /// The `title` values across `batches`, as a set.
@@ -1961,8 +2018,8 @@ mod tests {
     fn a_metered_scan_estimates_from_the_term_index() {
         // `title LIKE 'shared %'` on 3 superfiles, every row matches.
         //  - every superfile is scanned, so no postings are read.
-        //  - the only reads that differ are the estimate's: 2 per superfile
-        //    without the index, 0 with it.
+        //  - the only reads that differ are the estimate's: the dictionary and
+        //    the term's header, 2 per superfile, without the index, 0 with it.
         // This test pins that the SQL scan passes the term index to the
         // estimate.
         let plain = broad_scan_planned_reads(false);
@@ -2449,6 +2506,18 @@ mod tests {
             matches!(&err, InfinoError::OverBudget(msg) if msg.contains("exact ILIKE")),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn query_sql_lower_like_over_budget_checks_the_text() {
+        let (_dir, st) =
+            zero_gate_reader_after_ingest(&build_cat_batch(0, &["x", "y"], &["BBC News", "other"]));
+        let rows = st
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT title FROM supertable WHERE lower(title) LIKE '%bbc%'")
+            .expect("a 0-byte gate leaves the streamed check");
+        assert_eq!(title_set(&rows), HashSet::from(["BBC News".to_owned()]));
     }
 
     #[test]
@@ -3263,6 +3332,10 @@ mod tests {
                 let sql = format!("SELECT title FROM supertable WHERE title {op} '{quoted}'");
                 assert_same_rows(&rt, &oracle, &st, &sql, name);
             }
+            for filter in LOWER_FILTERS {
+                let sql = format!("SELECT title FROM supertable WHERE {filter}");
+                assert_same_rows(&rt, &oracle, &st, &sql, name);
+            }
         }
     }
 
@@ -3292,6 +3365,7 @@ mod tests {
             format!("{}bb cz", "x".repeat(CUT_HEAD_RUN - 1)),
             format!("y{long_word}"),
             "the bbc news".to_owned(),
+            format!("\u{130}{long_word}"),
         ];
         let planted_refs: Vec<&str> = planted.iter().map(String::as_str).collect();
         let titles = with_walk_filler(&planted_refs);
@@ -3315,6 +3389,14 @@ mod tests {
             w.commit().expect("commit");
             for (op, pattern) in &cases {
                 let sql = format!("SELECT title FROM supertable WHERE title {op} '{pattern}'");
+                assert_same_rows(&rt, &oracle, &st, &sql, name);
+            }
+            // A dotted capital I lowercases to two characters, ahead of the cut.
+            for title in [&planted[0], &planted[3], &planted[5]] {
+                let sql = format!(
+                    "SELECT title FROM supertable WHERE lower(title) = '{}'",
+                    title.to_lowercase()
+                );
                 assert_same_rows(&rt, &oracle, &st, &sql, name);
             }
         }
@@ -3419,8 +3501,12 @@ mod tests {
         for stemmer in [Stemmer::None, Stemmer::English] {
             let name = &format!("{stemmer:?}");
             let (st, oracle) = exact_ilike_table(stemmer);
-            for pattern in EXACT_ILIKE_PATTERNS {
-                let like = format!("title ILIKE '{pattern}'");
+            for like in EXACT_ILIKE_PATTERNS.iter().flat_map(|pattern| {
+                [
+                    format!("title ILIKE '{pattern}'"),
+                    format!("lower(title) LIKE '{pattern}'"),
+                ]
+            }) {
                 for sql in [
                     format!("SELECT title FROM supertable WHERE {like}"),
                     format!("SELECT COUNT(*) FROM supertable WHERE {like}"),
@@ -3980,6 +4066,10 @@ mod tests {
             w.commit().expect("commit");
         }
         let oracle = memtable_oracle(schema_title_body(), parts.to_vec());
+        for filter in LOWER_FILTERS {
+            let sql = format!("SELECT title, body FROM supertable WHERE {filter}");
+            assert_same_rows(&rt, &oracle, &st, &sql, "nullable lower(title)");
+        }
         for (i, tree) in TITLE_BODY_TREES.iter().enumerate() {
             for sql in [
                 format!("SELECT title, body FROM supertable WHERE {tree}"),
