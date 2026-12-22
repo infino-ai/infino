@@ -31,7 +31,8 @@ on:
       - ".github/scripts/bench_summary.py"
   pull_request_target:
     branches: [main]
-    # `labeled` starts a run; the other types only cancel one in flight.
+    # `labeled` starts a run; the other types cancel one in flight and take
+    # off a leftover label.
     types: [opened, synchronize, reopened, labeled]
     # Same allowlist: skip the 4-VM bench on doc/example/binding-only PRs.
     paths:
@@ -54,7 +55,13 @@ concurrency:
 
 jobs:
   start:
-    if: github.repository_owner == 'infino-ai' && github.event.action == 'labeled' && github.event.label.name == 'run-bench'
+    # Also runs on a new head that still carries the label (left by a run
+    # cancelled before this job), only to take it off.
+    if: >-
+      github.repository_owner == 'infino-ai' && (
+        (github.event.action == 'labeled' && github.event.label.name == 'run-bench') ||
+        (github.event_name == 'pull_request_target' && github.event.action != 'labeled' &&
+          contains(github.event.pull_request.labels.*.name, 'run-bench')))
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -73,7 +80,12 @@ jobs:
             await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'run-bench' })
               .catch(e => { if (e.status !== 404) throw e; });
             const marker = process.env.MARKER;
-            const body = `${marker}\nRunning the benchmark on \`${sha}\` ([run](${runUrl})). A new push cancels it; add \`run-bench\` again to benchmark the new head.`;
+            const fork = context.payload.pull_request.head.repo.full_name !== `${owner}/${repo}`;
+            const body = context.payload.action !== 'labeled'
+              ? `${marker}\nTook off a \`run-bench\` label left from an earlier run. Add it again to benchmark \`${sha}\`.`
+              : fork
+                ? `${marker}\nThe benchmark on \`${sha}\` is waiting for a maintainer to approve the \`bench\` environment ([run](${runUrl})). A new push cancels it; add \`run-bench\` again to benchmark the new head.`
+                : `${marker}\nRunning the benchmark on \`${sha}\` ([run](${runUrl})). A new push cancels it; add \`run-bench\` again to benchmark the new head.`;
             const existing = await github.paginate(
               github.rest.issues.listComments,
               { owner, repo, issue_number, per_page: 100 },
@@ -87,7 +99,7 @@ jobs:
   bench:
     needs: start
     # Skip on forks (no cloud credentials); fork PRs into upstream still run.
-    if: ${{ !cancelled() && github.repository_owner == 'infino-ai' && (github.event_name == 'push' || needs.start.result == 'success') }}
+    if: ${{ !cancelled() && github.repository_owner == 'infino-ai' && (github.event_name == 'push' || (needs.start.result == 'success' && github.event.action == 'labeled')) }}
     strategy:
       fail-fast: false # one member failing must not cancel the other
       matrix:
@@ -166,7 +178,7 @@ jobs:
   finish:
     needs: [start, bench]
     # Runs on cancel too, so the comment never says a cancelled run is running.
-    if: ${{ always() && needs.start.result == 'success' }}
+    if: ${{ always() && needs.start.result == 'success' && github.event.action == 'labeled' }}
     runs-on: ubuntu-latest
     permissions:
       issues: write
