@@ -872,7 +872,8 @@ fn field_row(rng: &mut StdRng) -> FieldRow {
     }
     let words = some_words(rng, 6);
     // The comment in each shape a field takes: a string (sometimes with
-    // escapes), a list of strings, a number, null, or nothing.
+    // escapes, sometimes one fixed value an exact match finds whole), a list
+    // of strings, a number, null, or nothing.
     let (json, comment) = match rng.random_range(0..10) {
         0 => (None, None),
         1 => (Some("null".to_string()), None),
@@ -892,6 +893,10 @@ fn field_row(rng: &mut StdRng) -> FieldRow {
                 Some(format!("say \"{text}\" café")),
             )
         }
+        5 => (
+            Some(r#""alpha beta""#.to_string()),
+            Some("alpha beta".to_string()),
+        ),
         _ => {
             let text = words.join(" ");
             (Some(format!(r#""{text}""#)), Some(text))
@@ -1005,7 +1010,7 @@ const FIELD_SEARCHES: &[&str] = &[
     "SELECT seq FROM token_match('{t}', '{comment}', '+alpha -beta') ORDER BY seq",
     "SELECT count(*) AS c FROM token_match('{t}', '{comment}', 'rare')",
     "SELECT seq FROM token_match('{t}', '{comment}', 'omega') WHERE seq < 500 ORDER BY seq",
-    "SELECT seq FROM exact_match('{t}', '{comment}', 'alpha') ORDER BY seq",
+    "SELECT seq FROM exact_match('{t}', '{comment}', 'alpha beta') ORDER BY seq",
     "SELECT seq FROM exact_match('{t}', '{comment}', '42') ORDER BY seq",
 ];
 
