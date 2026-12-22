@@ -1094,12 +1094,22 @@ fn a_json_field_search_refuses_what_it_cannot_answer() {
     assert_eq!(none.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
 }
 
+/// What the path dictionaries of a table's superfiles record of one path,
+/// summed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PathSums {
+    rows: u64,
+    integers: u64,
+    strings: u64,
+    int_bounds: Option<(i64, i64)>,
+}
+
 #[test]
 fn a_superfile_lists_what_its_path_dictionary_records_of_each_path() {
     let dir = TempDir::new().expect("tempdir");
     let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
     let documents = create_field_tables(&db) as u64;
-    let mut summed: BTreeMap<String, (u64, u64, u64, Option<(i64, i64)>)> = BTreeMap::new();
+    let mut summed: BTreeMap<String, PathSums> = BTreeMap::new();
     for file in superfiles(dir.path(), "fielded") {
         let reader = SuperfileReader::open(Bytes::from(fs::read(&file).expect("read superfile")))
             .expect("open superfile");
@@ -1113,10 +1123,10 @@ fn a_superfile_lists_what_its_path_dictionary_records_of_each_path() {
         for path in summaries {
             assert!(path.text_rows <= path.rows, "{path:?}");
             let sum = summed.entry(path.path.clone()).or_default();
-            sum.0 += path.rows;
-            sum.1 += path.integers;
-            sum.2 += path.strings;
-            sum.3 = match (sum.3, path.int_bounds) {
+            sum.rows += path.rows;
+            sum.integers += path.integers;
+            sum.strings += path.strings;
+            sum.int_bounds = match (sum.int_bounds, path.int_bounds) {
                 (Some((lo, hi)), Some((l, h))) => Some((lo.min(l), hi.max(h))),
                 (a, b) => a.or(b),
             };
@@ -1125,11 +1135,19 @@ fn a_superfile_lists_what_its_path_dictionary_records_of_each_path() {
     let n = summed
         .get(".answer.n")
         .expect("the number every document holds");
-    assert_eq!(*n, (documents, documents, 0, Some((1, 1))));
+    assert_eq!(
+        *n,
+        PathSums {
+            rows: documents,
+            integers: documents,
+            strings: 0,
+            int_bounds: Some((1, 1)),
+        }
+    );
     let title = summed
         .get(".title")
         .expect("the title every document holds");
-    assert_eq!((title.0, title.2), (documents, documents));
+    assert_eq!((title.rows, title.strings), (documents, documents));
     assert!(summed.contains_key(".answer.comment"));
 }
 
