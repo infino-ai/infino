@@ -1761,12 +1761,17 @@ impl SuperfileReader {
     test_visible! {
         /// Every path the superfile's JSON path dictionary records for
         /// `column`, in the dictionary's order, with what it records of each
-        /// ([`PathSummary`]). Empty when the superfile keeps no dictionary
-        /// for the column. A dictionary that cannot be read is an error.
+        /// ([`PathSummary`]). `None` when the superfile keeps no dictionary
+        /// for the column: the column stores no paths typed, or none of the
+        /// superfile's rows holds a path. A dictionary that cannot be read
+        /// is an error.
         #[cfg(any(test, feature = "test-helpers"))]
-        async fn json_path_summaries(&self, column: &str) -> Result<Vec<PathSummary>, ReadError> {
+        async fn json_path_summaries(
+            &self,
+            column: &str,
+        ) -> Result<Option<Vec<PathSummary>>, ReadError> {
             let Some(loc) = self.paths_region else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             let Some(field_id) = self
                 .schema()
@@ -1775,7 +1780,7 @@ impl SuperfileReader {
                 .find(|field| field.name() == column)
                 .and_then(|field| field_id_of(field))
             else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             let malformed = |error: json_paths::Malformed| ReadError::Malformed(error.to_string());
             let region = self
@@ -1791,15 +1796,17 @@ impl SuperfileReader {
             })?;
             let directory = PathsDirectory::parse(head).map_err(malformed)?;
             if directory.column(field_id.0).is_none() {
-                return Ok(Vec::new());
+                return Ok(None);
             }
-            Ok(directory
-                .entries(&region)
-                .map_err(malformed)?
-                .into_iter()
-                .filter(|entry| entry.field_id == field_id.0)
-                .map(PathSummary::of)
-                .collect())
+            Ok(Some(
+                directory
+                    .entries(&region)
+                    .map_err(malformed)?
+                    .into_iter()
+                    .filter(|entry| entry.field_id == field_id.0)
+                    .map(PathSummary::of)
+                    .collect(),
+            ))
         }
     }
 

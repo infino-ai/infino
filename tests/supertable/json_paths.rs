@@ -1102,12 +1102,14 @@ fn a_superfile_lists_what_its_path_dictionary_records_of_each_path() {
     for file in superfiles(dir.path(), "fielded") {
         let reader = SuperfileReader::open(Bytes::from(fs::read(&file).expect("read superfile")))
             .expect("open superfile");
-        assert!(
-            block_on(reader.json_path_summaries("seq"))
-                .expect("a column with no dictionary")
-                .is_empty()
+        assert_eq!(
+            block_on(reader.json_path_summaries("seq")).expect("a column with no dictionary"),
+            None
         );
-        for path in block_on(reader.json_path_summaries("doc")).expect("summaries") {
+        let summaries = block_on(reader.json_path_summaries("doc"))
+            .expect("summaries")
+            .expect("every superfile of the table keeps a dictionary for doc");
+        for path in summaries {
             assert!(path.text_rows <= path.rows, "{path:?}");
             let sum = summed.entry(path.path.clone()).or_default();
             sum.0 += path.rows;
