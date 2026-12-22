@@ -64,6 +64,9 @@
 //! document count, `INFINO_DIAG_QUERY_ITERS` the warm runs and
 //! `INFINO_DIAG_COLD_ITERS` the cold ones; `INFINO_BENCH_JSON_SIZE_ONLY=1`
 //! builds and measures the tables without timing the queries.
+//! `INFINO_BENCH_JSON_TARGET_MB` sets optimize's target superfile size in
+//! MiB (merging inputs up to twice that), so tables of different sizes can
+//! be compared at the same superfile count.
 
 use std::{
     collections::BTreeMap,
@@ -84,8 +87,8 @@ use arrow_array::{Array, Float64Array, Int64Array, LargeStringArray, RecordBatch
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use infino::{
-    Connection, FtsField, IndexSpec, JsonPaths, OptimizeOptions, SchemaError, SchemaPatch,
-    TableSchema, connect, rows_to_batch,
+    CompactionSettings, Connection, FtsField, IndexSpec, JsonPaths, OptimizeOptions, SchemaError,
+    SchemaPatch, TableSchema, connect, rows_to_batch,
     runtime_metrics::op_stats::with_op_stats,
     superfile::{
         format::{footer::read_kv_metadata, kv},
@@ -560,6 +563,19 @@ fn files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Optimize's options: the defaults, or a compaction to the target size in
+/// `INFINO_BENCH_JSON_TARGET_MB`.
+fn optimize_options() -> OptimizeOptions {
+    match env_usize("INFINO_BENCH_JSON_TARGET_MB", 0) as u64 {
+        0 => OptimizeOptions::default(),
+        mb => OptimizeOptions::compact(CompactionSettings {
+            target_superfile_size_mb: mb,
+            max_merge_input_mb: 2 * mb,
+            ..CompactionSettings::default()
+        }),
+    }
+}
+
 /// `dir`'s bytes by section: each superfile through its size report, the
 /// term index by its directory, and the rest as other.
 fn sections(dir: &Path) -> Sections {
@@ -807,9 +823,7 @@ fn build(arm: Arm, n_docs: usize) -> Built {
         append += appending.elapsed();
     }
     let optimizing = Instant::now();
-    table
-        .optimize(&OptimizeOptions::default())
-        .expect("optimize");
+    table.optimize(&optimize_options()).expect("optimize");
     let optimize = optimizing.elapsed();
     let peak_memory = sampler.stop();
     let added_memory = peak_memory.saturating_sub(base_memory);
