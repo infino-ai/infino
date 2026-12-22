@@ -18,6 +18,14 @@
 //! both read as their value. Everything else about them (argument types,
 //! path handling, what reads as null) matches the extension.
 //!
+//! `json_field_text` is the engine's alone: the text of the field at a path
+//! of keys, read as a text column of that field holds it (a string as it
+//! is, a number or flag as written, an array of scalars as its items one to
+//! a line, any other array as written). `json_get_str` reads null for
+//! anything but a string, so a field holding strings beside numbers, flags
+//! or arrays is read whole only by `json_field_text`. It is the same text a
+//! ranked search on the field scores.
+//!
 //! The list is spelled out rather than taken whole from the extension, so a
 //! version bump cannot add a function to the SQL surface on its own.
 //!
@@ -32,13 +40,13 @@ use std::sync::Arc;
 use datafusion::{
     arrow::{
         array::{
-            Array, ArrayRef, AsArray, LargeStringArray, PrimitiveBuilder, StringArray,
-            StringViewArray,
+            Array, ArrayRef, AsArray, LargeStringArray, LargeStringBuilder, PrimitiveBuilder,
+            StringArray, StringViewArray,
         },
         compute::{cast, take},
         datatypes::{ArrowPrimitiveType, DataType, Float64Type, Int64Type, UInt64Type},
     },
-    common::{Result as DfResult, ScalarValue, exec_err},
+    common::{Result as DfResult, ScalarValue, exec_err, plan_err},
     logical_expr::{
         ColumnarValue, ExpressionPlacement, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
         Signature, Volatility,
@@ -50,7 +58,7 @@ use datafusion_functions_json::udfs::{
     json_get_json_udf, json_get_str_udf, json_length_udf, json_object_keys_udf,
 };
 
-use crate::superfile::json_values::{ReadValue, Step, find, read_float, read_int};
+use crate::superfile::json_values::{ReadValue, Step, field_text, find, read_float, read_int};
 
 /// Register the JSON functions a session offers on `ctx`.
 pub(crate) fn register_json_functions(ctx: &SessionContext) {
@@ -64,6 +72,7 @@ pub(crate) fn register_json_functions(ctx: &SessionContext) {
         json_contains_udf(),
         json_length_udf(),
         json_object_keys_udf(),
+        json_field_text_udf(),
     ] {
         ctx.register_udf(udf.as_ref().clone());
     }
@@ -161,20 +170,155 @@ impl ScalarUDFImpl for JsonGetNumber {
     }
 
     fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
-        // A call on a column with a literal path moves toward the scan, as
-        // the extension's functions do.
-        match args.split_first() {
-            Some((ExpressionPlacement::Column, path))
-                if !path.is_empty()
-                    && path
-                        .iter()
-                        .all(|arg| matches!(arg, ExpressionPlacement::Literal)) =>
-            {
-                ExpressionPlacement::MoveTowardsLeafNodes
+        path_call_placement(args)
+    }
+}
+
+/// Where a JSON function's call goes in a plan: one on a column with a
+/// literal path moves toward the scan, as the extension's functions do.
+fn path_call_placement(args: &[ExpressionPlacement]) -> ExpressionPlacement {
+    match args.split_first() {
+        Some((ExpressionPlacement::Column, path))
+            if !path.is_empty()
+                && path
+                    .iter()
+                    .all(|arg| matches!(arg, ExpressionPlacement::Literal)) =>
+        {
+            ExpressionPlacement::MoveTowardsLeafNodes
+        }
+        _ => ExpressionPlacement::KeepInPlace,
+    }
+}
+
+/// The SQL name of [`JsonFieldText`].
+const JSON_FIELD_TEXT: &str = "json_field_text";
+
+/// The engine's `json_field_text`.
+fn json_field_text_udf() -> Arc<ScalarUDF> {
+    Arc::new(ScalarUDF::new_from_impl(JsonFieldText {
+        signature: Signature::variadic_any(Volatility::Immutable),
+    }))
+}
+
+/// `json_field_text(json, key...)`: the text of the field at `key...` in
+/// each JSON document ([`field_text`]), or null where the document holds no
+/// value there, holds an object or null there, or is not JSON. A field is a
+/// path of keys: an array position, or a path given per row, is refused
+/// rather than read as no field.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct JsonFieldText {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for JsonFieldText {
+    fn name(&self) -> &str {
+        JSON_FIELD_TEXT
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DfResult<DataType> {
+        let Some((json, keys)) = arg_types.split_first() else {
+            return plan_err!("{JSON_FIELD_TEXT} takes a JSON column and the keys of a field");
+        };
+        if keys.is_empty() {
+            return plan_err!("{JSON_FIELD_TEXT} takes the keys of a field after its column");
+        }
+        if !is_text_or_null(json) {
+            return plan_err!("{JSON_FIELD_TEXT} reads a text column of JSON, not {json}");
+        }
+        if let Some(key) = keys.iter().find(|key| !is_text_or_null(key)) {
+            return plan_err!("{JSON_FIELD_TEXT} takes keys as strings, not {key}");
+        }
+        Ok(DataType::LargeUtf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let Some((json, path)) = args.args.split_first() else {
+            return exec_err!("{JSON_FIELD_TEXT} takes a JSON column and the keys of a field");
+        };
+        let keys = field_keys(path)?;
+        match json {
+            ColumnarValue::Scalar(json) => {
+                let json = match json {
+                    ScalarValue::Null => None,
+                    json => json_scalar(JSON_FIELD_TEXT, json)?,
+                };
+                let text = keys
+                    .as_deref()
+                    .zip(json)
+                    .and_then(|(keys, json)| field_text(json, keys));
+                Ok(ColumnarValue::Scalar(ScalarValue::LargeUtf8(text)))
             }
-            _ => ExpressionPlacement::KeepInPlace,
+            ColumnarValue::Array(json) => {
+                Ok(ColumnarValue::Array(field_texts_of(json, keys.as_deref())?))
+            }
         }
     }
+
+    fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
+        path_call_placement(args)
+    }
+}
+
+/// Whether `data_type` is a string type, a dictionary of one, or null.
+fn is_text_or_null(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => true,
+        DataType::Dictionary(_, value) => is_text_or_null(value),
+        _ => false,
+    }
+}
+
+/// The keys of a `json_field_text` call; `None` when one is null, which
+/// names no field.
+fn field_keys(path: &[ColumnarValue]) -> DfResult<Option<Vec<&str>>> {
+    let mut keys = Vec::with_capacity(path.len());
+    for arg in path {
+        match arg {
+            ColumnarValue::Scalar(
+                ScalarValue::Utf8(key) | ScalarValue::Utf8View(key) | ScalarValue::LargeUtf8(key),
+            ) => match key {
+                Some(key) => keys.push(key.as_str()),
+                None => return Ok(None),
+            },
+            ColumnarValue::Scalar(ScalarValue::Null) => return Ok(None),
+            ColumnarValue::Scalar(other) => {
+                return exec_err!(
+                    "{JSON_FIELD_TEXT} takes the keys of a field as strings, not {}",
+                    other.data_type()
+                );
+            }
+            ColumnarValue::Array(_) => {
+                return exec_err!(
+                    "{JSON_FIELD_TEXT} takes literal keys, not a path that changes by row"
+                );
+            }
+        }
+    }
+    Ok(Some(keys))
+}
+
+/// The text of the field at `keys` in every document of `json`; all null
+/// when `keys` is `None`.
+pub(crate) fn field_texts_of(json: &ArrayRef, keys: Option<&[&str]>) -> DfResult<ArrayRef> {
+    if let DataType::Dictionary(..) = json.data_type() {
+        // Read each distinct document once, then spread the results by key.
+        let dictionary = json.as_any_dictionary();
+        let values = field_texts_of(dictionary.values(), keys)?;
+        return Ok(take(&values, dictionary.keys(), None)?);
+    }
+    let documents = Documents::new(JSON_FIELD_TEXT, json)?;
+    let mut builder = LargeStringBuilder::with_capacity(json.len(), 0);
+    for row in 0..json.len() {
+        let text = keys
+            .zip(documents.get(row))
+            .and_then(|(keys, json)| field_text(json, keys));
+        builder.append_option(text);
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 /// Whether `data_type` is a union, or a dictionary of one.
@@ -406,7 +550,7 @@ mod tests {
     };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
 
-    use super::{NumberKind, json_get_number_udf};
+    use super::{NumberKind, json_field_text_udf, json_get_number_udf};
 
     /// Documents per run.
     const DOCUMENTS: usize = 2_000;
@@ -768,5 +912,93 @@ mod tests {
             }
             assert_eq!(udf.placement(&[Column, Literal]), MoveTowardsLeafNodes);
         }
+    }
+
+    /// `json_field_text` of `json` at `keys`, from a scalar document and
+    /// from a column of one, which must agree.
+    fn field_text_of(json: Option<&str>, keys: &[&str]) -> Option<String> {
+        let keys: Vec<ColumnarValue> = keys
+            .iter()
+            .map(|key| ColumnarValue::Scalar(ScalarValue::from(*key)))
+            .collect();
+        let read = |document: ColumnarValue| {
+            let mut args = vec![document];
+            args.extend(keys.iter().cloned());
+            let out = call(&json_field_text_udf(), args, 1);
+            let out = out.as_string::<i64>();
+            out.is_valid(0).then(|| out.value(0).to_string())
+        };
+        let scalar = read(ColumnarValue::Scalar(ScalarValue::LargeUtf8(
+            json.map(str::to_string),
+        )));
+        let column = read(ColumnarValue::Array(Arc::new(StringArray::from(vec![
+            json,
+        ]))));
+        assert_eq!(scalar, column, "{json:?} {keys:?}");
+        scalar
+    }
+
+    #[test]
+    fn a_field_reads_as_its_column_text() {
+        let json = r#"{"s":"x \"y\"","n":-1.50,"b":true,"a":["p",2,null,false],
+            "o":{"k":"v"},"m":[{"x":1}],"z":null,"d":"first","d":"second"}"#;
+        let text = |keys: &[&str]| field_text_of(Some(json), keys);
+        assert_eq!(text(&["s"]).as_deref(), Some(r#"x "y""#));
+        assert_eq!(text(&["n"]).as_deref(), Some("-1.50"));
+        assert_eq!(text(&["b"]).as_deref(), Some("true"));
+        assert_eq!(text(&["a"]).as_deref(), Some("p\n2\nfalse"));
+        assert_eq!(text(&["o", "k"]).as_deref(), Some("v"));
+        assert_eq!(text(&["m"]).as_deref(), Some(r#"[{"x":1}]"#));
+        assert_eq!(text(&["d"]).as_deref(), Some("first"));
+        assert_eq!(text(&["o"]), None, "an object");
+        assert_eq!(text(&["z"]), None, "a null");
+        assert_eq!(text(&["missing"]), None);
+        assert_eq!(text(&["s", "deeper"]), None);
+        assert_eq!(field_text_of(Some("{not json"), &["s"]), None);
+        assert_eq!(field_text_of(None, &["s"]), None);
+    }
+
+    #[test]
+    fn a_field_text_call_takes_literal_keys_only() {
+        let udf = json_field_text_udf();
+        let json = ColumnarValue::Scalar(ScalarValue::from(r#"{"a":[1]}"#));
+        let invoke = |path: Vec<ColumnarValue>| {
+            let mut args = vec![json.clone()];
+            args.extend(path);
+            let arg_fields = args
+                .iter()
+                .map(|arg| Arc::new(Field::new("arg", arg.data_type(), true)))
+                .collect();
+            udf.invoke_with_args(ScalarFunctionArgs {
+                args,
+                arg_fields,
+                number_rows: 1,
+                return_field: Arc::new(Field::new("out", DataType::LargeUtf8, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+            })
+        };
+        let position = invoke(vec![
+            ColumnarValue::Scalar(ScalarValue::from("a")),
+            ColumnarValue::Scalar(ScalarValue::Int64(Some(0))),
+        ]);
+        assert!(position.is_err(), "an array position is no key");
+        let per_row = invoke(vec![ColumnarValue::Array(Arc::new(StringArray::from(
+            vec!["a"],
+        )))]);
+        assert!(per_row.is_err(), "a path that changes by row");
+        assert!(udf.return_type(&[DataType::LargeUtf8]).is_err(), "no keys");
+        assert!(
+            udf.return_type(&[DataType::Int64, DataType::Utf8]).is_err(),
+            "not a text column"
+        );
+        assert!(
+            udf.return_type(&[DataType::Utf8, DataType::Int64]).is_err(),
+            "a position, not a key"
+        );
+        assert_eq!(
+            udf.return_type(&[DataType::Utf8View, DataType::Utf8])
+                .expect("keys"),
+            DataType::LargeUtf8
+        );
     }
 }
