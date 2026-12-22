@@ -161,6 +161,7 @@ use crate::{
         manifest::{SuperfileEntry, SuperfileUri},
         query::{
             fts::{IndexedSuperfile, PlanLocations, memos_for_plan},
+            json_index::{JsonColumns, exact_json, json_leaf, value_presence},
             prune::PruneLeaf,
             text_match::{TextMatchCall, TextMatchMode, TextQuery, text_match_call},
             word_distance::word_within_call,
@@ -1616,6 +1617,16 @@ fn lower(
     cols: &IndexedColumns<'_, '_>,
     resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
 ) -> CandidatePlan {
+    // A JSON function on a `json_path` column is looked up in its index.
+    let json = JsonColumns {
+        fts: cols.fts,
+        resolve,
+        field_id: cols.field_id,
+    };
+    // So is a comparison of one's value, as the rows holding its path.
+    if let Some(lookup) = json_leaf(expr, &json).or_else(|| value_presence(expr, &json)) {
+        return lookup;
+    }
     match expr {
         Expr::BinaryExpr(be) => match be.op {
             Operator::And => and_combine(vec![
@@ -2094,6 +2105,14 @@ pub(crate) struct ExactContains {
 pub(crate) enum LeafKind {
     /// The term `needle` itself (`text_match`, a `keyword` equality).
     Term,
+    /// The path presence term `needle` of a `json_path` column
+    /// (`json_contains` on a path of keys, see `json_index::exact_json`):
+    /// its rows are proven, apart from those holding the column's unindexed
+    /// marker, which are doubtful.
+    JsonPath,
+    /// The string term `needle` of a `json_path` column (a `json_get_str`
+    /// equality on a path of keys), read as [`Self::JsonPath`] is.
+    JsonValue,
     /// Every term containing `needle` (`ILIKE '%needle%'`).
     Contains,
     /// Every term containing `needle`, as `lower()` spells it
@@ -2105,6 +2124,18 @@ pub(crate) enum LeafKind {
     /// Every term holding a word within an edit distance of a target, `needle` spelling both
     /// (`__word_within(column, target, max_edits)`, see `FuzzyWord`).
     Fuzzy,
+    /// Every string term of a `json_path` column starting with `needle` (a `json_get_str` prefix
+    /// `LIKE` on a path of keys), read as [`Self::JsonPath`] is.
+    JsonPrefix,
+}
+
+impl LeafKind {
+    /// Whether a `NOT` of the leaf's predicate keeps exactly the rows the leaf's do not. A
+    /// `json_get_str` comparison is NULL on a row with no string at its path, and a `NOT` keeps
+    /// no such row, so its leaves are never negated.
+    pub(crate) fn negates(self) -> bool {
+        !matches!(self, LeafKind::JsonValue | LeafKind::JsonPrefix)
+    }
 }
 
 impl ExactContains {
@@ -2780,6 +2811,7 @@ pub(crate) fn exact_filter(
             .or_else(|| exact_flag(filter, flag_id))
             .or_else(|| exact_keyword_equality(filter, resolve))
             .or_else(|| exact_contains(filter, fts_cols, resolve).map(ExactFilter::Contains))
+            .or_else(|| exact_json(filter, fts_cols, resolve))
             .or_else(|| exact_word_pattern(filter, resolve).map(ExactFilter::Contains))
             .or_else(|| exact_word_within(filter, resolve).map(ExactFilter::Contains)),
     }
@@ -2910,6 +2942,33 @@ fn like_fragments(pattern: &str) -> Option<LikePattern> {
         });
     }
     Some(LikePattern { fragments, any_one })
+}
+
+/// A `LIKE` pattern read as one literal prefix, as Arrow's kernel reads it:
+/// the literal, unescaped, and whether a trailing `%` (or a run of them)
+/// leaves it open; a pattern with no wildcard is the literal alone. `None`
+/// for any other pattern (a wildcard before the end, a `_`), an escape other
+/// than `\`, and a trailing `\`.
+pub(crate) fn like_prefix(pattern: &str, escape_char: Option<char>) -> Option<(String, bool)> {
+    if escape_char.is_some_and(|c| c != LIKE_ESCAPE) {
+        return None;
+    }
+    let LikePattern {
+        mut fragments,
+        any_one,
+    } = like_fragments(pattern)?;
+    if any_one || fragments.len() > 1 {
+        return None;
+    }
+    match fragments.pop() {
+        None => Some((String::new(), !pattern.is_empty())),
+        Some(Fragment {
+            text,
+            at_start: true,
+            at_end,
+        }) => Some((text, !at_end)),
+        Some(_) => None,
+    }
 }
 
 /// Whether a column's analysis is plain `standard`, the only one whose

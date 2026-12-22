@@ -20,7 +20,7 @@ use super::{
     options::BoolMode,
     phrase::{AnyCursor, approx_align, batch_phrase_with_terms},
     scorers::{count_and_planned, count_excluding},
-    search::FetchedTermMemo,
+    search::{FetchedTermMemo, TermLookup},
     sink::{TopKEntry, finish_head},
     work::{MatchWork, atom_cursor_bytes, atom_planned_ranges},
 };
@@ -582,6 +582,42 @@ impl FtsReader {
         Ok((docs, work))
     }
 
+    /// Where the cursors of `tokens` find the dictionary entries `prefetched` lacks, and how many
+    /// ranges finding them read: none when the memo holds every token; the whole dictionary,
+    /// through `dict`, when a step reads it whole (see [`Self::reads_dict_whole`]); and otherwise
+    /// only the blocks those tokens fall in, so a few lookups in a large dictionary read a few
+    /// blocks rather than all of it.
+    async fn cursor_entries(
+        &self,
+        column_id: u32,
+        tokens: &[&str],
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(CursorEntries, u64), FtsError> {
+        if prefetched.is_some_and(|m| m.covers(tokens)) {
+            return Ok((CursorEntries::Memo, 0));
+        }
+        if self.reads_dict_whole(dict) {
+            let (bytes, fetched) = self.query_dict(dict).await?;
+            return Ok((CursorEntries::Whole(bytes), u64::from(fetched)));
+        }
+        let name = &self.columns[column_id as usize].name;
+        let lacking: Vec<usize> = (0..tokens.len())
+            .filter(|&at| !prefetched.is_some_and(|m| m.contains(tokens[at])))
+            .collect();
+        let keys: Vec<Vec<u8>> = lacking
+            .iter()
+            .map(|&at| make_key(name, tokens[at]))
+            .collect();
+        let mut work = MatchWork::default();
+        let found = self.block_entries(&keys, &mut work).await?;
+        let mut entries = vec![None; tokens.len()];
+        for (at, entry) in lacking.into_iter().zip(found) {
+            entries[at] = entry;
+        }
+        Ok((CursorEntries::Entries(entries), work.planned_ranges))
+    }
+
     /// The cursors of `tokens` in `column` that this blob holds, each looked up in `prefetched`
     /// where it holds the token and in the dictionary, read through `dict`, otherwise; and what
     /// building them read.
@@ -593,14 +629,10 @@ impl FtsReader {
         dict: &QueryDict,
     ) -> Result<(Vec<TermCursor>, MatchWork), FtsError> {
         let column_id = self.resolve_column_id(column)?;
-        // The dictionary only for tokens the memo lacks, read through `dict`.
-        let (dict_bytes, fetched) = match prefetched.is_some_and(|m| m.covers(tokens)) {
-            true => (None, false),
-            false => {
-                let (bytes, fetched) = self.query_dict(dict).await?;
-                (Some(bytes), fetched)
-            }
-        };
+        // The entries only of tokens the memo lacks, read through `dict`.
+        let (entries, lookup_ranges) = self
+            .cursor_entries(column_id, tokens, prefetched, dict)
+            .await?;
         let cursors: Vec<TermCursor> = self
             .build_term_cursors_opt(
                 column_id,
@@ -609,7 +641,7 @@ impl FtsReader {
                 CursorUse::Count,
                 None,
                 prefetched,
-                dict_bytes.as_ref().map(Bytes::as_ref),
+                entries.lookup(),
                 false,
             )
             .await?
@@ -618,12 +650,11 @@ impl FtsReader {
             .collect();
         // The cursors are built, so a dictionary `dict` did not keep is let go before the walk and
         // any doc-id map read after it.
-        drop(dict_bytes);
+        drop(entries);
         // The cursors that DID build cost their bytes even when a missing
-        // AND token empties the result. +1 for the dictionary fetch, when
-        // this call made it.
+        // AND token empties the result, plus the dictionary reads this call made.
         let mut work = MatchWork::for_cursors(&cursors);
-        work.planned_ranges += u64::from(fetched);
+        work.planned_ranges += lookup_ranges;
         Ok((cursors, work))
     }
 
@@ -643,13 +674,9 @@ impl FtsReader {
         if tokens.is_empty() {
             return Ok((Vec::new(), MatchWork::default()));
         }
-        let (dict_bytes, fetched) = match prefetched.is_some_and(|m| m.covers(tokens)) {
-            true => (None, false),
-            false => {
-                let (bytes, fetched) = self.query_dict(dict).await?;
-                (Some(bytes), fetched)
-            }
-        };
+        let (entries, lookup_ranges) = self
+            .cursor_entries(column_id, tokens, prefetched, dict)
+            .await?;
         let cursors: Vec<TermCursor> = self
             .build_term_cursors_opt(
                 column_id,
@@ -658,16 +685,16 @@ impl FtsReader {
                 CursorUse::Count,
                 None,
                 prefetched,
-                dict_bytes.as_ref().map(Bytes::as_ref),
+                entries.lookup(),
                 false,
             )
             .await?
             .into_iter()
             .flatten()
             .collect();
-        drop(dict_bytes);
+        drop(entries);
         let mut work = MatchWork::for_cursors(&cursors);
-        work.planned_ranges += u64::from(fetched);
+        work.planned_ranges += lookup_ranges;
         if cursors.len() != tokens.len() {
             return Ok((Vec::new(), work));
         }
@@ -861,7 +888,7 @@ impl FtsReader {
                 CursorUse::Score,
                 None,
                 None,
-                Some(dict_bytes),
+                TermLookup::Whole(dict_bytes),
                 false,
             )
             .await?;
@@ -1044,35 +1071,70 @@ impl FtsReader {
         column: &str,
         tokens: &[&str],
     ) -> Result<(Vec<u64>, MatchWork), FtsError> {
-        self.term_dfs_with_dict(column, tokens, &QueryDict::default())
-            .await
+        let keys = self.term_keys(column, tokens)?;
+        if keys.is_empty() {
+            return Ok((Vec::new(), MatchWork::default()));
+        }
+        let (dict_bytes, fetched) = self.query_dict(&QueryDict::default()).await?;
+        let dict = Self::open_dict(&dict_bytes)?;
+        let entries = keys.iter().map(|key| dict.lookup(key)).collect();
+        let work = MatchWork {
+            planned_ranges: u64::from(fetched),
+            ..MatchWork::default()
+        };
+        self.dfs_of_entries(entries, work).await
     }
 
-    /// [`Self::term_dfs`] with the dictionary read through `dict`, which may already hold it.
+    /// [`Self::term_dfs`] for an estimate: from the whole dictionary when a
+    /// step reads it whole (see [`Self::reads_dict_whole`]), and otherwise
+    /// from the dictionary blocks the tokens fall in. The estimate decides whether the index is
+    /// read at all, so when it says no, the scan has downloaded a few blocks
+    /// rather than a dictionary it never uses.
     pub(crate) async fn term_dfs_with_dict(
         &self,
         column: &str,
         tokens: &[&str],
         dict: &QueryDict,
     ) -> Result<(Vec<u64>, MatchWork), FtsError> {
-        let column_id = self.resolve_column_id(column)?;
-        if tokens.is_empty() {
+        let keys = self.term_keys(column, tokens)?;
+        if keys.is_empty() {
             return Ok((Vec::new(), MatchWork::default()));
         }
-        let (dict_bytes, fetched) = self.query_dict(dict).await?;
-        let dict = Self::open_dict(&dict_bytes)?;
-        let col_meta = &self.columns[column_id as usize];
+        let mut work = MatchWork::default();
+        let entries = if self.reads_dict_whole(dict) {
+            // The dictionary read counts once, when this call made it.
+            let (dict_bytes, fetched) = self.query_dict(dict).await?;
+            work.planned_ranges += u64::from(fetched);
+            let dict = Self::open_dict(&dict_bytes)?;
+            keys.iter().map(|key| dict.lookup(key)).collect()
+        } else {
+            self.block_entries(&keys, &mut work).await?
+        };
+        self.dfs_of_entries(entries, work).await
+    }
 
-        // First pass — pure in-memory dictionary lookups. Absent and inline
-        // tokens get their df here; each PFOR token's header range is
-        // collected for the single batched fetch below, remembering
-        // which token slot it fills so results scatter back in order.
-        let mut dfs = vec![0u64; tokens.len()];
+    /// The dictionary key of each of `tokens` in `column`.
+    fn term_keys(&self, column: &str, tokens: &[&str]) -> Result<Vec<Vec<u8>>, FtsError> {
+        let column_id = self.resolve_column_id(column)?;
+        let name = &self.columns[column_id as usize].name;
+        Ok(tokens.iter().map(|token| make_key(name, token)).collect())
+    }
+
+    /// The document frequency of each dictionary entry (`None` for a term
+    /// the dictionary lacks), adding the header reads to `work`.
+    async fn dfs_of_entries(
+        &self,
+        entries: Vec<Option<DictEntry>>,
+        mut work: MatchWork,
+    ) -> Result<(Vec<u64>, MatchWork), FtsError> {
+        // Absent and inline terms get their df here; each PFOR term's
+        // header range is collected for the single batched fetch below,
+        // remembering which slot it fills so results scatter back in order.
+        let mut dfs = vec![0u64; entries.len()];
         let mut header_ranges: Vec<(usize, usize)> = Vec::new();
         let mut pfor_slots: Vec<(usize, bool)> = Vec::new();
-        for (i, token) in tokens.iter().enumerate() {
-            let key = make_key(&col_meta.name, token);
-            match dict.lookup(&key) {
+        for (i, entry) in entries.into_iter().enumerate() {
+            match entry {
                 None => {}
                 Some(packed) => match packed {
                     DictEntry::Inline { .. } => dfs[i] = 1,
@@ -1097,13 +1159,7 @@ impl FtsReader {
 
         // One coalesced fetch for every PFOR header; `df` is its first 4
         // bytes. Each header is one planned range (pre-coalesce), and its
-        // bytes count as indexed work — the walk read them. The dictionary read counts once, when this
-        // call made it.
-        let mut work = MatchWork {
-            postings_bytes: 0,
-            planned_ranges: u64::from(fetched),
-            kernel_cpu_ns: 0,
-        };
+        // bytes count as indexed work — the walk read them.
         if !header_ranges.is_empty() {
             let fetched = self.fetch_term_postings(&header_ranges).await?;
             work.planned_ranges += header_ranges.len() as u64;
@@ -1294,6 +1350,28 @@ pub struct TermLayout {
     pub bitset_blocks: usize,
     /// Blocks of consecutive doc ids, stored with no doc payload.
     pub run_blocks: usize,
+}
+
+/// The dictionary entries [`FtsReader::cursor_entries`] found for a cursor build.
+enum CursorEntries {
+    /// The memo holds every token.
+    Memo,
+    /// The whole dictionary.
+    Whole(Bytes),
+    /// Each token's entry, in the tokens' order: `None` for one the memo holds or the dictionary
+    /// lacks.
+    Entries(Vec<Option<DictEntry>>),
+}
+
+impl CursorEntries {
+    fn lookup(&self) -> TermLookup<'_> {
+        match self {
+            // Every token is the memo's: the build reads no dictionary.
+            Self::Memo => TermLookup::Read,
+            Self::Whole(bytes) => TermLookup::Whole(bytes),
+            Self::Entries(entries) => TermLookup::Entries(entries),
+        }
+    }
 }
 
 #[cfg(test)]

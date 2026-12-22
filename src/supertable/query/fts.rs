@@ -129,6 +129,7 @@ use crate::{
             bm25,
             bm25::Bm25Params,
             fuzzy_term::FuzzyTerm,
+            json_path::listed_in_term_index,
             reader::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
@@ -1149,7 +1150,14 @@ pub(crate) async fn index_locations_for(
             positions_for: Vec::new(),
         }));
     }
-    let mut owned: Vec<String> = terms.iter().map(|t| (*t).to_owned()).collect();
+    // A term the index may not list is not asked: it stays unknown, so
+    // each superfile's dictionary answers for it (see
+    // `listed_in_term_index`).
+    let mut owned: Vec<String> = terms
+        .iter()
+        .filter(|t| listed_in_term_index(t.as_bytes()))
+        .map(|t| (*t).to_owned())
+        .collect();
     owned.sort_unstable();
     owned.dedup();
     let sorted: Vec<&str> = owned.iter().map(String::as_str).collect();

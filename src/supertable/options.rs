@@ -101,7 +101,11 @@ use crate::{
 };
 #[cfg(test)]
 use crate::{
-    runtime_bridge::bridge_sync_to_async_send, superfile::SuperfileReader,
+    runtime_bridge::bridge_sync_to_async_send,
+    superfile::{
+        SuperfileReader,
+        fts::{analysis::Analyzer, json_path::POSITIONS_REVISION},
+    },
     supertable::manifest::SuperfileEntry,
 };
 
@@ -691,6 +695,12 @@ pub struct SupertableOptions {
     /// of the options, so a test can switch it mid-way.
     #[cfg(test)]
     pub(crate) writes_without_flag_index: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, the superfiles this table writes index its `json_path`
+    /// columns as the analysis before positioned paths did, and record its
+    /// revision, so a test can check what reads and repairs make of such
+    /// files. Shared by every copy of the options, as the flag above.
+    #[cfg(test)]
+    pub(crate) writes_json_path_without_positions: Arc<std::sync::atomic::AtomicBool>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
     /// once per manifest generation from the FULL manifest parts on the
     /// first stripped-summary rescore (consumers open with routing parts,
@@ -797,11 +807,13 @@ pub struct SupertableOptions {
     /// [`CommitError::WriteContentionExhausted`](crate::supertable::CommitError::WriteContentionExhausted).
     /// Each retry refreshes the in-memory state from storage and
     /// rebuilds the commit on top, after a jittered exponential backoff
-    /// (10 ms, doubling to about 640 ms). A race lost to a writer that
-    /// published since the last lost race is not counted, since the table
-    /// made progress. A commit that keeps losing to publishing writers
-    /// still stops after 256 attempts in all, about 2.7 minutes of
-    /// backoff. Default `10`.
+    /// (10 ms, doubling to about 640 ms). In an append's commit, a race lost
+    /// to a writer that published since the last lost race is not counted,
+    /// since the table made progress. Up to this many races lost to a
+    /// manifest list already at the id (a writer still publishing, or one
+    /// that crashed) are not counted between two publishes either. A commit
+    /// that keeps losing to publishing writers still stops after 256 attempts
+    /// in all, about 2.7 minutes of backoff. Default `10`.
     pub max_commit_retries: u32,
     /// How long the table remembers an idempotency token after the commit
     /// that recorded it. Past it the token's entry is dropped when the next
@@ -1076,6 +1088,8 @@ impl SupertableOptions {
             streamed_split_max_open_files: Arc::default(),
             #[cfg(test)]
             writes_without_flag_index: Arc::default(),
+            #[cfg(test)]
+            writes_json_path_without_positions: Arc::default(),
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
             partition_strategy: None,
@@ -1750,6 +1764,16 @@ impl SupertableOptions {
         self
     }
 
+    /// Store typed JSON paths for `columns` (each a name and the most paths
+    /// a superfile types) in the schema the table is created with, which
+    /// the table's first manifest records as its schema document.
+    pub(crate) fn with_json_paths(mut self, columns: &[(String, usize)]) -> Self {
+        if !columns.is_empty() {
+            self.table_schema = Arc::new((*self.table_schema).clone().with_json_paths(columns));
+        }
+        self
+    }
+
     /// Range-index `columns` in the schema the table is created with, which
     /// the table's first manifest records as its schema document.
     pub(crate) fn with_range_indexes(mut self, columns: &[String]) -> Self {
@@ -1792,6 +1816,17 @@ pub(crate) fn builder_options_for(
         .load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(test))]
     let written_without = false;
+    #[cfg(test)]
+    if options
+        .writes_json_path_without_positions
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        for fc in &mut fts_configs {
+            if fc.analyzer == Analyzer::JsonPath {
+                fc.carried_analysis_revision = Some(POSITIONS_REVISION - 1);
+            }
+        }
+    }
     if keeps_flag_index(&scalar_schema) && !written_without {
         fts_configs.push(FtsConfig::flags());
         outside_schema.push((FLAGS_COLUMN.to_owned(), FieldId::FLAGS));
@@ -1805,7 +1840,8 @@ pub(crate) fn builder_options_for(
     .with_vector_layout(options.vector_layout)
     .with_schema_id(schema.schema_id())
     .with_field_ids_outside_schema(outside_schema)
-    .with_range_columns(schema.range_columns());
+    .with_range_columns(schema.range_columns())
+    .with_json_paths(schema.json_paths_columns());
     // A table with a disk cache keeps its build's temporary files beside it.
     let builder = match &options.disk_cache {
         Some(_) => builder.with_scratch(options.scratch_dir()),

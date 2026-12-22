@@ -128,6 +128,7 @@ use crate::{
             skip::{ColumnTypeGuard, file_lacks_column},
             sql::term_counts_batch,
             time_buckets::{Spanned, TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
+            typed_path_agg::read_typed_stats,
             value_count_carry::{counts_of, counts_without, take_off},
         },
         schema::{DECIMAL128_PRECISION, DECIMAL128_SCALE, FieldId},
@@ -289,6 +290,7 @@ pub(crate) async fn prepare_aggregate_inputs(
     state: &SessionState,
 ) -> Result<(), QueryError> {
     read_value_frequencies(plan).await?;
+    read_typed_stats(plan).await;
     let mut sources: Vec<Arc<dyn TableSource>> = Vec::new();
     let mut aggregated: Vec<Arc<dyn TableSource>> = Vec::new();
     // The columns the plan groups by alone, and the tables it reads: term

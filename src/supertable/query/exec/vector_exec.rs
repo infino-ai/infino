@@ -1380,7 +1380,8 @@ mod tests {
     fn vector_search_where_two_likes_reads_the_dictionary_once_when_it_is_kept() {
         // A vector search filtered by two `LIKE`s, on a table read lazily from its store.
         //  - with room, the dictionary is read once for both expansions, the estimate and the match;
-        //  - with no room or no limit, it is read at each of those steps;
+        //  - with no room or no limit, the expansions, the estimate and the match read only the
+        //    blocks their terms fall in, and the dictionary is never read whole;
         //  - the rows are the same.
         // This test pins the filtered vector search reading the dictionary once.
         let dim = 16;
@@ -1399,7 +1400,7 @@ mod tests {
         assert_eq!(kept_rows, unlimited_rows, "the same rows with no limit");
         assert_eq!(
             (kept, plain, unlimited),
-            (1, 4, 4),
+            (1, 0, 0),
             "dictionary reads: kept, no room, no limit"
         );
     }
@@ -1408,7 +1409,8 @@ mod tests {
     fn sql_where_two_likes_reads_the_dictionary_once_when_it_is_kept() {
         // A SQL query filtered by two `LIKE`s, on a table read lazily from its store.
         //  - with room, the dictionary is read once for both expansions, the estimate and the match;
-        //  - with no room or no limit, it is read at each of those steps;
+        //  - with no room or no limit, each step reads only the blocks its terms fall in, and the
+        //    dictionary is never read whole;
         //  - the rows are the same.
         // This test pins a SQL `LIKE` reading the dictionary once.
         let dim = 16;
@@ -1421,9 +1423,11 @@ mod tests {
         assert!(!kept_rows.is_empty(), "the filter matches rows");
         assert_eq!(kept_rows, plain_rows, "the same rows either way");
         assert_eq!(kept_rows, unlimited_rows, "the same rows with no limit");
-        assert_eq!(kept, 1, "read once when kept");
-        assert!(plain > 1, "read at each step without room ({plain} reads)");
-        assert_eq!(unlimited, plain, "with no limit, read at each step too");
+        assert_eq!(
+            (kept, plain, unlimited),
+            (1, 0, 0),
+            "dictionary reads: kept, no room, no limit"
+        );
     }
 
     #[test]
@@ -1432,7 +1436,8 @@ mod tests {
         // term index, so each term is looked up in the file's dictionary.
         //  - with room, the two terms share one dictionary read before the `ILIKE` walk reads its
         //    own;
-        //  - with no room or no limit, each term reads it;
+        //  - with no room or no limit, the terms read only the blocks they fall in, and only the
+        //    `ILIKE` walk reads the dictionary whole;
         //  - the rows are the same.
         // This test pins the `text_match` columns going first, so they share the dictionary before
         // the `ILIKE` walk lets it go.
@@ -1449,7 +1454,7 @@ mod tests {
         assert_eq!(kept_rows, unlimited_rows, "the same rows with no limit");
         assert_eq!(
             (kept, plain, unlimited),
-            (2, 3, 3),
+            (2, 1, 1),
             "dictionary reads: kept, no room, no limit"
         );
     }
@@ -1459,7 +1464,7 @@ mod tests {
         // `token_match` of a term and a negated term on one file, on a table with no term index, so
         // both walks look their terms up in the file's dictionary.
         //  - with room, the positive and the negated walk share one dictionary read;
-        //  - with no room or no limit, each walk reads it;
+        //  - with no room or no limit, each walk reads only the blocks its terms fall in;
         //  - the hits are the same.
         // This test pins the match kernel sharing the dictionary between its two walks.
         let dim = 16;
@@ -1480,7 +1485,7 @@ mod tests {
         assert_eq!(kept_hits, unlimited_hits, "the same hits with no limit");
         assert_eq!(
             (kept, plain, unlimited),
-            (1, 2, 2),
+            (1, 0, 0),
             "dictionary reads: kept, no room, no limit"
         );
     }

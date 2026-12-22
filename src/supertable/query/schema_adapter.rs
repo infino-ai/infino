@@ -12,29 +12,46 @@
 //! written before ids, to a typed null when the file predates the column,
 //! and through the engine's one cast kernel when the file holds the column
 //! in another type. A file matching the table rewrites nothing.
+//!
+//! A file that stores a JSON column's paths typed (`superfile::json_paths`)
+//! lists each typed path as a field of its own, with the path's route in the
+//! field's metadata. A call `json_get_int`, `json_get_float`,
+//! `json_get_bool` or `json_get_str` on that column, every step a literal
+//! key, reads that field where the route says the file answers the call
+//! from it: the field itself, the field cast to `Float64`, or null where no
+//! row holds a value the call reads. Every other call is left to parse the
+//! text, so each file answers in its own way and every answer is the
+//! function's.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use arrow_schema::SchemaRef;
 use datafusion::{
     common::{
         Result, ScalarValue,
         metadata::FieldMetadata,
-        tree_node::{Transformed, TransformedResult, TreeNode},
+        tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
     },
     error::DataFusionError,
     physical_expr::{
-        PhysicalExpr,
+        PhysicalExpr, ScalarFunctionExpr,
         expressions::{CastExpr, Column, Literal},
     },
     physical_expr_adapter::{PhysicalExprAdapter, PhysicalExprAdapterFactory},
 };
 
-use crate::supertable::{
-    manifest::ManifestSnapshot,
-    schema::{
-        LegacyNames, PhysicalKind, PhysicalSchema, TableSchema, cast::CAST_OPTIONS,
-        map::FileSchemaMap,
+use crate::{
+    superfile::{
+        fts::json_path::{PathStep, encode_path},
+        json_paths::Answer,
+        json_paths_scan::route_of,
+    },
+    supertable::{
+        manifest::ManifestSnapshot,
+        schema::{
+            LegacyNames, PhysicalKind, PhysicalSchema, TableSchema, cast::CAST_OPTIONS,
+            map::FileSchemaMap,
+        },
     },
 };
 
@@ -68,10 +85,13 @@ impl PhysicalExprAdapterFactory for TableExprAdapterFactory {
             &self.id_column,
             &PhysicalSchema::of_stored_schema(&physical_file_schema).resolved(&self.legacy),
         );
+        let typed = TypedFields::of(&physical_file_schema);
         Ok(Arc::new(TableExprAdapter {
+            table: Arc::clone(&self.table),
             logical: logical_file_schema,
             physical: physical_file_schema,
             map,
+            typed,
         }))
     }
 }
@@ -80,24 +100,138 @@ impl PhysicalExprAdapterFactory for TableExprAdapterFactory {
 /// one file's schema (`physical`).
 #[derive(Debug)]
 struct TableExprAdapter {
+    table: Arc<TableSchema>,
     logical: SchemaRef,
     physical: SchemaRef,
     map: FileSchemaMap,
+    typed: TypedFields,
 }
+
+/// The typed JSON path fields of one file's schema, by the JSON column's
+/// table id and the encoded path: each field's index and its answers.
+#[derive(Debug, Default)]
+struct TypedFields(HashMap<(u32, String), (usize, [Answer; 4])>);
+
+impl TypedFields {
+    fn of(physical: &SchemaRef) -> Self {
+        Self(
+            physical
+                .fields()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, field)| {
+                    let (field_id, path, answers) = route_of(field)?;
+                    Some(((field_id, path.to_string()), (index, answers)))
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The JSON functions a typed path answers, in the order of a route's
+/// answers.
+const JSON_FUNCTIONS: [&str; 4] = [
+    "json_get_int",
+    "json_get_float",
+    "json_get_bool",
+    "json_get_str",
+];
 
 impl PhysicalExprAdapter for TableExprAdapter {
     fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
-        expr.transform(|expr| {
+        if self.typed.0.is_empty() {
+            return expr
+                .transform(|expr| {
+                    let Some(column) = expr.downcast_ref::<Column>().cloned() else {
+                        return Ok(Transformed::no(expr));
+                    };
+                    self.rewrite_column(expr, &column)
+                })
+                .data();
+        }
+        // A JSON function call is matched before its arguments are
+        // rewritten, so the call is replaced whole.
+        expr.transform_down(|expr| {
+            if let Some(typed) = self.typed_call(&expr)? {
+                // The call is the file's column now: nothing under it is read.
+                return Ok(Transformed::new(typed, true, TreeNodeRecursion::Jump));
+            }
             let Some(column) = expr.downcast_ref::<Column>().cloned() else {
                 return Ok(Transformed::no(expr));
             };
-            self.rewrite_column(expr, &column)
+            // What replaces a column reads the file whole: a cast of the
+            // column it wraps is not to be cast again.
+            let rewritten = self.rewrite_column(expr, &column)?;
+            Ok(if rewritten.transformed {
+                Transformed::new(rewritten.data, true, TreeNodeRecursion::Jump)
+            } else {
+                rewritten
+            })
         })
         .data()
     }
 }
 
 impl TableExprAdapter {
+    /// What reads `expr` in this file when it is a JSON function call this
+    /// file answers from a typed path: the path's field, that field cast to
+    /// the call's type, or a null of it. `None` for any other expression,
+    /// which is rewritten as usual.
+    fn typed_call(&self, expr: &Arc<dyn PhysicalExpr>) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+        if self.typed.0.is_empty() {
+            return Ok(None);
+        }
+        let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() else {
+            return Ok(None);
+        };
+        let Some(function) = JSON_FUNCTIONS.iter().position(|f| *f == call.name()) else {
+            return Ok(None);
+        };
+        let [document, keys @ ..] = call.args() else {
+            return Ok(None);
+        };
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let Some(column) = document.downcast_ref::<Column>() else {
+            return Ok(None);
+        };
+        let Some(field) = self.table.field_named(column.name()) else {
+            return Ok(None);
+        };
+        let Some(keys) = keys
+            .iter()
+            .map(|key| match key.downcast_ref::<Literal>()?.value() {
+                ScalarValue::Utf8(Some(k))
+                | ScalarValue::LargeUtf8(Some(k))
+                | ScalarValue::Utf8View(Some(k)) => Some(k.as_str()),
+                _ => None,
+            })
+            .collect::<Option<Vec<&str>>>()
+        else {
+            return Ok(None);
+        };
+        let steps: Vec<PathStep<'_>> = keys.into_iter().map(PathStep::Key).collect();
+        let Some(&(index, answers)) = self.typed.0.get(&(field.id.0, encode_path(&steps))) else {
+            return Ok(None);
+        };
+        let return_type = call.return_type();
+        let leaf = self.physical.field(index);
+        let read: Arc<dyn PhysicalExpr> = Arc::new(Column::new(leaf.name(), index));
+        Ok(match answers[function] {
+            Answer::Parse => None,
+            Answer::Null => Some(Arc::new(Literal::new(
+                ScalarValue::Null.cast_to(return_type)?,
+            ))),
+            Answer::Column | Answer::Cast if leaf.data_type() == return_type => Some(read),
+            Answer::Column | Answer::Cast => Some(Arc::new(CastExpr::new(
+                read,
+                return_type.clone(),
+                Some(CAST_OPTIONS),
+            ))),
+        })
+    }
+
     fn rewrite_column(
         &self,
         expr: Arc<dyn PhysicalExpr>,

@@ -72,7 +72,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     catalog::{CatalogProviderList, MemoryCatalogProviderList},
     common::{
-        Column, DFSchema, ScalarValue,
+        Column, DFSchema, ScalarValue, TableReference,
         tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     dataframe::DataFrame,
@@ -118,12 +118,14 @@ use crate::{
                 match_exec::{MatchTopK, register_match},
                 vector_exec::register_vector_search,
             },
+            json_aggregate_presence::AggregatePathPresence,
             json_functions::register_json_functions,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
             range_counts::RangeBucket,
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
             text_match::{BindTextMatch, register_text_match},
+            typed_path_agg::TypedPathStatsAggregate,
             word_distance::WordDistanceRewrite,
         },
         reader_cache::disk::ForegroundQueryGuard,
@@ -378,14 +380,18 @@ const HASH_SET_TRAILING_CONTROL_BYTES: usize = 16;
 /// What a kept statement's parse found about its tables, for a later run to
 /// register them as the parse would have: the catalog tables it names,
 /// whether running it reads their data, whether it can use their column
-/// statistics, whether it shows their columns' declared types, and the
-/// columns it may name.
+/// statistics, whether it shows their columns' declared types, whether it
+/// describes the whole catalog, and the columns it may name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeptTables {
     pub(crate) names: Vec<String>,
     pub(crate) reads_data: bool,
     pub(crate) statistics: bool,
     pub(crate) declared_types: bool,
+    /// Whether the statement reads `information_schema`, directly or through
+    /// a `SHOW` statement the planner rewrites into it. Never true in a kept
+    /// entry: such a statement is planned afresh each time.
+    pub(crate) describes_catalog: bool,
     /// The columns the statement may name, when it can only read those
     /// (see [`NamedColumns`]); `None` when it may read every column.
     pub(crate) columns: Option<Arc<NamedColumns>>,
@@ -645,6 +651,12 @@ pub(crate) fn sql_session_context(
     // of the rules below and of the next pass's filter pushdown.
     ctx.add_optimizer_rule(Arc::new(WordDistanceRewrite));
     ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
+    // The same for a JSON value on a typed path, from the typed footers'
+    // statistics, ahead of the presence filter below.
+    ctx.add_optimizer_rule(Arc::new(TypedPathStatsAggregate));
+    // An aggregate of a JSON value that skips its nulls reads only the rows
+    // holding the value's path, filtered ahead of the next pass's pushdown.
+    ctx.add_optimizer_rule(Arc::new(AggregatePathPresence));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
     ctx.add_optimizer_rule(Arc::new(MatchTopK));
     // Each `text_match` call split by the analyzer of the column it reads,
@@ -1491,7 +1503,9 @@ impl Supertable {
             None => provider,
         };
         // Registering the table we just built is ours to get right.
-        ctx.register_table(name, Arc::new(provider))
+        // By its exact name, the one the statement resolved: `"Docs"` reads
+        // `Docs`. A `&str` is parsed as SQL, which would fold it to `docs`.
+        ctx.register_table(TableReference::bare(name), Arc::new(provider))
             .map_err(QueryError::internal)?;
         Ok(reader)
     }
@@ -2004,8 +2018,8 @@ mod tests {
     fn a_metered_scan_estimates_from_the_term_index() {
         // `title LIKE 'shared %'` on 3 superfiles, every row matches.
         //  - every superfile is scanned, so no postings are read.
-        //  - the only reads that differ are the estimate's: 2 per superfile
-        //    without the index, 0 with it.
+        //  - the only reads that differ are the estimate's: the dictionary and
+        //    the term's header, 2 per superfile, without the index, 0 with it.
         // This test pins that the SQL scan passes the term index to the
         // estimate.
         let plain = broad_scan_planned_reads(false);

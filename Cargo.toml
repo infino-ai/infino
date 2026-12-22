@@ -1,6 +1,6 @@
 [package]
 name = "infino"
-version = "1.2.1"
+version = "1.3.0"
 edition = "2024"
 # Pinned to the toolchain in rust-toolchain.toml. The vector SIMD path
 # uses AVX-512 intrinsics stabilized in 1.89 and std APIs from 1.87, so
@@ -251,6 +251,10 @@ datafusion = "54"
 # JSON accessors over text columns (`json_get_str`, `->`, `->>`, ...).
 # Its minor tracks DataFusion's major, so bump the two together.
 datafusion-functions-json = "0.54"
+# The `json_path` analyzer parses with the parser the JSON functions above
+# read with, so a value is indexed as exactly what `json_get_str` returns.
+# Already built through `datafusion-functions-json`; bump the two together.
+jiter = "0.15"
 # `macros` enables `#[tokio::test]` for the async DataFusion
 # integration tests; runtime weight on a release build is just the
 # proc-macro, so we keep it in [dependencies] rather than re-listing

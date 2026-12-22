@@ -14,6 +14,7 @@
 //! scan, so it never lists a table that can't be opened.
 
 mod cancel;
+mod described;
 pub mod hosted;
 mod index_spec;
 mod manifest;
@@ -71,11 +72,13 @@ use datafusion::{
         },
     },
 };
+use described::DescribedTable;
 use futures::{StreamExt, TryStreamExt, stream};
 pub(crate) use index_spec::DEFAULT_ROT_SEED;
-pub use index_spec::{FtsField, IndexSpec};
+pub use index_spec::{FtsField, IndexSpec, JsonPaths};
 use manifest::{
-    TableEntry, VectorEntry, commit_catalog, read_catalog, schema_from_ipc, schema_to_ipc,
+    CatalogBody, TableEntry, VectorEntry, commit_catalog, read_catalog, schema_from_ipc,
+    schema_to_ipc,
 };
 pub use options::{ColdFetchMode, ConnectOptions, KeepBetweenQueries};
 pub use table::Supertable;
@@ -116,19 +119,21 @@ const READ_ONLY_REFUSAL: &str =
 /// that pool for its own work (manifest decode, local file reads), so the bound stays well below
 /// it: opens waiting on one table's build can never take every thread and stall the build they
 /// wait on. Past it, an open runs on the calling thread, as it did before a cancel could reach it.
+/// An `information_schema` describe takes a slot too, and waits for one rather than run inline.
 const MAX_CANCELLABLE_OPENS: usize = 64;
 
 /// The aggregates a statement may select and still read no statistics: a table's row count, which
 /// the manifest holds. Matched against a call's printed text, upper-cased.
 const ROW_COUNTS: [&str; 2] = ["COUNT(*)", "COUNT(1)"];
 
-/// Most catalog tables one `information_schema` query opens at once. Such a query registers every
-/// table, and a cold open loads the table's whole manifest, so opening them one by one made the
-/// query as slow as the sum of all opens. Well below [`MAX_CANCELLABLE_OPENS`], so one query
-/// leaves slots for others.
-const SCHEMA_OPEN_CONCURRENCY: usize = 16;
+/// Most catalog tables one `information_schema` query describes at once. Such a query registers
+/// every table: it reads the catalog once, then each describe reads the table's pointer and list
+/// from storage, so describing them one by one would make the query as slow as the sum of those
+/// reads. Well below
+/// [`MAX_CANCELLABLE_OPENS`], so one query leaves slots for others.
+const SCHEMA_DESCRIBE_CONCURRENCY: usize = 16;
 
-/// Slots for the opens [`MAX_CANCELLABLE_OPENS`] bounds.
+/// Slots for the opens and describes [`MAX_CANCELLABLE_OPENS`] bounds.
 static CANCELLABLE_OPENS: Semaphore = Semaphore::const_new(MAX_CANCELLABLE_OPENS);
 
 #[cfg(feature = "detailed-tracing")]
@@ -144,8 +149,8 @@ use crate::{
         op_stats::{self, OpStatsCollector},
     },
     storage::{
-        AzureStorageProvider, GcsStorageProvider, LocalFsStorageProvider, S3StorageProvider,
-        StorageError, StorageProvider,
+        AzureStorageProvider, GcsStorageProvider, LocalFsStorageProvider, PrefixedStorageProvider,
+        S3StorageProvider, StorageError, StorageProvider,
         gcs::{GCS_BEARER_TOKEN_OPTION, SwappableGcpCredential},
     },
     superfile::{
@@ -159,7 +164,10 @@ use crate::{
     supertable::{
         Supertable as SupertableHandle,
         gc::RECLAIM_CONCURRENCY,
-        manifest::{ManifestSnapshot, disk_cache::MetadataDiskCache},
+        manifest::{
+            ManifestLoadError, ManifestSnapshot, commit::POINTER_PATH,
+            disk_cache::MetadataDiskCache,
+        },
         options::SupertableOptions,
         query::{
             covered_agg::prepare_aggregate_inputs,
@@ -167,7 +175,7 @@ use crate::{
             sql::{KeptTables, NamedColumns, SessionTemplate, StatementPlans},
         },
         reader_cache::{DiskCacheConfig, DiskCacheError, DiskCacheStore},
-        schema::{ColumnIndex, TableSchema, change::SchemaPatch, error::SchemaError},
+        schema::{ColumnIndex, TableSchema, change::SchemaPatch, error::SchemaError, sql_schema},
     },
     utils::{
         disk::disk_space,
@@ -556,6 +564,22 @@ impl Connection {
         indexes
             .check_ranges(&schema)
             .map_err(|e| e.with_context("create_table", Some(name)))?;
+        indexes
+            .check_json_paths(&schema)
+            .map_err(|e| e.with_context("create_table", Some(name)))?;
+        // The hosted service's table declaration has no typed JSON paths
+        // yet: refuse them rather than create a table without them.
+        if indexes.has_json_paths()
+            && !matches!(
+                self.inner.store,
+                CatalogStore::Memory(_) | CatalogStore::Storage { .. }
+            )
+        {
+            return Err(InfinoError::Unsupported(
+                "typed JSON paths need a local or storage-backed connection".to_string(),
+            )
+            .with_context("create_table", Some(name)));
+        }
         let (fts_cfg, vec_cfg) = indexes.to_configs();
         // A companion is a table on storage beside this one; a catalog with
         // no storage, or one forwarding to a hosted service, has nowhere to
@@ -579,6 +603,7 @@ impl Connection {
                 )
                 .map_err(|e| e.with_context("create_table", Some(name)))?
                 .with_range_indexes(indexes.range_columns())
+                .with_json_paths(&indexes.json_paths_columns())
                 .with_keep_between_queries(self.inner.options.keep_between_queries);
                 let handle = SupertableHandle::create(opts)
                     .map_err(|e| InfinoError::from(e).with_context("create_table", Some(name)))?;
@@ -685,7 +710,8 @@ impl Connection {
                     config::global(),
                 )
                 .map_err(|e| e.with_context("create_table", Some(name)))?
-                .with_range_indexes(indexes.range_columns());
+                .with_range_indexes(indexes.range_columns())
+                .with_json_paths(&indexes.json_paths_columns());
                 if let Some((cache, manifest_cache)) = disk_cache {
                     opts = opts
                         .with_disk_cache(cache)
@@ -859,12 +885,51 @@ impl Connection {
         name: &str,
         context: &'static str,
     ) -> Result<ResolvedTable, InfinoError> {
-        let (body, _etag) = bridge_on_runtime(read_catalog(root.as_ref()), &shared_io_runtime())
-            .map_err(|e| e.with_context(context, Some(name)))?;
+        let body = read_catalog_body(root).map_err(|e| e.with_context(context, Some(name)))?;
         let entry = body.tables.get(name).ok_or_else(|| {
             InfinoError::NotFound(name.to_string()).with_context(context, Some(name))
         })?;
+        self.resolve_entry(name, entry, context, || {
+            Ok(backend_to_provider(
+                &self.inner.backend.join(&entry.location),
+                &self.inner.options,
+                Arc::clone(&self.inner.usage_meter),
+                self.inner.gcs_credential.as_ref(),
+            )?
+            .expect("non-memory backend yields a storage provider"))
+        })
+    }
 
+    /// Table `name` as `body` lists it, read through one prefix of the
+    /// catalog's own storage: a describe of every table reads the catalog once
+    /// and builds no storage client per table.
+    fn resolve_listed(
+        &self,
+        root: &Arc<dyn StorageProvider>,
+        body: &CatalogBody,
+        name: &str,
+        context: &'static str,
+    ) -> Result<ResolvedTable, InfinoError> {
+        let entry = body.tables.get(name).ok_or_else(|| {
+            InfinoError::NotFound(name.to_string()).with_context(context, Some(name))
+        })?;
+        self.resolve_entry(name, entry, context, || {
+            Ok(Arc::new(PrefixedStorageProvider::new(
+                Arc::clone(root),
+                entry.location.clone(),
+            )))
+        })
+    }
+
+    /// The options of the table `entry` records, reading through the storage
+    /// `storage` builds once the recorded spec has checked out.
+    fn resolve_entry(
+        &self,
+        name: &str,
+        entry: &TableEntry,
+        context: &'static str,
+        storage: impl FnOnce() -> Result<Arc<dyn StorageProvider>, InfinoError>,
+    ) -> Result<ResolvedTable, InfinoError> {
         let schema =
             schema_from_ipc(&entry.schema_ipc).map_err(|e| e.with_context(context, Some(name)))?;
         // Rebuild the index spec from the recorded declarations and
@@ -927,15 +992,7 @@ impl Connection {
             );
         }
         let (fts_cfg, vec_cfg) = spec.to_configs();
-
-        let storage = backend_to_provider(
-            &self.inner.backend.join(&entry.location),
-            &self.inner.options,
-            Arc::clone(&self.inner.usage_meter),
-            self.inner.gcs_credential.as_ref(),
-        )
-        .map_err(|e| e.with_context(context, Some(name)))?
-        .expect("non-memory backend yields a storage provider");
+        let storage = storage().map_err(|e| e.with_context(context, Some(name)))?;
         let options = build_options(
             schema,
             fts_cfg,
@@ -1000,10 +1057,40 @@ impl Connection {
                 .schema_document(name)
                 .map_err(|e| e.with_context("schema", Some(name)));
         }
+        self.local_schema(name, "schema").map(|(schema, _)| schema)
+    }
+
+    /// A local table's schema document and its id column, as
+    /// [`Self::schema`] reads them: on a storage-backed catalog from a handle
+    /// already open, or else from the catalog, then the table's pointer and
+    /// list alone, never by opening it; on an in-memory catalog from the table's handle, which
+    /// lives in memory and reads nothing to open. `context` names the
+    /// operation in any error.
+    fn local_schema(
+        &self,
+        name: &str,
+        context: &'static str,
+    ) -> Result<(TableSchema, String), InfinoError> {
+        self.local_schema_listed(name, None, context)
+    }
+
+    /// [`Self::local_schema`], resolving the table from `listed` when the
+    /// caller has read the catalog already: a statement describing every
+    /// table reads the catalog once, then each table's pointer and list. A
+    /// table `listed` names that is gone by then is [`InfinoError::NotFound`].
+    fn local_schema_listed(
+        &self,
+        name: &str,
+        listed: Option<&CatalogBody>,
+        context: &'static str,
+    ) -> Result<(TableSchema, String), InfinoError> {
         match &self.inner.store {
             CatalogStore::Memory(_) => {
                 let handle = self.open_table_handle(name)?;
-                Ok((*handle.table_schema()).clone())
+                Ok((
+                    (*handle.table_schema()).clone(),
+                    handle.options().id_column.clone(),
+                ))
             }
             CatalogStore::Storage { root, handles, .. } => {
                 // A handle already open answers with the document it holds,
@@ -1013,7 +1100,10 @@ impl Connection {
                 if let Some(handle) = live_handle(handles, name) {
                     let _ = handle.ensure_fresh();
                     if !handle.pointer_vanished() {
-                        return Ok((*handle.table_schema()).clone());
+                        return Ok((
+                            (*handle.table_schema()).clone(),
+                            handle.options().id_column.clone(),
+                        ));
                     }
                 }
                 // Otherwise the pointer and the list, and nothing of the
@@ -1023,24 +1113,53 @@ impl Connection {
                 // reason to pay that — or to hold a handle — and a describe
                 // of every table in a database must fit in memory whatever
                 // the tables' width.
-                let resolved = self.resolve_table(root, name, "schema")?;
+                let resolved = match listed {
+                    Some(body) => self.resolve_listed(root, body, name, context)?,
+                    None => self.resolve_table(root, name, context)?,
+                };
                 let document = bridge_on_runtime(
                     ManifestSnapshot::read_schema_document(resolved.storage.as_ref()),
                     &shared_io_runtime(),
                 )
-                .map_err(|e| InfinoError::from(e).with_context("schema", Some(name)))?;
+                .map_err(|e| match e {
+                    // A table the caller's catalog read lists whose pointer or
+                    // list is gone was dropped since that read: not there, as
+                    // a table the catalog no longer lists is.
+                    ManifestLoadError::PointerNotFound
+                    | ManifestLoadError::Storage(StorageError::NotFound { .. })
+                        if listed.is_some() =>
+                    {
+                        InfinoError::NotFound(name.to_string()).with_context(context, Some(name))
+                    }
+                    e => InfinoError::from(e).with_context(context, Some(name)),
+                })?;
                 // A list from before the document was carried: the schema is
                 // the creation record's, as an open reads it.
-                Ok(document
+                let schema = document
                     .map(|document| (*document).clone())
-                    .unwrap_or_else(|| (*resolved.options.table_schema).clone()))
+                    .unwrap_or_else(|| (*resolved.options.table_schema).clone());
+                Ok((schema, resolved.options.id_column))
             }
             #[cfg(feature = "remote")]
             CatalogStore::Remote(_) => Err(InfinoError::Backend(
                 "internal: a remote connection answers a describe above".to_string(),
             )
-            .with_context("schema", Some(name))),
+            .with_context(context, Some(name))),
         }
+    }
+
+    /// The columns `name` declares as SQL shows them (`DESCRIBE`,
+    /// `information_schema`): the schema a table opened for a statement that
+    /// shows its columns plans against, built from [`Self::local_schema`]
+    /// without opening the table, resolving it from `listed` when the caller
+    /// has read the catalog already.
+    fn declared_sql_schema(
+        &self,
+        name: &str,
+        listed: Option<&CatalogBody>,
+    ) -> Result<SchemaRef, InfinoError> {
+        let (schema, id_column) = self.local_schema_listed(name, listed, "query_sql")?;
+        Ok(sql_schema(schema.stored_schema(&id_column)))
     }
 
     /// Change the schema of table `name` by merging `patch` into it, or
@@ -1136,9 +1255,11 @@ impl Connection {
     /// object store's own delete semantics (deleting a missing key is not an
     /// error), which the whole engine is built on.
     ///
-    /// Unregistering is always logical and O(1): the `name → location`
-    /// entry leaves the catalog, and readers pinned to a pre-drop
-    /// snapshot keep working. `purge` additionally deletes the table's
+    /// Unregistering is O(1): the `name → location` entry leaves the
+    /// catalog and the table's pointer is deleted, so a connection elsewhere
+    /// that has the table open stops serving it at its next pointer check.
+    /// Readers pinned to a pre-drop snapshot keep working. `purge`
+    /// additionally deletes the table's
     /// storage subtree (its unique per-creation location) after the
     /// catalog commit — the name is gone first, so a crash mid-purge
     /// can only leave unreferenced orphans, never a half-deleted live
@@ -1204,28 +1325,53 @@ impl Connection {
                     &shared_io_runtime(),
                 )
                 .map_err(|e| e.with_context("drop_table", Some(name)))?;
-                if let (true, Some(location)) = (purge, location) {
-                    // Delete everything under the table's unique
-                    // location. Listing is component-aware, so a sibling
-                    // location sharing a string prefix never matches;
-                    // deletes are idempotent, so re-running after a
-                    // partial failure converges. At most
-                    // `RECLAIM_CONCURRENCY` in flight, as GC deletes: a
-                    // table can hold many thousands of objects, and dialing
-                    // a connection for each at once crowds the client.
-                    bridge_on_runtime(
-                        async {
-                            let objects = root.list_with_prefix(&location).await?;
-                            stream::iter(&objects)
-                                .map(|uri| root.delete(uri))
-                                .buffer_unordered(RECLAIM_CONCURRENCY)
-                                .try_collect::<()>()
-                                .await?;
-                            Ok::<(), StorageError>(())
-                        },
-                        &shared_io_runtime(),
-                    )
-                    .map_err(|e| InfinoError::from(e).with_context("drop_table", Some(name)))?;
+                match (purge, location) {
+                    (true, Some(location)) => {
+                        // Delete everything under the table's unique
+                        // location. Listing is component-aware, so a sibling
+                        // location sharing a string prefix never matches;
+                        // deletes are idempotent, so re-running after a
+                        // partial failure converges. At most
+                        // `RECLAIM_CONCURRENCY` in flight, as GC deletes: a
+                        // table can hold many thousands of objects, and dialing
+                        // a connection for each at once crowds the client.
+                        bridge_on_runtime(
+                            async {
+                                let objects = root.list_with_prefix(&location).await?;
+                                stream::iter(&objects)
+                                    .map(|uri| root.delete(uri))
+                                    .buffer_unordered(RECLAIM_CONCURRENCY)
+                                    .try_collect::<()>()
+                                    .await?;
+                                Ok::<(), StorageError>(())
+                            },
+                            &shared_io_runtime(),
+                        )
+                        .map_err(|e| InfinoError::from(e).with_context("drop_table", Some(name)))?;
+                    }
+                    // Without purge every file of the table stays but its
+                    // pointer. Another connection that has the table open
+                    // checks that pointer, and its absence is how it learns
+                    // the table was dropped and opens whatever the catalog
+                    // names now. The catalog commit above is the drop, and a
+                    // retried drop finds no entry to delete the pointer for,
+                    // so a delete that still fails after the store's own
+                    // retries is logged rather than returned.
+                    (false, Some(location)) => {
+                        let pointer = format!("{location}/{POINTER_PATH}");
+                        if let Err(e) =
+                            bridge_on_runtime(root.delete(&pointer), &shared_io_runtime())
+                        {
+                            warn!(
+                                table = name,
+                                pointer = %pointer,
+                                error = %e,
+                                "could not delete a dropped table's pointer; a connection \
+                                 that has the table open keeps serving it until it reopens it"
+                            );
+                        }
+                    }
+                    (_, None) => {}
                 }
                 // The table's local disk cache goes with it: its bytes belong
                 // to a generation nothing will read again. Under the gate, so
@@ -1289,8 +1435,7 @@ impl Connection {
                 Ok(names)
             }
             CatalogStore::Storage { root, .. } => {
-                let (body, _etag) = bridge_sync_to_async(read_catalog(root.as_ref()))?;
-                Ok(body.tables.into_keys().collect())
+                Ok(read_catalog_body(root)?.tables.into_keys().collect())
             }
             #[cfg(feature = "remote")]
             CatalogStore::Remote(c) => c.list_tables(),
@@ -1439,8 +1584,8 @@ impl Connection {
         // kept plan names the catalog tables to register, and what the parse
         // found about them (see `StatementPlans`).
         let kept = self.inner.statement_plans.get(sql);
-        let (statement, refs, tables) = match &kept {
-            Some((tables, _)) => (None, Vec::new(), tables.clone()),
+        let (statement, tables) = match &kept {
+            Some((tables, _)) => (None, tables.clone()),
             None => {
                 let statement = read_only_statement(&state, sql)
                     .map_err(|e| e.with_context("query_sql", None))?;
@@ -1469,13 +1614,14 @@ impl Connection {
                     .filter(|r| !calls.contains(*r))
                     .map(|r| r.table().to_string())
                     .collect();
-                let declared_types =
-                    describes_table(&statement) || references_information_schema(&refs);
+                let describes_catalog = references_information_schema(&refs);
+                let declared_types = describes_table(&statement) || describes_catalog;
                 let tables = KeptTables {
                     names,
                     reads_data: reads_table_data(&statement),
                     statistics: uses_statistics(&statement),
                     declared_types,
+                    describes_catalog,
                     // A statement that shows a table's columns shows them all.
                     columns: if declared_types {
                         None
@@ -1483,7 +1629,7 @@ impl Connection {
                         named_columns(&statement, normalize).map(Arc::new)
                     },
                 };
-                (Some(statement), refs, tables)
+                (Some(statement), tables)
             }
         };
 
@@ -1506,23 +1652,32 @@ impl Connection {
         let mut seen = HashSet::new();
         let mut handles: Vec<SupertableHandle> = Vec::new();
         let mut registered: Vec<String> = Vec::new();
-        for name in &tables.names {
-            let name = name.clone();
-            if !seen.insert(name.clone()) {
-                continue;
-            }
+        // Open the catalog table `name` and register it as `registered_as`.
+        let mut open = |name: &str, registered_as: &str| -> Result<(), InfinoError> {
             if let Some(table) = self
-                .open_and_register_cancellable(&ctx, &name, cancel, registration.clone())
+                .open_and_register_cancellable(
+                    &ctx,
+                    name,
+                    registered_as,
+                    cancel,
+                    registration.clone(),
+                )
                 .map_err(|e| e.with_context("query_sql", None))?
             {
                 // A relation the statement names and the catalog holds:
                 // a table it reads. The introspection registration below
                 // only describes the catalog, so it is not counted.
                 if let Some(reads) = &table_reads {
-                    reads.record(self, &name);
+                    reads.record(self, name);
                 }
                 handles.push(table);
-                registered.push(name);
+                registered.push(registered_as.to_owned());
+            }
+            Ok(())
+        };
+        for name in &tables.names {
+            if seen.insert(name.clone()) {
+                open(name, name)?;
             }
         }
 
@@ -1530,21 +1685,53 @@ impl Connection {
         // `SHOW TABLES` / `SHOW COLUMNS` statement the planner rewrites into
         // one — describes the catalog rather than naming the tables it wants
         // registered: the only `FROM` relations it resolves are the
-        // introspection views themselves. Register every catalog table so the
-        // views reflect the whole catalog, not just the tables a query happens
-        // to name elsewhere. The views are synthesized from the registered
-        // catalog, so this is what makes them non-empty.
-        if references_information_schema(&refs) {
-            let names: Vec<String> = self
-                .list_tables()
-                .map_err(|e| e.with_context("query_sql", None))?
-                .into_iter()
-                .filter(|name| seen.insert(name.clone()))
-                .collect();
-            handles.extend(
-                self.open_and_register_all(&ctx, &names, cancel, registration)
+        // introspection views themselves. The views are synthesized from the
+        // registered catalog, so every catalog table the statement does not
+        // name is registered by its declared columns alone, read as
+        // `Connection::schema` reads them: no table is opened, because opening
+        // one loads its manifest, which grows with its columns and superfiles,
+        // and a describe of every table in a catalog of wide tables must fit in
+        // memory. A table the statement names was opened above.
+        if tables.describes_catalog {
+            // A storage catalog is read once here, and every describe resolves
+            // its table from that read rather than reading the catalog again.
+            let listed = match &self.inner.store {
+                CatalogStore::Storage { root, .. } => Some(Arc::new(
+                    read_catalog_body(root).map_err(|e| e.with_context("query_sql", None))?,
+                )),
+                _ => None,
+            };
+            let catalog: Vec<String> = match &listed {
+                Some(body) => body.tables.keys().cloned().collect(),
+                None => self
+                    .list_tables()
                     .map_err(|e| e.with_context("query_sql", None))?,
-            );
+            };
+            // Each table goes in under the name an unquoted reference folds
+            // to, so `SHOW COLUMNS FROM Docs` finds `Docs`. Tables whose names
+            // fold to the same name (`Docs` and `docs`) each keep their exact
+            // name instead, so none takes another's place.
+            let mut folds: HashMap<String, usize> = HashMap::new();
+            for name in &catalog {
+                *folds.entry(name.to_ascii_lowercase()).or_default() += 1;
+            }
+            let mut names = Vec::new();
+            for name in catalog {
+                let folded = name.to_ascii_lowercase();
+                let sql_name = match folds.get(&folded) {
+                    Some(1) => folded,
+                    _ => name.clone(),
+                };
+                // Named unquoted, `Docs` is `docs`, which opened nothing above:
+                // it is opened under that name, so its rows read.
+                if sql_name != name && tables.names.contains(&sql_name) {
+                    open(&name, &sql_name)?;
+                } else if seen.insert(name.clone()) {
+                    names.push((name, sql_name));
+                }
+            }
+            self.describe_and_register_all(&ctx, &names, listed, cancel)
+                .map_err(|e| e.with_context("query_sql", None))?;
         }
 
         // Search TVFs resolve their leading table-name argument through
@@ -1666,7 +1853,7 @@ impl Connection {
                                 let widened =
                                     narrowed_tables.iter().try_for_each(|(name, table)| {
                                         planner_ctx
-                                            .deregister_table(name.as_str())
+                                            .deregister_table(TableReference::bare(name.as_str()))
                                             .map_err(|e| datafusion_planning_error(&e))?;
                                         table
                                             .register_into(&planner_ctx, name, false, None)
@@ -1698,7 +1885,11 @@ impl Connection {
                 read_only_sql_options()
                     .verify_plan(&plan)
                     .map_err(|e| InfinoError::Query(format!("{READ_ONLY_REFUSAL} ({e})")))?;
-                if parsed {
+                // Not kept, though `keep` would refuse these plans anyway (it
+                // caches only plans whose scans are all tables): `SHOW COLUMNS
+                // FROM t` checks `t` exists while planning, so a kept plan would
+                // answer with an empty list once `t` is dropped.
+                if parsed && !kept_tables.describes_catalog {
                     connection
                         .inner
                         .statement_plans
@@ -1859,6 +2050,7 @@ impl Connection {
         &self,
         ctx: &SessionContext,
         name: &str,
+        registered_as: &str,
         cancel: &QueryCancel,
         registration: Registration,
     ) -> Result<Option<SupertableHandle>, InfinoError> {
@@ -1866,19 +2058,26 @@ impl Connection {
         // A memory catalog opens without reading storage, and a hosted one
         // never opens tables here.
         let CatalogStore::Storage { handles, .. } = &self.inner.store else {
-            return self.open_and_register(ctx, name, registration);
+            return self.open_and_register(ctx, name, registered_as, registration);
         };
         if let Some(table) =
             live_handle(handles, name).filter(|t| ready(t, registration.statistics))
         {
-            return register(table, ctx, name, &registration);
+            return register(table, ctx, registered_as, &registration);
         }
         let Ok(slot) = CANCELLABLE_OPENS.try_acquire() else {
-            return self.open_and_register(ctx, name, registration);
+            return self.open_and_register(ctx, name, registered_as, registration);
         };
         // The SQL provider takes the query's work counters from the thread
         // that registers it (`op_stats::current`), so they move with the open.
-        let opened = self.open_on_pool(ctx, name, slot, op_stats::current(), registration);
+        let opened = self.open_on_pool(
+            ctx,
+            name,
+            registered_as,
+            slot,
+            op_stats::current(),
+            registration,
+        );
         bridge_on_runtime(cancel.unless_cancelled(opened), &shared_io_runtime())
     }
 
@@ -1889,6 +2088,7 @@ impl Connection {
         &self,
         ctx: &SessionContext,
         name: &str,
+        registered_as: &str,
         slot: SemaphorePermit<'static>,
         collector: Option<Arc<OpStatsCollector>>,
         registration: Registration,
@@ -1896,10 +2096,11 @@ impl Connection {
         let conn = self.clone();
         let session = ctx.clone();
         let table = name.to_owned();
+        let registered_as = registered_as.to_owned();
         let opening = shared_io_runtime().spawn_blocking(carry_span(move || {
             let _slot = slot;
             op_stats::attached(collector, || {
-                conn.open_and_register(&session, &table, registration)
+                conn.open_and_register(&session, &table, &registered_as, registration)
             })
         }));
         async {
@@ -1911,72 +2112,100 @@ impl Connection {
         }
     }
 
-    /// [`Self::open_and_register_cancellable`] for every name in `names`,
-    /// returning the opened tables in `names` order, or the first error.
+    /// Register every catalog table in `names` into `ctx` by its declared
+    /// columns alone ([`DescribedTable`], from [`Self::declared_sql_schema`]),
+    /// each under the name paired with it, so the `information_schema` views
+    /// list it without the table being opened. A table dropped since `names` was listed is left out, as a
+    /// table the statement names is when it is not there. `listed` is the
+    /// catalog read `names` came from, when there was one, so no describe
+    /// reads it again.
     ///
-    /// Up to [`SCHEMA_OPEN_CONCURRENCY`] opens are in flight at once, and the
-    /// next one starts as soon as any one ends, so one slow table never holds
-    /// back the rest. The calling thread only waits on the opens, so an open
-    /// past [`MAX_CANCELLABLE_OPENS`] waits for a slot here rather than
-    /// running on this thread.
-    fn open_and_register_all(
+    /// Up to [`SCHEMA_DESCRIBE_CONCURRENCY`] describes are in flight at once,
+    /// each on the I/O runtime's blocking pool holding a
+    /// [`CANCELLABLE_OPENS`] slot, and the next one starts as soon as any one
+    /// ends, so one slow table never holds back the rest.
+    fn describe_and_register_all(
         &self,
         ctx: &SessionContext,
-        names: &[String],
+        names: &[(String, String)],
+        listed: Option<Arc<CatalogBody>>,
         cancel: &QueryCancel,
-        registration: Registration,
-    ) -> Result<Vec<SupertableHandle>, InfinoError> {
+    ) -> Result<(), InfinoError> {
         cancel.check()?;
-        let CatalogStore::Storage { handles, .. } = &self.inner.store else {
-            // These opens read no storage, so one by one costs nothing.
-            let mut tables = Vec::new();
-            for name in names {
-                tables.extend(self.open_and_register(ctx, name, registration.clone())?);
-            }
-            return Ok(tables);
-        };
-        let collector = op_stats::current();
-        let opens = stream::iter(names.iter().enumerate())
-            .map(|(index, name)| {
-                let collector = collector.clone();
-                let registration = registration.clone();
+        let describes = stream::iter(names.iter())
+            .map(|(name, registered_as)| {
+                let conn = self.clone();
+                let session = ctx.clone();
+                let table = name.clone();
+                let registered_as = registered_as.clone();
+                let listed = listed.clone();
                 async move {
-                    let warm =
-                        live_handle(handles, name).filter(|t| ready(t, registration.statistics));
-                    let opened = match warm {
-                        Some(table) => register(table, ctx, name, &registration)?,
-                        None => {
-                            let slot = CANCELLABLE_OPENS
-                                .acquire()
-                                .await
-                                .expect("invariant: the open slots are never closed");
-                            self.open_on_pool(ctx, name, slot, collector, registration)
-                                .await?
-                        }
-                    };
-                    Ok::<_, InfinoError>((index, opened))
+                    let slot = CANCELLABLE_OPENS
+                        .acquire()
+                        .await
+                        .expect("invariant: the open slots are never closed");
+                    let describing = shared_io_runtime().spawn_blocking(carry_span(move || {
+                        let _slot = slot;
+                        conn.describe_and_register(
+                            &session,
+                            &table,
+                            &registered_as,
+                            listed.as_deref(),
+                        )
+                    }));
+                    match describing.await {
+                        Ok(described) => described,
+                        // A panic reaches the caller as it does from an inline describe.
+                        Err(join) => panic::resume_unwind(join.into_panic()),
+                    }
                 }
             })
-            .buffer_unordered(SCHEMA_OPEN_CONCURRENCY)
-            .try_collect::<Vec<_>>();
-        let mut opened = bridge_on_runtime(
-            cancel.unless_cancelled(opens).in_current_span(),
+            .buffer_unordered(SCHEMA_DESCRIBE_CONCURRENCY)
+            .try_collect::<Vec<()>>();
+        bridge_on_runtime(
+            cancel.unless_cancelled(describes).in_current_span(),
             &shared_io_runtime(),
         )?;
-        opened.sort_by_key(|(index, _)| *index);
-        Ok(opened.into_iter().filter_map(|(_, table)| table).collect())
+        Ok(())
     }
 
-    /// Open the catalog table `name` and register it into `ctx`, or `None`
-    /// for a table that is not there.
+    /// Register the catalog table `name` into `ctx` as `registered_as` by its
+    /// declared columns alone (see [`Self::describe_and_register_all`]);
+    /// nothing for a table that is not there.
+    fn describe_and_register(
+        &self,
+        ctx: &SessionContext,
+        name: &str,
+        registered_as: &str,
+        listed: Option<&CatalogBody>,
+    ) -> Result<(), InfinoError> {
+        let schema = match self.declared_sql_schema(name, listed) {
+            Ok(schema) => schema,
+            Err(InfinoError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        // Registering a table we just built is ours to get right. A bare
+        // reference, not one parsed as SQL, which would fold the name again
+        // and cut `x--y` at the comment.
+        ctx.register_table(
+            TableReference::bare(registered_as),
+            Arc::new(DescribedTable::new(name.to_owned(), schema)),
+        )
+        .map_err(|e| InfinoError::Backend(e.to_string()).with_context("query_sql", Some(name)))?;
+        Ok(())
+    }
+
+    /// Open the catalog table `name` and register it into `ctx` as
+    /// `registered_as`, or `None` for a table that is not there.
     fn open_and_register(
         &self,
         ctx: &SessionContext,
         name: &str,
+        registered_as: &str,
         registration: Registration,
     ) -> Result<Option<SupertableHandle>, InfinoError> {
         match self.open_table_handle_for(name, registration.statistics) {
-            Ok(table) => register(table, ctx, name, &registration),
+            Ok(table) => register(table, ctx, registered_as, &registration),
             Err(InfinoError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -3035,6 +3264,12 @@ fn validate_schema(schema: &SchemaRef) -> Result<(), InfinoError> {
         }
     }
     Ok(())
+}
+
+/// The catalog a storage-backed connection keeps under `root`, as one read
+/// of it finds it.
+fn read_catalog_body(root: &Arc<dyn StorageProvider>) -> Result<CatalogBody, InfinoError> {
+    bridge_on_runtime(read_catalog(root.as_ref()), &shared_io_runtime()).map(|(body, _etag)| body)
 }
 
 /// A unique-per-creation physical subtree for a table. The catalog name
@@ -5443,6 +5678,60 @@ mod tests {
         found
     }
 
+    /// A pointer delete that fails does not fail a drop without purge: the
+    /// catalog commit before it is the drop, and a retry would find no entry to
+    /// delete the pointer for.
+    #[test]
+    fn a_failed_pointer_delete_does_not_fail_a_drop_without_purge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let faults = Arc::new(Mutex::new(Vec::<Arc<FaultStorage>>::new()));
+        let wrapping = Arc::clone(&faults);
+        let options = ConnectOptions::new().with_storage_wrapper(move |inner| {
+            let faulty = FaultStorage::wrap(inner);
+            wrapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Arc::clone(&faulty));
+            faulty
+        });
+        let conn = connect_with(dir.path().to_str().expect("utf8 path"), options).expect("connect");
+        write_fox_table(&conn, "docs", 1, 1);
+        faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .for_each(|f| f.fail(FaultOp::Delete, POINTER_PATH, usize::MAX));
+
+        conn.drop_table("docs", false)
+            .expect("the drop succeeds though its pointer could not be deleted");
+        assert!(
+            !conn
+                .list_tables()
+                .expect("list")
+                .iter()
+                .any(|t| t == "docs"),
+            "the name is gone"
+        );
+    }
+
+    /// Superfiles under `root`, recursively.
+    fn superfile_count(root: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(root) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .map(|path| {
+                if path.is_dir() {
+                    superfile_count(&path)
+                } else {
+                    usize::from(path.to_string_lossy().ends_with(".sf.parquet"))
+                }
+            })
+            .sum()
+    }
+
     /// Two connections over one storage root, the shape of a database served by
     /// more than one process. One drops and purges a table; the other has it warm
     /// in its per-process handle cache, which the drop never reaches, and must
@@ -5500,6 +5789,82 @@ mod tests {
         assert!(
             msg.contains("docs") && !msg.contains(".sf.parquet"),
             "expected a missing-table error naming docs, got {err:?}"
+        );
+    }
+
+    /// Two connections over one storage root. One drops a table without purging
+    /// it and creates a new table under the same name; the other has the old
+    /// table warm, and must open the table the catalog now names.
+    #[test]
+    fn a_table_re_created_under_its_name_is_served_from_a_peer_connections_warm_handle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let strong = || ConnectOptions::new().with_read_consistency(Consistency::Strong);
+        let writer = connect_with(&uri, strong()).expect("connect writer");
+        let peer = connect_with(&uri, strong()).expect("connect peer");
+
+        writer
+            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create_table")
+            .append(&build_title_batch(&["the quick brown fox"]), None)
+            .expect("append");
+        assert_eq!(count_rows(&peer, "docs"), 1, "peer reads the seeded row");
+
+        writer
+            .drop_table("docs", false)
+            .expect("drop without purge");
+        writer
+            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("re-create")
+            .append(&build_title_batch(&["a lazy dog", "a sleepy cat"]), None)
+            .expect("append to the new table");
+
+        // The first use finds the pointer gone; the next one opens anew.
+        let _ = peer.query_sql("SELECT COUNT(*) FROM docs");
+        assert_eq!(
+            count_rows(&peer, "docs"),
+            2,
+            "peer reads the re-created table, not the dropped one"
+        );
+    }
+
+    /// A table another connection drops without purging is no longer served
+    /// from a warm handle, and every file of it but its pointer is kept.
+    #[test]
+    fn a_table_dropped_elsewhere_without_purge_is_not_served() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let strong = || ConnectOptions::new().with_read_consistency(Consistency::Strong);
+        let writer = connect_with(&uri, strong()).expect("connect writer");
+        let peer = connect_with(&uri, strong()).expect("connect peer");
+        writer
+            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create_table")
+            .append(&build_title_batch(&["the quick brown fox"]), None)
+            .expect("append");
+        assert_eq!(count_rows(&peer, "docs"), 1, "peer reads the seeded row");
+        let pointers = pointer_files(dir.path()).len();
+        let superfiles = superfile_count(dir.path());
+        assert!(superfiles > 0, "the table has superfiles to keep");
+
+        writer
+            .drop_table("docs", false)
+            .expect("drop without purge");
+
+        let _ = peer.query_sql("SELECT COUNT(*) FROM docs");
+        let err = peer
+            .open_table("docs")
+            .expect_err("the dropped table must not open");
+        assert!(matches!(err, InfinoError::NotFound(_)), "got {err:?}");
+        assert_eq!(
+            pointer_files(dir.path()).len(),
+            pointers - 1,
+            "the table's pointer is deleted"
+        );
+        assert_eq!(
+            superfile_count(dir.path()),
+            superfiles,
+            "its superfiles are kept"
         );
     }
 
@@ -12585,7 +12950,7 @@ mod tests {
         )
         .expect("session");
         for name in tables {
-            conn.open_and_register(&ctx, name, QUERY_REGISTRATION)
+            conn.open_and_register(&ctx, name, name, QUERY_REGISTRATION)
                 .expect("register")
                 .expect("a catalog table");
         }
@@ -12866,7 +13231,7 @@ mod tests {
         )
         .expect("session");
         for name in tables {
-            conn.open_and_register(&ctx, name, QUERY_REGISTRATION)
+            conn.open_and_register(&ctx, name, name, QUERY_REGISTRATION)
                 .expect("register")
                 .expect("a catalog table");
         }
@@ -12903,6 +13268,7 @@ mod tests {
             reads_data: true,
             statistics: true,
             declared_types: false,
+            describes_catalog: false,
             columns: None,
         };
         let bytes: Vec<usize> = sqls
@@ -12984,6 +13350,7 @@ mod tests {
             reads_data: true,
             statistics: true,
             declared_types: false,
+            describes_catalog: false,
             columns: None,
         };
         let names: HashSet<String> = (0..NAMED).map(|i| format!("column_{i}")).collect();
@@ -15433,14 +15800,125 @@ mod tests {
             .map(|b| b.num_rows())
             .sum();
         assert_eq!(named, 1, "the title column is reflected");
+
+        // A table created after a run is listed by the next: the statement is
+        // planned afresh, not from a kept plan.
+        conn.create_table("later", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create later");
+        let relisted: usize = conn
+            .query_sql(
+                "SELECT table_name FROM information_schema.tables \
+                 WHERE table_name IN ('docs', 'notes', 'later')",
+            )
+            .expect("information_schema.tables again")
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(relisted, 3, "the table created since is listed");
     }
 
-    /// `information_schema` opens the catalog's tables several at a time; a
-    /// catalog with more tables than workers still lists every one of them.
+    /// A query that reads `information_schema` describes every
+    /// table from its schema document and opens none: no handle is left
+    /// behind and no table claims a cache directory. A table the statement
+    /// also reads by name is opened, and its rows come back.
+    #[test]
+    fn query_sql_information_schema_opens_no_table() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = format!("file://{}", dir.path().join("data").display());
+        {
+            let writer = connect(&uri).expect("connect");
+            for name in ["docs", "notes"] {
+                let table = writer
+                    .create_table(name, schema_id_title(), IndexSpec::new().fts("title"))
+                    .expect("create_table");
+                // Two commits, so the manifest has parts to not read.
+                table
+                    .append(&build_title_batch(&["the quick brown fox"]), None)
+                    .expect("append");
+                table
+                    .append(&build_title_batch(&["jumps over the lazy dog"]), None)
+                    .expect("append");
+            }
+            let patch =
+                SchemaPatch::new(vec![FieldPatch::named("views").with_type(DataType::Int64)]);
+            writer
+                .apply_schema("docs", &patch, None)
+                .expect("apply_schema");
+        }
+
+        let cache_dir = dir.path().join("cache");
+        let stores = Arc::new(SlowStores::default());
+        let wrapping = Arc::clone(&stores);
+        let conn = connect_with(
+            &uri,
+            ConnectOptions::new()
+                .with_cache_dir(&cache_dir)
+                .with_storage_wrapper(move |inner| wrapping.wrap(inner)),
+        )
+        .expect("connect");
+        let (built, catalog_reads) = (stores.built(), stores.reads_of(CATALOG_PATH));
+        let metered = conn.usage_snapshot();
+        let columns = rows_of(
+            &conn
+                .query_sql(
+                    "SELECT table_name, column_name FROM information_schema.columns \
+                     ORDER BY table_name, column_name",
+                )
+                .expect("information_schema.columns"),
+        );
+        assert_eq!(
+            stores.reads_of(CATALOG_PATH) - catalog_reads,
+            1,
+            "the statement reads the catalog once, not once per table"
+        );
+        assert_eq!(
+            stores.built(),
+            built,
+            "describes build no storage per table"
+        );
+        // The catalog, then each table's pointer and list.
+        let described_reads = 1 + 2 * 2;
+        assert!(
+            conn.usage_snapshot().since(&metered).get_count >= described_reads,
+            "describe reads are metered on the connection"
+        );
+        assert!(
+            columns.contains(&vec!["docs".to_string(), "views".to_string()]),
+            "the committed schema change is described, got {columns:?}"
+        );
+        assert!(
+            columns.contains(&vec!["notes".to_string(), "title".to_string()]),
+            "every table is described, got {columns:?}"
+        );
+        let CatalogStore::Storage { handles, .. } = &conn.inner.store else {
+            panic!("a file catalog is a storage catalog");
+        };
+        assert!(handles.is_empty(), "describing the catalog opens no table");
+        assert!(
+            !cache_dir.join("docs").exists() && !cache_dir.join("notes").exists(),
+            "describing the catalog claims no cache directory"
+        );
+
+        // A table the statement names is read, not just described.
+        let rows: usize = conn
+            .query_sql(
+                "SELECT title FROM docs WHERE 'title' IN \
+                 (SELECT column_name FROM information_schema.columns WHERE table_name = 'notes')",
+            )
+            .expect("a named table alongside the views")
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 2, "docs' rows come back");
+    }
+
+    /// `information_schema` describes the catalog's tables several at a time;
+    /// a catalog with more tables than describes in flight still lists every
+    /// one of them.
     #[test]
     fn query_sql_information_schema_lists_more_tables_than_workers() {
         let conn = connect("memory://").expect("connect");
-        let count = SCHEMA_OPEN_CONCURRENCY * 2 + 3;
+        let count = SCHEMA_DESCRIBE_CONCURRENCY * 2 + 3;
         for i in 0..count {
             conn.create_table(
                 &format!("open_check_{i}"),
@@ -15458,6 +15936,204 @@ mod tests {
             .map(|b| b.num_rows())
             .sum();
         assert_eq!(listed, count, "every catalog table is listed");
+    }
+
+    /// A mixed-case table is registered under the name an unquoted reference
+    /// folds to, so its unquoted name shows it and, beside
+    /// `information_schema`, reads it; its quoted name reads it too. Beside a
+    /// table whose name folds the same, each keeps its exact name.
+    #[test]
+    fn query_sql_reads_a_mixed_case_table_by_its_folded_or_quoted_name() {
+        let conn = connect("memory://").expect("connect");
+        conn.create_table("Docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create_table")
+            .append(&build_title_batch(&["the quick brown fox"]), None)
+            .expect("append");
+        let read = |sql: &str| -> Vec<Vec<String>> {
+            rows_of(&conn.query_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}")))
+        };
+        let count = |sql: &str| -> usize {
+            conn.query_sql(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .iter()
+                .map(|b| b.num_rows())
+                .sum()
+        };
+        let fox = vec![vec!["the quick brown fox".to_string()]];
+
+        assert_eq!(
+            count("SHOW COLUMNS FROM Docs"),
+            2,
+            "_id and title, unquoted"
+        );
+        assert_eq!(
+            count("SHOW COLUMNS FROM \"Docs\""),
+            2,
+            "_id and title, quoted"
+        );
+        assert_eq!(
+            read("SELECT title FROM \"Docs\""),
+            fox,
+            "a quoted name reads it"
+        );
+        // Planned again over every column under that same exact name, so a
+        // misspelt column is still suggested.
+        let misspelt = conn
+            .query_sql("SELECT titles FROM \"Docs\"")
+            .expect_err("no such column");
+        assert!(
+            misspelt.to_string().contains("Did you mean 'title'"),
+            "{misspelt}"
+        );
+        let unquoted = conn
+            .query_sql("SELECT title FROM Docs")
+            .expect_err("an unquoted name folds to `docs`, which no table has");
+        assert!(unquoted.to_string().contains("not found"), "{unquoted}");
+
+        assert_eq!(
+            read("SELECT table_name FROM information_schema.tables WHERE table_name ILIKE 'docs'"),
+            vec![vec!["docs".to_string()]],
+            "listed under the name an unquoted reference folds to"
+        );
+        assert_eq!(
+            count("SELECT column_name FROM information_schema.columns WHERE table_name = 'docs'"),
+            2
+        );
+        // Named unquoted beside `information_schema`, it is opened under that
+        // folded name, so its rows read.
+        assert_eq!(
+            read("SELECT title FROM Docs WHERE EXISTS (SELECT 1 FROM information_schema.tables)"),
+            fox
+        );
+        assert_eq!(
+            read(
+                "SELECT title FROM \"Docs\" WHERE EXISTS (SELECT 1 FROM information_schema.tables)"
+            ),
+            fox
+        );
+
+        // Beside a table named `docs`, each keeps its exact name: the unquoted
+        // name reads `docs` and the quoted one `Docs`, alone or beside
+        // `information_schema`, and the views list both.
+        conn.create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create_table")
+            .append(&build_title_batch(&["the lazy dog"]), None)
+            .expect("append");
+        let dog = vec![vec!["the lazy dog".to_string()]];
+        assert_eq!(read("SELECT title FROM docs"), dog);
+        assert_eq!(read("SELECT title FROM Docs"), dog);
+        assert_eq!(read("SELECT title FROM \"Docs\""), fox);
+        assert_eq!(
+            read("SELECT title FROM Docs WHERE EXISTS (SELECT 1 FROM information_schema.tables)"),
+            dog
+        );
+        assert_eq!(
+            read(
+                "SELECT title FROM \"Docs\" WHERE EXISTS (SELECT 1 FROM information_schema.tables)"
+            ),
+            fox
+        );
+        assert_eq!(
+            read(
+                "SELECT table_name FROM information_schema.tables \
+                 WHERE table_schema = 'public' ORDER BY table_name"
+            ),
+            vec![vec!["Docs".to_string()], vec!["docs".to_string()]]
+        );
+        assert_eq!(count("SHOW COLUMNS FROM \"Docs\""), 2);
+    }
+
+    /// A table dropped while an `information_schema` statement describes the
+    /// catalog is left out: the statement read the catalog once, so it still
+    /// lists the table, but its pointer (or its list) is gone by the time its
+    /// describe reads it.
+    #[test]
+    fn query_sql_information_schema_leaves_out_a_table_dropped_mid_describe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("data");
+        let uri = format!("file://{}", root.display());
+        {
+            let writer = connect(&uri).expect("connect");
+            for name in ["keep", "gone", "half"] {
+                writer
+                    .create_table(name, schema_id_title(), IndexSpec::new().fts("title"))
+                    .expect("create_table")
+                    .append(&build_title_batch(&["the quick brown fox"]), None)
+                    .expect("append");
+            }
+        }
+        let location = |name: &str| {
+            fs::read_dir(&root)
+                .expect("read catalog root")
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .find(|dir| dir.starts_with(&format!("{name}-")))
+                .expect("the table's location")
+        };
+        let faults = Arc::new(Mutex::new(Vec::<Arc<FaultStorage>>::new()));
+        let wrapping = Arc::clone(&faults);
+        let conn = connect_with(
+            &uri,
+            ConnectOptions::new().with_storage_wrapper(move |inner| {
+                let faulty = FaultStorage::wrap(inner);
+                wrapping
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Arc::clone(&faulty));
+                faulty
+            }),
+        )
+        .expect("connect");
+
+        // Right before each describe reads the pointer: `gone` loses its
+        // pointer, `half` keeps the pointer but loses the list it names.
+        let dropped = Arc::new(AtomicU64::new(0));
+        for storage in faults.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            let (gone, half) = (location("gone"), location("half"));
+            let pointer = root.join(&gone).join(POINTER_PATH);
+            let fired = Arc::clone(&dropped);
+            storage.before(FaultOp::Get, &format!("{gone}/{POINTER_PATH}"), move || {
+                fs::remove_file(&pointer).expect("drop gone's pointer");
+                fired.fetch_add(1, Ordering::SeqCst);
+            });
+            let (table, keep) = (root.join(&half), root.join(&half).join(POINTER_PATH));
+            let fired = Arc::clone(&dropped);
+            storage.before(FaultOp::Get, &format!("{half}/{POINTER_PATH}"), move || {
+                remove_files_but(&table, &keep);
+                fired.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+
+        let listed = rows_of(
+            &conn
+                .query_sql(
+                    "SELECT table_name FROM information_schema.tables \
+                     WHERE table_name IN ('keep', 'gone', 'half')",
+                )
+                .expect("a table dropped mid-describe does not fail the statement"),
+        );
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            2,
+            "both tables were dropped mid-describe"
+        );
+        assert_eq!(
+            listed,
+            vec![vec!["keep".to_string()]],
+            "only the table still there"
+        );
+    }
+
+    /// Remove every file under `dir` except `keep`.
+    fn remove_files_but(dir: &Path, keep: &Path) {
+        for entry in fs::read_dir(dir).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                remove_files_but(&path, keep);
+            } else if path != keep {
+                fs::remove_file(&path).expect("remove file");
+            }
+        }
     }
 
     /// Rows in the first append of the ordering test: under one default
