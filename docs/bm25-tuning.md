@@ -445,7 +445,8 @@ column:
   number, boolean or null is found by its path, and the JSON function reads
   its value. A path is its keys one by one, so a key that itself holds a
   dot (`service.name`) is one key, as the JSON functions read it. Array
-  elements are indexed under one step for any position.
+  elements are indexed under one step for any position, and the first
+  element of each array also under its position, `0`.
 - **The JSON functions read the index.** `json_contains(col, 'a', 'b')`,
   `json_get_str(col, 'a', 'b') = 'v'` and `IN (...)`,
   `json_get_str(col, 'a', 'b') LIKE 'prefix%'`,
@@ -454,11 +455,14 @@ column:
   index names (a word search, the rows holding the path and the words) and
   skip superfiles the index rules out, so they return exactly the rows they
   return without the index. Each path argument must be a string or a
-  non-negative integer literal. On a path of keys only, the first four are
-  answered from the index alone: only a document the index left partly
-  unread (see below), and an equality on a string longer than 252 bytes,
-  are checked against the text. A path through an array,
-  and `text_match`, are still checked on the rows the index names.
+  non-negative integer literal. On a path of keys, or of keys and
+  positions that are all `0`, the first four are answered from the index
+  alone: only a document the index left partly unread (see below), and an
+  equality on a string longer than 252 bytes, are checked against the
+  text. Any other position, and `text_match`, are still checked on the
+  rows the index names. A table written before positions were indexed
+  reads position `0` as any position, with the same answers, until it is
+  reindexed with re-analysis.
   `NOT json_contains(...)`, ANDed with one of these filters on the same
   column, is answered too. Other shapes (`NOT` of a `json_get_str`
   comparison, `ILIKE`, a pattern with a wildcard other than one trailing
