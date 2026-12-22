@@ -19,7 +19,8 @@ use crate::supertable::error::QueryError;
 
 /// A table's declared columns, read from its schema document without
 /// opening it: what the `information_schema` views list for a table the
-/// statement does not name. It holds no rows. A statement that reads the
+/// statement does not name, registered under the name an unquoted reference
+/// folds to. It holds no rows. A statement that reads the
 /// table's rows names it, and a named table is opened and registered in
 /// full in its place, so a scan of this one fails.
 #[derive(Debug)]

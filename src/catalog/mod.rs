@@ -1634,23 +1634,32 @@ impl Connection {
         let mut seen = HashSet::new();
         let mut handles: Vec<SupertableHandle> = Vec::new();
         let mut registered: Vec<String> = Vec::new();
-        for name in &tables.names {
-            let name = name.clone();
-            if !seen.insert(name.clone()) {
-                continue;
-            }
+        // Open the catalog table `name` and register it as `registered_as`.
+        let mut open = |name: &str, registered_as: &str| -> Result<(), InfinoError> {
             if let Some(table) = self
-                .open_and_register_cancellable(&ctx, &name, cancel, registration.clone())
+                .open_and_register_cancellable(
+                    &ctx,
+                    name,
+                    registered_as,
+                    cancel,
+                    registration.clone(),
+                )
                 .map_err(|e| e.with_context("query_sql", None))?
             {
                 // A relation the statement names and the catalog holds:
                 // a table it reads. The introspection registration below
                 // only describes the catalog, so it is not counted.
                 if let Some(reads) = &table_reads {
-                    reads.record(self, &name);
+                    reads.record(self, name);
                 }
                 handles.push(table);
-                registered.push(name);
+                registered.push(registered_as.to_owned());
+            }
+            Ok(())
+        };
+        for name in &tables.names {
+            if seen.insert(name.clone()) {
+                open(name, name)?;
             }
         }
 
@@ -1674,15 +1683,35 @@ impl Connection {
                 )),
                 _ => None,
             };
-            let names: Vec<String> = match &listed {
+            let catalog: Vec<String> = match &listed {
                 Some(body) => body.tables.keys().cloned().collect(),
                 None => self
                     .list_tables()
                     .map_err(|e| e.with_context("query_sql", None))?,
+            };
+            // Each table goes in under the name an unquoted reference folds
+            // to, so `SHOW COLUMNS FROM Docs` finds `Docs`. Tables whose names
+            // fold to the same name (`Docs` and `docs`) each keep their exact
+            // name instead, so none takes another's place.
+            let mut folds: HashMap<String, usize> = HashMap::new();
+            for name in &catalog {
+                *folds.entry(name.to_ascii_lowercase()).or_default() += 1;
             }
-            .into_iter()
-            .filter(|name| seen.insert(name.clone()))
-            .collect();
+            let mut names = Vec::new();
+            for name in catalog {
+                let folded = name.to_ascii_lowercase();
+                let sql_name = match folds.get(&folded) {
+                    Some(1) => folded,
+                    _ => name.clone(),
+                };
+                // Named unquoted, `Docs` is `docs`, which opened nothing above:
+                // it is opened under that name, so its rows read.
+                if sql_name != name && tables.names.contains(&sql_name) {
+                    open(&name, &sql_name)?;
+                } else if seen.insert(name.clone()) {
+                    names.push((name, sql_name));
+                }
+            }
             self.describe_and_register_all(&ctx, &names, listed, cancel)
                 .map_err(|e| e.with_context("query_sql", None))?;
         }
@@ -1806,7 +1835,7 @@ impl Connection {
                                 let widened =
                                     narrowed_tables.iter().try_for_each(|(name, table)| {
                                         planner_ctx
-                                            .deregister_table(name.as_str())
+                                            .deregister_table(TableReference::bare(name.as_str()))
                                             .map_err(|e| datafusion_planning_error(&e))?;
                                         table
                                             .register_into(&planner_ctx, name, false, None)
@@ -2003,6 +2032,7 @@ impl Connection {
         &self,
         ctx: &SessionContext,
         name: &str,
+        registered_as: &str,
         cancel: &QueryCancel,
         registration: Registration,
     ) -> Result<Option<SupertableHandle>, InfinoError> {
@@ -2010,19 +2040,26 @@ impl Connection {
         // A memory catalog opens without reading storage, and a hosted one
         // never opens tables here.
         let CatalogStore::Storage { handles, .. } = &self.inner.store else {
-            return self.open_and_register(ctx, name, registration);
+            return self.open_and_register(ctx, name, registered_as, registration);
         };
         if let Some(table) =
             live_handle(handles, name).filter(|t| ready(t, registration.statistics))
         {
-            return register(table, ctx, name, &registration);
+            return register(table, ctx, registered_as, &registration);
         }
         let Ok(slot) = CANCELLABLE_OPENS.try_acquire() else {
-            return self.open_and_register(ctx, name, registration);
+            return self.open_and_register(ctx, name, registered_as, registration);
         };
         // The SQL provider takes the query's work counters from the thread
         // that registers it (`op_stats::current`), so they move with the open.
-        let opened = self.open_on_pool(ctx, name, slot, op_stats::current(), registration);
+        let opened = self.open_on_pool(
+            ctx,
+            name,
+            registered_as,
+            slot,
+            op_stats::current(),
+            registration,
+        );
         bridge_on_runtime(cancel.unless_cancelled(opened), &shared_io_runtime())
     }
 
@@ -2033,6 +2070,7 @@ impl Connection {
         &self,
         ctx: &SessionContext,
         name: &str,
+        registered_as: &str,
         slot: SemaphorePermit<'static>,
         collector: Option<Arc<OpStatsCollector>>,
         registration: Registration,
@@ -2040,10 +2078,11 @@ impl Connection {
         let conn = self.clone();
         let session = ctx.clone();
         let table = name.to_owned();
+        let registered_as = registered_as.to_owned();
         let opening = shared_io_runtime().spawn_blocking(carry_span(move || {
             let _slot = slot;
             op_stats::attached(collector, || {
-                conn.open_and_register(&session, &table, registration)
+                conn.open_and_register(&session, &table, &registered_as, registration)
             })
         }));
         async {
@@ -2057,8 +2096,8 @@ impl Connection {
 
     /// Register every catalog table in `names` into `ctx` by its declared
     /// columns alone ([`DescribedTable`], from [`Self::declared_sql_schema`]),
-    /// so the `information_schema` views list it without the table being
-    /// opened. A table dropped since `names` was listed is left out, as a
+    /// each under the name paired with it, so the `information_schema` views
+    /// list it without the table being opened. A table dropped since `names` was listed is left out, as a
     /// table the statement names is when it is not there. `listed` is the
     /// catalog read `names` came from, when there was one, so no describe
     /// reads it again.
@@ -2070,16 +2109,17 @@ impl Connection {
     fn describe_and_register_all(
         &self,
         ctx: &SessionContext,
-        names: &[String],
+        names: &[(String, String)],
         listed: Option<Arc<CatalogBody>>,
         cancel: &QueryCancel,
     ) -> Result<(), InfinoError> {
         cancel.check()?;
         let describes = stream::iter(names.iter())
-            .map(|name| {
+            .map(|(name, registered_as)| {
                 let conn = self.clone();
                 let session = ctx.clone();
                 let table = name.clone();
+                let registered_as = registered_as.clone();
                 let listed = listed.clone();
                 async move {
                     let slot = CANCELLABLE_OPENS
@@ -2088,7 +2128,12 @@ impl Connection {
                         .expect("invariant: the open slots are never closed");
                     let describing = shared_io_runtime().spawn_blocking(carry_span(move || {
                         let _slot = slot;
-                        conn.describe_and_register(&session, &table, listed.as_deref())
+                        conn.describe_and_register(
+                            &session,
+                            &table,
+                            &registered_as,
+                            listed.as_deref(),
+                        )
                     }));
                     match describing.await {
                         Ok(described) => described,
@@ -2106,13 +2151,14 @@ impl Connection {
         Ok(())
     }
 
-    /// Register the catalog table `name` into `ctx` by its declared columns
-    /// alone (see [`Self::describe_and_register_all`]); nothing for a table
-    /// that is not there.
+    /// Register the catalog table `name` into `ctx` as `registered_as` by its
+    /// declared columns alone (see [`Self::describe_and_register_all`]);
+    /// nothing for a table that is not there.
     fn describe_and_register(
         &self,
         ctx: &SessionContext,
         name: &str,
+        registered_as: &str,
         listed: Option<&CatalogBody>,
     ) -> Result<(), InfinoError> {
         let schema = match self.declared_sql_schema(name, listed) {
@@ -2120,28 +2166,28 @@ impl Connection {
             Err(InfinoError::NotFound(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
-        // Registering a table we just built is ours to get right.
-        // By its exact name: a `&str` is parsed as SQL, which would fold
-        // `Docs` to `docs` and cut `x--y` at the comment, landing it under the
-        // name of a table the statement reads.
+        // Registering a table we just built is ours to get right. A bare
+        // reference, not one parsed as SQL, which would fold the name again
+        // and cut `x--y` at the comment.
         ctx.register_table(
-            TableReference::bare(name),
+            TableReference::bare(registered_as),
             Arc::new(DescribedTable::new(name.to_owned(), schema)),
         )
         .map_err(|e| InfinoError::Backend(e.to_string()).with_context("query_sql", Some(name)))?;
         Ok(())
     }
 
-    /// Open the catalog table `name` and register it into `ctx`, or `None`
-    /// for a table that is not there.
+    /// Open the catalog table `name` and register it into `ctx` as
+    /// `registered_as`, or `None` for a table that is not there.
     fn open_and_register(
         &self,
         ctx: &SessionContext,
         name: &str,
+        registered_as: &str,
         registration: Registration,
     ) -> Result<Option<SupertableHandle>, InfinoError> {
         match self.open_table_handle_for(name, registration.statistics) {
-            Ok(table) => register(table, ctx, name, &registration),
+            Ok(table) => register(table, ctx, registered_as, &registration),
             Err(InfinoError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -12886,7 +12932,7 @@ mod tests {
         )
         .expect("session");
         for name in tables {
-            conn.open_and_register(&ctx, name, QUERY_REGISTRATION)
+            conn.open_and_register(&ctx, name, name, QUERY_REGISTRATION)
                 .expect("register")
                 .expect("a catalog table");
         }
@@ -13167,7 +13213,7 @@ mod tests {
         )
         .expect("session");
         for name in tables {
-            conn.open_and_register(&ctx, name, QUERY_REGISTRATION)
+            conn.open_and_register(&ctx, name, name, QUERY_REGISTRATION)
                 .expect("register")
                 .expect("a catalog table");
         }
@@ -15874,43 +15920,109 @@ mod tests {
         assert_eq!(listed, count, "every catalog table is listed");
     }
 
-    /// A table whose catalog name SQL would fold is described under that
-    /// name: `information_schema` lists `Docs`, not `docs`, and a statement
-    /// that also reads an unquoted `Docs` (which SQL folds to `docs`) fails as
-    /// it does without the views, never by scanning the described table.
+    /// A mixed-case table is registered under the name an unquoted reference
+    /// folds to, so its unquoted name shows it and, beside
+    /// `information_schema`, reads it; its quoted name reads it too. Beside a
+    /// table whose name folds the same, each keeps its exact name.
     #[test]
-    fn query_sql_information_schema_keeps_a_mixed_case_name() {
+    fn query_sql_reads_a_mixed_case_table_by_its_folded_or_quoted_name() {
         let conn = connect("memory://").expect("connect");
         conn.create_table("Docs", schema_id_title(), IndexSpec::new().fts("title"))
             .expect("create_table")
             .append(&build_title_batch(&["the quick brown fox"]), None)
             .expect("append");
+        let read = |sql: &str| -> Vec<Vec<String>> {
+            rows_of(&conn.query_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}")))
+        };
+        let count = |sql: &str| -> usize {
+            conn.query_sql(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .iter()
+                .map(|b| b.num_rows())
+                .sum()
+        };
+        let fox = vec![vec!["the quick brown fox".to_string()]];
 
-        let listed = rows_of(
-            &conn
-                .query_sql(
-                    "SELECT table_name FROM information_schema.tables \
-                     WHERE table_name ILIKE 'docs'",
-                )
-                .expect("information_schema.tables"),
+        assert_eq!(
+            count("SHOW COLUMNS FROM Docs"),
+            2,
+            "_id and title, unquoted"
         );
         assert_eq!(
-            listed,
-            vec![vec!["Docs".to_string()]],
-            "listed by its own name"
+            count("SHOW COLUMNS FROM \"Docs\""),
+            2,
+            "_id and title, quoted"
+        );
+        assert_eq!(
+            read("SELECT title FROM \"Docs\""),
+            fox,
+            "a quoted name reads it"
+        );
+        // Planned again over every column under that same exact name, so a
+        // misspelt column is still suggested.
+        let misspelt = conn
+            .query_sql("SELECT titles FROM \"Docs\"")
+            .expect_err("no such column");
+        assert!(
+            misspelt.to_string().contains("Did you mean 'title'"),
+            "{misspelt}"
+        );
+        let unquoted = conn
+            .query_sql("SELECT title FROM Docs")
+            .expect_err("an unquoted name folds to `docs`, which no table has");
+        assert!(unquoted.to_string().contains("not found"), "{unquoted}");
+
+        assert_eq!(
+            read("SELECT table_name FROM information_schema.tables WHERE table_name ILIKE 'docs'"),
+            vec![vec!["docs".to_string()]],
+            "listed under the name an unquoted reference folds to"
+        );
+        assert_eq!(
+            count("SELECT column_name FROM information_schema.columns WHERE table_name = 'docs'"),
+            2
+        );
+        // Named unquoted beside `information_schema`, it is opened under that
+        // folded name, so its rows read.
+        assert_eq!(
+            read("SELECT title FROM Docs WHERE EXISTS (SELECT 1 FROM information_schema.tables)"),
+            fox
+        );
+        assert_eq!(
+            read(
+                "SELECT title FROM \"Docs\" WHERE EXISTS (SELECT 1 FROM information_schema.tables)"
+            ),
+            fox
         );
 
-        let failed = conn
-            .query_sql(
-                "SELECT title FROM Docs WHERE EXISTS (SELECT 1 FROM information_schema.tables)",
-            )
-            .expect_err("an unquoted Docs reads docs, which is not a table");
-        assert!(
-            !failed
-                .to_string()
-                .contains("registered only to be described"),
-            "the described table is never scanned, got {failed}"
+        // Beside a table named `docs`, each keeps its exact name: the unquoted
+        // name reads `docs` and the quoted one `Docs`, alone or beside
+        // `information_schema`, and the views list both.
+        conn.create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create_table")
+            .append(&build_title_batch(&["the lazy dog"]), None)
+            .expect("append");
+        let dog = vec![vec!["the lazy dog".to_string()]];
+        assert_eq!(read("SELECT title FROM docs"), dog);
+        assert_eq!(read("SELECT title FROM Docs"), dog);
+        assert_eq!(read("SELECT title FROM \"Docs\""), fox);
+        assert_eq!(
+            read("SELECT title FROM Docs WHERE EXISTS (SELECT 1 FROM information_schema.tables)"),
+            dog
         );
+        assert_eq!(
+            read(
+                "SELECT title FROM \"Docs\" WHERE EXISTS (SELECT 1 FROM information_schema.tables)"
+            ),
+            fox
+        );
+        assert_eq!(
+            read(
+                "SELECT table_name FROM information_schema.tables \
+                 WHERE table_schema = 'public' ORDER BY table_name"
+            ),
+            vec![vec!["Docs".to_string()], vec!["docs".to_string()]]
+        );
+        assert_eq!(count("SHOW COLUMNS FROM \"Docs\""), 2);
     }
 
     /// A table dropped while an `information_schema` statement describes the
