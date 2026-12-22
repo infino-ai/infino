@@ -330,6 +330,7 @@ impl ScanReadAhead {
             },
             batches: Vec::new(),
             columns: BTreeSet::new(),
+            decoding: false,
             file,
         }
     }
@@ -728,6 +729,10 @@ pub(crate) struct ReadAhead {
     /// The columns the scan has read since the order was built. Under a row
     /// filter that's more than one read's columns.
     columns: BTreeSet<usize>,
+    /// Whether the file's source was told the scan decodes its rows, which
+    /// the scan's first read does (see
+    /// [`LazyByteSource::decoding_rows`](crate::superfile::LazyByteSource::decoding_rows)).
+    decoding: bool,
 }
 
 impl AsyncFileReader for ReadAhead {
@@ -766,6 +771,12 @@ impl ReadAhead {
     /// group, else downloaded now. If this read entered the next planned row
     /// group and took most of each column, it starts the next batch.
     async fn read(&mut self, ranges: Vec<Range<u64>>) -> ParquetResult<Vec<Bytes>> {
+        if !self.decoding {
+            self.decoding = true;
+            if let Ok(source) = self.scan.store.source(self.location()) {
+                source.decoding_rows();
+            }
+        }
         let entered = self.advance(&ranges);
         if let Some(order) = &self.order {
             for range in &ranges {

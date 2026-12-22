@@ -1516,6 +1516,8 @@ impl Supertable {
         // Parts rebuilt for the batch's removals, reused by any retry.
         let mut rebuilt_parts = RebuiltParts::default();
         let started = Instant::now();
+        // Before the first attempt writes anything its manifest names; see `ReclaimFence`.
+        let ticket = inner.reclaim_fence.ticket();
 
         // Ends through the arms below: a commit, an error, or a lost race
         // with neither attempts nor time left.
@@ -1640,7 +1642,11 @@ impl Supertable {
                 contributions: term_contributions.len(),
                 layer: reserved_layer.take(),
             }];
-            let attempt_outcome = try_commit_attempt(
+            // Boxed: a commit attempt's future is hundreds of KB, and held
+            // inline it makes every enclosing compaction future that size
+            // too, which a debug build copies onto the stack at each poll
+            // frame up the chain - past a 2 MiB blocking thread's stack.
+            let attempt_outcome = Box::pin(try_commit_attempt(
                 storage.clone(),
                 Arc::clone(&opts),
                 Arc::clone(&current),
@@ -1654,7 +1660,10 @@ impl Supertable {
                 Some(&mut reserved_run),
                 Some(&mut rebuilt_parts),
                 Some(&mut fence),
-            )
+                Some((&ticket, &current)),
+                &inner.commit_contention,
+                None,
+            ))
             .instrument(detail_span!(
                 "compaction_commit_attempt",
                 attempt = attempt,
@@ -1778,7 +1787,9 @@ impl Supertable {
                 // and discarding every finished, already-uploaded merge in the
                 // batch and ending the pass.
                 Err(
-                    e @ (CommitError::WriteContentionExhausted | CommitError::InputsChanged { .. }),
+                    e @ (CommitError::WriteContentionExhausted
+                    | CommitError::InputsChanged { .. }
+                    | CommitError::SweptObject { .. }),
                 ) if attempt + 1 < max_retries || started.elapsed() < COMMIT_RETRY_BUDGET => {
                     warn!(
                         jobs = batch.len(),
@@ -1787,6 +1798,11 @@ impl Supertable {
                         error = %e,
                         "compaction commit lost a race, retrying"
                     );
+                    // A sweep deleted an object the attempt named: the layer is built and
+                    // written again rather than appended as stored.
+                    if matches!(e, CommitError::SweptObject { .. }) {
+                        reserved_layer = None;
+                    }
                     // Put the undrained writes and the borrowed contributions
                     // back so the next attempt still knows what it owes.
                     redistribute_pending_writes(&mut batch, pending_storage_writes);

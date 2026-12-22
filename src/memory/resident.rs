@@ -46,7 +46,10 @@ use tracing::{info, warn};
 
 use crate::{
     config,
-    runtime_metrics::rss::{cgroup_memory_limit_bytes, purge_allocator, status_anon_rss_bytes},
+    runtime_bridge::collect_on_query_workers,
+    runtime_metrics::rss::{
+        cgroup_memory_limit_bytes, purge_allocator, purge_at_once, status_anon_rss_bytes,
+    },
 };
 
 /// The longest the sampler goes between two reads of the process's anonymous
@@ -76,11 +79,21 @@ const IDLE_PURGE_PERCENT: u64 = 50;
 /// up every thread that allocates, Python's and Node's own included.
 const IDLE_PURGE_SHARE: u32 = 20;
 
+/// The share of the process memory limit, in percent, past which freed memory goes back to the
+/// OS at once (see [`purge_at_once`]): the same three quarters past which cached metadata counts
+/// the process as short of memory.
+const PURGE_AT_ONCE_PERCENT: u64 = 75;
+
 /// When a statement was last stopped, or the last of a stopped one's work finished.
 static LAST_STOP: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// When the last of a stopped statement's work finished, and let its memory go.
 static LAST_LET_GO: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// When the last hand-back of freed memory ([`hand_back_freed`]) started, by whoever called it: a
+/// statement making room, or the idle purger. A statement waiting for room reads it to skip a
+/// last hand-back when one started while it waited ([`handed_back_since`]).
+static LAST_HAND_BACK: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// How far past its limit the process may get, as a fraction of the limit, while what should
 /// bring it back under is under way ([`tolerance`]).
@@ -251,10 +264,14 @@ fn start_sampler() -> Option<Sampler> {
                 // unparks this thread. An unpark that lands before the park
                 // makes the park return at once, so no wake is lost.
                 if publish.receiver_count() == 0 {
+                    // No statement runs to read the process for, so freed memory goes back after
+                    // the usual delay again, however the last one ended.
+                    purge_at_once(false);
                     thread::park();
                     continue;
                 }
                 let (anon, limit) = (status_anon_rss_bytes(), process_limit());
+                purge_at_once(past_purge_line(anon, limit));
                 if let Some(anon) = anon {
                     // Every watching statement wakes for a reading, so one under the limit is
                     // only passed on as often as the slowest samples.
@@ -309,7 +326,7 @@ fn start_idle_purger() -> Option<Thread> {
                     && idle_purge_due(last, Instant::now(), let_go_since)
                 {
                     let started = Instant::now();
-                    last = Some((started, hand_back_freed()));
+                    last = Some((started, hand_back_freed_everywhere()));
                 }
             }
         })
@@ -327,6 +344,12 @@ fn idle_purge_due(
     last.is_none_or(|(started, took)| {
         now.saturating_duration_since(started) >= took * IDLE_PURGE_SHARE || let_go_since(started)
     })
+}
+
+/// Whether `anon` is past [`PURGE_AT_ONCE_PERCENT`] of `limit`; never without both.
+fn past_purge_line(anon: Option<u64>, limit: Option<u64>) -> bool {
+    anon.zip(limit)
+        .is_some_and(|(anon, limit)| anon > limit / PERCENT * PURGE_AT_ONCE_PERCENT)
 }
 
 /// How long after reading `anon` the sampler reads again: the time the process needs to grow to
@@ -360,6 +383,9 @@ pub(crate) fn recent_anon_rss_reading() -> Option<(Instant, u64)> {
 /// still counts it: the next [`recent_anon_rss_bytes`] reads the process again. Returns how long the
 /// purge took.
 pub(crate) fn hand_back_freed() -> Duration {
+    *LAST_HAND_BACK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     let took = purge_allocator();
     *RECENT.lock().unwrap_or_else(PoisonError::into_inner) = None;
     took
@@ -422,6 +448,15 @@ struct Futile {
     ended: Instant,
     /// How long it spent purging the allocator, which is what holds up other threads.
     purging: Duration,
+}
+
+/// [`hand_back_freed`], and the same on every query worker, where a statement's partitions free
+/// most of what they used: what the workers give back leaves the process shortly after this
+/// returns. Returns how long the purge here took.
+pub(crate) fn hand_back_freed_everywhere() -> Duration {
+    let took = hand_back_freed();
+    collect_on_query_workers();
+    took
 }
 
 /// One hand-back at a time. After one that left the process over its limit, the next waits
@@ -557,6 +592,14 @@ pub(crate) fn let_go_since(then: Instant) -> bool {
         .is_some_and(|at| at > then)
 }
 
+/// Whether a hand-back of freed memory started after `then`.
+pub(crate) fn handed_back_since(then: Instant) -> bool {
+    LAST_HAND_BACK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| at > then)
+}
+
 /// The refusal a statement ends with when the process passes its limit. It
 /// goes out as `ResourcesExhausted`, the channel the memory pool refuses
 /// through, so it reaches the caller as an over-budget error.
@@ -564,6 +607,22 @@ pub(crate) fn over_process_limit(anon: u64, limit: u64) -> DataFusionError {
     DataFusionError::ResourcesExhausted(format!(
         "during SQL query, process anonymous resident memory {anon} B is over the \
          {limit} B process memory limit"
+    ))
+}
+
+/// [`over_process_limit`] for a statement that waited, before it started, for stopped statements
+/// that still hold `draining` bytes.
+pub(crate) fn over_process_limit_while_draining(
+    anon: u64,
+    limit: u64,
+    draining: u64,
+) -> DataFusionError {
+    if draining == 0 {
+        return over_process_limit(anon, limit);
+    }
+    DataFusionError::ResourcesExhausted(format!(
+        "during SQL query, process anonymous resident memory {anon} B is over the \
+         {limit} B process memory limit, while statements stopped earlier still hold {draining} B"
     ))
 }
 

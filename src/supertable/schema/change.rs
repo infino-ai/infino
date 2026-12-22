@@ -563,6 +563,7 @@ impl TableSchema {
                     nullable: *nullable,
                     index: index.clone(),
                     converting_from: None,
+                    json_paths: None,
                     metadata: metadata.clone(),
                 });
             }

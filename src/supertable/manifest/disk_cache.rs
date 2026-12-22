@@ -32,10 +32,15 @@
 //! ## What this does NOT cache
 //!
 //! Superfile *byte content* is cached one layer over, by
-//! [`DiskCacheStore`]. Each keeps to a limit of its own, and a metadata
-//! cache opened beside a table's disk cache also charges what it holds to
-//! that cache's budget ([`MetadataDiskCache::new`]), so the one
-//! budget covers everything the table keeps on the disk.
+//! [`DiskCacheStore`]. Each keeps to a limit of its own. A metadata cache
+//! opened beside a table's disk cache charges that cache's budget for what it
+//! holds beyond the objects it keeps whole ([`MetadataDiskCache::keep_whole`]):
+//! the table's manifest, and its hidden index's state blob and centroid
+//! section. Those are what every open of the table reads, so they are held
+//! beside the disk budget, never in it: a budget set small to keep cache files
+//! from being downloaded whole (a process that only reads a few columns of a
+//! wide table) would otherwise leave no room for the manifest, and every open
+//! would fetch all of it again.
 //!
 //! ## Objects read in place
 //!
@@ -175,10 +180,14 @@ pub struct MetadataDiskCache {
     /// newest list reads them, so the next put removes them first.
     unlisted: Mutex<HashSet<ContentHash>>,
     current_bytes: AtomicU64,
-    /// The table's disk cache, whose budget what this cache holds is charged
-    /// to: growing evicts cache files there, least recently used first.
-    /// `None` for a cache with no disk cache beside it.
+    /// The table's disk cache, whose budget what this cache holds beyond the
+    /// objects it keeps whole is charged to: growing evicts cache files there,
+    /// least recently used first. `None` for a cache with no disk cache beside
+    /// it.
     table_cache: Option<Arc<DiskCacheStore>>,
+    /// What this cache has charged `table_cache`: what it holds beyond the
+    /// room of the objects it keeps whole, give or take a write in flight.
+    charged: AtomicU64,
     n_hits: AtomicU64,
     n_misses: AtomicU64,
     n_evictions: AtomicU64,
@@ -206,9 +215,11 @@ impl MetadataDiskCache {
     /// the parts a prior run cached (restart survival).
     ///
     /// With `table_cache`, the disk cache of the same table, what this
-    /// cache holds is charged to that cache's budget, and what is on disk
-    /// already is charged at once. `None` for a cache with no disk cache
-    /// beside it.
+    /// cache holds beyond the objects it keeps whole is charged to that
+    /// cache's budget. What is on disk already is charged at once, as
+    /// nothing is held whole yet, and given back once a load says how much
+    /// of it the manifest is ([`Self::keep_whole`]). `None` for a cache with
+    /// no disk cache beside it.
     pub fn new(
         cache_root: PathBuf,
         budget_bytes: u64,
@@ -228,13 +239,16 @@ impl MetadataDiskCache {
             unlisted: Mutex::default(),
             current_bytes: AtomicU64::new(0),
             table_cache,
+            charged: AtomicU64::new(0),
             n_hits: AtomicU64::new(0),
             n_misses: AtomicU64::new(0),
             n_evictions: AtomicU64::new(0),
         };
         cache.scan_existing();
         if let Some(table_cache) = &cache.table_cache {
-            table_cache.adopt_metadata(cache.current_bytes.load(Ordering::Acquire));
+            let on_disk = cache.current_bytes.load(Ordering::Acquire);
+            table_cache.adopt_metadata(on_disk);
+            cache.charged.store(on_disk, Ordering::Release);
         }
         Ok(Arc::new(cache))
     }
@@ -416,14 +430,15 @@ impl MetadataDiskCache {
         {
             return false;
         }
-        // The table's disk budget has to hold it too, which evicts cache
-        // files to make room. When it cannot, the object is not cached, as
-        // when this cache's own budget is full.
-        if let Some(table_cache) = &self.table_cache
-            && table_cache.charge_metadata(size).await.is_err()
-        {
-            // Reserved here and never charged there.
-            self.current_bytes.fetch_sub(size, Ordering::Release);
+        // What it takes past the room of the objects kept whole, the table's
+        // disk budget has to hold too, which evicts cache files to make room.
+        // When it cannot, the object is not cached, as when this cache's own
+        // budget is full.
+        if !self.charge_shortfall().await {
+            // Reserved here and never charged there. A write running beside
+            // this one may have charged a shortfall that counted these bytes;
+            // giving them back releases that excess too.
+            self.give_back(size);
             return false;
         }
         spawn_blocking(move || self.write_reserved(hash, &bytes))
@@ -432,11 +447,79 @@ impl MetadataDiskCache {
     }
 
     /// Take `bytes` that left the disk, or were reserved and not written,
-    /// off this cache's count and off the table's disk budget.
+    /// off this cache's count, and what no longer needs charging off the
+    /// table's disk budget.
     fn give_back(&self, bytes: u64) {
         self.current_bytes.fetch_sub(bytes, Ordering::Release);
-        if let Some(table_cache) = &self.table_cache {
-            table_cache.release_metadata(bytes);
+        self.release_excess_charge();
+    }
+
+    /// The room of the objects kept whole ([`Self::keep_whole`]).
+    fn kept_whole_bytes(&self) -> u64 {
+        [
+            &self.manifest_whole,
+            &self.state_blob_whole,
+            &self.centroid_section_whole,
+        ]
+        .iter()
+        .map(|room| room.load(Ordering::Acquire))
+        .fold(0, u64::saturating_add)
+    }
+
+    /// What the table's disk budget should be charged now: what this cache
+    /// holds beyond the room of the objects it keeps whole. The room is a
+    /// byte count, not a set of objects: while a kept-whole object is not
+    /// fully cached, other metadata objects may use the rest of its room
+    /// uncharged. The table's disk use stays bounded by its budget plus the
+    /// room either way.
+    fn charge_due(&self) -> u64 {
+        self.current_bytes
+            .load(Ordering::Acquire)
+            .saturating_sub(self.kept_whole_bytes())
+    }
+
+    /// Charge the table's disk budget what is due and not charged yet.
+    /// Returns false when the budget cannot hold it. Two writes at once may
+    /// both charge one shortfall; the excess is given back at once.
+    async fn charge_shortfall(&self) -> bool {
+        let Some(table_cache) = &self.table_cache else {
+            return true;
+        };
+        let shortfall = self
+            .charge_due()
+            .saturating_sub(self.charged.load(Ordering::Acquire));
+        if shortfall == 0 {
+            return true;
+        }
+        if table_cache.charge_metadata(shortfall).await.is_err() {
+            return false;
+        }
+        self.charged.fetch_add(shortfall, Ordering::AcqRel);
+        self.release_excess_charge();
+        true
+    }
+
+    /// Give the table's disk budget back what it is charged past what is
+    /// due: after objects leave, or the room kept whole grows. Returns
+    /// whether a charge was given back.
+    fn release_excess_charge(&self) -> bool {
+        let Some(table_cache) = &self.table_cache else {
+            return false;
+        };
+        loop {
+            let charged = self.charged.load(Ordering::Acquire);
+            let due = self.charge_due();
+            if charged <= due {
+                return false;
+            }
+            if self
+                .charged
+                .compare_exchange_weak(charged, due, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                table_cache.release_metadata(charged - due);
+                return true;
+            }
         }
     }
 
@@ -833,21 +916,15 @@ impl MetadataDiskCache {
     /// plus the configured budget, which stays free for objects fetched a
     /// piece at a time however large the held ones are.
     pub fn budget_bytes(&self) -> u64 {
-        [
-            &self.manifest_whole,
-            &self.state_blob_whole,
-            &self.centroid_section_whole,
-        ]
-        .iter()
-        .map(|room| room.load(Ordering::Acquire))
-        .fold(self.configured_bytes, u64::saturating_add)
+        self.configured_bytes
+            .saturating_add(self.kept_whole_bytes())
     }
 
     /// Keep `what`, now `bytes` long, whole: the budget covers it plus
-    /// headroom. Replaces what was held for `what` before, so when the
-    /// object shrinks the budget shrinks with it, and the next write evicts
-    /// what is no longer read: the parts no list names first
-    /// ([`Self::note_listed`]), then by last use.
+    /// headroom, beside the table's disk budget rather than in it. Replaces
+    /// what was held for `what` before, so when the object shrinks the budget
+    /// shrinks with it, and the next write evicts what is no longer read: the
+    /// parts no list names first ([`Self::note_listed`]), then by last use.
     pub(crate) fn keep_whole(&self, what: KeptWhole, bytes: u64) {
         let with_headroom = bytes.saturating_add(bytes / KEPT_WHOLE_HEADROOM_DIVISOR);
         let room = match what {
@@ -856,6 +933,15 @@ impl MetadataDiskCache {
             KeptWhole::CentroidSection => &self.centroid_section_whole,
         };
         room.store(with_headroom, Ordering::Release);
+        // A larger room leaves less to charge; a smaller one is charged by
+        // the next write. Trim only once the room is applied: at open the
+        // whole on-disk cache is charged, so trimming earlier would evict
+        // cache files for bytes the room then holds beside the budget.
+        if self.release_excess_charge()
+            && let Some(table_cache) = &self.table_cache
+        {
+            table_cache.trim_cold_to_budget();
+        }
     }
 
     /// Snapshot of the cache's load. Cheap: reads atomics + a
@@ -895,7 +981,7 @@ impl Drop for MetadataDiskCache {
     /// this cache's charge on the table's disk budget ends with it.
     fn drop(&mut self) {
         if let Some(table_cache) = &self.table_cache {
-            table_cache.release_metadata(self.current_bytes.load(Ordering::Acquire));
+            table_cache.release_metadata(self.charged.load(Ordering::Acquire));
         }
     }
 }

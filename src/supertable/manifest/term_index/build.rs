@@ -37,6 +37,7 @@ use std::{
     time::Instant,
 };
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use memmap2::Mmap;
 use rayon::{ThreadPool, current_num_threads, prelude::*};
@@ -143,6 +144,12 @@ pub(crate) struct BuildPolicy {
     /// map and the root it folds. Empty, a fold keys at
     /// [`ColumnScoring::default`] like any merge without the table.
     pub(crate) scoring_by_superfile: Arc<HashMap<Uuid, BTreeMap<FieldId, ColumnScoring>>>,
+    /// Where that fold finds the scoring of a superfile
+    /// `scoring_by_superfile` leaves out, as a commit through a handle that
+    /// holds only some of the manifest's parts does. Asked only for the
+    /// superfiles of the layers a fold merges. `None`, they key at
+    /// [`ColumnScoring::default`].
+    pub(crate) scoring_source: Option<Arc<dyn ScoringSource>>,
     /// Bytes a merge cursor reads from a tier object at a time; see
     /// [`TIER_READ_WINDOW_BYTES`].
     pub(crate) tier_read_window_bytes: u64,
@@ -169,6 +176,18 @@ pub(crate) struct BuildPolicy {
     /// thread that ran it, so a test can watch what happens meanwhile.
     #[cfg(test)]
     pub(crate) after_range: Option<RangeHook>,
+}
+
+/// The scoring of superfiles a commit's fold keys tiers by, read from the
+/// manifest the commit builds on (see [`BuildPolicy::scoring_source`]).
+#[async_trait]
+pub(crate) trait ScoringSource: fmt::Debug + Send + Sync {
+    /// The scoring of each of `superfiles`, given with its smallest doc id,
+    /// that the manifest lists. One it does not list is left out.
+    async fn scoring_of(
+        &self,
+        superfiles: &[(Uuid, i128)],
+    ) -> Result<HashMap<Uuid, BTreeMap<FieldId, ColumnScoring>>, TermIndexError>;
 }
 
 /// A test's callback on [`BuildPolicy::after_range`].
@@ -268,6 +287,7 @@ impl Default for BuildPolicy {
             merge_ranges: None,
             scoring_by_ordinal: Arc::new(Vec::new()),
             scoring_by_superfile: Arc::new(HashMap::new()),
+            scoring_source: None,
             tier_read_window_bytes: TIER_READ_WINDOW_BYTES,
             merge_marks_per_range: MARKS_PER_RANGE,
             one_mark_slices_per_range: ONE_MARK_SLICES_PER_RANGE,
@@ -1433,6 +1453,37 @@ impl TermHeadSink for HeadSink {
         state.finished = true;
         Ok(())
     }
+}
+
+/// Every key a contribution file lists, in order.
+#[cfg(test)]
+pub(crate) fn contribution_keys(path: &Path) -> Result<Vec<Vec<u8>>, TermIndexError> {
+    let mut reader = ContributionReader::open_at(path, 0)?;
+    let mut keys = Vec::new();
+    while let Some(record) = reader.next_in(None, None)? {
+        keys.push(record.key);
+    }
+    Ok(keys)
+}
+
+/// Every record a contribution file lists, in order: its key, its
+/// posting's df, bound and tail, and how many documents its head holds.
+#[cfg(test)]
+pub(crate) fn contribution_heads(
+    path: &Path,
+) -> Result<Vec<(Vec<u8>, u64, f32, f32, usize)>, TermIndexError> {
+    let mut reader = ContributionReader::open_at(path, 0)?;
+    let mut records = Vec::new();
+    while let Some(record) = reader.next_in(None, None)? {
+        records.push((
+            record.key,
+            record.posting.df,
+            record.posting.bound,
+            record.posting.tail,
+            record.head.len(),
+        ));
+    }
+    Ok(records)
 }
 
 /// The first record on which two contributions differ, described, or

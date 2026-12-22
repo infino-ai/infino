@@ -72,7 +72,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     catalog::{CatalogProviderList, MemoryCatalogProviderList},
     common::{
-        Column, DFSchema, ScalarValue,
+        Column, DFSchema, ScalarValue, TableReference,
         tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     dataframe::DataFrame,
@@ -120,6 +120,7 @@ use crate::{
                 match_exec::{MatchTopK, register_match},
                 vector_exec::register_vector_search,
             },
+            json_aggregate_presence::AggregatePathPresence,
             json_functions::register_json_functions,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
             range_counts::RangeBucket,
@@ -127,6 +128,7 @@ use crate::{
             scalar_cache::ByteLru,
             sorted::MAX_WALKED_ROWS,
             text_match::{BindTextMatch, holds_text_match, register_text_match},
+            typed_path_agg::TypedPathStatsAggregate,
             word_distance::WordDistanceRewrite,
         },
         reader_cache::disk::ForegroundQueryGuard,
@@ -141,10 +143,13 @@ use crate::{
 /// - `scalar`: id + scalar + FTS columns, no vectors. What the search TVFs bind to.
 /// - `scan`: `scalar` with non-FTS strings viewed as `Utf8View`
 ///   (`view_string_schema`). What the provider plans against.
+/// - `scan_columns`: each `scan` column's index by name, so a lookup of the
+///   few columns a predicate names does not search a wide schema by name.
 #[derive(Clone)]
 pub(crate) struct SqlSchemas {
     scalar: SchemaRef,
     scan: SchemaRef,
+    scan_columns: Arc<HashMap<String, usize>>,
 }
 
 impl SqlSchemas {
@@ -156,6 +161,12 @@ impl SqlSchemas {
     /// String-viewed schema the provider plans against.
     pub(crate) fn scan(&self) -> &SchemaRef {
         &self.scan
+    }
+
+    /// The index in [`Self::scan`] of the column `name`, the first of that
+    /// name as [`Schema::index_of`] finds it; `None` when it has none.
+    pub(crate) fn scan_column(&self, name: &str) -> Option<usize> {
+        self.scan_columns.get(name).copied()
     }
 }
 
@@ -171,7 +182,15 @@ pub(crate) fn build_sql_schemas(manifest: &ManifestSnapshot) -> SqlSchemas {
     let fts_configs = manifest.fts_configs();
     let fts: HashSet<&str> = fts_configs.iter().map(|c| c.column.as_str()).collect();
     let scan = view_string_schema(&scalar, &fts);
-    SqlSchemas { scalar, scan }
+    let mut scan_columns = HashMap::with_capacity(scan.fields().len());
+    for (i, field) in scan.fields().iter().enumerate() {
+        scan_columns.entry(field.name().clone()).or_insert(i);
+    }
+    SqlSchemas {
+        scalar,
+        scan,
+        scan_columns: Arc::new(scan_columns),
+    }
 }
 
 /// Name of the count column in [`SupertableReader::value_counts`]'s rows:
@@ -381,14 +400,18 @@ const HASH_SET_TRAILING_CONTROL_BYTES: usize = 16;
 /// What a kept statement's parse found about its tables, for a later run to
 /// register them as the parse would have: the catalog tables it names,
 /// whether running it reads their data, whether it can use their column
-/// statistics, whether it shows their columns' declared types, and the
-/// columns it may name.
+/// statistics, whether it shows their columns' declared types, whether it
+/// describes the whole catalog, and the columns it may name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeptTables {
     pub(crate) names: Vec<String>,
     pub(crate) reads_data: bool,
     pub(crate) statistics: bool,
     pub(crate) declared_types: bool,
+    /// Whether the statement reads `information_schema`, directly or through
+    /// a `SHOW` statement the planner rewrites into it. Never true in a kept
+    /// entry: such a statement is planned afresh each time.
+    pub(crate) describes_catalog: bool,
     /// The columns the statement may name, when it can only read those
     /// (see [`NamedColumns`]); `None` when it may read every column.
     pub(crate) columns: Option<Arc<NamedColumns>>,
@@ -648,6 +671,12 @@ pub(crate) fn sql_session_context(
     // of the rules below and of the next pass's filter pushdown.
     ctx.add_optimizer_rule(Arc::new(WordDistanceRewrite));
     ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
+    // The same for a JSON value on a typed path, from the typed footers'
+    // statistics, ahead of the presence filter below.
+    ctx.add_optimizer_rule(Arc::new(TypedPathStatsAggregate));
+    // An aggregate of a JSON value that skips its nulls reads only the rows
+    // holding the value's path, filtered ahead of the next pass's pushdown.
+    ctx.add_optimizer_rule(Arc::new(AggregatePathPresence));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
     ctx.add_optimizer_rule(Arc::new(MatchTopK));
     // Each `text_match` call split by the analyzer of the column it reads,
@@ -1296,8 +1325,9 @@ impl SupertableReader {
         &self,
         predicates: &[Expr],
     ) -> Result<(Arc<DFSchema>, ExprSimplifier), QueryError> {
-        let scan = Arc::clone(self.sql_schemas().scan());
-        let read = scan_columns_read(&scan, predicates);
+        let schemas = self.sql_schemas();
+        let scan = Arc::clone(schemas.scan());
+        let read = scan_columns_read(|name| schemas.scan_column(name), predicates);
         let schema = Arc::new(
             DFSchema::try_from(
                 scan.project(&read)
@@ -1335,9 +1365,10 @@ impl SupertableReader {
                 .table_provider(TABLE_NAME)
                 .await
                 .and_then(|provider| {
-                    let projection = read
-                        .as_deref()
-                        .map(|read| scan_columns_read(&provider.schema(), read));
+                    let projection = read.as_deref().map(|read| {
+                        let schema = provider.schema();
+                        scan_columns_read(|name| schema.index_of(name).ok(), read)
+                    });
                     LogicalPlanBuilder::scan(TABLE_NAME, provider_as_source(provider), projection)?
                         .build()
                 })
@@ -1702,7 +1733,9 @@ impl Supertable {
             None => provider,
         };
         // Registering the table we just built is ours to get right.
-        ctx.register_table(name, Arc::new(provider))
+        // By its exact name, the one the statement resolved: `"Docs"` reads
+        // `Docs`. A `&str` is parsed as SQL, which would fold it to `docs`.
+        ctx.register_table(TableReference::bare(name), Arc::new(provider))
             .map_err(QueryError::internal)?;
         Ok(reader)
     }
@@ -1727,11 +1760,77 @@ impl Supertable {
 
     /// Whether some live row may hold `predicate` over the current snapshot,
     /// as the table's statistics tell it — see [`SupertableReader::may_match`].
+    ///
+    /// The snapshot is checked for freshness first, as every read is; an
+    /// answer this handle already gave for `predicate` over that same
+    /// snapshot is then returned without planning again (see
+    /// [`MayMatchAnswers`]).
     pub fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
-        self.reader()?
+        let reader = self.reader()?;
+        let answers = &self.inner().may_match_answers;
+        if let Some(answer) = answers.get(reader.manifest(), predicate) {
+            return Ok(answer);
+        }
+        let answer = reader
             .may_match(predicate)
             .map_err(InfinoError::from)
-            .map_err(|e| e.with_context("may_match", None))
+            .map_err(|e| e.with_context("may_match", None))?;
+        answers.keep(reader.manifest(), predicate, answer);
+        Ok(answer)
+    }
+}
+
+/// Most [`Supertable::may_match`] answers a handle keeps for one snapshot;
+/// past it the kept ones are dropped and keeping starts again.
+const MAX_KEPT_MAY_MATCH_ANSWERS: usize = 256;
+
+/// The answers a handle's [`Supertable::may_match`] gave over its latest
+/// snapshot, by predicate. An answer is a pure function of the snapshot and
+/// the predicate: the snapshot is immutable, and the prune reads only it
+/// (its manifest, schema, statistics and term index). Reading statistics or
+/// moving to a newer commit swaps in another snapshot, which starts a new
+/// set. The snapshot is held weakly, so the set never keeps a manifest
+/// alive; a `Weak` keeps its allocation, so another snapshot cannot take
+/// its address while the set names it.
+#[derive(Default)]
+pub(crate) struct MayMatchAnswers(Mutex<Option<KeptAnswers>>);
+
+/// [`MayMatchAnswers`] for one snapshot.
+struct KeptAnswers {
+    snapshot: Weak<ManifestSnapshot>,
+    answers: HashMap<Expr, bool>,
+}
+
+impl MayMatchAnswers {
+    /// The answer kept for `predicate` over `snapshot`, if any.
+    fn get(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr) -> Option<bool> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = kept.as_ref()?;
+        if kept.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
+            return None;
+        }
+        kept.answers.get(predicate).copied()
+    }
+
+    /// Keep `answer` for `predicate` over `snapshot`. The answers of any
+    /// other snapshot are dropped, and so are this one's once
+    /// [`MAX_KEPT_MAY_MATCH_ANSWERS`] are kept.
+    fn keep(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr, answer: bool) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let snapshot = Arc::downgrade(snapshot);
+        let adds_to_kept = kept.as_ref().is_some_and(|kept| {
+            Weak::ptr_eq(&kept.snapshot, &snapshot)
+                && kept.answers.len() < MAX_KEPT_MAY_MATCH_ANSWERS
+        });
+        if !adds_to_kept {
+            *kept = Some(KeptAnswers {
+                snapshot,
+                answers: HashMap::new(),
+            });
+        }
+        if let Some(kept) = kept.as_mut() {
+            kept.answers.insert(predicate.clone(), answer);
+        }
     }
 }
 
@@ -1741,14 +1840,15 @@ fn count_where_name(i: usize) -> String {
     format!("count_{i}")
 }
 
-/// The indices, in `schema`, of the columns `exprs` name, in the schema's
-/// order. A name `schema` does not hold is left out, for planning against
-/// the narrowed schema to report as it would against the whole one.
-fn scan_columns_read(schema: &Schema, exprs: &[Expr]) -> Vec<usize> {
+/// The indices of the columns `exprs` name, as `index_of` finds them in
+/// the schema they are planned against, in the schema's order. A name the
+/// schema does not hold is left out, for planning against the narrowed
+/// schema to report as it would against the whole one.
+fn scan_columns_read(index_of: impl Fn(&str) -> Option<usize>, exprs: &[Expr]) -> Vec<usize> {
     let mut read: Vec<usize> = exprs
         .iter()
         .flat_map(Expr::column_refs)
-        .filter_map(|column| schema.index_of(&column.name).ok())
+        .filter_map(|column| index_of(&column.name))
         .collect();
     read.sort_unstable();
     read.dedup();
@@ -1976,6 +2076,7 @@ mod tests {
 
     /// Titles whose case-folding is where `ILIKE` and lowercasing part
     /// ways: a long s (`ſun riſe`, which Arrow matches against `sun`), a
+    /// dotted capital I (`İ`, two characters once lowercased), a
     /// Kelvin sign U+212A (written as an escape — the glyph passes for an
     /// ASCII `K`, which would make every Kelvin case here vacuous: `Kelvin
     /// K`, matched against `k`; `K b`, whose only `k` is the sign), and
@@ -1993,6 +2094,7 @@ mod tests {
         "nothing here",
         "ΟΔΟΣ ΟΔΟΣΑ",
         "οδος",
+        "İ İstanbul",
     ];
 
     /// The row committed as a second superfile of the `ILIKE` oracle:
@@ -2041,6 +2143,47 @@ mod tests {
         ("ILIKE", "ΟΔΟΣ%"),
         ("ILIKE", "%"),
         ("ILIKE", "%zzq%"),
+    ];
+
+    /// Filters on `lower(title)`, judged against DataFusion itself: equalities
+    /// either way round, `IN`, an `OR`, `LIKE`s with open and closed edges, and
+    /// literals whose own case or non-ASCII letters the index cannot require.
+    const LOWER_FILTERS: &[&str] = &[
+        "lower(title) = 'peter parker'",
+        "'peter parker' = lower(title)",
+        "lower(title) = 'Peter Parker'",
+        "lower(title) = 'sun rise'",
+        "lower(title) = 'ſun riſe'",
+        "lower(title) = 'ſun ſet'",
+        "lower(title) = 'kelvin k'",
+        "lower(title) = lower('ΟΔΟΣ ΟΔΟΣΑ')",
+        "lower(title) = lower('İ İstanbul')",
+        "lower(title) = ''",
+        "lower(title) <> 'peter parker'",
+        "lower(title) IN ('peter parker', 'sun set', 'zzq', 'a sun', 'kelvin k')",
+        "lower(title) NOT IN ('peter parker', 'sun set', 'zzq', 'a sun', 'kelvin k')",
+        "lower(title) IN ('sun set', NULL)",
+        "lower(title) LIKE '%sun%' AND NOT lower(title) LIKE '%set%'",
+        "lower(title) LIKE '%sun%' AND NOT title ILIKE '%set%'",
+        "lower(title) LIKE '%sun%' OR title ILIKE '%parker%'",
+        "lower(title) = 'sun set' OR lower(title) = 'a sun'",
+        "lower(title) = 'sun set' OR title = 'οδος'",
+        "lower(title) LIKE 'sun%'",
+        "lower(title) LIKE '%parker'",
+        "lower(title) LIKE '%sun%'",
+        "lower(title) LIKE '% sun %'",
+        "lower(title) LIKE 'peter %'",
+        "lower(title) LIKE 'k %'",
+        "lower(title) LIKE 'i%'",
+        "lower(title) LIKE '%istanbul'",
+        "lower(title) LIKE '%i%'",
+        "lower(title) LIKE '%οδος%'",
+        "lower(title) LIKE '%Parker'",
+        "lower(title) NOT LIKE '%parker'",
+        "lower(title) ILIKE '%SET'",
+        "lower(title) ILIKE '%i%'",
+        "lower(title) ILIKE '%sun%'",
+        "upper(title) = 'PETER PARKER'",
     ];
 
     /// The `title` values across `batches`, as a set.
@@ -2186,8 +2329,8 @@ mod tests {
     fn a_metered_scan_estimates_from_the_term_index() {
         // `title LIKE 'shared %'` on 3 superfiles, every row matches.
         //  - every superfile is scanned, so no postings are read.
-        //  - the only reads that differ are the estimate's: 2 per superfile
-        //    without the index, 0 with it.
+        //  - the only reads that differ are the estimate's: the dictionary and
+        //    the term's header, 2 per superfile, without the index, 0 with it.
         // This test pins that the SQL scan passes the term index to the
         // estimate.
         let plain = broad_scan_planned_reads(false);
@@ -2571,6 +2714,39 @@ mod tests {
         );
     }
 
+    /// [`Supertable::may_match`] keeps its answer for a predicate over the
+    /// snapshot it read, and a commit's new snapshot answers afresh: a value
+    /// the first snapshot ruled out may match once a commit adds it.
+    #[test]
+    fn a_kept_may_match_answer_lasts_until_the_next_commit() {
+        let table = rating_table(&[0, 5, 9]);
+        let past_range = col("rating").gt(lit(100_i64));
+        assert!(!table.may_match(&past_range).expect("may_match"));
+        let snapshot = Arc::clone(table.reader().expect("reader").manifest());
+        assert_eq!(
+            table.inner().may_match_answers.get(&snapshot, &past_range),
+            Some(false),
+            "the answer is kept for its snapshot"
+        );
+        assert!(!table.may_match(&past_range).expect("kept may_match"));
+
+        let mut writer = table.writer().expect("rating writer");
+        let batch = RecordBatch::try_new(
+            table.schema(),
+            vec![Arc::new(Int64Array::from(vec![150_i64]))],
+        )
+        .expect("rating batch");
+        writer.append(&batch).expect("append rating");
+        writer.commit().expect("commit rating");
+        drop(writer);
+        assert!(
+            table
+                .may_match(&past_range)
+                .expect("may_match after commit"),
+            "the new snapshot holds a rating past 100"
+        );
+    }
+
     #[test]
     fn may_match_is_false_only_where_the_statement_returns_no_row() {
         // Each answer is checked against its statement: `false` only when the
@@ -2674,6 +2850,18 @@ mod tests {
             matches!(&err, InfinoError::OverBudget(msg) if msg.contains("exact ILIKE")),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn query_sql_lower_like_over_budget_checks_the_text() {
+        let (_dir, st) =
+            zero_gate_reader_after_ingest(&build_cat_batch(0, &["x", "y"], &["BBC News", "other"]));
+        let rows = st
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT title FROM supertable WHERE lower(title) LIKE '%bbc%'")
+            .expect("a 0-byte gate leaves the streamed check");
+        assert_eq!(title_set(&rows), HashSet::from(["BBC News".to_owned()]));
     }
 
     #[test]
@@ -2902,6 +3090,25 @@ mod tests {
             Arc::ptr_eq(&a, &b),
             "sql_schemas must be cached (same Arc), not recomputed per call",
         );
+    }
+
+    /// Each scan column's cached index is the one `Schema::index_of` finds,
+    /// and a name the scan does not hold has none.
+    #[test]
+    fn scan_column_finds_each_column_as_index_of_does() {
+        let st = Supertable::create(options_id_cat_title()).expect("create");
+        let schemas = st.reader().expect("reader").sql_schemas();
+        let scan = schemas.scan();
+        assert!(!scan.fields().is_empty());
+        for field in scan.fields() {
+            assert_eq!(
+                schemas.scan_column(field.name()),
+                scan.index_of(field.name()).ok(),
+                "{}",
+                field.name()
+            );
+        }
+        assert_eq!(schemas.scan_column("no_such_column"), None);
     }
 
     /// A NULL string value survives the view scan + output coercion.
@@ -3488,6 +3695,10 @@ mod tests {
                 let sql = format!("SELECT title FROM supertable WHERE title {op} '{quoted}'");
                 assert_same_rows(&rt, &oracle, &st, &sql, name);
             }
+            for filter in LOWER_FILTERS {
+                let sql = format!("SELECT title FROM supertable WHERE {filter}");
+                assert_same_rows(&rt, &oracle, &st, &sql, name);
+            }
         }
     }
 
@@ -3517,6 +3728,7 @@ mod tests {
             format!("{}bb cz", "x".repeat(CUT_HEAD_RUN - 1)),
             format!("y{long_word}"),
             "the bbc news".to_owned(),
+            format!("\u{130}{long_word}"),
         ];
         let planted_refs: Vec<&str> = planted.iter().map(String::as_str).collect();
         let titles = with_walk_filler(&planted_refs);
@@ -3540,6 +3752,14 @@ mod tests {
             w.commit().expect("commit");
             for (op, pattern) in &cases {
                 let sql = format!("SELECT title FROM supertable WHERE title {op} '{pattern}'");
+                assert_same_rows(&rt, &oracle, &st, &sql, name);
+            }
+            // A dotted capital I lowercases to two characters, ahead of the cut.
+            for title in [&planted[0], &planted[3], &planted[5]] {
+                let sql = format!(
+                    "SELECT title FROM supertable WHERE lower(title) = '{}'",
+                    title.to_lowercase()
+                );
                 assert_same_rows(&rt, &oracle, &st, &sql, name);
             }
         }
@@ -3644,8 +3864,12 @@ mod tests {
         for stemmer in [Stemmer::None, Stemmer::English] {
             let name = &format!("{stemmer:?}");
             let (st, oracle) = exact_ilike_table(stemmer);
-            for pattern in EXACT_ILIKE_PATTERNS {
-                let like = format!("title ILIKE '{pattern}'");
+            for like in EXACT_ILIKE_PATTERNS.iter().flat_map(|pattern| {
+                [
+                    format!("title ILIKE '{pattern}'"),
+                    format!("lower(title) LIKE '{pattern}'"),
+                ]
+            }) {
                 for sql in [
                     format!("SELECT title FROM supertable WHERE {like}"),
                     format!("SELECT COUNT(*) FROM supertable WHERE {like}"),
@@ -4205,6 +4429,10 @@ mod tests {
             w.commit().expect("commit");
         }
         let oracle = memtable_oracle(schema_title_body(), parts.to_vec());
+        for filter in LOWER_FILTERS {
+            let sql = format!("SELECT title, body FROM supertable WHERE {filter}");
+            assert_same_rows(&rt, &oracle, &st, &sql, "nullable lower(title)");
+        }
         for (i, tree) in TITLE_BODY_TREES.iter().enumerate() {
             for sql in [
                 format!("SELECT title, body FROM supertable WHERE {tree}"),

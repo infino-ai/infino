@@ -43,6 +43,7 @@ pub mod fts_fields;
 pub mod fts_merge;
 pub mod fts_quality;
 pub mod hybrid_optimize;
+pub mod json_path;
 pub mod null_prune;
 pub mod recall_while_ingest;
 pub mod scale;

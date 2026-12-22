@@ -27,7 +27,7 @@
 //! path.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     num::NonZeroUsize,
     ops::Range,
     ptr,
@@ -36,8 +36,11 @@ use std::{
 };
 
 use datafusion::scalar::ScalarValue;
-use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream};
-use tokio::sync::{OnceCell, Semaphore};
+use futures::{StreamExt, future::BoxFuture, stream};
+use tokio::{
+    select,
+    sync::{OnceCell, Semaphore},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -46,20 +49,20 @@ use crate::{
     supertable::{
         error::QueryError,
         manifest::{
-            ManifestSnapshot, ScalarStats, ScalarStatsAgg, SuperfileEntry,
+            ManifestSnapshot, ScalarStats, ScalarStatsAgg, StopOnDrop, SuperfileEntry,
             list::Manifest,
             list_prune::{prune_parts_for_fts_prefix, prune_parts_for_fts_terms},
             load_part_groups,
             part::PartId,
             sections_budget,
             summaries::SummariesSection,
-            term_index::{TermIndex, TermIndexError},
+            term_index::{TermIndex, TermIndexError, routable},
             unkept_sections,
         },
         query::skip::{
             ColumnTypeGuard, ScalarOp, ScalarPredicate, fts_bloom_skip, fts_prefix_skip,
-            null_check_may_match, null_check_skip, scalar_skip, scalar_value_may_match,
-            scalar_value_set_skip,
+            lowercased_value_set_skip, null_check_may_match, null_check_skip, scalar_skip,
+            scalar_value_may_match, scalar_value_set_skip,
         },
         reader_cache::disk::HeapBudget,
         schema::FieldId,
@@ -87,6 +90,12 @@ pub(crate) enum PruneLeaf {
         column: String,
         values: Vec<ScalarValue>,
     },
+    /// `lower(column) IN (values)` → keep if the exact value table, where the
+    /// superfile has one, holds a value that lowercases to one of them.
+    LowercasedValueSet {
+        column: String,
+        values: HashSet<String>,
+    },
     /// `column IS NULL` (`want_null`) / `IS NOT NULL` → keep via the
     /// per-column null count and all-null check.
     NullCheck { column: String, want_null: bool },
@@ -110,6 +119,33 @@ impl PruneLeaf {
         Some(PruneLeaf::AnyOf(branches))
     }
 
+    /// The superfiles that hold every term of some set in `term_sets`, one set per value. Sets of
+    /// one term each make a single `OR` leaf: one index lookup, not one per value. `None` without
+    /// a set, or when one has no term.
+    pub(crate) fn any_term_set(
+        column: &str,
+        term_sets: BTreeSet<Vec<String>>,
+    ) -> Option<PruneLeaf> {
+        let presence = |terms, mode| PruneLeaf::TermPresence {
+            column: column.to_owned(),
+            terms,
+            mode,
+        };
+        if !term_sets.is_empty() && term_sets.iter().all(|terms| terms.len() == 1) {
+            let terms = term_sets.into_iter().flatten().collect();
+            return Some(presence(terms, BoolMode::Or));
+        }
+        if term_sets.iter().any(Vec::is_empty) {
+            return None;
+        }
+        PruneLeaf::any_of(
+            term_sets
+                .into_iter()
+                .map(|terms| vec![presence(terms, BoolMode::And)])
+                .collect(),
+        )
+    }
+
     /// Whether this leaf, or one of its branches, tests the flag index ([`FLAGS_COLUMN`]).
     pub(crate) fn names_flags(&self) -> bool {
         match self {
@@ -118,6 +154,7 @@ impl PruneLeaf {
             PruneLeaf::Prefix { .. }
             | PruneLeaf::Scalar(_)
             | PruneLeaf::ScalarValueSet { .. }
+            | PruneLeaf::LowercasedValueSet { .. }
             | PruneLeaf::NullCheck { .. } => false,
         }
     }
@@ -129,6 +166,7 @@ impl PruneLeaf {
             PruneLeaf::AnyOf(branches) => branches.iter().flatten().any(Self::reads_term_index),
             PruneLeaf::Scalar(_)
             | PruneLeaf::ScalarValueSet { .. }
+            | PruneLeaf::LowercasedValueSet { .. }
             | PruneLeaf::NullCheck { .. } => false,
         }
     }
@@ -192,6 +230,8 @@ impl PruneLeaf {
                     values,
                 ))
             }
+            // A part carries no value table.
+            PruneLeaf::LowercasedValueSet { .. } => Some(all()),
             PruneLeaf::NullCheck { column, want_null } => {
                 let Some(id) = manifest.field_id(column) else {
                     return Some(all());
@@ -504,32 +544,53 @@ async fn streamed_keep_mask_within(
     // it the statement reads one part at a time. Dropping the statement
     // stops it at the next run.
     let alone = Semaphore::new(1);
-    let (routes, alone) = (&routes, &alone);
-    let parts: Vec<(usize, Vec<bool>)> = stream::iter(chunks)
+    // Raised by the first run that fails. The other runs then stop waiting and stop checking,
+    // but each load is waited for, never dropped: a dropped load would go on decoding its
+    // section on a blocking thread, holding those groups after the error is returned and after
+    // its room is given back. Once raised, a load stops at its next section.
+    let failed = StopOnDrop::default();
+    let (routes, alone, failed) = (&routes, &alone, &failed);
+    let runs: Vec<Result<Option<(usize, Vec<bool>)>, QueryError>> = stream::iter(chunks)
         .map(|range| async move {
-            let _alone = match budget.is_some_and(HeapBudget::past_group_line) {
-                true => alone.acquire().await.ok(),
-                false => None,
-            };
             let entries = &superfiles[range.clone()];
-            // Room across the process for the run's groups until its mask is done, so many
-            // cores' runs cannot together carry the process past the group line. Nothing under
-            // the mask loads groups, so a run never waits for room while holding some.
-            let _room = match budget {
-                Some(budget) => Some(budget.read_room(run_group_bytes(entries, columns)).await),
-                None => None,
+            let waits = async {
+                let alone = match budget.is_some_and(HeapBudget::past_group_line) {
+                    true => alone.acquire().await.ok(),
+                    false => None,
+                };
+                // Room across the process for the run's groups until its mask is done, so many
+                // cores' runs cannot together carry the process past the group line. Nothing
+                // under the mask loads groups, so a run never waits for room while holding some.
+                let room = match budget {
+                    Some(budget) => Some(budget.read_room(run_group_bytes(entries, columns)).await),
+                    None => None,
+                };
+                (alone, room)
             };
-            let _held = load_part_groups(entries, columns).await;
-            let mask = keep_mask(manifest, entries, term_index, leaves, routes).await?;
-            Ok::<_, QueryError>((range.start, mask))
+            let (_alone, _room) = select! {
+                biased;
+                () = failed.until_raised() => return Ok(None),
+                held = waits => held,
+            };
+            let _held = load_part_groups(entries, columns, failed).await;
+            select! {
+                biased;
+                () = failed.until_raised() => Ok(None),
+                mask = keep_mask(manifest, entries, term_index, leaves, routes) => mask
+                    .map(|mask| Some((range.start, mask)))
+                    .inspect_err(|_| failed.raise()),
+            }
         })
         .buffer_unordered(tasks.max(1))
-        .try_collect()
-        .await?;
-    // The runs cover every superfile; one a run missed is kept, never lost.
+        .collect()
+        .await;
+    // The runs cover every superfile; one a run missed is kept, never lost. A run skips only
+    // once another failed, whose error is returned.
     let mut mask = vec![true; superfiles.len()];
-    for (start, part) in parts {
-        mask[start..start + part.len()].copy_from_slice(&part);
+    for run in runs {
+        if let Some((start, part)) = run? {
+            mask[start..start + part.len()].copy_from_slice(&part);
+        }
     }
     Ok(mask)
 }
@@ -608,6 +669,18 @@ pub(crate) async fn select_superfiles(
     manifest: &ManifestSnapshot,
     leaves: &[PruneLeaf],
 ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
+    select_superfiles_with(manifest, leaves, Vec::new()).await
+}
+
+/// [`select_superfiles`], with `unrouted` leaves of the same conjunction tested
+/// against the manifest's scalar statistics alone (min/max, value tables, null
+/// counts). Their term and prefix leaves are dropped: without the term index a
+/// long list would probe each file's bloom once per value.
+pub(crate) async fn select_superfiles_with(
+    manifest: &ManifestSnapshot,
+    leaves: &[PruneLeaf],
+    mut unrouted: Vec<PruneLeaf>,
+) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
     // ---- Tier A: part-level prune (only when a hierarchical list
     // exists; otherwise the flat superfile view is the whole table).
     let superfiles = manifest
@@ -622,12 +695,23 @@ pub(crate) async fn select_superfiles(
     // ---- Tier B: per-superfile prune. The statistics it reads are read
     // and decoded off the runtime first, a part at a time; the masks then
     // read them in place.
-    let mut columns: Vec<FieldId> = Vec::new();
-    statistics_columns(leaves, &mut |column| {
-        if let Some(id) = manifest.field_id(column) {
-            columns.push(id);
-        }
+    unrouted.retain(|leaf| {
+        matches!(
+            leaf,
+            PruneLeaf::Scalar(_)
+                | PruneLeaf::ScalarValueSet { .. }
+                | PruneLeaf::LowercasedValueSet { .. }
+                | PruneLeaf::NullCheck { .. }
+        )
     });
+    let mut columns: Vec<FieldId> = Vec::new();
+    for leaves in [leaves, unrouted.as_slice()] {
+        statistics_columns(leaves, &mut |column| {
+            if let Some(id) = manifest.field_id(column) {
+                columns.push(id);
+            }
+        });
+    }
     columns.sort_unstable();
     columns.dedup();
     let term_index = manifest.term_index().await?;
@@ -641,11 +725,16 @@ pub(crate) async fn select_superfiles(
     .await?;
 
     let considered = superfiles.len() as u64;
-    let kept: Vec<Arc<SuperfileEntry>> = superfiles
+    let mut kept: Vec<Arc<SuperfileEntry>> = superfiles
         .into_iter()
         .zip(mask)
         .filter_map(|(entry, keep)| keep.then_some(entry))
         .collect();
+    if !unrouted.is_empty() && !kept.is_empty() {
+        let mask = streamed_keep_mask(manifest, &kept, None, &unrouted, &columns).await?;
+        let mut mask = mask.into_iter();
+        kept.retain(|_| mask.next().unwrap_or(true));
+    }
     // What the summaries and the term index spared this query, separately from
     // what the fan-out then opened. Without both numbers a query that opens the
     // whole table is ambiguous: the prune may have failed, or the term may
@@ -664,9 +753,9 @@ fn statistics_columns<'a>(leaves: &'a [PruneLeaf], found: &mut dyn FnMut(&'a str
     for leaf in leaves {
         match leaf {
             PruneLeaf::Scalar(predicate) => found(&predicate.column),
-            PruneLeaf::ScalarValueSet { column, .. } | PruneLeaf::NullCheck { column, .. } => {
-                found(column)
-            }
+            PruneLeaf::ScalarValueSet { column, .. }
+            | PruneLeaf::LowercasedValueSet { column, .. }
+            | PruneLeaf::NullCheck { column, .. } => found(column),
             PruneLeaf::AnyOf(branches) => {
                 for branch in branches {
                     statistics_columns(branch, found);
@@ -741,6 +830,12 @@ fn keep_mask<'a>(
                         &scalar_value_set_skip(manifest, superfiles, column_id, values),
                     );
                 }
+                PruneLeaf::LowercasedValueSet { column, values } => {
+                    let Some(column_id) = manifest.field_id(column) else {
+                        continue;
+                    };
+                    lowercased_value_set_skip(manifest, superfiles, column_id, values, &mut mask);
+                }
                 PruneLeaf::NullCheck { column, want_null } => {
                     let Some(column_id) = manifest.field_id(column) else {
                         continue;
@@ -758,7 +853,7 @@ fn keep_mask<'a>(
         for leaf in leaves {
             if let PruneLeaf::AnyOf(branches) = leaf {
                 any_of_into(
-                    manifest, superfiles, term_index, routes, branches, &mut mask,
+                    manifest, superfiles, term_index, routes, leaf, branches, &mut mask,
                 )
                 .await?;
             }
@@ -770,16 +865,35 @@ fn keep_mask<'a>(
 /// Narrow `mask` to the superfiles some branch keeps. A branch sees only
 /// the superfiles still in `mask` that no earlier branch kept, so the work
 /// shrinks as branches match, and stops once nothing is left to decide.
+/// An `OR` (`leaf`) the term index answers whole takes one lookup of every
+/// branch's terms; only superfiles the index does not list go branch by branch.
 async fn any_of_into(
     manifest: &ManifestSnapshot,
     superfiles: &[Arc<SuperfileEntry>],
     term_index: Option<&TermIndex>,
     routes: &RouteMemo,
+    leaf: &PruneLeaf,
     branches: &[Vec<PruneLeaf>],
     mask: &mut [bool],
 ) -> Result<(), QueryError> {
     let mut undecided: Vec<usize> = (0..superfiles.len()).filter(|&i| mask[i]).collect();
     let mut kept = vec![false; superfiles.len()];
+    // An `OR` nested in a branch may hold leaves its route leaves out.
+    let only_routed = branches
+        .iter()
+        .flatten()
+        .all(|leaf| !matches!(leaf, PruneLeaf::AnyOf(_)) && routable(leaf, manifest));
+    if only_routed
+        && !undecided.is_empty()
+        && let Some(index) = term_index
+        && let Some(routed) = routes.route(index, leaf, manifest).await?
+    {
+        undecided.retain(|&i| {
+            let id = &superfiles[i].superfile_id;
+            kept[i] = routed.contains(id);
+            !index.is_indexed(id)
+        });
+    }
     for branch in branches {
         if undecided.is_empty() {
             break;
@@ -836,6 +950,7 @@ mod tests {
     use std::{
         collections::{HashMap, HashSet},
         slice::from_ref,
+        time::Duration,
     };
 
     use arrow_array::{ArrayRef, Float64Array, Int64Array, LargeStringArray, RecordBatch};
@@ -843,6 +958,7 @@ mod tests {
     use bytes::Bytes;
     use datafusion::prelude::{col, lit};
     use tempfile::TempDir;
+    use tokio::{task::spawn_blocking, time::timeout};
     use uuid::Uuid;
 
     use super::{route_lookups, *};
@@ -854,13 +970,14 @@ mod tests {
         supertable::{
             Supertable, SupertableOptions,
             manifest::{
-                FtsSummaryAgg, ManifestSnapshot, ScalarStatsAgg, SuperfileEntry, SuperfileUri,
-                aggregates,
+                FtsSummaryAgg, ManifestSnapshot, ScalarStatsAgg, StopOnDrop, SuperfileEntry,
+                SuperfileUri, aggregates,
                 bloom::BloomBuilder,
                 disk_cache::MetadataDiskCache,
                 list::{FORMAT_VERSION, Manifest, ManifestPartEntry, PartitionStrategy},
                 load_part_groups,
                 part::{ContentHash, PartId},
+                section_gate::Gate,
                 summaries::{
                     SummariesSection,
                     test_support::{
@@ -1744,7 +1861,7 @@ mod tests {
             .await
             .map_err(QueryError::ManifestLoad)?;
         let columns = filter_columns(manifest, leaves);
-        let _held = load_part_groups(&superfiles, &columns).await;
+        let _held = load_part_groups(&superfiles, &columns, &StopOnDrop::default()).await;
         let term_index = manifest.term_index().await?;
         let mask = keep_mask(
             manifest,
@@ -2104,6 +2221,13 @@ mod tests {
     /// The term-index objects a route reads (not its root): failing them fails a route.
     const TERM_INDEX_READS: [&str; 2] = ["term-index/slice-", "term-index/tier-"];
 
+    /// How long a load stopped inside a section's decode goes on holding it: long enough that a
+    /// prune returning before the load does is seen holding its groups.
+    const STOPPED_DECODE: Duration = Duration::from_secs(1);
+
+    /// How long a streamed prune the tests park may take before the test gives up on it.
+    const PRUNE_LIMIT: Duration = Duration::from_secs(60);
+
     /// A table on storage that keeps a term index over `title`, and the fault-injecting storage
     /// under it.
     struct IndexedTable {
@@ -2185,10 +2309,63 @@ mod tests {
                 .collect(),
             ),
             (
+                "term or term",
+                PruneLeaf::any_of(vec![
+                    vec![term("title", &["parquet"], BoolMode::And)],
+                    vec![term("title", &["rust"], BoolMode::And)],
+                ])
+                .into_iter()
+                .collect(),
+            ),
+            (
                 "term in no superfile",
                 vec![term("title", &["absent"], BoolMode::And)],
             ),
         ]
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_or_of_words_is_routed_once_and_keeps_what_its_branches_keep() {
+        // Branches of one word, of two and of a word no superfile holds, then a superfile the
+        // index does not list, which only its own statistics may drop.
+        let indexed = indexed_table();
+        let manifest = indexed.table.manifest_snapshot();
+        let index = manifest.term_index().await.expect("loads").expect("index");
+        let word = |word: &str| term("title", &[word], BoolMode::And);
+        let branches = vec![
+            vec![word("parquet")],
+            vec![word("rust"), word("bloom")],
+            vec![word("absent")],
+        ];
+        let mut want = HashSet::new();
+        for branch in &branches {
+            want.extend(whole_table_survivors(&manifest, branch).await);
+        }
+        assert!(!want.is_empty() && want.len() < INDEXED_COMMITS);
+        let unlisted = seg_int("n", 0, 1);
+        want.insert(unlisted.superfile_id);
+        let mut superfiles = manifest.get_all_superfiles_loaded().await.expect("entries");
+        superfiles.push(unlisted);
+
+        let any = [PruneLeaf::any_of(branches).expect("an OR")];
+        let before = route_lookups::of(&index);
+        let mask = keep_mask(
+            &manifest,
+            &superfiles,
+            Some(&index),
+            &any,
+            &RouteMemo::default(),
+        )
+        .await
+        .expect("prunes");
+        let kept: HashSet<Uuid> = superfiles
+            .iter()
+            .zip(mask)
+            .filter_map(|(entry, keep)| keep.then_some(entry.superfile_id))
+            .collect();
+        assert_eq!(kept, want);
+        // One lookup for the `OR`, and one for the branch that keeps the unlisted superfile.
+        assert_eq!(route_lookups::of(&index) - before, 2);
     }
 
     /// Every summaries section `manifest`'s superfiles read, once each.
@@ -2351,6 +2528,58 @@ mod tests {
         sections.iter().fold((0, 0), |(held, kept), section| {
             (held + section.held_groups(), kept + section.kept_groups())
         })
+    }
+
+    /// A run that fails while another run's load is still reading a section waits for that load
+    /// before the streamed prune returns its error, so the prune holds no group once it returns
+    /// and holds nothing past the room it was given.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_run_waits_for_a_load_still_reading_before_the_streamed_prune_returns() {
+        let indexed = indexed_table();
+        let (name, leaves) = routed_predicates()
+            .into_iter()
+            .find(|(name, _)| *name == "term or statistics")
+            .expect("the predicate");
+        let cold = cold_handle(&indexed, cold_budget(Memory::Spare));
+        let manifest = cold.table.manifest_snapshot();
+        let runs = cold_runs(&manifest, &leaves, ONE_SECTION_CHUNKS, name).await;
+        assert!(runs >= MIN_CHUNKS, "{name}: {runs} runs");
+        let superfiles = manifest
+            .get_pruned_superfiles(&leaves)
+            .await
+            .expect("tier A");
+        let unread = unkept_sections(&superfiles, &filter_columns(&manifest, &leaves));
+        let sections = sections_of(&manifest).await;
+        // The first run's load parks once it reads its section and, once stopped, stays as a
+        // load stopped inside a decode does. The other runs park too until it has read, so the
+        // run that fails does so while the first holds its groups.
+        let (first, rest) = unread.split_first().expect("an unread section");
+        let reading = Gate::lingering(from_ref(first), STOPPED_DECODE);
+        let failing = Gate::over(rest);
+        for fragment in TERM_INDEX_READS {
+            indexed.faults.fail(FaultOp::Get, fragment, usize::MAX);
+            indexed.faults.fail(FaultOp::GetRange, fragment, usize::MAX);
+        }
+        let opener = {
+            let (reading, failing) = (Arc::clone(&reading), Arc::clone(&failing));
+            spawn_blocking(move || {
+                reading.wait_for_a_read();
+                failing.open();
+            })
+        };
+        let result = timeout(
+            PRUNE_LIMIT,
+            streamed_survivors(&manifest, &leaves, ONE_SECTION_CHUNKS),
+        )
+        .await;
+        let (held, _) = held_and_kept(&sections);
+        reading.open();
+        indexed.faults.clear();
+        opener.await.expect("the opener");
+        let result = result.expect("the streamed prune ends");
+        assert!(result.is_err(), "{name}: the streamed prune fails");
+        assert_eq!(held, 0, "{name}: nothing held once it returns");
+        assert!(reading.idle(), "{name}: no load is still reading");
     }
 
     /// Over cold sections a budget charges, the streaming prune reads them a run at a time, with

@@ -101,7 +101,11 @@ use crate::{
 };
 #[cfg(test)]
 use crate::{
-    runtime_bridge::bridge_sync_to_async_send, superfile::SuperfileReader,
+    runtime_bridge::bridge_sync_to_async_send,
+    superfile::{
+        SuperfileReader,
+        fts::{analysis::Analyzer, json_path::POSITIONS_REVISION},
+    },
     supertable::manifest::SuperfileEntry,
 };
 
@@ -308,6 +312,14 @@ const BYTES_PER_SUPERFILE_IN_FLIGHT: u64 = 64 * 1024 * 1024;
 /// Share of the host's memory (the cgroup's ceiling where there is one) one
 /// query's superfiles in flight may take by default: one in this many.
 const IN_FLIGHT_MEMORY_SHARE: u64 = 4;
+
+/// The default for [`SupertableOptions::block_scoring_min_rows`]. Scoring by
+/// block reads a file's length array in two rounds after its postings, where
+/// the whole array (one byte a row) otherwise comes in the postings' own
+/// round: below a megabyte that whole read costs less than the round trips it
+/// would save, and a file that falls back from block scoring pays a round more
+/// than reading it beside the postings.
+pub(crate) const DEFAULT_BLOCK_SCORING_MIN_ROWS: u64 = 1 << 20;
 
 /// The default for [`SupertableOptions::superfiles_in_flight`]: as many
 /// superfiles as a quarter of the host's memory holds at
@@ -657,6 +669,11 @@ pub struct SupertableOptions {
     /// again. Superfiles are immutable, so a damaged sidecar stays damaged;
     /// this outlives any one reader, which the cache can evict or stream.
     pub(crate) damaged_id_sidecars: Arc<Mutex<HashSet<SuperfileUri>>>,
+    /// Fewest rows a superfile must hold for a ranked search to score it by
+    /// block ([`DEFAULT_BLOCK_SCORING_MIN_ROWS`]); a smaller file's length
+    /// array is read whole beside its postings. Lowered by tests so a small
+    /// fixture takes the block path.
+    pub(crate) block_scoring_min_rows: u64,
     /// Rows per Parquet row group in the superfiles this table writes, in
     /// place of the builder's default, so a test reaches several row groups
     /// with a few thousand rows.
@@ -678,6 +695,12 @@ pub struct SupertableOptions {
     /// of the options, so a test can switch it mid-way.
     #[cfg(test)]
     pub(crate) writes_without_flag_index: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, the superfiles this table writes index its `json_path`
+    /// columns as the analysis before positioned paths did, and record its
+    /// revision, so a test can check what reads and repairs make of such
+    /// files. Shared by every copy of the options, as the flag above.
+    #[cfg(test)]
+    pub(crate) writes_json_path_without_positions: Arc<std::sync::atomic::AtomicBool>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
     /// once per manifest generation from the FULL manifest parts on the
     /// first stripped-summary rescore (consumers open with routing parts,
@@ -771,26 +794,26 @@ pub struct SupertableOptions {
     /// (useful for tests that want to verify the lazy path).
     ///
     /// **Eager mode** populates `ManifestSnapshot.superfile_list.superfiles`
-    /// with the flat union of all loaded parts' superfiles —
-    /// the legacy query paths (`bm25_search`,
-    /// `vector_search`, `query_sql`) iterate this flat view.
+    /// with the flat union of all loaded parts' superfiles.
     ///
-    /// **Lazy mode** leaves `ManifestSnapshot.superfile_list.superfiles`
-    /// empty until the hierarchical query path lands.
-    /// Until then, callers using lazy mode must drive
-    /// `ManifestSnapshot::part(id).await` directly; legacy
-    /// flat-iteration queries return empty results.
+    /// **Lazy mode** leaves that flat view holding only what this handle's
+    /// own commits listed: reads load the parts they touch, and a path that
+    /// needs every superfile reads every part without keeping it, or loads
+    /// them all. Compaction, the adjacency refresh and reindex, which plan
+    /// from the flat view, are refused under any value but the default.
     pub eager_load_threshold_parts: u32,
     /// Lost commit races in a row, with no other writer publishing in
     /// between, before `writer.commit()` surfaces
     /// [`CommitError::WriteContentionExhausted`](crate::supertable::CommitError::WriteContentionExhausted).
     /// Each retry refreshes the in-memory state from storage and
     /// rebuilds the commit on top, after a jittered exponential backoff
-    /// (10 ms, doubling to about 640 ms). A race lost to a writer that
-    /// published since the last lost race is not counted, since the table
-    /// made progress. A commit that keeps losing to publishing writers
-    /// still stops after 256 attempts in all, about 2.7 minutes of
-    /// backoff. Default `10`.
+    /// (10 ms, doubling to about 640 ms). In an append's commit, a race lost
+    /// to a writer that published since the last lost race is not counted,
+    /// since the table made progress. Up to this many races lost to a
+    /// manifest list already at the id (a writer still publishing, or one
+    /// that crashed) are not counted between two publishes either. A commit
+    /// that keeps losing to publishing writers still stops after 256 attempts
+    /// in all, about 2.7 minutes of backoff. Default `10`.
     pub max_commit_retries: u32,
     /// How long the table remembers an idempotency token after the commit
     /// that recorded it. Past it the token's entry is dropped when the next
@@ -1056,6 +1079,7 @@ impl SupertableOptions {
             centroid_router_build_lock: Arc::new(TokioMutex::new(())),
             gapped_id_placement_cache: Arc::new(TokioMutex::new(GappedIdPlacementCache::default())),
             damaged_id_sidecars: Arc::new(Mutex::new(HashSet::new())),
+            block_scoring_min_rows: DEFAULT_BLOCK_SCORING_MIN_ROWS,
             #[cfg(test)]
             row_group_size: None,
             #[cfg(test)]
@@ -1064,6 +1088,8 @@ impl SupertableOptions {
             streamed_split_max_open_files: Arc::default(),
             #[cfg(test)]
             writes_without_flag_index: Arc::default(),
+            #[cfg(test)]
+            writes_json_path_without_positions: Arc::default(),
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
             partition_strategy: None,
@@ -1420,11 +1446,20 @@ impl SupertableOptions {
     /// Override the eager-load threshold for manifest parts
     /// at [`Supertable::open`] time. See
     /// [`Self::eager_load_threshold_parts`] for semantics.
-    /// Default `4`. Set to `0` to force lazy-load even on
-    /// tiny manifests (test-friendly).
+    /// Default `u32::MAX`. Set to `0` to force lazy-load even on
+    /// tiny manifests (test-friendly). Any finite value refuses compaction,
+    /// the adjacency refresh and reindex on the handle, whatever the table's
+    /// size.
     pub fn with_eager_load_threshold(mut self, n: u32) -> Self {
         self.eager_load_threshold_parts = n;
         self
+    }
+
+    /// Whether a handle with these options may hold only some of its
+    /// manifest's parts: under any finite threshold, an open or a refresh of
+    /// a manifest with more parts than it loads none of them up front.
+    pub(crate) fn loads_parts_on_demand(&self) -> bool {
+        self.eager_load_threshold_parts != u32::MAX
     }
 
     /// Override the max OCC retry attempts before
@@ -1729,6 +1764,16 @@ impl SupertableOptions {
         self
     }
 
+    /// Store typed JSON paths for `columns` (each a name and the most paths
+    /// a superfile types) in the schema the table is created with, which
+    /// the table's first manifest records as its schema document.
+    pub(crate) fn with_json_paths(mut self, columns: &[(String, usize)]) -> Self {
+        if !columns.is_empty() {
+            self.table_schema = Arc::new((*self.table_schema).clone().with_json_paths(columns));
+        }
+        self
+    }
+
     /// Range-index `columns` in the schema the table is created with, which
     /// the table's first manifest records as its schema document.
     pub(crate) fn with_range_indexes(mut self, columns: &[String]) -> Self {
@@ -1771,6 +1816,17 @@ pub(crate) fn builder_options_for(
         .load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(test))]
     let written_without = false;
+    #[cfg(test)]
+    if options
+        .writes_json_path_without_positions
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        for fc in &mut fts_configs {
+            if fc.analyzer == Analyzer::JsonPath {
+                fc.carried_analysis_revision = Some(POSITIONS_REVISION - 1);
+            }
+        }
+    }
     if keeps_flag_index(&scalar_schema) && !written_without {
         fts_configs.push(FtsConfig::flags());
         outside_schema.push((FLAGS_COLUMN.to_owned(), FieldId::FLAGS));
@@ -1784,7 +1840,8 @@ pub(crate) fn builder_options_for(
     .with_vector_layout(options.vector_layout)
     .with_schema_id(schema.schema_id())
     .with_field_ids_outside_schema(outside_schema)
-    .with_range_columns(schema.range_columns());
+    .with_range_columns(schema.range_columns())
+    .with_json_paths(schema.json_paths_columns());
     // A table with a disk cache keeps its build's temporary files beside it.
     let builder = match &options.disk_cache {
         Some(_) => builder.with_scratch(options.scratch_dir()),

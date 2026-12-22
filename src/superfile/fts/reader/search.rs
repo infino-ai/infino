@@ -10,6 +10,7 @@
 use std::{
     collections::{BinaryHeap, HashMap, HashSet, hash_map::Entry},
     ops::Range,
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -102,6 +103,28 @@ pub(crate) enum FetchedTermSlot {
         /// file, which keys the reader's block-table cache.
         metadata_offset: u64,
     },
+    /// A long-form term of which only the blocks a ranked walk can reach
+    /// were read (see `FtsReader::block_postings` for a lone term and
+    /// `FtsReader::terms_block_postings` for a few): `bytes` is as long as
+    /// the term and holds its header, skip table and coarse table, and
+    /// `blocks`; any other block's bytes are zero. A document of any other
+    /// block scores at or under `reach` in the query read, whatever other
+    /// terms it holds. The single-term walk reads it above `reach`, and a
+    /// ranked walk of a few terms builds its cursor over `blocks` with its
+    /// floor raised to `reach`; any other reader reads the whole term again.
+    Blocks {
+        bytes: Bytes,
+        df: u64,
+        /// The term's offset in the postings region.
+        metadata_offset: u64,
+        /// No document of a block not in `bytes` scores above this. For a
+        /// lone term, every block whose bound is above it is in `bytes`.
+        reach: f32,
+        /// The blocks in `bytes`, ascending.
+        blocks: Arc<[usize]>,
+        /// Bytes of the term read from storage.
+        read: u64,
+    },
 }
 
 /// One superfile's open-wave fetches for a global-stats query's scored
@@ -133,7 +156,7 @@ impl FetchedTermMemo {
         self.map.get(term).cloned()
     }
 
-    fn contains(&self, term: &str) -> bool {
+    pub(crate) fn contains(&self, term: &str) -> bool {
         self.map.contains_key(term)
     }
 
@@ -151,12 +174,27 @@ impl FetchedTermMemo {
         self.map.entry(Box::from(term)).or_insert(None);
     }
 
+    /// The floor a ranked walk of `terms` takes from the terms of them read
+    /// only in part: the highest `reach` among them, below every score
+    /// when none is.
+    pub(super) fn reach(&self, terms: &[&str]) -> f32 {
+        terms
+            .iter()
+            .filter_map(|term| match self.map.get(*term) {
+                Some(Some(FetchedTermSlot::Blocks { reach, .. })) => Some(*reach),
+                _ => None,
+            })
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
     /// This superfile's df contribution per term (0 for a miss or an
     /// un-fetched term, 1 for an inline slot).
     pub(crate) fn df(&self, term: &str) -> u64 {
         match self.map.get(term) {
             Some(Some(FetchedTermSlot::Inline { .. })) => 1,
-            Some(Some(FetchedTermSlot::Pfor { df, .. })) => *df,
+            Some(Some(FetchedTermSlot::Pfor { df, .. } | FetchedTermSlot::Blocks { df, .. })) => {
+                *df
+            }
             _ => 0,
         }
     }
@@ -886,6 +924,13 @@ impl FtsReader {
         // so a repeated lone term (`+to +to`) routes through the weighted path.
         let (musts, must_qtf) = Self::dedup_terms_with_qtf(lists.musts);
         let (shoulds, should_qtf) = Self::dedup_terms_with_qtf(lists.shoulds);
+        // A term read only in part holds just the blocks whose documents can
+        // reach the floor its reader chose: the walk takes that floor, which
+        // drops only documents that cannot place, and so needs no other block.
+        let floor_eff = match lists.prefetched {
+            Some(memo) => floor_eff.max(memo.reach(&musts)).max(memo.reach(&shoulds)),
+            None => floor_eff,
+        };
 
         // Single-atom fast path: BlockMaxWAND-driven block skipping.
         // One term scores identically whichever clause list it sits
@@ -932,11 +977,10 @@ impl FtsReader {
 
         if musts.is_empty() {
             let cursors = self
-                .build_term_cursors(
+                .build_ranked_cursors(
                     column_id,
                     &shoulds,
                     lists.idf,
-                    CursorUse::Score,
                     Some(&should_qtf),
                     lists.prefetched,
                 )
@@ -968,11 +1012,10 @@ impl FtsReader {
         // Build must cursors; if any must is missing, the
         // intersection is empty.
         let must_cursors = self
-            .build_term_cursors(
+            .build_ranked_cursors(
                 column_id,
                 &musts,
                 lists.idf,
-                CursorUse::Score,
                 Some(&must_qtf),
                 lists.prefetched,
             )
@@ -1007,11 +1050,10 @@ impl FtsReader {
         // Shoulds absent from this superfile contribute nothing;
         // when none survive, the walk is a plain must intersection.
         let should_cursors = self
-            .build_term_cursors(
+            .build_ranked_cursors(
                 column_id,
                 &shoulds,
                 lists.idf,
-                CursorUse::Score,
                 Some(&should_qtf),
                 lists.prefetched,
             )
@@ -1889,18 +1931,40 @@ impl FtsReader {
         // Resolve the term: from the open-wave memo when the df gather
         // prefetched it (global stats — the bytes below are the ones that
         // wave fetched), else via the dictionary.
+        // `reach`: every block whose bound is above it is in `bytes` (see
+        // `FetchedTermSlot::Blocks`); `read`: the bytes storage served.
         enum SingleSource {
             Absent,
-            Inline { doc_id: u32, tf: u32 },
-            Bytes { bytes: Bytes, short: bool },
+            Inline {
+                doc_id: u32,
+                tf: u32,
+            },
+            Bytes {
+                bytes: Bytes,
+                short: bool,
+                reach: f32,
+                read: u64,
+            },
         }
+        let whole = |bytes: Bytes, short: bool| SingleSource::Bytes {
+            read: bytes.len() as u64,
+            bytes,
+            short,
+            reach: f32::NEG_INFINITY,
+        };
         let source = if let Some(entry) = prefetched.and_then(|m| m.lookup(term)) {
             match entry {
                 None => SingleSource::Absent,
                 Some(FetchedTermSlot::Inline { doc_id, tf }) => SingleSource::Inline { doc_id, tf },
-                Some(FetchedTermSlot::Pfor { bytes, short, .. }) => {
-                    SingleSource::Bytes { bytes, short }
-                }
+                Some(FetchedTermSlot::Pfor { bytes, short, .. }) => whole(bytes, short),
+                Some(FetchedTermSlot::Blocks {
+                    bytes, reach, read, ..
+                }) => SingleSource::Bytes {
+                    bytes,
+                    short: false,
+                    reach,
+                    read,
+                },
             }
         } else {
             let dict_bytes = self.dict_bytes_async().await?;
@@ -1925,10 +1989,10 @@ impl FtsReader {
                                 postings_length as usize,
                             )])
                             .await?;
-                        SingleSource::Bytes {
-                            bytes: fetched.pop().expect("one fetched range for one PFOR term"),
+                        whole(
+                            fetched.pop().expect("one fetched range for one PFOR term"),
                             short,
-                        }
+                        )
                     }
                 },
             }
@@ -1956,7 +2020,9 @@ impl FtsReader {
         let few = match &source {
             _ if !matches!(idf, TermIdf::Table(_)) => None,
             SingleSource::Inline { doc_id, .. } => self.few_norms(column_id, &[*doc_id]).await?,
-            SingleSource::Bytes { bytes, short: true } => {
+            SingleSource::Bytes {
+                bytes, short: true, ..
+            } => {
                 let mut buf_d = [0u32; BLOCK_LEN];
                 let mut buf_t = [0u32; BLOCK_LEN];
                 match decode_short(bytes.as_ref(), col_meta.positions, &mut buf_d, &mut buf_t) {
@@ -2009,7 +2075,9 @@ impl FtsReader {
                     0,
                 ));
             }
-            SingleSource::Bytes { bytes, short: true } => {
+            SingleSource::Bytes {
+                bytes, short: true, ..
+            } => {
                 // Short-form term: one block already, so there is nothing
                 // to skip — decode the body and score every posting.
                 let kernel_start = metering_active().then(thread_cpu_ns).flatten();
@@ -2054,9 +2122,19 @@ impl FtsReader {
             SingleSource::Bytes {
                 bytes,
                 short: false,
-            } => bytes,
+                reach,
+                read,
+            } => (bytes, reach, read),
         };
+        let (term_bytes, reach, read) = term_bytes;
         let postings = term_bytes.as_ref();
+        // Of a term read only in part, no block at or under `reach` is in
+        // hand, so none may be decoded: the floor rises to it, which drops
+        // only documents its reader showed cannot place (see
+        // `FtsReader::block_postings`), and the seed, which decodes the
+        // highest blocks whatever the floor, is not taken.
+        let partial = reach > f32::NEG_INFINITY;
+        let floor_eff = floor_eff.max(reach);
 
         // Everything below is the synchronous scoring walk (no awaits):
         // bracket it on this thread for the per-query kernel CPU stat.
@@ -2110,7 +2188,7 @@ impl FtsReader {
             Ok((
                 hits,
                 MatchWork {
-                    postings_bytes: term_bytes.len() as u64,
+                    postings_bytes: read,
                     planned_ranges: 1,
                     // The walk's ns travel in the tuple's third element.
                     kernel_cpu_ns: 0,
@@ -2121,57 +2199,60 @@ impl FtsReader {
         if best_first(coarse_enabled, filter.is_none(), k, term_meta.num_blocks) {
             return finish(walk.run_best_first());
         }
-        let seed_threshold: f32 =
-            if coarse_enabled && filter.is_none() && term_meta.num_blocks >= seed::MIN_BLOCKS {
-                // Seed depth scales with k: a fixed handful of blocks gives a
-                // tight k-th only at small k; at k=100/1000 the top-k spreads
-                // across more blocks, so decode more to raise the threshold.
-                let m_want = seed_blocks_for(k);
-                // Gather enough top spans to contain the top `m_want` blocks
-                // (over-cover: worst case each is in its own span).
-                let mut spans = walk.span_bounds();
-                let s = m_want.max(seed::TOP_SPANS).min(spans.len());
-                spans.select_nth_unstable_by(s.saturating_sub(1), |a, b| b.0.total_cmp(&a.0));
-                // Candidate blocks from those spans, then the top blocks by
-                // block-max across them.
-                let mut cand: Vec<(f32, usize)> = Vec::with_capacity(s * coarse_span);
-                for &(_, g) in &spans[..s] {
-                    let start = g * coarse_span;
-                    let end = (start + coarse_span).min(term_meta.num_blocks);
-                    for bi in start..end {
-                        let (_, raw) = term_meta.skip_entry(postings, bi);
-                        cand.push((bounds.bound(raw), bi));
-                    }
+        let seed_threshold: f32 = if !partial
+            && coarse_enabled
+            && filter.is_none()
+            && term_meta.num_blocks >= seed::MIN_BLOCKS
+        {
+            // Seed depth scales with k: a fixed handful of blocks gives a
+            // tight k-th only at small k; at k=100/1000 the top-k spreads
+            // across more blocks, so decode more to raise the threshold.
+            let m_want = seed_blocks_for(k);
+            // Gather enough top spans to contain the top `m_want` blocks
+            // (over-cover: worst case each is in its own span).
+            let mut spans = walk.span_bounds();
+            let s = m_want.max(seed::TOP_SPANS).min(spans.len());
+            spans.select_nth_unstable_by(s.saturating_sub(1), |a, b| b.0.total_cmp(&a.0));
+            // Candidate blocks from those spans, then the top blocks by
+            // block-max across them.
+            let mut cand: Vec<(f32, usize)> = Vec::with_capacity(s * coarse_span);
+            for &(_, g) in &spans[..s] {
+                let start = g * coarse_span;
+                let end = (start + coarse_span).min(term_meta.num_blocks);
+                for bi in start..end {
+                    let (_, raw) = term_meta.skip_entry(postings, bi);
+                    cand.push((bounds.bound(raw), bi));
                 }
-                let m = m_want.min(cand.len());
-                cand.select_nth_unstable_by(m.saturating_sub(1), |a, b| b.0.total_cmp(&a.0));
-                // Decode those blocks, score each whole, and take the k-th best of
-                // those scores: a heap at a small `k`, a buffer cut by selection
-                // at a large one, where a sift per admission would cost more than
-                // the walk the seed saves. Clamp the preallocation to the corpus
-                // size: `k` is caller-controlled and may be `usize::MAX`.
-                let mut blocks = cand[..m].iter();
-                let decode = |ids: &mut [u32; BLOCK_LEN], tfs: &mut [u32; BLOCK_LEN]| {
-                    let &(_, bi) = blocks.next()?;
-                    let range = term_meta.block_range_in_term(postings, bi, None);
-                    let n = walk.decode_at(bi, range, ids, tfs);
-                    count_work!(SingleTermSeedBlocks, 1);
-                    Some(n)
-                };
-                let cap = top_k_initial_capacity(k, u64::from(self.n_docs), None);
-                match k >= BUFFERED_TOPK_MIN_K {
-                    true => {
-                        let buffer = <TopKBuffer as Collector>::with_capacity(k, cap);
-                        kth_scored(buffer, k, floor_eff, idf_weight, dl_norm_k1, decode)
-                    }
-                    false => {
-                        let heap = <BinaryHeap<TopKEntry> as Collector>::with_capacity(k, cap);
-                        kth_scored(heap, k, floor_eff, idf_weight, dl_norm_k1, decode)
-                    }
-                }
-            } else {
-                f32::NEG_INFINITY
+            }
+            let m = m_want.min(cand.len());
+            cand.select_nth_unstable_by(m.saturating_sub(1), |a, b| b.0.total_cmp(&a.0));
+            // Decode those blocks, score each whole, and take the k-th best of
+            // those scores: a heap at a small `k`, a buffer cut by selection
+            // at a large one, where a sift per admission would cost more than
+            // the walk the seed saves. Clamp the preallocation to the corpus
+            // size: `k` is caller-controlled and may be `usize::MAX`.
+            let mut blocks = cand[..m].iter();
+            let decode = |ids: &mut [u32; BLOCK_LEN], tfs: &mut [u32; BLOCK_LEN]| {
+                let &(_, bi) = blocks.next()?;
+                let range = term_meta.block_range_in_term(postings, bi, None);
+                let n = walk.decode_at(bi, range, ids, tfs);
+                count_work!(SingleTermSeedBlocks, 1);
+                Some(n)
             };
+            let cap = top_k_initial_capacity(k, u64::from(self.n_docs), None);
+            match k >= BUFFERED_TOPK_MIN_K {
+                true => {
+                    let buffer = <TopKBuffer as Collector>::with_capacity(k, cap);
+                    kth_scored(buffer, k, floor_eff, idf_weight, dl_norm_k1, decode)
+                }
+                false => {
+                    let heap = <BinaryHeap<TopKEntry> as Collector>::with_capacity(k, cap);
+                    kth_scored(heap, k, floor_eff, idf_weight, dl_norm_k1, decode)
+                }
+            }
+        } else {
+            f32::NEG_INFINITY
+        };
 
         let capacity = k.min(term_meta.num_blocks * BLOCK_LEN).max(1);
         let walk = SingleTermWalk {
@@ -2209,7 +2290,46 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
     ) -> Result<Vec<TermCursor>, FtsError> {
         Ok(self
-            .build_term_cursors_opt(column_id, terms, idf, purpose, qtf, prefetched, None)
+            .build_term_cursors_opt(
+                column_id,
+                terms,
+                idf,
+                purpose,
+                qtf,
+                prefetched,
+                TermLookup::Read,
+                false,
+            )
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    /// [`Self::build_term_cursors`] for a ranked walk of bare terms, which
+    /// builds a term read only in part ([`FetchedTermSlot::Blocks`]) over
+    /// the blocks read rather than reading it whole. The walk must take the
+    /// floor [`FetchedTermMemo::reach`] gives for its terms.
+    async fn build_ranked_cursors(
+        &self,
+        column_id: u32,
+        terms: &[&str],
+        idf: QueryIdf<'_>,
+        qtf: Option<&[u32]>,
+        prefetched: Option<&FetchedTermMemo>,
+    ) -> Result<Vec<TermCursor>, FtsError> {
+        let purpose = CursorUse::Score;
+        Ok(self
+            .build_term_cursors_opt(
+                column_id,
+                terms,
+                idf,
+                purpose,
+                qtf,
+                prefetched,
+                TermLookup::Read,
+                true,
+            )
             .await?
             .into_iter()
             .flatten()
@@ -2313,7 +2433,9 @@ impl FtsReader {
     /// ceilings, so a deduplicated repeated term ranks identically to the
     /// duplicates it replaced (BM25 is linear in idf). `None` leaves idf
     /// unweighted. `dict_bytes`, when present, is this reader's dictionary
-    /// already fetched by the caller, so it is not fetched again.
+    /// already fetched by the caller, so it is not fetched again. With
+    /// `in_part`, a term read only in part is built over the blocks read, as
+    /// [`Self::build_ranked_cursors`] says; otherwise it is read whole.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn build_term_cursors_opt(
         &self,
@@ -2323,7 +2445,8 @@ impl FtsReader {
         purpose: CursorUse,
         qtf: Option<&[u32]>,
         prefetched: Option<&FetchedTermMemo>,
-        dict_bytes: Option<&[u8]>,
+        lookup: TermLookup<'_>,
+        in_part: bool,
     ) -> Result<Vec<Option<TermCursor>>, FtsError> {
         let col_meta = &self.columns[column_id as usize];
         // Scoring needs the column's norms; an unscored build does not,
@@ -2359,27 +2482,55 @@ impl FtsReader {
         }
         let all_prefetched = prefetched.is_some_and(|m| terms.iter().all(|t| m.contains(t)));
         let fetched;
-        let dict = match (all_prefetched, dict_bytes) {
-            (true, _) => None,
-            (false, Some(b)) => Some(Self::open_dict(b)?),
-            (false, None) => {
+        let dict = match (all_prefetched, lookup) {
+            (true, _) | (false, TermLookup::Entries(_)) => None,
+            (false, TermLookup::Whole(b)) => Some(Self::open_dict(b)?),
+            (false, TermLookup::Read) => {
                 fetched = self.dict_bytes_async().await?;
                 Some(Self::open_dict(&fetched)?)
             }
         };
         let mut resolved: Vec<Option<Resolved>> = Vec::with_capacity(terms.len());
         let mut pfor_offsets: Vec<(usize, usize)> = Vec::new();
-        for term in terms {
+        for (at, term) in terms.iter().enumerate() {
             let gidf = idf.term(term);
-            if let Some(entry) = prefetched.and_then(|m| m.lookup(term)) {
-                resolved.push(entry.map(|slot| Resolved::Memo { slot, gidf }));
-                continue;
+            match prefetched.and_then(|m| m.lookup(term)) {
+                // A term read only in part serves a ranked walk that takes its
+                // floor; any other cursor may reach any block and reads it
+                // whole: the slot is as long as the term.
+                Some(Some(slot @ FetchedTermSlot::Blocks { .. }))
+                    if in_part && purpose.scores() =>
+                {
+                    resolved.push(Some(Resolved::Memo { slot, gidf }));
+                    continue;
+                }
+                Some(Some(FetchedTermSlot::Blocks {
+                    bytes,
+                    metadata_offset,
+                    ..
+                })) => {
+                    pfor_offsets.push((metadata_offset as usize, bytes.len()));
+                    resolved.push(Some(Resolved::Pfor {
+                        gidf,
+                        short: false,
+                        metadata_offset,
+                    }));
+                    continue;
+                }
+                Some(entry) => {
+                    resolved.push(entry.map(|slot| Resolved::Memo { slot, gidf }));
+                    continue;
+                }
+                None => {}
             }
-            let dict = dict
-                .as_ref()
-                .expect("dictionary opened for un-memoed terms");
-            let key = make_key(&col_meta.name, term);
-            let Some(packed) = dict.lookup(&key) else {
+            let packed = match lookup {
+                TermLookup::Entries(entries) => entries.get(at).copied().flatten(),
+                TermLookup::Read | TermLookup::Whole(_) => dict
+                    .as_ref()
+                    .expect("dictionary opened for un-memoed terms")
+                    .lookup(&make_key(&col_meta.name, term)),
+            };
+            let Some(packed) = packed else {
                 resolved.push(None);
                 continue;
             };
@@ -2445,6 +2596,27 @@ impl FtsReader {
                         Some((&self.block_tables, metadata_offset)),
                     )?));
                 }
+                Some(Resolved::Memo {
+                    slot:
+                        FetchedTermSlot::Blocks {
+                            bytes,
+                            metadata_offset,
+                            blocks,
+                            read,
+                            ..
+                        },
+                    gidf,
+                }) => {
+                    cursors.push(Some(TermCursor::over_blocks(
+                        bytes,
+                        &blocks,
+                        read,
+                        col_meta,
+                        gidf,
+                        weight,
+                        Some((&self.block_tables, metadata_offset)),
+                    )?));
+                }
                 Some(Resolved::Inline { doc_id, tf, gidf }) => {
                     // Scoring must use the implied tf, never the slot. (Phrase
                     // members recover the position itself with their own
@@ -2474,6 +2646,25 @@ impl FtsReader {
         }
         Ok(cursors)
     }
+}
+
+/// Decode block `i` of the long-form term `term_meta` describes, whose bytes
+/// are `range` of `postings`, into `ids` and `tfs`; the count of its docs.
+/// `wide_blocks` is the file's block header reading.
+#[inline]
+pub(super) fn decode_term_block(
+    term_meta: &TermMeta,
+    postings: &[u8],
+    i: usize,
+    range: Range<usize>,
+    wide_blocks: bool,
+    ids: &mut [u32; BLOCK_LEN],
+    tfs: &mut [u32; BLOCK_LEN],
+) -> usize {
+    let bytes = &postings[range];
+    let prev = term_meta.prev_last_doc_id(postings, i);
+    let hdr = BlockHeader::parse(bytes, prev, wide_blocks);
+    decode_block(bytes, &hdr, ids, tfs)
 }
 
 /// The single-term walk's inputs once the term is parsed and the seed
@@ -2538,10 +2729,15 @@ impl SingleTermWalk<'_> {
         ids: &mut [u32; BLOCK_LEN],
         tfs: &mut [u32; BLOCK_LEN],
     ) -> usize {
-        let bytes = &self.postings[range];
-        let prev = self.term_meta.prev_last_doc_id(self.postings, i);
-        let hdr = BlockHeader::parse(bytes, prev, self.wide_blocks);
-        decode_block(bytes, &hdr, ids, tfs)
+        decode_term_block(
+            self.term_meta,
+            self.postings,
+            i,
+            range,
+            self.wide_blocks,
+            ids,
+            tfs,
+        )
     }
 
     /// The term's best `k`, reading its coarse spans highest bound first and
@@ -2729,6 +2925,19 @@ impl SingleTermWalk<'_> {
         }
         heap.into_sorted()
     }
+}
+
+/// Where [`FtsReader::build_term_cursors_opt`] finds the dictionary entries of the terms the memo
+/// does not hold.
+#[derive(Clone, Copy)]
+pub(super) enum TermLookup<'a> {
+    /// The whole dictionary, which the build reads.
+    Read,
+    /// The whole dictionary, already read.
+    Whole(&'a [u8]),
+    /// Each term's entry, in the terms' order, already looked up: `None` for a term the memo
+    /// holds or the dictionary lacks.
+    Entries(&'a [Option<DictEntry>]),
 }
 
 #[cfg(test)]
@@ -4878,7 +5087,7 @@ mod tests {
         let budget = roomy(Some(0));
         let r = open_charged(blob, &json, budget).await;
         let (found, _) = r
-            .contains_rows("body", &["lph"], None, None, SetSpace::Rows)
+            .contains_rows("body", &["lph"], true, None, None, SetSpace::Rows)
             .await
             .expect("contains");
         let every_row: RoaringBitmap = (0..order.len() as u32).collect();
@@ -5009,7 +5218,14 @@ mod tests {
             async move {
                 let connection = ConnectionMemoryBudget::measured();
                 let (found, _) = r
-                    .contains_rows("body", &[needle], None, Some(&connection), SetSpace::Rows)
+                    .contains_rows(
+                        "body",
+                        &[needle],
+                        true,
+                        None,
+                        Some(&connection),
+                        SetSpace::Rows,
+                    )
                     .await
                     .expect("contains");
                 (found[0].proven.len(), connection.peak())
@@ -5051,7 +5267,7 @@ mod tests {
         let (blob, json, order, _) = dense_translation();
         let r = open_charged(blob, &json, roomy(Some(0))).await;
         let (found, _) = r
-            .contains_rows("body", &[LAST_DOC_TERM], None, None, SetSpace::Rows)
+            .contains_rows("body", &[LAST_DOC_TERM], true, None, None, SetSpace::Rows)
             .await
             .expect("contains");
         let last_row = order.len() as u32 - 1;
@@ -5084,13 +5300,13 @@ mod tests {
         assert!(refused(built.map(drop)), "the sliced match");
         let r = open_charged(damaged, &json, roomy(Some(0))).await;
         let found = r
-            .contains_rows("body", &["lph"], None, None, SetSpace::Rows)
+            .contains_rows("body", &["lph"], true, None, None, SetSpace::Rows)
             .await;
         assert!(refused(found.map(drop)), "the contains");
         let (gapped, json) = damaged_gapped_blob().await;
         let r = open_charged(gapped, &json, roomy(Some(0))).await;
         let found = r
-            .contains_rows("body", &[GAP_TERM], None, None, SetSpace::Rows)
+            .contains_rows("body", &[GAP_TERM], true, None, None, SetSpace::Rows)
             .await;
         assert!(refused(found.map(drop)), "the gapped contains");
     }

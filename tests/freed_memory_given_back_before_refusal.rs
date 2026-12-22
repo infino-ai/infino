@@ -6,17 +6,13 @@
 //! OS, and runs.
 //!
 //! Its own test binary, and one test, because the limit and the allocator belong to the whole
-//! process. No statement is stopped here, so nothing else gives the memory back.
+//! process. The allocator here never returns freed memory by itself, and no statement is stopped,
+//! so only the statement's hand-back can give it back.
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "mimalloc"))]
 #![deny(clippy::unwrap_used)]
 
-use std::{
-    fs,
-    hint::black_box,
-    sync::{Arc, mpsc},
-    thread,
-};
+use std::{fs, hint::black_box, sync::Arc, thread};
 
 use infino::{
     Connection, IndexSpec,
@@ -26,6 +22,7 @@ use infino::{
     memory::set_process_memory_limit,
     runtime_metrics::rss::purge_allocator,
 };
+use libmimalloc_sys::mi_option_set;
 use tempfile::TempDir;
 
 const MIB: u64 = 1024 * 1024;
@@ -34,33 +31,36 @@ const KIB: u64 = 1024;
 /// Freed in pieces small enough that the allocator keeps them for reuse.
 const FREED_BYTES: u64 = 512 * MIB;
 const PIECE_BYTES: usize = 64 * 1024;
+/// mimalloc's `mi_option_purge_delay`: how long freed memory waits before the allocator returns it
+/// to the OS by itself. Its index in mimalloc's option list.
+const PURGE_DELAY_OPTION: i32 = 15;
+/// Longer than the test: the allocator never returns freed memory by itself, only when collected.
+/// Not -1, which would stop a forced collect from returning it too.
+const NEVER_MS: i64 = 3_600_000;
 /// A statement that reads almost nothing.
 const SMALL_QUERY: &str = "SELECT n FROM numbers WHERE n = 7";
 
 #[test]
 fn a_statement_gives_freed_memory_back_to_the_os_before_it_is_refused() {
+    // SAFETY: a plain write, made before the engine starts any thread that could read it.
+    unsafe { mi_option_set(PURGE_DELAY_OPTION, NEVER_MS) };
     let dir = TempDir::new().expect("tempdir");
     let db = load(&dir);
     db.query_sql(SMALL_QUERY).expect("no limit");
-    // One statement under a limit first, so what the first such statement starts, and gives back
-    // as it starts, is behind the reading below.
-    set_process_memory_limit(Some(u64::MAX / 2));
-    db.query_sql(SMALL_QUERY).expect("far under the limit");
+    // Twice: one can be skipped while another runs, which leaves memory to expire at the old delay.
+    purge_allocator();
     purge_allocator();
     let resting = rss_anon_bytes();
 
-    // Freed on a thread that then waits, so no later allocation of its own gives it back.
-    let (freed_tx, freed_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let holder = thread::spawn(move || {
+    // Freed on a thread that ends, so the memory is the allocator's, not the thread's.
+    thread::spawn(|| {
         let pieces: Vec<Vec<u8>> = (0..FREED_BYTES as usize / PIECE_BYTES)
             .map(|_| black_box(vec![1u8; PIECE_BYTES]))
             .collect();
         drop(black_box(pieces));
-        freed_tx.send(()).expect("freed");
-        done_rx.recv().ok();
-    });
-    freed_rx.recv().expect("freed");
+    })
+    .join()
+    .expect("freed");
     let held = rss_anon_bytes();
     assert!(
         held > resting + FREED_BYTES / 2,
@@ -74,8 +74,6 @@ fn a_statement_gives_freed_memory_back_to_the_os_before_it_is_refused() {
     assert!(rss_anon_bytes() < held - FREED_BYTES / 2, "given back");
 
     set_process_memory_limit(None);
-    done_tx.send(()).expect("done");
-    holder.join().expect("holder");
 }
 
 fn rss_anon_bytes() -> u64 {

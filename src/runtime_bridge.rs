@@ -35,11 +35,21 @@
 use std::sync::mpsc;
 use std::{
     any::Any,
+    cell::Cell,
     fmt,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     thread,
+    time::Duration,
+};
+#[cfg(all(test, not(miri), feature = "mimalloc"))]
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Instant,
 };
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -48,7 +58,9 @@ use tokio::{
     sync::oneshot,
     task::{self, block_in_place},
 };
-use tracing::{Instrument, Span, error};
+use tracing::{Instrument, Span, debug, error};
+
+use crate::runtime_metrics::rss::{HANDS_BACK_PER_THREAD, collect_this_thread};
 
 /// Fallback worker count for [`build_query_runtime`] when the host's available
 /// parallelism can't be determined.
@@ -57,6 +69,62 @@ const FALLBACK_QUERY_RUNTIME_WORKERS: usize = 4;
 /// 16 MiB workers instead of tokio's 2 MiB default: DataFusion planning recurses heavily on large
 /// queries (2 MiB overflows near 1000 OR terms), and a stack overflow aborts, it does not error.
 const QUERY_RUNTIME_WORKER_STACK: usize = 16 * 1024 * 1024;
+
+/// How long an idle thread of the blocking pool lives. The pool runs file work and also the
+/// `block_in_place` calls below, which hand the worker's core to a pool thread, so it covers threads
+/// that ran as query workers too. The allocator keeps memory a thread freed until that thread
+/// allocates again or exits. Tokio wakes idle threads in turn, so a steady stream of tasks keeps
+/// about as many threads as start in this time, and at tokio's 10 s that is every thread a burst
+/// ever started.
+const IDLE_THREAD_KEEP_ALIVE: Duration = Duration::from_millis(100);
+
+/// The most rounds of wake tasks [`collect_on_query_workers`] sends before it gives up on the
+/// workers it has not reached.
+const COLLECT_WAKE_ROUNDS: u32 = 20;
+
+/// How long a wake task holds the worker it ran on, so the round's other tasks go to other
+/// workers instead of all to the first one woken: the runtime wakes the worker that parked last,
+/// which is the one that just ran a task. A worker woken for the task has already collected on
+/// waking, so every task holds, whether it collected or not; the rounds stop once one reaches no
+/// worker that had not collected, so a worker stuck in a long poll costs the others one round.
+const COLLECT_WAKE_HOLD: Duration = Duration::from_millis(2);
+
+/// How long the waking thread gives a round's tasks to run before it counts who has collected.
+const COLLECT_ROUND_GAP: Duration = Duration::from_millis(6);
+
+/// One runtime's asks for a forced collect of its workers' heaps, and the count of answers.
+pub(crate) struct CollectAsks {
+    /// Raised to ask every worker for one forced collect of its own heap.
+    epoch: AtomicU64,
+    /// The workers that collected since the epoch was last raised.
+    collected: AtomicUsize,
+    /// Set while an ask's wake rounds run.
+    waking: AtomicBool,
+}
+
+/// The asks to the shared query runtime's workers.
+static QUERY_WORKER_ASKS: CollectAsks = CollectAsks::new();
+
+/// Longest a test waits for an ask's wake rounds to end: far longer than all of them take.
+#[cfg(all(test, not(miri), feature = "mimalloc"))]
+const ROUNDS_END_WITHIN: Duration = Duration::from_secs(5);
+
+/// Held by every test that asks for a forced collect: an ask raises the epoch and starts the count
+/// of workers that collected over, so another test's ask would answer for this one's. The idle
+/// purger and statements over the process limit ask without it, but only with the process past a
+/// share of its limit, which no test here brings it to.
+#[cfg(all(test, not(miri), feature = "mimalloc"))]
+pub(crate) fn asking_for_collects_alone() -> MutexGuard<'static, ()> {
+    static ASKING: Mutex<()> = Mutex::new(());
+    ASKING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The forced collects asked for so far, read once no ask's rounds run, so the next ask is not
+/// taken as covered by one under way.
+#[cfg(all(test, not(miri), feature = "mimalloc"))]
+pub(crate) fn collects_asked() -> u64 {
+    QUERY_WORKER_ASKS.asked()
+}
 
 /// Drive `fut` to completion from a sync context. Uses the ambient
 /// tokio runtime if present (via `block_in_place + Handle::block_on`),
@@ -380,7 +448,10 @@ where
 static SHARED_IO_RUNTIME: OnceLock<Arc<runtime::Runtime>> = OnceLock::new();
 
 pub(crate) fn shared_io_runtime() -> Arc<runtime::Runtime> {
-    Arc::clone(SHARED_IO_RUNTIME.get_or_init(|| build_query_runtime("infino-io")))
+    Arc::clone(
+        SHARED_IO_RUNTIME
+            .get_or_init(|| build_query_runtime("infino-io", Some(&QUERY_WORKER_ASKS))),
+    )
 }
 
 /// Shared multi-thread runtime for driving the sync query API's async I/O.
@@ -390,22 +461,32 @@ pub(crate) fn shared_io_runtime() -> Arc<runtime::Runtime> {
 /// `block_in_place` panics on a `current_thread` runtime. Workers scale to
 /// the CPU count so a cold query's per-superfile fan-out overlaps instead
 /// of serializing.
-fn build_query_runtime(thread_name: &str) -> Arc<runtime::Runtime> {
+///
+/// `asks` gives its workers the hooks that answer them: each runtime its own, so a count is of
+/// its workers alone.
+fn build_query_runtime(
+    thread_name: &str,
+    asks: Option<&'static CollectAsks>,
+) -> Arc<runtime::Runtime> {
     let workers = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(FALLBACK_QUERY_RUNTIME_WORKERS);
-    Arc::new(
-        runtime::Builder::new_multi_thread()
-            .worker_threads(workers)
-            .thread_stack_size(QUERY_RUNTIME_WORKER_STACK)
-            .enable_all()
-            .thread_name(thread_name)
-            .build()
-            .expect(
-                "invariant: tokio Runtime build only fails on \
-                 catastrophic OS resource exhaustion",
-            ),
-    )
+    let mut builder = runtime::Builder::new_multi_thread();
+    builder
+        .worker_threads(workers)
+        .thread_stack_size(QUERY_RUNTIME_WORKER_STACK)
+        .thread_keep_alive(IDLE_THREAD_KEEP_ALIVE)
+        .enable_all()
+        .thread_name(thread_name);
+    if let Some(asks) = asks {
+        builder
+            .on_thread_park(|| asks.collect_if_asked())
+            .on_thread_unpark(|| asks.collect_if_asked());
+    }
+    Arc::new(builder.build().expect(
+        "invariant: tokio Runtime build only fails on \
+         catastrophic OS resource exhaustion",
+    ))
 }
 
 fn build_current_thread_runtime() -> runtime::Runtime {
@@ -433,11 +514,104 @@ pub(crate) fn held_pool() -> (ThreadPool, mpsc::Sender<()>) {
     (pool, release)
 }
 
+/// Have every query worker return what it holds freed to the OS. The allocator keeps memory a
+/// worker freed on that worker's own heap, and memory another thread freed waits there too until
+/// the worker collects, so a collect on the calling thread leaves most of what a statement's
+/// partitions freed in the process. A worker collects when it next parks or wakes; one that is
+/// already parked would not wake on its own, so a thread off the workers sends a round of wake
+/// tasks, one per worker, and another while the last one reached a worker that had not collected,
+/// up to [`COLLECT_WAKE_ROUNDS`]. A worker busy in a long poll is left to collect when it next
+/// parks. Returns at once; an ask while one is under way is covered by it. A no-op where the
+/// allocator does not keep freed memory per thread.
+///
+/// The count of workers that collected is reset before the ask is raised, so a worker finishing
+/// the previous ask in between counts twice and the rounds can end one worker early: that worker
+/// collects when it next parks.
+pub(crate) fn collect_on_query_workers() {
+    if let Some(runtime) = SHARED_IO_RUNTIME.get() {
+        QUERY_WORKER_ASKS.ask(runtime);
+    }
+}
+
+impl CollectAsks {
+    const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            collected: AtomicUsize::new(0),
+            waking: AtomicBool::new(false),
+        }
+    }
+
+    /// Ask every worker of `runtime`, whose hooks answer these asks, for one forced collect: see
+    /// [`collect_on_query_workers`].
+    fn ask(&'static self, runtime: &Arc<runtime::Runtime>) {
+        if !HANDS_BACK_PER_THREAD || self.waking.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.collected.store(0, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let workers = runtime.metrics().num_workers();
+        let waker = Arc::clone(runtime);
+        drop(runtime.spawn_blocking(move || {
+            let mut reached = self.collected.load(Ordering::Acquire);
+            for _ in 0..COLLECT_WAKE_ROUNDS {
+                if reached >= workers {
+                    break;
+                }
+                for _ in 0..workers {
+                    drop(waker.spawn(async move {
+                        self.collect_if_asked();
+                        thread::sleep(COLLECT_WAKE_HOLD);
+                    }));
+                }
+                thread::sleep(COLLECT_ROUND_GAP);
+                let now = self.collected.load(Ordering::Acquire);
+                if now == reached {
+                    break;
+                }
+                reached = now;
+            }
+            if reached < workers {
+                debug!(
+                    reached,
+                    workers, "a forced collect did not reach every query worker"
+                );
+            }
+            self.waking.store(false, Ordering::Release);
+        }));
+    }
+
+    /// One forced collect of this worker's heap if asked since its last. A worker thread serves
+    /// one runtime, so one epoch per thread is enough.
+    fn collect_if_asked(&self) {
+        thread_local!(static SEEN: Cell<u64> = const { Cell::new(0) });
+        let epoch = self.epoch.load(Ordering::Acquire);
+        if SEEN.replace(epoch) == epoch {
+            return;
+        }
+        collect_this_thread();
+        self.collected.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The asks raised so far, read once no ask's rounds run, so the next ask is not taken as
+    /// covered by one under way.
+    #[cfg(all(test, not(miri), feature = "mimalloc"))]
+    fn asked(&self) -> u64 {
+        let deadline = Instant::now() + ROUNDS_END_WITHIN;
+        while self.waking.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(COLLECT_WAKE_HOLD);
+        }
+        self.epoch.load(Ordering::Acquire)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::{fs, sync::atomic::AtomicUsize};
     use std::{
         sync::atomic::{AtomicBool, Ordering},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use futures::FutureExt;
@@ -447,6 +621,51 @@ mod tests {
     /// How long blocking work waits for the task beside it: far longer than a spawned task takes to
     /// run on a free worker.
     const BESIDE_WAITS: Duration = Duration::from_secs(5);
+
+    /// Names one test's runtime threads. Linux keeps 15 characters.
+    #[cfg(target_os = "linux")]
+    const BURST_THREAD_NAME: &str = "infino-io-burst";
+    /// Blocking tasks that run at once.
+    #[cfg(target_os = "linux")]
+    const BURST: usize = 64;
+    /// Often enough to wake each of the burst's threads every third of a second.
+    #[cfg(target_os = "linux")]
+    const SHORT_TASK_EVERY: Duration = Duration::from_millis(5);
+    /// Well under tokio's own 10 s keep-alive.
+    #[cfg(target_os = "linux")]
+    const SHRINKS_WITHIN: Duration = Duration::from_secs(5);
+
+    /// An ask for a forced collect reaches every query worker, the parked ones too, and its rounds
+    /// end. The runtime is the test's own, built as the shared one is, so no other test's task can
+    /// hold one of its workers in a long poll, and its workers are parked before it asks, so only
+    /// the ask can wake them.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    #[test]
+    fn a_forced_collect_reaches_every_query_worker() {
+        static ASKS: CollectAsks = CollectAsks::new();
+        let runtime = build_query_runtime("collect-test", Some(&ASKS));
+        let workers = runtime.metrics().num_workers();
+        runtime.block_on(async {});
+        let asked = ASKS.asked();
+        thread::sleep(BESIDE_WAITS / 50);
+        ASKS.ask(&runtime);
+        assert!(ASKS.asked() > asked, "the ask was raised");
+        assert!(
+            !ASKS.waking.load(Ordering::Acquire),
+            "the wake rounds ended"
+        );
+        let deadline = Instant::now() + BESIDE_WAITS;
+        // The rounds end once one reaches no new worker; a worker busy meanwhile collects when it
+        // next parks, and the last round's tasks still wake the parked ones.
+        while ASKS.collected.load(Ordering::Acquire) < workers && Instant::now() < deadline {
+            thread::sleep(COLLECT_WAKE_HOLD);
+        }
+        assert!(
+            ASKS.collected.load(Ordering::Acquire) >= workers,
+            "{} of {workers} workers collected",
+            ASKS.collected.load(Ordering::Acquire)
+        );
+    }
 
     /// Blocking work on a runtime worker leaves the worker's other tasks running: with one worker,
     /// a task spawned beside it still runs while the work waits on it.
@@ -478,6 +697,63 @@ mod tests {
         INSTALLED.get_or_init(|| {
             let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
         });
+    }
+
+    /// A burst of blocking work grows the pool; short tasks that follow in a steady stream, which
+    /// wake the idle threads in turn, do not keep it that size.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_burst_of_blocking_work_leaves_few_threads_behind() {
+        let runtime = build_query_runtime(BURST_THREAD_NAME, None);
+        // Each task holds its thread until released, so the burst needs a thread per task. The
+        // release is a flag, not a barrier, so a burst that falls short fails instead of hanging.
+        let (running, released) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        for _ in 0..BURST {
+            let (running, released) = (Arc::clone(&running), Arc::clone(&released));
+            drop(runtime.spawn_blocking(move || {
+                running.fetch_add(1, Ordering::AcqRel);
+                while !released.load(Ordering::Acquire) {
+                    thread::sleep(SHORT_TASK_EVERY);
+                }
+            }));
+        }
+        let workers = runtime.metrics().num_workers();
+        let deadline = Instant::now() + SHRINKS_WITHIN;
+        while running.load(Ordering::Acquire) < BURST && Instant::now() < deadline {
+            thread::sleep(SHORT_TASK_EVERY);
+        }
+        // Every task runs on a thread that has its name by now.
+        let mut named_threads = threads_named(BURST_THREAD_NAME);
+        released.store(true, Ordering::Release);
+        assert_eq!(
+            running.load(Ordering::Acquire),
+            BURST,
+            "tasks running at once"
+        );
+        assert_eq!(named_threads, workers + BURST, "threads started");
+
+        let deadline = Instant::now() + SHRINKS_WITHIN;
+        while named_threads > workers + BURST / 2 {
+            assert!(Instant::now() < deadline, "{named_threads} threads left");
+            runtime
+                .block_on(runtime.spawn_blocking(|| {}))
+                .expect("short task");
+            thread::sleep(SHORT_TASK_EVERY);
+            named_threads = threads_named(BURST_THREAD_NAME);
+        }
+    }
+
+    /// This process's threads called `name`.
+    #[cfg(target_os = "linux")]
+    fn threads_named(name: &str) -> usize {
+        fs::read_dir("/proc/self/task")
+            .expect("threads")
+            .filter_map(|thread| fs::read_to_string(thread.ok()?.path().join("comm")).ok())
+            .filter(|comm| comm.trim_end() == name)
+            .count()
     }
 
     #[test]
@@ -569,7 +845,7 @@ mod tests {
     /// to make the nested `block_on` legal.
     #[test]
     fn bridge_on_runtime_drives_on_the_passed_runtime() {
-        let owned = build_query_runtime("bridge-test");
+        let owned = build_query_runtime("bridge-test", None);
         let owned_id = format!("{:?}", owned.handle().id());
 
         // No ambient runtime: drives on the passed runtime.
@@ -582,7 +858,7 @@ mod tests {
         // Ambient multi-thread runtime present: the drive must STILL land on
         // the passed runtime — under the old ambient-preferring behavior this
         // assertion fails with the ambient's id.
-        let ambient = build_query_runtime("bridge-test-ambient");
+        let ambient = build_query_runtime("bridge-test-ambient", None);
         let owned_for_task = Arc::clone(&owned);
         let seen = ambient.block_on(async move {
             tokio::spawn(async move {

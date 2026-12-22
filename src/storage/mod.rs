@@ -51,6 +51,7 @@ pub(crate) mod options;
 mod retry;
 pub(crate) use retry::{hedged, stuck_after};
 pub mod s3;
+mod shared;
 #[cfg(test)]
 mod stalling_endpoint;
 
@@ -59,6 +60,12 @@ pub use gcs::GcsStorageProvider;
 pub use local_fs::LocalFsStorageProvider;
 pub(crate) use options::StorageOptions;
 pub use s3::S3StorageProvider;
+
+/// Object key, relative to a catalog root, of the catalog: the one object a
+/// root rewrites in place, whole, on every table create and drop, and reads
+/// with conditional requests. A provider whose own etags can repeat across a
+/// rewrite (local disk) reports a content etag for it at any size.
+pub(crate) const CATALOG_PATH: &str = "_catalog/current";
 
 use crate::runtime_metrics::io::UsageMeter;
 
@@ -434,6 +441,16 @@ pub mod io_counters {
     }
 }
 
+/// What [`StorageProvider::put_content`] found at its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentPut {
+    /// The object is stored by this call's PUT.
+    Created,
+    /// The store refused the PUT as already held. Not proof the object is
+    /// there: S3 also answers a conflict during the upload this way.
+    Held,
+}
+
 /// Storage backend abstraction.
 ///
 /// Implementations wrap `object_store` crate types (or fakes
@@ -546,6 +563,18 @@ pub trait StorageProvider: Send + Sync + fmt::Debug {
     /// CAS-chained callers treat `None` as "create-only-if-
     /// absent" on the subsequent [`put_if_match`].
     async fn put_atomic(&self, uri: &str, bytes: Bytes) -> Result<Option<String>, StorageError>;
+
+    /// Create-only write of content-addressed bytes: `uri` is derived from
+    /// `bytes`, so an object already there holds the same bytes, and finding
+    /// one is success. Unlike [`put_atomic`](Self::put_atomic), a provider
+    /// spends no request finding out whose write it was.
+    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<ContentPut, StorageError> {
+        match self.put_atomic(uri, bytes).await {
+            Ok(_) => Ok(ContentPut::Created),
+            Err(StorageError::PreconditionFailed { .. }) => Ok(ContentPut::Held),
+            Err(e) => Err(e),
+        }
+    }
 
     /// Unconditional write — replaces the object if it is already there.
     ///
@@ -805,6 +834,14 @@ impl StorageProvider for PrefixedStorageProvider {
         bytes: bytes::Bytes,
     ) -> Result<Option<String>, StorageError> {
         self.inner.put_atomic(&self.prefixed(uri), bytes).await
+    }
+
+    async fn put_content(
+        &self,
+        uri: &str,
+        bytes: bytes::Bytes,
+    ) -> Result<ContentPut, StorageError> {
+        self.inner.put_content(&self.prefixed(uri), bytes).await
     }
 
     async fn put_overwrite(&self, uri: &str, bytes: bytes::Bytes) -> Result<(), StorageError> {

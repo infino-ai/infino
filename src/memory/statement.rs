@@ -51,6 +51,10 @@ const GROWTH_WINDOW: Duration = Duration::from_millis(20);
 /// the earlier one is not weighed. Twice the interval between readings under the limit.
 const STALE_READING: Duration = Duration::from_millis(200);
 
+/// Statements grew little if the one that grew most could do so for this many more windows
+/// ([`GROWTH_WINDOW`]) before the process is over by its tolerance.
+const QUIET_WINDOWS: u64 = 8;
+
 /// The statements that run, or were stopped and still hold memory, and when their growth was
 /// last measured.
 static STATEMENTS: Mutex<Statements> = Mutex::new(Statements {
@@ -101,6 +105,10 @@ tokio::task_local! {
 pub(crate) struct StatementMemory {
     /// Also counts the result's batches.
     reserved: AtomicUsize,
+    /// The bytes of results it collected and handed to its caller: still in [`Self::reserved`],
+    /// but the caller holds them, so they are not memory a stopped statement lets go as its work
+    /// ends.
+    handed: AtomicUsize,
     /// The bytes of the batches its plan has passed on, at every meter in it, the root's too: a
     /// result's bytes count here and in [`Self::reserved`] both. A measure of how fast it moves
     /// data, not of what it holds.
@@ -176,17 +184,19 @@ impl StatementMemory {
     }
 
     /// Whether another statement is the one to stop, the process being over its limit by `excess`
-    /// bytes. Weighed by what each grew since the previous reading over the limit, not by what it
-    /// holds:
+    /// bytes, of the `tolerance` it may be over by. Weighed by what each grew since the previous
+    /// reading over the limit, not by what it holds:
     ///  - one that grew less than another is spared. Growth is what its reservations grew by
     ///    plus what it read: scans, search and batches reserve nothing, so what a statement reads
     ///    stands in for what they hold. A guess, as a statement can read much and keep little;
-    ///  - when none grew, one is spared while another holds more, and the excess.
+    ///  - when none grew, or all grew little ([`QUIET_WINDOWS`]) and some statement holds the excess,
+    ///    only the largest is stopped, and none while a stopped one still holds the excess. A small
+    ///    statement that just started can grow more than a large one that got no CPU.
     ///
     /// In the first window of a stretch over the limit nothing is measured yet, so each statement
     /// with another beside it is spared for that window. The caller refuses it anyway past its
     /// tolerance.
-    pub(crate) fn is_outweighed(&self, excess: u64) -> bool {
+    pub(crate) fn is_outweighed(&self, excess: u64, tolerance: u64) -> bool {
         let mut statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
         statements.measure(Instant::now());
         let others: Vec<Growth> = statements
@@ -197,7 +207,7 @@ impl StatementMemory {
         if others.is_empty() {
             return false;
         }
-        !statements.measured || outweighs(&others, self.growth(), excess)
+        !statements.measured || outweighs(&others, self.growth(), excess, tolerance)
     }
 
     fn held(&self) -> usize {
@@ -230,6 +240,7 @@ impl StatementMemory {
             reserved: self.reserved_lately.load(Ordering::Relaxed),
             read: self.read_lately.load(Ordering::Relaxed),
             held: self.held(),
+            stopped: self.stop.is_cancelled(),
         }
     }
 }
@@ -241,6 +252,25 @@ pub(crate) fn a_running_statement_accounts_for(excess: u64) -> bool {
     statements
         .live()
         .any(|statement| !statement.stop.is_cancelled() && statement.held() as u64 >= excess)
+}
+
+/// What the statements stopped, and not yet gone, still hold: memory on its way back, as their work
+/// ends where it next waits.
+pub(crate) fn stopped_statements_hold() -> u64 {
+    let statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    stopped_hold(statements.live())
+}
+
+fn stopped_hold(statements: impl Iterator<Item = Arc<StatementMemory>>) -> u64 {
+    statements
+        .filter(|statement| {
+            statement.stop.is_cancelled() && !statement.finished.load(Ordering::Relaxed)
+        })
+        .map(|statement| {
+            let reserved = statement.reserved.load(Ordering::Relaxed);
+            reserved.saturating_sub(statement.handed.load(Ordering::Relaxed)) as u64
+        })
+        .sum()
 }
 
 impl Drop for StatementMemory {
@@ -257,6 +287,8 @@ struct Growth {
     reserved: u64,
     read: u64,
     held: usize,
+    /// It was stopped, and what it holds is on its way back.
+    stopped: bool,
 }
 
 impl Growth {
@@ -267,13 +299,19 @@ impl Growth {
 
 /// Whether one of `others` is the statement to stop rather than `mine`, over the limit by `excess`
 /// ([`StatementMemory::is_outweighed`]).
-fn outweighs(others: &[Growth], mine: Growth, excess: u64) -> bool {
-    if mine.grew() > 0 || others.iter().any(|other| other.grew() > 0) {
-        return others.iter().any(|other| other.grew() > mine.grew());
+fn outweighs(others: &[Growth], mine: Growth, excess: u64, tolerance: u64) -> bool {
+    let holds_the_excess = |statement: &Growth| statement.held as u64 >= excess;
+    let running = others.iter().filter(|other| !other.stopped);
+    let most = running.map(Growth::grew).fold(mine.grew(), u64::max);
+    let room = tolerance.saturating_sub(excess);
+    let little = most.saturating_mul(QUIET_WINDOWS) < room
+        && (holds_the_excess(&mine) || others.iter().any(holds_the_excess));
+    if most == 0 || little {
+        return others
+            .iter()
+            .any(|other| holds_the_excess(other) && (other.stopped || other.held > mine.held));
     }
-    others
-        .iter()
-        .any(|other| other.held > mine.held && other.held as u64 >= excess)
+    others.iter().any(|other| other.grew() > mine.grew())
 }
 
 /// The bytes of `batch`'s columns.
@@ -315,19 +353,50 @@ pub(crate) fn metered(task_ctx: Arc<TaskContext>) -> Arc<TaskContext> {
 pub(crate) async fn collect_unless_stopped(
     stream: SendableRecordBatchStream,
 ) -> DfResult<Vec<RecordBatch>> {
-    let statement = CURRENT.try_with(Arc::clone).ok();
-    stream
-        .and_then(|batch| {
-            let runs = statement.as_ref().map_or(Ok(()), |statement| {
-                statement
-                    .reserved
-                    .fetch_add(batch_bytes(&batch) as usize, Ordering::Relaxed);
-                statement.still_runs()
-            });
-            ready(runs.map(|()| batch))
-        })
+    let collected = Collected {
+        statement: CURRENT.try_with(Arc::clone).ok(),
+        bytes: AtomicUsize::new(0),
+    };
+    let batches = stream
+        .and_then(|batch| ready(collected.add(&batch).map(|()| batch)))
         .try_collect()
-        .await
+        .await;
+    if batches.is_ok() {
+        let bytes = collected.bytes.swap(0, Ordering::Relaxed);
+        if let Some(statement) = &collected.statement {
+            statement.handed.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+    batches
+}
+
+/// A result's batches, counted to its statement while they are held. Ones that never reach the
+/// caller, as the statement was stopped, failed or was dropped, stop counting once they are freed.
+struct Collected {
+    statement: Option<Arc<StatementMemory>>,
+    bytes: AtomicUsize,
+}
+
+impl Collected {
+    fn add(&self, batch: &RecordBatch) -> DfResult<()> {
+        let Some(statement) = &self.statement else {
+            return Ok(());
+        };
+        let bytes = batch_bytes(batch) as usize;
+        statement.reserved.fetch_add(bytes, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        statement.still_runs()
+    }
+}
+
+impl Drop for Collected {
+    fn drop(&mut self) {
+        if let Some(statement) = &self.statement {
+            statement
+                .reserved
+                .fetch_sub(*self.bytes.get_mut(), Ordering::Relaxed);
+        }
+    }
 }
 
 /// The connection's pool, with what is reserved through it counted to one statement.
@@ -389,7 +458,7 @@ impl MemoryPool for StatementPool {
 #[cfg(test)]
 mod tests {
     use arrow_array::Int64Array;
-    use arrow_schema::Schema;
+    use arrow_schema::{DataType, Field, Schema};
     use datafusion::{
         execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool},
         physical_plan::stream::RecordBatchStreamAdapter,
@@ -401,6 +470,8 @@ mod tests {
 
     const HELD: usize = 1000;
     const EXCESS: u64 = 100;
+    const TOLERANCE: u64 = 10 * EXCESS;
+    const MIB: u64 = 1 << 20;
     /// Batches a plan has ready, and the one during which its statement is stopped.
     const BATCHES: usize = 10;
     const STOPPED_AT: usize = 3;
@@ -410,22 +481,74 @@ mod tests {
         reserved: 0,
         read: 0,
         held: HELD,
+        stopped: false,
     };
     /// A wide scan filling the process: it reserves nothing, and reads on.
     const GROWING_SCAN: Growth = Growth {
         reserved: 0,
         read: 10 * HELD as u64,
         held: 0,
+        stopped: false,
     };
+
+    /// Judged from every statement's side, so a rule that spares them all fails too.
+    #[test]
+    fn when_none_grew_much_only_the_largest_holding_the_excess_is_stopped() {
+        let large = |held_mib: u64| Growth {
+            held: (held_mib * MIB) as usize,
+            ..Growth::default()
+        };
+        let small = Growth {
+            reserved: MIB / 10,
+            read: MIB / 8,
+            held: (MIB / 10) as usize,
+            stopped: false,
+        };
+        let stopped = Growth {
+            stopped: true,
+            ..large(1400)
+        };
+        let scan = Growth {
+            read: 100 * MIB,
+            ..Growth::default()
+        };
+        let (excess, tolerance) = (6 * MIB, 132 * MIB);
+        // (the statements, which of them are stopped)
+        let cases = [
+            (vec![large(1400), small], vec![0]),
+            (vec![large(1000), large(1400), small], vec![1]),
+            ([vec![large(1400)], vec![small; 100]].concat(), vec![0]),
+            // Already being stopped: those beside it wait for what it gives back.
+            (vec![stopped, small], vec![]),
+            // No one accounts for the excess, or one fills memory fast: growth decides.
+            (vec![Growth::default(), small], vec![1]),
+            (vec![large(1400), scan, small], vec![1]),
+        ];
+        for (statements, want) in cases {
+            let refused: Vec<usize> = (0..statements.len())
+                .filter(|&mine| {
+                    let mut others = statements.clone();
+                    let mine = others.remove(mine);
+                    !mine.stopped && !outweighs(&others, mine, excess, tolerance)
+                })
+                .collect();
+            assert_eq!(
+                refused,
+                want,
+                "of {:?}",
+                &statements[..statements.len().min(3)]
+            );
+        }
+    }
 
     #[test]
     fn a_statement_that_reads_on_is_stopped_before_one_holding_more_that_waits() {
         assert!(
-            !outweighs(&[WAITING_SORT], GROWING_SCAN, EXCESS),
+            !outweighs(&[WAITING_SORT], GROWING_SCAN, EXCESS, TOLERANCE),
             "the scan is stopped"
         );
         assert!(
-            outweighs(&[GROWING_SCAN], WAITING_SORT, EXCESS),
+            outweighs(&[GROWING_SCAN], WAITING_SORT, EXCESS, TOLERANCE),
             "the sort is spared"
         );
     }
@@ -437,13 +560,14 @@ mod tests {
             reserved: EXCESS,
             read: EXCESS,
             held: EXCESS as usize,
+            stopped: false,
         };
         assert!(
-            outweighs(&[GROWING_SCAN], dashboard, EXCESS),
+            outweighs(&[GROWING_SCAN], dashboard, EXCESS, TOLERANCE),
             "the small result is spared"
         );
         assert!(
-            !outweighs(&[dashboard], GROWING_SCAN, EXCESS),
+            !outweighs(&[dashboard], GROWING_SCAN, EXCESS, TOLERANCE),
             "the scan is stopped"
         );
     }
@@ -454,14 +578,15 @@ mod tests {
             reserved: 20 * HELD as u64,
             read: HELD as u64,
             held: HELD,
+            stopped: false,
         };
         assert!(
-            outweighs(&[sorting], GROWING_SCAN, EXCESS),
+            outweighs(&[sorting], GROWING_SCAN, EXCESS, TOLERANCE),
             "reading less than the sort reserves: spared"
         );
-        assert!(!outweighs(&[GROWING_SCAN], sorting, EXCESS));
+        assert!(!outweighs(&[GROWING_SCAN], sorting, EXCESS, TOLERANCE));
         assert!(
-            !outweighs(&[sorting], sorting, EXCESS),
+            !outweighs(&[sorting], sorting, EXCESS, TOLERANCE),
             "growing as much: neither spared"
         );
     }
@@ -482,10 +607,47 @@ mod tests {
             ..Growth::default()
         };
         for (other, mine, want) in cases {
-            let got = outweighs(&[still(0), still(other)], still(mine), EXCESS);
+            let got = outweighs(&[still(0), still(other)], still(mine), EXCESS, TOLERANCE);
             assert_eq!(got, want, "another holds {other}, this one {mine}");
         }
-        assert!(!outweighs(&[], still(0), EXCESS), "nothing else runs");
+        assert!(
+            !outweighs(&[], still(0), EXCESS, TOLERANCE),
+            "nothing else runs"
+        );
+    }
+
+    /// A stopped statement no longer grows, so by growth alone the one beside it that read the most
+    /// would be stopped, however little that is.
+    #[test]
+    fn one_that_barely_grew_is_spared_while_another_holds_the_excess() {
+        let another = |stopped, held| Growth {
+            held,
+            stopped,
+            ..Growth::default()
+        };
+        let room = TOLERANCE - EXCESS;
+        let excess = EXCESS as usize;
+        // (another, what this one grew, the excess, whether it is spared)
+        let cases = [
+            (another(true, HELD), 1, EXCESS, true),
+            (another(true, excess), 1, EXCESS, true),
+            (another(true, excess - 1), 1, EXCESS, false),
+            (another(false, HELD), 1, EXCESS, true),
+            (another(true, HELD), room / QUIET_WINDOWS, EXCESS, true),
+            (another(true, HELD), room / QUIET_WINDOWS + 1, EXCESS, false),
+            (another(true, HELD), 1, TOLERANCE, false),
+        ];
+        for (other, read, excess, want) in cases {
+            let mine = Growth {
+                read,
+                ..Growth::default()
+            };
+            let got = outweighs(&[other], mine, excess, TOLERANCE);
+            assert_eq!(
+                got, want,
+                "beside {other:?}, having read {read}, {excess} over"
+            );
+        }
     }
 
     #[test]
@@ -592,6 +754,9 @@ mod tests {
         statement.stop_unless_finished();
         statement.reserved.store(0, Ordering::Relaxed);
         assert_eq!(statement.held(), HELD, "still giving it back");
+        assert!(!statement.growth().stopped);
+        statement.stop().cancel();
+        assert!(statement.growth().stopped);
     }
 
     #[test]
@@ -609,14 +774,18 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_statement_collects_no_more_batches() {
+    fn a_stopped_statement_collects_no_more_batches_and_stops_counting_them() {
         // Every batch is ready, so nothing but the stop ends the task's only poll early.
         let statement = StatementMemory::start();
-        let schema = Arc::new(Schema::empty());
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
         let made = Arc::new(AtomicUsize::new(0));
         let batches = stream::iter(0..BATCHES).map({
             let (statement, made) = (Arc::clone(&statement), Arc::clone(&made));
-            let batch = RecordBatch::new_empty(Arc::clone(&schema));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from_iter_values(0..1024))],
+            )
+            .expect("batch");
             move |at| {
                 made.fetch_add(1, Ordering::Relaxed);
                 if at == STOPPED_AT {
@@ -631,6 +800,61 @@ mod tests {
             .block_on(Arc::clone(&statement).scope(collect_unless_stopped(batches)));
         assert!(collected.is_err());
         assert_eq!(made.load(Ordering::Relaxed), STOPPED_AT + 1);
+        assert_eq!(
+            statement.reserved.load(Ordering::Relaxed),
+            0,
+            "the batches it dropped no longer count"
+        );
+    }
+
+    #[test]
+    fn a_stopped_statement_does_not_count_the_result_it_handed_back_as_on_its_way_back() {
+        let statement = StatementMemory::start();
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from_iter_values(0..1024))],
+        )
+        .expect("batch");
+        let batches = stream::iter(0..BATCHES).map(move |_| Ok(batch.clone()));
+        let batches = Box::pin(RecordBatchStreamAdapter::new(schema, batches));
+        let collected = Runtime::new()
+            .expect("runtime")
+            .block_on(Arc::clone(&statement).scope(collect_unless_stopped(batches)))
+            .expect("collected");
+        assert!(
+            statement.reserved.load(Ordering::Relaxed) > 0,
+            "its result counts"
+        );
+        drop(collected);
+        statement.stop().cancel();
+        assert_eq!(
+            stopped_hold([Arc::clone(&statement)].into_iter()),
+            0,
+            "the result it handed back is not on its way back"
+        );
+    }
+
+    #[test]
+    fn only_a_stopped_statement_that_has_not_finished_holds_memory_on_its_way_back() {
+        let statement = |stopped: bool, finished: bool| {
+            let statement = Arc::new(StatementMemory::default());
+            statement.reserved.store(HELD, Ordering::Relaxed);
+            if stopped {
+                statement.stop().cancel();
+            }
+            if finished {
+                statement.finish();
+            }
+            statement
+        };
+        let statements = [
+            statement(true, false),
+            statement(true, false),
+            statement(false, false),
+            statement(true, true),
+        ];
+        assert_eq!(stopped_hold(statements.into_iter()), 2 * HELD as u64);
     }
 
     #[test]

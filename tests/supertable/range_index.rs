@@ -1289,19 +1289,31 @@ fn count_where_counts_zero_where_the_statistics_rule_every_superfile_out() {
     let exprs: Vec<Expr> = predicates.iter().map(|(expr, _)| expr.clone()).collect();
     assert_eq!(table.count_where(&exprs).expect("together"), expected);
     for ((expr, sql), count) in predicates.iter().zip(&expected) {
+        let (counted, stats) = with_op_stats(|| table.count_where(std::slice::from_ref(expr)));
         assert_eq!(
-            table
-                .count_where(std::slice::from_ref(expr))
-                .unwrap_or_else(|e| panic!("{sql} alone: {e}")),
+            counted.unwrap_or_else(|e| panic!("{sql} alone: {e}")),
             [*count],
             "{sql} alone"
         );
+        // A predicate the statistics rule out runs no statement: no scan
+        // kernel spends time on it.
+        if *count == 0 {
+            assert_eq!(stats.kernel_cpu_ns, 0, "{sql} alone runs no statement");
+        }
     }
+    let (counted, stats) = with_op_stats(|| {
+        table.count_where(&[exprs[0].clone(), exprs[2].clone(), exprs[3].clone()])
+    });
+    assert_eq!(counted.expect("every predicate ruled out"), [0, 0, 0]);
+    // With every predicate ruled out no statement runs, so no row is read;
+    // the aggregate's FILTER clauses would read every row of the table.
     assert_eq!(
-        table
-            .count_where(&[exprs[0].clone(), exprs[2].clone(), exprs[3].clone()])
-            .expect("every predicate ruled out"),
-        [0, 0, 0]
+        stats.rows_materialized, 0,
+        "every predicate ruled out reads no row"
+    );
+    assert_eq!(
+        stats.kernel_cpu_ns, 0,
+        "every predicate ruled out runs no statement"
     );
     assert!(
         table.count_where(&[col("absent").gt(lit(1_i64))]).is_err(),
