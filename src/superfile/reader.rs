@@ -24,6 +24,7 @@ use std::{
     borrow::Cow,
     cmp::Reverse,
     collections::HashMap,
+    error::Error as StdError,
     fmt, io,
     ops::{Deref, Range},
     str,
@@ -93,6 +94,7 @@ use crate::{
         id_space::{Admitted, FtsDocId, RowId, SetSpace, row_bitmap},
         ids::{self, PackedIds},
         json_paths::{self, PathsDirectory},
+        json_paths_overflow::{self, Planned, VirtualColumn, VirtualPaths},
         json_paths_scan::{self, PathStats, TypedPaths},
         load_watch::{LoadListener, LoadWatch},
         range::{BLOCK_VALUES, KeyKind, RangeDirectory, same_keys, signed_key},
@@ -379,6 +381,15 @@ pub struct SuperfileReader {
     /// The last scan footer [`Self::with_typed_paths`] spliced, and the one
     /// it was spliced from: every query over the superfile shares one.
     typed_scan_footer: Mutex<Option<(Arc<ParquetMetaData>, Arc<ParquetMetaData>)>>,
+    /// The region's directory, read once per reader; `None` inside when the
+    /// region cannot be read, or is of another revision.
+    paths_directory: OnceCell<Option<Arc<PathsDirectory>>>,
+    /// The footer of the region's overflow column, read once per reader;
+    /// `None` inside when there is none or it cannot be read.
+    overflow_footer: OnceCell<Option<Arc<ParquetMetaData>>>,
+    /// The typed files [`Self::overflow_typed_paths`] built most recently,
+    /// by the paths they were built for, newest last.
+    overflow_typed: Mutex<Vec<(Vec<(u32, String)>, Option<Arc<VirtualPaths>>)>>,
     /// The `(offset, len)` the resident bytes do not hold, when they are a
     /// local copy with a hole ([`install_resident_parquet`]); every other byte
     /// of them is the file's own.
@@ -1101,6 +1112,9 @@ impl SuperfileReader {
             paths_region,
             typed_paths: OnceCell::new(),
             typed_scan_footer: Mutex::new(None),
+            paths_directory: OnceCell::new(),
+            overflow_footer: OnceCell::new(),
+            overflow_typed: Mutex::new(Vec::new()),
             id_directory: OnceCell::new(),
             resident_hole: None,
             loads: LoadWatch::default(),
@@ -1297,6 +1311,9 @@ impl SuperfileReader {
             paths_region,
             typed_paths: OnceCell::new(),
             typed_scan_footer: Mutex::new(None),
+            paths_directory: OnceCell::new(),
+            overflow_footer: OnceCell::new(),
+            overflow_typed: Mutex::new(Vec::new()),
             id_directory: OnceCell::new(),
             resident_hole: None,
             loads: LoadWatch::default(),
@@ -1351,7 +1368,25 @@ impl SuperfileReader {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
-                .map_or(0, |(_, spliced)| spliced.memory_size());
+                .map_or(0, |(_, spliced)| spliced.memory_size())
+            + self
+                .paths_directory
+                .get()
+                .and_then(Option::as_ref)
+                .map_or(0, |directory| directory.memory_size())
+            + self
+                .overflow_footer
+                .get()
+                .and_then(Option::as_ref)
+                .map_or(0, |footer| footer.memory_size())
+            + self
+                .overflow_typed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter_map(|(_, built)| built.as_ref())
+                .map(|built| built.memory_size())
+                .sum::<usize>();
         let scored = self
             .scored_fts
             .read()
@@ -1426,11 +1461,13 @@ impl SuperfileReader {
     /// footer with its page index, what a scan derived from them, the
     /// open's buffers (the file's tail and the index headers and directories
     /// read at open), the full-text dictionaries' block indexes, the vector
-    /// columns' open-time structures, and the directories of the id sidecar
-    /// and the range index. Nothing a read loaded from the file's data comes
-    /// along: the doc-id map and its pages, norms, block tables, side
+    /// columns' open-time structures, the directories of the id sidecar, the
+    /// range index and the typed JSON paths region, and the footer of that
+    /// region's overflow column. Nothing a read loaded from the file's data
+    /// comes along: the doc-id map and its pages, norms, block tables, side
     /// dictionaries, the scored view, the id sidecar's block bounds, the
-    /// vector norms, transposed codes and stashed id region. For a table
+    /// vector norms, transposed codes and stashed id region, and the typed
+    /// files built from overflowed paths' values. For a table
     /// that keeps only metadata between queries
     /// ([`KeepBetweenQueries::Metadata`](crate::supertable::KeepBetweenQueries)):
     /// the next query reads those again. A caller still holding this reader
@@ -1473,6 +1510,9 @@ impl SuperfileReader {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone(),
             ),
+            paths_directory: self.paths_directory.clone(),
+            overflow_footer: self.overflow_footer.clone(),
+            overflow_typed: Mutex::new(Vec::new()),
             resident_hole: self.resident_hole,
             loads: LoadWatch::default(),
         }
@@ -1495,8 +1535,17 @@ impl SuperfileReader {
         } else {
             0
         };
+        // The typed files built for overflowed paths hold rows' values.
+        let overflow_typed = self
+            .overflow_typed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(_, built)| built.as_ref().map_or(0, |built| built.memory_size()).max(1))
+            .sum::<usize>();
         scored
             + id_blocks
+            + overflow_typed
             + self.fts.as_ref().map_or(0, FtsReader::query_data_bytes)
             + self.vec.as_ref().map_or(0, VectorReader::query_data_bytes)
     }
@@ -1650,17 +1699,46 @@ impl SuperfileReader {
         self.typed_paths().await?.stats(field_id, path, function)
     }
 
+    /// The region's directory, read once per reader. `None` when the
+    /// superfile has no region, or it is of another revision of the JSON
+    /// functions or malformed (logged). A failed read is not kept: the next
+    /// call reads again.
+    async fn paths_directory(&self) -> Result<Option<Arc<PathsDirectory>>, PathsError> {
+        let Some(loc) = self.paths_region else {
+            return Ok(None);
+        };
+        let directory = self
+            .paths_directory
+            .get_or_try_init(|| async {
+                let head = self
+                    .byte_source()
+                    .range(loc.offset, loc.directory_len)
+                    .await?;
+                self.loads.loaded();
+                Ok::<_, PathsError>(match PathsDirectory::parse(&head) {
+                    Ok(directory) if directory.revision == json_paths::REVISION => {
+                        Some(Arc::new(directory))
+                    }
+                    Ok(_) => None,
+                    Err(error) => {
+                        warn!(%error, "ignoring the typed JSON paths of a superfile");
+                        None
+                    }
+                })
+            })
+            .await?;
+        Ok(directory.clone())
+    }
+
     async fn read_typed_paths(
         &self,
         loc: PathsRegionLocation,
-    ) -> Result<Option<TypedPaths>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<TypedPaths>, PathsError> {
         let source = self.byte_source();
-        let head = source.range(loc.offset, loc.directory_len).await?;
-        let directory = PathsDirectory::parse(&head)?;
-        if directory.revision != json_paths::REVISION {
+        let Some(directory) = self.paths_directory().await? else {
             return Ok(None);
-        }
-        let Some(typed) = directory.typed else {
+        };
+        let Some(typed) = directory.typed.clone() else {
             return Ok(None);
         };
         if typed.end > loc.len {
@@ -1715,8 +1793,10 @@ impl SuperfileReader {
 
     /// The words of the field at the key path `path` of the JSON column
     /// `field_id`, as the superfile's path dictionary counts them
-    /// ([`json_paths::TextCounts`]): zero counts when the dictionary does not
-    /// list the path. A dictionary that cannot be read is an error.
+    /// ([`json_paths::TextCounts`]): zero counts when the dictionary lists
+    /// every path and not this one, [`FieldWords::Unlisted`] when it lists
+    /// only some and not this one. A dictionary that cannot be read is an
+    /// error.
     pub(crate) async fn json_field_words(
         &self,
         field_id: u32,
@@ -1736,16 +1816,21 @@ impl SuperfileReader {
             .await
             .map_err(fetch)?;
         match PathsDirectory::version_of(&head) {
-            Some(json_paths::VERSION) => {}
+            Some(json_paths::VERSION | json_paths::VERSION_2) => {}
             Some(version) => return Ok(FieldWords::OtherVersion(version)),
             None => return Err(malformed(json_paths::Malformed::NO_MAGIC)),
         }
         let directory = PathsDirectory::parse(&head).map_err(malformed)?;
-        if directory.column(field_id).is_none() {
+        let Some(column) = directory.column(field_id) else {
             return Ok(FieldWords::NoDictionary);
-        }
+        };
+        let absent = if column.listing_partial {
+            FieldWords::Unlisted
+        } else {
+            FieldWords::Counted(json_paths::TextCounts::default())
+        };
         let Some(block) = directory.block_of(field_id, path) else {
-            return Ok(FieldWords::Counted(json_paths::TextCounts::default()));
+            return Ok(absent);
         };
         if block.end > loc.len {
             return Err(ReadError::Malformed(
@@ -1759,9 +1844,7 @@ impl SuperfileReader {
         let entry = directory
             .find_in_block(&bytes, field_id, path)
             .map_err(malformed)?;
-        Ok(FieldWords::Counted(
-            entry.map(|entry| entry.text).unwrap_or_default(),
-        ))
+        Ok(entry.map_or(absent, |entry| FieldWords::Counted(entry.text)))
     }
 
     test_visible! {
@@ -1814,6 +1897,210 @@ impl SuperfileReader {
                     .collect(),
             ))
         }
+    }
+
+    /// A typed file built for a scan that calls JSON functions on `paths`
+    /// (each a JSON column's table id and an encoded path): a column for
+    /// each of them the region overflows or knows to be null, which the
+    /// scan splices like the region's own typed file
+    /// ([`json_paths_overflow`]). `None` when no path is one, or the region
+    /// cannot be read (logged); the scan then parses them. Built once per
+    /// set of paths, and kept for the most recent few; a build that failed
+    /// is not kept, so the next scan tries again.
+    pub(crate) async fn overflow_typed_paths(
+        &self,
+        paths: &[(u32, String)],
+    ) -> Option<Arc<VirtualPaths>> {
+        self.paths_region?;
+        let mut key = paths.to_vec();
+        key.sort();
+        key.dedup();
+        let kept = self
+            .overflow_typed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(paths, _)| *paths == key)
+            .map(|(_, built)| built.clone());
+        if let Some(built) = kept {
+            return built;
+        }
+        let built = match self.build_overflow_typed(&key).await {
+            Ok(built) => built.map(Arc::new),
+            Err(error) => {
+                warn!(%error, "ignoring the overflowed JSON paths of a superfile");
+                return None;
+            }
+        };
+        let mut slot = self
+            .overflow_typed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !slot.iter().any(|(paths, _)| *paths == key) {
+            if slot.len() == OVERFLOW_TYPED_KEPT {
+                slot.remove(0);
+            }
+            slot.push((key, built.clone()));
+            drop(slot);
+            self.loads.loaded();
+        }
+        built
+    }
+
+    async fn build_overflow_typed(
+        &self,
+        paths: &[(u32, String)],
+    ) -> Result<Option<VirtualPaths>, PathsError> {
+        let (Some(loc), Some(directory)) = (self.paths_region, self.paths_directory().await?)
+        else {
+            return Ok(None);
+        };
+        let typed = self.typed_paths().await;
+        let source = self.byte_source();
+        let row_groups: Vec<usize> = self
+            .parquet_metadata()
+            .row_groups()
+            .iter()
+            .map(|group| group.num_rows() as usize)
+            .collect();
+        let total: usize = row_groups.iter().sum();
+        // The paths the region may answer: neither typed nor of a column it
+        // does not hold, with their column's totals and their block.
+        let mut wanted = Vec::new();
+        for (field_id, path) in paths {
+            if typed.as_ref().is_some_and(|t| t.routes(*field_id, path)) {
+                continue;
+            }
+            let Some(column) = directory.column(*field_id) else {
+                continue;
+            };
+            if column.rows != total as u64 {
+                return Err("typed paths: the region's rows differ from the body's".into());
+            }
+            let block = directory.block_of(*field_id, path);
+            if block.as_ref().is_some_and(|block| block.end > loc.len) {
+                return Err("typed paths: a dictionary block past the region".into());
+            }
+            wanted.push((*field_id, path, column, block));
+        }
+        // Each block the paths fall in, read once, all at once.
+        let mut blocks: Vec<Range<u64>> = wanted
+            .iter()
+            .filter_map(|(.., block)| block.clone())
+            .collect();
+        blocks.sort_by_key(|block| block.start);
+        blocks.dedup();
+        let block_bytes = try_join_all(
+            blocks
+                .iter()
+                .map(|block| source.range(loc.offset + block.start, block.end - block.start)),
+        )
+        .await?;
+        let mut planned = Vec::new();
+        for (field_id, path, column, block) in wanted {
+            let entry = match block {
+                None => None,
+                Some(block) => {
+                    let at = blocks
+                        .binary_search_by_key(&block.start, |b| b.start)
+                        .map_err(|_| "typed paths: a block not read")?;
+                    directory.find_in_block(&block_bytes[at], field_id, path)?
+                }
+            };
+            if let Some(plan) = json_paths_overflow::plan(entry.as_ref(), column, path) {
+                planned.push((field_id, path, plan));
+            }
+        }
+        let overflow = match (
+            &directory.overflow,
+            planned
+                .iter()
+                .any(|(.., plan)| matches!(plan, Planned::Values { .. })),
+        ) {
+            (Some(range), true) => self.overflow_footer(range.clone(), loc).await?.map(|meta| {
+                let sub: Arc<dyn LazyByteSource> = Arc::new(LazySubSource::new(
+                    Arc::clone(&source),
+                    loc.offset + range.start,
+                    range.end - range.start,
+                ));
+                (sub, meta)
+            }),
+            _ => None,
+        };
+        // Each path's slice, read all at once.
+        let slices = try_join_all(planned.iter().map(|(.., plan)| {
+            let overflow = overflow.clone();
+            async move {
+                match (plan, overflow) {
+                    (Planned::Values { kind, slice, .. }, Some((sub, meta))) => {
+                        json_paths_overflow::read_slice(sub, meta, *kind, slice.clone())
+                            .await
+                            .map(Some)
+                    }
+                    _ => Ok(None),
+                }
+            }
+        }))
+        .await?;
+        let mut columns: Vec<(json_paths::Route, VirtualColumn)> = Vec::new();
+        let mut read: Vec<Range<u64>> = Vec::new();
+        for ((field_id, path, plan), slice) in planned.into_iter().zip(slices) {
+            let route = |answers| json_paths::Route {
+                field_id,
+                path: path.clone(),
+                answers,
+            };
+            match (plan, slice) {
+                (Planned::Answers(answers), _) => {
+                    columns.push((route(answers), VirtualColumn::Null))
+                }
+                (Planned::Values { answers, .. }, Some((rows, values, ranges))) => {
+                    read.extend(ranges);
+                    let column = VirtualColumn::entries(rows, values, total)
+                        .ok_or("typed paths: an overflow row out of order or past the body")?;
+                    columns.push((route(answers), column));
+                }
+                // No overflow column to read it from: the path parses.
+                (Planned::Values { .. }, None) => {}
+            }
+        }
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(VirtualPaths::build(&row_groups, columns, read)?))
+    }
+
+    /// The footer of the region's overflow column, at `range` of the
+    /// region, with its page index, read once per reader. A failed read is
+    /// not kept: the next call reads again.
+    async fn overflow_footer(
+        &self,
+        range: Range<u64>,
+        loc: PathsRegionLocation,
+    ) -> Result<Option<Arc<ParquetMetaData>>, PathsError> {
+        if range.end > loc.len {
+            return Err("typed paths: the overflow column past the region".into());
+        }
+        let footer = self
+            .overflow_footer
+            .get_or_try_init(|| async {
+                let len = range.end - range.start;
+                let mut fetch = LazyMetadataFetch {
+                    source: Arc::new(LazySubSource::new(
+                        self.byte_source(),
+                        loc.offset + range.start,
+                        len,
+                    )),
+                };
+                let meta = ParquetMetaDataReader::new()
+                    .with_page_index_policy(PageIndexPolicy::Optional)
+                    .load_and_finish(&mut fetch, len)
+                    .await?;
+                self.loads.loaded();
+                Ok::<_, PathsError>(Some(Arc::new(meta)))
+            })
+            .await?;
+        Ok(footer.clone())
     }
 
     /// The footer a table's scans of this superfile prune by: `derive`
@@ -4785,6 +5072,9 @@ pub(crate) enum FieldWords {
     /// The dictionary is of another region version, which does not count a
     /// field's words.
     OtherVersion(u32),
+    /// The dictionary lists only some of the column's paths, the ones in the
+    /// most rows, and not this one: it does not count the field's words.
+    Unlisted,
 }
 
 /// What a superfile's JSON path dictionary records of one path of a
@@ -4840,6 +5130,14 @@ impl PathSummary {
         }
     }
 }
+
+/// An error reading a superfile's typed JSON paths region.
+type PathsError = Box<dyn StdError + Send + Sync>;
+
+/// Typed files built for overflowed JSON paths that a reader keeps
+/// ([`SuperfileReader::overflow_typed_paths`]): a statement's scan asks for
+/// the same paths of every superfile, and a repeated statement again.
+const OVERFLOW_TYPED_KEPT: usize = 4;
 
 /// Where a superfile's typed JSON paths region lives, from the footer
 /// key-values: its range in the file and the length of the directory at its

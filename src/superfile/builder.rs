@@ -1574,11 +1574,11 @@ impl BuilderOptions {
             .iter()
             .filter(|(name, _)| schema.index_of(name).is_ok())
             .filter_map(|(name, cap)| {
-                Some(JsonPathsColumn {
-                    name: name.clone(),
-                    field_id: self.field_id_of_column(name)?.0,
-                    cap: *cap,
-                })
+                Some(JsonPathsColumn::new(
+                    name.clone(),
+                    self.field_id_of_column(name)?.0,
+                    *cap,
+                ))
             })
             .collect()
     }

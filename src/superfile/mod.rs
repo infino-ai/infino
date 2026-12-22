@@ -38,6 +38,7 @@ pub mod ids;
 #[cfg(not(feature = "test-helpers"))]
 pub(crate) mod ids;
 pub(crate) mod json_paths;
+pub(crate) mod json_paths_overflow;
 pub(crate) mod json_paths_scan;
 pub(crate) mod json_values;
 pub mod lazy_source;

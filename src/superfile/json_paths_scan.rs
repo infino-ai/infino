@@ -89,6 +89,14 @@ impl TypedPaths {
         Ok(Self { meta, base, fields })
     }
 
+    /// Whether it holds `path` of the JSON column with table id
+    /// `field_id`.
+    pub(crate) fn routes(&self, field_id: u32, path: &str) -> bool {
+        self.fields
+            .iter()
+            .any(|field| route_of(field).is_some_and(|(id, p, _)| id == field_id && p == path))
+    }
+
     /// Its footer's in-memory size, for the cache that holds it.
     pub(crate) fn memory_size(&self) -> usize {
         self.meta.memory_size()
