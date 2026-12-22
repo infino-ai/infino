@@ -930,12 +930,23 @@ impl ManifestSnapshot {
     /// `entry`'s FTS length totals: recorded on the entry, or derived by
     /// [`Self::derive_length_totals`]. `None` when neither has them.
     fn part_length_totals(&self, entry: &ManifestPartEntry) -> PartLengthTotals {
+        self.with_part_length_totals(entry, |totals| totals.cloned())
+    }
+
+    /// Calls `f` with `entry`'s FTS length totals, borrowed: recorded on
+    /// the entry, or derived. A callback because the derived totals sit
+    /// behind a map guard that cannot be returned.
+    fn with_part_length_totals<R>(
+        &self,
+        entry: &ManifestPartEntry,
+        f: impl FnOnce(Option<&BTreeMap<FieldId, ColumnLengthStats>>) -> R,
+    ) -> R {
         match &entry.fts_length_totals {
-            Some(totals) => Some(totals.clone()),
-            None => self
-                .derived_length_totals
-                .get(&entry.part_id)
-                .and_then(|derived| derived.value().clone()),
+            Some(totals) => f(Some(totals)),
+            None => match self.derived_length_totals.get(&entry.part_id) {
+                Some(derived) => f(derived.value().as_ref()),
+                None => f(None),
+            },
         }
     }
 
@@ -964,11 +975,22 @@ impl ManifestSnapshot {
         parts
             .iter()
             .try_fold(ColumnLengthStats::default(), |mut acc, part| {
-                if let Some(stats) = self.part_length_totals(part)?.get(&column) {
-                    acc.merge_with(stats);
+                if let Some(stats) = self.part_column_length(part, column)? {
+                    acc.merge_with(&stats);
                 }
                 Some(acc)
             })
+    }
+
+    /// One column's totals for `entry`, without copying the part's map.
+    /// Outer `None`: the part's totals are unknown. Inner `None`: the part
+    /// has no tokens in this column.
+    fn part_column_length(
+        &self,
+        entry: &ManifestPartEntry,
+        column: FieldId,
+    ) -> Option<Option<ColumnLengthStats>> {
+        self.with_part_length_totals(entry, |totals| totals.map(|t| t.get(&column).copied()))
     }
 
     /// [`Self::fts_length_stats`] for every FTS column, less the superfiles
@@ -16067,6 +16089,58 @@ mod tests {
             inline_rollups_fit: Default::default(),
             let_go_members: Default::default(),
         }
+    }
+
+    /// FTS column present in every part that has totals.
+    const LENGTH_COLUMN: FieldId = FieldId(1);
+    /// FTS column present only in the recorded part.
+    const SPARSE_COLUMN: FieldId = FieldId(2);
+    /// Column no part has tokens for.
+    const ABSENT_COLUMN: FieldId = FieldId(3);
+
+    fn length_stats(total_tokens: u64, n_scored_docs: u64) -> ColumnLengthStats {
+        ColumnLengthStats {
+            total_tokens,
+            n_scored_docs,
+        }
+    }
+
+    /// `part_column_length` reads the same entry `part_length_totals`
+    /// hands out whole, for each kind of part: recorded totals, derived
+    /// totals, derived as unknown, and not derived yet.
+    #[test]
+    fn part_column_length_matches_part_length_totals() {
+        let mut list = list_with_parts(4);
+        list.parts[0].fts_length_totals = Some(BTreeMap::from([
+            (LENGTH_COLUMN, length_stats(10, 2)),
+            (SPARSE_COLUMN, length_stats(4, 1)),
+        ]));
+        let m = manifest_with_list(list);
+        let entries = m.get_all_list_entries();
+        m.derived_length_totals.insert(
+            entries[1].part_id,
+            Some(BTreeMap::from([(LENGTH_COLUMN, length_stats(6, 3))])),
+        );
+        m.derived_length_totals.insert(entries[2].part_id, None);
+
+        for entry in entries.iter() {
+            for column in [LENGTH_COLUMN, SPARSE_COLUMN, ABSENT_COLUMN] {
+                assert_eq!(
+                    m.part_column_length(entry, column),
+                    m.part_length_totals(entry)
+                        .map(|totals| totals.get(&column).copied()),
+                    "part {:?}, column {column:?}",
+                    entry.part_id,
+                );
+            }
+        }
+        assert_eq!(
+            m.part_column_length(&entries[0], LENGTH_COLUMN),
+            Some(Some(length_stats(10, 2)))
+        );
+        assert_eq!(m.part_column_length(&entries[1], SPARSE_COLUMN), Some(None));
+        assert_eq!(m.part_column_length(&entries[2], LENGTH_COLUMN), None);
+        assert_eq!(m.part_column_length(&entries[3], LENGTH_COLUMN), None);
     }
 
     /// `get_num_parts` / `get_all_list_entries` read straight off the
