@@ -1322,6 +1322,7 @@ impl core::marker::UnsafeUnpin for infino::hosted::Validation
 impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::Validation
 impl core::panic::unwind_safe::UnwindSafe for infino::hosted::Validation
 #[non_exhaustive] pub enum infino::Analyzer
+pub infino::Analyzer::JsonPath
 pub infino::Analyzer::Keyword
 pub infino::Analyzer::Pattern
 pub infino::Analyzer::SplitByNonAlpha

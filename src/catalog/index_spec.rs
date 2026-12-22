@@ -91,8 +91,8 @@ impl FtsField {
     }
 
     /// Set the column's base tokenizer: `"standard"` (the default),
-    /// `"keyword"`, `"pattern"` or `"split_by_non_alpha"`. `create_table`
-    /// refuses any other name.
+    /// `"keyword"`, `"pattern"`, `"split_by_non_alpha"` or `"json_path"`.
+    /// `create_table` refuses any other name.
     ///
     /// `keyword` indexes each value as one term, exactly as written. It
     /// does not split, lowercase or trim, so `Foo`, `foo` and `foo.` are
@@ -123,6 +123,22 @@ impl FtsField {
     /// to `k`): `Café` is `café`, `CAFÉ` is `cafÉ`. A run longer than 255
     /// characters is cut into pieces, as `standard` cuts one. It takes no
     /// stopwords or stemmer.
+    ///
+    /// `json_path` is for a column whose values are JSON documents. It
+    /// indexes every node of each document under its path: that the path
+    /// exists, for a string the value it holds there, and the words of a
+    /// string. `json_contains(col, 'a', 'b')`,
+    /// `json_get_str(col, 'a', 'b') = 'v'` (and `IN`),
+    /// `json_get_str(col, 'a', 'b') LIKE 'prefix%'`,
+    /// `json_get_str(col, 'a', 'b') IS NOT NULL` and
+    /// `text_match(json_get_str(col, 'a', 'b'), 'words')` then read only the
+    /// rows the index names, and return the same rows they return without
+    /// it. Every key is indexed alike, however many distinct keys the column
+    /// holds. The column also holds the words `standard` gives the whole
+    /// text, so a search on it finds and scores the rows a `standard` column
+    /// does. A document is indexed up to 10,000 nodes and 64 levels deep;
+    /// past that, or where its text stops parsing, the JSON functions read it
+    /// from its text. It takes no stopwords or stemmer.
     pub fn analyzer(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
         match Analyzer::from_name(&name) {
@@ -542,7 +558,7 @@ impl IndexSpec {
     }
 
     /// Refuses an FTS column that names an unknown analyzer, or a
-    /// `keyword`, `pattern` or `split_by_non_alpha` column with stopwords
+    /// `keyword`, `pattern`, `split_by_non_alpha` or `json_path` column with stopwords
     /// or a stemmer. Every path that builds a table from a spec runs this
     /// first.
     pub(crate) fn check_analyzers(&self) -> Result<(), InfinoError> {
@@ -550,11 +566,12 @@ impl IndexSpec {
             if let Some(name) = &f.unknown_analyzer {
                 return Err(InfinoError::Config(format!(
                     "FTS column {:?}: unsupported analyzer {name:?}; the analyzers are \
-                     {STANDARD_TOKENIZER:?}, {:?}, {:?} and {:?}",
+                     {STANDARD_TOKENIZER:?}, {:?}, {:?}, {:?} and {:?}",
                     f.column,
                     Analyzer::Keyword.as_str(),
                     Analyzer::Pattern.as_str(),
-                    Analyzer::SplitByNonAlpha.as_str()
+                    Analyzer::SplitByNonAlpha.as_str(),
+                    Analyzer::JsonPath.as_str()
                 )));
             }
             check_chain(f.analyzer, f.stopwords, f.stemmer).map_err(|reason| {

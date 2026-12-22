@@ -48,7 +48,7 @@ pub(crate) use search::FetchedTermMemo;
 pub(crate) use search::FetchedTermSlot;
 pub(crate) use sink::LiveFloor;
 pub(in crate::superfile::fts) use sink::{TopKEntry, finish_head, select_head};
-pub use size::{DfBucket, FtsSizeBreakdown};
+pub use size::{DfBucket, FtsSizeBreakdown, TERM_KIND_LABELS};
 pub(crate) use staleness::{FtsStaleness, StaleColumn};
 pub use work::MatchWork;
 #[cfg(any(test, feature = "work-counts"))]
