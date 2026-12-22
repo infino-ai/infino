@@ -168,6 +168,12 @@ use crate::{
     },
 };
 
+/// [`OnDemandFp32`] offset of a node whose centroid the section does not hold.
+const ONDEMAND_NO_OFFSET: u64 = u64::MAX;
+
+/// Largest single read of adjacent centroids in an on-demand rescore.
+const ONDEMAND_MAX_RUN_BYTES: usize = 1 << 20;
+
 /// A calibrated law width at or below this resolves to `None`: one cell
 /// is exactly the fine-first default's sweep, so the law only engages
 /// when it demands a WIDER read than the default already performs.
@@ -1277,86 +1283,73 @@ pub(crate) struct CentroidRouterGraph {
 /// The [`CentroidRouterGraph::node_map`] entry of a hole.
 const HOLE_NODE: (usize, u32) = (usize::MAX, u32::MAX);
 
-/// The memory win. Instead of a resident [`Fp32Scorer`] holding
-/// every fine centroid in RAM, keep only per-node fetch keys + a handle to the
-/// (NVMe-spilled, page-cache-evictable) [`CentroidSection`], and read the fp32
-/// centroids of the PROPOSED candidate set on-demand for the refine. The
-/// resident routing set drops from the full fp32 centroids (~tens of GB at 10B)
-/// to the 1-bit slab — the difference between fitting and OOM at 10B+.
+/// The memory win. Instead of a resident [`Fp32Scorer`] holding every fine
+/// centroid in RAM, keep only each node's byte offset in the (NVMe-spilled,
+/// page-cache-evictable) [`CentroidSection`], and read the fp32 centroids of the
+/// proposed candidates on demand for the exact rescore. The resident routing set
+/// drops from the full fp32 centroids (~tens of GB at 10B) to the 1-bit slab plus
+/// one offset per node.
 ///
-/// `fetch_keys[node] = (superfile_id, cell_id, local ordinal within the cell)`,
-/// computed at build (readers are available then) so the query path needs no
-/// reader. The refine batches the candidates by `(superfile_id, cell_id)`,
-/// reads each cell's fp32 bytes once via [`CentroidSection::read_cell_bytes`]
-/// (a page-cache-backed pread, not a resident copy), slices each candidate's
-/// centroid, metric-prepares it, and scores it through a SMALL throwaway
-/// [`Fp32Scorer`] over just the fetched subset — so the exact-rescore scoring
-/// is byte-identical to the resident path, only the storage changed.
+/// A rescore reads only the candidates' own centroids: candidates are visited in
+/// offset order and centroids that sit next to each other in the section are read
+/// together, so a query costs one read per run of adjacent candidates. Each
+/// centroid is decoded into one reused buffer, metric-prepared and scored with the
+/// same distance the resident path uses.
 pub(crate) struct OnDemandFp32 {
     section: std::sync::Arc<crate::supertable::slow_vector_state::CentroidSection>,
-    column_id: FieldId,
-    /// Per graph-node: `(superfile_id, cell_id, local ordinal within the cell)`.
-    fetch_keys: Vec<(uuid::Uuid, Option<u32>, u32)>,
+    /// Per graph node: the centroid's byte offset in the section, or
+    /// [`ONDEMAND_NO_OFFSET`] when the section does not hold it.
+    offsets: Vec<u64>,
     dim: usize,
     metric: Metric,
 }
 
 impl OnDemandFp32 {
-    /// Fetch the fp32 centroids of `nodes` from the section (grouped so each
-    /// cell's bytes are read at most once) and return `(node, metric-prepared
-    /// centroid)` pairs in `nodes` order. Nodes whose cell is absent/short are
-    /// skipped (defense-in-depth; the fetch keys are built from the same walk
-    /// the node map is).
-    fn fetch(&self, nodes: &[u32]) -> Vec<(u32, Vec<f32>)> {
+    /// Exact distance from `query` (already metric-prepared) to each of `nodes`
+    /// whose centroid the section holds, in no particular order.
+    fn score_nodes(&self, query: &[f32], nodes: &[u32]) -> Vec<(u32, f32)> {
         let stride = self.dim * 4;
-        // Read each needed (superfile, cell) once; reused across nodes in it.
-        let mut cell_cache: HashMap<(uuid::Uuid, Option<u32>), Option<Vec<u8>>> = HashMap::new();
-        let mut out: Vec<(u32, Vec<f32>)> = Vec::with_capacity(nodes.len());
-        for &node in nodes {
-            let Some(&(sfid, cell_id, local)) = self.fetch_keys.get(node as usize) else {
-                continue;
-            };
-            let bytes = cell_cache.entry((sfid, cell_id)).or_insert_with(|| {
-                self.section
-                    .read_cell_bytes(sfid, self.column_id, cell_id)
-                    .ok()
-                    .flatten()
-            });
-            let Some(bytes) = bytes.as_ref() else {
-                continue;
-            };
-            let off = local as usize * stride;
-            let Some(slab) = bytes.get(off..off + stride) else {
-                continue;
-            };
-            let mut v: Vec<f32> = slab
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().expect("chunks_exact(4)")))
-                .collect();
-            gfc_prepare_for_metric(self.metric, &mut v);
-            out.push((node, v));
+        let mut order: Vec<(u64, u32)> = nodes
+            .iter()
+            .filter_map(|&node| {
+                let off = *self.offsets.get(node as usize)?;
+                (off != ONDEMAND_NO_OFFSET).then_some((off, node))
+            })
+            .collect();
+        order.sort_unstable();
+        let mut out = Vec::with_capacity(order.len());
+        let mut buf: Vec<u8> = Vec::new();
+        let mut row = vec![0f32; self.dim];
+        let mut i = 0;
+        while i < order.len() {
+            // One read for the run of candidates whose centroids are adjacent.
+            let first = order[i].0;
+            let mut j = i + 1;
+            while j < order.len()
+                && order[j].0 == first + ((j - i) * stride) as u64
+                && (j - i + 1) * stride <= ONDEMAND_MAX_RUN_BYTES
+            {
+                j += 1;
+            }
+            buf.resize((j - i) * stride, 0);
+            if self.section.read_at(first, &mut buf).is_ok() {
+                for (slab, &(_, node)) in buf.chunks_exact(stride).zip(&order[i..j]) {
+                    for (v, b) in row.iter_mut().zip(slab.chunks_exact(4)) {
+                        *v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    }
+                    gfc_prepare_for_metric(self.metric, &mut row);
+                    out.push((node, distance(self.metric, query, &row)));
+                }
+            }
+            i = j;
         }
         out
     }
 
-    /// Exact-rescore the candidate `nodes` (ascending 1-bit distance ignored —
-    /// we re-rank by fp32) and return the top-`k` `(node, exact distance)`,
-    /// nearest first. Reads the candidates' fp32 on-demand; nothing fp32 is
-    /// held resident between queries.
+    /// Exact-rescore the candidate `nodes` and return the top-`k`
+    /// `(node, exact distance)`, nearest first.
     fn refine_topk(&self, query: &[f32], nodes: &[u32], k: usize) -> Vec<(u32, f32)> {
-        use crate::superfile::vector::hnsw::{Fp32Scorer, NodeScorer};
-        let fetched = self.fetch(nodes);
-        if fetched.is_empty() {
-            return Vec::new();
-        }
-        let vecs: Vec<Vec<f32>> = fetched.iter().map(|(_, v)| v.clone()).collect();
-        let scorer = Fp32Scorer::from_vectors(&vecs, self.dim, self.metric);
-        let q = scorer.prepare(query);
-        let mut scored: Vec<(u32, f32)> = fetched
-            .iter()
-            .enumerate()
-            .map(|(i, &(node, _))| (node, scorer.score(&q, i as u32)))
-            .collect();
+        let mut scored = self.score_nodes(query, nodes);
         scored.sort_by(|a, b| a.1.total_cmp(&b.1));
         scored.truncate(k);
         scored
@@ -1368,35 +1361,17 @@ impl OnDemandFp32 {
     /// the 1-bit-to-exact residual `bound = max(est − exact)` on that seed, then
     /// admit a further candidate only while `est − bound ≤` the k-th seed exact
     /// (early-stop: `cands` is sorted, so once it fails it fails for all later).
-    /// So the on-demand fetch touches seed + a handful, keeping the fetch — and
-    /// thus the latency — flat as the candidate set grows with scale. Mirrors
-    /// the resident BitHybrid error-bound path; the scoring is identical, only
-    /// fp32 is read on-demand rather than held resident.
     fn refine_topk_error_bound(
         &self,
         query: &[f32],
         cands: &[(u32, f32)],
         k: usize,
     ) -> Vec<(u32, f32)> {
-        use crate::superfile::vector::hnsw::{Fp32Scorer, NodeScorer};
         if cands.is_empty() {
             return Vec::new();
         }
         let est_of: HashMap<u32, f32> = cands.iter().copied().collect();
-        let score_batch = |nodes: &[u32]| -> Vec<(u32, f32)> {
-            let fetched = self.fetch(nodes);
-            if fetched.is_empty() {
-                return Vec::new();
-            }
-            let vecs: Vec<Vec<f32>> = fetched.iter().map(|(_, v)| v.clone()).collect();
-            let scorer = Fp32Scorer::from_vectors(&vecs, self.dim, self.metric);
-            let q = scorer.prepare(query);
-            fetched
-                .iter()
-                .enumerate()
-                .map(|(i, &(node, _))| (node, scorer.score(&q, i as u32)))
-                .collect()
-        };
+        let score_batch = |nodes: &[u32]| self.score_nodes(query, nodes);
         let seed_n = k.min(cands.len());
         let seed_nodes: Vec<u32> = cands[..seed_n].iter().map(|&(n, _)| n).collect();
         let mut scored = score_batch(&seed_nodes);
@@ -2125,7 +2100,7 @@ fn centroid_router_walk(
 /// bytes for the chosen scorer, so the on-demand memory reduction is measured
 /// directly (exact, scale-independent bytes/centroid) instead of inferred from
 /// gross process RSS (which the row data dominates). `fp32` holds the full fp32
-/// centroids; `ondemand` holds only the 1-bit slab + per-node fetch keys (fp32
+/// centroids; `ondemand` holds only the 1-bit slab + one offset per node (fp32
 /// read on demand); `resident_1bit` holds both (the parity reference).
 fn router_mem_dump(mode: &str, n_nodes: usize, dim: usize) {
     if std::env::var_os("INFINO_ROUTER_MEM_DUMP").is_none() {
@@ -2133,9 +2108,9 @@ fn router_mem_dump(mode: &str, n_nodes: usize, dim: usize) {
     }
     let fp32 = n_nodes * dim * 4;
     let onebit = n_nodes * dim.div_ceil(8);
-    let fetch_keys = n_nodes * std::mem::size_of::<(uuid::Uuid, Option<u32>, u32)>();
+    let offsets = n_nodes * size_of::<u64>();
     let resident = match mode {
-        "ondemand" => onebit + fetch_keys,
+        "ondemand" => onebit + offsets,
         "resident_1bit" => onebit + fp32,
         _ => fp32,
     };
@@ -2194,21 +2169,23 @@ fn build_centroid_router(
         } else {
             Hnsw::build(&bit, HnswParams::default())
         };
-        let mut fetch_keys: Vec<(Uuid, Option<u32>, u32)> = Vec::with_capacity(walk_map.len());
-        for &(si, flat) in &walk_map {
-            let sfid = superfiles[si].superfile_id;
-            let vr = readers[si].vec();
-            let cell_id = vr.and_then(|v| v.global_cell_of_flat(flat));
-            let local = vr
-                .and_then(|v| v.resolve_flat_cluster(flat))
-                .map(|(_, local)| local)
-                .unwrap_or(0);
-            fetch_keys.push((sfid, cell_id, local));
-        }
+        let offsets: Vec<u64> = walk_map
+            .iter()
+            .map(|&(si, flat)| {
+                let vr = readers[si].vec();
+                let cell_id = vr.and_then(|v| v.global_cell_of_flat(flat));
+                let local = vr
+                    .and_then(|v| v.resolve_flat_cluster(flat))
+                    .map(|(_, local)| local)
+                    .unwrap_or(0);
+                section_arc
+                    .centroid_offset(superfiles[si].superfile_id, column_id, cell_id, local)
+                    .unwrap_or(ONDEMAND_NO_OFFSET)
+            })
+            .collect();
         let fp32 = OnDemandFp32 {
             section: section_arc,
-            column_id,
-            fetch_keys,
+            offsets,
             dim,
             metric,
         };

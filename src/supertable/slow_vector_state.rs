@@ -423,6 +423,29 @@ impl CentroidSection {
         Ok(Some(buf))
     }
 
+    /// Byte offset in the spill of centroid `local` of one cell, or `None` when
+    /// the `(superfile, column, cell)` triple is absent or `local` is past the
+    /// cell's end.
+    pub(crate) fn centroid_offset(
+        &self,
+        superfile_id: Uuid,
+        column: FieldId,
+        cell_id: Option<u32>,
+        local: u32,
+    ) -> Option<u64> {
+        let cell = self
+            .cells
+            .get(&(superfile_id, column))?
+            .iter()
+            .find(|c| c.cell_id == cell_id)?;
+        (local < cell.n_cent).then(|| cell.offset + u64::from(local) * u64::from(cell.dim) * 4)
+    }
+
+    /// Fill `buf` from the spill starting at `offset`.
+    pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.spill.as_file().read_exact_at(buf, offset)
+    }
+
     /// Every fine centroid the section holds for `column`, each tagged with
     /// its owning `(superfile_id, cell_id)`. Reads the spilled section blob
     /// ONLY — no superfile is opened — so a router built from this touches no
