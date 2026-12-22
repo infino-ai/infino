@@ -532,21 +532,31 @@ fn every_json_function_answers_as_parsing_does_on_typed_tables() {
 }
 
 /// A filter's JSON function call on a column that stores its paths typed is
-/// computed in the scan, where each superfile reads the path's column; on a
-/// table that stores none, it stays above the scan, spread over partitions.
+/// computed in the scan, where each superfile reads the path's column, and
+/// not by a projection above it. Only the typed table's plan is asserted:
+/// where the call lands for a table that types nothing is DataFusion's
+/// choice, and differs between builds.
 #[test]
 fn a_filter_on_a_typed_column_computes_its_call_in_the_scan() {
     let dir = TempDir::new().expect("tempdir");
     let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
     create_diff(&db);
     let explain = "EXPLAIN SELECT count(*) FROM {t} WHERE json_get_int(doc, 'a') > 3";
-    let above = |table: &str| {
-        answer(&db, explain, table)
+    let plan = answer(&db, explain, "all");
+    let scan = plan
+        .lines()
+        .find(|l| l.contains("DataSourceExec"))
+        .expect("the plan has a scan");
+    assert!(
+        scan.contains("projection=[json_get_int(doc@"),
+        "the scan computes the call: {scan}"
+    );
+    assert!(
+        !plan
             .lines()
-            .any(|l| l.contains("ProjectionExec") && l.contains("json_get_int"))
-    };
-    assert!(above("plain"), "parsed above the scan");
-    assert!(!above("all"), "computed in the scan");
+            .any(|l| l.contains("ProjectionExec") && l.contains("json_get_int")),
+        "no projection above the scan computes the call:\n{plan}"
+    );
 }
 
 /// Rows in each superfile of the rare-path tables.
