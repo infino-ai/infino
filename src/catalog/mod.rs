@@ -21,6 +21,7 @@ mod options;
 #[cfg(feature = "remote")]
 mod remote;
 mod search_tvf;
+mod sql_page;
 mod table;
 mod uri;
 
@@ -1433,8 +1434,10 @@ impl Connection {
         // kept plan names the catalog tables to register, and what the parse
         // found about them (see `StatementPlans`).
         let kept = self.inner.statement_plans.get(sql);
-        let (statement, refs, tables) = match &kept {
-            Some((tables, _)) => (None, Vec::new(), tables.clone()),
+        // A page the walk answers keeps no plan, so a kept plan is a statement
+        // that is no page, or a page the walk declined: it is not walked again.
+        let (statement, refs, tables, page) = match &kept {
+            Some((tables, _)) => (None, Vec::new(), tables.clone(), None),
             None => {
                 let statement = read_only_statement(&state, sql)
                     .map_err(|e| e.with_context("query_sql", None))?;
@@ -1477,7 +1480,8 @@ impl Connection {
                         named_columns(&statement, normalize).map(Arc::new)
                     },
                 };
-                (Some(statement), refs, tables)
+                let page = sql_page::unordered_page(&statement, normalize);
+                (Some(statement), refs, tables, page)
             }
         };
 
@@ -1539,6 +1543,38 @@ impl Connection {
                 self.open_and_register_all(&ctx, &names, cancel, registration)
                     .map_err(|e| e.with_context("query_sql", None))?,
             );
+        }
+
+        // A plain page of one table's rows, `SELECT columns FROM t [WHERE p]
+        // LIMIT k`, is read by walking the table's files when that answers,
+        // without planning the statement (see `sql_page`). The table is
+        // already opened and registered as the statement opens it, so its
+        // freshness check and its count among the tables read are the
+        // statement's. A page the walk declines is planned below.
+        if let Some(page) = &page
+            && let [table] = handles.as_slice()
+            && registered == [page.table.as_str()]
+        {
+            let close_out = CloseOut::begin(
+                || op_stats.clone(),
+                || Some(Arc::clone(&self.inner.usage_meter)),
+            );
+            if let Some(batches) =
+                sql_page::read_page(&state, table, page, tables.columns.as_deref())
+            {
+                // A cancel that fired during the walk answers as it would
+                // have during the statement.
+                let result = cancel
+                    .check()
+                    .map(|()| batches)
+                    .map_err(|e| e.with_context("query_sql", None));
+                match &result {
+                    Ok(batches) => close_out.finish_batches(batches),
+                    Err(_) => close_out.finish_failed(),
+                }
+                self.forget_query_data();
+                return result;
+            }
         }
 
         // Search TVFs resolve their leading table-name argument through

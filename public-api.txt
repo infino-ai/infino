@@ -2525,10 +2525,8 @@ pub fn infino::Supertable::may_match(&self, &datafusion_expr::expr::Expr) -> cor
 pub fn infino::Supertable::optimize(&self, &infino::OptimizeOptions) -> core::result::Result<(), infino::OptimizeError>
 pub fn infino::Supertable::reindex(&self, &infino::ReindexOptions) -> core::result::Result<infino::ReindexReport, infino::ReindexError>
 pub fn infino::Supertable::reindex_plan(&self, &infino::ReindexOptions) -> core::result::Result<alloc::vec::Vec<infino::PlannedRepair>, infino::ReindexError>
-pub fn infino::Supertable::rows_where(&self, &datafusion_expr::expr::Expr, usize, core::option::Option<&[&str]>) -> core::result::Result<core::option::Option<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>>, infino::InfinoError>
 pub fn infino::Supertable::schema(&self) -> arrow_schema::schema::SchemaRef
 pub fn infino::Supertable::sorted_search(&self, &str, bool, usize, core::option::Option<&[&str]>) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, infino::InfinoError>
-pub fn infino::Supertable::sorted_search_where(&self, &str, &datafusion_expr::expr::Expr, bool, bool, usize, core::option::Option<&[&str]>) -> core::result::Result<core::option::Option<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>>, infino::InfinoError>
 pub fn infino::Supertable::stage(&self, &arrow_array::record_batch::RecordBatch) -> core::result::Result<infino::StagedAppend, infino::InfinoError>
 pub fn infino::Supertable::token_match(&self, &str, &str, infino::BoolMode, core::option::Option<&[&str]>) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, infino::InfinoError>
 pub fn infino::Supertable::tokenize(&self, &str, &str) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, infino::InfinoError>

@@ -1168,8 +1168,9 @@ impl SupertableReader {
     /// `None`, and the statement reads the page, when the walk cannot
     /// answer: a predicate holding a subquery or a `text_match`, one that
     /// does not coerce to the scan's types or cannot run outside a
-    /// statement, or kept files holding more than [`MAX_WALKED_ROWS`] rows
-    /// before the page is full.
+    /// statement, kept files holding more than [`MAX_WALKED_ROWS`] rows
+    /// together under a filter (declined before any row is read), or, with
+    /// no filter, more than that many before the page is full.
     pub(crate) fn rows_where_hits(
         &self,
         predicate: &Expr,
@@ -1206,6 +1207,14 @@ impl SupertableReader {
                 units.push((Arc::clone(entry), ()));
             }
             let every_file = units.len() == survivors.len();
+            // A filter can leave the leading files' page short, and the
+            // statement then reads it after the walk has read the filter's
+            // columns for nothing. Only a page the walk is sure to answer is
+            // walked: every kept file within the walk, or no filter, whose
+            // page the live rows alone fill.
+            if !every_file && !every_row {
+                return Ok(None);
+            }
             let hits: Vec<SuperfileHit> = dispatch::fanout_with(
                 self,
                 units,

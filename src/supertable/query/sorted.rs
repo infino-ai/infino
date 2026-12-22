@@ -937,37 +937,6 @@ impl SupertableReader {
         }
     }
 
-    /// The first `k` live rows `predicate` keeps in `column`'s order, ties by `_id` ascending and
-    /// rows without a value last, or first with `nulls_first`: what `SELECT … WHERE predicate
-    /// ORDER BY column NULLS LAST|FIRST, _id LIMIT k` answers, walked from the column's range index over the files the scan would keep, with no
-    /// statement planned. `None`, and the statement reads the page, when the walk cannot answer
-    /// ([`Self::sorted_hits_for_scan`]) or the predicate is one only a statement checks
-    /// ([`Self::walkable_predicate`]).
-    pub(crate) fn sorted_where_hits(
-        &self,
-        column: &str,
-        predicate: &Expr,
-        descending: bool,
-        nulls_first: bool,
-        k: usize,
-    ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
-        let _foreground = ForegroundQueryGuard::enter();
-        let Some(predicate) = self.walkable_predicate(predicate)? else {
-            return Ok(None);
-        };
-        let k = k.min(usize::try_from(self.rows_held()).unwrap_or(usize::MAX));
-        let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
-        self.block_on(async {
-            let files = self.files_kept(&filters).await?;
-            if files.is_empty() {
-                // No file can hold a row the predicate keeps: the page is empty.
-                return Ok(Some(Vec::new()));
-            }
-            self.sorted_hits_for_scan(column, &filters, descending, nulls_first, k, &files)
-                .await
-        })
-    }
-
     /// Sync [`Self::sorted_hits_async`] through the sync→async bridge.
     pub(crate) fn sorted_hits(
         &self,
@@ -1037,64 +1006,24 @@ impl Supertable {
         ])
     }
 
-    /// The first `k` live rows `predicate` keeps by `column`, a
-    /// range-indexed column, in [`Supertable::sorted_search`]'s order, rows
-    /// without a value first instead with `nulls_first`: what `SELECT … WHERE
-    /// predicate ORDER BY column NULLS LAST|FIRST, _id LIMIT k` answers, read
-    /// from the column's range index without planning a statement.
-    /// `projection` follows [`Supertable::bm25_search`]'s rules. `None` when
-    /// the walk cannot answer (no range index on `column`, a predicate it
-    /// cannot check, or rows without a value first where a file may hold one
-    /// and `predicate` does not bound `column`), and the statement reads the
-    /// page.
-    pub fn sorted_search_where(
-        &self,
-        column: &str,
-        predicate: &Expr,
-        descending: bool,
-        nulls_first: bool,
-        k: usize,
-        projection: Option<&[&str]>,
-    ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
-        debug!(column, descending, nulls_first, k, "sorted_search_where");
-        let close_out = self.close_out();
-        let reader = self.reader()?;
-        let context =
-            |e: QueryError| InfinoError::from(e).with_context("sorted_search_where", None);
-        reader.check_projection(projection).map_err(context)?;
-        let Some(hits) = reader
-            .sorted_where_hits(column, predicate, descending, nulls_first, k)
-            .map_err(context)?
-        else {
-            return Ok(None);
-        };
-        let batches = self.hit_rows(&reader, &hits, projection).map_err(context)?;
-        close_out.finish_batches(&batches);
-        Ok(Some(batches))
-    }
-
     /// The first `k` live rows `predicate` keeps, in the order `SELECT …
     /// WHERE predicate LIMIT k` reads them with no `ORDER BY`, without
-    /// planning a statement (see [`SupertableReader::rows_where_hits`]).
-    /// `projection` follows [`Supertable::bm25_search`]'s rules. `None` when
-    /// the walk cannot answer, and the statement reads the page.
-    pub fn rows_where(
+    /// planning a statement (see [`SupertableReader::rows_where_hits`]), as
+    /// `projection`'s columns. `reader` is pinned by the caller, which has
+    /// already applied the table's freshness check. `None` when the walk
+    /// cannot answer, and the statement reads the page.
+    pub(crate) fn rows_where(
         &self,
+        reader: &SupertableReader,
         predicate: &Expr,
         k: usize,
-        projection: Option<&[&str]>,
-    ) -> Result<Option<Vec<RecordBatch>>, InfinoError> {
+        projection: &[&str],
+    ) -> Result<Option<Vec<RecordBatch>>, QueryError> {
         debug!(k, "rows_where");
-        let close_out = self.close_out();
-        let reader = self.reader()?;
-        let context = |e: QueryError| InfinoError::from(e).with_context("rows_where", None);
-        reader.check_projection(projection).map_err(context)?;
-        let Some(hits) = reader.rows_where_hits(predicate, k).map_err(context)? else {
+        let Some(hits) = reader.rows_where_hits(predicate, k)? else {
             return Ok(None);
         };
-        let batches = self.hit_rows(&reader, &hits, projection).map_err(context)?;
-        close_out.finish_batches(&batches);
-        Ok(Some(batches))
+        self.hit_rows(reader, &hits, Some(projection)).map(Some)
     }
 }
 
@@ -1352,80 +1281,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sorted_search_where_answers_as_the_filtered_sql_page() {
-        // The public call, over the files the statistics keep, before and after optimize.
-        //  - A filter on another column than the sort, which prunes files, and one mixing both,
-        //    each page matching the SQL sort row for row, deleted rows left out.
-        //  - Rows without `key` first: a filter bounding `key` keeps them out, so the walk answers;
-        //    without one the files hold such rows, and the statement reads the page.
-        //  - A column with no range index leaves the page to the statement.
-        // This test pins the walk's page to the statement's over a pruned file list.
-        let dir = TempDir::new().expect("tempdir");
-        let st = table(&dir);
-        let filters: [(Expr, &str, bool); 3] = [
-            (col("seq").lt(lit(ROWS_PER_FILE)), "seq < 3000", false),
-            (
-                col("seq")
-                    .gt_eq(lit(ROWS_PER_FILE))
-                    .and(col("key").lt(lit(20_i64))),
-                "seq >= 3000 AND key < 20",
-                true,
-            ),
-            (lit(true), "true", false),
-        ];
-        for pass in ["appended", "optimized"] {
-            if pass == "optimized" {
-                st.optimize(&OptimizeOptions::default()).expect("optimize");
-            }
-            let reader = st.reader().expect("reader");
-            for (filter, sql, bounds_key) in &filters {
-                for &(descending, k) in ASKS {
-                    for nulls_first in [false, true] {
-                        let got = st
-                            .sorted_search_where(
-                                "key",
-                                filter,
-                                descending,
-                                nulls_first,
-                                k,
-                                Some(&["_id", "seq", "key"]),
-                            )
-                            .expect("sorted_search_where");
-                        let what = format!(
-                            "{pass}: {sql}, descending {descending}, nulls first {nulls_first}, k {k}"
-                        );
-                        let Some(got) = got else {
-                            assert!(nulls_first && !bounds_key, "{what}: the index answers");
-                            continue;
-                        };
-                        let direction = if descending { "DESC" } else { "ASC" };
-                        let nulls = if nulls_first { "FIRST" } else { "LAST" };
-                        let want = reader
-                            .query_sql(&format!(
-                                "SELECT _id, seq, key FROM supertable WHERE {sql} ORDER BY key {direction} NULLS {nulls}, _id ASC LIMIT {k}"
-                            ))
-                            .expect("sql");
-                        assert_eq!(ids(&got), ids(&want), "{what}");
-                        assert_eq!(ints(&got, "seq"), ints(&want, "seq"), "{what}");
-                        assert_eq!(ints(&got, "key"), ints(&want, "key"), "{what}");
-                    }
-                }
-            }
-            let unindexed = st
-                .sorted_search_where("seq", &lit(true), false, false, 10, None)
-                .expect("sorted_search_where");
-            assert!(unindexed.is_none(), "{pass}: no range index on seq");
-            // A filter no file's statistics keep is an empty page, rows without `key` first or not.
-            let past_every_row = col("seq").gt_eq(lit(FILES * ROWS_PER_FILE));
-            let empty = st
-                .sorted_search_where("key", &past_every_row, true, true, 10, Some(&["_id"]))
-                .expect("sorted_search_where")
-                .unwrap_or_else(|| panic!("{pass}: a filter keeping no file answers"));
-            assert!(ids(&empty).is_empty(), "{pass}: no row past every seq");
-        }
-    }
-
     /// The asks the walk answers for a filter keeping a third of any stretch of `key`'s order: all
     /// but the one past every row with a value.
     const DENSE_ASKS: &[(bool, usize)] = &[
@@ -1638,18 +1493,26 @@ mod tests {
             ))
             .expect("sql");
         assert!(!ints(&want, "seq").is_empty(), "t3 keeps rows");
+        let files = &reader.manifest().superfiles;
+        let filter = [col("tag").eq(lit("t3"))];
         for nulls_first in [false, true] {
-            let got = st
-                .sorted_search_where(
-                    "seq",
-                    &col("tag").eq(lit("t3")),
-                    true,
-                    nulls_first,
-                    PAST_THE_MATCHES,
-                    Some(&["_id", "seq"]),
-                )
-                .expect("sorted_search_where")
+            let walked = reader.sorted_hits_for_scan(
+                "seq",
+                &filter,
+                true,
+                nulls_first,
+                PAST_THE_MATCHES,
+                files,
+            );
+            let hits = reader
+                .block_on(walked)
+                .expect("sorted_hits_for_scan")
                 .unwrap_or_else(|| panic!("nulls first {nulls_first}: the walk answers"));
+            let got = vec![
+                reader
+                    .block_on(resolve_hits_named(&reader, &hits, Some(&["_id", "seq"])))
+                    .expect("resolve"),
+            ];
             assert_eq!(ids(&got), ids(&want), "nulls first {nulls_first}");
             assert_eq!(
                 ints(&got, "seq"),
@@ -2373,46 +2236,6 @@ mod tests {
                 assert_eq!(from_index, with_values, "{pass}: {descending} {k}");
             }
         }
-    }
-
-    /// Rows of a `key` the fixture's first superfile holds fewer of than this,
-    /// so a page of them needs the later superfiles, past the rows a walk reads.
-    const PAST_THE_FIRST_FILE: usize = 1000;
-
-    /// `rows_where` returns the rows `SELECT … WHERE … LIMIT k` returns with
-    /// no `ORDER BY`, in the same order and without the deleted ones, and
-    /// leaves to the statement a page it would have to walk past
-    /// [`MAX_WALKED_ROWS`] rows to fill.
-    #[test]
-    fn rows_where_answers_as_the_unordered_sql_page() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = table(&dir);
-        let reader = st.reader().expect("reader");
-        let pages: [(Expr, &str, usize); 3] = [
-            (col("key").eq(lit(7_i64)), "key = 7", 10),
-            (lit(true), "true", 5),
-            (col("seq").lt(lit(0_i64)), "seq < 0", 10),
-        ];
-        for (filter, sql, k) in pages {
-            let got = st
-                .rows_where(&filter, k, Some(&["_id", "seq"]))
-                .expect("rows_where")
-                .unwrap_or_else(|| panic!("{sql}: answered"));
-            let want = reader
-                .query_sql(&format!(
-                    "SELECT _id, seq FROM supertable WHERE {sql} LIMIT {k}"
-                ))
-                .expect("sql");
-            assert_eq!(ids(&got), ids(&want), "{sql}");
-            assert_eq!(ints(&got, "seq"), ints(&want, "seq"), "{sql}");
-        }
-        let past = st
-            .rows_where(&col("key").eq(lit(7_i64)), PAST_THE_FIRST_FILE, None)
-            .expect("rows_where");
-        assert!(
-            past.is_none(),
-            "a page past the walked rows is the statement's"
-        );
     }
 
     /// With no projection the rows are `_id` and a `score` of `0.0`, on the
