@@ -126,10 +126,11 @@ impl FtsField {
     ///
     /// `json_path` is for a column whose values are JSON documents. It
     /// indexes every node of each document under its path: that the path
-    /// exists, the value a string, number, boolean or null holds there, and
-    /// the words of a string. `json_contains(col, 'a', 'b')`,
+    /// exists, for a string the value it holds there, and the words of a
+    /// string. `json_contains(col, 'a', 'b')`,
     /// `json_get_str(col, 'a', 'b') = 'v'` (and `IN`),
-    /// `json_get_str(col, 'a', 'b') LIKE 'prefix%'` and
+    /// `json_get_str(col, 'a', 'b') LIKE 'prefix%'`,
+    /// `json_get_str(col, 'a', 'b') IS NOT NULL` and
     /// `text_match(json_get_str(col, 'a', 'b'), 'words')` then read only the
     /// rows the index names, and return the same rows they return without
     /// it. Every key is indexed alike, however many distinct keys the column

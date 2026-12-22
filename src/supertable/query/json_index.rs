@@ -24,7 +24,7 @@
 //! runs above the scan on the rows looked up, and a query returns exactly
 //! the rows it returns without the index.
 //!
-//! On a path of keys only, three shapes are answered exactly instead
+//! On a path of keys only, four shapes are answered exactly instead
 //! ([`exact_json`]): `json_contains`, a `json_get_str` equality or list of
 //! values no longer than a string's head less a character, a prefix
 //! `LIKE`, and `IS NOT NULL` (any string at the path). A presence term is written for every node, of any kind, and a
