@@ -4769,8 +4769,8 @@ fn range_region_location(
 }
 
 /// What a superfile's JSON path dictionary records of one path of a
-/// column: the rows holding it, and per JSON function the rows it reads a
-/// value on and the bounds of those values.
+/// column: the rows holding it, by the type of their value there, and the
+/// bounds of the values the JSON functions read there.
 #[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathSummary {
@@ -4781,13 +4781,16 @@ pub struct PathSummary {
     /// Rows whose text at the path has a word, and their words.
     pub text_rows: u64,
     pub text_words: u64,
-    /// Rows `json_get_int`, `json_get_float`, `json_get_bool` and
-    /// `json_get_str` read a value on.
-    pub ints: u64,
+    /// Rows whose value at the path is an integer that fits `i64`, any
+    /// other number, a boolean, a string, or an array. An object or a null
+    /// is not counted.
+    pub integers: u64,
     pub floats: u64,
     pub bools: u64,
-    pub strs: u64,
-    /// The least and greatest `json_get_int` value.
+    pub strings: u64,
+    pub arrays: u64,
+    /// The least and greatest `json_get_int` value (which reads a string
+    /// that spells an integer, too).
     pub int_bounds: Option<(i64, i64)>,
     /// The least and greatest `json_get_float` value.
     pub float_bounds: Option<(f64, f64)>,
@@ -4803,10 +4806,11 @@ impl PathSummary {
             rows: entry.rows_present,
             text_rows: entry.text.rows,
             text_words: entry.text.words,
-            ints: entry.int.nonnull,
-            floats: entry.float.nonnull,
-            bools: entry.bool.nonnull,
-            strs: entry.str.nonnull,
+            integers: entry.types.integers,
+            floats: entry.types.floats,
+            bools: entry.types.bools,
+            strings: entry.types.strings,
+            arrays: entry.types.arrays,
             int_bounds: entry.int.bounds.map(|b| (b.min, b.max)),
             float_bounds: entry.float.bounds.map(|b| (b.min, b.max)),
             str_bounds: entry

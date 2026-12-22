@@ -875,3 +875,40 @@ fn a_path_counts_the_rows_and_words_of_its_text() {
     assert_eq!(built.entry(".b.c").text, TextCounts { rows: 1, words: 2 });
     assert_eq!(built.entry(".n").text, TextCounts { rows: 1, words: 1 });
 }
+
+/// Each path counts its rows by the type of the value they hold there: an
+/// integer apart from any other number, a numeric string as a string, an
+/// object and a null not at all.
+#[test]
+fn a_path_counts_its_rows_by_the_type_of_their_value() {
+    let docs = vec![
+        Some(r#"{"v":1,"w":{"x":1}}"#.to_string()),
+        Some(r#"{"v":2.5,"w":3}"#.to_string()),
+        Some(r#"{"v":"7","w":null}"#.to_string()),
+        Some(r#"{"v":true,"w":[1]}"#.to_string()),
+        Some(r#"{"v":[1,2],"w":99999999999999999999}"#.to_string()),
+        Some(r#"{"v":null}"#.to_string()),
+        Some(r#"{"v":{"k":1}}"#.to_string()),
+    ];
+    let built = check(&docs, &[docs.len()], 16, true);
+    assert_eq!(
+        built.entry(".v").types,
+        ValueTypes {
+            integers: 1,
+            floats: 1,
+            bools: 1,
+            strings: 1,
+            arrays: 1,
+        }
+    );
+    assert_eq!(
+        built.entry(".w").types,
+        ValueTypes {
+            integers: 1,
+            floats: 1,
+            bools: 0,
+            strings: 0,
+            arrays: 1,
+        }
+    );
+}

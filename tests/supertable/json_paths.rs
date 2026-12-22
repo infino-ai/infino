@@ -1113,8 +1113,8 @@ fn a_superfile_lists_what_its_path_dictionary_records_of_each_path() {
             assert!(path.text_rows <= path.rows, "{path:?}");
             let sum = summed.entry(path.path.clone()).or_default();
             sum.0 += path.rows;
-            sum.1 += path.ints;
-            sum.2 += path.strs;
+            sum.1 += path.integers;
+            sum.2 += path.strings;
             sum.3 = match (sum.3, path.int_bounds) {
                 (Some((lo, hi)), Some((l, h))) => Some((lo.min(l), hi.max(h))),
                 (a, b) => a.or(b),

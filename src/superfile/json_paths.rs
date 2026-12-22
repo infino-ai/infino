@@ -78,8 +78,10 @@
 //! varint rows_present | u8 type (0: not typed, else a [`Kind`]) |
 //! [varint leaf] |` then the four functions' statistics, int, float, bool,
 //! str, each `u8 answer | varint nonnull |` and, when `nonnull > 0`, the
-//! bounds below; and last `varint text_rows | varint text_words`, the path's
-//! words as a field ([`TextCounts`]):
+//! bounds below; then `varint text_rows | varint text_words`, the path's
+//! words as a field ([`TextCounts`]); and last `varint integers | varint
+//! floats | varint bools | varint strings | varint arrays`, the rows holding
+//! the path by the type of their value there ([`ValueTypes`]):
 //!
 //! | function | bounds |
 //! | --- | --- |
@@ -124,7 +126,10 @@ use crate::{
             json_path::{FlattenVisitor, JsonNode, PathStep, decode_path, encode_path, flatten},
             tokenize::StandardTokenizer,
         },
-        json_values::{Step, Values, field_texts, find, node_values, read_values},
+        json_values::{
+            Step, ValueType, Values, field_texts, find, node_type, node_values, read_type,
+            read_values,
+        },
     },
     utils::varint::{push_u64_varint, read_u64_varint},
 };
@@ -361,6 +366,8 @@ pub(crate) struct PathEntry {
     pub(crate) rows_present: u64,
     /// The path's words as a field.
     pub(crate) text: TextCounts,
+    /// The rows holding the path, by the type of their value there.
+    pub(crate) types: ValueTypes,
     /// The path's type and its column's index in the typed Parquet file;
     /// `None` for a path that is not typed.
     pub(crate) typed: Option<(Kind, u32)>,
@@ -446,6 +453,7 @@ struct PathStats {
     /// `Float64`, bit for bit (both null counts as equal).
     float_not_int: u64,
     text: TextCounts,
+    types: ValueTypes,
 }
 
 /// A path's words as a field: the texts a ranked search on the field scores
@@ -457,6 +465,34 @@ pub(crate) struct TextCounts {
     pub(crate) rows: u64,
     /// Those rows' words, summed.
     pub(crate) words: u64,
+}
+
+/// The rows holding a path, by the type of the value they hold there: the
+/// types a loader that gives each field a column of its own types the field
+/// by. An object or a null is not counted: an object's members are paths of
+/// their own, and a null holds no value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ValueTypes {
+    /// An integer that fits `i64`.
+    pub(crate) integers: u64,
+    /// Any other number.
+    pub(crate) floats: u64,
+    pub(crate) bools: u64,
+    pub(crate) strings: u64,
+    pub(crate) arrays: u64,
+}
+
+impl ValueTypes {
+    fn add(&mut self, value: Option<ValueType>) {
+        match value {
+            Some(ValueType::Integer) => self.integers += 1,
+            Some(ValueType::Float) => self.floats += 1,
+            Some(ValueType::Bool) => self.bools += 1,
+            Some(ValueType::String) => self.strings += 1,
+            Some(ValueType::Array) => self.arrays += 1,
+            Some(ValueType::Object | ValueType::Null) | None => {}
+        }
+    }
 }
 
 /// How many words `text` holds, by the tokenizer the path index takes a
@@ -591,6 +627,7 @@ impl PathStats {
             path,
             rows_present: self.rows_present,
             text: self.text,
+            types: self.types,
             typed,
             int: Stats {
                 answer: int_answer,
@@ -660,12 +697,20 @@ fn find_values(text: &str, path: &str) -> Values<String> {
     find(text, &steps, read_values).unwrap_or_default()
 }
 
+/// The type of a path's value in `text`, as [`find_values`] finds it.
+fn find_type(text: &str, path: &str) -> Option<ValueType> {
+    let keys = key_steps(path)?;
+    let steps: Vec<Step<'_>> = keys.iter().map(|key| Step::Key(key)).collect();
+    find(text, &steps, read_type)
+}
+
 /// One node the walk reported at a key path, its path and string value
 /// held in the row's buffers.
 #[derive(Debug, Clone)]
 struct Node {
     path: Range<usize>,
     values: Values<Range<usize>>,
+    value_type: ValueType,
 }
 
 /// One document's key-path nodes, as the walk reports them.
@@ -728,6 +773,7 @@ impl FlattenVisitor for Row {
         let start = self.paths.len();
         self.paths.push_str(path);
         let values = node_values(&node);
+        let value_type = node_type(&node);
         let str = values.str.map(|value| {
             let at = self.strings.len();
             self.strings.push_str(value);
@@ -741,6 +787,7 @@ impl FlattenVisitor for Row {
                 bool: values.bool,
                 str,
             },
+            value_type,
         });
     }
 
@@ -890,6 +937,7 @@ impl ColumnPass {
                 let stats = self.stats(row.path(node));
                 stats.rows_present += 1;
                 stats.add(&values);
+                stats.types.add(Some(node.value_type));
             }
         } else {
             self.irregular_rows += 1;
@@ -899,6 +947,7 @@ impl ColumnPass {
                 let stats = self.stats(path);
                 stats.rows_present += 1;
                 stats.add(&values);
+                stats.types.add(find_type(text, path));
             }
         }
         self.add_words(text, row);
@@ -1234,6 +1283,7 @@ where
                     let mut exact = leaf_stats[leaf].clone();
                     exact.rows_present = stats.rows_present;
                     exact.text = stats.text;
+                    exact.types = stats.types;
                     exact.entry(
                         column.field_id,
                         path.into(),
@@ -1343,6 +1393,15 @@ fn push_entry(out: &mut Vec<u8>, previous: &[u8], entry: &PathEntry) {
     }
     push_u64_varint(out, entry.text.rows);
     push_u64_varint(out, entry.text.words);
+    for count in [
+        entry.types.integers,
+        entry.types.floats,
+        entry.types.bools,
+        entry.types.strings,
+        entry.types.arrays,
+    ] {
+        push_u64_varint(out, count);
+    }
 }
 
 /// The directory and the blocks for `entries`, sorted by key.
@@ -1693,11 +1752,19 @@ fn decode_block(bytes: &[u8], n: u32) -> Result<Vec<PathEntry>, Malformed> {
             rows: varint(&mut at)?,
             words: varint(&mut at)?,
         };
+        let types = ValueTypes {
+            integers: varint(&mut at)?,
+            floats: varint(&mut at)?,
+            bools: varint(&mut at)?,
+            strings: varint(&mut at)?,
+            arrays: varint(&mut at)?,
+        };
         out.push(PathEntry {
             field_id,
             path,
             rows_present,
             text,
+            types,
             typed,
             int: Stats {
                 answer: int_answer,

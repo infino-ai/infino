@@ -145,6 +145,54 @@ pub(crate) fn node_values<'a>(node: &JsonNode<'a>) -> Values<&'a str> {
     }
 }
 
+/// A JSON value's type, an integer that fits `i64` told apart from any
+/// other number: the types a loader that gives each field a column of its
+/// own types the field by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValueType {
+    Integer,
+    Float,
+    Bool,
+    String,
+    Array,
+    Object,
+    Null,
+}
+
+/// The type of a number written as `raw`.
+fn number_type(raw: &[u8]) -> ValueType {
+    if number_values::<&str>(raw).int.is_some() {
+        ValueType::Integer
+    } else {
+        ValueType::Float
+    }
+}
+
+/// The type of a node the walk reports.
+pub(crate) fn node_type(node: &JsonNode<'_>) -> ValueType {
+    match *node {
+        JsonNode::Object => ValueType::Object,
+        JsonNode::Array => ValueType::Array,
+        JsonNode::String { .. } => ValueType::String,
+        JsonNode::Number(raw) => number_type(raw),
+        JsonNode::Bool(_) => ValueType::Bool,
+        JsonNode::Null => ValueType::Null,
+    }
+}
+
+/// The type of the value at the JSON parser's position.
+pub(crate) fn read_type(jiter: &mut Jiter<'_>, peek: Peek) -> Option<ValueType> {
+    Some(match peek {
+        Peek::String => ValueType::String,
+        Peek::True | Peek::False => ValueType::Bool,
+        Peek::Null => ValueType::Null,
+        Peek::Array => ValueType::Array,
+        Peek::Object => ValueType::Object,
+        Peek::Infinity | Peek::NaN => ValueType::Float,
+        _ => number_type(jiter.known_number_bytes(peek).ok()?),
+    })
+}
+
 /// What the four functions read from the value at the JSON parser's
 /// position.
 pub(crate) fn read_values(jiter: &mut Jiter<'_>, peek: Peek) -> Option<Values<String>> {
