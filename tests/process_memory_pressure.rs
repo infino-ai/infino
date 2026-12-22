@@ -287,7 +287,8 @@ fn a_statement_whose_result_fills_memory_is_the_one_refused() {
 }
 
 /// Runs `heavy`, which passes the limit, beside light statements, and checks none of those is
-/// refused.
+/// refused, and that sparing them lets the process get no further past the limit than a statement
+/// alone does ([`OVERSHOOT_BOUND`]).
 fn refuses_only(heavy: &str) {
     refuses_only_over(heavy, IndexSpec::new().fts("body"));
 }
@@ -300,7 +301,9 @@ fn refuses_only_over(heavy: &str, index: IndexSpec) {
     load_indexed(&db, "docs", index);
     set_process_memory_limit(None);
     db.query_sql(LIGHT_QUERY).expect("no limit");
-    set_process_memory_limit(Some(resting_bytes() + SHARED_HEADROOM));
+    let limit = resting_bytes() + SHARED_HEADROOM;
+    set_process_memory_limit(Some(limit));
+    fs::write("/proc/self/clear_refs", RESET_PEAK).expect("reset the peak");
 
     let done = Arc::new(AtomicBool::new(false));
     let refused = Arc::new(AtomicUsize::new(0));
@@ -326,6 +329,8 @@ fn refuses_only_over(heavy: &str, index: IndexSpec) {
         let err = db.query_sql(heavy).expect_err("passes the limit");
         assert!(is_process_limit_refusal(&err), "got {err:?}");
     }
+    thread::sleep(DRAINED_AFTER);
+    let past = peak_anon_bytes().saturating_sub(limit);
     done.store(true, Ordering::Relaxed);
     for client in clients {
         client.join().expect("client");
@@ -336,6 +341,7 @@ fn refuses_only_over(heavy: &str, index: IndexSpec) {
     );
     assert!(served > 0, "{refused} refused");
     assert_eq!(refused, 0, "{served} served");
+    assert!(past <= OVERSHOOT_BOUND, "{} MiB past", past / MIB);
 }
 
 /// Less than the tables keep together.

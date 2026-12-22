@@ -12,7 +12,7 @@
 //!
 //! Scans, search and batches reserve nothing, so the statement holding the most is often not the
 //! one filling the process. Over the limit, the statements are told apart by what each grew since
-//! the previous reading ([`StatementMemory::is_outweighed`]).
+//! the previous reading ([`StatementMemory::weigh`]).
 
 use std::{
     fmt,
@@ -39,12 +39,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     resident::{
-        STOPPED_LATELY, recent_anon_rss_bytes, statement_stopped, stopped_lately,
+        STOPPED_LATELY, hand_back_done_since, process_limit, spared_ceiling, statement_stopped,
         stopped_memory_let_go,
     },
     stop::Stopped,
 };
-use crate::runtime_metrics::ingest::visible_array_bytes;
+use crate::runtime_metrics::{ingest::visible_array_bytes, rss::status_anon_rss_bytes};
 
 /// Readings over the limit closer together than this weigh the growth the earlier one measured,
 /// so the statements that see the same reading weigh the same growth.
@@ -66,29 +66,79 @@ static STATEMENTS: Mutex<Statements> = Mutex::new(Statements {
     measured: false,
 });
 
-/// The most a statement stopped within [`STOPPED_LATELY`] held when it let go, when, and the
-/// process's memory then: it has left [`STATEMENTS`], but its memory may not be back yet.
-static STOPPED_HELD: Mutex<Option<StoppedHeld>> = Mutex::new(None);
+/// The most a stopped statement that is gone held, while its memory is still coming back: it has
+/// left [`STATEMENTS`], and its memory is back once a hand-back after it has run.
+static GONE_HELD: Mutex<Option<Gone>> = Mutex::new(None);
 
+/// A stopped statement that is gone, with what it held and the process's memory when it went.
 #[derive(Clone, Copy)]
-struct StoppedHeld {
+struct Gone {
     at: Instant,
     held: usize,
-    anon: Option<u64>,
+    anon_at_stop: u64,
 }
 
-/// What a statement stopped within [`STOPPED_LATELY`] held, the most of any, while the process
-/// has not grown since: memory on its way back only shrinks it, so growth means something else
-/// fills what it gave back.
-fn stopped_lately_held() -> usize {
-    let stopped = *STOPPED_HELD.lock().unwrap_or_else(PoisonError::into_inner);
-    stopped
-        .filter(|stopped| stopped.at.elapsed() < STOPPED_LATELY)
-        .filter(|stopped| match (stopped.anon, recent_anon_rss_bytes()) {
-            (Some(then), Some(now)) => now <= then,
-            _ => true,
-        })
-        .map_or(0, |stopped| stopped.held)
+/// What the stopped statement gone lately held, if its memory is still coming back
+/// ([`Gone::still_coming`]).
+fn gone_held(anon: u64, room: Room) -> Option<usize> {
+    let gone = (*GONE_HELD.lock().unwrap_or_else(PoisonError::into_inner))?;
+    gone.still_coming(anon, room, hand_back_done_since)
+        .then_some(gone.held)
+}
+
+impl Gone {
+    /// Whether its memory is still coming back to a process at `anon`: not [`Self::expired`], and
+    /// the process has not grown past it ([`Room::on_its_way_back`]).
+    fn still_coming(
+        &self,
+        anon: u64,
+        room: Room,
+        hand_back_done_since: impl Fn(Instant) -> bool,
+    ) -> bool {
+        !self.expired(hand_back_done_since) && room.on_its_way_back(self.anon_at_stop, anon)
+    }
+
+    /// Whether its memory is back, or no longer looked for: it went [`STOPPED_LATELY`] ago, or a
+    /// hand-back that started after it has finished.
+    fn expired(&self, hand_back_done_since: impl Fn(Instant) -> bool) -> bool {
+        self.at.elapsed() >= STOPPED_LATELY || hand_back_done_since(self.at)
+    }
+}
+
+/// How far a process over its limit may grow while a stopped statement's memory comes back.
+#[derive(Clone, Copy, Debug)]
+struct Room {
+    /// The most the process may reach while a stop counts ([`spared_ceiling`]).
+    ceiling: u64,
+    /// How far past the stop it may grow: the tolerance, since a stopped statement's work still
+    /// allocates until it next waits.
+    slack: u64,
+}
+
+impl Room {
+    fn new(limit: u64, tolerance: u64) -> Self {
+        Self {
+            ceiling: spared_ceiling(limit),
+            slack: tolerance,
+        }
+    }
+
+    /// Whether what a statement stopped with the process at `anon_at_stop` held still counts as on
+    /// its way back to a process at `anon`: that memory only shrinks the process, so growth past
+    /// the stop means something else is filling it. Never for an unknown reading (0).
+    fn on_its_way_back(self, anon_at_stop: u64, anon: u64) -> bool {
+        anon_at_stop > 0 && anon <= anon_at_stop.saturating_add(self.slack) && anon <= self.ceiling
+    }
+
+    /// What `other` holds that is on its way back to a process at `anon`: all of it for a stopped
+    /// statement within [`Self::on_its_way_back`], none otherwise.
+    fn coming_back(self, other: &Growth, anon: u64) -> usize {
+        if other.stopped && self.on_its_way_back(other.anon_at_stop, anon) {
+            other.held
+        } else {
+            0
+        }
+    }
 }
 
 struct Statements {
@@ -151,6 +201,8 @@ pub(crate) struct StatementMemory {
     /// What it held when it was stopped. It is weighed at that until it is gone, as its memory is
     /// on its way back.
     held_at_stop: AtomicUsize,
+    /// The process's memory when it was stopped, read only under a process limit; 0 if unread.
+    anon_at_stop: AtomicU64,
     finished: AtomicBool,
     /// The statement's stop (see `memory::stop`): its work is refused more memory once it is
     /// cancelled.
@@ -191,6 +243,10 @@ impl StatementMemory {
         }
         self.held_at_stop
             .store(self.reserved.load(Ordering::Relaxed), Ordering::Relaxed);
+        if process_limit().is_some() {
+            let anon = status_anon_rss_bytes().unwrap_or(0);
+            self.anon_at_stop.store(anon, Ordering::Relaxed);
+        }
         statement_stopped();
     }
 
@@ -211,9 +267,11 @@ impl StatementMemory {
         Ok(())
     }
 
-    /// Whether another statement is the one to stop, the process being over its limit by `excess`
-    /// bytes, of the `tolerance` it may be over by. Weighed by what each grew since the previous
-    /// reading over the limit, not by what it holds:
+    /// How this statement weighs against the others, the process being at `anon` bytes, past
+    /// `limit` by up to `tolerance` ([`spared`] says how the rules combine).
+    ///
+    /// It is outweighed when another is the one to stop, weighed by what each grew since the
+    /// previous reading over the limit, not by what it holds:
     ///  - one that grew less than another is spared. Growth is what its reservations grew by
     ///    plus what it read: scans, search and batches reserve nothing, so what a statement reads
     ///    stands in for what they hold. A guess, as a statement can read much and keep little;
@@ -222,9 +280,15 @@ impl StatementMemory {
     ///    statement that just started can grow more than a large one that got no CPU.
     ///
     /// In the first window of a stretch over the limit nothing is measured yet, so each statement
-    /// with another beside it is spared for that window. The caller refuses it anyway past its
-    /// tolerance, unless refusing it could not help ([`Self::refusing_cannot_help`]).
-    pub(crate) fn is_outweighed(&self, excess: u64, tolerance: u64) -> bool {
+    /// with another beside it is outweighed for that window.
+    ///
+    /// Refusing it cannot help when it holds and grew lately less than the excess, and other
+    /// statements account for it ([`Help`]). For example, a sort stopped at 1.4 GB still holds it
+    /// while its work unwinds: a light statement beside it runs on until the process grows past
+    /// its reading at the stop by the tolerance ([`Room`]); what grows then is not the sort.
+    pub(crate) fn weigh(&self, anon: u64, limit: u64, tolerance: u64) -> Weight {
+        let excess = anon.saturating_sub(limit);
+        let room = Room::new(limit, tolerance);
         let mut statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
         statements.measure(Instant::now());
         let others: Vec<Growth> = statements
@@ -232,10 +296,17 @@ impl StatementMemory {
             .filter(|other| !ptr::eq(Arc::as_ptr(other), self))
             .map(|other| other.growth())
             .collect();
-        if others.is_empty() {
-            return false;
+        let mine = self.growth();
+        let outweighed = !others.is_empty()
+            && (!statements.measured || outweighs(&others, mine, excess, tolerance));
+        drop(statements);
+        // Read after the list: a statement that went meanwhile is in one of the two.
+        let gone = gone_held(anon, room).unwrap_or(0);
+        let help = Help::of(mine, &others, gone, anon, excess, room);
+        Weight {
+            outweighed,
+            spared: spared(outweighed, help, excess >= tolerance),
         }
-        !statements.measured || outweighs(&others, self.growth(), excess, tolerance)
     }
 
     fn held(&self) -> usize {
@@ -263,31 +334,13 @@ impl StatementMemory {
         self.read_lately.store(read_lately, Ordering::Relaxed);
     }
 
-    /// Whether refusing this statement cannot bring the process back under its limit, over by
-    /// `excess`: it holds and grew lately less than that, and another statement holds at least
-    /// that much. One stopped lately counts while its memory is on its way back: if
-    /// `any_stop_counts`, whatever it held, otherwise only if it held at least the excess too.
-    pub(crate) fn refusing_cannot_help(&self, excess: u64, any_stop_counts: bool) -> bool {
-        let awaited = if any_stop_counts && stopped_lately() {
-            u64::MAX
-        } else {
-            stopped_lately_held() as u64
-        };
-        let statements = STATEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let others: Vec<usize> = statements
-            .live()
-            .filter(|other| !ptr::eq(Arc::as_ptr(other), self))
-            .map(|other| other.held())
-            .collect();
-        cannot_help(self.growth(), &others, awaited, excess)
-    }
-
     fn growth(&self) -> Growth {
         Growth {
             reserved: self.reserved_lately.load(Ordering::Relaxed),
             read: self.read_lately.load(Ordering::Relaxed),
             held: self.held(),
             stopped: self.stop.is_cancelled(),
+            anon_at_stop: self.anon_at_stop.load(Ordering::Relaxed),
         }
     }
 }
@@ -323,16 +376,23 @@ fn stopped_hold(statements: impl Iterator<Item = Arc<StatementMemory>>) -> u64 {
 impl Drop for StatementMemory {
     fn drop(&mut self) {
         if !*self.finished.get_mut() {
-            let held = self.held();
-            let mut stopped = STOPPED_HELD.lock().unwrap_or_else(PoisonError::into_inner);
-            if stopped.is_none_or(|last| last.at.elapsed() >= STOPPED_LATELY || last.held <= held) {
-                *stopped = Some(StoppedHeld {
-                    at: Instant::now(),
-                    held,
-                    anon: recent_anon_rss_bytes(),
-                });
+            // What its work allocated between the stop and its end is coming back too.
+            if *self.anon_at_stop.get_mut() > 0
+                && let Some(anon) = status_anon_rss_bytes()
+            {
+                let held = self.held();
+                let mut gone = GONE_HELD.lock().unwrap_or_else(PoisonError::into_inner);
+                if gone
+                    .as_ref()
+                    .is_none_or(|last| last.held <= held || last.expired(hand_back_done_since))
+                {
+                    *gone = Some(Gone {
+                        at: Instant::now(),
+                        held,
+                        anon_at_stop: anon,
+                    });
+                }
             }
-            drop(stopped);
             stopped_memory_let_go();
         }
     }
@@ -344,8 +404,20 @@ struct Growth {
     reserved: u64,
     read: u64,
     held: usize,
-    /// It was stopped, and what it holds is on its way back.
+    /// It was stopped: what it holds counts as on its way back while [`Room`] allows.
     stopped: bool,
+    /// The process's memory at its stop; 0 if unread.
+    anon_at_stop: u64,
+}
+
+/// How a statement weighs against the others while the process is over its limit
+/// ([`StatementMemory::weigh`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Weight {
+    /// Another statement is the one to stop.
+    pub(crate) outweighed: bool,
+    /// It is left running.
+    pub(crate) spared: bool,
 }
 
 impl Growth {
@@ -354,16 +426,59 @@ impl Growth {
     }
 }
 
-/// Whether refusing `mine` cannot bring the process back under, over its limit by `excess`, with
-/// `others_held` the bytes each other statement holds and `awaited` what one stopped lately is
-/// giving back ([`StatementMemory::refusing_cannot_help`]).
-fn cannot_help(mine: Growth, others_held: &[usize], awaited: u64, excess: u64) -> bool {
-    (mine.held as u64).saturating_add(mine.grew()) < excess
-        && (awaited >= excess || others_held.iter().any(|&held| held as u64 >= excess))
+/// Why refusing a statement cannot bring the process back under its limit: it holds and grew
+/// lately less than the excess, and others account for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Help {
+    /// A running statement holds the excess: it is the one to stop.
+    running: bool,
+    /// Statements stopped, still running or gone, hold the excess together, and their memory is
+    /// still on its way back ([`Room`]).
+    stopped: bool,
+}
+
+impl Help {
+    /// For `mine` beside `others`, with `gone` what a statement gone lately holds that is still
+    /// coming back, the process at `anon` and over its limit by `excess`.
+    fn of(
+        mine: Growth,
+        others: &[Growth],
+        gone: usize,
+        anon: u64,
+        excess: u64,
+        room: Room,
+    ) -> Self {
+        if (mine.held as u64).saturating_add(mine.grew()) >= excess {
+            return Self::default();
+        }
+        let coming_back: u64 = others
+            .iter()
+            .map(|other| room.coming_back(other, anon) as u64)
+            .sum::<u64>()
+            .saturating_add(gone as u64);
+        Self {
+            running: others
+                .iter()
+                .any(|other| !other.stopped && other.held as u64 >= excess),
+            stopped: coming_back >= excess,
+        }
+    }
+}
+
+/// Whether a statement is left running over the limit. Under the tolerance it is spared when
+/// `outweighed` or when its refusal cannot help (`help`). Past it, it is spared while stopped
+/// statements' memory is on its way back, which [`Room`] bounds, or while it is outweighed and a
+/// running statement holds the excess.
+fn spared(outweighed: bool, help: Help, past_tolerance: bool) -> bool {
+    if past_tolerance {
+        help.stopped || (outweighed && help.running)
+    } else {
+        outweighed || help.running || help.stopped
+    }
 }
 
 /// Whether one of `others` is the statement to stop rather than `mine`, over the limit by `excess`
-/// ([`StatementMemory::is_outweighed`]).
+/// ([`StatementMemory::weigh`]).
 fn outweighs(others: &[Growth], mine: Growth, excess: u64, tolerance: u64) -> bool {
     let holds_the_excess = |statement: &Growth| statement.held as u64 >= excess;
     let running = others.iter().filter(|other| !other.stopped);
@@ -547,6 +662,7 @@ mod tests {
         read: 0,
         held: HELD,
         stopped: false,
+        anon_at_stop: 0,
     };
     /// A wide scan filling the process: it reserves nothing, and reads on.
     const GROWING_SCAN: Growth = Growth {
@@ -554,6 +670,7 @@ mod tests {
         read: 10 * HELD as u64,
         held: 0,
         stopped: false,
+        anon_at_stop: 0,
     };
 
     /// Judged from every statement's side, so a rule that spares them all fails too.
@@ -568,9 +685,11 @@ mod tests {
             read: MIB / 8,
             held: (MIB / 10) as usize,
             stopped: false,
+            anon_at_stop: 0,
         };
         let stopped = Growth {
             stopped: true,
+            anon_at_stop: 0,
             ..large(1400)
         };
         let scan = Growth {
@@ -626,6 +745,7 @@ mod tests {
             read: EXCESS,
             held: EXCESS as usize,
             stopped: false,
+            anon_at_stop: 0,
         };
         assert!(
             outweighs(&[GROWING_SCAN], dashboard, EXCESS, TOLERANCE),
@@ -637,50 +757,166 @@ mod tests {
         );
     }
 
+    /// The room at the test's limit and tolerance.
+    const ROOM: Room = Room {
+        ceiling: 100 * EXCESS,
+        slack: TOLERANCE,
+    };
+
+    /// A statement stopped with the process at `anon_at_stop`, still holding `held`.
+    fn unwinding(held: usize, anon_at_stop: u64) -> Growth {
+        Growth {
+            held,
+            stopped: true,
+            anon_at_stop,
+            ..Growth::default()
+        }
+    }
+
     #[test]
     fn only_a_statement_whose_refusal_cannot_help_is_spared() {
+        let anon = 10 * EXCESS;
+        let help = |mine, others: &[Growth], gone| Help::of(mine, others, gone, anon, EXCESS, ROOM);
         let light = Growth {
-            reserved: 0,
-            read: 0,
             held: 1,
-            stopped: false,
+            ..Growth::default()
         };
         let big = 2 * EXCESS as usize;
-        assert!(
-            cannot_help(light, &[big], 0, EXCESS),
-            "a light statement beside one holding the excess"
-        );
-        assert!(
-            !cannot_help(light, &[1], 0, EXCESS),
-            "no other statement holds the excess"
-        );
-        assert!(
-            cannot_help(light, &[1], big as u64, EXCESS),
-            "the one that held it was stopped and is giving its memory back"
-        );
-        assert!(
-            !cannot_help(light, &[1], 1, EXCESS),
-            "the one stopped lately held too little to account for the excess"
-        );
-        let reading = Growth {
-            reserved: 0,
-            read: EXCESS,
-            held: 1,
-            stopped: false,
+        let running = Growth {
+            held: big,
+            ..Growth::default()
         };
         assert!(
-            !cannot_help(reading, &[big], big as u64, EXCESS),
+            help(light, &[running], 0).running,
+            "beside one holding the excess"
+        );
+        assert_eq!(
+            help(light, &[light], 0),
+            Help::default(),
+            "no one holds the excess"
+        );
+        assert!(help(light, &[], big).stopped, "one gone is giving it back");
+        let half = EXCESS as usize / 2;
+        assert!(
+            help(light, &[unwinding(half, anon)], half).stopped,
+            "stops give back the excess together"
+        );
+        let reading = Growth {
+            read: EXCESS,
+            held: 1,
+            ..Growth::default()
+        };
+        assert_eq!(
+            help(reading, &[running], big),
+            Help::default(),
             "a statement that grew by the excess, though it holds little"
         );
         let sorting = Growth {
             reserved: EXCESS / 2,
-            read: 0,
             held: big,
-            stopped: false,
+            ..Growth::default()
         };
-        assert!(
-            !cannot_help(sorting, &[big, big], big as u64, EXCESS),
+        assert_eq!(
+            help(sorting, &[running, running], 0),
+            Help::default(),
             "sorts holding the excess each are refused, not spared by one another"
+        );
+    }
+
+    #[test]
+    fn under_the_tolerance_any_rule_spares_and_past_it_a_stop_coming_back_does() {
+        let (none, running, stopped) = (
+            Help::default(),
+            Help {
+                running: true,
+                stopped: false,
+            },
+            Help {
+                running: false,
+                stopped: true,
+            },
+        );
+        // (outweighed, help, past the tolerance, spared)
+        let table = [
+            (false, none, false, false),
+            (true, none, false, true),
+            (false, running, false, true),
+            (false, stopped, false, true),
+            (false, none, true, false),
+            (true, none, true, false),
+            (false, running, true, false),
+            (true, running, true, true),
+            (false, stopped, true, true),
+        ];
+        for (outweighed, help, past, want) in table {
+            assert_eq!(
+                spared(outweighed, help, past),
+                want,
+                "outweighed {outweighed}, {help:?}, past {past}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_counts_as_on_its_way_back_until_the_process_grows_past_it() {
+        let at_stop = 10 * EXCESS;
+        assert!(ROOM.on_its_way_back(at_stop, at_stop));
+        assert!(ROOM.on_its_way_back(at_stop, at_stop - EXCESS), "it shrank");
+        assert!(
+            ROOM.on_its_way_back(at_stop, at_stop + ROOM.slack),
+            "within the slack"
+        );
+        assert!(
+            !ROOM.on_its_way_back(at_stop, at_stop + ROOM.slack + 1),
+            "something grew"
+        );
+        assert!(!ROOM.on_its_way_back(0, 0), "no reading at the stop");
+        assert!(
+            !ROOM.on_its_way_back(ROOM.ceiling, ROOM.ceiling + 1),
+            "past the ceiling the cgroup's limit leaves"
+        );
+    }
+
+    #[test]
+    fn a_stopped_statement_still_running_spares_others_only_until_the_process_grows_past_it() {
+        let light = Growth {
+            held: 1,
+            ..Growth::default()
+        };
+        let at_stop = 10 * EXCESS;
+        let others = [unwinding(2 * EXCESS as usize, at_stop)];
+        let help = |anon| Help::of(light, &others, 0, anon, EXCESS, ROOM);
+        assert!(help(at_stop).stopped, "its memory is on its way back");
+        assert_eq!(
+            help(at_stop + 2 * TOLERANCE),
+            Help::default(),
+            "the process grew past the tolerance beside it"
+        );
+    }
+
+    #[test]
+    fn a_gone_statement_counts_until_a_hand_back_after_it_has_run() {
+        let anon = 10 * EXCESS;
+        let gone = |at| Gone {
+            at,
+            held: HELD,
+            anon_at_stop: anon,
+        };
+        let (none_since, one_since) = (|_| false, |_| true);
+        assert!(gone(Instant::now()).still_coming(anon, ROOM, none_since));
+        assert!(
+            !gone(Instant::now()).still_coming(anon, ROOM, one_since),
+            "a hand-back ran after it"
+        );
+        if let Some(long_ago) = Instant::now().checked_sub(STOPPED_LATELY) {
+            assert!(
+                !gone(long_ago).still_coming(anon, ROOM, none_since),
+                "gone too long ago"
+            );
+        }
+        assert!(
+            !gone(Instant::now()).still_coming(anon + ROOM.slack + 1, ROOM, none_since),
+            "the process grew since"
         );
     }
 
@@ -691,6 +927,7 @@ mod tests {
             read: HELD as u64,
             held: HELD,
             stopped: false,
+            anon_at_stop: 0,
         };
         assert!(
             outweighs(&[sorting], GROWING_SCAN, EXCESS, TOLERANCE),

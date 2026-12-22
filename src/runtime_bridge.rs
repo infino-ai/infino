@@ -507,16 +507,19 @@ pub(crate) fn held_pool() -> (ThreadPool, mpsc::Sender<()>) {
 /// tasks, one per worker, and another while the last one reached a worker that had not collected,
 /// up to [`COLLECT_WAKE_ROUNDS`]. A worker busy in a long poll is left to collect when it next
 /// parks. Returns at once; an ask while one is under way is covered by it. A no-op where the
-/// allocator does not keep freed memory per thread.
+/// allocator does not keep freed memory per thread. `then` runs once this ask's rounds end, or at
+/// once where there is nothing to collect; never for an ask covered by one under way.
 ///
 /// The count of workers that collected is reset before the ask is raised, so a worker finishing
 /// the previous ask in between counts twice and the rounds can end one worker early: that worker
 /// collects when it next parks.
-pub(crate) fn collect_on_query_workers() {
+pub(crate) fn collect_on_query_workers(then: impl FnOnce() + Send + 'static) {
     if !HANDS_BACK_PER_THREAD {
+        then();
         return;
     }
     let Some(runtime) = SHARED_IO_RUNTIME.get().cloned() else {
+        then();
         return;
     };
     if WAKING.swap(true, Ordering::AcqRel) {
@@ -552,6 +555,7 @@ pub(crate) fn collect_on_query_workers() {
             );
         }
         WAKING.store(false, Ordering::Release);
+        then();
     }));
 }
 
@@ -593,7 +597,9 @@ mod tests {
         runtime.block_on(async {});
         let asked = collects_asked();
         thread::sleep(BESIDE_WAITS / 50);
-        collect_on_query_workers();
+        let ended = Arc::new(AtomicBool::new(false));
+        let then = Arc::clone(&ended);
+        collect_on_query_workers(move || then.store(true, Ordering::Release));
         assert!(collects_asked() > asked, "the ask was raised");
         assert!(!WAKING.load(Ordering::Acquire), "the wake rounds ended");
         let deadline = Instant::now() + BESIDE_WAITS;
@@ -607,6 +613,7 @@ mod tests {
             "{} of {workers} workers collected",
             COLLECTED.load(Ordering::Acquire)
         );
+        assert!(ended.load(Ordering::Acquire), "what follows the rounds ran");
     }
 
     /// Blocking work on a runtime worker leaves the worker's other tasks running: with one worker,

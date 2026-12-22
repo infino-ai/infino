@@ -95,6 +95,10 @@ static LAST_LET_GO: Mutex<Option<Instant>> = Mutex::new(None);
 /// last hand-back when one started while it waited ([`handed_back_since`]).
 static LAST_HAND_BACK: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// When the latest hand-back to finish on every query worker started: what was freed before then
+/// is back with the OS, but on a worker busy in a long poll, which collects when it next parks.
+static LAST_HAND_BACK_DONE: Mutex<Option<Instant>> = Mutex::new(None);
+
 /// How far past its limit the process may get, as a fraction of the limit, while what should
 /// bring it back under is under way ([`tolerance`]).
 const TOLERANCE_DIVISOR: u64 = 12;
@@ -452,10 +456,16 @@ struct Futile {
 
 /// [`hand_back_freed`], and the same on every query worker, where a statement's partitions free
 /// most of what they used: what the workers give back leaves the process shortly after this
-/// returns. Returns how long the purge here took.
+/// returns, and [`hand_back_done_since`] counts it from then. Returns how long the purge here took.
 pub(crate) fn hand_back_freed_everywhere() -> Duration {
+    let started = Instant::now();
     let took = hand_back_freed();
-    collect_on_query_workers();
+    collect_on_query_workers(move || {
+        let mut done = LAST_HAND_BACK_DONE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *done = (*done).max(Some(started));
+    });
     took
 }
 
@@ -544,10 +554,23 @@ pub(crate) async fn process_limit_exceeded(limit: u64) -> u64 {
     pending().await
 }
 
-/// The bytes the process may be past `limit` by before a running statement is refused whatever
-/// else would help: none where the limit leaves no room before the cgroup's.
+/// The bytes the process may be past `limit` by while another statement is the one to stop. Past
+/// it, a light statement runs on only while statements already stopped hold the excess and the
+/// process has grown no more than this since (`StatementMemory::weigh`).
+/// None where the limit leaves no room before the cgroup's.
 pub(crate) fn tolerance(limit: u64) -> u64 {
     tolerance_under(limit, *CGROUP_LIMIT.get_or_init(cgroup_memory_limit_bytes))
+}
+
+/// The most the process may reach while a statement is spared for memory on its way back
+/// (`StatementMemory::weigh`): the limit plus the share of the cgroup's room the tolerance may
+/// take, so the rest stays free. No ceiling without a cgroup limit.
+pub(crate) fn spared_ceiling(limit: u64) -> u64 {
+    CGROUP_LIMIT
+        .get_or_init(cgroup_memory_limit_bytes)
+        .map_or(u64::MAX, |cgroup| {
+            limit.saturating_add(cgroup.saturating_sub(limit) / PERCENT * TOLERANCE_ROOM_PERCENT)
+        })
 }
 
 fn tolerance_under(limit: u64, cgroup: Option<u64>) -> u64 {
@@ -595,6 +618,15 @@ pub(crate) fn let_go_since(then: Instant) -> bool {
 /// Whether a hand-back of freed memory started after `then`.
 pub(crate) fn handed_back_since(then: Instant) -> bool {
     LAST_HAND_BACK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| at > then)
+}
+
+/// Whether a hand-back on every query worker that started after `then` has finished, so what was
+/// freed by then is back.
+pub(crate) fn hand_back_done_since(then: Instant) -> bool {
+    LAST_HAND_BACK_DONE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .is_some_and(|at| at > then)
