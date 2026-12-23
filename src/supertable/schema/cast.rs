@@ -10,14 +10,17 @@
 //! the file. Both go through this kernel with the same options, so a row
 //! reads the same value before and after its file is rewritten: a value
 //! that does not cast is null on both sides, never an error on one.
-
-use std::sync::Arc;
+//!
+//! A file compacted by an engine on Arrow before release 59 keeps what that
+//! cast gave it: Arrow then read text with whitespace around a number or a
+//! date as no value at all, and an empty text as a decimal zero, where it now
+//! trims the whitespace and reads the empty text as null.
 
 use arrow::{
-    compute::{CastOptions, cast_with_options, nullif},
+    compute::{CastOptions, cast_with_options},
     util::display::FormatOptions,
 };
-use arrow_array::{Array, ArrayRef, BooleanArray, cast::AsArray};
+use arrow_array::ArrayRef;
 use arrow_schema::{ArrowError, DataType};
 
 /// The options every type conversion in the engine uses: a value that
@@ -27,48 +30,26 @@ pub const CAST_OPTIONS: CastOptions<'static> = CastOptions {
     format_options: FormatOptions::new(),
 };
 
-/// `array` in type `to`, under [`CAST_OPTIONS`]. Text cast to a number is
-/// read as written: a value with whitespace around it is not a number.
+/// `array` in type `to`, under [`CAST_OPTIONS`]: Arrow's cast, as SQL's
+/// `CAST` and every read of a file not rewritten yet apply it. Text cast to
+/// a number or a date has the ASCII whitespace around it trimmed first.
 pub fn cast_column(array: &ArrayRef, to: &DataType) -> Result<ArrayRef, ArrowError> {
-    if to.is_integer() || to.is_floating() {
-        let unpadded = without_padded_text(array)?;
-        return cast_with_options(&unpadded, to, &CAST_OPTIONS);
-    }
     cast_with_options(array, to, &CAST_OPTIONS)
-}
-
-/// `array` with each text value that starts or ends in ASCII whitespace made
-/// null; any other array as it is. Arrow's number parsers trim that
-/// whitespace from its release 59 on, and earlier ones read such a value as
-/// no number. Files compacted before then hold it as null, so a file not
-/// rewritten yet must read it as null too.
-fn without_padded_text(array: &ArrayRef) -> Result<ArrayRef, ArrowError> {
-    let padded: BooleanArray = match array.data_type() {
-        DataType::Utf8 => array.as_string::<i32>().iter().map(is_padded).collect(),
-        DataType::LargeUtf8 => array.as_string::<i64>().iter().map(is_padded).collect(),
-        DataType::Utf8View => array.as_string_view().iter().map(is_padded).collect(),
-        _ => return Ok(Arc::clone(array)),
-    };
-    if padded.true_count() == 0 {
-        return Ok(Arc::clone(array));
-    }
-    nullif(array.as_ref(), &padded)
-}
-
-/// Whether `value` starts or ends in ASCII whitespace.
-fn is_padded(value: Option<&str>) -> Option<bool> {
-    let bytes = value.unwrap_or_default().as_bytes();
-    Some(
-        bytes.first().is_some_and(u8::is_ascii_whitespace)
-            || bytes.last().is_some_and(u8::is_ascii_whitespace),
-    )
 }
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Float64Array, Int32Array, Int64Array, LargeStringArray};
+    use std::sync::Arc;
+
+    use arrow_array::{Array, Date32Array, Float64Array, Int32Array, Int64Array, LargeStringArray};
 
     use super::*;
+
+    /// A decimal type to cast to.
+    const DECIMAL_PRECISION: u8 = 10;
+    const DECIMAL_SCALE: i8 = 2;
+    /// Days from 1970-01-01 to 2024-01-02.
+    const DAYS_TO_2024_01_02: i32 = 19_724;
 
     #[test]
     fn a_value_that_does_not_cast_becomes_null_not_an_error() {
@@ -84,14 +65,14 @@ mod tests {
         let ints = ints.as_any().downcast_ref::<Int64Array>().expect("i64");
         assert_eq!(ints.value(0), 5);
         assert!(ints.is_null(1), "a float literal is not an integer");
-        assert!(ints.is_null(2), "no trimming");
+        assert_eq!(ints.value(2), 5, "the whitespace is trimmed");
         assert!(ints.is_null(3));
         assert!(ints.is_null(4), "overflow is null");
         assert!(ints.is_null(5));
     }
 
     #[test]
-    fn padded_text_is_no_number_of_either_kind() {
+    fn text_with_whitespace_around_it_casts_to_its_number() {
         let strings: ArrayRef = Arc::new(LargeStringArray::from(vec![
             Some("5"),
             Some(" 5"),
@@ -101,12 +82,33 @@ mod tests {
         ]));
         let ints = cast_column(&strings, &DataType::Int32).expect("cast");
         let ints = ints.as_any().downcast_ref::<Int32Array>().expect("i32");
-        assert_eq!(ints.value(0), 5);
-        assert!(ints.is_null(1) && ints.is_null(2) && ints.is_null(3) && ints.is_null(4));
+        assert_eq!((ints.value(0), ints.value(1), ints.value(2)), (5, 5, 5));
+        assert!(ints.is_null(3) && ints.is_null(4), "a float is no integer");
         let floats = cast_column(&strings, &DataType::Float64).expect("cast");
         let floats = floats.as_any().downcast_ref::<Float64Array>().expect("f64");
-        assert_eq!((floats.value(0), floats.value(4)), (5.0, 1.5));
-        assert!(floats.is_null(1) && floats.is_null(2) && floats.is_null(3));
+        assert_eq!(
+            (0..5).map(|i| floats.value(i)).collect::<Vec<_>>(),
+            [5.0, 5.0, 5.0, 1.5, 1.5]
+        );
+    }
+
+    #[test]
+    fn empty_text_is_no_decimal_and_padded_text_a_date() {
+        let strings: ArrayRef =
+            Arc::new(LargeStringArray::from(vec![Some(""), Some(" 2024-01-02 ")]));
+        let decimals = cast_column(
+            &strings,
+            &DataType::Decimal128(DECIMAL_PRECISION, DECIMAL_SCALE),
+        )
+        .expect("cast");
+        assert!(decimals.is_null(0), "empty text is no decimal");
+        let dates = cast_column(&strings, &DataType::Date32).expect("cast");
+        let dates = dates
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .expect("date32");
+        assert!(dates.is_null(0));
+        assert_eq!(dates.value(1), DAYS_TO_2024_01_02);
     }
 
     #[test]
