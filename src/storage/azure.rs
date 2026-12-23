@@ -348,6 +348,7 @@ impl MultipartUpload for SettledUpload {
                 Ok(PutResult {
                     e_tag: meta.e_tag,
                     version: meta.version,
+                    extensions: Default::default(),
                 })
             }
             retry::Holder::Ours(meta) => {
