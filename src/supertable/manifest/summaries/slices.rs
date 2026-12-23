@@ -9,7 +9,7 @@ use std::{fs::File, io, ops::Range, os::unix::fs::FileExt};
 use arrow::{
     array::{ArrayData, ArrayDataBuilder},
     buffer::{Buffer, MutableBuffer},
-    ipc::{Endianness, MetadataVersion, convert::fb_to_schema, root_as_message},
+    ipc::{Endianness, MetadataVersion, convert::try_fb_to_schema, root_as_message},
 };
 use arrow_schema::DataType;
 
@@ -88,7 +88,7 @@ impl GroupLayout {
         if fields.iter().any(|field| has_dictionary(&field)) {
             return Err("a group with a dictionary is not read by slices".to_string());
         }
-        let schema = fb_to_schema(schema);
+        let schema = try_fb_to_schema(schema).map_err(|e| e.to_string())?;
         let (batch_message, body_start) = message(head, schema_end)?;
         let batch = batch_message
             .header_as_record_batch()

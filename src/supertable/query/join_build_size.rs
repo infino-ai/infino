@@ -53,12 +53,12 @@
 //! DataFusion 55's fix below; an input like these feeding one of them can
 //! still overrun the budget.
 //!
-//! TODO: revisit on the move to DataFusion 55. Its hash join counts a buffer
-//! shared by several build batches once
-//! (<https://github.com/apache/datafusion/pull/22862>), so aggregate slices
-//! no longer need the copy; a batch that owns a part-filled buffer, like a
-//! coalesced string batch, is still charged for all of it, so the rule then
-//! has to earn its copy on that case alone.
+//! TODO: DataFusion 55 and later count a buffer shared by several build
+//! batches once (<https://github.com/apache/datafusion/pull/22862>), so
+//! aggregate slices no longer need the copy, which they still get. A batch
+//! that owns a part-filled buffer, like a coalesced string batch, is still
+//! charged for all of it: narrow the rule to that case, or drop it if that
+//! case alone doesn't earn the copy.
 
 use std::{fmt, sync::Arc};
 
@@ -76,16 +76,19 @@ use datafusion::{
     common::{
         Statistics,
         config::ConfigOptions,
-        tree_node::{Transformed, TransformedResult, TreeNode},
+        tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
     },
     error::{DataFusionError, Result as DfResult},
     execution::TaskContext,
+    physical_expr::PhysicalExpr,
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
+        ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+        SendableRecordBatchStream, StatisticsArgs,
         execution_plan::CardinalityEffect,
         joins::HashJoinExec,
         metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet},
+        replace_children_if_necessary,
         stream::RecordBatchStreamAdapter,
     },
 };
@@ -132,9 +135,10 @@ impl PhysicalOptimizerRule for RightSizeJoinBuild {
             let build: Arc<dyn ExecutionPlan> =
                 Arc::new(RightSizeBuildExec::new(Arc::clone(join.left())));
             let probe = Arc::clone(join.right());
-            Ok(Transformed::yes(
-                Arc::clone(&node).with_new_children(vec![build, probe])?,
-            ))
+            Ok(Transformed::yes(replace_children_if_necessary(
+                Arc::clone(&node),
+                vec![build, probe],
+            )?))
         })
         .data()
     }
@@ -178,6 +182,13 @@ impl ExecutionPlan for RightSizeBuildExec {
     fn name(&self) -> &'static str {
         "RightSizeBuildExec"
     }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         self.input.properties()
@@ -204,8 +215,17 @@ impl ExecutionPlan for RightSizeBuildExec {
         vec![true]
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> DfResult<Arc<Statistics>> {
-        self.input.partition_statistics(partition)
+    /// Passes its input's statistics through: the rows are the input's.
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DfResult<Arc<Statistics>> {
+        Ok(Arc::clone(&input_stats[0]))
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
@@ -357,7 +377,7 @@ fn copy_column(column: &ArrayRef) -> DfResult<ArrayRef> {
             let data = column.to_data();
             let mut copy =
                 MutableArrayData::with_capacities(vec![&data], false, flat_capacities(column));
-            copy.extend(0, 0, data.len());
+            copy.try_extend(0, 0, data.len())?;
             let copy = make_array(copy.freeze());
             match copy.data_type() {
                 DataType::Utf8View => Arc::new(copy.as_string_view().gc()),

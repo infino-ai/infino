@@ -69,7 +69,7 @@ use datafusion::{
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties, Partitioning,
         coalesce_partitions::CoalescePartitionsExec, filter::FilterExec, limit::LocalLimitExec,
-        projection::ProjectionExec, repartition::RepartitionExec,
+        projection::ProjectionExec, repartition::RepartitionExec, replace_children_if_necessary,
     },
 };
 
@@ -96,7 +96,7 @@ impl PhysicalOptimizerRule for StageLimitGathers {
         // A scan batch holds at most this many rows. A larger `LIMIT` (with
         // its `OFFSET`) can never be met by partition 0's first batch, so the
         // gate would always open and the query would only pay the wait.
-        let max_fetch = config.execution.batch_size;
+        let max_fetch = config.execution.batch_size.get();
         plan.transform_down(|node| {
             // `ScanOrderUnderLimit` has put an ordered gather on a scan read
             // in file order; the staged gather keeps that order.
@@ -151,14 +151,14 @@ fn gated_scan(
     }
     if let Some(meter) = plan.downcast_ref::<MeteredExec>() {
         let row_filtered = meter.passes_limits_to_row_filter();
-        if meter.supports_limit_pushdown() && !row_filtered {
+        if meter.passes_limits() && !row_filtered {
             return Ok(None);
         }
         // `EnforceDistribution` puts the exchange below the meter when the
         // scan's files are too small to split.
         let scan = round_robin_input(meter.input()).unwrap_or(meter.input());
         let (rest, first) = split_first_file(scan);
-        let meter = Arc::clone(plan).with_new_children(vec![rest])?;
+        let meter = replace_children_if_necessary(Arc::clone(plan), vec![rest])?;
         let gate: Arc<dyn ExecutionPlan> = Arc::new(ScanGateExec::new(meter, first));
         // A scan that stops at the fetch ends once it has the rows, and a
         // partition 0 that ends opens the gate. The limit above drops it
@@ -179,7 +179,7 @@ fn gated_scan(
         return Ok(None);
     };
     gated_scan(child, fetch)?
-        .map(|child| Arc::clone(plan).with_new_children(vec![child]))
+        .map(|child| replace_children_if_necessary(Arc::clone(plan), vec![child]))
         .transpose()
 }
 
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn stages_up_to_a_batch_and_leaves_a_larger_limit_and_no_limit() {
-        let batch_size = ConfigOptions::default().execution.batch_size;
+        let batch_size = ConfigOptions::default().execution.batch_size.get();
         let plan = staged(filter(scan(PARTITIONS, true)), Some(batch_size));
         assert_eq!(plan.name(), "StagedCoalesceExec");
         for fetch in [Some(batch_size + 1), None] {

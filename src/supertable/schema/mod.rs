@@ -410,7 +410,7 @@ impl TableSchema {
                         Arc::new(if f.metadata.is_empty() {
                             field
                         } else {
-                            field.with_metadata(f.metadata.clone().into_iter().collect())
+                            field.with_metadata(f.metadata.clone())
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -1155,8 +1155,10 @@ pub fn strip_field_ids(batch: arrow_array::RecordBatch) -> arrow_array::RecordBa
 /// `field` with `id` stamped under [`FIELD_ID_META_KEY`], other metadata
 /// kept.
 pub fn with_field_id(field: &Field, id: FieldId) -> Field {
-    let mut metadata: HashMap<String, String> = field.metadata().clone();
-    metadata.insert(FIELD_ID_META_KEY.to_string(), id.to_string());
+    let metadata = field
+        .metadata()
+        .clone()
+        .with(FIELD_ID_META_KEY, id.to_string());
     field.clone().with_metadata(metadata)
 }
 

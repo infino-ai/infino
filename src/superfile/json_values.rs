@@ -218,15 +218,23 @@ pub(crate) fn read_values(jiter: &mut Jiter<'_>, peek: Peek) -> Option<Values<St
 /// One step of a path: an object key or an array position.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Step<'a> {
+    /// An object's key; on an array, the position it spells, if it spells
+    /// one.
     Key(&'a str),
+    /// A position from an array's start.
     Index(usize),
-    /// A null or negative step, which no document has.
+    /// A position from an array's end: `1` is the last element.
+    FromEnd(usize),
+    /// A null step, which no document has.
     Nowhere,
 }
 
 impl From<i64> for Step<'_> {
     fn from(index: i64) -> Self {
-        usize::try_from(index).map_or(Step::Nowhere, Step::Index)
+        match usize::try_from(index) {
+            Ok(index) => Step::Index(index),
+            Err(_) => usize::try_from(index.unsigned_abs()).map_or(Step::Nowhere, Step::FromEnd),
+        }
     }
 }
 
@@ -238,32 +246,56 @@ impl From<u64> for Step<'_> {
 
 /// The value at `steps` in `json`, as `read` reads it, or `None` where the
 /// path is missing or `json` is not JSON. Of two equal keys in one object,
-/// the first is read, as the JSON functions read it.
+/// the first is read, and a key that reaches an array is the position it
+/// spells, if it spells one, as the JSON functions read them.
 pub(crate) fn find<N>(json: &str, steps: &[Step<'_>], read: ReadValue<N>) -> Option<N> {
     let mut jiter = Jiter::new(json.as_bytes());
     let mut peek = jiter.peek().ok()?;
     for step in steps {
+        let step = match (*step, peek) {
+            (Step::Key(key), Peek::Array) => Step::from(key.parse::<i64>().ok()?),
+            (step, _) => step,
+        };
         match (step, peek) {
             (Step::Key(key), Peek::Object) => {
                 let mut next = jiter.known_object().ok()??;
-                while next != *key {
+                while next != key {
                     jiter.next_skip().ok()?;
                     next = jiter.next_key().ok()??;
                 }
                 peek = jiter.peek().ok()?;
             }
-            (Step::Index(index), Peek::Array) => {
-                let mut item = jiter.known_array().ok()??;
-                for _ in 0..*index {
-                    jiter.known_skip(item).ok()?;
-                    item = jiter.array_step().ok()??;
-                }
-                peek = item;
+            (Step::Index(index), Peek::Array) => peek = array_step(&mut jiter, index)?,
+            (Step::FromEnd(back), Peek::Array) => {
+                let len = array_len(&mut jiter.clone())?;
+                peek = array_step(&mut jiter, len.checked_sub(back)?)?;
             }
             _ => return None,
         }
     }
     read(&mut jiter, peek)
+}
+
+/// Step into the array at the parser's position, to element `index`.
+fn array_step(jiter: &mut Jiter<'_>, index: usize) -> Option<Peek> {
+    let mut item = jiter.known_array().ok()??;
+    for _ in 0..index {
+        jiter.known_skip(item).ok()?;
+        item = jiter.array_step().ok()??;
+    }
+    Some(item)
+}
+
+/// The elements of the array at the parser's position, read past.
+fn array_len(jiter: &mut Jiter<'_>) -> Option<usize> {
+    let mut len = 0;
+    let mut item = jiter.known_array().ok()?;
+    while let Some(peek) = item {
+        jiter.known_skip(peek).ok()?;
+        len += 1;
+        item = jiter.array_step().ok()?;
+    }
+    Some(len)
 }
 
 // ---------------------------------------------------------------------------
@@ -414,4 +446,52 @@ fn walk_fields(
         jiter.known_skip(peek).ok()?;
     }
     jiter.finish().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The string at `steps` in `json`.
+    fn str_at(json: &str, steps: &[Step<'_>]) -> Option<String> {
+        find(json, steps, read_str)
+    }
+
+    /// A key that reaches an array is the position it spells; on an object
+    /// it is a key, and a key that spells no position reads nothing in an
+    /// array.
+    #[test]
+    fn a_key_that_reaches_an_array_is_its_position() {
+        let json = r#"{"a":["x","y","z"],"o":{"1":"key"}}"#;
+        assert_eq!(
+            str_at(json, &[Step::Key("a"), Step::Key("1")]).as_deref(),
+            Some("y")
+        );
+        assert_eq!(
+            str_at(json, &[Step::Key("o"), Step::Key("1")]).as_deref(),
+            Some("key")
+        );
+        assert_eq!(str_at(json, &[Step::Key("a"), Step::Key("one")]), None);
+        assert_eq!(str_at(json, &[Step::Key("a"), Step::Key("9")]), None);
+    }
+
+    /// A negative position counts from the array's end, and one past its
+    /// start reads nothing.
+    #[test]
+    fn a_negative_position_counts_from_the_end() {
+        let json = r#"{"a":["x","y","z"]}"#;
+        assert_eq!(
+            str_at(json, &[Step::Key("a"), Step::from(-1i64)]).as_deref(),
+            Some("z")
+        );
+        assert_eq!(
+            str_at(json, &[Step::Key("a"), Step::from(-3i64)]).as_deref(),
+            Some("x")
+        );
+        assert_eq!(str_at(json, &[Step::Key("a"), Step::from(-4i64)]), None);
+        assert_eq!(
+            str_at(json, &[Step::Key("a"), Step::Key("-2")]).as_deref(),
+            Some("y")
+        );
+    }
 }

@@ -97,7 +97,7 @@ use datafusion::{
     functions_aggregate::expr_fn::{count, max, min, sum},
     logical_expr::{
         Aggregate, Distinct, EmptyRelation, Expr, Filter, LogicalPlan, LogicalPlanBuilder,
-        Operator, TableScan, TableSource, lit,
+        Operator, TableScan, TableScanBuilder, TableSource, lit,
         utils::{conjunction, split_conjunction},
     },
     optimizer::{OptimizerConfig, OptimizerRule, optimizer::ApplyOrder},
@@ -125,7 +125,7 @@ use crate::{
             group_counts::GROUP_COUNTS_COUNT,
             provider::{CountedRange, SupertableProvider, flag_shape},
             range_counts::RangeBucket,
-            skip::{ColumnTypeGuard, file_lacks_column},
+            skip::{ColumnTypeGuard, compare_as_sql, file_lacks_column},
             sql::term_counts_batch,
             time_buckets::{Spanned, TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
             typed_path_agg::read_typed_stats,
@@ -197,10 +197,6 @@ impl OptimizerRule for CoveredAggregateRewrite {
 
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::TopDown)
-    }
-
-    fn supports_rewrite(&self) -> bool {
-        true
     }
 
     fn rewrite(
@@ -2173,11 +2169,14 @@ fn rewrite_time_bucket_count(aggregate: &Aggregate) -> DfResult<Option<LogicalPl
     if !scanned.is_empty() {
         let note = format!("scans {} superfiles whose rows span buckets", scanned.len());
         let rest = provider.restricted_to(scanned).with_scan_note(note);
-        let rest = LogicalPlanBuilder::scan_with_filters(
-            scan.table_name.clone(),
-            provider_as_source(Arc::new(rest) as Arc<dyn TableProvider>),
-            scan.projection.clone(),
-            scan.filters.clone(),
+        let rest = LogicalPlanBuilder::table_scan(
+            TableScanBuilder::new(
+                scan.table_name.clone(),
+                provider_as_source(Arc::new(rest) as Arc<dyn TableProvider>),
+            )
+            .with_projection(scan.projection.clone())
+            .with_filters(scan.filters.clone())
+            .build()?,
         )?
         .project(vec![
             truncated.clone().alias(TIME_BUCKET),
@@ -2775,14 +2774,14 @@ fn count_range_from_value_counts<'a>(
 fn value_matches_range(value: &ScalarValue, range: &RangeFilter) -> Option<bool> {
     if let Some(lo) = &range.lo {
         let bound = lo.value.cast_to(&value.data_type()).ok()?;
-        let ordering = value.partial_cmp(&bound)?;
+        let ordering = compare_as_sql(value, &bound)?;
         if ordering == Ordering::Less || (ordering == Ordering::Equal && !lo.inclusive) {
             return Some(false);
         }
     }
     if let Some(hi) = &range.hi {
         let bound = hi.value.cast_to(&value.data_type()).ok()?;
-        let ordering = value.partial_cmp(&bound)?;
+        let ordering = compare_as_sql(value, &bound)?;
         if ordering == Ordering::Greater || (ordering == Ordering::Equal && !hi.inclusive) {
             return Some(false);
         }
@@ -2825,11 +2824,14 @@ fn counting_scan(
 ) -> DfResult<LogicalPlan> {
     let counting = Arc::new(provider.counting(counted));
     let filters = split_conjunction(predicate).into_iter().cloned().collect();
-    LogicalPlanBuilder::scan_with_filters(
-        scan.table_name.clone(),
-        provider_as_source(counting as Arc<dyn TableProvider>),
-        Some(Vec::new()),
-        filters,
+    LogicalPlanBuilder::table_scan(
+        TableScanBuilder::new(
+            scan.table_name.clone(),
+            provider_as_source(counting as Arc<dyn TableProvider>),
+        )
+        .with_projection(Some(Vec::new()))
+        .with_filters(filters)
+        .build()?,
     )?
     .build()
 }
@@ -3271,7 +3273,7 @@ fn classify(
 
     // Disjoint: the whole segment sits outside the range.
     if let Some(lo) = &range.lo {
-        let cmp = seg_max.partial_cmp(&lo.value);
+        let cmp = compare_as_sql(&seg_max, &lo.value);
         match (cmp, lo.inclusive) {
             (Some(Ordering::Less), _) => return Class::Disjoint,
             (Some(Ordering::Equal), false) => return Class::Disjoint,
@@ -3280,7 +3282,7 @@ fn classify(
         }
     }
     if let Some(hi) = &range.hi {
-        let cmp = seg_min.partial_cmp(&hi.value);
+        let cmp = compare_as_sql(&seg_min, &hi.value);
         match (cmp, hi.inclusive) {
             (Some(Ordering::Greater), _) => return Class::Disjoint,
             (Some(Ordering::Equal), false) => return Class::Disjoint,
@@ -3292,7 +3294,7 @@ fn classify(
     // Covered: the whole segment sits inside the range.
     let lo_ok = match &range.lo {
         None => true,
-        Some(lo) => match (seg_min.partial_cmp(&lo.value), lo.inclusive) {
+        Some(lo) => match (compare_as_sql(&seg_min, &lo.value), lo.inclusive) {
             (Some(Ordering::Greater), _) => true,
             (Some(Ordering::Equal), true) => true,
             (None, _) => return Class::Boundary,
@@ -3301,7 +3303,7 @@ fn classify(
     };
     let hi_ok = match &range.hi {
         None => true,
-        Some(hi) => match (seg_max.partial_cmp(&hi.value), hi.inclusive) {
+        Some(hi) => match (compare_as_sql(&seg_max, &hi.value), hi.inclusive) {
             (Some(Ordering::Less), _) => true,
             (Some(Ordering::Equal), true) => true,
             (None, _) => return Class::Boundary,
@@ -3483,10 +3485,8 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)] // `supports_rewrite` is the targeted method.
-    fn rule_opts_into_rewrite_and_reports_name() {
+    fn rule_reports_name() {
         let rule = CoveredAggregateRewrite::default();
-        assert!(rule.supports_rewrite(), "rule must use the rewrite path");
         assert_eq!(rule.name(), "covered_aggregate_rewrite");
     }
 }

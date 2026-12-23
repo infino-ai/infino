@@ -56,7 +56,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    mem,
+    mem, slice,
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
     time::Instant,
 };
@@ -86,14 +86,16 @@ use datafusion::{
     },
     functions_aggregate::{count::count_all, expr_fn::count},
     logical_expr::{
-        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, TableScan, lit,
-        simplify::SimplifyContext, utils::split_conjunction,
+        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, ScalarUDF,
+        TableScan, lit, simplify::SimplifyContext, utils::split_conjunction,
     },
     optimizer::simplify_expressions::ExprSimplifier,
 };
 use futures::future::try_join_all;
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::supertable::query::provider::walk_probe;
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
@@ -103,13 +105,15 @@ use crate::{
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
-        manifest::ManifestSnapshot,
+        manifest::{ManifestSnapshot, SuperfileEntry},
         query::{
+            SuperfileHit,
             covered_agg::{
                 CoveredAggregateRewrite, LiveTermCounts, is_keyword_column, lone_not_null_column,
                 non_null_count, prepare_aggregate_inputs, term_count_inputs,
                 term_counts_worth_reading, value_counts_from_statistics,
             },
+            dispatch::{tag_hits, tombstone_deny_set},
             exec::{
                 common::{collect_plan_metered, run_within_process_limit},
                 fields_exec::register_bm25_fields,
@@ -120,11 +124,13 @@ use crate::{
             },
             json_aggregate_presence::AggregatePathPresence,
             json_functions::register_json_functions,
+            levenshtein::Levenshtein,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
             range_counts::RangeBucket,
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
-            text_match::{BindTextMatch, register_text_match},
+            sorted::{MAX_WALKED_ROWS, WINDOW_GROWTH, WINDOW_MARGIN},
+            text_match::{BindTextMatch, holds_text_match, register_text_match},
             typed_path_agg::TypedPathStatsAggregate,
             word_distance::WordDistanceRewrite,
         },
@@ -683,6 +689,9 @@ pub(crate) fn sql_session_context(
     // functions belong to the session, not to a table, so every copy of a
     // template carries them.
     register_json_functions(&ctx);
+    // DataFusion's `levenshtein` with its arguments of one string type, so a
+    // literal beside a `LargeUtf8` column reads it.
+    ctx.register_udf(ScalarUDF::from(Levenshtein::new()));
     Ok(ctx)
 }
 
@@ -1153,6 +1162,163 @@ impl SupertableReader {
             .block_on(provider.select_survivors(&filters))
             .map_err(QueryError::DataFusion)?;
         Ok(!survivors.is_empty())
+    }
+
+    /// `predicate` coerced to the scan's types and simplified, as a
+    /// statement reads it, for a walk that checks it outside one. `None`
+    /// when it holds a subquery or a `text_match`, which only a statement
+    /// runs, or does not coerce.
+    pub(crate) fn walkable_predicate(&self, predicate: &Expr) -> Result<Option<Expr>, QueryError> {
+        if holds_subquery(predicate) || holds_text_match(predicate) {
+            return Ok(None);
+        }
+        let (schema, simplifier) = self.scan_simplifier(slice::from_ref(predicate))?;
+        Ok(simplifier
+            .coerce(predicate.clone(), &schema)
+            .and_then(|coerced| simplifier.simplify(coerced))
+            .ok())
+    }
+
+    /// The superfiles a scan under `filters` keeps, in the order it lists
+    /// them: pruned as [`Self::may_match`] prunes them.
+    pub(crate) async fn files_kept(
+        &self,
+        filters: &[Expr],
+    ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
+        let provider = op_stats::suppressed(|| self.sql_provider());
+        provider
+            .select_survivors(filters)
+            .await
+            .map_err(QueryError::DataFusion)
+    }
+
+    /// The first `k` live rows `predicate` keeps, as `SELECT … WHERE
+    /// predicate LIMIT k` reads them with no `ORDER BY`: the files its scan
+    /// keeps, in the order the scan lists them, each in row order (the order
+    /// `ScanOrderUnderLimit` holds such a scan to). No
+    /// statement is planned: the superfiles are pruned as
+    /// [`Self::may_match`] prunes them, and `predicate` is checked on the
+    /// columns it names of their live rows alone.
+    ///
+    /// `None`, and the statement reads the page, when the walk cannot
+    /// answer: a predicate holding a subquery or a `text_match`, one that
+    /// does not coerce to the scan's types or cannot run outside a
+    /// statement, kept files holding more than [`MAX_WALKED_ROWS`] rows
+    /// together under a filter (declined before any row is read), or, with
+    /// no filter, more than that many before the page is full.
+    pub(crate) async fn rows_where_hits(
+        &self,
+        predicate: &Expr,
+        k: usize,
+    ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
+        let _foreground = ForegroundQueryGuard::enter();
+        let Some(predicate) = self.walkable_predicate(predicate)? else {
+            return Ok(None);
+        };
+        let every_row = matches!(
+            predicate,
+            Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+        );
+        if k == 0
+            || matches!(
+                &predicate,
+                Expr::Literal(value, _)
+                    if value.is_null() || *value == ScalarValue::Boolean(Some(false))
+            )
+        {
+            return Ok(Some(Vec::new()));
+        }
+        let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
+        // Counted aside until the walk answers: a statement that reads the
+        // page instead counts its own pruning.
+        let pruned = Arc::new(OpStatsCollector::default());
+        let survivors =
+            op_stats::attached_to_future(Some(Arc::clone(&pruned)), self.files_kept(&filters))
+                .await?;
+        // The leading files whose rows fit the walk; a page those leave
+        // short is the statement's.
+        let mut walked = 0usize;
+        let mut units = Vec::with_capacity(survivors.len());
+        for entry in &survivors {
+            walked = walked.saturating_add(usize::try_from(entry.n_docs).unwrap_or(usize::MAX));
+            if walked > MAX_WALKED_ROWS {
+                break;
+            }
+            units.push(Arc::clone(entry));
+        }
+        let every_file = units.len() == survivors.len();
+        // A filter can leave the leading files' page short, and the
+        // statement then reads it after the walk has read the filter's
+        // columns for nothing. Only a page the walk is sure to answer is
+        // walked: every kept file within the walk, or no filter, whose
+        // page the live rows alone fill.
+        if !every_file && !every_row {
+            return Ok(None);
+        }
+        // Read in waves, so a page the leading files fill reads no others.
+        let mut page: Vec<SuperfileHit> = Vec::new();
+        let mut wave = leading_files(&units, (k as f64 * WINDOW_MARGIN) as u64);
+        while !units.is_empty() && page.len() < k {
+            let rest = units.split_off(wave.min(units.len()));
+            let read = mem::replace(&mut units, rest);
+            wave = read.len().saturating_mul(WINDOW_GROWTH);
+            let hits = self.live_rows(&read).await?;
+            if every_row || hits.is_empty() {
+                page.extend(hits);
+                continue;
+            }
+            #[cfg(test)]
+            walk_probe::window_read(&self.manifest().superfiles, hits.len());
+            let Some(kept) = self.kept_by(&hits, &predicate).await? else {
+                return Ok(None);
+            };
+            page.extend(
+                hits.iter()
+                    .zip(kept)
+                    .filter_map(|(hit, kept)| kept.then_some(*hit)),
+            );
+        }
+        if page.len() < k && !every_file {
+            return Ok(None);
+        }
+        page.truncate(k);
+        if let Some(stats) = &self.op_stats {
+            let pruned = pruned.snapshot();
+            stats.add_superfiles_considered(pruned.superfiles_considered);
+            stats.add_presence_pruning_survived(pruned.presence_pruning_survived);
+        }
+        Ok(Some(page))
+    }
+
+    /// Every live row of `files`, in their order, each file's in row order.
+    /// Reads their deleted rows, and opens none of them.
+    async fn live_rows(
+        &self,
+        files: &[Arc<SuperfileEntry>],
+    ) -> Result<Vec<SuperfileHit>, QueryError> {
+        let now = Instant::now();
+        if let Some(cache) = &self.tombstone_cache {
+            let ids: Vec<Uuid> = files.iter().map(|entry| entry.superfile_id).collect();
+            cache.prefetch(&ids, now).await;
+        }
+        let mut live = Vec::new();
+        for entry in files {
+            let deleted = match &self.tombstone_cache {
+                Some(cache) => tombstone_deny_set(cache, entry.superfile_id, now)?,
+                None => None,
+            };
+            let rows = u32::try_from(entry.n_docs).map_err(QueryError::internal)?;
+            let kept = (0..rows)
+                .filter(|row| {
+                    deleted
+                        .as_ref()
+                        .is_none_or(|deleted| !deleted.contains(*row))
+                })
+                .map(|row| (row, 0.0))
+                .collect();
+            live.extend(tag_hits(entry, kept));
+        }
+        Ok(live)
     }
 
     /// Whether the table's statistics prove that no live row holds
@@ -1802,6 +1968,19 @@ fn extract_id_column(batches: &[RecordBatch]) -> Result<Vec<i128>, QueryError> {
         }
     }
     Ok(out)
+}
+
+/// How many of the first `files` hold `rows` rows between them, deleted ones
+/// included: at least one, at most all.
+fn leading_files(files: &[Arc<SuperfileEntry>], rows: u64) -> usize {
+    let mut held = 0u64;
+    files
+        .iter()
+        .position(|entry| {
+            held = held.saturating_add(entry.n_docs);
+            held >= rows
+        })
+        .map_or(files.len(), |last| last + 1)
 }
 
 #[cfg(test)]

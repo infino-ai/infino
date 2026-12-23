@@ -16,11 +16,13 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::{
     ClientOptions, Error as ObjError, GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt,
-    PutMode, PutOptions, PutPayload, UpdateVersion,
+    PutMode, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult, UpdateVersion,
+    UploadPart,
     azure::{AzureConfigKey, MicrosoftAzure, MicrosoftAzureBuilder},
     client::{HttpClient, HttpConnector, HttpRequest, HttpRequestBody, ReqwestConnector},
     path::Path as ObjPath,
 };
+use tracing::{info, warn};
 
 use super::{
     ContentPut, ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names,
@@ -267,6 +269,113 @@ const STATUS_SERVER_ERROR_MIN: u16 = 500;
 /// Most bytes of a refusal's body kept in the error: enough for the service's error code and
 /// detail.
 const ERROR_BODY_MAX: usize = 512;
+
+/// The error code of a Put Block List request that names a block the blob does not hold
+/// uncommitted.
+const INVALID_BLOCK_LIST: &str = "<Code>InvalidBlockList</Code>";
+
+/// What `object_store` writes into the error of a request it has retried: its client prints this
+/// only after a retry (`client/retry.rs`). If a later `object_store` rewords it, the check stops
+/// matching and `complete` returns the service's error, as it did before the settle existed.
+const RETRIED: &str = " retries, max_retries: ";
+
+/// Whether `err` is the service refusing a retried Put Block List with [`INVALID_BLOCK_LIST`].
+/// `object_store` does not export its retry error, so both facts are read from its message.
+fn is_retried_invalid_block_list(err: &ObjError) -> bool {
+    let ObjError::Generic { source, .. } = err else {
+        return false;
+    };
+    let message = source.to_string();
+    message.contains(INVALID_BLOCK_LIST) && message.contains(RETRIED)
+}
+
+/// A multipart upload whose commit, refused on a retry because it already landed, still
+/// completes.
+///
+/// An upload ends with one Put Block List, which `object_store` sends with every block marked
+/// uncommitted and retries when it times out. When the first request commits on the service after
+/// the client gave up on it, the retry names blocks that are committed now, and the service
+/// answers `400 InvalidBlockList`. On that answer alone one HEAD settles it: a blob that carries
+/// this upload's [`retry::CreateId`] and its size is this upload's own commit. A superfile's name
+/// cannot tell this alone, because an update rebuilds a superfile under a name it chose before its
+/// first try. Any other failure, or a blob that is missing or not this upload's, keeps the
+/// service's error.
+struct SettledUpload {
+    inner: Box<dyn MultipartUpload>,
+    store: Arc<MicrosoftAzure>,
+    path: ObjPath,
+    id: retry::CreateId,
+    /// Bytes of every part given to the upload: the size of the blob it commits.
+    size: u64,
+    meter: Arc<UsageMeter>,
+}
+
+/// Written by hand to leave `store` out, as [`AzureStorageProvider`]'s is.
+impl fmt::Debug for SettledUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettledUpload")
+            .field("path", &self.path)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl MultipartUpload for SettledUpload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        self.size += data.content_length() as u64;
+        self.inner.put_part(data)
+    }
+
+    async fn complete(&mut self) -> ObjectStoreResult<PutResult> {
+        let refused = match self.inner.complete().await {
+            Err(e) if is_retried_invalid_block_list(&e) => e,
+            answer => return answer,
+        };
+        let uri = self.path.as_ref();
+        let head = async {
+            let head = self
+                .store
+                .get_opts(&self.path, retry::head_options())
+                .await
+                .map_err(|e| translate(uri, e))?;
+            self.meter.record_head();
+            Ok((head.attributes, head.meta))
+        };
+        match self.id.settle_head(uri, head).await {
+            retry::Holder::Ours(meta) if meta.size == self.size => {
+                info!(path = %self.path, "a retried block list met its own commit; the upload is complete");
+                Ok(PutResult {
+                    e_tag: meta.e_tag,
+                    version: meta.version,
+                    extensions: Default::default(),
+                })
+            }
+            retry::Holder::Ours(meta) => {
+                warn!(path = %self.path, blob_size = meta.size, upload_size = self.size,
+                    "a retried block list was refused and the blob it names has another size; \
+                     reporting the refusal");
+                Err(refused)
+            }
+            retry::Holder::Other => {
+                warn!(path = %self.path,
+                    "a retried block list was refused and the blob it names is not this upload's, \
+                     or is missing; reporting the refusal");
+                Err(refused)
+            }
+            retry::Holder::Unknown(e) => {
+                warn!(path = %self.path, error = %e,
+                    "a retried block list was refused and the blob could not be read to settle it; \
+                     reporting the refusal");
+                Err(refused)
+            }
+        }
+    }
+
+    async fn abort(&mut self) -> ObjectStoreResult<()> {
+        self.inner.abort().await
+    }
+}
 
 /// Deletes blobs one request each, signed by a SAS.
 ///
@@ -679,14 +788,27 @@ impl StorageProvider for AzureStorageProvider {
 
     async fn put_multipart(&self, uri: &str) -> Result<Box<dyn MultipartUpload>, StorageError> {
         let path = self.path(uri)?;
+        // The id rides on the Put Block List that commits the blob, so it costs no request.
+        let id = retry::CreateId::new();
         let upload = self
             .store
-            .put_multipart(&path)
+            .put_multipart_opts(&path, id.multipart_options())
             .await
             .map_err(|e| translate(uri, e))?;
         // CreateMultipartUpload is billable; count only after the session exists.
         self.meter.record_put(0);
-        Ok(counting::wrap_multipart(upload, Arc::clone(&self.meter)))
+        let upload = SettledUpload {
+            inner: upload,
+            store: Arc::clone(&self.store),
+            path,
+            id,
+            size: 0,
+            meter: Arc::clone(&self.meter),
+        };
+        Ok(counting::wrap_multipart(
+            Box::new(upload),
+            Arc::clone(&self.meter),
+        ))
     }
 
     async fn delete(&self, uri: &str) -> Result<(), StorageError> {
@@ -759,10 +881,12 @@ mod tests {
     //! exercised end-to-end against Azurite in the gated
     //! `supertable_smoke_via_azure_wire_protocol` integration test.
     use std::{
+        collections::VecDeque,
         io::{BufRead, BufReader, Read as _, Write},
         net::TcpListener,
         sync::Mutex,
         thread,
+        time::Instant,
     };
 
     use super::*;
@@ -770,9 +894,11 @@ mod tests {
         Endpoint, Read, Stall, assert_stalled_read_recovers, stalling_endpoint,
     };
 
-    /// The account and container the stalled-read tests read from (the stalling endpoint serves
-    /// any path).
-    const STALL_ACCOUNT: &str = "acct";
+    /// The account the tests against an in-process endpoint address (the endpoint serves any
+    /// path).
+    const ENDPOINT_ACCOUNT: &str = "acct";
+
+    /// The container the stalled-read tests read from.
     const STALL_CONTAINER: &str = "container";
 
     /// The container and prefix the SAS delete tests delete under.
@@ -1037,24 +1163,41 @@ mod tests {
 
     // ---- deletes under a SAS ---------------------------------------------
 
-    /// A plain-HTTP endpoint that answers every request with one status, and keeps each request's
-    /// first line (`METHOD target HTTP/1.1`) in the order they came.
+    /// A plain-HTTP endpoint that answers each request as its handler says, and keeps each
+    /// request's first line (`METHOD target HTTP/1.1`) in the order they came.
     struct RecordingEndpoint {
         url: String,
         requests: Arc<Mutex<Vec<String>>>,
     }
 
+    /// A raw response with `status_line` (as `202 Accepted`), `headers` (each ending in `\r\n`)
+    /// and `body`.
+    fn response(status_line: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status_line}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
     impl RecordingEndpoint {
         /// Start one on a free port that answers `status_line` (as `202 Accepted`) with `body`.
         fn answering(status_line: &'static str, body: &'static str) -> Self {
+            Self::serving(move |_, _| response(status_line, "", body))
+        }
+
+        /// Start one on a free port that answers each request with the raw response `answer`
+        /// makes of its first line and its header lines (lowercased).
+        fn serving(answer: impl Fn(&str, &[String]) -> String + Send + Sync + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let addr = listener.local_addr().expect("addr");
             let requests = Arc::new(Mutex::new(Vec::new()));
             let seen = Arc::clone(&requests);
+            let answer = Arc::new(answer);
             thread::spawn(move || {
                 for conn in listener.incoming() {
                     let Ok(mut conn) = conn else { return };
                     let seen = Arc::clone(&seen);
+                    let answer = Arc::clone(&answer);
                     thread::spawn(move || {
                         let mut reader = BufReader::new(conn.try_clone().expect("clone"));
                         loop {
@@ -1062,6 +1205,7 @@ mod tests {
                             if reader.read_line(&mut line).unwrap_or(0) == 0 {
                                 return;
                             }
+                            let mut headers = Vec::new();
                             let mut content_length = 0usize;
                             loop {
                                 let mut header = String::new();
@@ -1071,23 +1215,22 @@ mod tests {
                                 if header == "\r\n" {
                                     break;
                                 }
-                                let header = header.to_ascii_lowercase();
+                                let header = header.trim().to_ascii_lowercase();
                                 if let Some(len) = header.strip_prefix("content-length:") {
                                     content_length = len.trim().parse().expect("length");
                                 }
+                                headers.push(header);
                             }
-                            // A batch request carries a body, which must be read off before the
-                            // next request's line.
+                            // A batch or an upload carries a body, which must be read off before
+                            // the next request's line.
                             let mut sent = vec![0u8; content_length];
                             if reader.read_exact(&mut sent).is_err() {
                                 return;
                             }
-                            seen.lock().expect("requests").push(line.trim().to_string());
-                            let answer = format!(
-                                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\n\r\n{body}",
-                                body.len()
-                            );
-                            if conn.write_all(answer.as_bytes()).is_err() {
+                            let line = line.trim().to_string();
+                            let reply = answer(&line, &headers);
+                            seen.lock().expect("requests").push(line);
+                            if conn.write_all(reply.as_bytes()).is_err() {
                                 return;
                             }
                         }
@@ -1294,21 +1437,269 @@ mod tests {
         );
     }
 
-    // ---- stalled reads, through the real client ---------------------------
-
-    /// An Azure provider whose store is `endpoint`, its usage counted on `meter`.
-    fn stalling_provider(endpoint: &Endpoint, meter: &Arc<UsageMeter>) -> AzureStorageProvider {
+    /// A provider for `container` whose store is the real Azure client, unsigned, sent to the
+    /// plain-HTTP endpoint at `url`.
+    fn endpoint_provider(url: &str, container: &str) -> AzureStorageProvider {
         let store = MicrosoftAzureBuilder::new()
-            .with_account(STALL_ACCOUNT)
-            .with_container_name(STALL_CONTAINER)
-            .with_endpoint(endpoint.url.clone())
+            .with_account(ENDPOINT_ACCOUNT)
+            .with_container_name(container)
+            .with_endpoint(url.to_string())
             .with_skip_signature(true)
             .with_client_options(tuned_client_options().with_allow_http(true))
             .with_retry(retry::config())
             .build()
             .expect("store");
-        AzureStorageProvider::from_object_store(STALL_CONTAINER, store)
-            .with_usage_meter(Arc::clone(meter))
+        AzureStorageProvider::from_object_store(container, store)
+    }
+
+    // ---- a multipart commit refused on its retry -------------------------
+
+    /// The container and blob the multipart tests upload to.
+    const UPLOAD_CONTAINER: &str = "data";
+    const UPLOAD_BLOB: &str = "data/seg-1.sf.parquet";
+
+    /// The parts each multipart test uploads.
+    const UPLOAD_PARTS: [&[u8]; 2] = [b"first part", b"second"];
+
+    /// The header the upload's [`retry::CreateId`] comes in on, as the endpoint lowercases it.
+    const STAMP_HEADER: &str = "x-ms-meta-infinocreateid:";
+
+    /// The stamp of an earlier upload to the same blob.
+    const OTHER_STAMP: &str = "an-earlier-upload";
+
+    /// The headers of a write the service accepted.
+    const WRITTEN_HEADERS: &str = "ETag: \"0x1\"\r\n";
+
+    /// The service's answer to a Put Block List that names a block the blob holds committed.
+    const INVALID_BLOCK_LIST_BODY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><Error>\
+        <Code>InvalidBlockList</Code><Message>The specified block list is invalid.</Message></Error>";
+
+    /// The service's answer to a Put Block List whose body is not a block list.
+    const INVALID_XML_BODY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><Error>\
+        <Code>InvalidXmlDocument</Code><Message>XML specified is not syntactically valid.</Message></Error>";
+
+    /// A busy service, which the client retries.
+    fn busy() -> String {
+        response(
+            "503 Service Unavailable",
+            "",
+            "<Error><Code>ServerBusy</Code></Error>",
+        )
+    }
+
+    /// A Put Block List refused for naming blocks the blob holds committed.
+    fn invalid_block_list() -> String {
+        response("400 Bad Request", "", INVALID_BLOCK_LIST_BODY)
+    }
+
+    /// A write the service accepted: a block, or a committed block list.
+    fn created() -> String {
+        response("201 Created", WRITTEN_HEADERS, "")
+    }
+
+    /// How long the endpoint holds a HEAD it was told to stall, far past the bound on the settle.
+    const HEAD_STALL: Duration = Duration::from_secs(30);
+
+    /// The blob a HEAD finds after the refused commit.
+    enum Blob {
+        Missing,
+        /// A blob this upload committed, but the service holds the HEAD for [`HEAD_STALL`].
+        Stalls,
+        /// A blob of `size` bytes stamped by this upload, or by [`OTHER_STAMP`] when not `ours`.
+        Present {
+            size: u64,
+            ours: bool,
+        },
+    }
+
+    /// The whole size of [`UPLOAD_PARTS`].
+    fn upload_size() -> u64 {
+        UPLOAD_PARTS.iter().map(|part| part.len() as u64).sum()
+    }
+
+    /// Upload [`UPLOAD_PARTS`] to [`UPLOAD_BLOB`] through the real Azure client, against an
+    /// endpoint that answers its Put Block List requests with `block_lists` in turn and a HEAD
+    /// with `blob`. Answers the upload's `complete` and every request line the endpoint saw.
+    async fn complete_against(
+        block_lists: Vec<String>,
+        blob: Blob,
+    ) -> (ObjectStoreResult<PutResult>, Vec<String>) {
+        let block_lists = Mutex::new(VecDeque::from(block_lists));
+        let stamp = Mutex::new(String::new());
+        let endpoint = RecordingEndpoint::serving(move |line, headers| {
+            if line.contains("comp=blocklist") {
+                if let Some(sent) = headers.iter().find_map(|h| h.strip_prefix(STAMP_HEADER)) {
+                    *stamp.lock().expect("stamp") = sent.trim().to_string();
+                }
+                return block_lists
+                    .lock()
+                    .expect("block lists")
+                    .pop_front()
+                    .expect("a scripted answer for each block list");
+            }
+            if !line.starts_with("HEAD ") {
+                return created();
+            }
+            let (size, ours) = match &blob {
+                Blob::Missing => return response("404 Not Found", "", ""),
+                Blob::Stalls => {
+                    thread::sleep(HEAD_STALL);
+                    (upload_size(), true)
+                }
+                Blob::Present { size, ours } => (*size, *ours),
+            };
+            let stamp = if ours {
+                stamp.lock().expect("stamp").clone()
+            } else {
+                OTHER_STAMP.to_string()
+            };
+            // A HEAD's length is the blob's, and no body follows.
+            format!(
+                "HTTP/1.1 200 OK\r\n{WRITTEN_HEADERS}\
+                 Last-Modified: Tue, 15 Dec 2026 10:00:00 GMT\r\n\
+                 x-ms-meta-infinocreateid: {stamp}\r\nContent-Length: {size}\r\n\r\n"
+            )
+        });
+        let provider = endpoint_provider(&endpoint.url, UPLOAD_CONTAINER);
+        let mut upload = provider.put_multipart(UPLOAD_BLOB).await.expect("upload");
+        for part in UPLOAD_PARTS {
+            upload
+                .put_part(PutPayload::from_static(part))
+                .await
+                .expect("part");
+        }
+        let answer = upload.complete().await;
+        (answer, endpoint.requests())
+    }
+
+    /// How many of `requests` are a HEAD.
+    fn heads(requests: &[String]) -> usize {
+        requests.iter().filter(|r| r.starts_with("HEAD ")).count()
+    }
+
+    /// The service's own error, as the store answered it.
+    fn assert_refused(answer: ObjectStoreResult<PutResult>, code: &str) {
+        let err = answer.expect_err("refused");
+        assert!(matches!(err, ObjError::Generic { .. }), "{err:?}");
+        assert!(err.to_string().contains(code), "{err}");
+    }
+
+    /// The first Put Block List commits but the client does not hear it, so its retry is refused
+    /// with InvalidBlockList. The blob holds this upload's stamp and size: the upload is complete,
+    /// settled by one HEAD. Before, the refusal failed the commit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_list_refused_on_its_retry_completes_when_its_blob_landed() {
+        let blob = Blob::Present {
+            size: upload_size(),
+            ours: true,
+        };
+        let (answer, requests) = complete_against(vec![busy(), invalid_block_list()], blob).await;
+        let put = answer.expect("the blob is this upload's own commit");
+        assert_eq!(put.e_tag.as_deref(), Some("\"0x1\""));
+        assert_eq!(heads(&requests), 1, "{requests:?}");
+    }
+
+    /// A blob of another size is not this upload's commit, so the refusal stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_list_refused_on_its_retry_fails_when_its_blob_has_another_size() {
+        let blob = Blob::Present {
+            size: upload_size() + 1,
+            ours: true,
+        };
+        let (answer, requests) = complete_against(vec![busy(), invalid_block_list()], blob).await;
+        assert_refused(answer, INVALID_BLOCK_LIST);
+        assert_eq!(heads(&requests), 1, "{requests:?}");
+    }
+
+    /// A blob smaller than the upload is no more its commit than a bigger one: the size must be
+    /// the upload's exactly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_list_refused_on_its_retry_fails_when_its_blob_is_smaller() {
+        let blob = Blob::Present {
+            size: upload_size() - 1,
+            ours: true,
+        };
+        let (answer, requests) = complete_against(vec![busy(), invalid_block_list()], blob).await;
+        assert_refused(answer, INVALID_BLOCK_LIST);
+        assert_eq!(heads(&requests), 1, "{requests:?}");
+    }
+
+    /// A HEAD the service holds is abandoned at the bound on the settle, and the refusal stands.
+    /// The held HEAD would have found this upload's own blob, so a settle that waited for it, or
+    /// that completed the upload when the bound fired, would not return the refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_list_refused_on_its_retry_fails_when_its_settling_head_hangs() {
+        let started = Instant::now();
+        let (answer, _) = complete_against(vec![busy(), invalid_block_list()], Blob::Stalls).await;
+        assert_refused(answer, INVALID_BLOCK_LIST);
+        assert!(
+            started.elapsed() < HEAD_STALL,
+            "waited {:?} for the HEAD",
+            started.elapsed()
+        );
+    }
+
+    /// No blob means nothing committed, so the refusal stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_list_refused_on_its_retry_fails_when_no_blob_landed() {
+        let (answer, requests) =
+            complete_against(vec![busy(), invalid_block_list()], Blob::Missing).await;
+        assert_refused(answer, INVALID_BLOCK_LIST);
+        assert_eq!(heads(&requests), 1, "{requests:?}");
+    }
+
+    /// A blob of the right size from an earlier upload to the same name is not this upload's
+    /// commit, so the refusal stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_list_refused_on_its_retry_fails_when_the_blob_is_another_upload_s() {
+        let blob = Blob::Present {
+            size: upload_size(),
+            ours: false,
+        };
+        let (answer, requests) = complete_against(vec![busy(), invalid_block_list()], blob).await;
+        assert_refused(answer, INVALID_BLOCK_LIST);
+        assert_eq!(heads(&requests), 1, "{requests:?}");
+    }
+
+    /// Refused on its first try, a block list really is invalid: no HEAD, the refusal stands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_list_refused_on_its_first_try_sends_no_head() {
+        let blob = Blob::Present {
+            size: upload_size(),
+            ours: true,
+        };
+        let (answer, requests) = complete_against(vec![invalid_block_list()], blob).await;
+        assert_refused(answer, INVALID_BLOCK_LIST);
+        assert_eq!(heads(&requests), 0, "{requests:?}");
+    }
+
+    /// Any other refusal of a retry is the service's answer as it was: no HEAD.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn another_refusal_of_a_retried_block_list_sends_no_head() {
+        let blob = Blob::Present {
+            size: upload_size(),
+            ours: true,
+        };
+        let invalid_xml = response("400 Bad Request", "", INVALID_XML_BODY);
+        let (answer, requests) = complete_against(vec![busy(), invalid_xml], blob).await;
+        assert_refused(answer, "InvalidXmlDocument");
+        assert_eq!(heads(&requests), 0, "{requests:?}");
+    }
+
+    /// A commit the client hears costs no request beyond the blocks and the block list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_committed_block_list_sends_no_head() {
+        let (answer, requests) = complete_against(vec![created()], Blob::Missing).await;
+        answer.expect("committed");
+        assert_eq!(requests.len(), UPLOAD_PARTS.len() + 1, "{requests:?}");
+        assert_eq!(heads(&requests), 0, "{requests:?}");
+    }
+
+    // ---- stalled reads, through the real client ---------------------------
+
+    /// An Azure provider whose store is `endpoint`, its usage counted on `meter`.
+    fn stalling_provider(endpoint: &Endpoint, meter: &Arc<UsageMeter>) -> AzureStorageProvider {
+        endpoint_provider(&endpoint.url, STALL_CONTAINER).with_usage_meter(Arc::clone(meter))
     }
 
     /// Through the real Azure client: a range GET whose headers never arrive gets a second request
