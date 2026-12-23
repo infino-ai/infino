@@ -42,8 +42,8 @@ use datafusion::{
     error::Result as DfResult,
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
-        ExecutionPlan, aggregates::AggregateExec, filter::FilterExec, repartition::RepartitionExec,
-        sorts::sort::SortExec,
+        ExecutionPlan, LimitBehavior, aggregates::AggregateExec, filter::FilterExec,
+        repartition::RepartitionExec, sorts::sort::SortExec,
     },
 };
 
@@ -85,8 +85,15 @@ fn mark_under_limit(plan: &Arc<dyn ExecutionPlan>, limited: bool) {
     {
         read_ahead.set_may_stop_early();
     }
-    let passes_rows_on = plan.supports_limit_pushdown()
-        || plan.is::<FilterExec>()
+    // A node a limit may pass, and a limit node itself; not a window, which
+    // reads ahead of the rows it hands on.
+    let passes_rows_on = matches!(
+        plan.limit_behavior(),
+        LimitBehavior::MoveToInput
+            | LimitBehavior::CopyToChildren
+            | LimitBehavior::Merge
+            | LimitBehavior::Limit { .. }
+    ) || plan.is::<FilterExec>()
         || plan.is::<RepartitionExec>()
         || plan.is::<MeteredExec>();
     // A limit node's fetch is its `LIMIT`; an `OFFSET` alone has none.
@@ -184,6 +191,9 @@ mod tests {
     }
 
     /// `SELECT a ... GROUP BY a`, with `limit` as a `DISTINCT ... LIMIT` has it.
+    /// DataFusion keeps the rule-facing way to build that shape internal, so
+    /// the test sets it with the deprecated setter.
+    #[expect(deprecated)]
     fn group_by_a(input: Arc<dyn ExecutionPlan>, limit: Option<LimitOptions>) -> AggregateExec {
         let a = col("a", &schema()).expect("a");
         AggregateExec::try_new(
@@ -195,7 +205,7 @@ mod tests {
             schema(),
         )
         .expect("aggregate")
-        .with_limit_options(limit)
+        .with_new_limit_options(limit)
     }
 
     fn a_gt_5(input: Arc<dyn ExecutionPlan>) -> FilterExec {

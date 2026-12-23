@@ -1723,7 +1723,7 @@ fn comparison_range(
     else {
         return CandidatePlan::Unbounded;
     };
-    let Some((_, key)) = literal_key(value, data_type) else {
+    let Some((kind, key)) = literal_key(value, data_type) else {
         return CandidatePlan::Unbounded;
     };
     // `literal < column` is `column > literal`.
@@ -1740,12 +1740,15 @@ fn comparison_range(
     // the predicate's exactly. An interval past either end of the keys
     // holds nothing.
     const EMPTY: (u64, u64) = (u64::MAX, 0);
+    // A zero compares as both zeros do: the comparison is IEEE 754's, where
+    // `-0.0 = 0.0`, though the keys order `-0.0` below `0.0`.
+    let (below, above) = zero_keys(kind, key).unwrap_or((key, key));
     let (lo, hi) = match op {
-        Operator::Eq => (key, key),
-        Operator::GtEq => (key, u64::MAX),
-        Operator::LtEq => (0, key),
-        Operator::Gt => key.checked_add(1).map_or(EMPTY, |next| (next, u64::MAX)),
-        Operator::Lt => key.checked_sub(1).map_or(EMPTY, |prev| (0, prev)),
+        Operator::Eq => (below, above),
+        Operator::GtEq => (below, u64::MAX),
+        Operator::LtEq => (0, above),
+        Operator::Gt => above.checked_add(1).map_or(EMPTY, |next| (next, u64::MAX)),
+        Operator::Lt => below.checked_sub(1).map_or(EMPTY, |prev| (0, prev)),
         _ => return CandidatePlan::Unbounded,
     };
     CandidatePlan::Range {
@@ -1830,11 +1833,12 @@ fn between_range(between: &Between, range_cols: &RangeColumns) -> CandidatePlan 
         return CandidatePlan::Unbounded;
     };
     match (literal_key(low, data_type), literal_key(high, data_type)) {
-        (Some((_, lo)), Some((_, hi))) => CandidatePlan::Range {
+        (Some((low_kind, lo)), Some((high_kind, hi))) => CandidatePlan::Range {
             field: *field,
             data_type: data_type.clone(),
-            lo,
-            hi,
+            // A zero bound takes in both zeros, as in [`comparison_range`].
+            lo: zero_keys(low_kind, lo).map_or(lo, |(below, _)| below),
+            hi: zero_keys(high_kind, hi).map_or(hi, |(_, above)| above),
         },
         _ => CandidatePlan::Unbounded,
     }
@@ -1893,6 +1897,13 @@ pub(crate) fn literal_key(value: &ScalarValue, data_type: &DataType) -> Option<(
             }
         }
     }
+}
+
+/// The keys of `-0.0` and `0.0` when `key` is a float key of either zero:
+/// SQL compares the two equal, so an interval reaching one takes in both.
+fn zero_keys(kind: KeyKind, key: u64) -> Option<(u64, u64)> {
+    let zeros = (float_key(-0.0), float_key(0.0));
+    (kind == KeyKind::Float && (key == zeros.0 || key == zeros.1)).then_some(zeros)
 }
 
 /// An integer literal's value, whatever its width and sign.
@@ -3670,12 +3681,32 @@ mod tests {
     }
 
     #[test]
-    fn a_float_zero_is_its_own_key_and_a_nan_or_an_inexact_integer_bounds_nothing() {
-        // Arrow orders `-0.0` below `0.0`, so each is one key.
-        assert_eq!(
-            range_plan(&[col("price").eq(lit(0.0f64))]),
-            range("price", float_key(0.0), float_key(0.0))
-        );
+    fn a_float_zero_takes_in_both_zeros_and_a_nan_or_an_inexact_integer_bounds_nothing() {
+        // The keys order `-0.0` below `0.0`; SQL holds them equal, so an
+        // interval reaching either zero takes in both.
+        let (negative, positive) = (float_key(-0.0), float_key(0.0));
+        for zero in [0.0f64, -0.0] {
+            assert_eq!(
+                range_plan(&[col("price").eq(lit(zero))]),
+                range("price", negative, positive)
+            );
+            assert_eq!(
+                range_plan(&[col("price").gt_eq(lit(zero))]),
+                range("price", negative, u64::MAX)
+            );
+            assert_eq!(
+                range_plan(&[col("price").gt(lit(zero))]),
+                range("price", positive + 1, u64::MAX)
+            );
+            assert_eq!(
+                range_plan(&[col("price").lt(lit(zero))]),
+                range("price", 0, negative - 1)
+            );
+            assert_eq!(
+                range_plan(&[col("price").lt_eq(lit(zero))]),
+                range("price", 0, positive)
+            );
+        }
         assert_eq!(
             range_plan(&[col("price").gt(lit(f64::NAN))]),
             CandidatePlan::Unbounded

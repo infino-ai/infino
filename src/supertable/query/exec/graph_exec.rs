@@ -47,11 +47,11 @@ use arrow_schema::{DataType, SchemaRef};
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider},
-    common::Statistics,
+    common::{Statistics, tree_node::TreeNodeRecursion},
     error::{DataFusionError, Result as DfResult},
     execution::TaskContext,
     logical_expr::{Cast, Expr, TableType, TryCast},
-    physical_expr::EquivalenceProperties,
+    physical_expr::{EquivalenceProperties, PhysicalExpr},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         SendableRecordBatchStream,
@@ -238,7 +238,7 @@ impl TableProvider for GraphTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -272,7 +272,7 @@ impl TableProvider for GraphTable {
             traversal: self.traversal,
             scalar_schema: Arc::clone(&self.scalar_schema),
             output_schema: Arc::clone(&self.output_schema),
-            projection: projection.cloned(),
+            projection: projection.map(<[usize]>::to_vec),
             projected_schema,
             cache,
             statistics,
@@ -331,6 +331,13 @@ impl DisplayAs for GraphExec {
 impl ExecutionPlan for GraphExec {
     fn name(&self) -> &'static str {
         "GraphExec"
+    }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {

@@ -48,6 +48,7 @@ use crate::{
     },
     supertable::{
         manifest::ManifestSnapshot,
+        query::json_index::spells_position,
         schema::{
             LegacyNames, PhysicalKind, PhysicalSchema, TableSchema, cast::CAST_OPTIONS,
             map::FileSchemaMap,
@@ -204,7 +205,11 @@ impl TableExprAdapter {
             .map(|key| match key.downcast_ref::<Literal>()?.value() {
                 ScalarValue::Utf8(Some(k))
                 | ScalarValue::LargeUtf8(Some(k))
-                | ScalarValue::Utf8View(Some(k)) => Some(k.as_str()),
+                | ScalarValue::Utf8View(Some(k))
+                    if !spells_position(k) =>
+                {
+                    Some(k.as_str())
+                }
                 _ => None,
             })
             .collect::<Option<Vec<&str>>>()

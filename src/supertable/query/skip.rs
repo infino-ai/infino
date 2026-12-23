@@ -580,8 +580,8 @@ pub(crate) fn scalar_value_may_match(
         return true;
     };
     let (min, max) = (&min, &max);
-    let cmp_v_min = v.partial_cmp(min);
-    let cmp_v_max = v.partial_cmp(max);
+    let cmp_v_min = compare_as_sql(&v, min);
+    let cmp_v_max = compare_as_sql(&v, max);
     match op {
         // keep iff min <= v <= max
         ScalarOp::Eq => match (cmp_v_min, cmp_v_max) {
@@ -590,7 +590,7 @@ pub(crate) fn scalar_value_may_match(
         },
         // prune only when the superfile is a single constant == v
         ScalarOp::NotEq => {
-            let constant = min.partial_cmp(max) == Some(Ordering::Equal);
+            let constant = compare_as_sql(min, max) == Some(Ordering::Equal);
             let equals_v = cmp_v_min == Some(Ordering::Equal);
             !(constant && equals_v)
         }
@@ -615,6 +615,35 @@ pub(crate) fn scalar_value_may_match(
 /// lexicographic bounds of a string column against a number, say — says
 /// nothing about the column's range in the literal's type, so it is never
 /// compared.
+/// How SQL compares `a` with `b`: as [`ScalarValue`] orders them, except
+/// that a float `-0.0` and `0.0` are equal, as IEEE 754 and DataFusion's
+/// comparison kernels have them. `ScalarValue` orders floats totally, with
+/// `-0.0` below `0.0`.
+///
+/// Comparing a column's bounds this way stays sound: its rows lie between
+/// them in the total order, which only splits values IEEE 754 holds equal,
+/// so a value IEEE 754 puts below the lowest bound is below every row.
+pub(crate) fn compare_as_sql(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
+    match (a, b) {
+        (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b)))
+            if *a == 0.0 && *b == 0.0 =>
+        {
+            Some(Ordering::Equal)
+        }
+        (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b)))
+            if *a == 0.0 && *b == 0.0 =>
+        {
+            Some(Ordering::Equal)
+        }
+        (ScalarValue::Float16(Some(a)), ScalarValue::Float16(Some(b)))
+            if f32::from(*a) == 0.0 && f32::from(*b) == 0.0 =>
+        {
+            Some(Ordering::Equal)
+        }
+        _ => a.partial_cmp(b),
+    }
+}
+
 fn comparable(
     value: &ScalarValue,
     min: &ScalarValue,

@@ -7304,7 +7304,6 @@ mod tests {
     use parquet::{
         file::{
             metadata::{ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData},
-            page_index::column_index::ColumnIndexMetaData,
             statistics::Statistics,
         },
         schema::{parser::parse_message_type, types::SchemaDescriptor},
@@ -10203,8 +10202,7 @@ mod tests {
     /// Per row group and column chunk of `metadata`: whether the chunk has
     /// a dictionary page, a column index entry and an offset index entry.
     fn page_index_shape(metadata: &ParquetMetaData) -> Vec<Vec<(bool, bool, bool)>> {
-        let columns = metadata.column_index();
-        let offsets = metadata.offset_index();
+        let index = metadata.page_index();
         metadata
             .row_groups()
             .iter()
@@ -10214,10 +10212,12 @@ mod tests {
                     .map(|c| {
                         (
                             group.column(c).dictionary_page_offset().is_some(),
-                            columns.is_some_and(|index| {
-                                !matches!(index[g][c], ColumnIndexMetaData::NONE)
+                            index.is_some_and(|index| index.column_index(g, c).is_some()),
+                            index.is_some_and(|index| {
+                                index
+                                    .page_locations(g, c)
+                                    .is_some_and(|pages| !pages.is_empty())
                             }),
-                            offsets.is_some_and(|index| !index[g][c].page_locations().is_empty()),
                         )
                     })
                     .collect()
@@ -10308,11 +10308,17 @@ mod tests {
         );
         let merge = reader.arrow_metadata(true).expect("merge metadata");
         assert!(
-            merge.metadata().offset_index().is_some(),
+            merge
+                .metadata()
+                .page_index()
+                .is_some_and(|i| i.has_offset_indexes()),
             "the merge skips by it"
         );
         assert!(
-            merge.metadata().column_index().is_none(),
+            !merge
+                .metadata()
+                .page_index()
+                .is_some_and(|i| i.has_column_indexes()),
             "the merge reads no column index"
         );
         assert!(
@@ -10323,8 +10329,11 @@ mod tests {
             .parquet_metadata_with_page_index()
             .await
             .expect("query page index");
-        assert!(query.column_index().is_some(), "a query still prunes by it");
-        assert!(query.offset_index().is_some());
+        assert!(
+            query.page_index().is_some_and(|i| i.has_column_indexes()),
+            "a query still prunes by it"
+        );
+        assert!(query.page_index().is_some_and(|i| i.has_offset_indexes()));
         assert!(
             page_index_shape(&query)
                 .iter()
@@ -10600,7 +10609,10 @@ mod tests {
         assert!(reader.parquet_metadata().num_row_groups() > 1);
         let metadata = reader.arrow_metadata(true).expect("indexed metadata");
         assert!(
-            metadata.metadata().offset_index().is_some(),
+            metadata
+                .metadata()
+                .page_index()
+                .is_some_and(|i| i.has_offset_indexes()),
             "the page index is loaded"
         );
         for case in 0..CASES {
@@ -12741,7 +12753,7 @@ mod tests {
             .await
             .expect("load the page index");
         assert!(
-            loaded.offset_index().is_some(),
+            loaded.page_index().is_some_and(|i| i.has_offset_indexes()),
             "the fixture must carry a page index, or nothing here is tested"
         );
 

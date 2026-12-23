@@ -86,8 +86,8 @@ use datafusion::{
     },
     functions_aggregate::{count::count_all, expr_fn::count},
     logical_expr::{
-        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, TableScan, lit,
-        simplify::SimplifyContext, utils::split_conjunction,
+        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, ScalarUDF,
+        TableScan, lit, simplify::SimplifyContext, utils::split_conjunction,
     },
     optimizer::simplify_expressions::ExprSimplifier,
 };
@@ -124,6 +124,7 @@ use crate::{
             },
             json_aggregate_presence::AggregatePathPresence,
             json_functions::register_json_functions,
+            levenshtein::Levenshtein,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
             range_counts::RangeBucket,
             range_top_k::RangeTopK,
@@ -688,6 +689,9 @@ pub(crate) fn sql_session_context(
     // functions belong to the session, not to a table, so every copy of a
     // template carries them.
     register_json_functions(&ctx);
+    // DataFusion's `levenshtein` with its arguments of one string type, so a
+    // literal beside a `LargeUtf8` column reads it.
+    ctx.register_udf(ScalarUDF::from(Levenshtein::new()));
     Ok(ctx)
 }
 
