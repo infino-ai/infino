@@ -302,6 +302,27 @@ pub struct SupertableSettings {
     /// [`CrcVerification`]. Takes precedence over
     /// [`Self::verify_crc_on_open`] when both are set.
     pub crc_verification: Option<CrcVerification>,
+
+    /// How the Parquet body of a table with no full-text or vector index is
+    /// written. See [`SqlLayoutSettings`].
+    pub sql_layout: SqlLayoutSettings,
+}
+
+/// How the Parquet body of a table with no full-text or vector index is
+/// written: its row-group size, and the codec of its numeric and of its
+/// string columns. Each unset field keeps the engine's default (65,536-row
+/// row groups, zstd level 3). A table with an index keeps the defaults,
+/// which its index sections are laid out against.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SqlLayoutSettings {
+    /// Rows per row group.
+    pub row_group_rows: Option<usize>,
+    /// Codec of every column that is not a string or binary column, as
+    /// Parquet names it: `lz4_raw`, `snappy`, `zstd(1)`, `uncompressed`.
+    pub numeric_compression: Option<String>,
+    /// Codec of every string and binary column, named the same way.
+    pub string_compression: Option<String>,
 }
 
 /// When the engine verifies a superfile's stored checksums.
@@ -391,6 +412,7 @@ impl Default for SupertableSettings {
             superfile_buffer_split_mb: DEFAULT_SUPERFILE_BUFFER_SPLIT_MB,
             verify_crc_on_open: None,
             crc_verification: None,
+            sql_layout: SqlLayoutSettings::default(),
         }
     }
 }

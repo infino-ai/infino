@@ -651,7 +651,9 @@ impl From<SupertableBuildError> for InfinoError {
                 InfinoError::Schema(SchemaError::Invalid { reason: message })
             }
             // A bad setting: a zero hydrate `target_rows`.
-            SupertableBuildError::HydrateZeroTargetRows => InfinoError::Config(message),
+            SupertableBuildError::HydrateZeroTargetRows | SupertableBuildError::SqlLayout(_) => {
+                InfinoError::Config(message)
+            }
             // An input superfile in a format this engine does not read.
             SupertableBuildError::Unsupported(_) => InfinoError::Unsupported(message),
             // The caller's input reader failing during hydrate: I/O on their side.
