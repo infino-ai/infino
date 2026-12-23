@@ -50,7 +50,8 @@ pub struct AggregateSet {
     /// Shared with the entry built from it, and from there with every list
     /// that carries the entry forward (see [`ManifestPartEntry`]).
     pub scalar_stats_agg: Arc<HashMap<FieldId, ScalarStatsAgg>>,
-    pub fts_summary_agg: BTreeMap<FieldId, FtsSummaryAgg>,
+    /// Shared the same way.
+    pub fts_summary_agg: Arc<BTreeMap<FieldId, FtsSummaryAgg>>,
 }
 
 /// Build the aggregate set for one manifest part from its
@@ -69,7 +70,7 @@ pub fn compute(
             .map(|b| AggregateSet {
                 id_range: (b.id_range.0, b.id_range.1),
                 scalar_stats_agg: Arc::clone(&b.scalar_stats_agg),
-                fts_summary_agg: b.fts_summary_agg.clone(),
+                fts_summary_agg: Arc::clone(&b.fts_summary_agg),
             })
             .unwrap_or_default();
     }
@@ -118,7 +119,7 @@ pub fn compute(
     AggregateSet {
         id_range: (id_min, id_max),
         scalar_stats_agg: Arc::new(scalar_stats_agg),
-        fts_summary_agg,
+        fts_summary_agg: Arc::new(fts_summary_agg),
     }
 }
 
@@ -277,7 +278,7 @@ mod tests {
             routing: None,
             id_range,
             scalar_stats_agg: Arc::new(scalar_stats_agg),
-            fts_summary_agg: BTreeMap::new(),
+            fts_summary_agg: Default::default(),
             fts_length_totals: None,
             summaries: None,
         }
@@ -627,8 +628,15 @@ mod tests {
     fn compute_empty_superfiles_with_base_part_returns_base_aggregates() {
         // No new superfiles, but an existing part is supplied → `compute`
         // carries the base part's aggregates forward verbatim (the rebalance
-        // "nothing new for this partition" case).
-        let base = base_entry((100, 200), scalar_i64("n", vec![5, 9]));
+        // "nothing new for this partition" case), shared rather than copied.
+        let mut base = base_entry((100, 200), scalar_i64("n", vec![5, 9]));
+        base.fts_summary_agg = Arc::new(BTreeMap::from([(
+            fid("body"),
+            FtsSummaryAgg {
+                n_terms_distinct: 7,
+                ..FtsSummaryAgg::default()
+            },
+        )]));
         let aggs = compute(&[], Some(&base));
         assert_eq!(aggs.id_range, (100, 200));
         let n = aggs
@@ -637,8 +645,8 @@ mod tests {
             .expect("n carried forward");
         assert_eq!(i64_val(&n.min), 5);
         assert_eq!(i64_val(&n.max), 9);
-        // fts aggregates are carried over as-is (empty here).
-        assert!(aggs.fts_summary_agg.is_empty());
+        assert!(Arc::ptr_eq(&aggs.scalar_stats_agg, &base.scalar_stats_agg));
+        assert!(Arc::ptr_eq(&aggs.fts_summary_agg, &base.fts_summary_agg));
     }
 
     #[test]
