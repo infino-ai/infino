@@ -62,7 +62,12 @@ impl ScalarUDFImpl for Levenshtein {
                 arg_types.len()
             );
         };
-        match string_coercion(first, second).or_else(|| binary_to_string_coercion(first, second)) {
+        let (left, right) = match (text_type(first), text_type(second)) {
+            (DataType::Null, DataType::Null) => (DataType::Utf8, DataType::Utf8),
+            (DataType::Null, other) | (other, DataType::Null) => (other.clone(), other),
+            pair => pair,
+        };
+        match string_coercion(&left, &right).or_else(|| binary_to_string_coercion(&left, &right)) {
             Some(common) => Ok(vec![common.clone(), common]),
             None => plan_err!("{NAME} takes two strings, not {first} and {second}"),
         }
@@ -81,9 +86,20 @@ impl ScalarUDFImpl for Levenshtein {
     }
 }
 
+/// The type an argument's values are read in: a dictionary's values, as
+/// DataFusion's own signature unwraps them, and anything else as it is.
+fn text_type(arg: &DataType) -> DataType {
+    match arg {
+        DataType::Dictionary(_, values) => text_type(values),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use arrow_array::{LargeStringArray, RecordBatch, cast::AsArray};
+    use arrow_array::{
+        Array, DictionaryArray, LargeStringArray, RecordBatch, cast::AsArray, types::Int32Type,
+    };
     use arrow_schema::{Field, Schema};
     use datafusion::{arrow::datatypes::Int64Type, prelude::SessionContext};
 
@@ -130,5 +146,60 @@ mod tests {
                 .collect();
             assert_eq!(distances, vec![0, 1, 8], "{sql}");
         }
+    }
+
+    /// A `NULL` argument gives a null distance, and a dictionary-encoded
+    /// column is read as its values, as DataFusion's own function reads them.
+    #[tokio::test]
+    async fn a_null_or_a_dictionary_column_plans_and_reads() {
+        let ctx = SessionContext::new();
+        ctx.register_udf(ScalarUDF::from(Levenshtein::new()));
+        let values: DictionaryArray<Int32Type> = vec!["connection", "conection", "kitten"]
+            .into_iter()
+            .collect();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "body",
+            values.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(values)]).expect("batch");
+        ctx.register_batch("logs", batch).expect("register");
+        let read = |sql: &'static str| {
+            let ctx = ctx.clone();
+            async move {
+                let batches = ctx
+                    .sql(sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                    .collect()
+                    .await
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                batches
+                    .iter()
+                    .flat_map(|b| {
+                        let d = b.column(0).as_primitive::<Int64Type>();
+                        (0..d.len())
+                            .map(|i| d.is_valid(i).then(|| d.value(i)))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<Option<i64>>>()
+            }
+        };
+        assert_eq!(
+            read("SELECT CAST(levenshtein('connection', body) AS BIGINT) FROM logs").await,
+            vec![Some(0), Some(1), Some(8)]
+        );
+        assert_eq!(
+            read("SELECT CAST(levenshtein(NULL, body) AS BIGINT) FROM logs").await,
+            vec![None, None, None]
+        );
+        assert_eq!(
+            read("SELECT CAST(levenshtein(body, NULL) AS BIGINT) FROM logs").await,
+            vec![None, None, None]
+        );
+        assert_eq!(
+            read("SELECT CAST(levenshtein(NULL, NULL) AS BIGINT)").await,
+            vec![None]
+        );
     }
 }
