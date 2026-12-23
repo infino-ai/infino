@@ -45,6 +45,7 @@ pub(crate) mod json_functions;
 pub(crate) mod json_index;
 pub(crate) mod json_paths_scan;
 pub(crate) mod limit_stage;
+pub(crate) mod limited_groups;
 pub(crate) mod match_order;
 pub mod multi_field;
 pub(crate) mod nan_bounds;

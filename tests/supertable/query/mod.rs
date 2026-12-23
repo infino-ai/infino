@@ -14,6 +14,7 @@ pub mod hybrid_search;
 mod id_resolve;
 mod json_functions;
 mod json_path_index;
+mod limited_groups;
 pub mod match_search;
 mod op_stats;
 mod phrase_prune;
