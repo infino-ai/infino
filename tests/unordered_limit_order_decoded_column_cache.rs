@@ -54,7 +54,7 @@ fn kept_columns_config() {
         // touches the environment or the configuration, so no other thread
         // reads either while it is set.
         unsafe { env::set_var("XDG_CONFIG_HOME", config.path()) };
-        assert_eq!(global().memory.decoded_column_cache_bytes, KEPT_BYTES);
+        assert_eq!(global().memory.decoded_column_cache_bytes, Some(KEPT_BYTES));
     });
 }
 

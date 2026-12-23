@@ -11,7 +11,9 @@
 //! read it instead of the pages ([`CachedScanExec`]).
 //!
 //! One cache serves the process, bounded by `memory.decoded_column_cache_bytes`
-//! or, when the embedder sized it first, by [`set_decoded_column_cache_bytes`];
+//! (unset, a share of the process's SQL memory limit, or of the host's memory
+//! without one) or, when the embedder sized it first, by
+//! [`set_decoded_column_cache_bytes`];
 //! the least recently used arrays leave first. At a size of `0` there is none,
 //! and every scan decodes as it always has.
 //!
@@ -45,11 +47,12 @@ use std::{
 
 use arrow_array::ArrayRef;
 use rustc_hash::FxBuildHasher;
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::{
-    config,
-    memory::register_kept,
+    config::{self, DECODED_COLUMN_CACHE_LIMIT_PERCENT, FALLBACK_DECODED_COLUMN_CACHE_BYTES},
+    memory::{process_limit, register_kept},
+    runtime_metrics::rss::total_memory_bytes,
     supertable::{manifest::SuperfileUri, query::scalar_cache::ByteLru},
 };
 
@@ -72,6 +75,9 @@ pub(crate) struct RowGroupKey {
     pub(crate) schema_id: u32,
     pub(crate) row_group: usize,
 }
+
+/// Percent is out of this.
+const PERCENT: u64 = 100;
 
 /// How many row groups the cache remembers as read in part; the least
 /// recently read leave first.
@@ -252,11 +258,30 @@ fn size_once(cell: &OnceLock<Option<Arc<DecodedColumnCache>>>, bytes: u64) -> bo
 pub(crate) fn process_decoded_column_cache() -> Option<Arc<DecodedColumnCache>> {
     PROCESS_CACHE
         .get_or_init(|| {
-            sized(PROCESS_CACHE_BYTES(
-                config::global().memory.decoded_column_cache_bytes,
-            ))
+            let configured = config::global().memory.decoded_column_cache_bytes;
+            let bytes = configured.unwrap_or_else(|| {
+                let derived = derived_bytes(process_limit(), total_memory_bytes());
+                info!(bytes = derived, "decoded-column cache sized from memory");
+                derived
+            });
+            sized(PROCESS_CACHE_BYTES(bytes))
         })
         .clone()
+}
+
+/// The cache's size when the config leaves it unset:
+/// [`DECODED_COLUMN_CACHE_LIMIT_PERCENT`] of the process's SQL memory limit,
+/// or of the host's memory where it has none, and
+/// [`FALLBACK_DECODED_COLUMN_CACHE_BYTES`] where neither is known.
+fn derived_bytes(process_limit: Option<u64>, host_memory: Option<u64>) -> u64 {
+    process_limit
+        .or(host_memory)
+        .map_or(FALLBACK_DECODED_COLUMN_CACHE_BYTES, |bytes| {
+            // Wide, so the share neither overflows nor rounds the bytes away.
+            let share = u128::from(bytes) * u128::from(DECODED_COLUMN_CACHE_LIMIT_PERCENT)
+                / u128::from(PERCENT);
+            u64::try_from(share).unwrap_or(bytes)
+        })
 }
 
 /// The process cache's size from the configured one. A crate's unit tests run
@@ -384,6 +409,19 @@ mod tests {
         let (array, bytes) = column();
         assert!(cache.insert(key.clone(), array, bytes));
         assert!(cache.get(&key).is_some());
+    }
+
+    /// Unset, the cache keeps a quarter of the process's SQL limit, of the
+    /// host's memory without one, and a fixed size where neither is known.
+    #[test]
+    fn an_unset_size_is_a_share_of_the_process_limit_or_the_host() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(derived_bytes(Some(8 * GIB), Some(32 * GIB)), 2 * GIB);
+        assert_eq!(derived_bytes(None, Some(32 * GIB)), 8 * GIB);
+        assert_eq!(
+            derived_bytes(None, None),
+            FALLBACK_DECODED_COLUMN_CACHE_BYTES
+        );
     }
 
     /// Columns past the budget push the least recently used out: what is

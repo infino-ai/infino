@@ -81,7 +81,7 @@ fn the_blocks_of_a_row_group_the_cache_refuses_decode_it_once() {
     unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
     assert_eq!(
         infino::config::global().memory.decoded_column_cache_bytes,
-        budget
+        Some(budget)
     );
 
     let root = TempDir::new().expect("tempdir");

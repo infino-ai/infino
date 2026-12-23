@@ -301,6 +301,9 @@ struct ScanContext {
 pub(crate) struct CachedScanExec {
     context: Arc<ScanContext>,
     units: Arc<[RowGroupUnit]>,
+    /// About how many bytes the columns this scan keeps take decoded
+    /// ([`decoded_bytes`]).
+    kept_bytes: usize,
     /// Row groups the `WHERE` ruled out by their statistics.
     pruned: usize,
     partitions: usize,
@@ -1082,20 +1085,22 @@ impl CachedScanExec {
             }
         }
         let dictionaries = dictionary_columns(&manifest, &schema, &units);
-        let fits = |units: &[RowGroupUnit]| {
+        let kept = |units: &[RowGroupUnit]| {
             decoded_bytes(
                 units.iter().filter(|unit| unit.keep),
                 &schema,
                 &dictionaries,
-            ) <= cache.max_bytes()
+            )
         };
+        let mut kept_bytes = kept(&units);
         // Row groups a scan read some rows of before don't need keeping:
         // their chosen rows are read from the pages again, as the first time.
-        if !fits(&units) {
+        if kept_bytes > cache.max_bytes() {
             for &i in &promoted {
                 units[i].keep = false;
             }
-            if !fits(&units) {
+            kept_bytes = kept(&units);
+            if kept_bytes > cache.max_bytes() {
                 return None;
             }
         }
@@ -1113,6 +1118,7 @@ impl CachedScanExec {
                 decoding: Mutex::default(),
             }),
             units: units.into(),
+            kept_bytes,
             pruned,
             partitions,
             fetch: None,
@@ -1137,6 +1143,16 @@ impl CachedScanExec {
     /// builds it.
     pub(crate) fn parquet(&self) -> &Arc<dyn ExecutionPlan> {
         &self.parquet
+    }
+
+    /// About how many bytes the columns this scan keeps take decoded.
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.kept_bytes
+    }
+
+    /// The cache this scan reads and keeps its columns in.
+    pub(crate) fn cache(&self) -> &Arc<DecodedColumnCache> {
+        &self.context.cache
     }
 
     /// This scan with each partition reading one run of consecutive row

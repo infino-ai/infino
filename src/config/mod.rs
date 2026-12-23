@@ -108,12 +108,17 @@ const RENAMED_CONFIG_KEYS: &[(&str, &str)] =
 /// letting the config field distinguish "unset" from an explicit `0`.
 pub(crate) const DEFAULT_CONNECTION_BUDGET_BYTES: u64 = 0;
 
-/// Default `memory.decoded_column_cache_bytes`: 1 GiB of decoded columns kept
-/// across statements, so a statement repeated over the same columns reads
-/// them instead of decompressing and decoding their pages again. A column is
-/// kept on its second decode, so one large scan does not displace what other
-/// statements read. A host sets its own size, or `0` to keep none.
-pub(crate) const DEFAULT_DECODED_COLUMN_CACHE_BYTES: u64 = 1 << 30;
+/// Share, in percent, of the process's SQL memory limit (`process_limit_bytes`,
+/// as resolved) the decoded-column cache keeps when
+/// `memory.decoded_column_cache_bytes` is unset; of the host's memory where
+/// the process has no limit. The kept columns count toward that limit, which
+/// lets the least recently used go under pressure; a quarter leaves the rest
+/// to statements' sorts, joins and aggregates.
+pub(crate) const DECODED_COLUMN_CACHE_LIMIT_PERCENT: u64 = 25;
+
+/// The decoded-column cache's size, unset, where neither a process limit nor
+/// the host's memory can be read: 1 GiB.
+pub(crate) const FALLBACK_DECODED_COLUMN_CACHE_BYTES: u64 = 1 << 30;
 
 /// Errors from config load + validation.
 ///
@@ -191,10 +196,15 @@ pub struct MemorySettings {
     /// Bytes of decoded columns the SQL scan keeps across statements, for
     /// the whole process: a scan of a column it has kept reads the arrays
     /// instead of decoding the file's pages again. Least recently used
-    /// columns leave first. `0` (the default) keeps none. Read once per
-    /// process, and not at all when the embedder sized the cache first
+    /// columns leave first. Unset (the default) keeps
+    /// [`DECODED_COLUMN_CACHE_LIMIT_PERCENT`] of the process's SQL memory
+    /// limit ([`Self::process_limit_bytes`], as resolved), of the host's
+    /// memory where the process has no limit, and
+    /// [`FALLBACK_DECODED_COLUMN_CACHE_BYTES`] where neither can be read; `0`
+    /// keeps none; a positive value is the size. Read once per process, and
+    /// not at all when the embedder sized the cache first
     /// ([`crate::set_decoded_column_cache_bytes`]).
-    pub decoded_column_cache_bytes: u64,
+    pub decoded_column_cache_bytes: Option<u64>,
 }
 
 impl Default for MemorySettings {
@@ -202,7 +212,7 @@ impl Default for MemorySettings {
         Self {
             connection_budget_bytes: DEFAULT_CONNECTION_BUDGET_BYTES,
             process_limit_bytes: None,
-            decoded_column_cache_bytes: DEFAULT_DECODED_COLUMN_CACHE_BYTES,
+            decoded_column_cache_bytes: None,
         }
     }
 }
@@ -2534,21 +2544,18 @@ storage:
     }
 
     #[test]
-    fn decoded_column_cache_defaults_to_one_gib_and_parses_a_value() {
+    fn decoded_column_cache_defaults_to_unset_and_parses_a_value() {
+        // Unset means "derive it from memory", not "keep none".
         let cfg = Config::defaults().expect("embedded default must parse");
-        assert_eq!(
-            cfg.memory.decoded_column_cache_bytes,
-            DEFAULT_DECODED_COLUMN_CACHE_BYTES
-        );
-        assert_eq!(
-            DEFAULT_DECODED_COLUMN_CACHE_BYTES,
-            1 << 30,
-            "1 GiB by default"
-        );
-        let yaml = "memory:\n  decoded_column_cache_bytes: 1000\n";
-        let cfg =
-            Config::from_figment(Figment::new().merge(Yaml::string(yaml))).expect("parse config");
-        assert_eq!(cfg.memory.decoded_column_cache_bytes, 1000);
+        assert_eq!(cfg.memory.decoded_column_cache_bytes, None);
+        for (yaml, bytes) in [
+            ("memory:\n  decoded_column_cache_bytes: 1000\n", Some(1000)),
+            ("memory:\n  decoded_column_cache_bytes: 0\n", Some(0)),
+        ] {
+            let cfg = Config::from_figment(Figment::new().merge(Yaml::string(yaml)))
+                .expect("parse config");
+            assert_eq!(cfg.memory.decoded_column_cache_bytes, bytes, "{yaml}");
+        }
     }
 
     #[test]

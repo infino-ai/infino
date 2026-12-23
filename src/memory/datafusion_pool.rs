@@ -55,6 +55,7 @@ use crate::{
     memory::ConnectionMemoryBudget,
     supertable::{
         query::{
+            cached_scan_budget::CachedScansWithinBudget,
             filter_in_scan::FilterIntoCachedScan,
             id_order::IdOrderUnderTopK,
             join_build_size::RightSizeJoinBuild,
@@ -283,6 +284,10 @@ pub(crate) fn budgeted_session_context(
     config.options_mut().catalog.information_schema = true;
 
     // DataFusion's rules, with ours at both ends:
+    //  - `CachedScansWithinBudget` before every other, so the rest see the
+    //    scan each table is read with: a scan of kept columns, or the Parquet
+    //    scan it hands back when the statement's scans of kept columns don't
+    //    fit their cache together.
     //  - `RowFilterUnderTopK` first, so DataFusion's filter pushdown sees the
     //    marked scans and drops their `FilterExec`.
     //  - `IdOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
@@ -318,9 +323,10 @@ pub(crate) fn budgeted_session_context(
     //    to mark the scans a `LIMIT` or top-k can stop early, so their
     //    read-ahead holds to what they read.
     let mut rules = PhysicalOptimizer::new().rules;
-    rules.insert(0, Arc::new(RowFilterUnderTopK));
-    rules.insert(1, Arc::new(IdOrderUnderTopK));
-    rules.insert(2, Arc::new(OrderUnderScalarSubquery));
+    rules.insert(0, Arc::new(CachedScansWithinBudget));
+    rules.insert(1, Arc::new(RowFilterUnderTopK));
+    rules.insert(2, Arc::new(IdOrderUnderTopK));
+    rules.insert(3, Arc::new(OrderUnderScalarSubquery));
     rules.push(Arc::new(RightSizeJoinBuild));
     rules.push(Arc::new(JsonPathsIntoScan));
     rules.push(Arc::new(FilterIntoCachedScan));

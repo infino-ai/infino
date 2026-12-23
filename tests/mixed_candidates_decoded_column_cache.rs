@@ -191,7 +191,7 @@ fn a_scan_the_index_narrows_in_some_superfiles_reads_kept_decoded_columns() {
     unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
     assert_eq!(
         infino::config::global().memory.decoded_column_cache_bytes,
-        KEPT_BYTES
+        Some(KEPT_BYTES)
     );
 
     let root = TempDir::new().expect("tempdir");

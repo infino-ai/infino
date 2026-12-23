@@ -641,10 +641,13 @@ memory:
   # instead of decompressing and decoding the file's pages again; least
   # recently used columns leave first. A column is kept the second time a scan
   # decodes it, so one large scan does not push out what other statements
-  # read. 1 GiB (default); 0 keeps none.
+  # read. Unset (default) keeps a quarter of the SQL process limit
+  # (process_limit_bytes, or what it takes from the cgroup when unset), a
+  # quarter of the host's memory where the process has no limit, and 1 GiB
+  # where neither can be read. 0 keeps none; a positive value is the size.
   # These bytes are not reserved against connection_budget_bytes. They are
   # resident memory, so they count toward what process_limit_bytes measures.
   # Past that limit the least recently used columns are let go.
   # A program embedding the engine may size the cache itself instead
   # (set_decoded_column_cache_bytes), which takes the place of this value.
-  decoded_column_cache_bytes: 1073741824
+  # decoded_column_cache_bytes: 1073741824

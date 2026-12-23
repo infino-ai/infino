@@ -65,7 +65,7 @@ fn kept_columns_config() {
         unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
         assert_eq!(
             infino::config::global().memory.decoded_column_cache_bytes,
-            KEPT_BYTES
+            Some(KEPT_BYTES)
         );
     });
 }
