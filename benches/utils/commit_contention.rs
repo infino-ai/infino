@@ -10,8 +10,14 @@
 //! commits in all, so the table reaches the same number of superfiles whatever
 //! the writer count, and commit times can be compared at the same table size.
 //!
+//! A commit that loses so many races to the others that it gives up
+//! (`WriteContention`) keeps its rows on the writer and is made again, as a
+//! loader would; its time counts every try, and the tries that gave up are
+//! counted.
+//!
 //! Prints one line per commit and, per block of commits, the superfiles the
-//! table had and the commits' median and slowest times.
+//! table had, the commits' median and slowest times, and the tries that gave
+//! up.
 //!
 //! Invoked as `cargo bench -- commit-contention`. Knobs (env vars):
 //!   INFINO_BENCH_CC_COLUMNS   columns in the table (default 300)
@@ -32,7 +38,8 @@ use std::{
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use infino::supertable::{
-    LocalFsStorageProvider, Supertable, SupertableOptions, storage::StorageProvider,
+    BuildError, LocalFsStorageProvider, Supertable, SupertableOptions, mutations::CommitError,
+    storage::StorageProvider,
 };
 use tempfile::TempDir;
 
@@ -92,6 +99,8 @@ struct Commit {
     took_ms: u128,
     superfiles: usize,
     writer: usize,
+    /// Tries of this commit that gave up on contention before one went in.
+    gave_up: usize,
 }
 
 fn median(sorted: &[u128]) -> u128 {
@@ -134,7 +143,16 @@ fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: u
                     w.append(&batch(&schema, rows, writer * per_writer + i))
                         .expect("append");
                     let started = Instant::now();
-                    w.commit().expect("commit");
+                    let mut gave_up = 0;
+                    loop {
+                        match w.commit() {
+                            Ok(_) => break,
+                            Err(CommitError::AppendFlush(BuildError::WriteContention)) => {
+                                gave_up += 1
+                            }
+                            Err(e) => panic!("commit: {e:?}"),
+                        }
+                    }
                     let took_ms = started.elapsed().as_millis();
                     let superfiles = table.stats().n_superfiles;
                     timed.lock().expect("timed").push(Commit {
@@ -142,6 +160,7 @@ fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: u
                         took_ms,
                         superfiles,
                         writer,
+                        gave_up,
                     });
                 }
             });
@@ -157,11 +176,12 @@ fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: u
     timed.sort_by_key(|c| c.ended_ms);
     for (n, c) in timed.iter().enumerate() {
         eprintln!(
-            "[commit-contention] writers={writers} commit={} writer={} superfiles={} took {} ms",
+            "[commit-contention] writers={writers} commit={} writer={} superfiles={} took {} ms, gave up {}",
             n + 1,
             c.writer,
             c.superfiles,
-            c.took_ms
+            c.took_ms,
+            c.gave_up
         );
     }
     println!(
@@ -170,17 +190,18 @@ fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: u
         wall_ms,
         timed.len() as f64 * MS_PER_SEC / wall_ms.max(1) as f64
     );
-    println!("  commits      superfiles at end  median ms  slowest ms");
+    println!("  commits      superfiles at end  median ms  slowest ms  tries gave up");
     for (b, chunk) in timed.chunks(block.max(1)).enumerate() {
         let mut took: Vec<u128> = chunk.iter().map(|c| c.took_ms).collect();
         took.sort_unstable();
         println!(
-            "  {:>4}-{:<4}  {:>17}  {:>9}  {:>10}",
+            "  {:>4}-{:<4}  {:>17}  {:>9}  {:>10}  {:>13}",
             b * block + 1,
             b * block + chunk.len(),
             chunk.iter().map(|c| c.superfiles).max().unwrap_or(0),
             median(&took),
-            took.last().copied().unwrap_or(0)
+            took.last().copied().unwrap_or(0),
+            chunk.iter().map(|c| c.gave_up).sum::<usize>()
         );
     }
     drop(handles);
