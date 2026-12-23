@@ -1183,26 +1183,6 @@ impl CachedScanExec {
             ..self.clone()
         }))
     }
-
-    /// This scan reading by id block ([`IdOrder`]) for a sort on its output
-    /// column `column`, descending or not; `None` when that column isn't the
-    /// table's `_id`.
-    pub(crate) fn in_id_order(
-        &self,
-        column: usize,
-        descending: bool,
-    ) -> Option<Arc<dyn ExecutionPlan>> {
-        let field = self.context.schema.fields().get(column)?;
-        (field.name() == &self.context.manifest.options.id_column).then(|| {
-            Arc::new(Self {
-                id_order: Some(IdOrder {
-                    descending,
-                    queue: Arc::default(),
-                }),
-                ..self.clone()
-            }) as Arc<dyn ExecutionPlan>
-        })
-    }
 }
 
 /// About how many bytes the columns of `schema` take decoded over `units`'
@@ -2251,8 +2231,7 @@ impl ExecutionPlan for CachedScanExec {
     /// early and [`LiveFilters`] skip the rest; for a sort on `_id`, reads by
     /// id block ([`IdOrder`]). The order is only a reading order: the sort
     /// stays. DataFusion asks only through nodes that pass a sort on, which a
-    /// `FilterExec` doesn't; under one, `IdOrderUnderTopK` asks for the id
-    /// order instead.
+    /// `FilterExec` doesn't; under one, `ReadOrderUnderTopK` asks instead.
     fn try_pushdown_sort(
         &self,
         order: &[PhysicalSortExpr],

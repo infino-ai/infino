@@ -299,6 +299,36 @@ fn a_bound_from_above_skips_work_and_changes_no_answer() {
         }
     }
 
+    // Under a `WHERE` no index answers, which keeps every row but which
+    // statistics cannot settle, the top-k still reads best first: the sort
+    // reaches the scan through the filter, and its bound skips row groups.
+    // Answers match a full sort with the same `WHERE`, on values that follow
+    // the row groups, that tie (`seq / 1000`), on the column some row groups
+    // hold no statistics for, nulls first and last, and when no row passes.
+    for order in ["ASC", "DESC"] {
+        let filtered = "WHERE spread % 5 <> 7";
+        for full in [
+            format!("SELECT seq FROM t {filtered} ORDER BY seq {order}"),
+            format!("SELECT seq / 1000 AS b FROM t {filtered} ORDER BY b {order}, seq"),
+            format!("SELECT late FROM t {filtered} ORDER BY late {order} NULLS LAST"),
+            format!("SELECT late FROM t {filtered} ORDER BY late {order} NULLS FIRST"),
+            format!("SELECT seq FROM t WHERE spread < 0 ORDER BY seq {order}"),
+        ] {
+            same_as_a_full_sort(&conn, &full, &[1, SMALL_K, 100]);
+        }
+        let sql = format!("SELECT seq FROM t {filtered} ORDER BY seq {order} LIMIT {SMALL_K}");
+        let read = scan_metric(&conn, &sql, ROWS_READ);
+        assert!(
+            read * 2.0 < total as f64,
+            "read {read} of {total} rows under a filter: {sql}"
+        );
+        let skipped = scan_metric(&conn, &sql, ROW_GROUPS_SKIPPED);
+        assert!(
+            skipped >= 1.0,
+            "skipped {skipped} row groups under a filter: {sql}"
+        );
+    }
+
     // A hash join hands its probe side a filter built from its build side's
     // rows; the scan skips the row groups it rules out, and the join answers
     // the same. With no `LIMIT`, the scan drops no rows from a batch, so the

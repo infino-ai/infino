@@ -57,11 +57,11 @@ use crate::{
         query::{
             cached_scan_budget::CachedScansWithinBudget,
             filter_in_scan::FilterIntoCachedScan,
-            id_order::IdOrderUnderTopK,
             join_build_size::RightSizeJoinBuild,
             json_paths_scan::JsonPathsIntoScan,
             limit_stage::StageLimitGathers,
             read_ahead_rule::ReadAheadUnderLimit,
+            read_order::ReadOrderUnderTopK,
             scan_order::ScanOrderUnderLimit,
             sorted_root::{KeepSortedRoot, OrderUnderScalarSubquery},
             topk_row_filter::RowFilterUnderTopK,
@@ -290,9 +290,10 @@ pub(crate) fn budgeted_session_context(
     //    fit their cache together.
     //  - `RowFilterUnderTopK` first, so DataFusion's filter pushdown sees the
     //    marked scans and drops their `FilterExec`.
-    //  - `IdOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
+    //  - `ReadOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
     //    scans of kept columns, so the filter pushdown that hands a top-k's
-    //    bound to the scan finds it already reading in id order.
+    //    bound to the scan finds it already reading in the order that settles
+    //    the bound soonest, a filter between them or not.
     //  - `OrderUnderScalarSubquery` before DataFusion's `OutputRequirements`,
     //    which on DataFusion 54 loses the `ORDER BY` of a query under a
     //    `ScalarSubqueryExec` root.
@@ -325,7 +326,7 @@ pub(crate) fn budgeted_session_context(
     let mut rules = PhysicalOptimizer::new().rules;
     rules.insert(0, Arc::new(CachedScansWithinBudget));
     rules.insert(1, Arc::new(RowFilterUnderTopK));
-    rules.insert(2, Arc::new(IdOrderUnderTopK));
+    rules.insert(2, Arc::new(ReadOrderUnderTopK));
     rules.insert(3, Arc::new(OrderUnderScalarSubquery));
     rules.push(Arc::new(RightSizeJoinBuild));
     rules.push(Arc::new(JsonPathsIntoScan));
