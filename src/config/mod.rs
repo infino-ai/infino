@@ -108,9 +108,12 @@ const RENAMED_CONFIG_KEYS: &[(&str, &str)] =
 /// letting the config field distinguish "unset" from an explicit `0`.
 pub(crate) const DEFAULT_CONNECTION_BUDGET_BYTES: u64 = 0;
 
-/// Default `memory.decoded_column_cache_bytes`: `0`, no decoded columns kept.
-/// How much memory a host gives the scan's decoded columns is its choice.
-pub(crate) const DEFAULT_DECODED_COLUMN_CACHE_BYTES: u64 = 0;
+/// Default `memory.decoded_column_cache_bytes`: 1 GiB of decoded columns kept
+/// across statements, so a statement repeated over the same columns reads
+/// them instead of decompressing and decoding their pages again. A column is
+/// kept on its second decode, so one large scan does not displace what other
+/// statements read. A host sets its own size, or `0` to keep none.
+pub(crate) const DEFAULT_DECODED_COLUMN_CACHE_BYTES: u64 = 1 << 30;
 
 /// Errors from config load + validation.
 ///
@@ -2531,9 +2534,17 @@ storage:
     }
 
     #[test]
-    fn decoded_column_cache_defaults_to_none_and_parses_a_value() {
+    fn decoded_column_cache_defaults_to_one_gib_and_parses_a_value() {
         let cfg = Config::defaults().expect("embedded default must parse");
-        assert_eq!(cfg.memory.decoded_column_cache_bytes, 0);
+        assert_eq!(
+            cfg.memory.decoded_column_cache_bytes,
+            DEFAULT_DECODED_COLUMN_CACHE_BYTES
+        );
+        assert_eq!(
+            DEFAULT_DECODED_COLUMN_CACHE_BYTES,
+            1 << 30,
+            "1 GiB by default"
+        );
         let yaml = "memory:\n  decoded_column_cache_bytes: 1000\n";
         let cfg =
             Config::from_figment(Figment::new().merge(Yaml::string(yaml))).expect("parse config");

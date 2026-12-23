@@ -7045,15 +7045,17 @@ impl TableProvider for SupertableProvider {
         // share, and its scan opens the rest as it reaches them (see `DeferredOpens`). On a table
         // of tens of thousands of files, holding every footer to the statement end is more than
         // the process has. Plain means planning needs no reader from the files it leaves: no
-        // index lookup, dictionary walk, exact check, kept columns or range index, which work out
-        // row selections and row group ends from every file's reader below. Of a file with deleted
+        // index lookup, dictionary walk, exact check or range index, which work out row selections
+        // and row group ends from every file's reader below. A table keeping decoded columns stops
+        // here too: its scan of kept columns reads every file through the reader planning holds,
+        // so past the share the Parquet scan, which opens files as it reaches them, reads them
+        // instead. Of a file with deleted
         // rows it leaves, planning reads only its row group sizes, for the row selection that
         // skips them, and lets its reader go. The first file is always opened here: a scan under a
         // `LIMIT` or a top-k decides its row filter from the column sizes of the files planning
         // opened.
         let planning_share = (self.read_rows.is_none()
             && top_k_rows.is_none()
-            && self.manifest.options.decoded_columns.is_none()
             && matches!(*candidate_plan, CandidatePlan::Unbounded)
             && exact_check.is_none()
             && range_cols.is_empty())
@@ -7637,8 +7639,10 @@ impl TableProvider for SupertableProvider {
         ));
         // The statement end checks the files the scan opens too: planning always prepared the
         // first file, so the provider's prepared files are never empty when some are deferred.
-        let deferred =
-            (!deferred_files.is_empty()).then(|| Arc::new(self.deferred_opens(deferred_files)));
+        // The scan of kept columns reads files through the readers planning holds: with files left
+        // to the scan, the Parquet scan reads the table.
+        let defers_opens = !deferred_files.is_empty();
+        let deferred = defers_opens.then(|| Arc::new(self.deferred_opens(deferred_files)));
         source = source.with_parquet_file_reader_factory(Arc::new(ScanReaderFactory {
             read_ahead: Arc::clone(&read_ahead),
             footers: Arc::clone(&self.scan_footers),
@@ -7688,6 +7692,7 @@ impl TableProvider for SupertableProvider {
         let partly_narrowed = narrowed > 0 && narrowed < superfiles.len();
         let selects_rows = top_k_rows.is_some() || partly_narrowed;
         let cached_files = (self.manifest.options.decoded_columns.is_some()
+            && !defers_opens
             && has_columns(&output)
             && (selects_rows || narrowed == 0))
             .then(|| {
@@ -15558,12 +15563,14 @@ pub(crate) mod tests {
         assert!(!provider.left_to_scan(&no_size), "size unknown");
     }
 
-    /// A table that keeps decoded columns opens every file in planning, whatever its share.
+    /// A table that keeps decoded columns stops opening files in planning at its share, as any
+    /// other: its scan of kept columns, which reads every file through the reader planning holds,
+    /// leaves the table to the Parquet scan, which opens the rest as it reaches them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_table_keeping_decoded_columns_opens_every_file_in_planning() {
+    async fn a_table_keeping_decoded_columns_past_its_share_leaves_files_to_the_scan() {
         // Three files, a planning share of nothing, a cache of decoded columns, and a plain scan.
-        // This test pins that the kept columns, read through each file's reader at planning, keep
-        // every file there.
+        // This test pins that a cache of decoded columns does not make planning hold every file
+        // of a table: on one of tens of thousands, that is more than the process has.
         let (_storage, _measure_dir, _measure_cache, _measured, storage) =
             table_charged_to(HeapBudget::with_budget(None));
         let mut options = default_supertable_options().with_storage(storage);
@@ -15574,7 +15581,11 @@ pub(crate) mod tests {
         let plain = format!("SELECT title FROM {TABLE_NAME}");
         let (provider, _ctx, titles) = titles_of(&table, &plain).await;
         assert_eq!(titles, budget_test_titles());
-        assert_eq!(provider.prepared_scan_files.files.len(), BUDGET_TEST_FILES);
+        assert_eq!(
+            provider.prepared_scan_files.files.len(),
+            1,
+            "planning opens the first file only"
+        );
     }
 
     /// A table that keeps decoded columns downloads the files its scan decodes, as any other.

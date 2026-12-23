@@ -15,6 +15,12 @@
 //! the least recently used arrays leave first. At a size of `0` there is none,
 //! and every scan decodes as it always has.
 //!
+//! A column is kept the second time a scan decodes it, not the first: one
+//! statement that reads a large table once, or a column no other statement
+//! reads, leaves the columns statements keep reading in place. The cache
+//! remembers the columns it has seen decoded in a small table of their keys'
+//! fingerprints ([`SeenColumns`]).
+//!
 //! A scan that uses a few rows of a row group reads just those rows and keeps
 //! nothing the first time, so one selective statement doesn't push out the
 //! columns others read whole. The cache remembers that row group, and a
@@ -22,9 +28,17 @@
 //!
 //! [`CachedScanExec`]: super::exec::cached_scan_exec::CachedScanExec
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    fmt,
+    hash::BuildHasher,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use arrow_array::ArrayRef;
+use rustc_hash::FxBuildHasher;
 use tracing::debug;
 
 use crate::{
@@ -57,11 +71,51 @@ pub(crate) struct RowGroupKey {
 /// recently read leave first.
 const READ_IN_PART_REMEMBERED: usize = 1 << 16;
 
-/// Decoded row-group columns by [`ColumnKey`], bounded by their bytes, and
-/// the row groups a scan read only some rows of without keeping them.
+/// How many columns' fingerprints [`SeenColumns`] holds: 4 MiB of them, more
+/// row groups' columns than a table of billions of rows has in the columns a
+/// workload reads.
+const SEEN_COLUMNS_SLOTS: usize = 1 << 19;
+
+/// The columns decoded once and not kept: each key's 64-bit fingerprint in a
+/// slot its fingerprint picks. A key whose slot another key took since is
+/// forgotten, and kept the next time it is decoded after this one, so a
+/// collision costs a decode, never a wrong answer: the table decides only
+/// what to keep, and a kept column is found by its whole key.
+struct SeenColumns {
+    slots: Box<[AtomicU64]>,
+}
+
+impl SeenColumns {
+    fn new(slots: usize) -> Self {
+        Self {
+            slots: (0..slots).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Whether `key` was seen before; seen from now on either way.
+    fn seen_again(&self, key: &ColumnKey) -> bool {
+        // Never 0, which marks an empty slot.
+        let fingerprint = FxBuildHasher.hash_one(key) | 1;
+        let slot = &self.slots[(fingerprint >> 1) as usize % self.slots.len()];
+        slot.swap(fingerprint, Ordering::Relaxed) == fingerprint
+    }
+}
+
+impl fmt::Debug for SeenColumns {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SeenColumns")
+            .field("slots", &self.slots.len())
+            .finish()
+    }
+}
+
+/// Decoded row-group columns by [`ColumnKey`], bounded by their bytes, the
+/// columns decoded once and not kept, and the row groups a scan read only
+/// some rows of without keeping them.
 #[derive(Debug)]
 pub(crate) struct DecodedColumnCache {
     columns: Arc<ByteLru<ColumnKey, ArrayRef>>,
+    seen: SeenColumns,
     /// Each counted as one byte against [`READ_IN_PART_REMEMBERED`].
     read_in_part: ByteLru<RowGroupKey, ()>,
 }
@@ -71,6 +125,7 @@ impl DecodedColumnCache {
     pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             columns: Arc::new(ByteLru::new(max_bytes)),
+            seen: SeenColumns::new(SEEN_COLUMNS_SLOTS),
             read_in_part: ByteLru::new(READ_IN_PART_REMEMBERED),
         }
     }
@@ -85,9 +140,22 @@ impl DecodedColumnCache {
         self.columns.get(key)
     }
 
-    /// Keep `column`, which holds `bytes`, under `key`.
-    pub(crate) fn insert(&self, key: ColumnKey, column: ArrayRef, bytes: usize) {
+    /// Keep `column`, which holds `bytes`, under `key`, when a scan decoded
+    /// it before or read its row group in part before: a column decoded the
+    /// first time is only remembered. Returns whether it was kept.
+    pub(crate) fn insert(&self, key: ColumnKey, column: ArrayRef, bytes: usize) -> bool {
+        let row_group = RowGroupKey {
+            uri: key.uri,
+            schema_id: key.schema_id,
+            row_group: key.row_group,
+        };
+        // Both are asked, so the column is remembered either way.
+        let seen = self.seen.seen_again(&key);
+        if !seen && !self.read_in_part_before(&row_group) {
+            return false;
+        }
         self.columns.insert(key, column, bytes);
+        true
     }
 
     /// Whether a scan read some rows of `row_group` before without keeping
@@ -164,6 +232,8 @@ pub fn set_decoded_column_cache_bytes(bytes: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::Int64Array;
+
     use super::*;
 
     /// The size a cell is built with.
@@ -196,6 +266,77 @@ mod tests {
                 .max_bytes(),
             usize::try_from(FIRST_BYTES).expect("fits")
         );
+    }
+
+    /// Rows of each test column.
+    const TEST_ROWS: i64 = 1024;
+
+    fn key(row_group: usize, column: &str) -> ColumnKey {
+        ColumnKey {
+            uri: SuperfileUri::new_v4(),
+            schema_id: 0,
+            column: column.to_string(),
+            row_group,
+        }
+    }
+
+    fn column() -> (ArrayRef, usize) {
+        let array: ArrayRef = Arc::new(Int64Array::from_iter_values(0..TEST_ROWS));
+        let bytes = array.get_array_memory_size();
+        (array, bytes)
+    }
+
+    /// A column decoded once is only remembered; decoded again, it is kept.
+    #[test]
+    fn a_column_is_kept_on_its_second_decode() {
+        let cache = DecodedColumnCache::new(usize::MAX);
+        let key = key(0, "a");
+        let (array, bytes) = column();
+        assert!(!cache.insert(key.clone(), Arc::clone(&array), bytes), "first decode");
+        assert!(cache.get(&key).is_none());
+        assert!(cache.insert(key.clone(), array, bytes), "second decode");
+        assert!(cache.get(&key).is_some());
+        // Another column of the same row group is a column of its own.
+        let (other, bytes) = column();
+        let other_key = ColumnKey {
+            column: "b".to_string(),
+            ..key
+        };
+        assert!(!cache.insert(other_key, other, bytes));
+    }
+
+    /// A row group a scan read in part before keeps its columns the first
+    /// time a scan decodes them whole.
+    #[test]
+    fn a_row_group_read_in_part_keeps_its_columns_on_their_first_decode() {
+        let cache = DecodedColumnCache::new(usize::MAX);
+        let key = key(3, "a");
+        cache.note_read_in_part(RowGroupKey {
+            uri: key.uri,
+            schema_id: key.schema_id,
+            row_group: key.row_group,
+        });
+        let (array, bytes) = column();
+        assert!(cache.insert(key.clone(), array, bytes));
+        assert!(cache.get(&key).is_some());
+    }
+
+    /// Columns past the budget push the least recently used out: what is
+    /// kept stays within it, however much a scan decodes.
+    #[test]
+    fn a_scan_larger_than_the_budget_stays_within_it() {
+        let (_, bytes) = column();
+        let budget = bytes * 4;
+        let cache = DecodedColumnCache::new(budget);
+        for row_group in 0..32 {
+            let key = key(row_group, "a");
+            for _ in 0..2 {
+                let (array, bytes) = column();
+                cache.insert(key.clone(), array, bytes);
+            }
+        }
+        assert!(cache.len() <= 4, "kept {} columns", cache.len());
+        assert!(cache.columns.bytes() <= budget);
     }
 
     #[test]

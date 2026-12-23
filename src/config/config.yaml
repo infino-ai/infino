@@ -639,10 +639,12 @@ memory:
   # Bytes of decoded columns the SQL scan keeps across statements, for the
   # whole process. A scan of a column it has kept reads the decoded arrays
   # instead of decompressing and decoding the file's pages again; least
-  # recently used columns leave first. 0 (default) keeps none.
+  # recently used columns leave first. A column is kept the second time a scan
+  # decodes it, so one large scan does not push out what other statements
+  # read. 1 GiB (default); 0 keeps none.
   # These bytes are not reserved against connection_budget_bytes. They are
   # resident memory, so they count toward what process_limit_bytes measures.
   # Past that limit the least recently used columns are let go.
   # A program embedding the engine may size the cache itself instead
   # (set_decoded_column_cache_bytes), which takes the place of this value.
-  decoded_column_cache_bytes: 0
+  decoded_column_cache_bytes: 1073741824
