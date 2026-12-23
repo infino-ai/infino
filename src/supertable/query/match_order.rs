@@ -59,7 +59,9 @@ use crate::{
     supertable::{
         error::QueryError,
         handle::SupertableReader,
-        manifest::{ManifestSnapshot, SuperfileEntry, load_section_groups_blocking},
+        manifest::{
+            ManifestSnapshot, SectionWalkHold, SuperfileEntry, warm_section_groups_blocking,
+        },
         query::{
             SuperfileHit,
             candidate::literal_key,
@@ -200,12 +202,17 @@ impl MatchOrder {
         // so read the groups that hold them together first: reading them
         // one at a time here would be one serial range GET per part on
         // this thread.
-        load_section_groups_blocking(&self.manifest.superfiles, &[self.field]);
+        warm_section_groups_blocking(&self.manifest.superfiles, &[self.field]);
+        // A part's groups at a time: the warm-up holds none.
+        let mut walk = SectionWalkHold::default();
         let mut walk_order: Vec<(u64, u64)> = self
             .manifest
             .superfiles
             .iter()
-            .filter_map(|entry| self.rank_range(entry))
+            .filter_map(|entry| {
+                walk.enter(entry, &[self.field]);
+                self.rank_range(entry)
+            })
             .collect();
         walk_order.sort_unstable_by_key(|&(best, _)| Reverse(best));
         let separated = walk_order
@@ -228,9 +235,14 @@ impl MatchOrder {
     /// in a type the table has since left: the walk cannot then know what
     /// it leaves out.
     pub(crate) fn best_ranks<P>(&self, units: &[(Arc<SuperfileEntry>, P)]) -> Option<Vec<u64>> {
+        // A part's statistics groups at a time (see `SectionWalkHold`).
+        let mut walk = SectionWalkHold::default();
         units
             .iter()
-            .map(|(entry, _)| self.rank_range(entry).map(|(best, _)| best))
+            .map(|(entry, _)| {
+                walk.enter(entry, &[self.field]);
+                self.rank_range(entry).map(|(best, _)| best)
+            })
             .collect()
     }
 

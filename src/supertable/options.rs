@@ -83,7 +83,7 @@ use crate::{
     },
     superfile::{
         OpenOptions,
-        builder::{BuilderOptions, FtsConfig, VectorConfig},
+        builder::{BuilderOptions, FLAGS_COLUMN, FtsConfig, VectorConfig},
         vector::layout::VectorLayout,
     },
     supertable::{
@@ -101,7 +101,11 @@ use crate::{
 };
 #[cfg(test)]
 use crate::{
-    runtime_bridge::bridge_sync_to_async_send, superfile::SuperfileReader,
+    runtime_bridge::bridge_sync_to_async_send,
+    superfile::{
+        SuperfileReader,
+        fts::{analysis::Analyzer, json_path::POSITIONS_REVISION},
+    },
     supertable::manifest::SuperfileEntry,
 };
 
@@ -309,6 +313,14 @@ const BYTES_PER_SUPERFILE_IN_FLIGHT: u64 = 64 * 1024 * 1024;
 /// query's superfiles in flight may take by default: one in this many.
 const IN_FLIGHT_MEMORY_SHARE: u64 = 4;
 
+/// The default for [`SupertableOptions::block_scoring_min_rows`]. Scoring by
+/// block reads a file's length array in two rounds after its postings, where
+/// the whole array (one byte a row) otherwise comes in the postings' own
+/// round: below a megabyte that whole read costs less than the round trips it
+/// would save, and a file that falls back from block scoring pays a round more
+/// than reading it beside the postings.
+pub(crate) const DEFAULT_BLOCK_SCORING_MIN_ROWS: u64 = 1 << 20;
+
 /// The default for [`SupertableOptions::superfiles_in_flight`]: as many
 /// superfiles as a quarter of the host's memory holds at
 /// [`BYTES_PER_SUPERFILE_IN_FLIGHT`] each, between
@@ -393,6 +405,34 @@ impl Default for Consistency {
         // `with_read_consistency`.
         Consistency::BoundedStaleness(Duration::from_secs(DEFAULT_READ_STALENESS_SECS))
     }
+}
+
+/// What a connection keeps between queries, beside the tables it has open.
+///
+/// A table opened without a disk cache keeps, between queries, the readers of
+/// the files it read and what reads loaded into them, the postings and term
+/// index entries it fetched, and the statistics and values it decoded, so a
+/// query asked again reads less than it did the first time. Each is bounded
+/// and charged to the connection's memory budget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeepBetweenQueries {
+    /// Keep everything a query read that may serve a later one, within
+    /// bounds: the default.
+    #[default]
+    All,
+    /// Keep only what describes the table and its files: the manifest, each
+    /// file's footer and page index, the term index's root and level heads,
+    /// each full-text dictionary's block index, and the directories of a
+    /// file's id and range indexes. Nothing a query read from a file's data,
+    /// or worked out from it, outlives the query: postings, term dictionaries'
+    /// blocks, doc-id maps, norms, decoded rows, statistics worked out from
+    /// deleted rows, term index tiers and per-term lookups, and the scores
+    /// worked out from them. The manifest's own statistics are metadata and
+    /// stay. A query asked again then reads
+    /// the same data as it did the first time, and a query's cost does not
+    /// depend on the queries before it. Within one query, what it reads is
+    /// still read once and shared.
+    Metadata,
 }
 
 /// All knobs needed to construct a supertable.
@@ -629,11 +669,38 @@ pub struct SupertableOptions {
     /// again. Superfiles are immutable, so a damaged sidecar stays damaged;
     /// this outlives any one reader, which the cache can evict or stream.
     pub(crate) damaged_id_sidecars: Arc<Mutex<HashSet<SuperfileUri>>>,
+    /// Fewest rows a superfile must hold for a ranked search to score it by
+    /// block ([`DEFAULT_BLOCK_SCORING_MIN_ROWS`]); a smaller file's length
+    /// array is read whole beside its postings. Lowered by tests so a small
+    /// fixture takes the block path.
+    pub(crate) block_scoring_min_rows: u64,
     /// Rows per Parquet row group in the superfiles this table writes, in
     /// place of the builder's default, so a test reaches several row groups
     /// with a few thousand rows.
     #[cfg(test)]
     pub(crate) row_group_size: Option<usize>,
+    /// Split every cell of a bulk repack streamed (`stream_split_cell`),
+    /// as one whose whole split the memory budget refuses is, so a test
+    /// reaches that path with a few rows.
+    #[cfg(test)]
+    pub(crate) streams_cell_splits: Arc<std::sync::atomic::AtomicBool>,
+    /// Most spill files a streamed split may hold open, in place of the
+    /// default, so a test reaches the refusal with a two-child split. `0`
+    /// keeps the default.
+    #[cfg(test)]
+    pub(crate) streamed_split_max_open_files: Arc<std::sync::atomic::AtomicUsize>,
+    /// While set, the superfiles this table writes hold no flag index, as an
+    /// engine without one writes them, so a test can check what reads,
+    /// merges, repairs and loads make of such files. Shared by every copy
+    /// of the options, so a test can switch it mid-way.
+    #[cfg(test)]
+    pub(crate) writes_without_flag_index: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, the superfiles this table writes index its `json_path`
+    /// columns as the analysis before positioned paths did, and record its
+    /// revision, so a test can check what reads and repairs make of such
+    /// files. Shared by every copy of the options, as the flag above.
+    #[cfg(test)]
+    pub(crate) writes_json_path_without_positions: Arc<std::sync::atomic::AtomicBool>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
     /// once per manifest generation from the FULL manifest parts on the
     /// first stripped-summary rescore (consumers open with routing parts,
@@ -683,9 +750,11 @@ pub struct SupertableOptions {
     /// draining at 10M/1B on a fixed-memory box. Each batch appends one
     /// superfile per touched cell; compaction collapses them later.
     ///
-    /// `-1` = unbounded (all user superfiles in one merge: lowest cell
-    /// fragmentation, but O(corpus) RAM — the pre-batching behavior). `0` =
-    /// skip the drain entirely. Defaults to `vector.drain_batch_superfiles`
+    /// A batch also closes at the rows a share of the process's free memory
+    /// holds, so a few superfiles with many rows each are not loaded
+    /// together. `-1` = no superfile count (batches bound by memory alone;
+    /// one batch when no memory limit can be read). `0` = skip the drain
+    /// entirely. Defaults to `vector.drain_batch_superfiles`
     /// from config (64 when unset); [`Self::with_drain_batch_superfiles`]
     /// overrides per table. A drain resumed from a checkpoint keeps the
     /// batches that checkpoint recorded; this setting shapes the next fresh
@@ -725,26 +794,26 @@ pub struct SupertableOptions {
     /// (useful for tests that want to verify the lazy path).
     ///
     /// **Eager mode** populates `ManifestSnapshot.superfile_list.superfiles`
-    /// with the flat union of all loaded parts' superfiles —
-    /// the legacy query paths (`bm25_search`,
-    /// `vector_search`, `query_sql`) iterate this flat view.
+    /// with the flat union of all loaded parts' superfiles.
     ///
-    /// **Lazy mode** leaves `ManifestSnapshot.superfile_list.superfiles`
-    /// empty until the hierarchical query path lands.
-    /// Until then, callers using lazy mode must drive
-    /// `ManifestSnapshot::part(id).await` directly; legacy
-    /// flat-iteration queries return empty results.
+    /// **Lazy mode** leaves that flat view holding only what this handle's
+    /// own commits listed: reads load the parts they touch, and a path that
+    /// needs every superfile reads every part without keeping it, or loads
+    /// them all. Compaction, the adjacency refresh and reindex, which plan
+    /// from the flat view, are refused under any value but the default.
     pub eager_load_threshold_parts: u32,
     /// Lost commit races in a row, with no other writer publishing in
     /// between, before `writer.commit()` surfaces
     /// [`CommitError::WriteContentionExhausted`](crate::supertable::CommitError::WriteContentionExhausted).
     /// Each retry refreshes the in-memory state from storage and
     /// rebuilds the commit on top, after a jittered exponential backoff
-    /// (10 ms, doubling to about 640 ms). A race lost to a writer that
-    /// published since the last lost race is not counted, since the table
-    /// made progress. A commit that keeps losing to publishing writers
-    /// still stops after 256 attempts in all, about 2.7 minutes of
-    /// backoff. Default `10`.
+    /// (10 ms, doubling to about 640 ms). In an append's commit, a race lost
+    /// to a writer that published since the last lost race is not counted,
+    /// since the table made progress. Up to this many races lost to a
+    /// manifest list already at the id (a writer still publishing, or one
+    /// that crashed) are not counted between two publishes either. A commit
+    /// that keeps losing to publishing writers still stops after 256 attempts
+    /// in all, about 2.7 minutes of backoff. Default `10`.
     pub max_commit_retries: u32,
     /// How long the table remembers an idempotency token after the commit
     /// that recorded it. Past it the token's entry is dropped when the next
@@ -831,6 +900,9 @@ pub struct SupertableOptions {
     /// Whether the open reads the per-column statistics (summaries sections and rollups): `false`
     /// for a handle opened for a statement that uses none, like `COUNT(*)`. Default `true`.
     pub(crate) load_statistics: bool,
+    /// What the table keeps between queries (see [`KeepBetweenQueries`]):
+    /// the connection's setting.
+    pub(crate) keep_between_queries: KeepBetweenQueries,
     /// Per-table override for the **user** grid's cell count (trained at
     /// the first commit and stamped into the manifest; changing it later
     /// affects new tables only). `None` → `vector.user_cell_count` from
@@ -871,6 +943,10 @@ impl SupertableOptions {
         //    error from Arrow at first append.
         if schema.fields().iter().any(|f| f.name() == &id_column) {
             return Err(BuildError::IdColumnReserved(id_column.clone()));
+        }
+        // The flag index's column is the engine's own.
+        if let Some(f) = schema.fields().iter().find(|f| f.name() == FLAGS_COLUMN) {
+            return Err(BuildError::ReservedPrefixInColumnName(f.name().clone()));
         }
 
         // 2. Each FTS column must exist in schema and be LargeUtf8.
@@ -1003,8 +1079,17 @@ impl SupertableOptions {
             centroid_router_build_lock: Arc::new(TokioMutex::new(())),
             gapped_id_placement_cache: Arc::new(TokioMutex::new(GappedIdPlacementCache::default())),
             damaged_id_sidecars: Arc::new(Mutex::new(HashSet::new())),
+            block_scoring_min_rows: DEFAULT_BLOCK_SCORING_MIN_ROWS,
             #[cfg(test)]
             row_group_size: None,
+            #[cfg(test)]
+            streams_cell_splits: Arc::default(),
+            #[cfg(test)]
+            streamed_split_max_open_files: Arc::default(),
+            #[cfg(test)]
+            writes_without_flag_index: Arc::default(),
+            #[cfg(test)]
+            writes_json_path_without_positions: Arc::default(),
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
             partition_strategy: None,
@@ -1026,6 +1111,7 @@ impl SupertableOptions {
             read_consistency: Consistency::default(),
             summary_centroids_from_superfiles: false,
             load_statistics: true,
+            keep_between_queries: KeepBetweenQueries::All,
             user_cell_count: None,
             hidden_cell_count: None,
             companions: Vec::new(),
@@ -1090,6 +1176,19 @@ impl SupertableOptions {
     /// Default: [`Consistency::BoundedStaleness`] with a 1s window.
     pub fn with_read_consistency(mut self, consistency: Consistency) -> Self {
         self.read_consistency = consistency;
+        self
+    }
+
+    /// Keep between queries only what [`KeepBetweenQueries`] says. Under
+    /// [`KeepBetweenQueries::Metadata`] the SQL scan keeps no decoded columns
+    /// (the process's cache serves other tables, so it is bypassed here, not
+    /// cleared), and the rest of what a query keeps is dropped once it ends
+    /// ([`Supertable::forget_query_data`](crate::supertable::Supertable)).
+    pub(crate) fn with_keep_between_queries(mut self, keep: KeepBetweenQueries) -> Self {
+        self.keep_between_queries = keep;
+        if keep == KeepBetweenQueries::Metadata {
+            self.decoded_columns = None;
+        }
         self
     }
 
@@ -1307,7 +1406,8 @@ impl SupertableOptions {
     }
 
     /// Override the hidden-index drain batch size (user superfiles per batch).
-    /// `-1` = unbounded single merge, `0` = skip the drain. See
+    /// `-1` = no superfile count (batches bound by memory alone), `0` = skip
+    /// the drain. See
     /// [`Self::drain_batch_superfiles`].
     pub fn with_drain_batch_superfiles(mut self, n: i64) -> Self {
         self.drain_batch_superfiles = n;
@@ -1346,11 +1446,20 @@ impl SupertableOptions {
     /// Override the eager-load threshold for manifest parts
     /// at [`Supertable::open`] time. See
     /// [`Self::eager_load_threshold_parts`] for semantics.
-    /// Default `4`. Set to `0` to force lazy-load even on
-    /// tiny manifests (test-friendly).
+    /// Default `u32::MAX`. Set to `0` to force lazy-load even on
+    /// tiny manifests (test-friendly). Any finite value refuses compaction,
+    /// the adjacency refresh and reindex on the handle, whatever the table's
+    /// size.
     pub fn with_eager_load_threshold(mut self, n: u32) -> Self {
         self.eager_load_threshold_parts = n;
         self
+    }
+
+    /// Whether a handle with these options may hold only some of its
+    /// manifest's parts: under any finite threshold, an open or a refresh of
+    /// a manifest with more parts than it loads none of them up front.
+    pub(crate) fn loads_parts_on_demand(&self) -> bool {
+        self.eager_load_threshold_parts != u32::MAX
     }
 
     /// Override the max OCC retry attempts before
@@ -1459,10 +1568,12 @@ impl SupertableOptions {
     }
 
     test_visible! {
-        /// The bytes this table's kept lazy readers hold against the
+        /// The bytes this table's kept lazy readers, and the postings,
+        /// positions and dictionaries they kept, hold against the
         /// connection's budget: a table with storage and no disk cache keeps
         /// the readers its queries open, weighed by what the queries loaded
-        /// into them. For tests that tell a query's other charges apart.
+        /// into them, and the ranges they fetched. For tests that tell a
+        /// query's other charges apart.
         #[cfg(any(test, feature = "test-helpers"))]
         fn kept_reader_bytes(&self) -> usize {
             self.store.kept_lazy_bytes()
@@ -1653,6 +1764,16 @@ impl SupertableOptions {
         self
     }
 
+    /// Store typed JSON paths for `columns` (each a name and the most paths
+    /// a superfile types) in the schema the table is created with, which
+    /// the table's first manifest records as its schema document.
+    pub(crate) fn with_json_paths(mut self, columns: &[(String, usize)]) -> Self {
+        if !columns.is_empty() {
+            self.table_schema = Arc::new((*self.table_schema).clone().with_json_paths(columns));
+        }
+        self
+    }
+
     /// Range-index `columns` in the schema the table is created with, which
     /// the table's first manifest records as its schema document.
     pub(crate) fn with_range_indexes(mut self, columns: &[String]) -> Self {
@@ -1672,10 +1793,10 @@ pub(crate) fn builder_options_for(
     options: &SupertableOptions,
 ) -> BuilderOptions {
     let vector_configs = schema.vector_configs();
-    let fts_configs = schema.fts_configs();
+    let mut fts_configs = schema.fts_configs();
     // Vector columns live in the vector blob and index-only FTS columns in
     // no body at all, so the builder's schema does not carry their ids.
-    let outside_schema: Vec<(String, FieldId)> = vector_configs
+    let mut outside_schema: Vec<(String, FieldId)> = vector_configs
         .iter()
         .map(|vc| vc.column.as_str())
         .chain(
@@ -1686,8 +1807,32 @@ pub(crate) fn builder_options_for(
         )
         .filter_map(|column| Some((column.to_owned(), schema.id_of(column)?)))
         .collect();
+    // A table with a boolean column keeps the flag index beside its
+    // full-text columns: the rows where each flag is true, under its id.
+    let scalar_schema = schema.scalar_schema(&options.id_column);
+    #[cfg(test)]
+    let written_without = options
+        .writes_without_flag_index
+        .load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    let written_without = false;
+    #[cfg(test)]
+    if options
+        .writes_json_path_without_positions
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        for fc in &mut fts_configs {
+            if fc.analyzer == Analyzer::JsonPath {
+                fc.carried_analysis_revision = Some(POSITIONS_REVISION - 1);
+            }
+        }
+    }
+    if keeps_flag_index(&scalar_schema) && !written_without {
+        fts_configs.push(FtsConfig::flags());
+        outside_schema.push((FLAGS_COLUMN.to_owned(), FieldId::FLAGS));
+    }
     let builder = BuilderOptions::new(
-        schema.scalar_schema(&options.id_column),
+        scalar_schema,
         options.id_column.clone(),
         fts_configs,
         vector_configs,
@@ -1695,7 +1840,8 @@ pub(crate) fn builder_options_for(
     .with_vector_layout(options.vector_layout)
     .with_schema_id(schema.schema_id())
     .with_field_ids_outside_schema(outside_schema)
-    .with_range_columns(schema.range_columns());
+    .with_range_columns(schema.range_columns())
+    .with_json_paths(schema.json_paths_columns());
     // A table with a disk cache keeps its build's temporary files beside it.
     let builder = match &options.disk_cache {
         Some(_) => builder.with_scratch(options.scratch_dir()),
@@ -1728,6 +1874,16 @@ impl fmt::Debug for SupertableOptions {
             .field("n_vector_columns", &self.vector_columns.len())
             .finish()
     }
+}
+
+/// Whether a table whose superfiles hold `scalar_schema` keeps the flag
+/// index ([`FLAGS_COLUMN`]): it has a boolean column. The one test the
+/// build and the term index's sink share.
+pub(crate) fn keeps_flag_index(scalar_schema: &Schema) -> bool {
+    scalar_schema
+        .fields()
+        .iter()
+        .any(|f| f.data_type() == &DataType::Boolean)
 }
 
 /// Reject user-supplied column names that would collide with
@@ -2345,6 +2501,30 @@ supertable:
         };
         let opts = plain_opts().with_partition_strategy(strat.clone());
         assert_eq!(opts.effective_partition_strategy(), strat);
+    }
+
+    /// Bytes of the decoded-column cache the keep tests hand a table.
+    const DECODED_COLUMN_TEST_BYTES: usize = 1 << 20;
+
+    #[test]
+    fn keeping_only_metadata_bypasses_the_decoded_columns() {
+        // Options with a decoded-column cache:
+        //  - keeping everything, the cache stays;
+        //  - keeping only metadata, the table keeps none, whatever the process holds.
+        // This test pins the bypass: the process's cache serves other tables, so a table keeping
+        // only metadata must not use it.
+        let with_cache = || {
+            let mut opts = plain_opts();
+            opts.decoded_columns =
+                Some(Arc::new(DecodedColumnCache::new(DECODED_COLUMN_TEST_BYTES)));
+            opts
+        };
+        let all = with_cache().with_keep_between_queries(KeepBetweenQueries::All);
+        assert!(all.decoded_columns.is_some());
+        assert_eq!(all.keep_between_queries, KeepBetweenQueries::All);
+        let metadata = with_cache().with_keep_between_queries(KeepBetweenQueries::Metadata);
+        assert!(metadata.decoded_columns.is_none());
+        assert_eq!(metadata.keep_between_queries, KeepBetweenQueries::Metadata);
     }
 
     #[test]

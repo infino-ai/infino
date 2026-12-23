@@ -19,14 +19,15 @@ use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::{
     Attribute, Attributes, BackoffConfig, Error as ObjError, GetOptions, GetResult,
-    ObjectMeta as StoreMeta, PutMode, PutMultipartOptions, PutOptions, RetryConfig,
+    ObjectMeta as StoreMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload,
+    RetryConfig, path::Path as ObjPath,
 };
 use tokio::{sync::Semaphore, time};
 use tracing::warn;
 use uuid::Uuid;
 
 use super::StorageError;
-use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
+use crate::{runtime_metrics::io::UsageMeter, storage::ContentPut, utils::trace::record};
 
 /// The user-metadata key a create-only PUT or a multipart upload stamps with its [`CreateId`]
 /// (`x-amz-meta-`, `x-goog-meta-` or `x-ms-meta-` on the wire). Lowercase
@@ -293,6 +294,65 @@ pub(crate) fn head_options() -> GetOptions {
     }
 }
 
+/// What a transient create failure's settle step decides.
+enum CreateStep<T> {
+    /// The failure is answered: return this value.
+    Done(T),
+    /// The key is still free, or its holder is unknown: re-issue the create.
+    Retry,
+}
+
+/// How a create attempt ended.
+enum CreateOutcome<T> {
+    /// The create succeeded, or its settle step answered the failure.
+    Done(T),
+    /// The create lost a race; the caller settles the precondition.
+    Precondition(StorageError),
+}
+
+/// The retry skeleton shared by the create-only PUTs.
+///
+/// `create` performs one create-only PUT. On a transient failure the helper
+/// runs `head` under [`SETTLE_HEAD_TIMEOUT`] and passes its answer to
+/// `settle`, which decides whether the failure is answered or the create is
+/// re-issued. A `PreconditionFailed` is returned to the caller, which settles
+/// it: one needs a readback, the other is success for a content-addressed
+/// key. `settle` returns `Err` to stop with that error.
+async fn retry_create<T, A, C, CFut, H, HFut, S>(
+    mut create: C,
+    mut head: H,
+    mut settle: S,
+) -> Result<CreateOutcome<T>, StorageError>
+where
+    C: FnMut() -> CFut,
+    CFut: Future<Output = Result<T, StorageError>>,
+    H: FnMut() -> HFut,
+    HFut: Future<Output = Result<A, StorageError>>,
+    S: FnMut(Result<A, StorageError>) -> Result<CreateStep<T>, StorageError>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match create().await {
+            Ok(value) => return Ok(CreateOutcome::Done(value)),
+            Err(lost @ StorageError::PreconditionFailed { .. }) => {
+                return Ok(CreateOutcome::Precondition(lost));
+            }
+            Err(e) if is_retryable(&e) && attempt < MAX_TRANSIENT_RETRIES => {
+                if let Ok(answer) = time::timeout(SETTLE_HEAD_TIMEOUT, head()).await {
+                    match settle(answer)? {
+                        CreateStep::Done(value) => return Ok(CreateOutcome::Done(value)),
+                        CreateStep::Retry => {}
+                    }
+                }
+                warn!(attempt, error = %e, "transient object-store error; re-issuing");
+                time::sleep(backoff(attempt)).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Run a create-only PUT through the app-level transient budget, and settle
 /// a `PreconditionFailed` by whose object holds the key.
 ///
@@ -321,7 +381,7 @@ pub(crate) fn head_options() -> GetOptions {
 pub(crate) async fn create_with_reissue<C, CFut, H, HFut>(
     uri: &str,
     id: &CreateId,
-    mut create: C,
+    create: C,
     mut head: H,
 ) -> Result<Option<String>, StorageError>
 where
@@ -330,27 +390,15 @@ where
     H: FnMut() -> HFut,
     HFut: Future<Output = Result<(Attributes, Option<String>), StorageError>>,
 {
-    let mut attempt = 0u32;
-    let lost = loop {
-        match create().await {
-            Ok(token) => return Ok(token),
-            Err(lost @ StorageError::PreconditionFailed { .. }) => break lost,
-            Err(e) if is_retryable(&e) && attempt < MAX_TRANSIENT_RETRIES => {
-                if let Ok(answer) = time::timeout(SETTLE_HEAD_TIMEOUT, head()).await {
-                    match id.settle(answer) {
-                        Holder::Ours(token) => return Ok(token),
-                        Holder::Other => {
-                            return Err(StorageError::PreconditionFailed { uri: uri.into() });
-                        }
-                        Holder::Unknown(_) => {}
-                    }
-                }
-                warn!(attempt, error = %e, "transient object-store error; re-issuing");
-                time::sleep(backoff(attempt)).await;
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
-        }
+    let settled = retry_create(create, &mut head, |answer| match id.settle(answer) {
+        Holder::Ours(token) => Ok(CreateStep::Done(token)),
+        Holder::Other => Err(StorageError::PreconditionFailed { uri: uri.into() }),
+        Holder::Unknown(_) => Ok(CreateStep::Retry),
+    })
+    .await?;
+    let lost = match settled {
+        CreateOutcome::Done(token) => return Ok(token),
+        CreateOutcome::Precondition(lost) => lost,
     };
     match id.settle(with_reissue(&mut head).await) {
         Holder::Ours(token) => Ok(token),
@@ -362,6 +410,86 @@ where
             Err(lost)
         }
     }
+}
+
+/// Run a create-only PUT of content-addressed bytes through the app-level
+/// transient budget: [`ContentPut::Created`] when this call's PUT stored
+/// the object, [`ContentPut::Held`] when the store refused it as held.
+///
+/// The key is derived from the bytes, so an object already under it holds
+/// the same bytes whoever wrote it. A `PreconditionFailed` is therefore
+/// success and needs no HEAD to tell this call's write from a peer's (as
+/// [`create_with_reissue`] must for a minted key), and a re-issue is safe
+/// for the same reason. A transient failure is still settled by a bounded
+/// HEAD before it is re-issued, for the store that refuses a create against
+/// a held key by closing the connection: there the key being held is the
+/// answer, as [`ContentPut::Held`]. That also covers this call's own PUT
+/// landing with its answer lost: without a create id the two look the same,
+/// so such a PUT goes unmetered rather than every refused one metered.
+///
+/// `create` performs one create-only PUT, `exists` one HEAD answering
+/// whether the key is held. Both are already translated to `StorageError`.
+async fn create_content<C, CFut, H, HFut>(
+    mut create: C,
+    mut exists: H,
+) -> Result<ContentPut, StorageError>
+where
+    C: FnMut() -> CFut,
+    CFut: Future<Output = Result<(), StorageError>>,
+    H: FnMut() -> HFut,
+    HFut: Future<Output = Result<(), StorageError>>,
+{
+    let create_once = || {
+        let creating = create();
+        async move { creating.await.map(|()| ContentPut::Created) }
+    };
+    let settled = retry_create(create_once, &mut exists, |answer| match answer {
+        Ok(()) => Ok(CreateStep::Done(ContentPut::Held)),
+        Err(_) => Ok(CreateStep::Retry),
+    })
+    .await?;
+    match settled {
+        CreateOutcome::Done(put) => Ok(put),
+        CreateOutcome::Precondition(_) => Ok(ContentPut::Held),
+    }
+}
+
+/// [`create_content`] on `store` with a create-only PUT and a HEAD, metered
+/// on `meter`: the content-addressed write every object-store provider
+/// shares. `translate` maps the store's errors as the provider does.
+pub(crate) async fn put_content(
+    store: &dyn ObjectStore,
+    path: &ObjPath,
+    bytes: Bytes,
+    meter: &UsageMeter,
+    translate: impl Fn(ObjError) -> StorageError,
+) -> Result<ContentPut, StorageError> {
+    let n = bytes.len() as u64;
+    let put = create_content(
+        || {
+            let bytes = bytes.clone();
+            async {
+                store
+                    .put_opts(path, PutPayload::from_bytes(bytes), PutMode::Create.into())
+                    .await
+                    .map(drop)
+                    .map_err(&translate)
+            }
+        },
+        || async {
+            store
+                .get_opts(path, head_options())
+                .await
+                .map_err(&translate)?;
+            meter.record_head();
+            Ok(())
+        },
+    )
+    .await?;
+    if put == ContentPut::Created {
+        meter.record_put(n);
+    }
+    Ok(put)
 }
 
 /// Run a DELETE through the app-level transient budget.
@@ -432,6 +560,14 @@ const BODY_IDLE: Duration = Duration::from_secs(5);
 /// from the store keeps its budget.
 const REISSUE_WITHIN: Duration = Duration::from_secs(60);
 
+/// How long a read whose body keeps stalling (headers come, then no frame for [`BODY_IDLE`]) may
+/// go without keeping a byte it lacked before it fails: the window [`RETRY_TIMEOUT`] gives a
+/// request `object_store` retries itself. Past [`MAX_TRANSIENT_RETRIES`] stalls in a row a read is
+/// asked for again only within it. The count alone ended such a read after about 45 s, so a host
+/// whose reads all stall for a minute failed every read in flight, and a maintenance job lost the
+/// hours of work before it to one of them.
+const STALL_WITHIN: Duration = RETRY_TIMEOUT;
+
 /// Most second requests for reads' headers out at once across the process. Each holds its permit
 /// until it or its read's first request answers. One as stuck as its first holds it until
 /// `object_store`'s own retries end one of them: usually the first request's retry after the
@@ -446,9 +582,9 @@ const READ_HEDGES_IN_FLIGHT: usize = 16;
 /// The permits [`READ_HEDGES_IN_FLIGHT`] counts.
 static READ_HEDGES: Semaphore = Semaphore::const_new(READ_HEDGES_IN_FLIGHT);
 
-/// Header latencies a store's reads keep, the newest [`LATENCY_SAMPLES`].
+/// Header latencies each class of a store's reads keeps, the newest [`LATENCY_SAMPLES`].
 const LATENCY_SAMPLES: usize = 256;
-/// Samples taken between recomputations of [`HeaderLatency`]'s hedge delay, and before the first.
+/// Samples taken between recomputations of a class's hedge delay, and before the first.
 const LATENCY_RECOMPUTE_EVERY: usize = 32;
 /// The share of reads, in thousandths, whose headers come later than the hedge delay: their
 /// second request goes out then. A read whose headers are among the slowest 5% is usually one
@@ -460,21 +596,28 @@ const LATENCY_HEDGE_PRIOR: Duration = Duration::from_millis(150);
 /// The earliest a second request goes out, however fast the store: below this a hedge saves
 /// little, and a burst of fast reads would otherwise send seconds for what is only jitter.
 const LATENCY_HEDGE_FLOOR: Duration = Duration::from_millis(50);
+/// Reads asking for fewer bytes than this are small: their header latencies are kept and their
+/// hedge delay chosen apart from larger reads'. Many concurrent multi-megabyte reads can fill the
+/// host's link, and then every response's headers queue behind their bodies' bytes: those late
+/// headers say the link is full, which a second request cannot fix, not that one request is slow.
+/// Mixed into one window they raised the delay of the small reads that followed to hundreds of
+/// milliseconds, so a lone slow small read, which a second request does fix, went unhedged.
+const SMALL_READ_BYTES: u64 = 256 << 10;
 
-/// The header latencies of one store's reads, newest [`LATENCY_SAMPLES`], and the
-/// delay after which a read's first second request goes out: their [`LATENCY_HEDGE_PERMILLE`]th
+/// The newest [`LATENCY_SAMPLES`] header latencies of one class of a store's reads, and the delay
+/// after which such a read's first second request goes out: their [`LATENCY_HEDGE_PERMILLE`]th
 /// quantile, between [`LATENCY_HEDGE_FLOOR`] and [`STUCK_AFTER`], recomputed every
 /// [`LATENCY_RECOMPUTE_EVERY`] samples. Lock-free: samples are relaxed atomics, and a delay read
 /// while another thread recomputes it is the last one, never a torn one.
 #[derive(Debug)]
-pub(crate) struct HeaderLatency {
+struct LatencyWindow {
     samples: [AtomicU32; LATENCY_SAMPLES],
     taken: AtomicUsize,
     hedge_after_us: AtomicU64,
 }
 
-impl HeaderLatency {
-    pub(crate) const fn new() -> Self {
+impl LatencyWindow {
+    const fn new() -> Self {
         Self {
             samples: [const { AtomicU32::new(0) }; LATENCY_SAMPLES],
             taken: AtomicUsize::new(0),
@@ -505,12 +648,52 @@ impl HeaderLatency {
         );
     }
 
-    /// How long a read's first request waits for its headers before a second one goes out.
+    /// How long a first request of this class waits for its headers before a second one goes out.
     fn hedge_after(&self) -> Duration {
         match self.hedge_after_us.load(Ordering::Relaxed) {
             0 => LATENCY_HEDGE_PRIOR,
             us => Duration::from_micros(us),
         }
+    }
+}
+
+/// The header latencies of one store's reads, kept per size class: reads asking for fewer than
+/// [`SMALL_READ_BYTES`] in one [`LatencyWindow`], larger reads in another. Each read is hedged by
+/// its own class's delay and its latency kept there, so a burst of large reads slowed by a full
+/// link leaves small reads' delay where their own latencies put it, while a store whose small reads
+/// are all slow still gets a high small-read delay. A read whose size is not known before it is
+/// sent (a whole object) counts as large, the more cautious class.
+#[derive(Debug)]
+pub(crate) struct HeaderLatency {
+    small: LatencyWindow,
+    large: LatencyWindow,
+}
+
+impl HeaderLatency {
+    pub(crate) const fn new() -> Self {
+        Self {
+            small: LatencyWindow::new(),
+            large: LatencyWindow::new(),
+        }
+    }
+
+    /// The window of reads asking for `bytes`, `None` when unknown.
+    fn class(&self, bytes: Option<u64>) -> &LatencyWindow {
+        match bytes {
+            Some(bytes) if bytes < SMALL_READ_BYTES => &self.small,
+            _ => &self.large,
+        }
+    }
+
+    /// Keep `latency`, the time to its headers of a first request asking for `bytes`.
+    fn record(&self, bytes: Option<u64>, latency: Duration) {
+        self.class(bytes).record(latency);
+    }
+
+    /// How long a first request asking for `bytes` waits for its headers before a second one goes
+    /// out.
+    fn hedge_after(&self, bytes: Option<u64>) -> Duration {
+        self.class(bytes).hedge_after()
     }
 }
 
@@ -565,31 +748,38 @@ impl<'a> Response<'a> {
 }
 
 /// When a read that stopped short may be asked for again: at most [`MAX_TRANSIENT_RETRIES`] times
-/// in a row without the read keeping bytes it lacked, and only within [`REISSUE_WITHIN`] of the
+/// in a row without the read keeping bytes it lacked, or, for a body that stalled, more often
+/// within [`STALL_WITHIN`] of the last bytes it kept; and only within [`REISSUE_WITHIN`] of the
 /// last time it heard from the store. A range read keeps the bytes each request brings, so a big
 /// one on a link that stalls now and then is bounded by its bytes, not by the count; a whole read
 /// starts over on every request and keeps none, so its count never starts again.
 struct Reissue {
     since: time::Instant,
     attempt: u32,
+    /// When the read last kept bytes it lacked, or started.
+    kept: time::Instant,
 }
 
 impl Reissue {
     fn new() -> Self {
+        let now = time::Instant::now();
         Self {
-            since: time::Instant::now(),
+            since: now,
             attempt: 0,
+            kept: now,
         }
     }
 
     /// Which re-issue comes next (from 0) and the backoff to sleep before it, or `None` once the
-    /// read may not be asked for again.
-    fn next(&mut self) -> Option<(u32, Duration)> {
-        if self.attempt >= MAX_TRANSIENT_RETRIES || self.since.elapsed() >= REISSUE_WITHIN {
+    /// read may not be asked for again. `stalled` says the last response's body stalled.
+    fn next(&mut self, stalled: bool) -> Option<(u32, Duration)> {
+        let counted_out = self.attempt >= MAX_TRANSIENT_RETRIES
+            && !(stalled && self.kept.elapsed() < STALL_WITHIN);
+        if counted_out || self.since.elapsed() >= REISSUE_WITHIN {
             return None;
         }
         let attempt = self.attempt;
-        self.attempt += 1;
+        self.attempt = self.attempt.saturating_add(1);
         Some((attempt, backoff(attempt)))
     }
 
@@ -598,9 +788,10 @@ impl Reissue {
         self.since = time::Instant::now();
     }
 
-    /// The read kept bytes it lacked: the count starts again.
+    /// The read kept bytes it lacked: the count and the stall window start again.
     fn advanced(&mut self) {
         self.attempt = 0;
+        self.kept = time::Instant::now();
     }
 }
 
@@ -679,11 +870,12 @@ enum Stop {
     Failed(StorageError),
 }
 
-/// Open a read's response: `open` sends one request and answers once its headers arrive. While the
-/// first request has no headers, a second request goes out beside it once its headers are later
-/// than most reads' ([`HeaderLatency::hedge_after`]), or, for a hedging without latencies,
-/// [`STUCK_AFTER`] after it was sent, under one of `hedging`'s permits, and runs until one of the two answers: the first headers
-/// win. It is not cut short, so on a store whose every answer takes longer than [`STUCK_AFTER`] a
+/// Open a read's response: `open` sends one request, asking for `bytes` (`None` when unknown), and
+/// answers once its headers arrive. While the first request has no headers, a second request goes
+/// out beside it once its headers are later than most reads' of its size
+/// ([`HeaderLatency::hedge_after`]), or, for a hedging without latencies, [`STUCK_AFTER`] after it
+/// was sent, under one of `hedging`'s permits, and runs until one of the two answers: the first
+/// headers win. It is not cut short, so on a store whose every answer takes longer than [`STUCK_AFTER`] a
 /// stuck read still finishes through it. A read has one second request at a time; after one fails,
 /// the next goes out [`STUCK_AFTER`] later.
 /// A request that loses is dropped before any of its body is read, so a hedge costs one request,
@@ -694,23 +886,31 @@ enum Stop {
 /// request gives up when it would without hedging. A hedge the store refused (not found, say)
 /// answers for both unless the first has already answered; one that failed otherwise leaves the
 /// first to answer. An answer ready at the same time as a timer is taken first.
-async fn race_headers<T, F, Fut>(hedging: &Hedging<'_>, open: F) -> Result<T, StorageError>
+async fn race_headers<T, F, Fut>(
+    hedging: &Hedging<'_>,
+    bytes: Option<u64>,
+    open: F,
+) -> Result<T, StorageError>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<T, StorageError>>,
 {
     let sent = time::Instant::now();
-    let answer = hedged_headers(hedging, open).await;
+    let answer = hedged_headers(hedging, bytes, open).await;
     // What the read waited for its headers, from whichever request answered: a slow request a
     // hedge overtook counts as the time the hedge took, so the delay follows what reads see.
     if let (Ok(_), Some(latency)) = (&answer, hedging.latency) {
-        latency.record(sent.elapsed());
+        latency.record(bytes, sent.elapsed());
     }
     answer
 }
 
 /// [`race_headers`] but for keeping the latency.
-async fn hedged_headers<T, F, Fut>(hedging: &Hedging<'_>, open: F) -> Result<T, StorageError>
+async fn hedged_headers<T, F, Fut>(
+    hedging: &Hedging<'_>,
+    bytes: Option<u64>,
+    open: F,
+) -> Result<T, StorageError>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<T, StorageError>>,
@@ -718,7 +918,7 @@ where
     let mut first = pin!(open());
     let mut wait = hedging
         .latency
-        .map_or(STUCK_AFTER, HeaderLatency::hedge_after);
+        .map_or(STUCK_AFTER, |latency| latency.hedge_after(bytes));
     loop {
         tokio::select! {
             biased;
@@ -818,7 +1018,7 @@ async fn again(
         Stop::Failed(e) if !is_retryable(&e) => return Err(e),
         stop => stop,
     };
-    let Some((attempt, wait)) = reissue.next() else {
+    let Some((attempt, wait)) = reissue.next(matches!(stop, Stop::Idle)) else {
         return Err(match stop {
             Stop::Failed(e) => e,
             Stop::Idle => transient(uri, format!("no response bytes for {BODY_IDLE:?}")),
@@ -879,7 +1079,8 @@ where
     let mut most = 0;
     while !got.done() {
         let missing = range.start + got.len()..range.end;
-        let stop = match race_headers(&hedging, || open(missing.clone())).await {
+        let asked = missing.end - missing.start;
+        let stop = match race_headers(&hedging, Some(asked), || open(missing.clone())).await {
             Ok(mut response) => {
                 reissue.heard();
                 if got.len() > 0 && response.meta.e_tag != version {
@@ -913,12 +1114,14 @@ where
 /// Read a response's whole body the way [`read_range`] reads a range, for a request whose bytes
 /// can't be asked for in part (a whole object, its last bytes, a conditional read): a body that
 /// stops short is dropped and the request sent again whole, and the bytes must be exactly what the
-/// headers of the response that carried them state, no fewer and no more. `open` sends the
-/// request, already translated; `None` is an answer without a body to read (not modified),
-/// returned as it is.
+/// headers of the response that carried them state, no fewer and no more. `bytes` is what the
+/// request asks for, when known before it is sent (a tail's length), and sets which reads'
+/// latencies its hedging follows. `open` sends the request, already translated; `None` is an
+/// answer without a body to read (not modified), returned as it is.
 pub(crate) async fn read_whole<'a, F, Fut>(
     uri: &str,
     hedging: Hedging<'_>,
+    bytes: Option<u64>,
     open: F,
 ) -> Result<Option<(Bytes, StoreMeta)>, StorageError>
 where
@@ -929,7 +1132,7 @@ where
     // The offset, length and bytes sent of the last body whose length was wrong.
     let mut short = (0, 0, 0);
     loop {
-        let stop = match race_headers(&hedging, &open).await {
+        let stop = match race_headers(&hedging, bytes, &open).await {
             Ok(None) => return Ok(None),
             Ok(Some(Response {
                 meta,
@@ -974,13 +1177,14 @@ where
 pub(crate) async fn read_body<'a, F, Fut>(
     uri: &str,
     hedging: Hedging<'_>,
+    bytes: Option<u64>,
     open: F,
 ) -> Result<(Bytes, StoreMeta), StorageError>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<Response<'a>, StorageError>>,
 {
-    let read = read_whole(uri, hedging, || {
+    let read = read_whole(uri, hedging, bytes, || {
         let opened = open();
         async move { opened.await.map(Some) }
     })
@@ -1679,6 +1883,10 @@ mod tests {
     const HEDGE_FAILS_AFTER: Duration = Duration::from_secs(1);
     /// How long past a deadline a test's request fails or answers: inside every other delay.
     const PAST_DEADLINE: Duration = Duration::from_secs(1);
+    /// The size of a small read in the latency tests, a footer's or a block's.
+    const SMALL: Option<u64> = Some(16 << 10);
+    /// The size of a large read in the latency tests, a whole column chunk's.
+    const LARGE: Option<u64> = Some(8 << 20);
 
     /// Slow frames the cut-timing test sends before its body goes quiet: enough to move the body's
     /// timer more than once.
@@ -1690,6 +1898,13 @@ mod tests {
 
     /// Virtual time a test read may take before it is taken for looping: far past any read here.
     const TEST_READ_BOUND: Duration = Duration::from_secs(3600);
+
+    /// What one read of a body that never sends a frame costs: the GETs it makes and the virtual
+    /// time it takes before the read fails. Each GET is answered with headers, then stalls for
+    /// `BODY_IDLE`; the read asks again, past `MAX_TRANSIENT_RETRIES`, until `STALL_WITHIN` passes
+    /// without a byte. A change to either number is a change in a stalled read's cost.
+    const DEAD_BODY_GETS: usize = 47;
+    const DEAD_BODY_TIME: Duration = Duration::from_millis(302_150);
 
     type Body = BoxStream<'static, Result<Bytes, StorageError>>;
 
@@ -1776,7 +1991,7 @@ mod tests {
             meter: hedges,
             latency: None,
         };
-        time::timeout(TEST_READ_BOUND, read_whole("u", hedging, open))
+        time::timeout(TEST_READ_BOUND, read_whole("u", hedging, None, open))
             .await
             .expect("the read ends")
     }
@@ -1972,31 +2187,80 @@ mod tests {
         // - The newest LATENCY_SAMPLES only: a slow past is forgotten.
         // This test pins how the hedge delay is chosen.
         let latency = HeaderLatency::new();
-        assert_eq!(latency.hedge_after(), LATENCY_HEDGE_PRIOR);
+        assert_eq!(latency.hedge_after(SMALL), LATENCY_HEDGE_PRIOR);
         for n in 0..LATENCY_RECOMPUTE_EVERY - 1 {
-            latency.record(Duration::from_millis(if n % 10 == 0 { 300 } else { 20 }));
+            latency.record(
+                SMALL,
+                Duration::from_millis(if n % 10 == 0 { 300 } else { 20 }),
+            );
         }
         assert_eq!(
-            latency.hedge_after(),
+            latency.hedge_after(SMALL),
             LATENCY_HEDGE_PRIOR,
             "not yet recomputed"
         );
-        latency.record(Duration::from_millis(20));
-        assert_eq!(latency.hedge_after(), Duration::from_millis(300));
+        latency.record(SMALL, Duration::from_millis(20));
+        assert_eq!(latency.hedge_after(SMALL), Duration::from_millis(300));
         let fast = HeaderLatency::new();
         for _ in 0..LATENCY_RECOMPUTE_EVERY {
-            fast.record(Duration::from_millis(5));
+            fast.record(SMALL, Duration::from_millis(5));
         }
-        assert_eq!(fast.hedge_after(), LATENCY_HEDGE_FLOOR);
+        assert_eq!(fast.hedge_after(SMALL), LATENCY_HEDGE_FLOOR);
         let slow = HeaderLatency::new();
         for _ in 0..LATENCY_RECOMPUTE_EVERY {
-            slow.record(Duration::from_secs(10));
+            slow.record(SMALL, Duration::from_secs(10));
         }
-        assert_eq!(slow.hedge_after(), STUCK_AFTER);
+        assert_eq!(slow.hedge_after(SMALL), STUCK_AFTER);
         for _ in 0..LATENCY_SAMPLES {
-            slow.record(Duration::from_millis(80));
+            slow.record(SMALL, Duration::from_millis(80));
         }
-        assert_eq!(slow.hedge_after(), Duration::from_millis(80));
+        assert_eq!(slow.hedge_after(SMALL), Duration::from_millis(80));
+    }
+
+    #[test]
+    fn slow_large_reads_leave_small_reads_hedge_delay_at_their_own_quantile() {
+        // Small reads of 20 ms but for one in ten at 90 ms, then a burst of large reads whose
+        // headers all take 400 ms (a full link), more than a window's worth:
+        // - large reads hedge at their own quantile, 400 ms, so a full link sends no storm;
+        // - small reads still hedge at theirs, 90 ms, not at 400 ms;
+        // - a read of unknown size hedges as a large one.
+        // This test pins that a burst of large reads does not delay small reads' hedges.
+        let latency = HeaderLatency::new();
+        for n in 0..LATENCY_SAMPLES {
+            latency.record(
+                SMALL,
+                Duration::from_millis(if n % 10 == 0 { 90 } else { 20 }),
+            );
+        }
+        for _ in 0..LATENCY_SAMPLES * 2 {
+            latency.record(LARGE, Duration::from_millis(400));
+        }
+        assert_eq!(latency.hedge_after(LARGE), Duration::from_millis(400));
+        assert_eq!(latency.hedge_after(None), Duration::from_millis(400));
+        assert_eq!(latency.hedge_after(SMALL), Duration::from_millis(90));
+        assert_eq!(
+            latency.hedge_after(Some(SMALL_READ_BYTES - 1)),
+            Duration::from_millis(90)
+        );
+        assert_eq!(
+            latency.hedge_after(Some(SMALL_READ_BYTES)),
+            Duration::from_millis(400)
+        );
+    }
+
+    #[test]
+    fn a_store_whose_small_reads_are_all_slow_hedges_them_late() {
+        // Small reads whose headers all take 600 ms, large reads fast at 30 ms: small reads hedge
+        // at their own 600 ms, so a slow store does not get a second request for every small read
+        // because its large reads happen to be quick.
+        // This test pins that the small-read delay follows small reads, however slow.
+        let latency = HeaderLatency::new();
+        for _ in 0..LATENCY_SAMPLES {
+            latency.record(SMALL, Duration::from_millis(600));
+            latency.record(LARGE, Duration::from_millis(30));
+        }
+        assert_eq!(latency.hedge_after(SMALL), Duration::from_millis(600));
+        assert_eq!(latency.hedge_after(LARGE), LATENCY_HEDGE_FLOOR);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2040,7 +2304,7 @@ mod tests {
                 "by reads: {by_reads}"
             );
             assert_eq!(hedges.hedge_count(), 1, "by reads: {by_reads}");
-            assert_eq!(latency.taken.load(Ordering::Relaxed), 1);
+            assert_eq!(latency.small.taken.load(Ordering::Relaxed), 1);
         }
     }
 
@@ -2135,11 +2399,14 @@ mod tests {
         );
     }
 
-    /// A body stalled on every request ends the read with a transient error that names the stall.
+    /// A body stalled on every request ends the read with a transient error that names the stall,
+    /// once `STALL_WITHIN` has passed without a byte: past the count, not at it. One such read
+    /// costs [`DEAD_BODY_GETS`] GETs over [`DEAD_BODY_TIME`].
     #[tokio::test(start_paused = true)]
     async fn a_stall_on_every_request_ends_in_a_transient_error() {
         let hedges = UsageMeter::new();
         let opens = Opens::new();
+        let started = time::Instant::now();
         let r = read(0..3, &hedges, |range| {
             opens.note(&range);
             async move { Ok(response(range, stalling(vec![]))) }
@@ -2148,7 +2415,43 @@ mod tests {
         let e = r.expect_err("stalled every time");
         assert!(matches!(e, StorageError::TransientExhausted { .. }));
         assert!(e.to_string().contains("no response bytes"), "{e}");
-        assert_eq!(opens.count(), 1 + MAX_TRANSIENT_RETRIES as usize);
+        assert!(
+            opens.count() > 1 + MAX_TRANSIENT_RETRIES as usize,
+            "{}",
+            opens.count()
+        );
+        assert_eq!(opens.count(), DEAD_BODY_GETS);
+        assert!(started.elapsed() >= STALL_WITHIN, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < STALL_WITHIN + BODY_IDLE + backoff(MAX_TRANSIENT_RETRIES),
+            "it stops at the first stall past the window: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(started.elapsed(), DEAD_BODY_TIME);
+    }
+
+    /// A read whose body stalls more times in a row than the count, while the store keeps
+    /// answering, is still asked for again within `STALL_WITHIN`, and gathers its bytes once the
+    /// body moves: a minute of stalls does not end it.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_outlasts_a_burst_of_stalls_past_the_count() {
+        let hedges = UsageMeter::new();
+        let opens = Opens::new();
+        let stalls = 2 * MAX_TRANSIENT_RETRIES as usize;
+        let r = read(0..5, &hedges, |range| {
+            let stalled = opens.note(&range) < stalls;
+            async move {
+                Ok(if stalled {
+                    response(range, stalling(vec![]))
+                } else {
+                    whole(range)
+                })
+            }
+        })
+        .await
+        .expect("the body moves again");
+        assert_eq!(&r[..], b"abcde");
+        assert_eq!(opens.count(), stalls + 1);
     }
 
     /// Headers that have not arrived after `STUCK_AFTER` get a second request, which answers.
@@ -3017,5 +3320,119 @@ mod tests {
         many.push(served(&(2..5)));
         assert!(many.rest.capacity() >= 5);
         assert_eq!(&many.into_bytes()[..], b"abcde");
+    }
+
+    /// Create [`BYTES`] at `path` as a content-addressed write, counting the
+    /// creates and HEADs; with `drops_on_held_key` the store refuses a create
+    /// against a held key by dropping the connection.
+    async fn create_content_at(
+        store: &InMemory,
+        path: &ObjPath,
+        drops_on_held_key: bool,
+        puts: &Cell<u32>,
+        heads: &Cell<u32>,
+    ) -> Result<ContentPut, StorageError> {
+        create_content(
+            || {
+                puts.set(puts.get() + 1);
+                async move {
+                    if drops_on_held_key && store.head(path).await.is_ok() {
+                        return Err(transient());
+                    }
+                    store
+                        .put_opts(path, PutPayload::from_static(BYTES), PutMode::Create.into())
+                        .await
+                        .map(drop)
+                        .map_err(translate)
+                }
+            },
+            || {
+                heads.set(heads.get() + 1);
+                async move { store.head(path).await.map(drop).map_err(translate) }
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_content_addressed_create_takes_a_held_key_without_a_head() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        let (puts, heads) = (Cell::new(0), Cell::new(0));
+        let created = create_content_at(&store, &path, false, &puts, &heads).await;
+        assert_eq!(created.expect("free key"), ContentPut::Created);
+        let again = create_content_at(&store, &path, false, &puts, &heads).await;
+        assert_eq!(
+            again.expect("held key"),
+            ContentPut::Held,
+            "a held key is success, not a create"
+        );
+        assert_eq!((puts.get(), heads.get()), (2, 0), "one PUT each, no HEAD");
+    }
+
+    /// The providers' shared write meters a PUT only when it created the
+    /// object, and spends no HEAD on a held key.
+    #[tokio::test]
+    async fn a_provider_content_put_meters_only_a_create() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        let meter = UsageMeter::new();
+        let bytes = Bytes::from_static(BYTES);
+        let first = put_content(&store, &path, bytes.clone(), &meter, translate).await;
+        assert_eq!(first.expect("free key"), ContentPut::Created);
+        let again = put_content(&store, &path, bytes, &meter, translate).await;
+        assert_eq!(again.expect("held key"), ContentPut::Held);
+        let usage = meter.snapshot();
+        assert_eq!(
+            (usage.put_count, usage.put_bytes, usage.head_count),
+            (1, BYTES.len() as u64, 0),
+            "one metered PUT, for the create"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_content_addressed_create_dropped_on_a_held_key_is_settled_by_one_head() {
+        let store = InMemory::new();
+        let path = ObjPath::from(CREATE_URI);
+        store
+            .put(&path, PutPayload::from_static(BYTES))
+            .await
+            .expect("seed");
+        let (puts, heads) = (Cell::new(0), Cell::new(0));
+        let created = create_content_at(&store, &path, true, &puts, &heads).await;
+        assert_eq!(
+            created.expect("held key"),
+            ContentPut::Held,
+            "the held key answers"
+        );
+        assert_eq!(
+            (puts.get(), heads.get()),
+            (1, 1),
+            "no re-issue once the HEAD answers"
+        );
+    }
+
+    /// A content create that fails before reaching the store finds the key
+    /// free and is re-issued.
+    #[tokio::test(start_paused = true)]
+    async fn a_content_addressed_create_lost_before_landing_is_reissued() {
+        let (puts, heads) = (Cell::new(0u32), Cell::new(0u32));
+        let created = create_content(
+            || {
+                let issue = puts.get();
+                puts.set(issue + 1);
+                async move { if issue == 0 { Err(transient()) } else { Ok(()) } }
+            },
+            || {
+                heads.set(heads.get() + 1);
+                async { Err(not_found()) }
+            },
+        )
+        .await;
+        assert_eq!(
+            created.expect("created on the second issue"),
+            ContentPut::Created
+        );
+        assert_eq!((puts.get(), heads.get()), (2, 1), "one re-issue, one HEAD");
     }
 }

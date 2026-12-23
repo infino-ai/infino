@@ -55,13 +55,13 @@ use crate::{
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
-        manifest::{SuperfileEntry, SuperfileUri, summaries::ExactLiterals},
+        manifest::{SectionWalkHold, SuperfileEntry, SuperfileUri, summaries::ExactLiterals},
         query::{
             SuperfileHit,
             candidate::single_range,
             dispatch::{self, tag_hits, tombstone_deny_set},
             exec::common::resolve_hits_named,
-            provider::{flatten_or_eq, read_column, scalar_distinct},
+            provider::{DistinctFold, flatten_or_eq},
             skip::ColumnTypeGuard,
             text_match::{TextMatchCall, TextMatchMode, text_match_call},
         },
@@ -608,7 +608,10 @@ impl SupertableReader {
         let mut counted = 0.0;
         let mut uncounted = 0.0;
         let mut rows = 0.0;
+        // A part's statistics groups at a time, not every part's at once.
+        let mut walk = SectionWalkHold::default();
         for entry in entries.iter() {
+            walk.enter(entry, &[field]);
             rows += entry.n_docs as f64;
             let Some(stats) = entry.scalar_stats.column(field) else {
                 return unknown;
@@ -630,7 +633,14 @@ impl SupertableReader {
         let mut expected = counted;
         if uncounted > 0.0 {
             // One row per distinct value per literal, from the estimate the scan gives the planner.
-            let Some(distinct) = scalar_distinct(&read_column(entries, field)) else {
+            // A second walk, so a walk the tables count whole builds no sketch.
+            let mut fold = DistinctFold::default();
+            let mut walk = SectionWalkHold::default();
+            for entry in entries.iter() {
+                walk.enter(entry, &[field]);
+                fold.add(entry.scalar_stats.column(field).as_ref());
+            }
+            let Some(distinct) = fold.finish() else {
                 return unknown;
             };
             if distinct >= 1 {
@@ -996,7 +1006,7 @@ pub(crate) fn quote(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{cmp::Ordering, iter::repeat_n, sync::Arc};
+    use std::{cell::Cell, cmp::Ordering, iter::repeat_n, sync::Arc};
 
     use arrow::compute::cast;
     use arrow_array::{
@@ -1015,6 +1025,7 @@ mod tests {
         storage::{LocalFsStorageProvider, StorageProvider},
         supertable::{
             SupertableOptions,
+            manifest::summaries::VALUES_SKETCH_CALLS,
             schema::change::{FieldPatch, SchemaPatch},
         },
     };
@@ -1467,6 +1478,29 @@ mod tests {
             writer.commit().expect("commit");
         }
         st
+    }
+
+    /// The value-table sketches [`SupertableReader::conjunct_share`] takes for `filter` over every
+    /// file of `st`.
+    fn sketches_taken(st: &Supertable, filter: &Expr) -> u64 {
+        let reader = st.reader().expect("reader");
+        let files = &reader.manifest().superfiles;
+        VALUES_SKETCH_CALLS.with(|calls| calls.set(0));
+        reader.conjunct_share(filter, files);
+        VALUES_SKETCH_CALLS.with(Cell::get)
+    }
+
+    #[test]
+    fn a_walk_its_value_tables_count_takes_no_sketch() {
+        // Every file keeps an exact table for `tag`, so `tag IN ('01', '02')` is counted from the
+        // tables alone and needs no distinct estimate.
+        //  - `tag = 1` casts the column, so no table counts it and the estimate is taken.
+        // This test pins that the walk sketches the value tables only when a file is uncounted.
+        let dir = TempDir::new().expect("tempdir");
+        let st = numeric_tag_table(&dir);
+        let counted = col("tag").in_list(vec![lit("01"), lit("02")], false);
+        assert_eq!(sketches_taken(&st, &counted), 0);
+        assert!(sketches_taken(&st, &col("tag").eq(lit(1_i64))) > 0);
     }
 
     /// The walk's `seq DESC LIMIT 10` page for `filter` must be answered and match the SQL sort of

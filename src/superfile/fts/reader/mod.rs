@@ -5,12 +5,14 @@
 //! across the submodules below; this file only wires them together and
 //! re-exports the surface callers reach as `fts::reader::*`.
 
+mod block_norms;
 mod bounds;
 mod core;
 mod count;
 mod cursor;
 mod expand;
 mod filter;
+pub(crate) mod kept_ranges;
 mod metadata;
 mod options;
 #[cfg(test)]
@@ -31,6 +33,7 @@ pub(crate) mod work_counts;
 
 pub use core::*;
 
+pub(crate) use block_norms::{PostingsAt, TermsJoin};
 #[cfg(test)]
 pub(crate) use count::TermIndexFact;
 #[cfg(any(test, feature = "test-helpers"))]
@@ -45,7 +48,7 @@ pub(crate) use search::FetchedTermMemo;
 pub(crate) use search::FetchedTermSlot;
 pub(crate) use sink::LiveFloor;
 pub(in crate::superfile::fts) use sink::{TopKEntry, finish_head, select_head};
-pub use size::{DfBucket, FtsSizeBreakdown};
+pub use size::{DfBucket, FtsSizeBreakdown, TERM_KIND_LABELS};
 pub(crate) use staleness::{FtsStaleness, StaleColumn};
 pub use work::MatchWork;
 #[cfg(any(test, feature = "work-counts"))]

@@ -23,7 +23,7 @@ use std::{
     mem,
     num::NonZeroUsize,
     ops::Range,
-    ptr,
+    ptr, slice,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
@@ -32,21 +32,23 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures::future::try_join_all;
 use rayon::ThreadPool;
 use rustc_hash::FxHashMap;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
 use tracing::debug;
 
 use super::{
     cursor::{BlockTableCache, CursorUse, TermCursor, TermMeta},
     filter::ExcludeFilter,
+    kept_ranges::KeptRangesHandle,
     metadata::{
         ColumnLengthStats, ColumnMeta, ColumnNorms, FewNorms, FtsColumnConfig, LENGTH_ARRAY,
         OpenOptions, StoredNorms, build_lut,
     },
     phrase::{AnyCursor, PhraseCursor, distinct_members},
     scorers::{count_and_planned, cursors_max_doc, df_total},
-    search::FetchedTermMemo,
+    search::{FetchedTermMemo, TermLookup},
     sink::{LiveFloor, TopKEntry, drain_top_k_desc},
     work::{term_cursor_bytes, term_cursor_ranges},
 };
@@ -89,6 +91,12 @@ use crate::{
 /// of read-ahead's share, so read-ahead always keeps room beside them.
 pub(crate) const QUERY_DICT_SHARE_PERCENT: usize = READ_AHEAD_SHARE_PERCENT / 2;
 
+/// Fewest postings, summed over a kernel's terms, for which an unranked kernel runs on the reader
+/// pool instead of inline on the runtime's worker. Measured masses split bimodal: cheap matches
+/// stay under 4,000, real scans start past 60,000, so this sits in the gap. Below it the hop to a
+/// pool thread and back costs more than the kernel.
+pub(crate) const POOL_MIN_POSTING_MASS: u64 = 20_000;
+
 /// Largest gap worth overfetching when adjacent term postings share a request.
 const TERM_RANGE_COALESCE_MAX_GAP: usize = 64 * 1024;
 /// Maximum total gap bytes tolerated in one coalesced postings request.
@@ -110,6 +118,19 @@ pub(crate) struct ScoringView<'a> {
     /// Norms that stand in for one column's own for this query alone, never
     /// cached (see [`FtsReader::candidate_norms`]).
     pub norms: Option<CandidateNorms<'a>>,
+}
+
+impl ScoringView<'_> {
+    /// The BM25 parameters and average length `col` is scored at under
+    /// this view.
+    pub(super) fn target(&self, col: &ColumnMeta) -> (bm25::Bm25Params, f32) {
+        let params = self.params.unwrap_or(col.params);
+        let avgdl = match self.avgdl {
+            Some((column, avgdl)) if column == col.name => avgdl,
+            _ => col.score_avgdl,
+        };
+        (params, avgdl)
+    }
 }
 
 /// One query's candidate norms for one column, as this file labels it.
@@ -171,7 +192,7 @@ impl TermIdf {
     pub(super) fn resolve(self, col: &ColumnMeta, df: u64) -> Result<f32, FtsError> {
         match self {
             TermIdf::Table(idf) => Ok(idf),
-            TermIdf::ThisFile => Ok(bm25::idf(col.scored_doc_count(), df)),
+            TermIdf::ThisFile => Ok(bm25::file_idf(col.scored_doc_count(), df)),
             TermIdf::Absent => Err(FtsError::MissingIdf),
         }
     }
@@ -605,6 +626,23 @@ impl QueryDict {
         self.keeping.is_some()
     }
 
+    /// Whether a dictionary of `bytes` read through this next would be
+    /// kept, as things stand: it keeps one, has kept none yet, and the
+    /// budget has room for it within the share a kept dictionary may take.
+    fn would_keep(&self, bytes: usize) -> bool {
+        self.keeping.as_ref().is_some_and(|(kept, budget)| {
+            matches!(&*kept.lock(), Kept::Nothing)
+                && budget.fits_share(bytes, QUERY_DICT_SHARE_PERCENT)
+        })
+    }
+
+    /// The dictionary kept for the reader whose identity is `reader`, if
+    /// that reader's is the one kept.
+    pub(super) fn held_by(&self, reader: usize) -> Option<Bytes> {
+        self.kept()
+            .and_then(|(bytes, kept_by)| (kept_by == reader).then_some(bytes))
+    }
+
     /// The kept dictionary and the reader that kept it, if one is kept.
     fn kept(&self) -> Option<(Bytes, usize)> {
         let (kept, _) = self.keeping.as_ref()?;
@@ -722,9 +760,17 @@ pub struct FtsReader {
     /// Where the term dictionary's key area starts, so its index reads without its blocks; the
     /// dictionary's end on a blob without a side dictionary.
     pub(super) dict_keys_at: usize,
-    /// The term dictionary's index, footer and CRC and the side dictionary, read once by the
-    /// first word pattern that needs them. Shared by every view cloned from this reader.
-    pub(super) word_index: Arc<OnceCell<Bytes>>,
+    /// The term dictionary's index: its key area, block table and footer, read once by the
+    /// first word pattern that needs it, with the side dictionary. Shared by every view cloned
+    /// from this reader.
+    pub(super) dict_index: Arc<OnceCell<Bytes>>,
+    /// The side dictionary's body, read once with the dictionary's index by the first word
+    /// pattern that needs it. Shared by every view cloned from this reader.
+    pub(super) side_dict: Arc<OnceCell<Bytes>>,
+    /// Held across a read of the dictionary's index or the side dictionary, so the first word
+    /// patterns on a cold reader wait on one read rather than each making their own. Shared by
+    /// every view cloned from this reader.
+    pub(super) word_index_read: Arc<AsyncMutex<()>>,
     /// One gate per column around reading its length array into its norms: concurrent scored
     /// queries (or one query's cursors) on a cold column wait on the read in flight, not issue
     /// their own. Held across the read's `await`, never across a thread: a waiter parks a task.
@@ -771,6 +817,11 @@ pub struct FtsReader {
     /// The heap budget a kept doc-id map or its kept pages are reserved against: the process one,
     /// or a test's own.
     pub(super) heap_budget: &'static HeapBudget,
+    /// Where this reader keeps the postings, positions and dictionary it fetches between queries: its table's
+    /// kept ranges, once the table keeps the reader itself (see [`Self::keep_ranges_in`]); unset
+    /// for a reader over local or cached bytes, which reads them again for nothing. Shared by
+    /// every view cloned from this reader.
+    pub(super) kept_ranges: Arc<OnceLock<KeptRangesHandle>>,
     /// Page reads of the map from the source, shared with this reader's views.
     #[cfg(test)]
     doc_map_reads: Arc<AtomicUsize>,
@@ -790,7 +841,7 @@ pub(crate) const FEW_NORMS_MAX_DOCS: usize = SHORT_MAX_DF;
 
 /// Documents whose buckets lie at most this many bytes apart are read
 /// together: one storage page.
-const FEW_NORMS_GAP_BYTES: usize = 4096;
+pub(super) const FEW_NORMS_GAP_BYTES: usize = 4096;
 
 /// Most postings [`FtsReader::candidate_norms`] decodes in one superfile:
 /// all of a query's terms, or a lone phrase's rarest word. Past this the
@@ -815,7 +866,7 @@ pub(super) const CANDIDATE_MAX_RANGES: usize = 64;
 
 /// A candidate's bound is a sum of a few terms added in another order than
 /// the kernel adds them: widened so a rounding never drops a tie.
-const CANDIDATE_BOUND_SLACK: f32 = 1.0 + 1e-4;
+pub(super) const CANDIDATE_BOUND_SLACK: f32 = 1.0 + 1e-4;
 
 /// The documents of `cursors` (a query's held terms) whose score, bounded
 /// at the shortest length each can have, reaches `floor`, sorted; `None`
@@ -878,13 +929,7 @@ fn candidate_docs(
     let mut docs: Vec<u32> = tfs
         .iter()
         .filter_map(|(&doc, tf)| {
-            // A document holds at least the query's occurrences, and its
-            // length is scored capped as the writer stores it.
-            let tokens = tf
-                .iter()
-                .fold(0u32, |sum, &t| sum.saturating_add(t))
-                .clamp(1, DOC_LENGTH_STORED_MAX);
-            let norm = lut[usize::from(bm25::quantize_len(tokens))];
+            let norm = shortest_norm(tf, lut);
             let mut bound = 0.0f32;
             for (t, &w) in weights.iter().enumerate() {
                 if w > 0.0 && tf[t] > 0 {
@@ -905,6 +950,117 @@ fn candidate_docs(
     }
     docs.sort_unstable();
     Some(docs)
+}
+
+/// The length norm in `lut` of the shortest document holding `tfs`, a
+/// document's frequencies in a query's terms: a document holds at least
+/// the query's occurrences, and its length is scored capped as the writer
+/// stores it. No document holding them scores higher at its own length.
+pub(super) fn shortest_norm(tfs: &[u32], lut: &[f32; 256]) -> f32 {
+    let tokens = tfs
+        .iter()
+        .fold(0u32, |sum, &t| sum.saturating_add(t))
+        .clamp(1, DOC_LENGTH_STORED_MAX);
+    lut[usize::from(bm25::quantize_len(tokens))]
+}
+
+/// The one-byte reads of the bucket array at `buckets` holding the buckets
+/// of `docs` (sorted, distinct). A document past the array is malformed.
+fn doc_bucket_reads(
+    col: &ColumnMeta,
+    buckets: &Range<usize>,
+    docs: &[u32],
+) -> Result<Vec<Range<usize>>, FtsError> {
+    docs.iter()
+        .map(|&doc| {
+            let at = buckets.start + doc as usize;
+            match at < buckets.end {
+                true => Ok(at..at + 1),
+                false => Err(FtsError::Read(ReadError::Malformed(format!(
+                    "doc {doc} past the bucket array of column '{}'",
+                    col.name
+                )))),
+            }
+        })
+        .collect()
+}
+
+/// `reads` (ascending, disjoint) with those at most `gap` bytes apart read
+/// together; `None` when that takes more than `max_ranges` reads.
+fn joined_reads(
+    reads: &[Range<usize>],
+    gap: usize,
+    max_ranges: usize,
+) -> Option<Vec<Range<usize>>> {
+    let mut joined: Vec<Range<usize>> = Vec::new();
+    for read in reads {
+        match joined.last_mut() {
+            Some(r) if read.start < r.end + gap => r.end = r.end.max(read.end),
+            _ => joined.push(read.clone()),
+        }
+        if joined.len() > max_ranges {
+            return None;
+        }
+    }
+    Some(joined)
+}
+
+/// [`joined_reads`] joining reads further apart, the gap doubling from
+/// `gap`, until `reads` take at most `max_ranges`; `None` when those reads
+/// then span more than `max_bytes`.
+pub(super) fn joined_reads_within(
+    reads: &[Range<usize>],
+    gap: usize,
+    max_ranges: usize,
+    max_bytes: usize,
+) -> Option<Vec<Range<usize>>> {
+    let span = match (reads.first(), reads.last()) {
+        (Some(first), Some(last)) => last.end - first.start,
+        _ => 0,
+    };
+    let mut gap = gap.max(1);
+    let joined = loop {
+        if let Some(joined) = joined_reads(reads, gap, max_ranges) {
+            break joined;
+        }
+        // At a gap as long as the reads span they all join one, so only
+        // `max_ranges` of zero gets here.
+        if gap >= span {
+            return None;
+        }
+        gap = gap.saturating_mul(2);
+    };
+    (joined.iter().map(Range::len).sum::<usize>() <= max_bytes).then_some(joined)
+}
+
+/// The bucket of each of `docs` (sorted, distinct) from `fetched`, the
+/// bytes of `ranges` of the array at `buckets`, which cover them in order.
+/// A document no range covers is malformed.
+pub(super) fn buckets_in(
+    buckets: &Range<usize>,
+    docs: &[u32],
+    ranges: &[Range<usize>],
+    fetched: &[Bytes],
+) -> Result<Vec<(u32, u8)>, FtsError> {
+    let mut pairs = Vec::with_capacity(docs.len());
+    let mut r = 0;
+    for &doc in docs {
+        let at = buckets.start + doc as usize;
+        while r < ranges.len() && at >= ranges[r].end {
+            r += 1;
+        }
+        match ranges.get(r) {
+            Some(range) if at >= range.start => {
+                pairs.push((doc, fetched[r][at - range.start]));
+            }
+            _ => {
+                return Err(FtsError::Read(ReadError::Malformed(format!(
+                    "doc {doc} outside the buckets read"
+                ))));
+            }
+        }
+    }
+    Ok(pairs)
 }
 
 impl FtsReader {
@@ -929,7 +1085,68 @@ impl FtsReader {
             _ => self.kept_pages.held_bytes(),
         };
         doc_map
-            + self.word_index.get().map_or(0, Bytes::len)
+            + self.dict_index.get().map_or(0, Bytes::len)
+            + self.side_dict.get().map_or(0, Bytes::len)
+            + self.block_tables.held_bytes()
+            + self
+                .columns
+                .iter()
+                .map(ColumnMeta::held_bytes)
+                .sum::<usize>()
+    }
+
+    /// A reader of the same blob holding only what describes it: the header and directories
+    /// read at open, the columns' metadata and the term dictionary's index. What reads loaded
+    /// from the blob's data is left behind: the doc-id map (unless the blob is in row order, which
+    /// needs none) and its kept pages, each column's norms, long terms' block tables and the side
+    /// dictionary. It keeps its ranges where this reader does, in its table's kept ranges, which
+    /// a table keeping only metadata empties after each query. See
+    /// [`SuperfileReader::without_query_data`](crate::superfile::SuperfileReader).
+    pub(crate) fn without_query_data(&self) -> Self {
+        let mut fresh = self.clone();
+        let loads = LoadWatch::default();
+        fresh.block_tables = Arc::new(BlockTableCache::new(loads.clone()));
+        fresh.loads = loads;
+        // The index was read in one range with the side dictionary, so it is a slice of the
+        // buffer they share: copied out, the index alone stays and the buffer goes with the side
+        // dictionary. An index read on its own, or copied before, is kept as it is.
+        if self.side_dict.get().is_some() {
+            fresh.dict_index = Arc::new(OnceCell::new_with(
+                self.dict_index
+                    .get()
+                    .map(|index| Bytes::copy_from_slice(index)),
+            ));
+        }
+        fresh.side_dict = Arc::default();
+        fresh.word_index_read = Arc::default();
+        fresh.norms_reads = self.columns.iter().map(|_| NormsGate::default()).collect();
+        for column in &mut fresh.columns {
+            column.base_norms = Arc::default();
+            column.view_norms = Arc::default();
+        }
+        if self.doc_map_region.is_some() {
+            fresh.doc_map = Arc::new(OnceCell::new());
+        }
+        fresh.kept_pages = Arc::default();
+        fresh
+    }
+
+    /// Where in the blob the term dictionary's index lies, once a read has kept it.
+    #[cfg(test)]
+    pub(crate) fn kept_dict_index_range(&self) -> Option<Range<usize>> {
+        self.dict_index
+            .get()
+            .map(|_| self.dict_keys_at..self.dict_range.end)
+    }
+
+    /// What [`Self::without_query_data`] leaves behind, in bytes.
+    pub(crate) fn query_data_bytes(&self) -> usize {
+        let doc_map = match (self.doc_map.get(), &self.doc_map_region) {
+            (Some(DocMap::Permuted(map)), Some(_)) => map.len().max(1),
+            _ => self.kept_pages.held_bytes(),
+        };
+        doc_map
+            + self.side_dict.get().map_or(0, Bytes::len)
             + self.block_tables.held_bytes()
             + self
                 .columns
@@ -956,14 +1173,7 @@ impl FtsReader {
     /// under the new values. Results stay exact; only pruning power is
     /// traded.
     pub(crate) fn with_scoring(&self, scoring: &ScoringView<'_>) -> Option<Self> {
-        let target = |col: &ColumnMeta| {
-            let params = scoring.params.unwrap_or(col.params);
-            let avgdl = match scoring.avgdl {
-                Some((column, avgdl)) if column == col.name => avgdl,
-                _ => col.score_avgdl,
-            };
-            (params, avgdl)
-        };
+        let target = |col: &ColumnMeta| scoring.target(col);
         if scoring.norms.is_none()
             && self
                 .columns
@@ -1541,7 +1751,9 @@ impl FtsReader {
             dict_range,
             side_dict_range,
             dict_keys_at,
-            word_index: Arc::default(),
+            dict_index: Arc::default(),
+            side_dict: Arc::default(),
+            word_index_read: Arc::default(),
             norms_reads: columns.iter().map(|_| NormsGate::default()).collect(),
             postings_range,
             positions_range,
@@ -1554,6 +1766,7 @@ impl FtsReader {
             verify_crc: opts.verify_crc,
             loads,
             heap_budget: default_heap_budget(),
+            kept_ranges: Arc::default(),
             #[cfg(test)]
             doc_map_reads: Arc::default(),
         })
@@ -1833,13 +2046,7 @@ impl FtsReader {
                 return Ok((bytes, false));
             }
         }
-        let downloads = dict.keeps()
-            && match &self.source {
-                Source::InMemory(_) => false,
-                Source::Lazy(source) => {
-                    !source.is_local(self.dict_range.start as u64, self.dict_range.len() as u64)
-                }
-            };
+        let downloads = dict.keeps() && !self.dict_is_local();
         let bytes = self.dict_bytes_async().await?;
         self.debug_assert_own_dict(&bytes);
         if downloads {
@@ -1848,9 +2055,32 @@ impl FtsReader {
         Ok((bytes, true))
     }
 
+    /// Whether a step of a query reading through `dict` takes the whole
+    /// term dictionary rather than the blocks its terms fall in: when it is
+    /// local, `dict` holds it, or `dict` would keep it for the query's later
+    /// steps (which would read it whole after the blocks). Otherwise each
+    /// step that needs it whole downloads it again, and a few blocks cost
+    /// less.
+    pub(super) fn reads_dict_whole(&self, dict: &QueryDict) -> bool {
+        self.dict_is_local()
+            || dict.held_by(self.identity()).is_some()
+            || dict.would_keep(self.dict_range.len())
+    }
+
+    /// Whether the whole term dictionary can be read without a download:
+    /// in memory, mapped, or held by a cache.
+    pub(super) fn dict_is_local(&self) -> bool {
+        match &self.source {
+            Source::InMemory(_) => true,
+            Source::Lazy(source) => {
+                source.is_local(self.dict_range.start as u64, self.dict_range.len() as u64)
+            }
+        }
+    }
+
     /// The same for every clone of this reader and different for any other: what a kept
     /// dictionary is checked against, so a `QueryDict` is never shared across files.
-    fn identity(&self) -> usize {
+    pub(super) fn identity(&self) -> usize {
         Arc::as_ptr(&self.block_tables).addr()
     }
 
@@ -2061,41 +2291,71 @@ impl FtsReader {
         docs: &[u32],
         max_ranges: usize,
     ) -> Result<Option<Vec<(u32, u8)>>, FtsError> {
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        for &doc in docs {
-            let at = buckets.start + doc as usize;
-            if at >= buckets.end {
-                return Err(FtsError::Read(ReadError::Malformed(format!(
-                    "doc {doc} past the bucket array of column '{}'",
-                    col.name
-                ))));
-            }
-            match ranges.last_mut() {
-                Some(r) if at < r.end + FEW_NORMS_GAP_BYTES => r.end = at + 1,
-                _ => ranges.push(at..at + 1),
-            }
-            if ranges.len() > max_ranges {
-                return Ok(None);
-            }
+        let reads = doc_bucket_reads(col, &buckets, docs)?;
+        let Some(ranges) = joined_reads(&reads, FEW_NORMS_GAP_BYTES, max_ranges) else {
+            return Ok(None);
+        };
+        let fetched = self.fetch_bucket_ranges(&ranges).await?;
+        buckets_in(&buckets, docs, &ranges, &fetched).map(Some)
+    }
+
+    /// [`Self::read_buckets`] joining reads further apart (see
+    /// [`joined_reads_within`]); `None` when they would take more than
+    /// `max_ranges` reads or span more than `max_bytes`.
+    pub(super) async fn read_buckets_within(
+        &self,
+        col: &ColumnMeta,
+        buckets: Range<usize>,
+        docs: &[u32],
+        max_ranges: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<(u32, u8)>>, FtsError> {
+        let reads = doc_bucket_reads(col, &buckets, docs)?;
+        let Some(ranges) = joined_reads_within(&reads, FEW_NORMS_GAP_BYTES, max_ranges, max_bytes)
+        else {
+            return Ok(None);
+        };
+        let fetched = self.fetch_bucket_ranges(&ranges).await?;
+        buckets_in(&buckets, docs, &ranges, &fetched).map(Some)
+    }
+
+    /// `ranges` of the blob's bucket arrays, each its own request.
+    pub(super) async fn fetch_bucket_ranges(
+        &self,
+        ranges: &[Range<usize>],
+    ) -> Result<Vec<Bytes>, FtsError> {
+        try_join_all(ranges.iter().map(|r| self.source.range_async(r.clone())))
+            .await
+            .map_err(|e| FtsError::RangeFetch {
+                what: LENGTH_ARRAY,
+                source: e,
+            })
+    }
+
+    /// Norms over this column's buckets in which each of `pairs` (`(doc,
+    /// bucket)`) keeps its own bucket and every other document reads the
+    /// longest one. One byte per document, megabytes on a large superfile,
+    /// stored reversed in fresh anonymous memory: its zero pages already
+    /// read the longest length, and only the pages holding a read document
+    /// are written. An allocator's zeroed block would be filled first.
+    /// `None` when the memory cannot be mapped.
+    pub(super) fn longest_but(
+        &self,
+        col: &ColumnMeta,
+        stored: &StoredNorms,
+        pairs: impl IntoIterator<Item = (u32, u8)>,
+    ) -> Option<ColumnNorms> {
+        let mut table = memmap2::MmapMut::map_anon(self.n_docs as usize).ok()?;
+        for (doc, bucket) in pairs {
+            table[doc as usize] = u8::MAX - bucket;
         }
-        let fetched = futures::future::try_join_all(
-            ranges.iter().map(|r| self.source.range_async(r.clone())),
-        )
-        .await
-        .map_err(|e| FtsError::RangeFetch {
-            what: LENGTH_ARRAY,
-            source: e,
-        })?;
-        let mut pairs = Vec::with_capacity(docs.len());
-        let mut r = 0;
-        for &doc in docs {
-            let at = buckets.start + doc as usize;
-            while at >= ranges[r].end {
-                r += 1;
-            }
-            pairs.push((doc, fetched[r][at - ranges[r].start]));
-        }
-        Ok(Some(pairs))
+        let table = table.make_read_only().ok()?;
+        Some(ColumnNorms::from_reversed(
+            Bytes::from_owner(table),
+            stored,
+            col.declared_params,
+            col.baked_avgdl,
+        ))
     }
 
     /// Norms for one query in this superfile built from its candidates'
@@ -2176,11 +2436,7 @@ impl FtsReader {
         if terms.is_empty() {
             return Ok(None);
         }
-        let params = scoring.params.unwrap_or(col.params);
-        let avgdl = match scoring.avgdl {
-            Some((name, avgdl)) if name == col.name => avgdl,
-            _ => col.score_avgdl,
-        };
+        let (params, avgdl) = scoring.target(col);
         let lut = build_lut(avgdl, params);
         let mut built = self
             .build_term_cursors_opt(
@@ -2190,7 +2446,8 @@ impl FtsReader {
                 CursorUse::Match,
                 None,
                 prefetched,
-                None,
+                TermLookup::Read,
+                false,
             )
             .await?;
         // Only the terms this superfile holds take part: a prefix query asks
@@ -2236,25 +2493,7 @@ impl FtsReader {
         else {
             return Ok(None);
         };
-        // One byte per document, megabytes on a large superfile, stored
-        // reversed in fresh anonymous memory: its zero pages already read the
-        // longest length, and only the pages holding a candidate are written.
-        // An allocator's zeroed block would be filled first.
-        let Ok(mut table) = memmap2::MmapMut::map_anon(self.n_docs as usize) else {
-            return Ok(None);
-        };
-        for (doc, bucket) in pairs {
-            table[doc as usize] = u8::MAX - bucket;
-        }
-        let Ok(table) = table.make_read_only() else {
-            return Ok(None);
-        };
-        Ok(Some(ColumnNorms::from_reversed(
-            Bytes::from_owner(table),
-            stored,
-            col.declared_params,
-            col.baked_avgdl,
-        )))
+        Ok(self.longest_but(col, stored, pairs))
     }
 
     /// Async term-dictionary fetch for the query path. Resolves
@@ -2262,13 +2501,10 @@ impl FtsReader {
     /// source it `await`s the object-store range on the caller's
     /// runtime (no sync bridge).
     pub(crate) async fn dict_bytes_async(&self) -> Result<Bytes, FtsError> {
-        self.source
-            .range_async(self.dict_range.clone())
-            .await
-            .map_err(|e| FtsError::RangeFetch {
-                what: "fts/dict",
-                source: e,
-            })
+        self.fetch_kept(slice::from_ref(&self.dict_range), "fts/dict", false)
+            .await?
+            .pop()
+            .ok_or_else(|| FtsError::Read(ReadError::Malformed("fts/dict read".into())))
     }
 
     /// Fetch the complete byte range of each requested term — metadata
@@ -2313,6 +2549,12 @@ impl FtsReader {
             .await
     }
 
+    /// Keep the postings and positions this reader fetches in `kept` from now on, and serve them
+    /// from there. The first call wins: a reader belongs to one table.
+    pub(crate) fn keep_ranges_in(&self, kept: KeptRangesHandle) {
+        let _ = self.kept_ranges.set(kept);
+    }
+
     /// Fetch `ranges` of the blob in input order, nearby ones sharing a
     /// request under the same gap and overfetch limits as a term's
     /// postings: a probe's covering blocks and position groups are many
@@ -2322,23 +2564,72 @@ impl FtsReader {
         ranges: &[Range<usize>],
         what: &'static str,
     ) -> Result<Vec<Bytes>, FtsError> {
-        let plan = RangeCoalescePlan::new(
-            ranges,
-            TERM_RANGE_COALESCE_MAX_GAP,
-            TERM_RANGE_COALESCE_MAX_OVERFETCH,
-        );
-        debug!(
-            what,
-            ranges = ranges.len(),
-            requests = plan.fetch_ranges().len(),
-            "coalesced fetch"
-        );
-        let fetched = self
-            .source
-            .get_ranges_parallel_async(plan.fetch_ranges())
-            .await
-            .map_err(|e| FtsError::RangeFetch { what, source: e })?;
-        Ok(plan.restore(&fetched))
+        self.fetch_kept(ranges, what, true).await
+    }
+
+    /// Fetch `ranges` of the blob in input order, serving each from the table's kept ranges when
+    /// it is kept there and keeping each one fetched. With `coalesce`, nearby ranges still to
+    /// fetch share a request (see [`Self::fetch_coalesced`]); without, each is its own.
+    pub(super) async fn fetch_kept(
+        &self,
+        ranges: &[Range<usize>],
+        what: &'static str,
+        coalesce: bool,
+    ) -> Result<Vec<Bytes>, FtsError> {
+        let kept = self.kept_ranges.get();
+        // A range the source already holds (an open batch the manifest carried) is served from
+        // it and not kept again: keeping it would save no request and charge its bytes twice.
+        let held = match kept {
+            Some(kept) => kept.get_all(ranges),
+            None => vec![None; ranges.len()],
+        };
+        let mut out: Vec<Option<Bytes>> = held
+            .into_iter()
+            .zip(ranges)
+            .map(|(held, range)| held.or_else(|| self.source.try_get_range_sync(range.clone())))
+            .collect();
+        let missing: Vec<usize> = (0..ranges.len()).filter(|&at| out[at].is_none()).collect();
+        if missing.is_empty() {
+            return Ok(out.into_iter().flatten().collect());
+        }
+        let wanted: Vec<Range<usize>> = missing.iter().map(|&at| ranges[at].clone()).collect();
+        let fetched = if coalesce {
+            let plan = RangeCoalescePlan::new(
+                &wanted,
+                TERM_RANGE_COALESCE_MAX_GAP,
+                TERM_RANGE_COALESCE_MAX_OVERFETCH,
+            );
+            debug!(
+                what,
+                ranges = wanted.len(),
+                kept = ranges.len() - wanted.len(),
+                requests = plan.fetch_ranges().len(),
+                "coalesced fetch"
+            );
+            let fetched = self
+                .source
+                .get_ranges_parallel_async(plan.fetch_ranges())
+                .await
+                .map_err(|e| FtsError::RangeFetch { what, source: e })?;
+            plan.restore(&fetched)
+        } else {
+            self.source
+                .get_ranges_parallel_async(&wanted)
+                .await
+                .map_err(|e| FtsError::RangeFetch { what, source: e })?
+        };
+        if let Some(kept) = kept {
+            kept.insert_all(
+                missing
+                    .iter()
+                    .zip(&fetched)
+                    .map(|(&at, bytes)| (&ranges[at], &bytes[..])),
+            );
+        }
+        for (&at, bytes) in missing.iter().zip(fetched) {
+            out[at] = Some(bytes);
+        }
+        Ok(out.into_iter().flatten().collect())
     }
 
     /// Fetch each requested term's position-run bytes from the
@@ -2348,7 +2639,10 @@ impl FtsReader {
     /// `terms` pairs are `(positions_offset, positions_length)` from
     /// the terms' metadata; zero-length entries (inline terms) yield
     /// empty buffers without touching the source.
-    async fn fetch_term_positions(&self, terms: &[(u64, u32)]) -> Result<Vec<Bytes>, FtsError> {
+    pub(super) async fn fetch_term_positions(
+        &self,
+        terms: &[(u64, u32)],
+    ) -> Result<Vec<Bytes>, FtsError> {
         if terms.iter().all(|&(_, len)| len == 0) {
             return Ok(vec![Bytes::new(); terms.len()]);
         }
@@ -2359,20 +2653,36 @@ impl FtsReader {
         for &(off, len) in terms {
             let off = off as usize;
             let len = len as usize;
-            if off + len > region_len {
+            if off.checked_add(len).is_none_or(|end| end > region_len) {
                 return Err(FtsError::Read(ReadError::Malformed(
                     "term positions range runs past positions region".into(),
                 )));
             }
             ranges.push(base + off..base + off + len);
         }
-        self.source
-            .get_ranges_parallel_async(&ranges)
-            .await
-            .map_err(|e| FtsError::RangeFetch {
-                what: "fts/positions term",
-                source: e,
-            })
+        self.fetch_kept(&ranges, "fts/positions term", false).await
+    }
+
+    /// Read `terms`' positions (`(positions_offset, positions_length)` pairs, as their headers
+    /// record them) into the table's kept ranges, for a phrase that will read them: it then
+    /// finds them read. Nothing when the table keeps no ranges for this reader, as nothing would
+    /// keep them; a failed read is left to the phrase, which reads them again and reports.
+    /// A run the ranges would not keep is left to the phrase: read ahead, it would be read twice.
+    pub(crate) async fn read_positions_ahead(&self, terms: &[(u64, u32)]) {
+        let Some(kept) = self.kept_ranges.get() else {
+            return;
+        };
+        let terms: Vec<(u64, u32)> = terms
+            .iter()
+            .copied()
+            .filter(|&(_, len)| kept.would_keep(len as usize))
+            .collect();
+        if terms.is_empty() {
+            return;
+        }
+        if let Err(error) = self.fetch_term_positions(&terms).await {
+            debug!(%error, "a phrase's positions were not read ahead of it");
+        }
     }
 
     /// Build one [`AnyCursor`] per requested atom, preserving input
@@ -2418,7 +2728,16 @@ impl FtsReader {
         // dictionary range for the whole batch.
         if !terms.is_empty() {
             let term_cursors = self
-                .build_term_cursors_opt(column_id, terms, idf, purpose, None, prefetched, None)
+                .build_term_cursors_opt(
+                    column_id,
+                    terms,
+                    idf,
+                    purpose,
+                    None,
+                    prefetched,
+                    TermLookup::Read,
+                    false,
+                )
                 .await?;
             dict_ranges += super::count::dictionary_fetches(terms, prefetched);
             for cursor in term_cursors {
@@ -3891,6 +4210,24 @@ where
     }
 }
 
+/// [`on_pool_or_here`] for a kernel over `mass` postings: one under [`POOL_MIN_POSTING_MASS`]
+/// runs here, as the hop to the pool would cost more than the kernel.
+pub(super) async fn on_pool_if_heavy<R, F>(
+    pool: Option<&ThreadPool>,
+    mass: u64,
+    what: &'static str,
+    f: F,
+) -> Result<R, FtsError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    match mass >= POOL_MIN_POSTING_MASS {
+        true => on_pool_or_here(pool, what, f).await,
+        false => Ok(f()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -4159,7 +4496,7 @@ mod tests {
             fts::{
                 bm25,
                 builder::FtsBuilder,
-                reader::{BoolMode, ContainsRows},
+                reader::{BoolMode, ContainsRows, TermPattern},
                 tokenize::{STANDARD_TOKENIZER, StandardTokenizer},
             },
             id_space::SetSpace,
@@ -5826,6 +6163,204 @@ mod tests {
         (r, recording)
     }
 
+    /// Distinct words in the many-block dictionary: enough for many
+    /// dictionary blocks.
+    const MANY_BLOCK_WORDS: usize = 4_000;
+    /// Every how many words one is also in a second document, so the
+    /// dictionary holds long-form terms beside the single-document ones.
+    const SHARED_EVERY: usize = 7;
+    /// A cap on a prefix expansion no test prefix reaches.
+    const EXPANSION_CAP: usize = 10_000;
+
+    /// A blob whose dictionary spans many blocks: word `w{i:05}` in
+    /// document `i`, and every [`SHARED_EVERY`]th also in document `i + 1`.
+    fn many_block_blob() -> (Bytes, String) {
+        let mut b = FtsBuilder::new();
+        b.register_column("body".into(), false).expect("register");
+        for doc in 0..MANY_BLOCK_WORDS {
+            let mut text = format!("w{doc:05}");
+            if doc > 0 && (doc - 1) % SHARED_EVERY == 0 {
+                text.push_str(&format!(" w{:05}", doc - 1));
+            }
+            b.add_doc(0, doc as u32, &text).expect("add doc");
+        }
+        let bytes = b.finish().expect("finish");
+        let json = r#"[{"name":"body","tokenizer":"standard","k1":1.2,"b":0.75}]"#;
+        (Bytes::from(bytes), json.to_string())
+    }
+
+    /// The blob of [`many_block_blob`] opened in memory, and lazily over a
+    /// source that only downloads, with the source.
+    async fn many_block_readers() -> (FtsReader, FtsReader, Arc<DownloadSource>) {
+        let (blob, json) = many_block_blob();
+        let local = FtsReader::open(blob.clone(), &json).expect("open");
+        let recording = Arc::new(DownloadSource(RecordingSource {
+            inner: BytesLazyByteSource::new(blob),
+            ranges: Mutex::new(Vec::new()),
+        }));
+        let src: Arc<dyn LazyByteSource> = recording.clone();
+        let remote = FtsReader::open_lazy(src, &json, OpenOptions::for_object_store())
+            .await
+            .expect("open_lazy");
+        // The dictionary has an index apart from its blocks, so the block
+        // reads below are the ones taken.
+        assert!(remote.dict_keys_at < remote.dict_range.end);
+        assert!(!remote.dict_is_local());
+        (local, remote, recording)
+    }
+
+    /// Bytes `source` served since its `since`th read.
+    fn served_since(source: &DownloadSource, since: usize) -> u64 {
+        source.0.ranges.lock().expect("ranges")[since..]
+            .iter()
+            .map(|&(_, len)| len)
+            .sum()
+    }
+
+    /// An estimate's document frequencies on a dictionary that would be
+    /// downloaded come from the blocks the terms fall in: the same
+    /// frequencies the whole dictionary gives, for present terms of either
+    /// form and absent ones before, between and after them, for a fraction
+    /// of the dictionary's bytes.
+    #[tokio::test]
+    async fn an_estimate_reads_the_blocks_of_its_terms_not_the_dictionary() {
+        let (local, remote, recording) = many_block_readers().await;
+        let tokens = [
+            "w00000", "w00001", "w00008", "w01234", "w03999", "a", "w00000x", "w02500a", "zzz",
+        ];
+        let (want, _) = local.term_dfs("body", &tokens).await.expect("whole");
+        assert!(want.iter().any(|&df| df >= 2), "a long-form term: {want:?}");
+        assert!(want.contains(&0) && want.contains(&1), "{want:?}");
+        let before = recording.0.len();
+        let (got, _) = remote
+            .term_dfs_with_dict("body", &tokens, &QueryDict::default())
+            .await
+            .expect("blocks");
+        assert_eq!(got, want);
+        let read = served_since(&recording, before);
+        assert!(
+            read < remote.dict_range.len() as u64 / 2,
+            "{read} bytes for a dictionary of {}",
+            remote.dict_range.len()
+        );
+    }
+
+    /// A prefix expanded on a dictionary that would be downloaded walks the
+    /// blocks the prefix's terms fall in, and finds the terms the whole
+    /// dictionary's walk finds, an exact token beside it.
+    #[tokio::test]
+    async fn a_prefix_expansion_reads_the_blocks_of_its_prefix() {
+        let (local, remote, recording) = many_block_readers().await;
+        let patterns = [
+            TermPattern::Prefix("w012"),
+            TermPattern::Prefix("w0399"),
+            TermPattern::Exact("w00001"),
+            TermPattern::Prefix("x"),
+        ];
+        let dict = QueryDict::default();
+        let (want, _) = local
+            .expand_terms("body", &patterns, false, EXPANSION_CAP, false, None, &dict)
+            .await
+            .expect("whole");
+        assert_eq!(want[0].as_ref().map(Vec::len), Some(100));
+        let before = recording.0.len();
+        let (got, _) = remote
+            .expand_terms("body", &patterns, false, EXPANSION_CAP, false, None, &dict)
+            .await
+            .expect("blocks");
+        assert_eq!(got, want);
+        let read = served_since(&recording, before);
+        assert!(
+            read < remote.dict_range.len() as u64 / 2,
+            "{read} bytes for a dictionary of {}",
+            remote.dict_range.len()
+        );
+        // A cap the prefix passes is reported as too many.
+        let (capped, _) = remote
+            .expand_terms(
+                "body",
+                &[TermPattern::Prefix("w0")],
+                false,
+                2,
+                false,
+                None,
+                &QueryDict::default(),
+            )
+            .await
+            .expect("capped");
+        assert_eq!(capped, vec![None]);
+    }
+
+    /// An exact lookup of a few terms on a dictionary that would be downloaded reads the blocks
+    /// those terms fall in, and finds the documents the whole dictionary finds, for present
+    /// terms of either form and absent ones.
+    #[tokio::test]
+    async fn an_exact_lookup_reads_the_blocks_of_its_terms_not_the_dictionary() {
+        let (local, remote, recording) = many_block_readers().await;
+        let dict = QueryDict::default();
+        for tokens in [
+            &["w00000", "w01234", "w03999"][..],
+            &["w00001", "zzz"][..],
+            &["a", "w02500a"][..],
+        ] {
+            let (want, _) = local
+                .token_match_prefetched_in_blob_ids("body", tokens, BoolMode::Or, None, &dict)
+                .await
+                .expect("whole");
+            let before = recording.0.len();
+            let (got, _) = remote
+                .token_match_prefetched_in_blob_ids("body", tokens, BoolMode::Or, None, &dict)
+                .await
+                .expect("blocks");
+            assert_eq!(got, want, "{tokens:?}");
+            let read = served_since(&recording, before);
+            assert!(
+                read < remote.dict_range.len() as u64 / 2,
+                "{tokens:?}: {read} bytes for a dictionary of {}",
+                remote.dict_range.len()
+            );
+        }
+        let (some, _) = local
+            .token_match_prefetched_in_blob_ids("body", &["w00000"], BoolMode::Or, None, &dict)
+            .await
+            .expect("present");
+        assert!(some.len() >= 2, "a long-form term: {some:?}");
+    }
+
+    /// A query that may keep the dictionary reads it whole at its first
+    /// step, an expansion, and its estimate reads the kept copy: one read in
+    /// all, and no block reads beside it that a later step would repeat.
+    #[tokio::test]
+    async fn a_query_that_keeps_the_dictionary_reads_it_once_and_no_blocks() {
+        let (_, remote, recording) = many_block_readers().await;
+        let budget = ConnectionMemoryBudget::with_room();
+        let dict = QueryDict::with_budget(&budget);
+        let before = recording.0.len();
+        let (terms, _) = remote
+            .expand_terms(
+                "body",
+                &[TermPattern::Prefix("w012")],
+                false,
+                EXPANSION_CAP,
+                false,
+                None,
+                &dict,
+            )
+            .await
+            .expect("expansion");
+        let terms = terms[0].clone().expect("within the cap");
+        let tokens: Vec<&str> = terms.iter().map(String::as_str).collect();
+        remote
+            .term_dfs_with_dict("body", &tokens, &dict)
+            .await
+            .expect("estimate");
+        assert_eq!(
+            recording.0.touches(before, &remote.dict_range),
+            1,
+            "one read of the dictionary, and none of its index or blocks apart"
+        );
+    }
+
     #[tokio::test]
     async fn query_dict_keeps_the_dictionary_while_the_budget_has_room() {
         // A dictionary read through a budgeted `QueryDict`, from a source that only downloads.
@@ -5954,7 +6489,8 @@ mod tests {
     async fn term_rows_share_one_dictionary_read() {
         // text_match looks its terms up one at a time.
         //  - through a budgeted `QueryDict`, three terms share one download;
-        //  - through `QueryDict::default()`, each term downloads it;
+        //  - through `QueryDict::default()`, each term reads only the block it falls in, after the
+        //    dictionary's index;
         //  - the rows are the same.
         // This test pins text_match reading the dictionary once.
         let (r, recording) = recorded_lazy_reader().await;
@@ -5971,6 +6507,7 @@ mod tests {
                 None,
                 &QueryDict::with_budget(&budget),
                 SetSpace::Rows,
+                None,
             )
             .await
             .expect("terms through a kept dictionary");
@@ -5989,13 +6526,14 @@ mod tests {
                 None,
                 &QueryDict::default(),
                 SetSpace::Rows,
+                None,
             )
             .await
             .expect("terms without a kept dictionary");
         assert_eq!(
             recording.0.touches(opened, &dictionary),
-            terms.len(),
-            "one read per term"
+            1 + terms.len(),
+            "the dictionary's index, then one block per term"
         );
         let rows = |out: &[ContainsRows]| -> Vec<RoaringBitmap> {
             out.iter().map(|c| c.proven.clone()).collect()
@@ -6425,7 +6963,7 @@ mod tests {
         assert!(source.map_reads().is_empty(), "the open read the map");
 
         let (rows, _) = r
-            .contains_rows("body", &["zzq"], None, None, SetSpace::Rows)
+            .contains_rows("body", &["zzq"], true, None, None, SetSpace::Rows)
             .await
             .expect("contains");
         assert!(
@@ -6438,7 +6976,7 @@ mod tests {
         );
 
         let (rows, _) = r
-            .contains_rows("body", &[PROBE_TERM], None, None, SetSpace::Rows)
+            .contains_rows("body", &[PROBE_TERM], true, None, None, SetSpace::Rows)
             .await
             .expect("contains");
         assert_eq!(rows[0].proven, RoaringBitmap::from_iter(PROBE_ROWS));

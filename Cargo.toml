@@ -1,6 +1,6 @@
 [package]
 name = "infino"
-version = "0.13.10"
+version = "1.3.1"
 edition = "2024"
 # Pinned to the toolchain in rust-toolchain.toml. The vector SIMD path
 # uses AVX-512 intrinsics stabilized in 1.89 and std APIs from 1.87, so
@@ -16,15 +16,8 @@ categories = ["database", "database-implementations"]
 # `cargo publish` packages the package directory; the workspace `exclude`
 # below does NOT keep the standalone Python bindings out of the crate
 # tarball, so exclude them from the package explicitly.
-#
-# The locomo-recall example loads an 18 MB frozen-vector fixture (and a
-# small JS script that regenerates it) at runtime; both are kept out of
-# the published crate — they would push the tarball past the registry
-# size limit and aren't needed to build the library or the example.
 exclude = [
     "infino-python/",
-    "examples/locomo-recall/fixture.json",
-    "examples/locomo-recall/embed.mjs",
 ]
 # Disable cargo's auto-discovery of `benches/*.rs` as bench
 # binaries — every bench target is declared explicitly via
@@ -251,6 +244,10 @@ datafusion = "54"
 # JSON accessors over text columns (`json_get_str`, `->`, `->>`, ...).
 # Its minor tracks DataFusion's major, so bump the two together.
 datafusion-functions-json = "0.54"
+# The `json_path` analyzer parses with the parser the JSON functions above
+# read with, so a value is indexed as exactly what `json_get_str` returns.
+# Already built through `datafusion-functions-json`; bump the two together.
+jiter = "0.15"
 # `macros` enables `#[tokio::test]` for the async DataFusion
 # integration tests; runtime weight on a release build is just the
 # proc-macro, so we keep it in [dependencies] rather than re-listing
@@ -506,13 +503,6 @@ required-features = ["test-helpers"]
 [[example]]
 name = "index_size_report"
 required-features = ["test-helpers"]
-
-# `locomo-recall` uses only the public `infino::*` surface (connect, create_table,
-# the search methods, query_sql), so no `test-helpers`. Multi-file example:
-# examples/locomo-recall/{main.rs, embed.mjs, fixture.json, README.md}.
-[[example]]
-name = "locomo-recall"
-path = "examples/locomo-recall/main.rs"
 
 # `libmimalloc-sys` 0.1.49 bundles mimalloc 3.3.2, which aborts a process past 120 GiB of heap. This
 # is the same crate plus mimalloc's own fix; drop it once a release bundles mimalloc 3.4.0 or later.

@@ -27,14 +27,24 @@ use object_store::{
 };
 
 use super::{
-    ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names, counting,
-    hedged_multipart::HedgedUpload, io_counters, logical_list_key, options::apply, retry,
+    ContentPut, ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names,
+    counting,
+    hedged_multipart::HedgedUpload,
+    io_counters, logical_list_key,
+    options::apply,
+    retry,
+    shared::{self, SharedStores},
 };
 use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
 
 /// Warm idle connections per host, so a wide range-GET fan-out reuses TLS
 /// sessions instead of re-handshaking on the cold tail.
 const GCS_POOL_MAX_IDLE_PER_HOST: usize = 1024;
+
+/// The stores [`GcsStorageProvider::new_with_shared_credential`] builds,
+/// shared by the providers of one bucket, options and credential
+/// ([`shared`]).
+static STORES: SharedStores<GoogleCloudStorage> = SharedStores::new();
 
 /// Idle-connection keep-alive, below GCS's server-side close window.
 const GCS_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -168,6 +178,16 @@ impl GcsStorageProvider {
             .with_retry(retry::config());
         let mut config_opts = opts.clone();
         let bearer = config_opts.remove(GCS_BEARER_TOKEN_OPTION);
+        let key = shared::key(&bucket, &config_opts);
+        // A store keeps the credential it was built with. One a caller
+        // shares is part of the key, by its address: the store holds it, so
+        // no other credential has that address while the store lives. A
+        // credential made here from a bearer in `opts` belongs to this
+        // provider alone, rotated through it, so its store is not shared.
+        let key = match &shared {
+            Some(credential) => Some(format!("{key}\n{:p}", Arc::as_ptr(credential))),
+            None => bearer.is_none().then_some(key),
+        };
         let credential = match shared {
             Some(shared) => Some(shared),
             None => bearer.map(SwappableGcpCredential::new),
@@ -178,14 +198,20 @@ impl GcsStorageProvider {
         let builder = apply::<GoogleConfigKey, _>(builder, &config_opts, &uri, |b, key, value| {
             b.with_config(key, value)
         })?;
-        let store = builder.build().map_err(|e| StorageError::Permanent {
-            uri,
-            source: Box::new(e),
-        })?;
+        let build = || {
+            builder.build().map_err(|e| StorageError::Permanent {
+                uri,
+                source: Box::new(e),
+            })
+        };
+        let store = match key {
+            Some(key) => STORES.get_or_build(key, build)?,
+            None => Arc::new(build()?),
+        };
         Ok(Self {
             bucket,
             prefix: normalize_prefix(prefix),
-            store: Arc::new(store),
+            store,
             credential,
             meter: UsageMeter::process_default(),
             read_latency: Arc::new(retry::HeaderLatency::new()),
@@ -325,6 +351,7 @@ impl StorageProvider for GcsStorageProvider {
         let out = retry::read_body(
             uri,
             retry::Hedging::reads(&self.meter, &self.read_latency),
+            None,
             || async {
                 let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
                 Ok(retry::Response::new(result, move |e| translate(uri, e)))
@@ -389,6 +416,7 @@ impl StorageProvider for GcsStorageProvider {
         let out = retry::read_body(
             uri,
             retry::Hedging::reads(&self.meter, &self.read_latency),
+            Some(len),
             || async {
                 let opts = GetOptions {
                     range: Some(GetRange::Suffix(len)),
@@ -451,6 +479,14 @@ impl StorageProvider for GcsStorageProvider {
             self.meter.record_put(n);
         }
         out
+    }
+
+    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<ContentPut, StorageError> {
+        let path = self.path(uri)?;
+        retry::put_content(&*self.store, &path, bytes, &self.meter, |e| {
+            translate(uri, e)
+        })
+        .await
     }
 
     async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
@@ -705,6 +741,35 @@ mod tests {
             !format!("{cred:?}").contains(secret),
             "credential Debug leaks the token"
         );
+    }
+
+    /// Providers given one credential share one built store; another
+    /// credential, or a bearer of a provider's own, builds its own.
+    #[test]
+    fn one_shared_credential_shares_one_store() {
+        let cred = SwappableGcpCredential::new("t0".to_string());
+        let opts = StorageOptions::new();
+        let build = |prefix: &str, credential: &Arc<SwappableGcpCredential>| {
+            GcsStorageProvider::new_with_shared_credential(
+                "shared",
+                prefix,
+                &opts,
+                Some(Arc::clone(credential)),
+            )
+            .expect("build")
+        };
+        let one = build("one", &cred);
+        let two = build("two", &cred);
+        assert!(Arc::ptr_eq(&one.store, &two.store));
+
+        let other = build("one", &SwappableGcpCredential::new("t0".to_string()));
+        assert!(!Arc::ptr_eq(&one.store, &other.store));
+
+        let bearer =
+            StorageOptions::from([(GCS_BEARER_TOKEN_OPTION.to_string(), "t0".to_string())]);
+        let own = GcsStorageProvider::new_with_prefix("shared", "one", &bearer).expect("own");
+        let own_again = GcsStorageProvider::new_with_prefix("shared", "two", &bearer).expect("own");
+        assert!(!Arc::ptr_eq(&own.store, &own_again.store));
     }
 
     #[tokio::test]

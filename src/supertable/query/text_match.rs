@@ -427,11 +427,12 @@ pub(crate) struct TextMatchCall {
     pub(crate) analyzer: Analyzer,
 }
 
-/// A `text_match(column, query [, mode])` call read off a logical
-/// expression. `None` when `expr` is not such a call, or its column is not
-/// a bare column, or its query or mode is not a string literal (DataFusion
+/// A `text_match(subject, query [, mode])` call read off a logical
+/// expression, whatever its subject: the subject, the query split by the
+/// call's analyzer, the mode and that analyzer. `None` when `expr` is not
+/// such a call, or its query or mode is not a string literal (DataFusion
 /// then evaluates it, and the function reports what is wrong).
-pub(crate) fn text_match_call(expr: &Expr) -> Option<TextMatchCall> {
+pub(crate) fn text_match_parts(expr: &Expr) -> Option<(&Expr, TextQuery, TextMatchMode, Analyzer)> {
     let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
         return None;
     };
@@ -442,20 +443,59 @@ pub(crate) fn text_match_call(expr: &Expr) -> Option<TextMatchCall> {
         .inner()
         .downcast_ref::<TextMatchFunc>()
         .map_or(Analyzer::Standard, |f| f.analyzer);
-    let Expr::Column(column) = &args[0] else {
-        return None;
-    };
     let query = string_literal(&args[1])?;
     let mode = match args.get(2) {
         Some(mode) => TextMatchMode::parse(string_literal(mode)?)?,
         None => TextMatchMode::Any,
     };
+    Some((
+        &args[0],
+        TextQuery::parse_as(query, analyzer),
+        mode,
+        analyzer,
+    ))
+}
+
+/// A `text_match(column, query [, mode])` call read off a logical
+/// expression. `None` when `expr` is not such a call, or its column is not
+/// a bare column, or its query or mode is not a string literal (DataFusion
+/// then evaluates it, and the function reports what is wrong).
+pub(crate) fn text_match_call(expr: &Expr) -> Option<TextMatchCall> {
+    let (subject, query, mode, analyzer) = text_match_parts(expr)?;
+    let Expr::Column(column) = subject else {
+        return None;
+    };
     Some(TextMatchCall {
         column: column.name.clone(),
-        query: TextQuery::parse_as(query, analyzer),
+        query,
         mode,
         analyzer,
     })
+}
+
+/// The column of `expr`, a `text_match` call on a bare column with a literal query, and the
+/// query's tokens split as the scan splits them once the call is bound to the column's analyzer
+/// (see [`BindTextMatch`]), which `analyzer_of` gives; `None` for any other expression, or a
+/// column `analyzer_of` does not know.
+pub(crate) fn text_match_terms(
+    expr: &Expr,
+    analyzer_of: impl Fn(&str) -> Option<Analyzer>,
+) -> Option<(String, Vec<String>)> {
+    let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
+        return None;
+    };
+    if func.name() != TEXT_MATCH_UDF || !(2..=3).contains(&args.len()) {
+        return None;
+    }
+    let Expr::Column(column) = &args[0] else {
+        return None;
+    };
+    let query = string_literal(&args[1])?;
+    let analyzer = text_match_analyzer(analyzer_of(&column.name)?);
+    Some((
+        column.name.clone(),
+        TextQuery::parse_as(query, analyzer).tokens().to_vec(),
+    ))
 }
 
 /// Whether `expr` calls `text_match` anywhere in it.

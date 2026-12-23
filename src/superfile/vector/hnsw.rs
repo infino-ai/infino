@@ -1029,9 +1029,10 @@ impl VisitedSet {
 /// into calibration/layer seeds to decorrelate their streams.
 const SPLITMIX64_INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// SplitMix64 — a tiny, fully deterministic mixer for layer assignment.
+/// SplitMix64 — a tiny, fully deterministic mixer for layer assignment (and
+/// the streamed cell split's row sample).
 #[inline]
-fn splitmix64(state: &mut u64) -> u64 {
+pub(crate) fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(SPLITMIX64_INCREMENT);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1740,10 +1741,10 @@ impl Hnsw {
     /// and a seed past the graph is skipped. Ties within a hop keep the order
     /// the walk reached them, which follows each node's neighbour order. The
     /// visited set is the vector search's epoch-stamped one, kept per thread,
-    /// so a walk over a graph up to [`WALK_VISITED_KEEP_NODES`] allocates
-    /// nothing per call; a larger graph's set is dropped after the walk, so
-    /// a worker thread that once walked a huge graph does not hold its
-    /// stamps for the life of the process.
+    /// so a walk over a graph up to [`WALK_VISITED_KEEP_NODES`] allocates it
+    /// only on a thread's first walk; a larger graph's set is dropped after
+    /// the walk, so a worker thread that once walked a huge graph does not
+    /// hold its stamps for the life of the process.
     #[cfg(feature = "graph-index")]
     pub(crate) fn walk_base(&self, seeds: &[u32], hops: u32, limit: usize) -> Vec<(u32, u32)> {
         thread_local! {

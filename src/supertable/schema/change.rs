@@ -22,7 +22,7 @@ use super::{
     error::SchemaError,
     types::{data_type_from_keys, type_keys},
 };
-use crate::superfile::{fts::analysis::check_chain, range::KeyKind};
+use crate::superfile::{builder::FLAGS_COLUMN, fts::analysis::check_chain, range::KeyKind};
 
 /// One change to the schema. Not public API: the write is the patch.
 #[derive(Debug, Clone, PartialEq)]
@@ -377,7 +377,7 @@ pub fn merge(
     let mut new_names: Vec<String> = Vec::new();
 
     for field in &patch.fields {
-        if field.name == ctx.id_column {
+        if field.name == ctx.id_column || field.name == FLAGS_COLUMN {
             return Err(SchemaError::NameTaken {
                 name: field.name.clone(),
             });
@@ -563,6 +563,7 @@ impl TableSchema {
                     nullable: *nullable,
                     index: index.clone(),
                     converting_from: None,
+                    json_paths: None,
                     metadata: metadata.clone(),
                 });
             }

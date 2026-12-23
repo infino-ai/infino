@@ -122,6 +122,10 @@ impl FieldId {
     /// Reserved key under which a manifest part's aggregate carries the
     /// birth-version range of its superfiles. Not a column.
     pub const BIRTH_VERSION: FieldId = FieldId(u32::MAX);
+    /// The flag index's column (`inf.flags`): derived from the boolean
+    /// columns and never minted, so outside `1..=last_field_id` too. The
+    /// table's term index files each flag's term under it.
+    pub(crate) const FLAGS: FieldId = FieldId(u32::MAX - 1);
 
     /// The key the table-level term index files `term` of this column under:
     /// the id in decimal, then the same separator and term bytes as a
@@ -233,6 +237,11 @@ pub struct FieldDef {
     /// The type the column is being converted from: set while files
     /// written in that type remain, cleared when the last is rewritten.
     pub converting_from: Option<DataType>,
+    /// For a text column of JSON documents: the most of its paths each
+    /// superfile stores as typed columns, or `None` when it stores none.
+    /// A storage option rather than an index, so it sits beside the
+    /// column's index and composes with any.
+    pub json_paths: Option<u32>,
     /// Arrow field metadata the column was declared with, less the keys the
     /// engine owns. A consumer that stamps a column (a server that fills it,
     /// a tool that tags it) reads its own key back from the schema this
@@ -335,6 +344,7 @@ impl TableSchema {
                 nullable: f.is_nullable(),
                 index: column_index(f.name(), fts, vectors),
                 converting_from: None,
+                json_paths: None,
                 metadata: user_metadata(f),
             })
             .collect();
@@ -361,6 +371,20 @@ impl TableSchema {
         for field in &mut self.fields {
             if columns.contains(&field.name) {
                 field.index = Some(ColumnIndex::Range);
+            }
+        }
+        self.reindex();
+        self
+    }
+
+    /// This schema with typed JSON paths stored for each of `columns`, a
+    /// column name and the most paths a superfile types. The caller has
+    /// checked each is a stored text column (`IndexSpec::check_json_paths`);
+    /// a name the schema lacks is passed over.
+    pub(crate) fn with_json_paths(mut self, columns: &[(String, usize)]) -> Self {
+        for field in &mut self.fields {
+            if let Some((_, cap)) = columns.iter().find(|(name, _)| *name == field.name) {
+                field.json_paths = Some(u32::try_from(*cap).unwrap_or(u32::MAX));
             }
         }
         self.reindex();
@@ -505,6 +529,15 @@ impl TableSchema {
             .collect()
     }
 
+    /// The columns whose JSON paths superfiles store typed, by name, each
+    /// with the most paths a superfile types, in declared order.
+    pub(crate) fn json_paths_columns(&self) -> Vec<(String, usize)> {
+        self.fields
+            .iter()
+            .filter_map(|f| Some((f.name.clone(), f.json_paths? as usize)))
+            .collect()
+    }
+
     /// The range-indexed columns, by name, in declared order.
     pub(crate) fn range_columns(&self) -> Vec<String> {
         self.fields
@@ -527,6 +560,21 @@ impl TableSchema {
                     .collect(),
             )
         }))
+    }
+
+    /// Whether any column is indexed by the `keyword` analyzer. One pass over
+    /// the fields that copies nothing: every statement asks it of each table
+    /// it reads.
+    pub(crate) fn has_keyword_column(&self) -> bool {
+        self.fields.iter().any(|f| {
+            matches!(
+                f.index,
+                Some(ColumnIndex::Fts {
+                    analyzer: Analyzer::Keyword,
+                    ..
+                })
+            )
+        })
     }
 
     /// The analyzer of the full-text column named `column`, or `None` when
@@ -582,6 +630,13 @@ impl TableSchema {
                 }
                 if let Some(from) = &f.converting_from {
                     keys.insert("converting_from".into(), Value::Object(type_keys(from)));
+                }
+                // Written only when set, so a document without typed paths
+                // reads the same to an engine that predates them.
+                if let Some(cap) = f.json_paths {
+                    let mut options = Map::new();
+                    options.insert("cap".into(), Value::from(cap));
+                    keys.insert("json_paths".into(), Value::Object(options));
                 }
                 if !f.metadata.is_empty() {
                     keys.insert(
@@ -1010,6 +1065,16 @@ fn field_from_json(json: &Value) -> Result<FieldDef, String> {
                 .and_then(data_type_from_keys)
         })
         .transpose()?;
+    let json_paths = keys
+        .get("json_paths")
+        .map(|options| {
+            options
+                .get("cap")
+                .and_then(Value::as_u64)
+                .and_then(|cap| u32::try_from(cap).ok())
+                .ok_or_else(|| "json_paths has no cap".to_string())
+        })
+        .transpose()?;
     let metadata = keys
         .get("metadata")
         .and_then(Value::as_object)
@@ -1031,6 +1096,7 @@ fn field_from_json(json: &Value) -> Result<FieldDef, String> {
         nullable,
         index,
         converting_from,
+        json_paths,
         metadata,
     })
 }
@@ -1394,6 +1460,18 @@ mod tests {
         let json = plain.to_json();
         assert!(json["fields"][0].get("index").is_none());
         assert_eq!(TableSchema::from_json(&json).expect("decode"), plain);
+    }
+
+    /// A table has a `keyword` column only when some column's index uses
+    /// that analyzer: another analyzer or no index has none.
+    #[test]
+    fn has_keyword_column_sees_only_the_keyword_analyzer() {
+        let (user, _, _) = indexed();
+        assert!(!TableSchema::from_user_schema(&user).has_keyword_column());
+        let text = vec![FtsConfig::new("title")];
+        assert!(!TableSchema::from_options(&user, &text, &[]).has_keyword_column());
+        let keyword = vec![FtsConfig::new("title").analyzer(Analyzer::Keyword)];
+        assert!(TableSchema::from_options(&user, &keyword, &[]).has_keyword_column());
     }
 
     /// A filter on a `pattern` index is refused when read, as on `keyword`.

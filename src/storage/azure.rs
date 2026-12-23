@@ -26,8 +26,11 @@ use tokio::time;
 use tracing::info;
 
 use super::{
-    ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names, counting,
-    etag_meta, io_counters, logical_list_key, options::apply, retry,
+    ContentPut, ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names,
+    counting, etag_meta, io_counters, logical_list_key,
+    options::apply,
+    retry,
+    shared::{self, SharedStores},
 };
 use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
 
@@ -38,7 +41,7 @@ pub struct AzureStorageProvider {
     prefix: String,
     store: Arc<MicrosoftAzure>,
     /// How a delete is issued when the credentials are a SAS; `None` deletes through `store`.
-    sas_delete: Option<SasDelete>,
+    sas_delete: Option<Arc<SasDelete>>,
     meter: Arc<UsageMeter>,
     /// How long this store's reads wait for their headers, which sets when a slow one is hedged
     /// (see [`retry::HeaderLatency`]). One per store: a fast and a slow store in one process each
@@ -85,15 +88,20 @@ impl AzureStorageProvider {
         let builder = apply::<AzureConfigKey, _>(builder, opts, &uri, |b, key, value| {
             b.with_config(key, value)
         })?;
-        let sas_delete = SasDelete::for_builder(&builder, &container, &uri)?;
-        let store = builder.build().map_err(|e| StorageError::Permanent {
-            uri,
-            source: Box::new(e),
+        let key = shared::key(&container, opts);
+        let sas_delete = SAS_DELETES.get_or_build_some(key.clone(), || {
+            SasDelete::for_builder(&builder, &container, &uri)
+        })?;
+        let store = STORES.get_or_build(key, || {
+            builder.build().map_err(|e| StorageError::Permanent {
+                uri,
+                source: Box::new(e),
+            })
         })?;
         Ok(Self {
             container,
             prefix: normalize_prefix(prefix),
-            store: Arc::new(store),
+            store,
             sas_delete,
             meter: UsageMeter::process_default(),
             read_latency: Arc::new(retry::HeaderLatency::new()),
@@ -223,6 +231,13 @@ fn tuned_client_options() -> ClientOptions {
         .with_connect_timeout(AZURE_CONNECT_TIMEOUT)
         .with_timeout(AZURE_REQUEST_TIMEOUT)
 }
+
+/// The stores [`AzureStorageProvider::new_with_prefix`] builds, shared by
+/// the providers of one container and options ([`shared`]).
+static STORES: SharedStores<MicrosoftAzure> = SharedStores::new();
+
+/// The SAS deletes made beside [`STORES`], under the same keys.
+static SAS_DELETES: SharedStores<SasDelete> = SharedStores::new();
 
 /// The store name errors from [`SasDelete`] carry, as `object_store`'s own Azure errors do.
 const AZURE_STORE: &str = "MicrosoftAzure";
@@ -523,6 +538,7 @@ impl StorageProvider for AzureStorageProvider {
         let out = retry::read_body(
             uri,
             retry::Hedging::reads(&self.meter, &self.read_latency),
+            None,
             || async {
                 let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
                 Ok(retry::Response::new(result, move |e| translate(uri, e)))
@@ -557,6 +573,7 @@ impl StorageProvider for AzureStorageProvider {
         let out = retry::read_whole(
             uri,
             retry::Hedging::reads(&self.meter, &self.read_latency),
+            None,
             || async {
                 let options = GetOptions {
                     if_none_match: Some(etag.to_string()),
@@ -675,6 +692,14 @@ impl StorageProvider for AzureStorageProvider {
             self.meter.record_put(n);
         }
         out
+    }
+
+    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<ContentPut, StorageError> {
+        let path = self.path(uri)?;
+        retry::put_content(&*self.store, &path, bytes, &self.meter, |e| {
+            translate(uri, e)
+        })
+        .await
     }
 
     async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
@@ -1335,6 +1360,31 @@ mod tests {
     }
 
     /// Credentials that are not a SAS sign a batch, so those deletes stay with the store.
+    /// Providers of one container and options share one built store, and
+    /// with it its connections and credential; other options build their own.
+    #[test]
+    fn one_container_and_options_share_one_store() {
+        let key = |account: &str| {
+            StorageOptions::from([
+                (
+                    "azure_storage_account_name".to_string(),
+                    account.to_string(),
+                ),
+                ("azure_storage_account_key".to_string(), "a2V5".to_string()),
+            ])
+        };
+        let one =
+            AzureStorageProvider::new_with_prefix("shared", "one", &key("acct")).expect("one");
+        let two =
+            AzureStorageProvider::new_with_prefix("shared", "two", &key("acct")).expect("two");
+        assert!(Arc::ptr_eq(&one.store, &two.store));
+        assert_ne!(one.prefix, two.prefix, "each keeps its own prefix");
+
+        let other =
+            AzureStorageProvider::new_with_prefix("shared", "one", &key("other")).expect("other");
+        assert!(!Arc::ptr_eq(&one.store, &other.store));
+    }
+
     #[test]
     fn only_a_sas_deletes_per_blob() {
         let key = StorageOptions::from([
