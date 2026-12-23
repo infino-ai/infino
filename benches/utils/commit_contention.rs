@@ -119,7 +119,8 @@ fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: u
     };
     let first = Supertable::create(options()).expect("create");
     let mut handles = vec![first];
-    handles.extend((1..writers).map(|_| Supertable::open(options()).expect("open a writer handle")));
+    handles
+        .extend((1..writers).map(|_| Supertable::open(options()).expect("open a writer handle")));
 
     let per_writer = commits / writers;
     let began = Instant::now();
@@ -130,7 +131,8 @@ fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: u
             scope.spawn(move || {
                 let mut w = table.writer().expect("writer");
                 for i in 0..per_writer {
-                    w.append(&batch(&schema, rows, writer * per_writer + i)).expect("append");
+                    w.append(&batch(&schema, rows, writer * per_writer + i))
+                        .expect("append");
                     let started = Instant::now();
                     w.commit().expect("commit");
                     let took_ms = started.elapsed().as_millis();
@@ -147,7 +149,11 @@ fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: u
     });
     let wall_ms = began.elapsed().as_millis();
 
-    let mut timed = Arc::try_unwrap(timed).ok().expect("timed").into_inner().expect("timed");
+    let mut timed = Arc::try_unwrap(timed)
+        .ok()
+        .expect("timed")
+        .into_inner()
+        .expect("timed");
     timed.sort_by_key(|c| c.ended_ms);
     for (n, c) in timed.iter().enumerate() {
         eprintln!(
