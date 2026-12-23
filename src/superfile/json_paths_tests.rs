@@ -1191,17 +1191,16 @@ async fn a_scan_footer_narrowed_to_some_paths_is_kept_and_counted() {
         .expect("footer");
     // Loads the typed file, as a scan's open does.
     assert!(reader.typed_path_stats(field_id, ".a", 0).await.is_some());
-    let spliced = reader.with_typed_paths(Arc::clone(&body));
     let typed_columns = |footer: &parquet::file::metadata::ParquetMetaData| {
         footer.file_metadata().schema_descr().num_columns()
             - body.file_metadata().schema_descr().num_columns()
     };
-    assert_eq!(typed_columns(&spliced), 3);
     let (held, query) = (reader.held_bytes(), reader.query_data_bytes());
 
+    // Narrowed straight from the scan footer, with no splice of every typed column made first.
     let paths = [(field_id, ".b".to_string())];
     let narrowed = reader
-        .with_typed_paths_only(&spliced, &paths)
+        .with_typed_paths_only(&body, &paths)
         .expect("narrowed");
     assert_eq!(typed_columns(&narrowed), 1);
     // Held, and counted both as the reader's memory and as query data.
@@ -1209,11 +1208,49 @@ async fn a_scan_footer_narrowed_to_some_paths_is_kept_and_counted() {
     assert!(reader.query_data_bytes() >= query + narrowed.memory_size());
     // The same paths read the same footer again.
     let again = reader
-        .with_typed_paths_only(&spliced, &paths)
+        .with_typed_paths_only(&body, &paths)
         .expect("narrowed again");
     assert!(Arc::ptr_eq(&again, &narrowed));
-    // A footer this reader did not splice last is not narrowed.
-    assert!(reader.with_typed_paths_only(&body, &paths).is_none());
+    // Another scan footer of the file is narrowed on its own, not served the first one's.
+    let other = Arc::new((*body).clone());
+    let from_other = reader
+        .with_typed_paths_only(&other, &paths)
+        .expect("narrowed from another footer");
+    assert!(!Arc::ptr_eq(&from_other, &narrowed));
+    assert_eq!(typed_columns(&from_other), 1);
+    // A scan whose paths are not known reads every typed column.
+    let every = reader.with_typed_paths(Arc::clone(&body));
+    assert_eq!(typed_columns(&every), 3);
+    // The typed file's page index, decoded for the one column picked, is the one decoded for
+    // every column: the same pages at the same places, and the same bounds.
+    let narrowed_name = narrowed
+        .file_metadata()
+        .schema_descr()
+        .column(body.file_metadata().schema_descr().num_columns())
+        .name()
+        .to_string();
+    let of_b = |footer: &parquet::file::metadata::ParquetMetaData| {
+        let leaves = footer.file_metadata().schema_descr();
+        let at = (0..leaves.num_columns())
+            .find(|&i| leaves.column(i).name() == narrowed_name)
+            .expect("the column of .b");
+        let offsets: Vec<_> = footer
+            .offset_index()
+            .expect("an offset index")
+            .iter()
+            .map(|group| group[at].page_locations().to_vec())
+            .collect();
+        let bounds: Vec<_> = footer
+            .column_index()
+            .expect("a column index")
+            .iter()
+            .map(|group| format!("{:?}", group[at]))
+            .collect();
+        (offsets, bounds)
+    };
+    let (offsets, bounds) = of_b(&narrowed);
+    assert!(offsets.iter().all(|pages| !pages.is_empty()));
+    assert_eq!((offsets, bounds), of_b(&every));
     // A reader keeping only metadata lets them go.
     assert_eq!(reader.without_query_data().query_data_bytes(), 0);
 }

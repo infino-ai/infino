@@ -15,16 +15,20 @@
 //! reads the routes off the file's schema and replaces a function call with
 //! the column wherever the file answers it from one.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use arrow_schema::{Field, FieldRef, Schema};
+use bytes::Bytes;
 use datafusion::scalar::ScalarValue;
 use parquet::{
+    DecodeResult,
     arrow::{encode_arrow_schema, parquet_to_arrow_schema},
     errors::{ParquetError, Result as ParquetResult},
     file::{
         metadata::{
-            FileMetaData, KeyValue, ParquetMetaData, ParquetMetaDataBuilder, RowGroupMetaData,
+            FileMetaData, KeyValue, PageIndexPolicy, ParquetColumnIndex, ParquetMetaData,
+            ParquetMetaDataBuilder, ParquetMetaDataPushDecoder, ParquetOffsetIndex,
+            RowGroupMetaData,
         },
         page_index::offset_index::{OffsetIndexMetaData, PageLocation},
         statistics::Statistics,
@@ -51,13 +55,20 @@ const ARROW_SCHEMA_KEY: &str = "ARROW:schema";
 /// splicing into the superfile's scan footer.
 #[derive(Debug)]
 pub(crate) struct TypedPaths {
-    /// Its footer, page indexes included, its offsets from its own start.
+    /// Its footer, its offsets from its own start. Read without its page
+    /// index, which on a file of the cap's worth of columns costs a first
+    /// scan more to decode than the scan reads: [`Self::page_index`] holds its
+    /// bytes, decoded a column at a time as a splice picks it.
     meta: ParquetMetaData,
     /// Where it starts in the superfile.
     base: u64,
     /// Its columns as the scan footer's schema lists them, each carrying its
     /// route.
     fields: Vec<FieldRef>,
+    /// Its page index undecoded: the file's length, where the bytes start in
+    /// it, and the bytes. `None` for a footer read with its page index
+    /// decoded, or a file with none.
+    page_index: Option<(u64, u64, Bytes)>,
 }
 
 impl TypedPaths {
@@ -86,7 +97,112 @@ impl TypedPaths {
             .zip(routes)
             .map(|(field, route)| Arc::new(routed(field, &route)))
             .collect();
-        Ok(Self { meta, base, fields })
+        Ok(Self {
+            meta,
+            base,
+            fields,
+            page_index: None,
+        })
+    }
+
+    /// Where the page index of the file whose footer is `meta` lies in the
+    /// file: from its first column or offset index to its last. `None` when
+    /// it has none.
+    pub(crate) fn page_index_range(meta: &ParquetMetaData) -> Option<Range<u64>> {
+        meta.row_groups()
+            .iter()
+            .flat_map(|group| group.columns())
+            .flat_map(|chunk| {
+                [
+                    (chunk.column_index_offset(), chunk.column_index_length()),
+                    (chunk.offset_index_offset(), chunk.offset_index_length()),
+                ]
+            })
+            .filter_map(|(offset, length)| {
+                let start = u64::try_from(offset?).ok()?;
+                Some(start..start.checked_add(u64::try_from(length?).ok()?)?)
+            })
+            .reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+    }
+
+    /// It with its page index's undecoded `bytes`, which start at `start` in
+    /// the file of `file_len` bytes, for a footer read without its page index.
+    pub(crate) fn with_page_index(mut self, file_len: u64, start: u64, bytes: Bytes) -> Self {
+        self.page_index = Some((file_len, start, bytes));
+        self
+    }
+
+    /// The offset and column indexes of the columns `picked`, in that order,
+    /// per row group: out of the footer when it holds the page index decoded,
+    /// and otherwise decoded out of [`Self::page_index`] for these columns
+    /// alone. `None` for an index the file does not have.
+    fn page_index_of(
+        &self,
+        picked: &[usize],
+    ) -> ParquetResult<(Option<ParquetOffsetIndex>, Option<ParquetColumnIndex>)> {
+        if picked.is_empty() {
+            let groups = self.meta.num_row_groups();
+            return Ok((
+                Some(vec![Vec::new(); groups]),
+                Some(vec![Vec::new(); groups]),
+            ));
+        }
+        let Some((file_len, start, bytes)) = &self.page_index else {
+            return Ok((
+                self.meta
+                    .offset_index()
+                    .map(|index| columns_of(index, picked)),
+                self.meta
+                    .column_index()
+                    .map(|index| columns_of(index, picked)),
+            ));
+        };
+        // A footer of the picked columns alone, whose page index the Parquet
+        // reader then reads out of the bytes: only those columns are decoded.
+        let file = self.meta.file_metadata();
+        let leaves = file.schema().get_fields();
+        let root = Type::group_type_builder(file.schema().name())
+            .with_fields(picked.iter().map(|&i| Arc::clone(&leaves[i])).collect())
+            .build()?;
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(root)));
+        let row_groups = self
+            .meta
+            .row_groups()
+            .iter()
+            .map(|group| {
+                RowGroupMetaData::builder(Arc::clone(&schema))
+                    .set_num_rows(group.num_rows())
+                    .set_column_metadata(picked.iter().map(|&i| group.column(i).clone()).collect())
+                    .build()
+            })
+            .collect::<ParquetResult<Vec<_>>>()?;
+        let sub = ParquetMetaDataBuilder::new(FileMetaData::new(
+            file.version(),
+            file.num_rows(),
+            None,
+            None,
+            schema,
+            file.column_orders()
+                .map(|orders| picked.iter().map(|&i| orders[i]).collect()),
+        ))
+        .set_row_groups(row_groups)
+        .build();
+        let mut decoder = ParquetMetaDataPushDecoder::try_new_with_metadata(*file_len, sub)?
+            .with_column_index_policy(PageIndexPolicy::Optional)
+            .with_offset_index_policy(PageIndexPolicy::Optional);
+        decoder.push_range(*start..*start + bytes.len() as u64, bytes.clone())?;
+        let read = match decoder.try_decode()? {
+            DecodeResult::Data(read) => read,
+            DecodeResult::NeedsData(ranges) => {
+                return Err(ParquetError::General(format!(
+                    "typed paths: page index needs {ranges:?} past the bytes read"
+                )));
+            }
+            DecodeResult::Finished => {
+                return Err(ParquetError::General("typed paths: no page index".into()));
+            }
+        };
+        Ok((read.offset_index().cloned(), read.column_index().cloned()))
     }
 
     /// Whether it holds `path` of the JSON column with table id
@@ -100,6 +216,10 @@ impl TypedPaths {
     /// Its footer's in-memory size, for the cache that holds it.
     pub(crate) fn memory_size(&self) -> usize {
         self.meta.memory_size()
+            + self
+                .page_index
+                .as_ref()
+                .map_or(0, |(_, _, bytes)| bytes.len())
     }
 
     /// The indexes, ascending, of its columns that hold one of `paths`
@@ -333,13 +453,14 @@ pub(crate) fn splice_columns(
 
     // Page indexes: kept where both files have them, the typed file's page
     // locations moved like its chunks.
-    let offset_index = match (body.offset_index(), extra.offset_index()) {
+    let (typed_offsets, typed_bounds) = typed.page_index_of(picked)?;
+    let offset_index = match (body.offset_index(), typed_offsets.as_ref()) {
         (Some(b), Some(t)) => Some(
             b.iter()
                 .zip(t)
                 .map(|(b, t)| {
                     let mut group = b.clone();
-                    group.extend(picked.iter().map(|&i| &t[i]).map(|o| {
+                    group.extend(t.iter().map(|o| {
                         OffsetIndexMetaData {
                             page_locations: o
                                 .page_locations()
@@ -362,16 +483,11 @@ pub(crate) fn splice_columns(
         (None, _) => None,
         (Some(_), None) => return refuse("no offset index"),
     };
-    let column_index = match (body.column_index(), extra.column_index()) {
+    let column_index = match (body.column_index(), typed_bounds) {
         (Some(b), Some(t)) => Some(
             b.iter()
                 .zip(t)
-                .map(|(b, t)| {
-                    b.iter()
-                        .chain(picked.iter().map(|&i| &t[i]))
-                        .cloned()
-                        .collect()
-                })
+                .map(|(b, t)| b.iter().cloned().chain(t).collect())
                 .collect(),
         ),
         (None, _) => None,
@@ -423,6 +539,15 @@ pub(crate) fn splice_columns(
         .set_offset_index(offset_index)
         .set_column_index(column_index)
         .build())
+}
+
+/// The entries of the columns `picked` of each row group of `index`, a page
+/// index's offsets or column bounds.
+fn columns_of<T: Clone>(index: &[Vec<T>], picked: &[usize]) -> Vec<Vec<T>> {
+    index
+        .iter()
+        .map(|group| picked.iter().map(|&i| group[i].clone()).collect())
+        .collect()
 }
 
 #[cfg(test)]

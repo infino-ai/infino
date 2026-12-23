@@ -528,8 +528,30 @@ fn scan_footer_of(
         )?
     };
     // The typed JSON paths' columns, which the scan reads in place of the
-    // JSON functions where the file answers them from one.
-    Ok(reader.with_typed_paths(footer))
+    // JSON functions where the file answers them from one, are spliced in by
+    // each file's reader in the scan, for the paths the scan calls functions
+    // on ([`scan_footer_for`]).
+    Ok(footer)
+}
+
+/// The footer a file's reader in a scan reads by: `body`, the file's scan
+/// footer, with the typed columns of the JSON paths the scan calls functions
+/// on spliced in where `reader` types paths
+/// ([`SuperfileReader::with_typed_paths_only`]), or with every typed column
+/// when the scan's paths are not known; `body` itself where `reader` types
+/// none.
+fn scan_footer_for(
+    body: Arc<ParquetMetaData>,
+    reader: Option<&SuperfileReader>,
+    calls: Option<&OverflowCalls>,
+) -> Arc<ParquetMetaData> {
+    match (reader, calls) {
+        (Some(reader), Some(calls)) => reader
+            .with_typed_paths_only(&body, &calls.paths)
+            .unwrap_or_else(|| reader.with_typed_paths(body)),
+        (Some(reader), None) => reader.with_typed_paths(body),
+        (None, _) => body,
+    }
 }
 
 /// The column statistics one scan's footer derives copy out of the groups they decode, for the
@@ -8012,12 +8034,7 @@ impl ParquetFileReaderFactory for ScanReaderFactory {
             .get(location)
             .map(|footer| (Arc::clone(&footer.meta), footer.paths.clone()));
         let footer = footer.map(|(meta, paths)| {
-            let meta = match (&paths, &calls) {
-                (Some(reader), Some(calls)) => reader
-                    .with_typed_paths_only(&meta, &calls.paths)
-                    .unwrap_or(meta),
-                _ => meta,
-            };
+            let meta = scan_footer_for(meta, paths.as_deref(), calls.as_ref());
             (meta, paths)
         });
         Ok(match footer {
@@ -8152,17 +8169,16 @@ impl DeferredFileReader {
             let opened = open.await;
             if let Some((file, _)) = self.pending.take() {
                 let held = opened.map_err(|error| ParquetError::External(Box::new(error)))?;
-                let paths = held
+                let typed = held
                     ._reader
                     .has_typed_paths()
-                    .then(|| Arc::clone(&held._reader))
-                    .zip(self.calls.take());
-                let footer = paths
-                    .as_ref()
-                    .and_then(|(reader, calls)| {
-                        reader.with_typed_paths_only(&held.footer, &calls.paths)
-                    })
-                    .unwrap_or_else(|| Arc::clone(&held.footer));
+                    .then(|| Arc::clone(&held._reader));
+                let footer = scan_footer_for(
+                    Arc::clone(&held.footer),
+                    typed.as_deref(),
+                    self.calls.as_ref(),
+                );
+                let paths = typed.zip(self.calls.take());
                 self.reader = Some(OverflowPathsReader::new(
                     self.read_ahead.reader(file, footer),
                     Arc::clone(self.read_ahead.store()),

@@ -1771,14 +1771,29 @@ impl SuperfileReader {
         }
         let base = loc.offset + typed.start;
         let len = typed.end - typed.start;
+        let file: Arc<dyn LazyByteSource> = Arc::new(LazySubSource::new(source, base, len));
         let mut fetch = LazyMetadataFetch {
-            source: Arc::new(LazySubSource::new(source, base, len)),
+            source: Arc::clone(&file),
         };
+        // The page index is read but left undecoded: a scan decodes only the
+        // columns of the paths it calls functions on.
         let meta = ParquetMetaDataReader::new()
-            .with_page_index_policy(PageIndexPolicy::Optional)
+            .with_page_index_policy(PageIndexPolicy::Skip)
             .load_and_finish(&mut fetch, len)
             .await?;
-        Ok(Some(TypedPaths::new(meta, base)?))
+        let page_index = match TypedPaths::page_index_range(&meta) {
+            Some(range) if range.end <= len => Some((
+                range.start,
+                file.range(range.start, range.end - range.start).await?,
+            )),
+            Some(_) => return Err("typed paths page index past the file".into()),
+            None => None,
+        };
+        let typed = TypedPaths::new(meta, base)?;
+        Ok(Some(match page_index {
+            Some((start, bytes)) => typed.with_page_index(len, start, bytes),
+            None => typed,
+        }))
     }
 
     /// `footer`, this superfile's scan footer, with the typed JSON paths'
@@ -1811,36 +1826,24 @@ impl SuperfileReader {
         }
     }
 
-    /// `spliced`, a scan footer [`Self::with_typed_paths`] returned, with
-    /// only the typed columns that hold one of `paths` (`(table id of the
-    /// JSON column, path)`, sorted): the footer a scan that calls JSON
-    /// functions on those paths alone reads the file by. The Parquet reader
-    /// turns the footer it is handed into an Arrow schema each time it opens
-    /// the file, walking every column, so a footer carrying every typed
-    /// column would cost each query that work over the cap's worth of
-    /// columns, for every superfile.
+    /// `body`, this superfile's scan footer, with only the typed columns that
+    /// hold one of `paths` (`(table id of the JSON column, path)`, sorted)
+    /// spliced in: the footer a scan that calls JSON functions on those paths
+    /// alone reads the file by. Splicing every typed column instead would
+    /// cost the first scan of the superfile a copy of the cap's worth of
+    /// column metadata and an Arrow schema to encode, and the Parquet reader,
+    /// which turns the footer it is handed into an Arrow schema each time it
+    /// opens the file, a walk over all of them on every query.
     ///
-    /// `None` when `spliced` is not the scan footer this reader spliced
-    /// last, or the narrower splice is refused (logged): the scan then reads
-    /// by `spliced`. Spliced once per set of paths, and kept for the most
-    /// recent few.
+    /// `None` when the superfile types no path, or the splice is refused
+    /// (logged): the scan then reads by [`Self::with_typed_paths`]. Spliced
+    /// once per set of paths, and kept for the most recent few.
     pub(crate) fn with_typed_paths_only(
         &self,
-        spliced: &Arc<ParquetMetaData>,
+        body: &Arc<ParquetMetaData>,
         paths: &[(u32, String)],
     ) -> Option<Arc<ParquetMetaData>> {
         let typed = self.typed_paths.get()?.as_ref()?;
-        let body = {
-            let slot = self
-                .typed_scan_footer
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let (from, last) = slot.as_ref()?;
-            if !Arc::ptr_eq(last, spliced) {
-                return None;
-            }
-            Arc::clone(from)
-        };
         {
             let kept = self
                 .typed_subset_footers
@@ -1848,13 +1851,17 @@ impl SuperfileReader {
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(subset) = kept
                 .iter()
-                .find(|subset| Arc::ptr_eq(&subset.from, &body) && *subset.paths == *paths)
+                .find(|subset| Arc::ptr_eq(&subset.from, body) && *subset.paths == *paths)
             {
                 return Some(Arc::clone(&subset.footer));
             }
         }
         let columns = typed.columns_of(paths);
-        let footer = match json_paths_scan::splice_columns(&body, typed, &columns) {
+        if columns.is_empty() {
+            // The file types none of the paths: the scan reads it by its own footer.
+            return Some(Arc::clone(body));
+        }
+        let footer = match json_paths_scan::splice_columns(body, typed, &columns) {
             Ok(footer) => Arc::new(footer),
             Err(error) => {
                 warn!(%error, "reading a superfile by its footer with every typed JSON path");
@@ -1865,14 +1872,14 @@ impl SuperfileReader {
             .typed_subset_footers
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        kept.retain(|subset| Arc::ptr_eq(&subset.from, &body));
+        kept.retain(|subset| Arc::ptr_eq(&subset.from, body));
         if !kept.iter().any(|subset| *subset.paths == *paths) {
             if kept.len() == TYPED_SUBSETS_KEPT {
                 kept.remove(0);
             }
             kept.push(TypedSubset {
                 paths: paths.into(),
-                from: body,
+                from: Arc::clone(body),
                 footer: Arc::clone(&footer),
             });
             drop(kept);
