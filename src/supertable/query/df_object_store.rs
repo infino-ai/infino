@@ -203,6 +203,14 @@ impl SuperfileObjectStore {
                 .is_ok_and(|source| source.is_local(range.start, range.end - range.start))
     }
 
+    /// Start reading `ranges` of `location` into memory in the background,
+    /// where its source can: a file mapped from local disk. Never downloads.
+    pub(crate) fn will_need(&self, location: &ObjPath, ranges: &[Range<u64>]) {
+        if let Ok(source) = self.source(location) {
+            source.will_need(ranges);
+        }
+    }
+
     /// Whether no byte of `range` in `location` is local or being downloaded by
     /// another read. See [`LazyByteSource::is_untouched`]: `false` for a file
     /// whose source can't tell.

@@ -279,6 +279,10 @@ pub struct SuperfileReader {
     /// different path. Vector + FTS queries work on either,
     /// since each carries its own source under the inner readers.
     bytes: Option<Bytes>,
+    /// The mapping under [`Self::bytes`], told which of its pages a read
+    /// touches next ([`Self::set_range_hint`]): the whole-file byte source
+    /// hands it the ranges a scan reads ahead.
+    range_hint: Option<Arc<dyn RangeHint>>,
     /// The file's footer metadata, parsed once at open and swapped for the
     /// page-indexed parse once something asks for the page index (see
     /// [`Footer`]).
@@ -1075,6 +1079,7 @@ impl SuperfileReader {
 
         Ok(Self {
             bytes: None,
+            range_hint: None,
             footer: ArcSwap::from_pointee(Footer::Lazy(parquet_meta)),
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
@@ -1107,12 +1112,15 @@ impl SuperfileReader {
         })
     }
 
-    /// Tell `hint` which ranges of the vector blob a query reads next. Only for
-    /// a reader whose bytes are a slice of the mapping `hint` advises.
+    /// Tell `hint` which ranges of the file a query reads next: the vector
+    /// blob's, and those a table scan reads ahead through
+    /// [`Self::byte_source`]. Only for a reader whose bytes are a slice of the
+    /// mapping `hint` advises.
     pub(crate) fn set_range_hint(&mut self, hint: Arc<dyn RangeHint>) {
         if let Some(vec) = self.vec.as_mut() {
-            vec.set_range_hint(hint);
+            vec.set_range_hint(Arc::clone(&hint));
         }
+        self.range_hint = Some(hint);
     }
 
     /// Open with explicit options. `OpenOptions { verify_crc: false }`
@@ -1273,6 +1281,7 @@ impl SuperfileReader {
 
         Ok(Self {
             bytes: Some(bytes),
+            range_hint: None,
             footer: ArcSwap::from_pointee(Footer::Resident(arrow_meta)),
             // Set by `parquet_metadata_with_page_index` on first use.
             page_index_loaded: OnceCell::new(),
@@ -1444,6 +1453,7 @@ impl SuperfileReader {
         let footer = ArcSwap::new(self.footer.load_full());
         Self {
             bytes: self.bytes.clone(),
+            range_hint: self.range_hint.clone(),
             footer,
             page_index_loaded,
             scan_footer: self.scan_footer.clone(),
@@ -2894,7 +2904,10 @@ impl SuperfileReader {
             // vector-hole fallback serves real bytes. Eager readers have no
             // source and keep the zero-copy bytes wrap.
             (_, Some(src)) => Arc::clone(src),
-            (Some(bytes), None) => Arc::new(BytesLazyByteSource::new(bytes.clone())),
+            (Some(bytes), None) => Arc::new(BytesLazyByteSource::with_hint(
+                bytes.clone(),
+                self.range_hint.clone(),
+            )),
             (None, None) => {
                 unreachable!("a SuperfileReader has either resident bytes or a lazy source")
             }

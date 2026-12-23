@@ -323,6 +323,7 @@ impl ScanReadAhead {
             scan: Arc::clone(self),
             meta,
             order: None,
+            chunk_starts: None,
             state: if self.is_enabled() {
                 State::Unplanned(None)
             } else {
@@ -723,6 +724,11 @@ pub(crate) struct ReadAhead {
     meta: Arc<ParquetMetaData>,
     /// Built on the first read that finds bytes not local yet.
     order: Option<Order>,
+    /// Where each column chunk starts, in file order, with its row group and
+    /// column: built on the first read that finds its bytes local, to tell
+    /// the file which pages the next row group's reads touch
+    /// ([`Self::hint_next_row_group`]).
+    chunk_starts: Option<Vec<(u64, usize, usize)>>,
     state: State,
     /// Batches held, oldest first; at most one still downloading.
     batches: Vec<Batch>,
@@ -819,13 +825,16 @@ impl ReadAhead {
             State::Unplanned(None) => (State::Unplanned(Some(offset)), None),
             // Nothing is planned while every read is local: a warm file never
             // pays for planning, and a file cached only at the front starts
-            // reading ahead at its first cold row group.
+            // reading ahead at its first cold row group. Local bytes may still
+            // be out of memory (a mapping after the page cache was dropped), so
+            // the next row group's chunks are asked into memory meanwhile.
             State::Unplanned(Some(_))
                 if self.order.is_none()
                     && ranges
                         .iter()
                         .all(|r| self.scan.store.is_local(self.location(), r)) =>
             {
+                self.hint_next_row_group(ranges);
                 (State::Unplanned(Some(offset)), None)
             }
             State::Unplanned(Some(at)) => {
@@ -868,6 +877,52 @@ impl ReadAhead {
         };
         self.state = state;
         entered
+    }
+
+    /// Tell the file that the scan reads, next, the chunks the next row group
+    /// holds of the columns `ranges` read: a file whose bytes are mapped
+    /// starts reading those not in memory in the background, so the scan's
+    /// next reads find them there instead of faulting them in a page at a
+    /// time. Any other file ignores it.
+    fn hint_next_row_group(&mut self, ranges: &[Range<u64>]) {
+        let meta = Arc::clone(&self.meta);
+        let starts = self.chunk_starts.get_or_insert_with(|| {
+            let mut starts: Vec<(u64, usize, usize)> = meta
+                .row_groups()
+                .iter()
+                .enumerate()
+                .flat_map(|(rg, group)| {
+                    group
+                        .columns()
+                        .iter()
+                        .enumerate()
+                        .map(move |(column, chunk)| (chunk.byte_range().0, rg, column))
+                })
+                .collect();
+            starts.sort_unstable();
+            starts
+        });
+        let mut next: Vec<Range<u64>> = ranges
+            .iter()
+            .filter_map(|r| {
+                let at = starts
+                    .partition_point(|&(start, ..)| start <= r.start)
+                    .checked_sub(1)?;
+                let (_, rg, column) = starts[at];
+                let (start, len) = meta
+                    .row_groups()
+                    .get(rg + 1)?
+                    .columns()
+                    .get(column)?
+                    .byte_range();
+                Some(start..start + len)
+            })
+            .collect();
+        next.sort_unstable_by_key(|r| r.start);
+        next.dedup();
+        if !next.is_empty() {
+            self.scan.store.will_need(self.location(), &next);
+        }
     }
 
     /// The planned order, built on first use.
@@ -1530,6 +1585,9 @@ pub(crate) mod fixture {
         reads: Mutex<Vec<Range<u64>>>,
         /// Reads noted without a download, see [`LazyByteSource::note_read`].
         noted: Mutex<Vec<Range<u64>>>,
+        /// Ranges asked into memory ahead of reads, see
+        /// [`LazyByteSource::will_need`].
+        advised: Mutex<Vec<Range<u64>>>,
     }
 
     #[async_trait]
@@ -1577,6 +1635,13 @@ pub(crate) mod fixture {
         fn note_read(&self, start: u64, len: u64) {
             self.noted.lock().expect("noted").push(start..start + len);
         }
+
+        fn will_need(&self, ranges: &[Range<u64>]) {
+            self.advised
+                .lock()
+                .expect("advised")
+                .extend_from_slice(ranges);
+        }
     }
 
     impl Superfile {
@@ -1590,6 +1655,7 @@ pub(crate) mod fixture {
                 has_room: AtomicBool::new(true),
                 reads: Mutex::new(Vec::new()),
                 noted: Mutex::new(Vec::new()),
+                advised: Mutex::new(Vec::new()),
             })
         }
 
@@ -1604,6 +1670,7 @@ pub(crate) mod fixture {
                 has_room: AtomicBool::new(true),
                 reads: Mutex::new(Vec::new()),
                 noted: Mutex::new(Vec::new()),
+                advised: Mutex::new(Vec::new()),
             })
         }
 
@@ -1618,6 +1685,10 @@ pub(crate) mod fixture {
 
         pub(crate) fn noted(&self) -> Vec<Range<u64>> {
             self.noted.lock().expect("noted").clone()
+        }
+
+        pub(crate) fn advised(&self) -> Vec<Range<u64>> {
+            self.advised.lock().expect("advised").clone()
         }
 
         pub(crate) fn clear(&self) {
@@ -3211,6 +3282,46 @@ mod tests {
             counts[0], counts[1],
             "cold (read ahead) and local count alike"
         );
+    }
+
+    /// A scan of a local file reads nothing ahead, but asks the file to bring
+    /// the next row group's chunks into memory as it reads each one, so a
+    /// mapping whose pages were dropped is read in the background rather
+    /// than a page fault at a time. The bytes it serves are the file's.
+    #[tokio::test]
+    async fn a_local_scan_asks_for_the_next_row_group_in_memory() {
+        let (superfile, store, path, meta) = setup(true);
+        let budget = ConnectionMemoryBudget::measured();
+        let mut reader = plain_reader(&store, &budget, &path, &meta);
+        let read: Vec<usize> = (0..GROUPS).collect();
+        for &rg in &read {
+            let ranges = chunks(&meta, rg);
+            let got = reader.get_byte_ranges(ranges.clone()).await.expect("read");
+            for (range, bytes) in ranges.iter().zip(got) {
+                assert_eq!(
+                    bytes,
+                    superfile
+                        .bytes
+                        .slice(range.start as usize..range.end as usize),
+                    "row group {rg}"
+                );
+            }
+        }
+        settle(&reader).await;
+        let advised = superfile.advised();
+        // From the second read on, each read asks for the row group after it.
+        for rg in 2..GROUPS {
+            for chunk in chunks(&meta, rg) {
+                assert!(advised.contains(&chunk), "row group {rg}: {advised:?}");
+            }
+        }
+        assert!(
+            !advised
+                .iter()
+                .any(|r| r.end > row_group_span(meta.row_group(GROUPS - 1)).end),
+            "nothing past the last row group"
+        );
+        assert!(superfile.reads().is_empty(), "nothing was downloaded");
     }
 
     #[tokio::test]
