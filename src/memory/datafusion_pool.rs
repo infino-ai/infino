@@ -57,16 +57,11 @@ use crate::{
     storage::error_chain,
     supertable::{
         query::{
-            filter_in_scan::FilterIntoCachedScan,
-            id_order::IdOrderUnderTopK,
-            join_build_size::RightSizeJoinBuild,
-            json_paths_scan::JsonPathsIntoScan,
-            limit_stage::StageLimitGathers,
-            read_ahead_rule::ReadAheadUnderLimit,
-            scan_order::ScanOrderUnderLimit,
-            sorted_root::{KeepSortedRoot, OrderUnderScalarSubquery},
-            topk_row_filter::RowFilterUnderTopK,
-            values_subquery::ValuesSubqueryRewrite,
+            filter_in_scan::FilterIntoCachedScan, id_order::IdOrderUnderTopK,
+            join_build_size::RightSizeJoinBuild, json_paths_scan::JsonPathsIntoScan,
+            limit_stage::StageLimitGathers, read_ahead_rule::ReadAheadUnderLimit,
+            scan_order::ScanOrderUnderLimit, sorted_root::KeepSortedRoot,
+            topk_row_filter::RowFilterUnderTopK, values_subquery::ValuesSubqueryRewrite,
         },
         reader_cache::RunScratch,
     },
@@ -92,6 +87,13 @@ const POOL_NAME: &str = "ConnectionBudgetPool";
 /// skipping it and letting the final aggregate hash once is faster. Low-
 /// cardinality groupings, which still dedup below this fraction, keep it.
 const PARTIAL_AGG_SKIP_PROBE_RATIO: f64 = 0.5;
+
+/// The smallest file DataFusion splits across partitions by byte range:
+/// 10 MiB, DataFusion's default until its release 56 lowered it to 1 MiB. A
+/// split file is opened once per partition, so a scan of many small
+/// superfiles would open each several times; kept here until a benchmark
+/// shows the lower one pays.
+const REPARTITION_FILE_MIN_BYTES: usize = 10 * 1024 * 1024;
 
 /// Folder, under a connection's disk cache folder, that its SQL spills into.
 /// A table name cannot start with `_`, so it never names a table's cache.
@@ -293,6 +295,11 @@ pub(crate) fn budgeted_session_context(
     // Pinned off here because the scan's own flag is ORed with this option.
     config.options_mut().execution.parquet.pushdown_filters = false;
 
+    // The smallest file DataFusion splits across partitions by byte range,
+    // held where it was before DataFusion 56 lowered its default (see
+    // REPARTITION_FILE_MIN_BYTES).
+    config.options_mut().optimizer.repartition_file_min_size = REPARTITION_FILE_MIN_BYTES;
+
     // Expose the `information_schema` virtual tables (`tables`, `columns`, …)
     // so schema-introspection queries plan and run: `SHOW TABLES`,
     // `SHOW COLUMNS`, and `SELECT ... FROM information_schema.columns`. The
@@ -306,9 +313,6 @@ pub(crate) fn budgeted_session_context(
     //  - `IdOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
     //    scans of kept columns, so the filter pushdown that hands a top-k's
     //    bound to the scan finds it already reading in id order.
-    //  - `OrderUnderScalarSubquery` before DataFusion's `OutputRequirements`,
-    //    which on DataFusion 54 loses the `ORDER BY` of a query under a
-    //    `ScalarSubqueryExec` root.
     //  - `RightSizeJoinBuild` after DataFusion's, for two reasons: its node
     //    passes no filter or projection down, so it must not be in the plan
     //    while DataFusion pushes those into a join's build side, and
@@ -338,7 +342,6 @@ pub(crate) fn budgeted_session_context(
     let mut rules = PhysicalOptimizer::new().rules;
     rules.insert(0, Arc::new(RowFilterUnderTopK));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
-    rules.insert(2, Arc::new(OrderUnderScalarSubquery));
     rules.push(Arc::new(RightSizeJoinBuild));
     rules.push(Arc::new(JsonPathsIntoScan));
     rules.push(Arc::new(FilterIntoCachedScan));
@@ -864,15 +867,11 @@ mod tests {
 
     /// Grouped queries over a string key with an uncorrelated scalar subquery,
     /// in `WHERE`, in the `SELECT` list, in `ORDER BY` and under a top-k,
-    /// return their groups in `ORDER BY` order from one partition. Both rules
-    /// that walk through the `ScalarSubqueryExec` root are needed: without
-    /// `OrderUnderScalarSubquery` DataFusion 54 plans the sort away, and
-    /// without `KeepSortedRoot`'s step into the root's first child the
-    /// round-robin repartition above the output cast splits the sorted result.
-    /// A top-k's result fits one batch and comes back sorted even when split,
-    /// so the partition count is what catches it there. This is the check to
-    /// run before deleting `OrderUnderScalarSubquery` on the move to
-    /// DataFusion 55.
+    /// return their groups in `ORDER BY` order from one partition. Without
+    /// `KeepSortedRoot`'s step into the `ScalarSubqueryExec` root's first
+    /// child, the round-robin repartition above the output cast splits the
+    /// sorted result. A top-k's result fits one batch and comes back sorted
+    /// even when split, so the partition count is what catches it there.
     #[test]
     fn order_by_survives_an_uncorrelated_scalar_subquery() {
         let queries = [
@@ -1077,7 +1076,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{mode}: a measured budget refuses nothing: {e}"));
                 assert!(
                     charged <= gate,
-                    "{mode}: without the rule the build charges {charged} B, over the {gate} B gate"
+                    "{mode}: without the rule the build was expected to fit the {gate} B gate, but charges {charged} B"
                 );
             }
         });

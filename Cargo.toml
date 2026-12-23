@@ -252,11 +252,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs"] 
 # DataFusion, so naming it adds no crate to the build.
 tokio-util = "0.7"
 
-# Object-store backend. `object_store` is already
-# transitive via DataFusion 53 (0.12.5) and parquet 58 (0.13.2);
-# we pin our direct usage to 0.13 to match parquet — which is the
-# version with the conditional-put surface we need for the
-# manifest pointer's OCC + atomic-create semantics.
+# Object-store backend. `object_store` is already transitive via
+# DataFusion and parquet (0.14); we pin our direct usage to 0.14 to
+# match parquet. The conditional-put surface it carries is what the
+# manifest pointer's OCC + atomic-create semantics need.
 object_store = { version = "0.14", features = ["aws", "azure", "gcp"] }
 # Async-trait erasure for `StorageProvider` and the
 # `LazyByteSource` trait. Both need to be
