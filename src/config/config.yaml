@@ -307,7 +307,7 @@ vector:
   # proposes fanout*this candidates and fp32 exact-rescores them to fanout
   # (admit-style 1-bit-shortlist -> fp32-confirm). Recovers recall lost to low
   # sign-code resolution. 0/1 = off. Ignored unless the 1-bit knob is on.
-  global_fine_centroid_graph_hybrid_widen: 0
+  global_fine_centroid_graph_hybrid_widen: 2
 
   # 1-bit hybrid: build the centroid-graph topology (edges) under fp32 instead
   # of 1-bit so the walk follows true geometry and reaches real-neighbor

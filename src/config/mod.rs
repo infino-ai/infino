@@ -528,6 +528,9 @@ const DEFAULT_VECTOR_GLOBAL_FINE_RERANK_MULT: usize = 0;
 /// Default `global_fine_rerank_shortlist`: `0`, so the centroid-graph path
 /// sizes the per-query exact-rerank shortlist from the vector width and `k`.
 const DEFAULT_VECTOR_GLOBAL_FINE_RERANK_SHORTLIST: usize = 0;
+/// Default `global_fine_centroid_graph_hybrid_widen`: the 1-bit walk proposes
+/// twice the fanout for the fp32 rescore to cut back down.
+const DEFAULT_VECTOR_GLOBAL_FINE_CENTROID_GRAPH_HYBRID_WIDEN: usize = 2;
 /// Default for `global_fine_per_cluster_budget`: the grid-independent
 /// per-cluster rerank budget, cut to `global_fine_rerank_shortlist`, is the
 /// centroid-graph serving default. `false` restores the legacy per-cell
@@ -946,7 +949,7 @@ pub struct VectorSettings {
     /// them down to `fanout` (the admit path's 1-bit-shortlist → fp32-confirm,
     /// applied to centroid routing). Recovers the recall pure 1-bit selection
     /// loses at low sign-code resolution, dim-agnostically. `0`/`1` = off
-    /// (pure 1-bit). Ignored unless the 1-bit knob is on.
+    /// (pure 1-bit). Defaults to 2. Ignored unless the 1-bit knob is on.
     pub global_fine_centroid_graph_hybrid_widen: usize,
     /// For the 1-bit hybrid: build the centroid-graph TOPOLOGY (edges) under
     /// fp32 instead of 1-bit, so the walk follows true geometry and reaches
@@ -1203,7 +1206,8 @@ impl Default for VectorSettings {
             global_fine_coalesce: false,
             global_fine_graph_ef: 0,
             global_fine_centroid_graph_1bit: false,
-            global_fine_centroid_graph_hybrid_widen: 0,
+            global_fine_centroid_graph_hybrid_widen:
+                DEFAULT_VECTOR_GLOBAL_FINE_CENTROID_GRAPH_HYBRID_WIDEN,
             global_fine_centroid_graph_fp32_topology: false,
             global_fine_centroid_graph_error_bound: false,
             global_fine_centroid_graph_flat_scan: false,
