@@ -494,10 +494,10 @@ impl HandBack {
         }
     }
 
-    /// The same, with purges that hold up allocation whatever the build.
+    /// The same, with purges that hold up allocation or not, whatever the build.
     #[cfg(test)]
-    pub(crate) fn holding_up_allocation(mut self) -> Self {
-        self.purge_holds_up = true;
+    pub(crate) fn purges_holding_up(mut self, holds_up: bool) -> Self {
+        self.purge_holds_up = holds_up;
         self
     }
 
@@ -1114,7 +1114,7 @@ mod tests {
     /// meanwhile. After one that did not help the next waits longer, but not for good.
     #[tokio::test]
     async fn a_slow_futile_hand_back_holds_the_next_off_for_longer() {
-        let hand_back = HandBack::new(HAND_BACK_EVERY, never_let_go).holding_up_allocation();
+        let hand_back = HandBack::new(HAND_BACK_EVERY, never_let_go).purges_holding_up(true);
         let purges = Arc::new(AtomicUsize::new(0));
         let start = || {
             let purge = counting(&purges, Some(OVER));
@@ -1134,8 +1134,7 @@ mod tests {
     /// longer than a quick one.
     #[tokio::test]
     async fn a_slow_purge_beside_allocation_holds_the_next_off_no_longer() {
-        let mut hand_back = HandBack::new(HAND_BACK_EVERY, never_let_go);
-        hand_back.purge_holds_up = false;
+        let hand_back = HandBack::new(HAND_BACK_EVERY, never_let_go).purges_holding_up(false);
         let purges = Arc::new(AtomicUsize::new(0));
         let start = || {
             let purge = counting(&purges, Some(OVER));
