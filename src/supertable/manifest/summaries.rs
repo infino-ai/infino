@@ -2638,7 +2638,7 @@ impl SummariesSection {
         if cell.defect.get().is_some() || cell.waiting_to_retry() {
             return None;
         }
-        let _reading = cell.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let _reading = lock_off_the_worker(&cell.reading);
         if let Some(group) = Self::group_ref(cell) {
             return Some(group);
         }
@@ -3021,7 +3021,7 @@ impl SummariesSection {
         if least > room || least >= slices.overran.load(Ordering::Relaxed) {
             return None;
         }
-        let _reading = cell.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let _reading = lock_off_the_worker(&cell.reading);
         if cell.decoded_now() || cell.defect.get().is_some() {
             return None;
         }
@@ -4595,6 +4595,23 @@ mod tests {
     /// it in place, the fetch would never be driven and none would finish.
     #[test]
     fn cold_loads_on_every_runtime_worker_do_not_starve_the_read() {
+        cold_loads_finish(|section| drop(section.hold_groups_of(&[AMOUNT])));
+    }
+
+    /// [`cold_loads_on_every_runtime_worker_do_not_starve_the_read`] for the
+    /// per-row read, which reads a group on its first use under the same
+    /// lock.
+    #[test]
+    fn cold_per_row_reads_on_every_runtime_worker_do_not_starve_the_read() {
+        cold_loads_finish(|section| {
+            section.stat(0, AMOUNT);
+        });
+    }
+
+    /// Runs `load` on a stored section from more tasks than its runtime has
+    /// workers, all at once, over storage whose reads wait on the runtime's
+    /// timer, and fails if they do not all finish.
+    fn cold_loads_finish(load: fn(&SummariesSection)) {
         const WORKERS: usize = 2;
         const LOADS: usize = 8;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -4612,7 +4629,7 @@ mod tests {
         let loads: Vec<_> = (0..LOADS)
             .map(|_| {
                 let section = Arc::clone(&section);
-                runtime.spawn(async move { drop(section.hold_groups_of(&[AMOUNT])) })
+                runtime.spawn(async move { load(&section) })
             })
             .collect();
         let (done, finished) = mpsc::channel();
