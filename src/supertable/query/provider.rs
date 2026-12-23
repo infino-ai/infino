@@ -7847,6 +7847,9 @@ impl TableProvider for SupertableProvider {
                     table: Arc::clone(&self.schema),
                     adapter: Arc::new(TableExprAdapterFactory::new(&self.manifest)),
                 });
+            // A scan whose columns don't fit may still keep what its `WHERE`
+            // matches; without one it has nothing to keep.
+            let matches_only = !filters.is_empty();
             if let Some(cached) = CachedScanExec::try_new(
                 output,
                 files,
@@ -7857,6 +7860,7 @@ impl TableProvider for SupertableProvider {
                 state.config().target_partitions(),
                 stats,
                 Arc::clone(&parquet),
+                matches_only,
             ) {
                 return Ok(Arc::new(meter(Arc::new(cached))));
             }

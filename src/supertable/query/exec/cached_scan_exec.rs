@@ -307,6 +307,10 @@ struct ScanContext {
     /// checks a `WHERE` too: its bounds over the rows the `WHERE` matched
     /// are kept with the matches ([`MatchedBounds`]).
     sort_column: Option<usize>,
+    /// Whether the scan keeps the columns it decodes. A scan whose columns
+    /// don't fit the cache keeps only the rows its `WHERE` matched
+    /// ([`CachedScanExec::try_new`]).
+    keeps_columns: bool,
     /// For each row group reads are decoding, a lock held while one decodes
     /// over the columns decoded so far, by their place in `schema`: reads of
     /// one row group that miss the cache together decode it once, the rest
@@ -1081,7 +1085,12 @@ impl CachedScanExec {
     ///   kept, they would push each other out, and every run would decode
     ///   them all again where the Parquet scan decodes only what it reads.
     ///   Row groups kept only because a scan read some of their rows before
-    ///   are read in part again first, and don't count.
+    ///   are read in part again first, and don't count. With `matches_only`,
+    ///   such a scan keeps none of its columns instead and serves only to
+    ///   keep the rows a `WHERE` matches ([`Self::keeps_columns`]): it reads
+    ///   the row groups as the Parquet scan would until it knows them, then
+    ///   skips those no row of which matched and reads just the matching
+    ///   rows of the others from their pages.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new(
         schema: SchemaRef,
@@ -1093,6 +1102,7 @@ impl CachedScanExec {
         target_partitions: usize,
         statistics: Statistics,
         parquet: Arc<dyn ExecutionPlan>,
+        matches_only: bool,
     ) -> Option<Self> {
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         let stored = hit_output_schema(&manifest.stored_schema(), &names).ok()?;
@@ -1162,6 +1172,7 @@ impl CachedScanExec {
             )
         };
         let mut kept_bytes = kept(&units);
+        let mut keeps_columns = true;
         // Row groups a scan read some rows of before don't need keeping:
         // their chosen rows are read from the pages again, as the first time.
         if kept_bytes > cache.max_bytes() {
@@ -1170,7 +1181,14 @@ impl CachedScanExec {
             }
             kept_bytes = kept(&units);
             if kept_bytes > cache.max_bytes() {
-                return None;
+                if !matches_only {
+                    return None;
+                }
+                for unit in &mut units {
+                    unit.keep = false;
+                }
+                kept_bytes = 0;
+                keeps_columns = false;
             }
         }
         let partitions = target_partitions.clamp(1, units.len().max(1));
@@ -1186,6 +1204,7 @@ impl CachedScanExec {
                 predicate: None,
                 predicate_key: None,
                 sort_column: None,
+                keeps_columns,
                 decoding: Mutex::default(),
             }),
             units: units.into(),
@@ -1776,11 +1795,13 @@ impl ScanContext {
                 true => as_dictionary(&array).unwrap_or_else(|| Arc::clone(&array)),
                 false => Arc::clone(&array),
             };
-            self.cache.insert(
-                self.key(unit, fields[i].name()),
-                Arc::clone(&kept),
-                kept.get_array_memory_size(),
-            );
+            if self.keeps_columns {
+                self.cache.insert(
+                    self.key(unit, fields[i].name()),
+                    Arc::clone(&kept),
+                    kept.get_array_memory_size(),
+                );
+            }
             decoded.push(array);
         }
         Ok(decoded)
@@ -1829,6 +1850,19 @@ impl ScanContext {
             return self
                 .read_chosen_rows(unit, selected, columns, missing)
                 .await;
+        }
+        // A scan that keeps no columns reads just the live rows its `WHERE`
+        // matched before from the pages, when they are few.
+        if !missing.is_empty()
+            && !self.keeps_columns
+            && let Some(Matches::Some(matched)) = known.as_ref().filter(|known| known.selects())
+        {
+            let start = unit.group.start;
+            let mut chosen: RoaringBitmap =
+                matched.set_indices().map(|at| start + at as u32).collect();
+            chosen -= unit.file.tombstones.as_ref();
+            read_in_part.add(1);
+            return self.read_chosen_rows(unit, &chosen, columns, missing).await;
         }
         if !missing.is_empty() {
             // The decode runs as its own task: a `LIMIT` above drops this
@@ -1943,7 +1977,9 @@ impl ScanContext {
         columns: Vec<Option<ArrayRef>>,
         missing: Vec<usize>,
     ) -> DfResult<RecordBatch> {
-        self.cache.note_read_in_part(self.row_group_key(unit));
+        if self.keeps_columns {
+            self.cache.note_read_in_part(self.row_group_key(unit));
+        }
         let fields = self.schema.fields();
         let rows: Vec<u32> = selected.range(unit.rows.clone()).collect();
         let chosen = rows.len();
@@ -2275,6 +2311,7 @@ impl CachedScanExec {
             schema_id: context.schema_id,
             dictionaries: context.dictionaries.clone(),
             sort_column: predicate_key.as_ref().and(sort).map(|(at, ..)| at),
+            keeps_columns: context.keeps_columns,
             predicate_key,
             predicate: Some(predicate),
             decoding: Mutex::default(),
@@ -2291,6 +2328,18 @@ impl CachedScanExec {
             metrics: ExecutionPlanMetricsSet::new(),
             ..self.clone()
         }
+    }
+
+    /// Whether the scan keeps the columns it decodes, or only the rows its
+    /// `WHERE` matched ([`Self::try_new`]).
+    pub(crate) fn keeps_columns(&self) -> bool {
+        self.context.keeps_columns
+    }
+
+    /// Whether the scan's `WHERE` keeps its matches across statements: it
+    /// checks one, and one that matches the same rows on every run.
+    pub(crate) fn keeps_matches(&self) -> bool {
+        self.context.predicate_key.is_some()
     }
 
     /// Whether the scan checks a `WHERE` itself ([`Self::with_predicate`]).
