@@ -426,8 +426,7 @@ jobs:
           # Single-quoted heredoc: the body is literal; only the
           # ssh-line assignments reach the VM as env.
           ssh $SSH_OPTS "${ADMIN}@${VM_IP}" \
-            "GH_TOKEN='${{ github.token }}' \
-             REPO='${{ github.repository }}' \
+            "REPO='${{ github.repository }}' \
              REF='${{ inputs.ref }}' \
              SCCACHE_VERSION='${{ env.SCCACHE_VERSION }}' \
              bash -s" <<'REMOTE'
@@ -478,8 +477,8 @@ jobs:
           fi
 
           rm -rf "$HOME/infino-src"
-          git clone --filter=blob:none \
-            "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$HOME/infino-src"
+          # No token: the code under test could read it from the clone.
+          git clone --filter=blob:none "https://github.com/${REPO}.git" "$HOME/infino-src"
           cd "$HOME/infino-src"
           # The VM is the isolated place where the code under test
           # actually runs, so it may hold fork code. It clones the BASE
