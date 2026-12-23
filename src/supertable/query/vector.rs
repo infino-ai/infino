@@ -2251,18 +2251,24 @@ async fn open_readers_from_options(
 ) -> Result<Vec<Arc<SuperfileReader>>, QueryError> {
     let mut readers = Vec::with_capacity(entries.len());
     for entry in entries.iter() {
-        readers.push(
-            dispatch::open_reader(
-                &options.store,
-                options.disk_cache.as_ref(),
-                options.storage.as_ref(),
-                entry,
-                ReadIntent::Stream,
-            )
-            .await?,
-        );
+        readers.push(open_reader_from_options(options, entry).await?);
     }
     Ok(readers)
+}
+
+/// Open one entry's [`SuperfileReader`] through a table's store + caches.
+async fn open_reader_from_options(
+    options: &SupertableOptions,
+    entry: &SuperfileEntry,
+) -> Result<Arc<SuperfileReader>, QueryError> {
+    dispatch::open_reader(
+        &options.store,
+        options.disk_cache.as_ref(),
+        options.storage.as_ref(),
+        entry,
+        ReadIntent::Stream,
+    )
+    .await
 }
 
 /// Widen a grid cell cutoff so the probed cells' indexed row counts cover at
@@ -5318,10 +5324,6 @@ impl SupertableReader {
         // Phase 1: build the global candidate pool. Scores are comparable
         // across cells/superfiles (one metric + one query), so a single
         // top-`fc` cut over the pool is a valid global selection.
-        // Open every eligible superfile reader (phase 2 needs them regardless
-        // of how the top-`fanout` clusters are selected).
-        let readers = self.open_superfile_readers(superfiles).await?;
-
         // Cluster selection: the centroid-router HNSW walks a graph over the
         // resident fp32 fine centroids to pick the top-`fanout` clusters; phase
         // 2 then reads only those clusters. The graph is cached stamped with
@@ -5334,20 +5336,26 @@ impl SupertableReader {
         // advances it and renumbers the clusters) forces a rebuild, and a stale
         // build that stored late loses the next comparison.
         let by_sf: HashMap<usize, Vec<u32>> = {
-            let stamped = self
-                .resident_centroid_router(
-                    column,
-                    manifest.manifest_id,
-                    query.len(),
-                    metric,
-                    superfiles,
-                    &readers,
-                    section.as_ref(),
-                    // Query-side selection: the parallel build is fine (the
-                    // router only ranks clusters, never places rows).
-                    false,
-                )
-                .await?;
+            let stamped = match self.cached_centroid_router(column, manifest.manifest_id) {
+                Some(stamped) => stamped,
+                // Loading or building the router reads every superfile's cluster layout.
+                None => {
+                    let readers = self.open_superfile_readers(superfiles).await?;
+                    self.resident_centroid_router(
+                        column,
+                        manifest.manifest_id,
+                        query.len(),
+                        metric,
+                        superfiles,
+                        &readers,
+                        section.as_ref(),
+                        // Query-side selection: the parallel build is fine (the
+                        // router only ranks clusters, never places rows).
+                        false,
+                    )
+                    .await?
+                }
+            };
             let router = &stamped.graph;
             let mut q = query.to_vec();
             gfc_prepare_for_metric(router.metric, &mut q);
@@ -5362,29 +5370,9 @@ impl SupertableReader {
             }
             .max(fc);
             let hits = router.graph.search(&router.scorer, &q, fc, ef);
-            // A selected fine cluster whose owning cell has been SUPERSEDED by an
-            // in-place split points at dead on-disk blocks the whole-cell scan
-            // paths filter out (see `postings_by_cell_from_summaries`); the graph
-            // walk has no such filter, so apply it here — otherwise the scan
-            // fetches and scores a superseded parent's clusters. The split's
-            // successor cells (live) are selected on their own nodes.
-            let empty_superseded = BTreeMap::new();
-            let superseded = manifest.get_superseded_cells().unwrap_or(&empty_superseded);
             let mut m: HashMap<usize, Vec<u32>> = HashMap::new();
             for (node, _) in hits {
                 if let Some(&(si, flat)) = router.node_map.get(node as usize) {
-                    let dead = readers
-                        .get(si)
-                        .and_then(|r| r.vec())
-                        .and_then(|vr| vr.global_cell_of_flat(flat))
-                        .is_some_and(|cell| {
-                            superseded
-                                .get(&superfiles[si].superfile_id)
-                                .is_some_and(|s| s.contains(&cell))
-                        });
-                    if dead {
-                        continue;
-                    }
                     m.entry(si).or_default().push(flat);
                 }
             }
@@ -5411,6 +5399,7 @@ impl SupertableReader {
         // (the same cap every other fan-out here uses). `coalesce` expands each
         // touched cell's selection to its [min..max] contiguous span.
         let coalesce = config::global().vector.global_fine_coalesce;
+        let superseded = manifest.get_superseded_cells();
         let scan_width = manifest.options.reader_pool.current_num_threads().max(1);
         // Share the connection memory budget and reader pool across the
         // concurrent scans, matching the stamped fan-out: cold fetches then
@@ -5423,18 +5412,35 @@ impl SupertableReader {
         // borrows) rather than a lifetime-generic `.map()` closure, then run
         // them concurrently bounded to the pool width.
         let mut scan_futs = Vec::new();
-        for (si, flats) in by_sf {
-            let Some(vr) = readers[si].as_ref().vec() else {
-                continue;
-            };
-            let Some(file_column) = readers[si].as_ref().vector_label(column_field_id, column)
-            else {
-                continue;
-            };
-            let file_column = file_column.to_owned();
+        for (si, mut flats) in by_sf {
+            let entry = &superfiles[si];
+            let options = &manifest.options;
+            let superseded = superseded.and_then(|cells| cells.get(&entry.superfile_id));
             let pool = Arc::clone(&scan_pool);
             let budget = Arc::clone(&scan_budget);
             scan_futs.push(async move {
+                // Only the superfiles holding a selected cluster are opened.
+                let reader = open_reader_from_options(options, entry).await?;
+                let Some(vr) = reader.vec() else {
+                    return Ok(None);
+                };
+                let Some(file_column) = reader.vector_label(column_field_id, column) else {
+                    return Ok(None);
+                };
+                // A selected fine cluster whose owning cell has been SUPERSEDED by
+                // an in-place split points at dead on-disk blocks the whole-cell
+                // scan paths filter out (see `postings_by_cell_from_summaries`);
+                // the graph walk has no such filter, so apply it here. The split's
+                // successor cells (live) are selected on their own nodes.
+                if let Some(superseded) = superseded {
+                    flats.retain(|&flat| {
+                        vr.global_cell_of_flat(flat)
+                            .is_none_or(|cell| !superseded.contains(&cell))
+                    });
+                    if flats.is_empty() {
+                        return Ok(None);
+                    }
+                }
                 // Coalesce widens each cell's selected clusters to their
                 // contiguous `[min..max]` id span so the gap clusters between
                 // them ride one larger read. That span is an I/O plan only:
@@ -5447,7 +5453,7 @@ impl SupertableReader {
                 };
                 let scan = vr
                     .search_clusters_scan_async(
-                        &file_column,
+                        file_column,
                         query,
                         k,
                         &fetch,
@@ -5461,19 +5467,20 @@ impl SupertableReader {
                         Some(budget),
                     )
                     .await?;
-                Ok::<_, QueryError>((si, scan))
+                Ok::<_, QueryError>(Some((si, Arc::clone(&reader), scan)))
             });
         }
-        let scans: Vec<(usize, ScanOutcome)> = stream::iter(scan_futs)
-            .buffer_unordered(scan_width)
-            .try_collect()
-            .await?;
+        let scans: Vec<Option<(usize, Arc<SuperfileReader>, ScanOutcome)>> =
+            stream::iter(scan_futs)
+                .buffer_unordered(scan_width)
+                .try_collect()
+                .await?;
         // Tag + stable-id attach + pool the survivors (cheap, post-I/O).
         let mut per_superfile: Vec<Vec<SuperfileHit>> = Vec::new();
         let mut pooled: Vec<(usize, ScanCandidate)> = Vec::new();
-        for (si, scan) in scans {
+        let mut readers: HashMap<usize, Arc<SuperfileReader>> = HashMap::new();
+        for (si, reader, scan) in scans.into_iter().flatten() {
             let entry = &superfiles[si];
-            let reader = readers[si].as_ref();
             // The scan wave above already ran; fold each superfile's work
             // in here, on the calling thread, now that the concurrent block
             // has been collected. Note this whole path sits behind
@@ -5483,13 +5490,14 @@ impl SupertableReader {
             // Cold cells rerank in-scan; take their exact hits directly.
             if !scan.hits.is_empty() {
                 let mut tagged = dispatch::tag_hits(entry, scan.hits);
-                dispatch::attach_stable_ids(reader, entry, &mut tagged, false, &self.op_stats)
+                dispatch::attach_stable_ids(&reader, entry, &mut tagged, false, &self.op_stats)
                     .await?;
                 per_superfile.push(tagged);
             }
             for c in scan.candidates {
                 pooled.push((si, c));
             }
+            readers.insert(si, reader);
         }
         // Phase C: single global exact rerank of the pooled warm survivors —
         // one cross-cell shortlist cut, reranked where the winners live.
@@ -5532,7 +5540,7 @@ impl SupertableReader {
             }
             for (si, selected) in by_seg {
                 let entry = &superfiles[si];
-                let reader = readers[si].as_ref();
+                let reader = readers[&si].as_ref();
                 let file_column = reader.vector_column(column_field_id, column)?;
                 let (hits, rerank_ns) = reader
                     .vector_rerank_selected(
@@ -5567,6 +5575,19 @@ impl SupertableReader {
         open_readers_from_options(&self.manifest().options, entries).await
     }
 
+    /// The cached centroid router, if it was built for `(generation, column)`.
+    fn cached_centroid_router(
+        &self,
+        column: &str,
+        generation: u64,
+    ) -> Option<Arc<StampedCentroidRouter>> {
+        self.manifest()
+            .options
+            .centroid_router_cache
+            .load_full()
+            .filter(|entry| entry.generation == generation && entry.column == column)
+    }
+
     /// Load — or single-flight build — the centroid-router graph for
     /// `(generation, column)`. The one place that resolves the router: both the
     /// lazy query path ([`Self::global_fine_fanout`]) and the eager warm
@@ -5592,18 +5613,11 @@ impl SupertableReader {
     ) -> Result<Arc<StampedCentroidRouter>, QueryError> {
         let manifest = self.manifest();
         let options = &manifest.options;
-        let is_fresh = |entry: &StampedCentroidRouter| {
-            entry.generation == generation && entry.column == column
-        };
-        if let Some(entry) = options.centroid_router_cache.load_full()
-            && is_fresh(&entry)
-        {
+        if let Some(entry) = self.cached_centroid_router(column, generation) {
             return Ok(entry);
         }
         let _build = options.centroid_router_build_lock.lock().await;
-        if let Some(entry) = options.centroid_router_cache.load_full()
-            && is_fresh(&entry)
-        {
+        if let Some(entry) = self.cached_centroid_router(column, generation) {
             return Ok(entry);
         }
         let graph = match self
@@ -13322,6 +13336,92 @@ mod tests {
                 !entry.graph.node_map.is_empty(),
                 "the in-memory fallback must build a non-empty router"
             );
+        });
+    }
+
+    /// Once the router is cached, a query opens only the superfiles that hold a
+    /// selected fine cluster.
+    #[test]
+    fn global_fine_fanout_opens_only_selected_superfiles() {
+        const DIM: usize = 16;
+        const DRAINS: u64 = 4;
+        const ROWS_PER_DRAIN: usize = 32;
+        const K: usize = 2;
+        const ONE_CLUSTER: usize = 1;
+        let schema = schema_with_vector(DIM);
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        let st = Supertable::create(options_one_superfile_per_commit(DIM).with_storage(storage))
+            .expect("create");
+        for drain in 0..DRAINS {
+            let mut w = st.writer().expect("writer");
+            w.append(&build_vector_batch(
+                drain * ROWS_PER_DRAIN as u64,
+                ROWS_PER_DRAIN,
+                DIM,
+                schema.clone(),
+            ))
+            .expect("append");
+            w.commit().expect("commit");
+            st.drain_vectors_to_cells_sync().expect("drain");
+        }
+
+        block_on_mt(async {
+            let outer = st.reader().expect("reader");
+            let hidden = outer.vector_index_table().expect("hidden index").clone();
+            let hr = hidden.reader().expect("hidden reader");
+            let entries = hr
+                .manifest()
+                .get_all_superfiles_loaded()
+                .await
+                .expect("entries");
+            assert!(entries.len() > 1, "each drain writes its own superfile");
+            let mut query = vec![0.0f32; DIM];
+            query[0] = 1.0;
+            let options = VectorSearchOptions::default();
+            let search = || {
+                hr.global_fine_fanout(
+                    &entries,
+                    "emb",
+                    Metric::Cosine,
+                    &query,
+                    K,
+                    &options,
+                    ONE_CLUSTER,
+                )
+            };
+            let first = search().await.expect("first search");
+            assert!(!first.is_empty(), "the selected cluster holds rows");
+            let selected = first[0].superfile;
+
+            // The table's store keeps every reader a query opens.
+            let store = &hr.manifest().options.store;
+            let opened = || -> Vec<SuperfileUri> {
+                entries
+                    .iter()
+                    .map(|entry| entry.uri)
+                    .filter(|uri| store.lazy(uri).is_some() || store.reader(uri).is_ok())
+                    .collect()
+            };
+            assert_eq!(
+                opened().len(),
+                entries.len(),
+                "building the router opens every file"
+            );
+            for entry in entries.iter() {
+                store.remove(&entry.uri);
+            }
+            assert!(opened().is_empty(), "the store dropped its readers");
+
+            let second = search().await.expect("second search");
+            assert_eq!(opened(), vec![selected]);
+            let ids = |hits: &[SuperfileHit]| -> Vec<(SuperfileUri, u32)> {
+                hits.iter()
+                    .map(|hit| (hit.superfile, hit.local_doc_id))
+                    .collect()
+            };
+            assert_eq!(ids(&second), ids(&first));
         });
     }
 
