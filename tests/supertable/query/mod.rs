@@ -21,6 +21,7 @@ mod query_errors;
 mod query_surface;
 mod ranking_under_mutation;
 mod score_tolerance;
+mod signed_zeros;
 pub mod skip_pruning;
 mod statement_columns;
 mod stats_fold;

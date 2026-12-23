@@ -125,7 +125,7 @@ use crate::{
             group_counts::GROUP_COUNTS_COUNT,
             provider::{CountedRange, SupertableProvider, flag_shape},
             range_counts::RangeBucket,
-            skip::{ColumnTypeGuard, file_lacks_column},
+            skip::{ColumnTypeGuard, compare_as_sql, file_lacks_column},
             sql::term_counts_batch,
             time_buckets::{Spanned, TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
             typed_path_agg::read_typed_stats,
@@ -2774,14 +2774,14 @@ fn count_range_from_value_counts<'a>(
 fn value_matches_range(value: &ScalarValue, range: &RangeFilter) -> Option<bool> {
     if let Some(lo) = &range.lo {
         let bound = lo.value.cast_to(&value.data_type()).ok()?;
-        let ordering = value.partial_cmp(&bound)?;
+        let ordering = compare_as_sql(value, &bound)?;
         if ordering == Ordering::Less || (ordering == Ordering::Equal && !lo.inclusive) {
             return Some(false);
         }
     }
     if let Some(hi) = &range.hi {
         let bound = hi.value.cast_to(&value.data_type()).ok()?;
-        let ordering = value.partial_cmp(&bound)?;
+        let ordering = compare_as_sql(value, &bound)?;
         if ordering == Ordering::Greater || (ordering == Ordering::Equal && !hi.inclusive) {
             return Some(false);
         }
@@ -3273,7 +3273,7 @@ fn classify(
 
     // Disjoint: the whole segment sits outside the range.
     if let Some(lo) = &range.lo {
-        let cmp = seg_max.partial_cmp(&lo.value);
+        let cmp = compare_as_sql(&seg_max, &lo.value);
         match (cmp, lo.inclusive) {
             (Some(Ordering::Less), _) => return Class::Disjoint,
             (Some(Ordering::Equal), false) => return Class::Disjoint,
@@ -3282,7 +3282,7 @@ fn classify(
         }
     }
     if let Some(hi) = &range.hi {
-        let cmp = seg_min.partial_cmp(&hi.value);
+        let cmp = compare_as_sql(&seg_min, &hi.value);
         match (cmp, hi.inclusive) {
             (Some(Ordering::Greater), _) => return Class::Disjoint,
             (Some(Ordering::Equal), false) => return Class::Disjoint,
@@ -3294,7 +3294,7 @@ fn classify(
     // Covered: the whole segment sits inside the range.
     let lo_ok = match &range.lo {
         None => true,
-        Some(lo) => match (seg_min.partial_cmp(&lo.value), lo.inclusive) {
+        Some(lo) => match (compare_as_sql(&seg_min, &lo.value), lo.inclusive) {
             (Some(Ordering::Greater), _) => true,
             (Some(Ordering::Equal), true) => true,
             (None, _) => return Class::Boundary,
@@ -3303,7 +3303,7 @@ fn classify(
     };
     let hi_ok = match &range.hi {
         None => true,
-        Some(hi) => match (seg_max.partial_cmp(&hi.value), hi.inclusive) {
+        Some(hi) => match (compare_as_sql(&seg_max, &hi.value), hi.inclusive) {
             (Some(Ordering::Less), _) => true,
             (Some(Ordering::Equal), true) => true,
             (None, _) => return Class::Boundary,
