@@ -94,6 +94,8 @@ use datafusion::{
 use futures::future::try_join_all;
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::supertable::query::provider::walk_probe;
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
@@ -111,7 +113,7 @@ use crate::{
                 non_null_count, prepare_aggregate_inputs, term_count_inputs,
                 term_counts_worth_reading, value_counts_from_statistics,
             },
-            dispatch::{self, tag_hits, tombstone_deny_set},
+            dispatch::{tag_hits, tombstone_deny_set},
             exec::{
                 common::{collect_plan_metered, run_within_process_limit},
                 fields_exec::register_bm25_fields,
@@ -126,7 +128,7 @@ use crate::{
             range_counts::RangeBucket,
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
-            sorted::MAX_WALKED_ROWS,
+            sorted::{MAX_WALKED_ROWS, WINDOW_GROWTH, WINDOW_MARGIN},
             text_match::{BindTextMatch, holds_text_match, register_text_match},
             typed_path_agg::TypedPathStatsAggregate,
             word_distance::WordDistanceRewrite,
@@ -1200,7 +1202,7 @@ impl SupertableReader {
     /// statement, kept files holding more than [`MAX_WALKED_ROWS`] rows
     /// together under a filter (declined before any row is read), or, with
     /// no filter, more than that many before the page is full.
-    pub(crate) fn rows_where_hits(
+    pub(crate) async fn rows_where_hits(
         &self,
         predicate: &Expr,
         k: usize,
@@ -1215,78 +1217,104 @@ impl SupertableReader {
         );
         if k == 0
             || matches!(
-                predicate,
-                Expr::Literal(ScalarValue::Boolean(Some(false)), _)
+                &predicate,
+                Expr::Literal(value, _)
+                    if value.is_null() || *value == ScalarValue::Boolean(Some(false))
             )
         {
             return Ok(Some(Vec::new()));
         }
         let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
-        self.block_on(async {
-            let survivors = self.files_kept(&filters).await?;
-            // The leading files whose rows fit the walk; a page those leave
-            // short is the statement's.
-            let mut walked = 0usize;
-            let mut units = Vec::with_capacity(survivors.len());
-            for entry in &survivors {
-                walked = walked.saturating_add(usize::try_from(entry.n_docs).unwrap_or(usize::MAX));
-                if walked > MAX_WALKED_ROWS {
-                    break;
-                }
-                units.push((Arc::clone(entry), ()));
+        // Counted aside until the walk answers: a statement that reads the
+        // page instead counts its own pruning.
+        let pruned = Arc::new(OpStatsCollector::default());
+        let survivors =
+            op_stats::attached_to_future(Some(Arc::clone(&pruned)), self.files_kept(&filters))
+                .await?;
+        // The leading files whose rows fit the walk; a page those leave
+        // short is the statement's.
+        let mut walked = 0usize;
+        let mut units = Vec::with_capacity(survivors.len());
+        for entry in &survivors {
+            walked = walked.saturating_add(usize::try_from(entry.n_docs).unwrap_or(usize::MAX));
+            if walked > MAX_WALKED_ROWS {
+                break;
             }
-            let every_file = units.len() == survivors.len();
-            // A filter can leave the leading files' page short, and the
-            // statement then reads it after the walk has read the filter's
-            // columns for nothing. Only a page the walk is sure to answer is
-            // walked: every kept file within the walk, or no filter, whose
-            // page the live rows alone fill.
-            if !every_file && !every_row {
+            units.push(Arc::clone(entry));
+        }
+        let every_file = units.len() == survivors.len();
+        // A filter can leave the leading files' page short, and the
+        // statement then reads it after the walk has read the filter's
+        // columns for nothing. Only a page the walk is sure to answer is
+        // walked: every kept file within the walk, or no filter, whose
+        // page the live rows alone fill.
+        if !every_file && !every_row {
+            return Ok(None);
+        }
+        // Read in waves, so a page the leading files fill reads no others.
+        let mut page: Vec<SuperfileHit> = Vec::new();
+        let mut wave = leading_files(&units, (k as f64 * WINDOW_MARGIN) as u64);
+        while !units.is_empty() && page.len() < k {
+            let rest = units.split_off(wave.min(units.len()));
+            let read = mem::replace(&mut units, rest);
+            wave = read.len().saturating_mul(WINDOW_GROWTH);
+            let hits = self.live_rows(&read).await?;
+            if every_row || hits.is_empty() {
+                page.extend(hits);
+                continue;
+            }
+            #[cfg(test)]
+            walk_probe::window_read(&self.manifest().superfiles, hits.len());
+            let Some(kept) = self.kept_by(&hits, &predicate).await? else {
                 return Ok(None);
-            }
-            let hits: Vec<SuperfileHit> = dispatch::fanout_with(
-                self,
-                units,
-                true,
-                self.open_intent(),
-                |_reader,
-                 entry: Arc<SuperfileEntry>,
-                 tombstones: Option<Arc<SidecarCache>>,
-                 now: Instant,
-                 ()| async move {
-                    let deleted = match &tombstones {
-                        Some(cache) => tombstone_deny_set(cache, entry.superfile_id, now)?,
-                        None => None,
-                    };
-                    let rows = u32::try_from(entry.n_docs).map_err(QueryError::internal)?;
-                    let live: Vec<(u32, f32)> = (0..rows)
-                        .filter(|row| {
-                            deleted
-                                .as_ref()
-                                .is_none_or(|deleted| !deleted.contains(*row))
-                        })
-                        .map(|row| (row, 0.0))
-                        .collect();
-                    Ok::<_, QueryError>(tag_hits(&entry, live))
-                },
-            )
-            .await?
-            .into_iter()
-            .flatten()
-            .collect();
-            let kept: Vec<SuperfileHit> = match every_row || hits.is_empty() {
-                true => hits,
-                false => match self.kept_by(&hits, &predicate).await? {
-                    Some(kept) => hits
-                        .iter()
-                        .zip(kept)
-                        .filter_map(|(hit, kept)| kept.then_some(*hit))
-                        .collect(),
-                    None => return Ok(None),
-                },
             };
-            Ok((kept.len() >= k || every_file).then(|| kept.into_iter().take(k).collect()))
-        })
+            page.extend(
+                hits.iter()
+                    .zip(kept)
+                    .filter_map(|(hit, kept)| kept.then_some(*hit)),
+            );
+        }
+        if page.len() < k && !every_file {
+            return Ok(None);
+        }
+        page.truncate(k);
+        if let Some(stats) = &self.op_stats {
+            let pruned = pruned.snapshot();
+            stats.add_superfiles_considered(pruned.superfiles_considered);
+            stats.add_presence_pruning_survived(pruned.presence_pruning_survived);
+        }
+        Ok(Some(page))
+    }
+
+    /// Every live row of `files`, in their order, each file's in row order.
+    /// Reads their deleted rows, and opens none of them.
+    async fn live_rows(
+        &self,
+        files: &[Arc<SuperfileEntry>],
+    ) -> Result<Vec<SuperfileHit>, QueryError> {
+        let now = Instant::now();
+        if let Some(cache) = &self.tombstone_cache {
+            let ids: Vec<Uuid> = files.iter().map(|entry| entry.superfile_id).collect();
+            cache.prefetch(&ids, now).await;
+        }
+        let mut live = Vec::new();
+        for entry in files {
+            let deleted = match &self.tombstone_cache {
+                Some(cache) => tombstone_deny_set(cache, entry.superfile_id, now)?,
+                None => None,
+            };
+            let rows = u32::try_from(entry.n_docs).map_err(QueryError::internal)?;
+            let kept = (0..rows)
+                .filter(|row| {
+                    deleted
+                        .as_ref()
+                        .is_none_or(|deleted| !deleted.contains(*row))
+                })
+                .map(|row| (row, 0.0))
+                .collect();
+            live.extend(tag_hits(entry, kept));
+        }
+        Ok(live)
     }
 
     /// Whether the table's statistics prove that no live row holds
@@ -1936,6 +1964,19 @@ fn extract_id_column(batches: &[RecordBatch]) -> Result<Vec<i128>, QueryError> {
         }
     }
     Ok(out)
+}
+
+/// How many of the first `files` hold `rows` rows between them, deleted ones
+/// included: at least one, at most all.
+fn leading_files(files: &[Arc<SuperfileEntry>], rows: u64) -> usize {
+    let mut held = 0u64;
+    files
+        .iter()
+        .position(|entry| {
+            held = held.saturating_add(entry.n_docs);
+            held >= rows
+        })
+        .map_or(files.len(), |last| last + 1)
 }
 
 #[cfg(test)]

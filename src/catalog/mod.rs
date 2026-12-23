@@ -1770,7 +1770,7 @@ impl Connection {
                 || Some(Arc::clone(&self.inner.usage_meter)),
             );
             if let Some(batches) =
-                sql_page::read_page(&state, table, page, tables.columns.as_deref())
+                sql_page::read_page(&state, table, page, tables.columns.as_deref(), cancel)
             {
                 // A cancel that fired during the walk answers as it would
                 // have during the statement.
@@ -17086,6 +17086,29 @@ mod tests {
         cancel_and_expect_cancelled(&cancel, &running);
         assert_no_foreground_read_follows(&conn);
         assert_cache_ledger_settles(&conn, &stores);
+    }
+
+    /// A page read without planning its statement returns at once when it is
+    /// cancelled during a read, and the same page then answers.
+    #[test]
+    fn a_page_cancelled_while_it_reads_returns() {
+        const PAGE: &str = "SELECT title FROM docs WHERE title LIKE '%fox%' LIMIT 5";
+        let dir = many_file_table();
+        let cache = tempfile::tempdir().expect("cache dir");
+        let (conn, stores) = slow_cold_conn(dir.path(), cache.path());
+        stores.hold_reads_of(SIDECAR);
+        let cancel = QueryCancel::new();
+
+        let running = query_in_background(&conn, PAGE, &cancel);
+        wait_until("the page reads a sidecar", || stores.reads_of(SIDECAR) > 0);
+        cancel_and_expect_cancelled(&cancel, &running);
+        assert_no_foreground_read_follows(&conn);
+
+        stores.release_reads();
+        let walked = sql_page::pages_walked();
+        let rows = conn.query_sql(PAGE).expect("page after the cancel");
+        assert_eq!(rows[0].num_rows(), 5);
+        assert_eq!(sql_page::pages_walked(), walked + 1, "not planned");
     }
 
     /// Cancelling the query that started reading the files does not disturb

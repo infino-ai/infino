@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Infino Authors
+
 //! An unordered page of one table's rows, read without planning its
 //! statement.
 //!
@@ -20,7 +23,7 @@ use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::{
     common::{DFSchema, tree_node::TreeNode},
     execution::session_state::SessionState,
-    logical_expr::{Expr, ExprSchemable, lit},
+    logical_expr::{Expr, ExprSchemable, Volatility, lit},
     sql::{
         parser::Statement as DFStatement,
         planner::IdentNormalizer,
@@ -34,8 +37,14 @@ use datafusion::{
 use tracing::debug;
 
 use crate::{
+    InfinoError, QueryCancel,
+    error::datafusion_error,
     memory::{process_limit, process_over_limit},
-    supertable::{Supertable as SupertableHandle, query::sql::NamedColumns},
+    runtime_metrics::op_stats,
+    supertable::{
+        Supertable as SupertableHandle,
+        query::{exec::common::run_within_process_limit, sql::NamedColumns},
+    },
 };
 
 #[cfg(test)]
@@ -234,14 +243,16 @@ fn plain_wildcard(options: &WildcardAdditionalOptions) -> WildcardAdditionalOpti
 ///   statement's output does not turn back into its declared type;
 /// - the predicate does not plan against the table's columns, is not a
 ///   boolean, or holds an aggregate, window function, subquery, placeholder
-///   or volatile function;
-/// - the walk declines ([`SupertableHandle::rows_where`]), or fails: the
-///   statement then reports the failure as it reports its own.
+///   or a function whose value is not fixed by its arguments (`now()`);
+/// - the walk declines ([`SupertableHandle::rows_where`]), fails, passes the
+///   memory limit or is cancelled: the statement then reports that as it
+///   reports its own.
 pub(crate) fn read_page(
     state: &SessionState,
     table: &SupertableHandle,
     page: &UnorderedPage,
     named: Option<&NamedColumns>,
+    cancel: &QueryCancel,
 ) -> Option<Vec<RecordBatch>> {
     #[cfg(test)]
     if STATEMENT_ONLY.get() {
@@ -252,9 +263,9 @@ pub(crate) fn read_page(
     }
     let reader = table.pinned_reader();
     let scan = Arc::clone(reader.snapshot_sql_schemas().scan());
-    let columns: Vec<&str> = match &page.columns {
-        Some(columns) => columns.iter().map(String::as_str).collect(),
-        None => scan.fields().iter().map(|f| f.name().as_str()).collect(),
+    let columns: Vec<String> = match &page.columns {
+        Some(columns) => columns.clone(),
+        None => scan.fields().iter().map(|f| f.name().clone()).collect(),
     };
     let fields = columns
         .iter()
@@ -269,7 +280,17 @@ pub(crate) fn read_page(
         Some(predicate) => page_predicate(state, &scan, named, predicate)?,
         None => lit(true),
     };
-    let batches = match table.rows_where(&reader, &predicate, page.limit, &columns) {
+    // Under the cancel and the memory watch a planned statement runs under.
+    let (walked, limit) = (table.clone(), page.limit);
+    let walk = run_within_process_limit(op_stats::current(), async move {
+        let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+        walked
+            .rows_where(&reader, &predicate, limit, &columns)
+            .await
+            .map_err(InfinoError::from)
+    });
+    let walk = async { walk.await.map_err(|e| datafusion_error(&e))? };
+    let batches = match table.block_on_query(cancel.unless_cancelled(walk)) {
         Ok(batches) => batches?,
         Err(error) => {
             debug!(%error, "the page walk failed; the statement reads the page");
@@ -339,10 +360,14 @@ fn page_predicate(
                     | Expr::Placeholder(_)
                     | Expr::GroupingSet(_)
                     | Expr::Unnest(_)
+            ) || matches!(
+                e,
+                Expr::ScalarFunction(call)
+                    if call.func.signature().volatility != Volatility::Immutable
             ))
         })
         .unwrap_or(true);
-    (boolean && !statement_only && !predicate.is_volatile()).then_some(predicate)
+    (boolean && !statement_only).then_some(predicate)
 }
 
 /// `batches` cast to `output`, the planned statement's types, and held as
@@ -403,9 +428,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        InfinoError,
         catalog::{Connection, IndexSpec, Supertable, connect},
-        supertable::schema::change::{FieldPatch, SchemaPatch},
+        runtime_metrics::op_stats::with_op_stats,
+        supertable::{
+            query::provider::walk_probe,
+            schema::change::{FieldPatch, SchemaPatch},
+        },
     };
 
     /// Rows in each of the walked table's appends, one superfile each.
@@ -591,6 +619,7 @@ mod tests {
             "SELECT N FROM T WHERE N < 3 LIMIT 3",
             "SELECT n FROM t WHERE n > 1000000 LIMIT 5",
             "SELECT n FROM t LIMIT 0",
+            "SELECT n FROM t WHERE NULL LIMIT 5",
         ] {
             assert!(walked_as_planned(&conn, sql), "{sql}: walked");
         }
@@ -607,7 +636,6 @@ mod tests {
             "SELECT nope FROM t LIMIT 1",
             "SELECT n FROM t WHERE nope = 1 LIMIT 1",
             "SELECT n FROM t WHERE n LIMIT 1",
-            "SELECT n FROM t WHERE NULL LIMIT 5",
             "SELECT n FROM nope LIMIT 1",
         ] {
             assert!(!walked_as_planned(&conn, sql), "{sql}: not walked");
@@ -638,6 +666,7 @@ mod tests {
             "SELECT n FROM t UNION ALL SELECT n FROM u ORDER BY n LIMIT 5",
             "SELECT n FROM t WHERE text_match(body, 'word3') LIMIT 2000",
             "SELECT n FROM big WHERE n > 4900 LIMIT 200",
+            "SELECT n FROM t WHERE now() > TIMESTAMP '2020-01-01' AND n < 5 LIMIT 5",
         ] {
             // A statement with no order may return its rows in any order.
             assert!(
@@ -652,6 +681,55 @@ mod tests {
         conn.query_sql("SELECT n FROM t WHERE random() < 2.0 LIMIT 6")
             .expect("volatile");
         assert_eq!(pages_walked(), before, "a volatile filter is planned");
+    }
+
+    /// A page the first file fills checks no other file's rows, one it leaves
+    /// short goes on to the rest, and one larger than the table checks every
+    /// file at once.
+    #[test]
+    fn a_page_reads_only_the_files_it_needs() {
+        let (conn, _dir) = catalog();
+        let table = conn.open_table_handle("t").expect("open t");
+        let superfile = table.pinned_reader().manifest().superfiles[0].superfile_id;
+        walk_probe::watch(superfile);
+        let mut read = Vec::new();
+        for page in [
+            "s IS NOT NULL LIMIT 1",
+            "s = 'v2' LIMIT 40",
+            "s IS NOT NULL LIMIT 2000",
+        ] {
+            let sql = format!("SELECT n FROM t WHERE {page}");
+            assert!(walked_as_planned(&conn, &sql), "{sql}: walked");
+            read.push(walk_probe::windows(superfile));
+        }
+        let live = |rows: i64| (0..rows).filter(|n| n % DELETED_EVERY != 0).count();
+        let first = live(ROWS_PER_APPEND);
+        // The last append came after the delete, so all its rows are live.
+        let every = live(APPENDS * ROWS_PER_APPEND) + ROWS_PER_APPEND as usize;
+        assert_eq!(
+            read,
+            [(1, first), (3, first + every), (4, first + 2 * every)]
+        );
+    }
+
+    /// A page the walk declines counts its files once, as the statement alone
+    /// does.
+    #[test]
+    fn a_declined_page_counts_its_files_once() {
+        let (conn, _dir) = catalog();
+        let sql = |limit| format!("SELECT n FROM big WHERE n > 4900 LIMIT {limit}");
+        let (_, declined) = with_op_stats(|| conn.query_sql(&sql(200)).expect("page"));
+        let (_, planned) =
+            with_op_stats(|| statement_only(|| conn.query_sql(&sql(201)).expect("page")));
+        assert!(planned.superfiles_considered > 0);
+        assert_eq!(
+            declined.superfiles_considered,
+            planned.superfiles_considered
+        );
+        assert_eq!(
+            declined.presence_pruning_survived,
+            planned.presence_pruning_survived
+        );
     }
 
     /// A superfile of more rows than a walk reads is the statement's, even

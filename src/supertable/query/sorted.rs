@@ -120,7 +120,7 @@ pub(crate) const MAX_WALKED_ROWS: usize = 4096;
 pub(crate) const WINDOW_MARGIN: f64 = 2.0;
 
 /// How much larger a window is than the last when the last kept no row.
-const WINDOW_GROWTH: usize = 4;
+pub(crate) const WINDOW_GROWTH: usize = 4;
 
 /// A walk's window holds at most 1M index entries (about 80 MB) across its files when the
 /// connection has no memory limit; with one, the window is reserved against that limit instead.
@@ -752,7 +752,7 @@ impl SupertableReader {
     /// `None`:
     ///  - when the indexes cannot answer, or the rest cannot run outside a statement.
     ///  - when [`MAX_WALKED_ROWS`] rows do not find `k`.
-    ///  - when nothing bounds the column and its rows with a value run out (nulls sort after,
+    ///  - when a kept row may hold no value and the rows with one run out (nulls sort after,
     ///    unread).
     async fn sorted_hits_where_async(
         &self,
@@ -1012,7 +1012,7 @@ impl Supertable {
     /// `projection`'s columns. `reader` is pinned by the caller, which has
     /// already applied the table's freshness check. `None` when the walk
     /// cannot answer, and the statement reads the page.
-    pub(crate) fn rows_where(
+    pub(crate) async fn rows_where(
         &self,
         reader: &SupertableReader,
         predicate: &Expr,
@@ -1020,10 +1020,13 @@ impl Supertable {
         projection: &[&str],
     ) -> Result<Option<Vec<RecordBatch>>, QueryError> {
         debug!(k, "rows_where");
-        let Some(hits) = reader.rows_where_hits(predicate, k)? else {
+        let Some(hits) = reader.rows_where_hits(predicate, k).await? else {
             return Ok(None);
         };
-        self.hit_rows(reader, &hits, Some(projection)).map(Some)
+        let rows = resolve_hits_named(reader, &hits, Some(projection))
+            .instrument(detail_span!("search.resolve", hits = hits.len()))
+            .await?;
+        Ok(Some(vec![rows]))
     }
 }
 
@@ -1450,17 +1453,11 @@ mod tests {
     /// A page larger than the rows any one `tag` keeps there.
     const PAST_THE_MATCHES: usize = 100;
 
-    #[test]
-    fn a_page_past_the_matches_of_a_column_no_row_lacks_is_walked() {
-        // A filter on another column than the sort, keeping a few rows of a small table whose
-        // sort column every row holds a value in, asked for more rows than it keeps.
-        //  - The walk reads every value, so its short page is the whole answer, as a bounded
-        //    filter's is: the walk answers.
-        //  - Rows without a value first is the same page.
-        // This test pins that a walk ending on a column with no missing value answers.
-        let dir = TempDir::new().expect("tempdir");
+    /// A table of one small file: `seq` counts up, `missing` in the row of that `seq`, and `tag`
+    /// cycles.
+    fn small_table(dir: &TempDir, missing: Option<i64>) -> Supertable {
         let schema = Arc::new(Schema::new(vec![
-            Field::new("seq", DataType::Int64, false),
+            Field::new("seq", DataType::Int64, true),
             Field::new("tag", DataType::Utf8, false),
         ]));
         let storage: Arc<dyn StorageProvider> =
@@ -1478,7 +1475,10 @@ mod tests {
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Int64Array::from(seqs)),
+                Arc::new(Int64Array::from_iter(
+                    seqs.iter()
+                        .map(|seq| (Some(*seq) != missing).then_some(*seq)),
+                )),
                 Arc::new(arrow_array::StringArray::from(tags)),
             ],
         )
@@ -1486,6 +1486,50 @@ mod tests {
         let mut writer = st.writer().expect("writer");
         writer.append(&batch).expect("append");
         writer.commit().expect("commit");
+        st
+    }
+
+    #[test]
+    fn a_page_holds_the_matching_row_that_lacks_the_sort_column() {
+        // One of the rows `tag = 't3'` keeps has no `seq`, so a walk over the values misses it:
+        // the walk declines, and the page is the statement's with that row in it.
+        let dir = TempDir::new().expect("tempdir");
+        let st = small_table(&dir, Some(3));
+        let reader = st.reader().expect("reader");
+        let filter = [col("tag").eq(lit("t3"))];
+        for (nulls_first, nulls) in [(false, "LAST"), (true, "FIRST")] {
+            let walked = reader.sorted_hits_for_scan(
+                "seq",
+                &filter,
+                true,
+                nulls_first,
+                PAST_THE_MATCHES,
+                &reader.manifest().superfiles,
+            );
+            assert!(
+                reader.block_on(walked).expect("walk").is_none(),
+                "nulls {nulls}"
+            );
+            let page = reader
+                .query_sql(&format!(
+                    "SELECT seq FROM supertable WHERE tag = 't3' ORDER BY seq DESC NULLS {nulls} LIMIT {PAST_THE_MATCHES}"
+                ))
+                .expect("sql");
+            let rows: usize = page.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 3, "nulls {nulls}: 3, 14 and 25, the first missing");
+        }
+    }
+
+    #[test]
+    fn a_page_past_the_matches_of_a_column_no_row_lacks_is_walked() {
+        // A filter on another column than the sort, keeping a few rows of a small table whose
+        // sort column every row holds a value in, asked for more rows than it keeps.
+        //  - The walk reads every value, so its short page is the whole answer, as a bounded
+        //    filter's is: the walk answers.
+        //  - Rows without a value first is the same page.
+        // This test pins that a walk ending on a column with no missing value answers.
+        let dir = TempDir::new().expect("tempdir");
+        let st = small_table(&dir, None);
         let reader = st.reader().expect("reader");
         let want = reader
             .query_sql(&format!(
