@@ -163,8 +163,8 @@ use crate::{
         handle::WeakReader,
         manifest::{
             FoldedStats, ManifestSnapshot, ScalarStats, SectionWalkHold, SlimColumnStats,
-            add_sum_arrays, hll::HllSketch, list::ScalarValueCounts, term_index::postings_of,
-            warm_section_groups, warm_section_groups_blocking,
+            add_sum_arrays, hll::HllSketch, list::ScalarValueCounts, signed_sum_value,
+            term_index::postings_of, warm_section_groups, warm_section_groups_blocking,
         },
         query::{
             SuperfileHit,
@@ -5445,7 +5445,9 @@ impl SupertableProvider {
                         Precision::Inexact(nulls as usize)
                     };
                 }
-                if let Some(sum) = folded.sum {
+                // A signed sum is kept wider than the column's `SUM`; it is
+                // reported in that type, or not at all past it.
+                if let Some(sum) = folded.sum.as_ref().and_then(signed_sum_value) {
                     stats.sum_value = wrap(sum);
                 }
                 if let Some(distinct) = folded.distinct {
