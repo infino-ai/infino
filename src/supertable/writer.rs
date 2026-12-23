@@ -15511,10 +15511,11 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
                 SupertableCommitError::WriteContentionExhausted
                 | SupertableCommitError::SweptObject { .. },
             ) if attempt + 1 < max_retries => {
+                // Paused before the reload, not after it; see `backoff_delay`.
+                sleep(backoff_delay(attempt)).await;
                 refresh_inner_state_async(inner, &storage)
                     .await
                     .map_err(BuildError::from)?;
-                sleep(backoff_delay(attempt)).await;
             }
             Err(e) => {
                 inner.note_commit_error(&e);
@@ -15539,6 +15540,12 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
 /// jitter to break up lockstep retries from racing writers.
 /// Jitter source is the low bits of the system's nanosecond
 /// clock — no `rand` dep needed.
+///
+/// A retry waits this out *before* it reloads the manifest, so its next
+/// attempt starts from the table as it is then. Reloaded first, the manifest
+/// is as old as the wait: against a writer that commits more often than the
+/// wait is long, every attempt starts behind the pointer and loses, until
+/// that writer stops.
 pub(super) fn backoff_delay(attempt: u32) -> time::Duration {
     const BASE_MS: u64 = 10;
     const CAP_MS: u64 = 1000;
@@ -15573,12 +15580,13 @@ pub(super) fn backoff_delay(attempt: u32) -> time::Duration {
 ///  2. Derive `new_superfile_list = old.superfile_list.with_appended(new_entries.clone())`.
 ///  3. Try `try_commit_attempt` (write superfiles → write part +
 ///     list → conditional pointer PUT).
-///  4. On `WriteContentionExhausted`: refresh `inner.manifest`
-///     from storage (inheriting unchanged parts via
-///     content-addressed Arc::clone). If it already lists this
+///  4. On `WriteContentionExhausted`: sleep with jittered backoff
+///     that grows with the races this commit has lost, then refresh
+///     `inner.manifest` from storage (inheriting unchanged parts via
+///     content-addressed Arc::clone), so the next attempt starts from
+///     the table as it is after the wait. If it already lists this
 ///     commit's superfiles, the attempt published behind a lost
-///     response: return it. Otherwise sleep with jittered backoff that
-///     grows with the races this commit has lost, and loop.
+///     response: return it. Otherwise loop.
 ///  5. After `opts.max_commit_retries` lost races in a row with nobody
 ///     publishing between them, not counting a list PUT lost to a list the
 ///     retry finds at that id, or `MAX_COMMIT_ATTEMPTS` attempts in all: surface
@@ -17713,6 +17721,8 @@ async fn persist_commit_with_layer_async(
                             segment.layer = None;
                         }
                     }
+                    // Paused before the reload, not after it; see `backoff_delay`.
+                    sleep(backoff_delay(lost)).await;
                     let floor =
                         refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?;
                     next_id_floor = next_id_floor.max(floor);
@@ -17785,7 +17795,6 @@ async fn persist_commit_with_layer_async(
                     if stalled >= max_retries {
                         break;
                     }
-                    sleep(backoff_delay(lost)).await;
                 }
                 Err(e) => {
                     inner.note_commit_error(&e);
@@ -18922,8 +18931,9 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
             Ok(etag) => etag,
             // Pointer moved past our snapshot — reload and retry.
             Err(SupertableCommitError::WriteContentionExhausted) if attempt + 1 < max_retries => {
-                refresh_inner_state_async(inner, &storage).await?;
+                // Paused before the reload, not after it; see `backoff_delay`.
                 sleep(backoff_delay(attempt)).await;
+                refresh_inner_state_async(inner, &storage).await?;
                 continue;
             }
             Err(e) => {
@@ -18952,9 +18962,9 @@ pub(in crate::supertable) async fn stamp_tombstone_seqs(
                 SupertableCommitError::WriteContentionExhausted
                 | SupertableCommitError::SweptObject { .. },
             ) if attempt + 1 < max_retries => {
+                sleep(backoff_delay(attempt)).await;
                 next_id_floor = next_id_floor
                     .max(refresh_and_orphaned_id_floor(inner, &storage, attempted_id).await?);
-                sleep(backoff_delay(attempt)).await;
             }
             Err(e) => return Err(e),
         }
@@ -25468,6 +25478,73 @@ mod tests {
             faults.fired(),
             STUCK_POINTER_RETRIES as usize,
             "one pointer swap per counted attempt"
+        );
+    }
+
+    /// Races the writer loses before [`a_writer_backing_off_gets_in_while_a_peer_keeps_committing`]
+    /// lets it through, so that its waits are longer than the peer's pause.
+    const LOSSES_BEFORE_THE_RACE: usize = 6;
+
+    /// Pause between the peer's commits: shorter than any wait after [`LOSSES_BEFORE_THE_RACE`]
+    /// losses (at least 224 ms), and far longer than one small commit takes.
+    const PEER_PAUSE: Duration = Duration::from_millis(40);
+
+    /// Commits after which the peer stops by itself, so the test ends either way.
+    const PEER_COMMITS_MAX: usize = 150;
+
+    /// A writer that has lost several races waits longer than a steady peer takes to commit
+    /// again. Its next attempt starts from the table as it is after the wait, so it still gets
+    /// in while the peer keeps committing. Were the manifest reloaded before the wait, every
+    /// attempt would start behind the pointer and lose until the peer stopped.
+    #[test]
+    fn a_writer_backing_off_gets_in_while_a_peer_keeps_committing() {
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st =
+            Supertable::create(options_id_title_serial().with_storage(storage)).expect("create");
+        let mut w = st.writer().expect("writer");
+        w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append buffers");
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            LOSSES_BEFORE_THE_RACE,
+        );
+
+        let peer = Supertable::open(options_id_title_serial().with_storage(local)).expect("open");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (started, peer_started) = mpsc::channel();
+        let stopped = Arc::clone(&stop);
+        let committing = thread::spawn(move || {
+            let mut w = peer.writer().expect("writer");
+            let mut commits = 0;
+            while commits < PEER_COMMITS_MAX && !stopped.load(Ordering::SeqCst) {
+                w.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                    .expect("append buffers");
+                w.commit().expect("the peer commits");
+                commits += 1;
+                if commits == 1 {
+                    started.send(()).expect("the test waits for the peer");
+                }
+                thread::sleep(PEER_PAUSE);
+            }
+            commits
+        });
+        peer_started
+            .recv_timeout(PEER_AT_SWAP_BOUND)
+            .expect("the peer starts committing");
+
+        let committed = w.commit();
+        stop.store(true, Ordering::SeqCst);
+        let peer_commits = committing.join().expect("the peer");
+        committed.expect("the writer gets in");
+        assert!(
+            peer_commits < PEER_COMMITS_MAX,
+            "the writer got in only once the peer had stopped, after {peer_commits} commits"
         );
     }
 
