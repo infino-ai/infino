@@ -29,6 +29,7 @@ use tracing::debug;
 
 use crate::{
     config,
+    memory::register_kept,
     supertable::{manifest::SuperfileUri, query::scalar_cache::ByteLru},
 };
 
@@ -60,7 +61,7 @@ const READ_IN_PART_REMEMBERED: usize = 1 << 16;
 /// the row groups a scan read only some rows of without keeping them.
 #[derive(Debug)]
 pub(crate) struct DecodedColumnCache {
-    columns: ByteLru<ColumnKey, ArrayRef>,
+    columns: Arc<ByteLru<ColumnKey, ArrayRef>>,
     /// Each counted as one byte against [`READ_IN_PART_REMEMBERED`].
     read_in_part: ByteLru<RowGroupKey, ()>,
 }
@@ -69,7 +70,7 @@ impl DecodedColumnCache {
     /// A cache keeping up to `max_bytes` of decoded columns.
     pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
-            columns: ByteLru::new(max_bytes),
+            columns: Arc::new(ByteLru::new(max_bytes)),
             read_in_part: ByteLru::new(READ_IN_PART_REMEMBERED),
         }
     }
@@ -116,9 +117,9 @@ static PROCESS_CACHE: OnceLock<Option<Arc<DecodedColumnCache>>> = OnceLock::new(
 /// A cache keeping up to `bytes`, `None` for `0`.
 fn sized(bytes: u64) -> Option<Arc<DecodedColumnCache>> {
     (bytes > 0).then(|| {
-        Arc::new(DecodedColumnCache::new(
-            usize::try_from(bytes).unwrap_or(usize::MAX),
-        ))
+        let cache = DecodedColumnCache::new(usize::try_from(bytes).unwrap_or(usize::MAX));
+        register_kept(&cache.columns);
+        Arc::new(cache)
     })
 }
 

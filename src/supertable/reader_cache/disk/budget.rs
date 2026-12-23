@@ -61,7 +61,33 @@ impl Drop for AheadRoom {
     }
 }
 
+impl EvictionCandidate {
+    fn of(uri: SuperfileUri, entry: &CachedEntry) -> Self {
+        Self {
+            uri,
+            size_bytes: entry.size_bytes.load(Ordering::Acquire),
+            last_access_us: entry.last_access_us.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Whether letting `entry` go loses nothing: no query holds its reader, and its block source has
+/// nothing left to write (see `BlockCachedSource::has_unfinished_writes`).
+fn at_rest(entry: &CachedEntry) -> bool {
+    !entry.held_by_query()
+        && entry
+            .block_source()
+            .is_none_or(|source| !source.has_unfinished_writes())
+}
+
 impl DiskCacheStore {
+    /// Whether `uri`'s local copy is one the metadata budget let go.
+    pub(super) fn is_released(&self, uri: &SuperfileUri) -> bool {
+        self.unindexed
+            .get(uri)
+            .is_some_and(|copy| copy.released_us.is_some())
+    }
+
     /// Whether dropping `uri`'s `entry` would actually release memory: it must be a
     /// lazy entry (no mmap — its cost is anonymous heap that `madvise` cannot
     /// reclaim) and the cache must be its last holder (a reader a query still
@@ -72,14 +98,70 @@ impl DiskCacheStore {
     /// keeps at most one extra entry per download slot.
     pub(super) fn reclaimable_lazy_entry(&self, uri: &SuperfileUri, entry: &CachedEntry) -> bool {
         entry.mmap().is_none()
-            && !entry.held_by_query()
-            && entry
-                .block_source()
-                .is_none_or(|source| !source.has_unfinished_writes())
+            && at_rest(entry)
             && !self
                 .fills
                 .get(uri)
                 .is_some_and(|fill| fill.downloading.load(Ordering::Acquire))
+    }
+
+    /// Whether the metadata budget may let `uri`'s `entry` go: a lazy entry
+    /// [`Self::reclaimable_lazy_entry`] allows, or a copy mapped from local disk that is at rest,
+    /// whose file stays on disk (see [`Self::release_entry`]).
+    pub(super) fn reclaimable_entry(&self, uri: &SuperfileUri, entry: &CachedEntry) -> bool {
+        self.reclaimable_lazy_entry(uri, entry) || (entry.is_mapped() && at_rest(entry))
+    }
+
+    /// Let go of `uri`'s entry if [`Self::reclaimable_entry`] still allows it, returning its
+    /// reader for the caller to free. A lazy entry goes as [`Self::release_lazy_entry`] lets it
+    /// go. A mapped copy stays on disk, recorded at what it holds there: its length, less the hole
+    /// of a copy missing its vector blob, whose downloaded blocks stay beside it in a record of
+    /// their own. The next read reopens it with no read of storage, and eviction can still delete
+    /// it.
+    pub(super) fn release_entry(&self, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
+        if let Some(reader) = self.release_lazy_entry(uri) {
+            return Some(reader);
+        }
+        // The copy is recorded while the entry's shard is locked, before the entry leaves: a read
+        // that then misses the entry finds the record and takes its charge over, rather than
+        // charging the file a second time. The entry's charge becomes the record's: a holed copy
+        // whose vector blocks rode on its length gives its hole back here, and its blocks are
+        // charged with their record below.
+        let (_, removed) = self.cached.remove_if(uri, |uri, entry| {
+            let Some(mmap) = entry.mmap().filter(|_| at_rest(entry)) else {
+                return false;
+            };
+            let hole = entry
+                .block_source()
+                .and_then(|_| vector_blob_range(&entry.reader))
+                .map_or(0, |(_, len)| len);
+            let on_disk = (mmap.len() as u64).saturating_sub(hole);
+            let charged = entry.size_bytes.load(Ordering::Acquire);
+            if on_disk >= charged {
+                self.current_bytes
+                    .fetch_add(on_disk - charged, Ordering::Release);
+            } else {
+                self.current_bytes
+                    .fetch_sub(charged - on_disk, Ordering::Release);
+            }
+            let last_access_us = entry.last_access_us.load(Ordering::Acquire);
+            let record = UnindexedFile {
+                size_bytes: on_disk,
+                mtime_us: unix_us(self.store_time(last_access_us)),
+                released_us: Some(last_access_us),
+            };
+            if let Some(replaced) = self.unindexed.insert(*uri, record) {
+                self.current_bytes
+                    .fetch_sub(replaced.size_bytes, Ordering::Release);
+            }
+            true
+        })?;
+        if let Some(source) = removed.block_source() {
+            let opened = self.store_time(removed.last_access_us.load(Ordering::Acquire));
+            let last_used = source.last_read().map_or(opened, |read| read.max(opened));
+            self.retain_block_file(uri, source, Some(last_used));
+        }
+        Some(Arc::clone(&removed.reader))
     }
 
     /// Run one pass of the `MADV_DONTNEED` sweep against
@@ -318,11 +400,12 @@ impl DiskCacheStore {
         n_advised
     }
 
-    /// Evict never-opened files (whole-file copies, then retained block files) to
-    /// bring `current_bytes` back under budget. Only cold candidates are freed;
-    /// live cached entries are left to the async reservation path. Runs on paths
-    /// that add already-on-disk bytes without a reservation (restart scan, block
-    /// adoption), so a read-only reopen still self-corrects to budget.
+    /// Evict never-opened files (whole-file copies, then retained block files), then the copies
+    /// the metadata budget let go, least recently used first, to bring `current_bytes` back under
+    /// budget. Live cached entries are left to the async reservation path. Runs on paths that add
+    /// already-on-disk bytes without a reservation (restart scan, block adoption) and once a
+    /// metadata load has applied the room it keeps whole, so a read-only reopen still
+    /// self-corrects to budget.
     pub(crate) fn trim_cold_to_budget(&self) {
         let budget = self.disk_budget_bytes();
         let cur = self.current_bytes.load(Ordering::Acquire);
@@ -330,58 +413,142 @@ impl DiskCacheStore {
             return;
         }
         let over = cur - budget;
-        let freed = self.evict_unindexed(over, None);
+        let freed = self.evict_unopened(over, None, None);
         if freed < over {
-            self.evict_block_files(over - freed, None);
+            self.evict_released(over - freed);
         }
     }
 
+    /// Evict files no entry holds, never-opened files before block files, until `bytes_needed`
+    /// is freed. Returns the bytes freed. With `only_replaced`, only files those sets no longer
+    /// name.
+    fn evict_unopened(
+        &self,
+        bytes_needed: u64,
+        keep: Option<&SuperfileUri>,
+        only_replaced: Option<&LiveSets>,
+    ) -> u64 {
+        let freed = self.evict_unindexed(bytes_needed, keep, only_replaced);
+        if freed >= bytes_needed {
+            return freed;
+        }
+        freed + self.evict_block_files(bytes_needed - freed, keep, only_replaced)
+    }
+
     /// Delete never-opened files, oldest first, until `bytes_needed` is freed. Returns the bytes
-    /// freed. These go before live entries: nothing holds them, so deleting one is safe and cheap.
-    pub(crate) fn evict_unindexed(&self, bytes_needed: u64, keep: Option<&SuperfileUri>) -> u64 {
+    /// freed. These go before opened entries: nothing holds them, so deleting one is safe and
+    /// cheap. Copies the metadata budget let go are left to the policy, which ranks them by their
+    /// last use. With `only_replaced`, only files those sets no longer name, released or not.
+    pub(crate) fn evict_unindexed(
+        &self,
+        bytes_needed: u64,
+        keep: Option<&SuperfileUri>,
+        only_replaced: Option<&LiveSets>,
+    ) -> u64 {
         // Usually empty after warmup; skip the snapshot allocation.
         if self.unindexed.is_empty() {
             return 0;
         }
 
-        let mut candidates: Vec<(SuperfileUri, u64, u64)> = self
+        let mut candidates: Vec<(SuperfileUri, u64)> = self
             .unindexed
             .iter()
             .filter(|e| Some(e.key()) != keep)
-            .map(|e| (*e.key(), e.value().size_bytes, e.value().mtime_us))
+            .filter(|e| match only_replaced {
+                Some(live) => live.replaced(e.key()),
+                // A copy the metadata budget let go was in use: the policy ranks it by that use.
+                None => e.value().released_us.is_none(),
+            })
+            .map(|e| (*e.key(), e.value().mtime_us))
             .collect();
+        if only_replaced.is_some_and(|live| !self.live_tables.unchanged_since(live)) {
+            return 0;
+        }
 
-        candidates.sort_by_key(|(_, _, mtime_us)| *mtime_us);
+        candidates.sort_by_key(|(_, mtime_us)| *mtime_us);
 
         let mut freed: u64 = 0;
-        for (uri, size, mtime_us) in candidates {
+        for (uri, _) in candidates {
             if freed >= bytes_needed {
                 break;
             }
-
             // Only the winner of the remove deletes and subtracts, so two concurrent evictions
             // cannot double-count.
-            if self.unindexed.remove(&uri).is_some() {
-                tracing::info!(
-                    target: "infino::cache",
-                    uri = %uri.0,
-                    size,
-                    cached_at_us = self.cached_at_us(&uri),
-                    last_used_us = mtime_us,
-                    "evict: whole .sf.parquet (budget)"
-                );
-                self.remove_local_copy(&uri);
-                self.drop_block_file(&uri);
-                self.current_bytes.fetch_sub(size, Ordering::Release);
-                self.n_evictions.fetch_add(1, Ordering::AcqRel);
-                freed += size;
+            if let Some((_, copy)) = self.unindexed.remove(&uri) {
+                freed += self.evict_copy(&uri, copy);
             }
         }
 
         freed
     }
 
-    pub(crate) fn evict_block_files(&self, bytes_needed: u64, keep: Option<&SuperfileUri>) -> u64 {
+    /// Delete `uri`'s local copy, whose record `copy` the caller took out of `unindexed`, and its
+    /// block file. Returns the bytes both counted.
+    fn evict_copy(&self, uri: &SuperfileUri, copy: UnindexedFile) -> u64 {
+        tracing::info!(
+            target: "infino::cache",
+            uri = %uri.0,
+            size = copy.size_bytes,
+            cached_at_us = self.cached_at_us(uri),
+            last_used_us = copy.mtime_us,
+            released = copy.released_us.is_some(),
+            "evict: whole .sf.parquet (budget)"
+        );
+        self.remove_local_copy(uri);
+        let blocks = self.drop_block_file(uri);
+        self.current_bytes
+            .fetch_sub(copy.size_bytes, Ordering::Release);
+        self.n_evictions.fetch_add(1, Ordering::AcqRel);
+        copy.size_bytes + blocks
+    }
+
+    /// The copies the metadata budget let go (see [`Self::release_entry`]), as eviction candidates
+    /// ranked by their last use like opened entries, each sized with its block file.
+    fn released_copies(&self) -> Vec<EvictionCandidate> {
+        self.unindexed
+            .iter()
+            .filter_map(|e| {
+                let last_access_us = e.value().released_us?;
+                let blocks = self.block_files.get(e.key()).map_or(0, |f| f.size_bytes);
+                Some(EvictionCandidate {
+                    uri: *e.key(),
+                    size_bytes: e.value().size_bytes + blocks,
+                    last_access_us,
+                })
+            })
+            .collect()
+    }
+
+    /// Delete the copies the metadata budget let go, least recently used first, until
+    /// `bytes_needed` is freed. Returns the bytes freed.
+    fn evict_released(&self, bytes_needed: u64) -> u64 {
+        let mut candidates = self.released_copies();
+        candidates.sort_unstable_by_key(|candidate| candidate.last_access_us);
+        let mut freed = 0;
+        for candidate in candidates {
+            if freed >= bytes_needed {
+                break;
+            }
+            freed += self.evict_released_copy(&candidate.uri);
+        }
+        freed
+    }
+
+    /// [`Self::evict_copy`] for `uri`'s copy if the metadata budget let it go, else nothing.
+    /// Returns the bytes freed.
+    fn evict_released_copy(&self, uri: &SuperfileUri) -> u64 {
+        self.unindexed
+            .remove_if(uri, |_, copy| copy.released_us.is_some())
+            .map_or(0, |(_, copy)| self.evict_copy(uri, copy))
+    }
+
+    /// [`Self::evict_unindexed`] for block files no entry holds.
+    pub(crate) fn evict_block_files(
+        &self,
+        bytes_needed: u64,
+        keep: Option<&SuperfileUri>,
+        only_replaced: Option<&LiveSets>,
+    ) -> u64 {
         if self.block_files.is_empty() {
             return 0;
         }
@@ -390,8 +557,16 @@ impl DiskCacheStore {
             .block_files
             .iter()
             .filter(|e| Some(e.key()) != keep)
+            .filter(|e| match only_replaced {
+                Some(live) => live.replaced(e.key()),
+                // A released copy's blocks go with the copy, when the policy picks it.
+                None => !self.is_released(e.key()),
+            })
             .map(|e| (*e.key(), e.value().size_bytes, e.value().mtime_us))
             .collect();
+        if only_replaced.is_some_and(|live| !self.live_tables.unchanged_since(live)) {
+            return 0;
+        }
 
         candidates.sort_by_key(|(_, _, mtime_us)| *mtime_us);
 
@@ -497,13 +672,13 @@ impl DiskCacheStore {
     }
 
     /// Charge `bytes` of metadata already on disk when the table opens. They take the disk
-    /// either way, like the cache files found at startup, so they are counted at once; cache
-    /// files no read has opened go now, and the next reservation evicts the rest back under
-    /// the budget.
+    /// either way, like the cache files found at startup, so they are counted at once. The
+    /// cold-file trim waits for the metadata cache to apply the room of what it keeps whole
+    /// (`keep_whole`): those bytes are held beside this budget, so trimming now would evict
+    /// cache files for bytes the first load then takes out of the charge.
     pub(crate) fn adopt_metadata(&self, bytes: u64) {
         self.current_bytes.fetch_add(bytes, Ordering::Release);
         self.metadata_bytes.fetch_add(bytes, Ordering::AcqRel);
-        self.trim_cold_to_budget();
     }
 
     /// Give back `bytes` charged for metadata that left the disk.
@@ -719,36 +894,51 @@ impl DiskCacheStore {
         bytes_needed: u64,
         keep: Option<&SuperfileUri>,
     ) -> Result<(), DiskCacheError> {
-        // Never-opened files go first; freeing one cannot hurt a live reader.
-        let freed = self.evict_unindexed(bytes_needed, keep);
+        // Files no open table names any more go first, whatever their kind and however recently
+        // they were read: no new query will read them.
+        let live = self.live_tables.live();
+        let mut freed = match &live {
+            Some(live) => self.evict_unopened(bytes_needed, keep, Some(live)),
+            None => 0,
+        };
         if freed >= bytes_needed {
             return Ok(());
         }
-        let freed = freed + self.evict_block_files(bytes_needed - freed, keep);
+        let pinned = self.pinned_with(keep);
+        // With a live set, one scan of the entries serves this pass and the policy's below.
+        let mut candidates = None;
+        if let Some(live) = &live {
+            let (replaced, mut others) = self.split_entries(live, &pinned);
+            freed += self.evict_replaced_entries(bytes_needed - freed, replaced, &mut others);
+            if freed >= bytes_needed {
+                return Ok(());
+            }
+            candidates = Some(others);
+        }
+        // Then the other files no entry holds; freeing one cannot hurt a live reader.
+        freed += self.evict_unopened(bytes_needed - freed, keep, None);
         if freed >= bytes_needed {
             return Ok(());
         }
         let bytes_needed = bytes_needed - freed;
 
-        // Clone the current pinned_fn out of the mutex
-        // before invoking it — the closure itself may
-        // acquire other locks (e.g., the supertable's
-        // manifest ArcSwap), and holding the cache's
-        // pinned_fn mutex across that call invites
-        // deadlocks.
-        let pinned_fn = {
-            let g = self.pinned_fn.lock().expect("pinned_fn mutex poisoned");
-            Arc::clone(&g)
-        };
-        let mut pinned = pinned_fn();
-        pinned.extend(keep.copied());
-        let candidates: Vec<EvictionCandidate> = self
-            .cached
-            .iter()
-            .map(|e| EvictionCandidate {
-                uri: *e.key(),
-                size_bytes: e.value().size_bytes.load(Ordering::Acquire),
-                last_access_us: e.value().last_access_us.load(Ordering::Acquire),
+        let mut candidates = candidates.unwrap_or_else(|| {
+            self.cached
+                .iter()
+                .map(|e| EvictionCandidate::of(*e.key(), e.value()))
+                .collect()
+        });
+        // Copies the metadata budget let go, ranked by their last use. One let go since the scan
+        // above is ranked once, as its entry.
+        let listed: HashSet<SuperfileUri> = candidates.iter().map(|c| c.uri).collect();
+        let released: HashSet<SuperfileUri> = self
+            .released_copies()
+            .into_iter()
+            .filter(|c| !listed.contains(&c.uri))
+            .map(|c| {
+                let uri = c.uri;
+                candidates.push(c);
+                uri
             })
             .collect();
         let victims = self
@@ -764,33 +954,119 @@ impl DiskCacheStore {
             return Err(DiskCacheError::BudgetExceeded);
         }
         for uri in victims {
-            // Atomic gate against concurrent eviction: only
-            // the caller that wins the removal runs
-            // unlink + decrement. Without this gate, two
-            // reservations evicting the same victim could
-            // double-decrement current_bytes. The removal
-            // also cancels the file's download.
-            if let Some(entry) = self.remove_entry_cancelling_fill(&uri, |_| true) {
-                tracing::info!(
-                    target: "infino::cache",
-                    uri = %uri.0,
-                    size = entry.charged_bytes(),
-                    cached_at_us = self.cached_at_us(&uri),
-                    last_used_us = unix_us(self.store_time(entry.last_access_us.load(Ordering::Acquire))),
-                    "evict: live cached entry (budget pressure)"
-                );
-
-                // A leftover coordinator would keep the evicted entry, and its budget, alive.
-                self.coordinators.remove(&uri);
-
-                self.remove_local_copy(&uri);
-                let _ = fs::remove_file(self.blocks_path(&uri));
-                let _ = fs::remove_file(self.blocks_idx_path(&uri));
-                self.release_entry_accounting(&entry);
-                self.n_evictions.fetch_add(1, Ordering::AcqRel);
+            // Only the caller that wins the removal unlinks and subtracts, so two reservations
+            // evicting the same file cannot count it twice. The removal also cancels the file's
+            // download.
+            // A released copy goes only as one: a read that reopened it since keeps its entry.
+            if released.contains(&uri) {
+                self.evict_released_copy(&uri);
+            } else if let Some(entry) = self.remove_entry_cancelling_fill(&uri, |_| true) {
+                self.evict_removed(&uri, &entry, "evict: live cached entry (budget pressure)");
+            } else {
+                // Let go by the metadata budget since the scan: evict its copy all the same.
+                self.evict_released_copy(&uri);
             }
         }
         Ok(())
+    }
+
+    /// One scan of the opened entries: the ones `live` no longer names and no query holds, least
+    /// recently used first, and the rest, for the eviction policy. A held entry is left to the
+    /// policy, and so is every entry when the tables moved on since `live` was taken.
+    fn split_entries(
+        &self,
+        live: &LiveSets,
+        pinned: &HashSet<SuperfileUri>,
+    ) -> (Vec<EvictionCandidate>, Vec<EvictionCandidate>) {
+        let mut replaced = Vec::new();
+        let mut others = Vec::with_capacity(self.cached.len());
+        for e in self.cached.iter() {
+            let candidate = EvictionCandidate::of(*e.key(), e.value());
+            if live.replaced(e.key()) && !pinned.contains(e.key()) && !e.value().held_by_query() {
+                replaced.push(candidate);
+            } else {
+                others.push(candidate);
+            }
+        }
+        // A file cached since `live` was taken may be one no set names yet.
+        if !self.live_tables.unchanged_since(live) {
+            others.append(&mut replaced);
+        }
+        replaced.sort_unstable_by_key(|candidate| candidate.last_access_us);
+        (replaced, others)
+    }
+
+    /// Evict `replaced`, in order, until `bytes_needed` is freed. Returns the bytes freed. The
+    /// eviction policy is not asked: it ranks files by when they may be read again, and no new
+    /// query reads these. One a query took since the scan stays, with its download, and goes
+    /// back to the policy's `others` with its new last use.
+    fn evict_replaced_entries(
+        &self,
+        bytes_needed: u64,
+        replaced: Vec<EvictionCandidate>,
+        others: &mut Vec<EvictionCandidate>,
+    ) -> u64 {
+        let mut freed = 0;
+        for candidate in replaced {
+            if freed >= bytes_needed {
+                break;
+            }
+            let uri = candidate.uri;
+            match self.remove_unheld_entry_cancelling_fill(&uri) {
+                Some(entry) => {
+                    self.evict_removed(
+                        &uri,
+                        &entry,
+                        "evict: cached entry no table names (budget pressure)",
+                    );
+                    freed += entry.charged_bytes();
+                }
+                // Ranked again by the use that kept it. One gone already stays as scanned: the
+                // policy picking it sends the caller back to the budget instead of to
+                // `BudgetExceeded`, and whatever took it freed its bytes or left a block file the
+                // next pass takes.
+                None => others.push(
+                    self.cached
+                        .get(&uri)
+                        .map_or(candidate, |entry| EvictionCandidate::of(uri, &entry)),
+                ),
+            }
+        }
+        freed
+    }
+
+    /// What eviction may not take: what the installed `pinned_fn` names, and `keep`.
+    fn pinned_with(&self, keep: Option<&SuperfileUri>) -> HashSet<SuperfileUri> {
+        // The closure is called outside the mutex: it may take other locks.
+        let pinned_fn = {
+            let g = self.pinned_fn.lock().expect("pinned_fn mutex poisoned");
+            Arc::clone(&g)
+        };
+        let mut pinned = pinned_fn();
+        pinned.extend(keep.copied());
+        pinned
+    }
+
+    /// Delete the files of `entry`, just removed from the cache under `uri`, and give its bytes
+    /// back.
+    fn evict_removed(&self, uri: &SuperfileUri, entry: &CachedEntry, what: &'static str) {
+        tracing::info!(
+            target: "infino::cache",
+            uri = %uri.0,
+            size = entry.charged_bytes(),
+            cached_at_us = self.cached_at_us(uri),
+            last_used_us = unix_us(self.store_time(entry.last_access_us.load(Ordering::Acquire))),
+            "{what}"
+        );
+
+        // A leftover coordinator would keep the evicted entry, and its budget, alive.
+        self.coordinators.remove(uri);
+
+        self.remove_local_copy(uri);
+        let _ = fs::remove_file(self.blocks_path(uri));
+        let _ = fs::remove_file(self.blocks_idx_path(uri));
+        self.release_entry_accounting(entry);
+        self.n_evictions.fetch_add(1, Ordering::AcqRel);
     }
 
     // Test helpers. Compiled only for tests, never into the shipped library.
@@ -1054,12 +1330,18 @@ mod tests {
     use crate::{
         superfile::LazyByteSource,
         supertable::{
-            manifest::{SuperfileUri, disk_cache::MetadataDiskCache, part::ContentHash},
+            manifest::{
+                SuperfileUri,
+                disk_cache::{KeptWhole, MetadataDiskCache},
+                part::ContentHash,
+            },
             reader_cache::{
-                DiskCacheConfig,
                 block_source::CACHE_BLOCK_BYTES,
                 config::ColdFetchMode,
-                disk::{budget::*, created_at_us, file_mtime_us, test_support::*, unix_us},
+                disk::{
+                    BackgroundFill, budget::*, created_at_us, file_mtime_us, test_support::*,
+                    unix_us,
+                },
             },
         },
     };
@@ -1172,8 +1454,8 @@ mod tests {
             .await
             .expect("adopt the whole copy");
 
-        reopened.evict_unindexed(u64::MAX, None);
-        reopened.evict_block_files(u64::MAX, None);
+        reopened.evict_unindexed(u64::MAX, None, None);
+        reopened.evict_block_files(u64::MAX, None, None);
         reopened
             .evict_at_least(bytes.len() as u64)
             .await
@@ -1352,29 +1634,6 @@ mod tests {
         store.assert_budget_consistent();
     }
 
-    /// Opens `uri` lazily for streaming and returns its block source.
-    async fn open_lazily(
-        store: &Arc<DiskCacheStore>,
-        uri: &SuperfileUri,
-    ) -> Arc<BlockCachedSource> {
-        store
-            .open_for_query(uri, &uri.storage_path(), None, None, ReadIntent::Stream)
-            .await
-            .expect("stream lazy open");
-        store
-            .cached
-            .get(uri)
-            .and_then(|entry| entry.block_source().map(Arc::clone))
-            .expect("a lazy entry")
-    }
-
-    /// Opens `uri` lazily for streaming and reads its first byte, so one block is filled.
-    async fn open_and_fill_a_block(store: &Arc<DiskCacheStore>, uri: &SuperfileUri) {
-        let source = open_lazily(store, uri).await;
-        source.range(0, 1).await.expect("block read");
-        store.block_jobs_settled().await;
-    }
-
     /// Three `.blocks` files, least recently used first: one left by the previous run, and two
     /// this run wrote in one order, used in the other and released in write order.
     async fn three_block_files_by_last_use() -> (TempDir, Arc<DiskCacheStore>, [SuperfileUri; 3]) {
@@ -1407,15 +1666,13 @@ mod tests {
         (dir, store, [last_run, written_last, written_first])
     }
 
-    fn lazy_streaming(cfg: &mut DiskCacheConfig) {
-        cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
-        cfg.promotion_defer_timeout = Duration::MAX;
-    }
-
     /// Evicts one block file at a time, checking each goes in the order of `by_last_use`.
     fn assert_evicted_in_order(store: &DiskCacheStore, by_last_use: &[SuperfileUri]) {
         for (at, uri) in by_last_use.iter().enumerate() {
-            assert!(store.evict_block_files(1, None) > 0, "one file evicted");
+            assert!(
+                store.evict_block_files(1, None, None) > 0,
+                "one file evicted"
+            );
             assert!(
                 !store.blocks_path(uri).exists(),
                 "the least recently used goes first"
@@ -1911,6 +2168,112 @@ mod tests {
         store.assert_budget_consistent();
     }
 
+    /// What a metadata cache keeps whole (the table's manifest) is held beside the disk budget:
+    /// a manifest larger than the whole budget is cached without evicting a cache file, and only
+    /// what the cache holds past the manifest's room is charged.
+    #[tokio::test]
+    async fn a_manifest_kept_whole_is_held_beside_the_disk_budget() {
+        let file = tiny_superfile_bytes().len() as u64;
+        let budget = SCRATCH_TEST_BUDGET_FILES * file;
+        let (dir, store) = test_store_with(|cfg| cfg.disk_budget_bytes = budget);
+        let uris = cache_tiny_superfiles(&store, SCRATCH_TEST_BUDGET_FILES as usize).await;
+        let metadata = MetadataDiskCache::new(
+            dir.path().join("metadata"),
+            METADATA_TEST_BUDGET_BYTES,
+            Some(Arc::clone(&store)),
+        )
+        .expect("metadata cache");
+
+        // A manifest of two parts, each as large as the whole disk budget.
+        let part = |tag: u8| Bytes::from(vec![tag; budget as usize]);
+        metadata.keep_whole(KeptWhole::Manifest, 2 * budget);
+        let room = metadata.budget_bytes() - METADATA_TEST_BUDGET_BYTES;
+        for tag in [1, 2] {
+            assert!(metadata.put(ContentHash::of(&part(tag)), part(tag)).await);
+        }
+        assert_eq!(
+            store.stats().metadata_bytes,
+            0,
+            "the manifest is not charged"
+        );
+        assert!(
+            uris.iter().all(|uri| store.is_cached(uri)),
+            "no cache file made room for it"
+        );
+        store.assert_budget_consistent();
+
+        // An object that fills the manifest's headroom and takes one file past it is charged
+        // that file, which evicts a cache file.
+        let past_room = room - 2 * budget + file;
+        let extra = Bytes::from(vec![3u8; past_room as usize]);
+        assert!(metadata.put(ContentHash::of(&extra), extra.clone()).await);
+        assert_eq!(store.stats().metadata_bytes, file);
+        assert_eq!(uris.iter().filter(|uri| !store.is_cached(uri)).count(), 1);
+        store.assert_budget_consistent();
+
+        // A larger kept-whole room gives back the charge for what it now holds.
+        metadata.keep_whole(KeptWhole::Manifest, 3 * budget);
+        assert_eq!(
+            store.stats().metadata_bytes,
+            0,
+            "the larger room releases the charge"
+        );
+        store.assert_budget_consistent();
+
+        // When it leaves, the charge goes with it; dropping the cache gives back the rest.
+        metadata.remove(&ContentHash::of(&extra));
+        assert_eq!(store.stats().metadata_bytes, 0);
+        drop(metadata);
+        assert_eq!(store.stats().metadata_bytes, 0);
+        store.assert_budget_consistent();
+    }
+
+    /// A restart trims the disk budget only once a load has applied the room of the manifest
+    /// it keeps whole: the cold cache files do not make room for bytes the room then holds
+    /// beside the budget.
+    #[tokio::test]
+    async fn a_reopened_metadata_cache_trims_after_its_kept_whole_room() {
+        let file = tiny_superfile_bytes().len() as u64;
+        let budget = SCRATCH_TEST_BUDGET_FILES * file;
+        let (dir, store) = test_store_with(|cfg| cfg.disk_budget_bytes = budget);
+        let uris = cache_tiny_superfiles(&store, SCRATCH_TEST_BUDGET_FILES as usize).await;
+        let metadata_root = dir.path().join("metadata");
+        // A manifest larger than the whole disk budget, kept whole beside it.
+        let manifest_bytes = 2 * budget;
+        let manifest = Bytes::from(vec![7u8; manifest_bytes as usize]);
+        {
+            let metadata = MetadataDiskCache::new(
+                metadata_root.clone(),
+                METADATA_TEST_BUDGET_BYTES,
+                Some(Arc::clone(&store)),
+            )
+            .expect("metadata cache");
+            metadata.keep_whole(KeptWhole::Manifest, manifest_bytes);
+            assert!(metadata.put(ContentHash::of(&manifest), manifest).await);
+            assert_eq!(store.stats().metadata_bytes, 0);
+        }
+
+        // A restart: the cache files are cold, and the whole on-disk manifest is charged
+        // before any load has said how much of it is kept whole.
+        let restarted = reopen_store(&store, |cfg| cfg.disk_budget_bytes = budget);
+        let metadata = MetadataDiskCache::new(
+            metadata_root,
+            METADATA_TEST_BUDGET_BYTES,
+            Some(Arc::clone(&restarted)),
+        )
+        .expect("metadata cache");
+        assert_eq!(restarted.stats().metadata_bytes, manifest_bytes);
+        metadata.keep_whole(KeptWhole::Manifest, manifest_bytes);
+
+        assert_eq!(restarted.stats().metadata_bytes, 0);
+        assert_eq!(restarted.stats().n_evictions, 0);
+        assert!(
+            uris.iter().all(|uri| restarted.cache_path(uri).exists()),
+            "no cache file made room for the manifest"
+        );
+        restarted.assert_budget_consistent();
+    }
+
     /// A metadata cache that is full swaps an old object for the new one within its own
     /// limit, and the table's cache files are left alone.
     #[tokio::test]
@@ -2037,6 +2400,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replaced_entry_a_query_took_since_the_scan_keeps_its_download() {
+        let (_dir, store) = test_store();
+        let uri = SuperfileUri::new_v4();
+        read_and_release(&store, &uri).await;
+        let scanned = EvictionCandidate::of(uri, &store.cached.get(&uri).expect("cached"));
+        let scanned_use = scanned.last_access_us;
+        let fill: Arc<BackgroundFill> = Arc::default();
+        store.fills.insert(uri, Arc::clone(&fill));
+        let _query = store.reader(&uri).await.expect("reader");
+        let mut others = Vec::new();
+
+        assert_eq!(
+            store.evict_replaced_entries(1, vec![scanned], &mut others),
+            0
+        );
+        assert!(store.is_cached(&uri));
+        assert!(
+            !fill.cancelled.load(Ordering::Acquire),
+            "its download goes on"
+        );
+        assert_eq!(others.len(), 1, "left to the policy");
+        assert!(
+            others[0].last_access_us > scanned_use,
+            "ranked by the query's use"
+        );
+
+        let gone = SuperfileUri::new_v4();
+        let taken_by_another_eviction = EvictionCandidate {
+            uri: gone,
+            size_bytes: 1,
+            last_access_us: 0,
+        };
+        store.evict_replaced_entries(1, vec![taken_by_another_eviction], &mut others);
+        assert_eq!(others.len(), 2, "still left to the policy");
+        assert_eq!(others[1].uri, gone);
+        assert_eq!(others[1].last_access_us, 0, "as scanned");
+    }
+
+    #[tokio::test]
+    async fn block_files_make_up_only_what_never_opened_files_do_not_cover() {
+        let (_dir, before_restart) = test_store();
+        let block = usize::try_from(CACHE_BLOCK_BYTES).expect("block size");
+        let freed_first = seed_cache_file(
+            &before_restart,
+            &SuperfileUri::new_v4(),
+            &Bytes::from(vec![0; block]),
+        );
+        let block_files = [SuperfileUri::new_v4(), SuperfileUri::new_v4()];
+        for uri in &block_files {
+            seed_valid_block_file(&before_restart, uri, CACHE_BLOCK_BYTES, &[0]);
+        }
+        let store = reopen_store(&before_restart, |_| {});
+
+        store.evict_at_least(freed_first + 1).await.expect("evict");
+
+        let left = block_files
+            .iter()
+            .filter(|uri| store.blocks_path(uri).exists())
+            .count();
+        assert_eq!(left, 1, "one block file covers the last byte");
+        store.assert_budget_consistent();
+    }
+
+    #[tokio::test]
     async fn reopen_trims_retained_block_files_to_budget() {
         let (_dir, store) = test_store();
         let mut total = 0;
@@ -2047,10 +2474,10 @@ mod tests {
 
         let budget = total / 2;
         let reopened = reopen_store(&store, |cfg| cfg.disk_budget_bytes = budget);
-        assert!(
-            reopened.stats().current_bytes <= budget,
-            "a read-only reopen trims retained blocks to budget at scan, current={} budget={budget}",
-            reopened.stats().current_bytes
+        assert_eq!(
+            reopened.stats().current_bytes,
+            budget,
+            "a read-only reopen trims retained blocks to budget at scan, and no further"
         );
     }
 

@@ -35,10 +35,17 @@ use object_store::{
 };
 
 use super::{
-    ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names, counting,
-    etag_meta, io_counters, logical_list_key, options::apply, retry,
+    ContentPut, ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names,
+    counting, etag_meta, io_counters, logical_list_key,
+    options::apply,
+    retry,
+    shared::{self, SharedStores},
 };
 use crate::{runtime_metrics::io::UsageMeter, utils::trace::record};
+
+/// The stores [`S3StorageProvider::new_with_prefix`] builds, shared by the
+/// providers of one bucket and options ([`shared`]).
+static STORES: SharedStores<AmazonS3> = SharedStores::new();
 
 /// Whether `opts` names a custom S3 endpoint, under any object_store alias
 /// (`aws_endpoint`, `endpoint`, `aws_endpoint_url`, …). A custom endpoint
@@ -61,6 +68,10 @@ pub struct S3StorageProvider {
     prefix: String,
     store: Arc<AmazonS3>,
     meter: Arc<UsageMeter>,
+    /// How long this store's reads wait for their headers, which sets when a slow one is hedged
+    /// (see [`retry::HeaderLatency`]). One per store: a fast and a slow store in one process each
+    /// hedge at their own pace.
+    read_latency: Arc<retry::HeaderLatency>,
 }
 
 impl S3StorageProvider {
@@ -99,15 +110,18 @@ impl S3StorageProvider {
             b.with_config(key, value)
         })?;
 
-        let store = builder.build().map_err(|e| StorageError::Permanent {
-            uri,
-            source: Box::new(e),
+        let store = STORES.get_or_build(shared::key(&bucket, opts), || {
+            builder.build().map_err(|e| StorageError::Permanent {
+                uri,
+                source: Box::new(e),
+            })
         })?;
         Ok(Self {
             bucket,
             prefix: normalize_prefix(prefix),
-            store: Arc::new(store),
+            store,
             meter: UsageMeter::process_default(),
+            read_latency: Arc::new(retry::HeaderLatency::new()),
         })
     }
 
@@ -141,6 +155,7 @@ impl S3StorageProvider {
             prefix: String::new(),
             store: Arc::new(store),
             meter: UsageMeter::process_default(),
+            read_latency: Arc::new(retry::HeaderLatency::new()),
         })
     }
 
@@ -177,6 +192,7 @@ impl S3StorageProvider {
             prefix: String::new(),
             store: Arc::new(store),
             meter: UsageMeter::process_default(),
+            read_latency: Arc::new(retry::HeaderLatency::new()),
         }
     }
 
@@ -471,10 +487,15 @@ impl StorageProvider for S3StorageProvider {
         let tl = io_counters::timeline_start();
         // etag and bytes are atomically paired in the same response, so
         // no follow-up HEAD is needed.
-        let out = retry::read_body(uri, retry::Hedging::reads(&self.meter), || async {
-            let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
-        })
+        let out = retry::read_body(
+            uri,
+            retry::Hedging::reads(&self.meter, &self.read_latency),
+            None,
+            || async {
+                let result = self.store.get(&path).await.map_err(|e| translate(uri, e))?;
+                Ok(retry::Response::new(result, move |e| translate(uri, e)))
+            },
+        )
         .await
         .map(|(bytes, meta)| (bytes, etag_meta(meta)));
         if let Ok((b, _)) = &out {
@@ -501,19 +522,24 @@ impl StorageProvider for S3StorageProvider {
         // Native `If-None-Match`: an unchanged object comes back as a
         // bodyless 304 instead of a full read. Both arms are still a
         // billable GET (0 body bytes on 304).
-        let out = retry::read_whole(uri, retry::Hedging::reads(&self.meter), || async {
-            let options = GetOptions {
-                if_none_match: Some(etag.to_string()),
-                ..GetOptions::default()
-            };
-            match self.store.get_opts(&path, options).await {
-                Ok(result) => Ok(Some(retry::Response::new(result, move |e| {
-                    translate(uri, e)
-                }))),
-                Err(ObjError::NotModified { .. }) => Ok(None),
-                Err(e) => Err(translate(uri, e)),
-            }
-        })
+        let out = retry::read_whole(
+            uri,
+            retry::Hedging::reads(&self.meter, &self.read_latency),
+            None,
+            || async {
+                let options = GetOptions {
+                    if_none_match: Some(etag.to_string()),
+                    ..GetOptions::default()
+                };
+                match self.store.get_opts(&path, options).await {
+                    Ok(result) => Ok(Some(retry::Response::new(result, move |e| {
+                        translate(uri, e)
+                    }))),
+                    Err(ObjError::NotModified { .. }) => Ok(None),
+                    Err(e) => Err(translate(uri, e)),
+                }
+            },
+        )
         .await
         .map(|read| read.map(|(bytes, meta)| (bytes, etag_meta(meta))));
         match &out {
@@ -542,14 +568,19 @@ impl StorageProvider for S3StorageProvider {
         let requested = (range.start, range.end);
         let off = range.start;
         let tl = io_counters::timeline_start();
-        let out = retry::read_range(uri, range, retry::Hedging::reads(&self.meter), |r| async {
-            let result = self
-                .store
-                .get_opts(&path, GetOptions::new().with_range(Some(r)))
-                .await
-                .map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
-        })
+        let out = retry::read_range(
+            uri,
+            range,
+            retry::Hedging::reads(&self.meter, &self.read_latency),
+            |r| async {
+                let result = self
+                    .store
+                    .get_opts(&path, GetOptions::new().with_range(Some(r)))
+                    .await
+                    .map_err(|e| translate(uri, e))?;
+                Ok(retry::Response::new(result, move |e| translate(uri, e)))
+            },
+        )
         .await;
         if let Ok(b) = &out {
             self.meter.record_get(uri, Some(requested), b.len() as u64);
@@ -582,18 +613,23 @@ impl StorageProvider for S3StorageProvider {
         }
         let path = self.path(uri)?;
         let tl = io_counters::timeline_start();
-        let out = retry::read_body(uri, retry::Hedging::reads(&self.meter), || async {
-            let opts = GetOptions {
-                range: Some(GetRange::Suffix(len)),
-                ..Default::default()
-            };
-            let result = self
-                .store
-                .get_opts(&path, opts)
-                .await
-                .map_err(|e| translate(uri, e))?;
-            Ok(retry::Response::new(result, move |e| translate(uri, e)))
-        })
+        let out = retry::read_body(
+            uri,
+            retry::Hedging::reads(&self.meter, &self.read_latency),
+            Some(len),
+            || async {
+                let opts = GetOptions {
+                    range: Some(GetRange::Suffix(len)),
+                    ..Default::default()
+                };
+                let result = self
+                    .store
+                    .get_opts(&path, opts)
+                    .await
+                    .map_err(|e| translate(uri, e))?;
+                Ok(retry::Response::new(result, move |e| translate(uri, e)))
+            },
+        )
         .await
         .map(|(bytes, meta)| (bytes, meta.size));
         if let Ok((b, size)) = &out {
@@ -641,6 +677,14 @@ impl StorageProvider for S3StorageProvider {
             self.meter.record_put(n);
         }
         out
+    }
+
+    async fn put_content(&self, uri: &str, bytes: Bytes) -> Result<ContentPut, StorageError> {
+        let path = self.path(uri)?;
+        retry::put_content(&*self.store, &path, bytes, &self.meter, |e| {
+            translate(uri, e)
+        })
+        .await
     }
 
     async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
@@ -1255,5 +1299,30 @@ mod tests {
         let provider = stalling_provider(&endpoint, &meter);
         assert_stalled_read_recovers(&provider, &meter, &endpoint, Stall::MidBody, Read::Whole)
             .await;
+    }
+
+    // ---- shared stores ---------------------------------------------------
+
+    /// Providers of one bucket and options share one built store; other
+    /// options build their own.
+    #[test]
+    fn one_bucket_and_options_share_one_store() {
+        let creds = |region: &str| {
+            StorageOptions::from([
+                ("aws_region".to_string(), region.to_string()),
+                ("aws_access_key_id".to_string(), "id".to_string()),
+                ("aws_secret_access_key".to_string(), "secret".to_string()),
+            ])
+        };
+        let one =
+            S3StorageProvider::new_with_prefix("shared", "one", &creds("us-east-1")).expect("one");
+        let two =
+            S3StorageProvider::new_with_prefix("shared", "two", &creds("us-east-1")).expect("two");
+        assert!(Arc::ptr_eq(&one.store, &two.store));
+        assert_ne!(one.prefix, two.prefix, "each keeps its own prefix");
+
+        let other = S3StorageProvider::new_with_prefix("shared", "one", &creds("eu-west-1"))
+            .expect("other");
+        assert!(!Arc::ptr_eq(&one.store, &other.store));
     }
 }

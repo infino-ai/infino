@@ -1322,6 +1322,7 @@ impl core::marker::UnsafeUnpin for infino::hosted::Validation
 impl core::panic::unwind_safe::RefUnwindSafe for infino::hosted::Validation
 impl core::panic::unwind_safe::UnwindSafe for infino::hosted::Validation
 #[non_exhaustive] pub enum infino::Analyzer
+pub infino::Analyzer::JsonPath
 pub infino::Analyzer::Keyword
 pub infino::Analyzer::Pattern
 pub infino::Analyzer::SplitByNonAlpha
@@ -1458,7 +1459,11 @@ impl core::marker::Unpin for infino::GcError
 impl core::marker::UnsafeUnpin for infino::GcError
 impl !core::panic::unwind_safe::RefUnwindSafe for infino::GcError
 impl !core::panic::unwind_safe::UnwindSafe for infino::GcError
-pub enum infino::IdempotencyToken<'a>
+#[non_exhaustive] pub enum infino::IdempotencyToken<'a>
+pub infino::IdempotencyToken::Fence
+pub infino::IdempotencyToken::Fence::epoch: u32
+pub infino::IdempotencyToken::Fence::scope: &'a str
+pub infino::IdempotencyToken::Fence::seq: u32
 pub infino::IdempotencyToken::Key(&'a str)
 pub infino::IdempotencyToken::Sequence
 pub infino::IdempotencyToken::Sequence::scope: &'a str
@@ -1492,6 +1497,7 @@ pub infino::InfinoError::Cancelled(alloc::string::String)
 pub infino::InfinoError::Cardinality(alloc::string::String)
 pub infino::InfinoError::Config(alloc::string::String)
 pub infino::InfinoError::Conflict(alloc::string::String)
+pub infino::InfinoError::Fenced(alloc::string::String)
 pub infino::InfinoError::Io(alloc::string::String)
 pub infino::InfinoError::NotFound(alloc::string::String)
 pub infino::InfinoError::OverBudget(alloc::string::String)
@@ -1512,6 +1518,27 @@ impl core::marker::Unpin for infino::InfinoError
 impl core::marker::UnsafeUnpin for infino::InfinoError
 impl core::panic::unwind_safe::RefUnwindSafe for infino::InfinoError
 impl core::panic::unwind_safe::UnwindSafe for infino::InfinoError
+pub enum infino::KeepBetweenQueries
+pub infino::KeepBetweenQueries::All
+pub infino::KeepBetweenQueries::Metadata
+impl core::clone::Clone for infino::KeepBetweenQueries
+pub fn infino::KeepBetweenQueries::clone(&self) -> Self
+impl core::cmp::Eq for infino::KeepBetweenQueries
+impl core::cmp::PartialEq for infino::KeepBetweenQueries
+pub fn infino::KeepBetweenQueries::eq(&self, &Self) -> bool
+impl core::default::Default for infino::KeepBetweenQueries
+pub fn infino::KeepBetweenQueries::default() -> Self
+impl core::fmt::Debug for infino::KeepBetweenQueries
+pub fn infino::KeepBetweenQueries::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for infino::KeepBetweenQueries
+impl core::marker::StructuralPartialEq for infino::KeepBetweenQueries
+impl core::marker::Freeze for infino::KeepBetweenQueries
+impl core::marker::Send for infino::KeepBetweenQueries
+impl core::marker::Sync for infino::KeepBetweenQueries
+impl core::marker::Unpin for infino::KeepBetweenQueries
+impl core::marker::UnsafeUnpin for infino::KeepBetweenQueries
+impl core::panic::unwind_safe::RefUnwindSafe for infino::KeepBetweenQueries
+impl core::panic::unwind_safe::UnwindSafe for infino::KeepBetweenQueries
 pub enum infino::Metric
 pub infino::Metric::Cosine
 pub infino::Metric::L2Sq
@@ -2018,6 +2045,8 @@ pub fn infino::ConnectOptions::with_cache_budget_bytes(self, u64) -> Self
 pub fn infino::ConnectOptions::with_cache_dir(self, impl core::convert::Into<std::path::PathBuf>) -> Self
 pub fn infino::ConnectOptions::with_cold_fetch_mode(self, infino::ColdFetchMode) -> Self
 pub fn infino::ConnectOptions::with_connection_memory_budget_bytes(self, u64) -> Self
+pub fn infino::ConnectOptions::with_keep_between_queries(self, infino::KeepBetweenQueries) -> Self
+pub fn infino::ConnectOptions::with_lazy_manifest(self, bool) -> Self
 pub fn infino::ConnectOptions::with_read_consistency(self, infino::Consistency) -> Self
 pub fn infino::ConnectOptions::with_request_timeout(self, core::time::Duration) -> Self
 pub fn infino::ConnectOptions::with_storage_option(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
@@ -2097,6 +2126,7 @@ pub infino::FieldDef::converting_from: core::option::Option<arrow_schema::dataty
 pub infino::FieldDef::data_type: arrow_schema::datatype::DataType
 pub infino::FieldDef::id: infino::FieldId
 pub infino::FieldDef::index: core::option::Option<infino::ColumnIndex>
+pub infino::FieldDef::json_paths: core::option::Option<u32>
 pub infino::FieldDef::metadata: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
 pub infino::FieldDef::name: alloc::string::String
 pub infino::FieldDef::nullable: bool
@@ -2240,6 +2270,7 @@ pub struct infino::IndexSpec
 impl infino::IndexSpec
 pub fn infino::IndexSpec::companion(self, impl core::convert::Into<alloc::string::String>, arrow_schema::schema::SchemaRef, infino::IndexSpec) -> Self
 pub fn infino::IndexSpec::fts(self, impl core::convert::Into<infino::FtsField>) -> Self
+pub fn infino::IndexSpec::json_paths(self, impl core::convert::Into<infino::JsonPaths>) -> Self
 pub fn infino::IndexSpec::new() -> Self
 pub fn infino::IndexSpec::range(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn infino::IndexSpec::vector(self, impl core::convert::Into<alloc::string::String>, usize, infino::Metric) -> Self
@@ -2256,6 +2287,27 @@ impl core::marker::Unpin for infino::IndexSpec
 impl core::marker::UnsafeUnpin for infino::IndexSpec
 impl core::panic::unwind_safe::RefUnwindSafe for infino::IndexSpec
 impl core::panic::unwind_safe::UnwindSafe for infino::IndexSpec
+pub struct infino::JsonPaths
+impl infino::JsonPaths
+pub fn infino::JsonPaths::cap(self, usize) -> Self
+pub fn infino::JsonPaths::new(impl core::convert::Into<alloc::string::String>) -> Self
+impl core::clone::Clone for infino::JsonPaths
+pub fn infino::JsonPaths::clone(&self) -> Self
+impl core::cmp::Eq for infino::JsonPaths
+impl core::cmp::PartialEq for infino::JsonPaths
+pub fn infino::JsonPaths::eq(&self, &Self) -> bool
+impl core::fmt::Debug for infino::JsonPaths
+pub fn infino::JsonPaths::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for infino::JsonPaths
+impl<S: core::convert::Into<alloc::string::String>> core::convert::From<S> for infino::JsonPaths
+pub fn infino::JsonPaths::from(S) -> Self
+impl core::marker::Freeze for infino::JsonPaths
+impl core::marker::Send for infino::JsonPaths
+impl core::marker::Sync for infino::JsonPaths
+impl core::marker::Unpin for infino::JsonPaths
+impl core::marker::UnsafeUnpin for infino::JsonPaths
+impl core::panic::unwind_safe::RefUnwindSafe for infino::JsonPaths
+impl core::panic::unwind_safe::UnwindSafe for infino::JsonPaths
 #[non_exhaustive] pub struct infino::MutationStats
 impl infino::MutationStats
 pub fn infino::MutationStats::matched(&self) -> usize
@@ -2491,12 +2543,14 @@ pub fn infino::Supertable::companion(&self, &str) -> core::result::Result<core::
 pub fn infino::Supertable::count(&self, &str, &str, infino::BoolMode) -> core::result::Result<u64, infino::InfinoError>
 pub fn infino::Supertable::count_where(&self, &[datafusion_expr::expr::Expr]) -> core::result::Result<alloc::vec::Vec<u64>, infino::InfinoError>
 pub fn infino::Supertable::delete(&self, datafusion_expr::expr::Expr) -> core::result::Result<infino::MutationStats, infino::InfinoError>
+pub fn infino::Supertable::delete_with_token(&self, datafusion_expr::expr::Expr, core::option::Option<infino::IdempotencyToken<'_>>) -> core::result::Result<infino::MutationStats, infino::InfinoError>
 pub fn infino::Supertable::exact_match(&self, &str, &str, core::option::Option<&[&str]>) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, infino::InfinoError>
 pub fn infino::Supertable::gc(&self, core::time::Duration) -> core::result::Result<infino::GcReport, infino::GcError>
 pub fn infino::Supertable::hybrid_search(&self, &str, &str, infino::BoolMode, &str, &[f32], usize, core::option::Option<&[&str]>) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, infino::InfinoError>
 pub fn infino::Supertable::hydrate(&self, impl arrow_array::record_batch::RecordBatchReader, usize) -> core::result::Result<usize, infino::InfinoError>
 pub fn infino::Supertable::idempotency_token_status(&self, infino::IdempotencyToken<'_>, u64) -> core::result::Result<infino::TokenStatus, infino::InfinoError>
 pub fn infino::Supertable::index_staleness(&self, &infino::ReindexOptions) -> core::result::Result<infino::StalenessReport, infino::ReindexError>
+pub fn infino::Supertable::may_match(&self, &datafusion_expr::expr::Expr) -> core::result::Result<bool, infino::InfinoError>
 pub fn infino::Supertable::optimize(&self, &infino::OptimizeOptions) -> core::result::Result<(), infino::OptimizeError>
 pub fn infino::Supertable::reindex(&self, &infino::ReindexOptions) -> core::result::Result<infino::ReindexReport, infino::ReindexError>
 pub fn infino::Supertable::reindex_plan(&self, &infino::ReindexOptions) -> core::result::Result<alloc::vec::Vec<infino::PlannedRepair>, infino::ReindexError>
@@ -2507,6 +2561,8 @@ pub fn infino::Supertable::token_match(&self, &str, &str, infino::BoolMode, core
 pub fn infino::Supertable::tokenize(&self, &str, &str) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, infino::InfinoError>
 pub fn infino::Supertable::update(&self, datafusion_expr::expr::Expr, &arrow_array::record_batch::RecordBatch) -> core::result::Result<infino::MutationStats, infino::InfinoError>
 pub fn infino::Supertable::update_rows(&self, datafusion_expr::expr::Expr, &[serde_json::value::Value]) -> core::result::Result<infino::MutationStats, infino::InfinoError>
+pub fn infino::Supertable::update_rows_with_token(&self, datafusion_expr::expr::Expr, &[serde_json::value::Value], core::option::Option<infino::IdempotencyToken<'_>>) -> core::result::Result<infino::MutationStats, infino::InfinoError>
+pub fn infino::Supertable::update_with_token(&self, datafusion_expr::expr::Expr, &arrow_array::record_batch::RecordBatch, core::option::Option<infino::IdempotencyToken<'_>>) -> core::result::Result<infino::MutationStats, infino::InfinoError>
 pub fn infino::Supertable::value_counts(&self, &str) -> core::result::Result<arrow_array::record_batch::RecordBatch, infino::InfinoError>
 pub fn infino::Supertable::vector_search(&self, &str, &[f32], usize, core::option::Option<infino::VectorFilter<'_>>, core::option::Option<&[&str]>) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, infino::InfinoError>
 impl core::clone::Clone for infino::Supertable
@@ -2541,7 +2597,7 @@ pub fn infino::SchemaPatch::from(&infino::TableSchema) -> Self
 impl core::fmt::Debug for infino::TableSchema
 pub fn infino::TableSchema::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::StructuralPartialEq for infino::TableSchema
-impl core::marker::Freeze for infino::TableSchema
+impl !core::marker::Freeze for infino::TableSchema
 impl core::marker::Send for infino::TableSchema
 impl core::marker::Sync for infino::TableSchema
 impl core::marker::Unpin for infino::TableSchema

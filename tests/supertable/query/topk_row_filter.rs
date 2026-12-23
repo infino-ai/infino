@@ -49,6 +49,9 @@ const FILES_OPENED: &str = "files_opened=";
 const M: i64 = 3;
 /// How `EXPLAIN` shows a scan that stops after the `LIMIT`'s rows.
 const SCAN_LIMIT: &str = "], limit=";
+/// A `LIMIT` one past the most rows a top-k hands its scan to read at once,
+/// so the Parquet scan reads them as selections.
+const HANDED_PARQUET_FETCH: usize = 4_097;
 /// Rows of the one-superfile table, appended at once in order of `n`: a
 /// superfile holds 65,536 rows per row group, so this makes two.
 const ONE_FILE_ROWS: i64 = 100_000;
@@ -360,6 +363,48 @@ fn an_index_answered_where_under_order_by_limit_returns_the_right_rows() {
 }
 
 #[test]
+fn a_scan_of_the_few_rows_a_top_k_hands_it_gets_no_row_filter() {
+    // `s ILIKE '%7%'` on a full-text column under `ORDER BY n LIMIT 5`, `n` range indexed, both
+    // directions.
+    //  - the top-k hands the scan the page's rows, so it reads a few rows of each file it opens;
+    //  - up to 4,096 rows are read at once; under `WHERE n >= 0 ... LIMIT HANDED_PARQUET_FETCH`
+    //    the Parquet scan reads them, each file's rows a selection of its row groups;
+    //  - the rows are the sort's, and no row filter runs: its first pass, the sort column's pages,
+    //    would only be a read before the rest, to skip decoding rows already chosen;
+    //  - `DESC` with rows without `n` first hands no rows; the scan reads thousands of selected
+    //    rows, and the row filter runs.
+    // This test pins the row filter left off for a scan of handed rows, and only for few rows.
+    let (_dir, db, _table) = fixture_with(IndexSpec::new().fts("s").range("n"));
+    for (order, descending) in [("ASC", false), ("DESC NULLS LAST", true)] {
+        let sql = format!(
+            "SELECT n, s FROM t WHERE s ILIKE '%{DIGIT}%' ORDER BY n {order} LIMIT {FETCH}"
+        );
+        let got = n_values(&db.query_sql(&sql).expect("sql"));
+        assert_eq!(got, expected(descending, &[]), "{sql}");
+        assert!(!row_filter_ran(&db, &sql), "row filter ran for: {sql}");
+        // Past the most rows read at once, the Parquet scan reads the handed rows as selections.
+        let sql = format!(
+            "SELECT n, s FROM t WHERE n >= 0 ORDER BY n {order} LIMIT {HANDED_PARQUET_FETCH}"
+        );
+        let mut want: Vec<i64> = (0..2 * ROWS_PER_APPEND).collect();
+        if descending {
+            want.reverse();
+        }
+        want.truncate(HANDED_PARQUET_FETCH);
+        assert_eq!(n_values(&db.query_sql(&sql).expect("sql")), want, "{sql}");
+        let plan = explain(&db, "", &sql);
+        assert!(!plan.contains("handed rows at once"), "{sql}: {plan}");
+        assert!(!row_filter_ran(&db, &sql), "row filter ran for: {sql}");
+    }
+    // `DESC` puts rows without `n` first, which nothing keeps out, so no top-k hands rows: the
+    // scan reads every selected row, thousands, and the row filter runs.
+    let sql = format!("SELECT n, s FROM t WHERE s ILIKE '%{DIGIT}%' ORDER BY n DESC LIMIT {FETCH}");
+    let got = n_values(&db.query_sql(&sql).expect("sql"));
+    assert_eq!(got, expected(true, &[]), "{sql}");
+    assert!(row_filter_ran(&db, &sql), "no row filter for: {sql}");
+}
+
+#[test]
 fn an_offset_under_the_row_filter_returns_the_right_rows() {
     // `ORDER BY n LIMIT 5 OFFSET 3`: the sort keeps 8 rows and drops the first 3.
     //  - the cutoff is the 8th best `n`, so the row filter must not drop rows 4-8.
@@ -458,31 +503,33 @@ fn a_first_batch_that_meets_a_plain_limit_opens_no_other_file() {
 }
 
 #[test]
-fn a_first_file_that_gives_no_row_opens_the_gate_when_it_ends() {
+fn a_first_file_the_index_rules_out_is_not_opened_under_a_plain_limit() {
     // `s ILIKE '%r39999%' LIMIT 5` on a full-text column: the one match is in
     // the second superfile, so the index rules out every row of the first.
-    //  - partition 0 gives no batch and ends; the gate opens and partition 1
-    //    finds the row.
-    // This test pins the row and that both files were opened.
+    //  - the row comes back, and the scan opens only the file that holds it.
+    // This test pins the row and the files opened.
     let (_dir, db, _table) = fixture_with(IndexSpec::new().fts("s"));
     let last = 2 * ROWS_PER_APPEND - 1;
     let sql = format!("SELECT n, s FROM t WHERE s ILIKE '%r{last}%' LIMIT {FETCH}");
     assert_eq!(n_values(&db.query_sql(&sql).expect("sql")), vec![last]);
-    assert!(explain(&db, "", &sql).contains(STAGED), "{sql}");
-    assert_eq!(files_opened(&db, &sql), 2, "{sql}");
+    assert_eq!(files_opened(&db, &sql), 1, "{sql}");
 }
 
 #[test]
-fn an_index_answered_where_under_a_plain_limit_is_gathered_in_stages() {
-    // `s ILIKE '%7%' LIMIT 5` on a full-text column.
-    //  - the index picks the rows, so there is no `FilterExec`, and the scan
-    //    still takes no fetch: its gather runs in stages all the same.
-    // This test pins the rows and the plan shape.
+fn an_index_answered_where_under_a_plain_limit_scans_only_the_files_it_needs() {
+    // `s ILIKE '%7%' LIMIT 5` on a full-text column, whose first superfile
+    // holds more than five matches.
+    //  - the index picks the rows, so there is no `FilterExec`;
+    //  - the first file's rows answer the limit, so the scan opens it alone
+    //    and needs no staged gather.
+    // This test pins the rows, the plan shape and the files opened.
     let (_dir, db, _table) = fixture_with(IndexSpec::new().fts("s"));
     let sql = format!("SELECT n, s FROM t WHERE s ILIKE '%{DIGIT}%' LIMIT {FETCH}");
     assert_fetch_of(&db, &sql, &matching(&[]));
     let plan = explain(&db, "", &sql);
-    assert!(plan.contains(STAGED) && plan.contains(GATE), "{plan}");
+    assert!(!plan.contains("FilterExec"), "{plan}");
+    assert!(!plan.contains(STAGED), "{plan}");
+    assert_eq!(files_opened(&db, &sql), 1, "{sql}");
 }
 
 #[test]

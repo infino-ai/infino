@@ -65,9 +65,10 @@ use crate::{
         query::{
             candidate::CandidatePlan,
             exec::common::{
-                Arity, PushedPredicate, arg_to_string, arg_to_usize, candidate_plan_for_filters,
-                exact_scope, fill_top_k, fill_top_k_within, live_reader, output_schema_with_score,
-                resolve_hits, scope_to_call, top_k_statistics, traced_tvf, widening_ended_short,
+                Arity, PushedPredicate, RowCheck, arg_to_string, arg_to_usize,
+                candidate_plan_where_walks_pay, exact_scope, fill_top_k, fill_top_k_within,
+                live_reader, output_schema_with_score, resolve_hits, scope_to_call,
+                top_k_statistics, traced_tvf, widening_ended_short,
             },
             vector::{
                 hits_id_score_batch, sql_id_score_projection, user_placement_for_scalar_resolve,
@@ -392,7 +393,12 @@ impl ExecutionPlan for VectorSearchExec {
             // nearer rows a superset bound or a scalar predicate rejects no
             // longer use up the search. What the filtered search then misses
             // is what its cluster probes don't reach.
-            let plan = candidate_plan_for_filters(reader.manifest(), &filters);
+            let predicate = PushedPredicate::compile(&filters, &output_schema);
+            let checks_rows = match &predicate {
+                Some(predicate) => RowCheck::new(&reader, predicate, &output_schema)?.is_some(),
+                None => false,
+            };
+            let plan = candidate_plan_where_walks_pay(reader.manifest(), &filters, checks_rows);
             // The superfiles a bounded plan may match in, chosen once for every widening round. A
             // search for no rows finds none, so it reads nothing to choose them.
             let superfiles = match &plan {
@@ -449,7 +455,6 @@ impl ExecutionPlan for VectorSearchExec {
                 )
                 .await;
             }
-            let predicate = PushedPredicate::compile(&filters, &output_schema);
             let placed = |want: usize| {
                 let search = &search;
                 let reader = &reader;
@@ -651,7 +656,10 @@ mod tests {
         supertable::{
             Supertable, SupertableOptions,
             manifest::ManifestSnapshot,
-            query::{candidate::LIKE_MAX_TERMS, exec::common::OVER_FETCH_MIN_CEILING},
+            query::{
+                candidate::LIKE_MAX_TERMS, exec::common::OVER_FETCH_MIN_CEILING,
+                provider::dictionary_walk_pays,
+            },
             reader_cache::disk::test_support::RecordingStorage,
         },
         test_helpers::{
@@ -1372,7 +1380,8 @@ mod tests {
     fn vector_search_where_two_likes_reads_the_dictionary_once_when_it_is_kept() {
         // A vector search filtered by two `LIKE`s, on a table read lazily from its store.
         //  - with room, the dictionary is read once for both expansions, the estimate and the match;
-        //  - with no room or no limit, it is read at each of those steps;
+        //  - with no room or no limit, the expansions, the estimate and the match read only the
+        //    blocks their terms fall in, and the dictionary is never read whole;
         //  - the rows are the same.
         // This test pins the filtered vector search reading the dictionary once.
         let dim = 16;
@@ -1391,7 +1400,7 @@ mod tests {
         assert_eq!(kept_rows, unlimited_rows, "the same rows with no limit");
         assert_eq!(
             (kept, plain, unlimited),
-            (1, 4, 4),
+            (1, 0, 0),
             "dictionary reads: kept, no room, no limit"
         );
     }
@@ -1400,7 +1409,8 @@ mod tests {
     fn sql_where_two_likes_reads_the_dictionary_once_when_it_is_kept() {
         // A SQL query filtered by two `LIKE`s, on a table read lazily from its store.
         //  - with room, the dictionary is read once for both expansions, the estimate and the match;
-        //  - with no room or no limit, it is read at each of those steps;
+        //  - with no room or no limit, each step reads only the blocks its terms fall in, and the
+        //    dictionary is never read whole;
         //  - the rows are the same.
         // This test pins a SQL `LIKE` reading the dictionary once.
         let dim = 16;
@@ -1413,9 +1423,11 @@ mod tests {
         assert!(!kept_rows.is_empty(), "the filter matches rows");
         assert_eq!(kept_rows, plain_rows, "the same rows either way");
         assert_eq!(kept_rows, unlimited_rows, "the same rows with no limit");
-        assert_eq!(kept, 1, "read once when kept");
-        assert!(plain > 1, "read at each step without room ({plain} reads)");
-        assert_eq!(unlimited, plain, "with no limit, read at each step too");
+        assert_eq!(
+            (kept, plain, unlimited),
+            (1, 0, 0),
+            "dictionary reads: kept, no room, no limit"
+        );
     }
 
     #[test]
@@ -1424,7 +1436,8 @@ mod tests {
         // term index, so each term is looked up in the file's dictionary.
         //  - with room, the two terms share one dictionary read before the `ILIKE` walk reads its
         //    own;
-        //  - with no room or no limit, each term reads it;
+        //  - with no room or no limit, the terms read only the blocks they fall in, and only the
+        //    `ILIKE` walk reads the dictionary whole;
         //  - the rows are the same.
         // This test pins the `text_match` columns going first, so they share the dictionary before
         // the `ILIKE` walk lets it go.
@@ -1441,7 +1454,7 @@ mod tests {
         assert_eq!(kept_rows, unlimited_rows, "the same rows with no limit");
         assert_eq!(
             (kept, plain, unlimited),
-            (2, 3, 3),
+            (2, 1, 1),
             "dictionary reads: kept, no room, no limit"
         );
     }
@@ -1451,7 +1464,7 @@ mod tests {
         // `token_match` of a term and a negated term on one file, on a table with no term index, so
         // both walks look their terms up in the file's dictionary.
         //  - with room, the positive and the negated walk share one dictionary read;
-        //  - with no room or no limit, each walk reads it;
+        //  - with no room or no limit, each walk reads only the blocks its terms fall in;
         //  - the hits are the same.
         // This test pins the match kernel sharing the dictionary between its two walks.
         let dim = 16;
@@ -1472,7 +1485,7 @@ mod tests {
         assert_eq!(kept_hits, unlimited_hits, "the same hits with no limit");
         assert_eq!(
             (kept, plain, unlimited),
-            (1, 2, 2),
+            (1, 0, 0),
             "dictionary reads: kept, no room, no limit"
         );
     }
@@ -1500,18 +1513,67 @@ mod tests {
         .collect();
         let st = supertable_ranked_by_index(dim, &titles);
         let q = csv_one_hot(dim, 0);
-        let filtered = st
-            .reader()
-            .expect("reader")
-            .query_sql(&format!(
-                "SELECT title, score FROM vector_search('emb', '{q}', {k}) WHERE title LIKE '%fox%'"
-            ))
-            .expect("query_sql");
-        assert_eq!(
-            titles_of(&filtered),
-            vec!["firefox browser", "outfoxed", "fox"],
-            "the k nearest rows whose title contains `fox`, by distance"
-        );
+        for title in ["title", "lower(title)"] {
+            let filtered = st
+                .reader()
+                .expect("reader")
+                .query_sql(&format!(
+                    "SELECT title, score FROM vector_search('emb', '{q}', {k}) \
+                     WHERE {title} LIKE '%fox%'"
+                ))
+                .expect("query_sql");
+            assert_eq!(
+                titles_of(&filtered),
+                vec!["firefox browser", "outfoxed", "fox"],
+                "the k nearest rows whose {title} contains `fox`, by distance"
+            );
+        }
+    }
+
+    /// Words only one row holds, per row: enough over the table that walking its dictionary
+    /// costs more than reading its text.
+    const OWN_WORDS: usize = 7;
+
+    #[test]
+    fn vector_search_tvf_where_like_and_score_reaches_rows_past_the_ceiling() {
+        // Only the farthest rows hold "outfoxed", past the most hits a widened search asks for.
+        // `score` is not stored, so the predicate cannot be checked before ranking.
+        // - Every row has words of its own, so walking the dictionary costs more than the text.
+        // - Without `score` the walk is skipped and the search checks its own rows instead.
+        // This test pins that either way the search reaches those rows.
+        let dim = 16;
+        let k = 3;
+        let titles: Vec<String> = (0..N_NEAR_PAST_THE_CEILING + k)
+            .map(|row| {
+                let own: String = (0..OWN_WORDS).map(|w| format!("w{row}x{w} ")).collect();
+                match row < N_NEAR_PAST_THE_CEILING {
+                    true => own,
+                    false => own + "outfoxed",
+                }
+            })
+            .collect();
+        let st = supertable_ranked_by_index(dim, &titles);
+        let reader = st.reader().expect("reader");
+        assert!(!dictionary_walk_pays(reader.manifest(), "title", None));
+        let q = csv_one_hot(dim, 0);
+        for (title, rest) in [
+            ("title", " AND score >= 0"),
+            ("lower(title)", " AND score >= 0"),
+            ("title", ""),
+            ("lower(title)", ""),
+        ] {
+            let rows = reader
+                .query_sql(&format!(
+                    "SELECT title, score FROM vector_search('emb', '{q}', {k}) \
+                     WHERE {title} LIKE '%fox%'{rest}"
+                ))
+                .expect("query_sql");
+            assert_eq!(
+                titles_of(&rows),
+                titles[N_NEAR_PAST_THE_CEILING..],
+                "{title}{rest}"
+            );
+        }
     }
 
     #[test]

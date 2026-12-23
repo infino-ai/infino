@@ -37,6 +37,9 @@ pub(crate) mod id_space;
 pub mod ids;
 #[cfg(not(feature = "test-helpers"))]
 pub(crate) mod ids;
+pub(crate) mod json_paths;
+pub(crate) mod json_paths_scan;
+pub(crate) mod json_values;
 pub mod lazy_source;
 pub(crate) mod load_watch;
 pub(crate) mod range;
@@ -49,6 +52,6 @@ pub use lazy_source::{
     BytesLazyByteSource, CacheBlocks, CacheRoom, LazyByteSource, LazyByteSourceError,
 };
 pub(crate) use lazy_source::{
-    LazySubSource, PrefetchedSource, held_buffer_bytes, held_table_bytes,
+    LazySubSource, PrefetchedSource, RangeHint, held_buffer_bytes, held_table_bytes,
 };
 pub use reader::{OpenOptions, SuperfileReader, VectorSearchOptions};

@@ -861,10 +861,10 @@ mod tests {
     /// An odd multiplier that scatters consecutive row numbers across the
     /// 128-bit range, so the drop test's titles compress poorly.
     const SCATTER: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835;
-    /// Longest the drop test waits for a read to start or to be dropped:
-    /// far beyond any scheduling delay.
+    /// Longest the drop test waits for a read to start or for the dropped
+    /// match's tasks to end: far beyond any scheduling delay.
     const READ_BOUND: Duration = Duration::from_secs(30);
-    /// How often the drop test checks the reads in flight.
+    /// How often the drop test checks on the reads and the match's tasks.
     const READ_POLL: Duration = Duration::from_millis(5);
 
     /// A table of [`STREAMED_SUPERFILES`] superfiles of one `rust` row each,
@@ -945,8 +945,10 @@ mod tests {
         // manifest carries, with every superfile read held, so the match
         // parks on one. The consumer then drops the stream, as a cancelled
         // statement or a filled LIMIT does.
-        //  - the held read's future is dropped with the stream.
-        //  - once let go, no superfile read starts.
+        //  - every task of its fan-out ends, the held read's future with it.
+        //  - a task inside a poll at the drop may still read its own superfile, but no superfile
+        //    beyond those in flight is read.
+        //  - once its tasks have ended and the reads are let go, no superfile read starts.
         // This test pins that a dropped match stops reading.
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
@@ -977,13 +979,14 @@ mod tests {
         );
         let exec = streamed_exec(&reader);
         let rt = Runtime::new().expect("runtime");
+        let tasks = rt.metrics();
         rt.block_on(async {
             slow.hold_reads_of(SUPERFILE_KEY_SUFFIX);
             let mut batches = exec
                 .execute(0, Arc::new(TaskContext::default()))
                 .expect("execute");
             let started = Instant::now();
-            while slow.in_flight() == 0 {
+            while slow.reads_of(SUPERFILE_KEY_SUFFIX) == 0 {
                 assert!(
                     started.elapsed() < READ_BOUND,
                     "premise: the match starts a superfile read within {READ_BOUND:?}"
@@ -992,22 +995,45 @@ mod tests {
                 // sends before it parks.
                 let _ = timeout(READ_POLL, batches.next()).await;
             }
+            // The stream's producer and the unit parked on the held read, at least.
+            assert!(
+                tasks.num_alive_tasks() > 1,
+                "premise: the match fans out on this runtime"
+            );
+            // An abort lands where a task next waits, so a task mid-poll may still start a read
+            // (see `run_within_process_limit`): the reads are judged once every task has ended.
+            let at_drop = slow.log_mark();
             drop(batches);
             let started = Instant::now();
-            while slow.in_flight() > 0 {
+            while tasks.num_alive_tasks() > 0 {
                 assert!(
                     started.elapsed() < READ_BOUND,
-                    "the dropped match still has a read in flight after {READ_BOUND:?}"
+                    "the dropped match still has {} tasks alive after {READ_BOUND:?}",
+                    tasks.num_alive_tasks()
                 );
                 sleep(READ_POLL).await;
             }
+            assert_eq!(slow.in_flight(), 0, "no read outlives the match");
+            // Each task parks on its first superfile read, held, so even a last poll past the drop
+            // reads only its own superfile: no more superfiles than tasks in flight are read.
+            let (read, after_drop) = (
+                slow.objects_read_since(SUPERFILE_KEY_SUFFIX, 0),
+                slow.objects_read_since(SUPERFILE_KEY_SUFFIX, at_drop),
+            );
+            assert!(
+                read <= STREAMED_IN_FLIGHT,
+                "more superfiles read than tasks in flight: {read}, {after_drop} of them after \
+                 the drop, against {STREAMED_IN_FLIGHT}"
+            );
+            // With every task gone nothing races the release: a read now would be work the drop
+            // left running.
             let reads = slow.reads_of(SUPERFILE_KEY_SUFFIX);
             slow.release_reads();
             sleep(RUN_AHEAD).await;
             assert_eq!(
                 slow.reads_of(SUPERFILE_KEY_SUFFIX),
                 reads,
-                "a superfile read started after the stream was dropped"
+                "a superfile read started after the dropped match's tasks ended"
             );
         });
     }

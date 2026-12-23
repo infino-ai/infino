@@ -939,6 +939,12 @@ fn the_reader_level_sql_surface_reports_materialized_rows() {
 /// Rows in the SQL fixture.
 const SQL_ROWS: usize = 64;
 
+/// A second connection on [`sql_fixture`]'s catalog in `dir`, with no table
+/// open, so a describe reads storage rather than answering from a live handle.
+fn describing(dir: &TempDir) -> Connection {
+    connect(dir.path().to_str().expect("utf-8 path")).expect("connect")
+}
+
 /// A storage-backed catalog connection with one FTS-indexed table whose
 /// scans and search TVFs exercise the per-query SQL channel.
 fn sql_fixture(dir: &TempDir) -> Connection {
@@ -990,11 +996,15 @@ const LIKE_NEEDLE_STRIDE: usize = 4;
 const LIKE_PADDING: &str = " the quick brown fox jumps over the lazy dog again and again \
                             the quick brown fox jumps over the lazy dog again and again \
                             the quick brown fox jumps over the lazy dog again and again";
+/// Times [`LIKE_PADDING`] is appended to a padded row: about 6 KiB of text, so
+/// the scan reads enough for each needle row that the index selects them.
+const LIKE_PADDING_REPEATS: usize = 32;
 
 /// A `standard`-analyzer table for the `LIKE` pushdown: the substring
 /// `nimble` occurs only inside the term `nimblefox`, planted in every
 /// [`LIKE_NEEDLE_STRIDE`]-th row. `padded` appends [`LIKE_PADDING`] to
-/// every row; `extra` rows follow the [`LIKE_ROWS`] fixture rows.
+/// every row, [`LIKE_PADDING_REPEATS`] times; `extra` rows follow the
+/// [`LIKE_ROWS`] fixture rows.
 fn sql_like_fixture(dir: &TempDir, padded: bool, extra: &[String]) -> Connection {
     let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
     let schema = Arc::new(Schema::new(vec![
@@ -1004,7 +1014,10 @@ fn sql_like_fixture(dir: &TempDir, padded: bool, extra: &[String]) -> Connection
     let docs = db
         .create_table("docs", schema.clone(), IndexSpec::new().fts("title"))
         .expect("create_table");
-    let padding = if padded { LIKE_PADDING } else { "" };
+    let padding = match padded {
+        true => LIKE_PADDING.repeat(LIKE_PADDING_REPEATS),
+        false => String::new(),
+    };
     let titles: Vec<String> = (0..LIKE_ROWS)
         .map(|i| {
             if i % LIKE_NEEDLE_STRIDE == 0 {
@@ -1248,7 +1261,8 @@ fn a_like_inside_a_boolean_tree_keeps_its_bound() {
     let (batches, or_stats) = with_op_stats(|| {
         db.query_sql(&format!(
             "SELECT title FROM docs WHERE title LIKE 'nimble%' \
-             OR title = 'filler3 rust{LIKE_PADDING}'"
+             OR title = 'filler3 rust{}'",
+            LIKE_PADDING.repeat(LIKE_PADDING_REPEATS)
         ))
         .expect("query_sql")
     });
@@ -1738,7 +1752,11 @@ fn a_rejected_projection_does_no_search_work() {
 /// Measured as a DELTA against a warmed native query, because the
 /// transposed-code cache legitimately pins bytes for its reader's
 /// lifetime (`TransposedCluster::_reservation`) — this asserts only that
-/// building the placement memo adds nothing permanent on top.
+/// building the placement memo adds nothing permanent on top. The table
+/// has storage and no disk cache, so it keeps the readers its queries open
+/// and charges them by what the queries loaded into them, which the budget
+/// can take back; the projection loads more into them, so the delta is
+/// taken apart from what the kept readers hold.
 #[test]
 fn placement_memo_releases_its_budget_bytes() {
     let dir = TempDir::new().expect("tempdir");
@@ -1763,7 +1781,8 @@ fn placement_memo_releases_its_budget_bytes() {
     // so the only new resident state below is the placement memo.
     search(None);
     search(None);
-    let warmed = budget.used_bytes();
+    let kept = || st.options().kept_reader_bytes();
+    let warmed = budget.used_bytes() - kept();
     assert!(
         budget.peak() > 0,
         "the query must have exercised the budget at all"
@@ -1773,12 +1792,13 @@ fn placement_memo_releases_its_budget_bytes() {
     // drained (gapped) superfiles — this is what builds the memo.
     search(Some(&["title"]));
 
+    let used = budget.used_bytes();
     assert_eq!(
-        budget.used_bytes(),
+        used - kept(),
         warmed,
         "building the placement memo must leave no reserved bytes behind; \
-         {} held beyond the warmed baseline",
-        budget.used_bytes().saturating_sub(warmed)
+         {used} used, {} of it in kept readers, against {warmed} before",
+        kept()
     );
 
     // Liveness: mandatory work still reserves after the memo is warm.
@@ -1918,7 +1938,8 @@ fn a_statement_that_names_no_table_reads_none() {
 #[test]
 fn describing_the_catalog_reads_no_table() {
     let dir = TempDir::new().expect("tempdir");
-    let db = sql_fixture(&dir);
+    sql_fixture(&dir);
+    let db = describing(&dir);
     assert_eq!(
         tables_read(&db, "SELECT table_name FROM information_schema.tables"),
         0,
@@ -1982,6 +2003,7 @@ fn a_table_named_like_an_introspection_view_is_not_read_by_describing_the_catalo
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
     db.create_table("columns", schema, IndexSpec::new())
         .expect("create_table");
+    let db = describing(&dir);
     assert_eq!(tables_read(&db, "SHOW TABLES"), 0);
     assert_eq!(
         tables_read(&db, "SELECT column_name FROM information_schema.columns"),

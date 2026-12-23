@@ -20,13 +20,13 @@ use tracing::debug;
 use crate::{
     runtime_bridge::bridge_on_runtime,
     runtime_metrics::{ingest::visible_array_bytes, op_stats, rss::available_memory_bytes},
-    superfile::builder::{BuilderOptions, SuperfileBuilder, project_to},
+    superfile::builder::{BuilderOptions, FLAGS_COLUMN, SuperfileBuilder, project_to},
     supertable::{
         error::BuildError,
         handle::{Supertable, SupertableInner},
         manifest::{ManifestSnapshot, ScalarStatsAgg},
         schema::{error::SchemaError, resolve::resolve_batch},
-        utils::vector_split::split_vectors,
+        utils::vector_split::{SplitBatch, split_vectors},
         writer::{
             CommitListMetadata, ShardOutput, builder_options_of, commit_output_stats,
             persist_superfile_publish_batch_async, planned_data_objects,
@@ -92,10 +92,16 @@ fn hydrate_with_budget(
     let manifest = inner.manifest.load();
     let built_under = manifest.table_schema();
 
-    // Reject an indexed table: hydrate writes empty FTS/vector blobs, so its
-    // rows would be invisible to search. Fail loudly, don't drop the index.
+    // Reject an indexed table: hydrate writes no text or vector index, so
+    // its rows would be invisible to search. Fail loudly, don't drop the
+    // index. The flag index is the engine's own and is derived from the
+    // rows, so it does not count.
     let mut base_opts = builder_options_of(&manifest);
-    let fts = base_opts.fts_columns.len();
+    let fts = base_opts
+        .fts_columns
+        .iter()
+        .filter(|c| c.column != FLAGS_COLUMN)
+        .count();
     let vector = base_opts.vector_columns.len();
     if fts != 0 || vector != 0 {
         return Err(BuildError::HydrateRequiresNoIndex { fts, vector });
@@ -108,9 +114,10 @@ fn hydrate_with_budget(
         &options.id_column,
     )?;
 
-    // No-blob build options: the table's own build options, with the FTS and
-    // vector columns cleared so each superfile is a plain Parquet body.
-    base_opts.fts_columns = Vec::new();
+    // No-blob build options: the table's own build options, with no vector
+    // column and no full-text column but the flag index, which the build
+    // derives from each chunk's boolean columns.
+    base_opts.fts_columns.retain(|c| c.column == FLAGS_COLUMN);
     base_opts.vector_columns = Vec::new();
 
     // Adaptive sizing, re-read every wave from what the process actually has:
@@ -211,6 +218,7 @@ fn hydrate_with_budget(
                     built_schema: Some(Arc::clone(&built_under)),
                     ..CommitListMetadata::empty()
                 },
+                None,
                 None,
             ),
             &inner.query_runtime(),
@@ -333,7 +341,10 @@ fn build_hydrate_shard(
     let mut ided: Vec<RecordBatch> = Vec::with_capacity(chunk.batches.len());
     for batch in &chunk.batches {
         let resolved = resolve_to_table(batch, manifest, id_column)?;
-        let (scalar_no_id, _) = split_vectors(&resolved, manifest)?;
+        let SplitBatch {
+            scalar: scalar_no_id,
+            ..
+        } = split_vectors(&resolved, manifest)?;
         let batch_ids = (&mut ids).take(scalar_no_id.num_rows()).collect();
         ided.push(with_id_column(&scalar_no_id, batch_ids, id_column));
     }
@@ -1178,9 +1189,9 @@ mod tests {
         assert_eq!(table.inner().manifest.load().get_all_superfiles().len(), 6);
     }
 
-    /// On a storage-backed table, hydrate doesn't fill the in-memory reader cache.
-    ///  - hydrate: the cache stays empty, and queries read from storage.
-    ///  - `append` on the same setup does fill it, so the check means something.
+    /// On a storage-backed table, neither hydrate nor `append` fills the
+    /// in-memory reader cache, which never evicts: the cache stays empty and
+    /// queries read the committed rows from storage.
     #[test]
     fn hydrate_skips_the_memory_cache_with_storage() {
         let (_dir, db, table) = table_with(user_schema());
@@ -1191,11 +1202,12 @@ mod tests {
         assert_eq!(options.store.resident_bytes(), 0);
         assert_eq!(query(&db, "SELECT COUNT(*) FROM t"), vec!["1000"]);
 
-        let (_dir2, _db2, appended) = table_with(user_schema());
+        let (_dir2, db2, appended) = table_with(user_schema());
         let mut writer = appended.writer().expect("writer");
         writer.append(&rows_batch(1, 1_000)).expect("append");
         writer.commit().expect("commit");
-        assert!(appended.inner().options.store.resident_bytes() > 0);
+        assert_eq!(appended.inner().options.store.resident_bytes(), 0);
+        assert_eq!(query(&db2, "SELECT COUNT(*) FROM t"), vec!["1000"]);
     }
 
     /// Hydrate records the same per-op stats `append` does, so a load shows up as

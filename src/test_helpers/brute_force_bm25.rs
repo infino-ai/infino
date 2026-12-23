@@ -27,7 +27,7 @@
 use std::{borrow::Cow, cmp::Ordering, collections::HashMap};
 
 use crate::superfile::fts::{
-    reader::BoolMode,
+    reader::{BoolMode, distinct_members, sloppy::SloppyMatcher},
     tokenize::{Phrase, Tokenizer},
 };
 
@@ -55,8 +55,10 @@ impl Default for OracleBm25Params {
     }
 }
 
-/// Number of times `phrase` occurs in `tokens` at the spacing its
-/// offsets declare — the brute-force phrase tf.
+/// The phrase's frequency in `tokens`: for an exact phrase the number of
+/// times it occurs at the spacing its offsets declare (the brute-force
+/// phrase tf), and for a phrase with a slop its sloppy frequency, Lucene's
+/// summed match weights ([`SloppyMatcher`]) over the tokens' positions.
 ///
 /// Walks positions rather than token indices because a doc's tokens are
 /// not necessarily consecutive: an analysis chain that removes a
@@ -64,9 +66,35 @@ impl Default for OracleBm25Params {
 /// carry the matching holes from the query side. With no chain both are
 /// dense and this reduces to "the phrase's words occur contiguously in
 /// order", which is what it checked before offsets existed.
-fn phrase_tf(tokens: &[(String, u64)], phrase: &Phrase<String>) -> u32 {
+fn phrase_freq(tokens: &[(String, u64)], phrase: &Phrase<String>) -> f32 {
     if phrase.is_empty() || tokens.len() < phrase.len() {
-        return 0;
+        return 0.0;
+    }
+    if phrase.slop > 0 {
+        let (distinct, list_at) = distinct_members(&phrase.terms);
+        let lists: Vec<Vec<u32>> = distinct
+            .iter()
+            .map(|term| {
+                tokens
+                    .iter()
+                    .filter(|(t, _)| t == term)
+                    .map(|&(_, p)| u32::try_from(p).unwrap_or(u32::MAX))
+                    .collect()
+            })
+            .collect();
+        if lists.iter().any(Vec::is_empty) {
+            return 0.0;
+        }
+        let matcher = &mut SloppyMatcher::default();
+        return matcher
+            .matches(
+                |l| &lists[l],
+                &list_at,
+                phrase.offsets(),
+                phrase.slop,
+                false,
+            )
+            .1;
     }
     let mut tf = 0u32;
     for (anchor, anchor_pos) in tokens {
@@ -88,7 +116,7 @@ fn phrase_tf(tokens: &[(String, u64)], phrase: &Phrase<String>) -> u32 {
             tf += 1;
         }
     }
-    tf
+    tf as f32
 }
 
 /// Per-doc statistics derived from the corpus once and reused
@@ -396,7 +424,7 @@ impl BruteForceBm25 {
                 }
             }
             for p in negative_phrases {
-                if phrase_tf(&doc.tokens, p) > 0 {
+                if phrase_freq(&doc.tokens, p) > 0.0 {
                     continue 'docs;
                 }
             }
@@ -405,10 +433,10 @@ impl BruteForceBm25 {
                     continue 'docs;
                 }
             }
-            let mut must_phrase_tfs: Vec<u32> = Vec::with_capacity(must_phrases.len());
+            let mut must_phrase_tfs: Vec<f32> = Vec::with_capacity(must_phrases.len());
             for p in must_phrases {
-                let tf = phrase_tf(&doc.tokens, p);
-                if tf == 0 {
+                let tf = phrase_freq(&doc.tokens, p);
+                if tf == 0.0 {
                     continue 'docs;
                 }
                 must_phrase_tfs.push(tf);
@@ -417,12 +445,12 @@ impl BruteForceBm25 {
             let dl = doc.dl as f32;
             let (k1, b) = (self.params.k1, self.params.b);
             let dl_norm = k1 * (1.0 - b + b * dl / avgdl.max(f32::MIN_POSITIVE));
-            let tf_factor = |tf: u32| -> f32 { tf as f32 / (tf as f32 + dl_norm) };
+            let tf_factor = |tf: f32| -> f32 { tf / (tf + dl_norm) };
 
             let mut score: f32 = 0.0;
             let mut matched_any_should = false;
             for term in musts {
-                score += idf_of(term) * tf_factor(doc.tf[term]);
+                score += idf_of(term) * tf_factor(doc.tf[term] as f32);
             }
             for (p, tf) in must_phrases.iter().zip(&must_phrase_tfs) {
                 score += phrase_idf(p) * tf_factor(*tf);
@@ -430,12 +458,12 @@ impl BruteForceBm25 {
             for term in shoulds {
                 if let Some(&tf) = doc.tf.get(term) {
                     matched_any_should = true;
-                    score += idf_of(term) * tf_factor(tf);
+                    score += idf_of(term) * tf_factor(tf as f32);
                 }
             }
             for p in should_phrases {
-                let tf = phrase_tf(&doc.tokens, p);
-                if tf > 0 {
+                let tf = phrase_freq(&doc.tokens, p);
+                if tf > 0.0 {
                     matched_any_should = true;
                     score += phrase_idf(p) * tf_factor(tf);
                 }

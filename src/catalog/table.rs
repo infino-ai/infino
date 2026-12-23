@@ -74,9 +74,23 @@ pub(crate) trait Table: Send + Sync {
         token: IdempotencyToken<'_>,
         since_ms: u64,
     ) -> Result<TokenStatus, InfinoError>;
-    fn update(&self, predicate: Expr, batch: &RecordBatch) -> Result<MutationStats, InfinoError>;
-    fn update_rows(&self, predicate: Expr, rows: &[Value]) -> Result<MutationStats, InfinoError>;
-    fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError>;
+    fn update(
+        &self,
+        predicate: Expr,
+        batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError>;
+    fn update_rows(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError>;
+    fn delete(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError>;
     fn bm25_search(
         &self,
         column: &str,
@@ -114,6 +128,7 @@ pub(crate) trait Table: Send + Sync {
     ) -> Result<Vec<RecordBatch>, InfinoError>;
     fn count(&self, column: &str, query: &str, mode: BoolMode) -> Result<u64, InfinoError>;
     fn count_where(&self, predicates: &[Expr]) -> Result<Vec<u64>, InfinoError>;
+    fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError>;
     fn value_counts(&self, column: &str) -> Result<RecordBatch, InfinoError>;
     fn tokenize(&self, column: &str, text: &str) -> Result<Vec<String>, InfinoError>;
     fn vector_search(
@@ -159,6 +174,14 @@ pub(crate) trait Table: Send + Sync {
     /// public [`Supertable`]. Not part of any shipped surface.
     #[cfg(any(test, feature = "test-helpers"))]
     fn as_any(&self) -> &dyn Any;
+}
+
+/// `result`, once `table` has ended the query that produced it: a table that
+/// keeps only metadata between queries drops what the query read
+/// ([`SupertableHandle::forget_query_data`]).
+fn query_ended<T>(table: &SupertableHandle, result: T) -> T {
+    table.forget_query_data();
+    result
 }
 
 // The local (embedded) implementation forwards each operation to the engine
@@ -216,14 +239,37 @@ impl Table for SupertableHandle {
     ) -> Result<TokenStatus, InfinoError> {
         SupertableHandle::idempotency_token_status(self, token, since_ms)
     }
-    fn update(&self, predicate: Expr, batch: &RecordBatch) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::update(self, predicate, batch)
+    fn update(
+        &self,
+        predicate: Expr,
+        batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        query_ended(
+            self,
+            SupertableHandle::update_idempotent(self, predicate, batch, idempotency_token),
+        )
     }
-    fn update_rows(&self, predicate: Expr, rows: &[Value]) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::update_rows(self, predicate, rows)
+    fn update_rows(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        query_ended(
+            self,
+            SupertableHandle::update_rows_idempotent(self, predicate, rows, idempotency_token),
+        )
     }
-    fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
-        SupertableHandle::delete(self, predicate)
+    fn delete(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
+        query_ended(
+            self,
+            SupertableHandle::delete_idempotent(self, predicate, idempotency_token),
+        )
     }
     fn bm25_search(
         &self,
@@ -233,7 +279,10 @@ impl Table for SupertableHandle {
         opts: Bm25SearchOptions,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::bm25_search(self, column, query, k, opts, projection)
+        query_ended(
+            self,
+            SupertableHandle::bm25_search(self, column, query, k, opts, projection),
+        )
     }
     fn bm25_search_fields(
         &self,
@@ -242,7 +291,10 @@ impl Table for SupertableHandle {
         opts: &Bm25FieldsOptions,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::bm25_search_fields(self, clauses, k, opts, projection)
+        query_ended(
+            self,
+            SupertableHandle::bm25_search_fields(self, clauses, k, opts, projection),
+        )
     }
     fn token_match(
         &self,
@@ -251,7 +303,10 @@ impl Table for SupertableHandle {
         mode: BoolMode,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::token_match(self, column, query, mode, projection)
+        query_ended(
+            self,
+            SupertableHandle::token_match(self, column, query, mode, projection),
+        )
     }
     fn exact_match(
         &self,
@@ -259,7 +314,10 @@ impl Table for SupertableHandle {
         value: &str,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::exact_match(self, column, value, projection)
+        query_ended(
+            self,
+            SupertableHandle::exact_match(self, column, value, projection),
+        )
     }
     fn sorted_search(
         &self,
@@ -268,16 +326,22 @@ impl Table for SupertableHandle {
         k: usize,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::sorted_search(self, column, descending, k, projection)
+        query_ended(
+            self,
+            SupertableHandle::sorted_search(self, column, descending, k, projection),
+        )
     }
     fn count(&self, column: &str, query: &str, mode: BoolMode) -> Result<u64, InfinoError> {
-        SupertableHandle::count(self, column, query, mode)
+        query_ended(self, SupertableHandle::count(self, column, query, mode))
     }
     fn count_where(&self, predicates: &[Expr]) -> Result<Vec<u64>, InfinoError> {
-        SupertableHandle::count_where(self, predicates)
+        query_ended(self, SupertableHandle::count_where(self, predicates))
+    }
+    fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
+        query_ended(self, SupertableHandle::may_match(self, predicate))
     }
     fn value_counts(&self, column: &str) -> Result<RecordBatch, InfinoError> {
-        SupertableHandle::value_counts(self, column)
+        query_ended(self, SupertableHandle::value_counts(self, column))
     }
     fn tokenize(&self, column: &str, text: &str) -> Result<Vec<String>, InfinoError> {
         SupertableHandle::tokenize(self, column, text)
@@ -291,7 +355,10 @@ impl Table for SupertableHandle {
         filter: Option<VectorFilter<'_>>,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::vector_search(self, column, query, k, opts, filter, projection)
+        query_ended(
+            self,
+            SupertableHandle::vector_search(self, column, query, k, opts, filter, projection),
+        )
     }
     fn hybrid_search(
         &self,
@@ -304,16 +371,19 @@ impl Table for SupertableHandle {
         k: usize,
         projection: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>, InfinoError> {
-        SupertableHandle::hybrid_search(
+        query_ended(
             self,
-            text_column,
-            text_query,
-            mode,
-            vector_column,
-            vector_query,
-            opts,
-            k,
-            projection,
+            SupertableHandle::hybrid_search(
+                self,
+                text_column,
+                text_query,
+                mode,
+                vector_column,
+                vector_query,
+                opts,
+                k,
+                projection,
+            ),
         )
     }
     fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
@@ -436,6 +506,11 @@ impl Supertable {
     /// recent as `since_ms`, so whether it committed is unknown: pass the
     /// time the write was first attempted as `since_ms`, so that an expired
     /// token is never read as absent.
+    ///
+    /// A fence token whose writer another one replaced is refused with
+    /// [`InfinoError::Fenced`]: the table holds the later writer's number,
+    /// which does not say whether this write landed before the takeover,
+    /// and resending it is refused the same way.
     pub fn idempotency_token_status(
         &self,
         token: IdempotencyToken<'_>,
@@ -486,7 +561,10 @@ impl Supertable {
     /// again.
     ///
     /// An `idempotency_token` is recorded with the commit as
-    /// [`Self::append`] records one.
+    /// [`Self::append`] records one. With no batches the token is still
+    /// recorded, in a commit that adds no rows: a writer takes an
+    /// [`IdempotencyToken::Fence`] scope over this way, before it has rows
+    /// to write.
     pub fn commit_staged(
         &self,
         staged: &[StagedAppend],
@@ -564,13 +642,32 @@ impl Supertable {
     /// table handle run one at a time, so it can wait for another and block
     /// the calling thread; from async code, call it off the runtime's
     /// workers.
+    ///
+    /// Carries no idempotency token; [`Self::update_with_token`] takes one.
     pub fn update(
         &self,
         predicate: Expr,
         batch: &RecordBatch,
     ) -> Result<MutationStats, InfinoError> {
+        self.update_with_token(predicate, batch, None)
+    }
+
+    /// [`Self::update`] under an idempotency token, as [`Self::append`]
+    /// takes one: a token the table already records is a retry of an
+    /// update that committed, which changes nothing and returns empty
+    /// counts, and an [`IdempotencyToken::Fence`] of an epoch a later
+    /// writer has passed is refused with [`InfinoError::Fenced`] before
+    /// anything is written. The token is kept with the update until it
+    /// finishes, so recovery never replays an update of a writer another
+    /// one took over from. `None` is [`Self::update`].
+    pub fn update_with_token(
+        &self,
+        predicate: Expr,
+        batch: &RecordBatch,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         ensure_expr_within_connective_cap(&predicate)?;
-        self.inner.update(predicate, batch)
+        self.inner.update(predicate, batch, idempotency_token)
     }
 
     /// [`Self::update`] with the replacement rows given as JSON documents,
@@ -580,16 +677,50 @@ impl Supertable {
         predicate: Expr,
         rows: &[Value],
     ) -> Result<MutationStats, InfinoError> {
+        self.update_rows_with_token(predicate, rows, None)
+    }
+
+    /// [`Self::update_rows`] under an idempotency token, as
+    /// [`Self::update_with_token`] takes one.
+    pub fn update_rows_with_token(
+        &self,
+        predicate: Expr,
+        rows: &[Value],
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         ensure_expr_within_connective_cap(&predicate)?;
-        self.inner.update_rows(predicate, rows)
+        self.inner.update_rows(predicate, rows, idempotency_token)
     }
 
     /// Delete rows matching `predicate`. Like [`Self::update`], it runs
     /// beside appends in flight and can wait for another update or delete,
     /// so it can block the calling thread.
+    ///
+    /// Carries no idempotency token; [`Self::delete_with_token`] takes one.
     pub fn delete(&self, predicate: Expr) -> Result<MutationStats, InfinoError> {
+        self.delete_with_token(predicate, None)
+    }
+
+    /// [`Self::delete`] under an idempotency token. An
+    /// [`IdempotencyToken::Fence`] of an epoch a later writer has passed is
+    /// refused with [`InfinoError::Fenced`]: before the delete's plan is
+    /// written, and again, against the latest commit, before each round of
+    /// its tombstone writes. A delete records no token, so a retry runs
+    /// again and matches only the rows left.
+    ///
+    /// Tombstones are written to each superfile's sidecar outside the
+    /// table's commit, so the later checks cannot be atomic with them: a
+    /// delete paused after one, and before that round's tombstone writes,
+    /// still removes those rows after another writer took the scope over,
+    /// and a delete refused after an earlier round keeps the rows that round
+    /// removed. Those are only rows committed before the takeover.
+    pub fn delete_with_token(
+        &self,
+        predicate: Expr,
+        idempotency_token: Option<IdempotencyToken<'_>>,
+    ) -> Result<MutationStats, InfinoError> {
         ensure_expr_within_connective_cap(&predicate)?;
-        self.inner.delete(predicate)
+        self.inner.delete(predicate, idempotency_token)
     }
 
     /// Ranked BM25 full-text search over one FTS column.
@@ -729,6 +860,40 @@ impl Supertable {
             ensure_expr_within_connective_cap(predicate)?;
         }
         self.inner.count_where(predicates)
+    }
+
+    /// Whether some live row may hold `predicate`, as the table's statistics
+    /// tell it, with no query planned: `false` when they prove that no row
+    /// does, `true` otherwise.
+    ///
+    /// The answer is the one a query under `WHERE predicate` reaches before
+    /// it reads a file: the per-file minimums and maximums, value sets, null
+    /// counts and term indexes skip every file that cannot hold a match, and
+    /// `false` means they skipped them all. So `true` is not a promise that
+    /// a row matches: a condition the statistics cannot test, a deleted row,
+    /// or a value inside a file's range that the file does not hold all
+    /// leave it `true`. A caller with many tables to query under one
+    /// `WHERE` can skip those that answer `false`, as their query would
+    /// return no row.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use infino::arrow_array::{Int64Array, RecordBatch};
+    /// # use infino::arrow_schema::{DataType, Field, Schema};
+    /// # use infino::{connect, IndexSpec};
+    /// # use datafusion::prelude::{col, lit};
+    /// # let db = connect("memory://")?;
+    /// # let schema = Arc::new(Schema::new(vec![Field::new("price", DataType::Int64, false)]));
+    /// let orders = db.create_table("orders", schema.clone(), IndexSpec::new())?;
+    /// # let prices = Int64Array::from(vec![5, 50, 500]);
+    /// # orders.append(&RecordBatch::try_new(schema, vec![Arc::new(prices)])?, None)?;
+    /// assert!(orders.may_match(&col("price").lt(lit(100_i64)))?);
+    /// assert!(!orders.may_match(&col("price").gt(lit(1000_i64)))?);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
+        ensure_expr_within_connective_cap(predicate)?;
+        self.inner.may_match(predicate)
     }
 
     /// `column`'s rows grouped by value: the rows of
@@ -902,6 +1067,12 @@ impl Supertable {
     }
 
     /// Optimize (compact) the table.
+    ///
+    /// On a connection built with [`ConnectOptions::with_lazy_manifest`],
+    /// compaction and the adjacency refresh are refused with
+    /// [`OptimizeError::Unsupported`].
+    ///
+    /// [`ConnectOptions::with_lazy_manifest`]: crate::ConnectOptions::with_lazy_manifest
     pub fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
         self.inner.optimize(opts)
     }
@@ -957,6 +1128,12 @@ impl Supertable {
     /// over once it is older than
     /// [`ReindexOptions::stale_seal_timeout_ms`], which is the knob to
     /// lower when a crash is known rather than suspected.
+    ///
+    /// Refused with [`ReindexError::Unsupported`] on a connection built with
+    /// [`ConnectOptions::with_lazy_manifest`], as are [`Self::index_staleness`]
+    /// and [`Self::reindex_plan`].
+    ///
+    /// [`ConnectOptions::with_lazy_manifest`]: crate::ConnectOptions::with_lazy_manifest
     pub fn reindex(&self, opts: &ReindexOptions) -> Result<ReindexReport, ReindexError> {
         self.inner.reindex(opts)
     }

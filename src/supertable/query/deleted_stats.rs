@@ -108,6 +108,17 @@ impl CachedRows {
 }
 
 impl DeletedStatsCache {
+    /// Drop every kept statistic.
+    pub(crate) fn clear(&self) {
+        self.kept.clear();
+    }
+
+    /// Bytes of the kept statistics.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.kept.bytes()
+    }
+
     /// The statistics of exactly `rows` of `superfile`'s column `field`,
     /// read as `data_type`.
     pub(crate) fn get(
@@ -232,12 +243,13 @@ impl<'a> LiveColumn<'a> {
 
     /// Whether the column holds no value in any row written.
     fn no_values(&self) -> bool {
-        self.lacks || self.stored.is_some_and(|stats| stats.all_null())
+        self.lacks || self.stored.as_ref().is_some_and(|stats| stats.all_null())
     }
 
     /// The stored null count.
     fn nulls(&self) -> Result<u64, Unknown> {
         self.stored
+            .as_ref()
             .and_then(|stats| stats.null_count())
             .ok_or(Unknown::Scan)
     }
@@ -299,6 +311,7 @@ impl<'a> LiveColumn<'a> {
         }
         let stored = self
             .stored
+            .as_ref()
             .and_then(|stats| stats.sum())
             .ok_or(Unknown::Scan)?;
         if self.deleted > 0 {
@@ -324,7 +337,7 @@ impl<'a> LiveColumn<'a> {
         if self.no_values() || self.all_deleted() {
             return Ok(LiveBound::Exact(None));
         }
-        let stats = self.stored.ok_or(Unknown::Scan)?;
+        let stats = self.stored.as_ref().ok_or(Unknown::Scan)?;
         let (min, max_value) = stats.min_max_values().ok_or(Unknown::Scan)?;
         let (bound, other) = match max {
             false => (min, max_value),
@@ -409,7 +422,7 @@ impl<'a> LiveColumn<'a> {
         if self.no_values() {
             return Ok(CountsChange::Unchanged);
         }
-        let stats = self.stored.ok_or(Unknown::Scan)?;
+        let stats = self.stored.as_ref().ok_or(Unknown::Scan)?;
         if !stats.has_value_table() {
             return Err(Unknown::Scan);
         }
@@ -696,6 +709,7 @@ mod tests {
             query::{
                 covered_agg::{
                     TERM_COUNTS_MIN_ROWS_PER_TERM, TERM_COUNTS_TABLE, grouping_from_terms,
+                    reads_a_table,
                 },
                 provider::SupertableProvider,
                 sql::value_count_schema,
@@ -898,7 +912,7 @@ mod tests {
         t.delete(FIRST_RUN);
         let reader = t.reader();
         assert_matches_scan(&reader, GROUPED, GROUPED_SCAN);
-        assert!(!explain(&reader, GROUPED).contains("TableScan"));
+        assert!(!reads_a_table(&explain(&reader, GROUPED)));
         let superfile = superfile_ids(&reader)[0];
         let cache = reader.deleted_stats();
         let first: RoaringBitmap = FIRST_RUN.map(|k| k as u32).collect();
@@ -910,7 +924,7 @@ mod tests {
         t.delete(SECOND_RUN);
         let reader = t.reader();
         assert_matches_scan(&reader, GROUPED, GROUPED_SCAN);
-        assert!(!explain(&reader, GROUPED).contains("TableScan"));
+        assert!(!reads_a_table(&explain(&reader, GROUPED)));
         let both: RoaringBitmap = FIRST_RUN.chain(SECOND_RUN).map(|k| k as u32).collect();
         assert_eq!(
             cache.rows_of(superfile, v_id(&reader)).as_deref(),

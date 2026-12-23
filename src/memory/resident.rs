@@ -7,25 +7,30 @@
 //! streams between its operators are never reserved. This reads what a
 //! container or cgroup memory limit kills on instead — the process's anonymous
 //! resident memory — and ends a running statement once it passes the
-//! process's limit.
+//! process's limit, unless letting go of what is kept between queries
+//! (`kept`), or of what a statement stopped lately left behind, brings it back
+//! under, or another statement is what fills it (`statement`).
 //!
 //! The limit is resolved once per process: `memory.process_limit_bytes` from
 //! config when it is set (`0` sets none), otherwise [`CGROUP_LIMIT_PERCENT`]
-//! of the process's cgroup memory limit — the lowest `memory.high` or
+//! of the process's cgroup memory limit, less where that leaves too little
+//! room ([`LEAST_ROOM`]) — the lowest `memory.high` or
 //! `memory.max` from its cgroup v2 directory up to the root
 //! (`runtime_metrics::rss::cgroup_memory_limit_bytes`). With neither, there
 //! is no limit.
 //!
 //! One sampler thread serves the whole process. While at least one statement is
-//! watching it reads `RssAnon` every [`SAMPLE_EVERY`] and publishes the reading
-//! on a `watch` channel; with none watching it parks. A plain thread, not a
+//! watching it reads `RssAnon`, more often the closer the process is to its
+//! limit ([`sample_after`]), and publishes the reading
+//! on a `watch` channel; with none watching it parks, and another thread gives a
+//! stopped statement's memory back to the OS ([`statement_stopped`]). A plain thread, not a
 //! runtime timer: a statement's CPU-bound partitions can hold every runtime
 //! worker for a whole batch, and a timer needs a free worker to fire.
 
 use std::{
     future::pending,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, LazyLock, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, Thread},
@@ -33,26 +38,112 @@ use std::{
 };
 
 use datafusion::error::DataFusionError;
-use tokio::sync::watch;
+use tokio::{
+    sync::{Mutex as AsyncMutex, watch},
+    task::spawn_blocking,
+};
 use tracing::{info, warn};
 
 use crate::{
     config,
-    runtime_metrics::rss::{cgroup_memory_limit_bytes, status_anon_rss_bytes},
+    runtime_bridge::collect_on_query_workers,
+    runtime_metrics::rss::{
+        cgroup_memory_limit_bytes, purge_allocator, purge_at_once, status_anon_rss_bytes,
+    },
 };
 
-/// How often the sampler reads the process's anonymous memory while a
-/// statement is watching. Growth that lasts longer than this is seen; a
-/// shorter spike may not be.
+/// The longest the sampler goes between two reads of the process's anonymous
+/// memory while a statement is watching.
 const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+
+/// The shortest: at the limit, or over it. A read takes about 20 µs.
+const SAMPLE_AT_LIMIT: Duration = Duration::from_millis(2);
+
+/// Bytes a second the process is taken to grow by at most, to read it again before it can pass its
+/// limit unseen. A join feeding a sort was measured at 28 GiB a second on 8 cores.
+const FASTEST_GROWTH: f64 = (64u64 << 30) as f64;
+
+/// How long after a statement is stopped its memory is looked for: work it had already started
+/// frees its memory only when it finishes.
+const STOPPED_LATELY: Duration = Duration::from_secs(10);
+
+/// In that time, how often freed memory is given back to the OS while no statement is
+/// watching.
+const IDLE_PURGE_EVERY: Duration = Duration::from_secs(1);
+
+/// It does so only past this share of the limit, so a process with room to spare keeps its pages
+/// for the next statement.
+const IDLE_PURGE_PERCENT: u64 = 50;
+
+/// The idle purger spends at most one part in this many of the time purging: on glibc a purge holds
+/// up every thread that allocates, Python's and Node's own included.
+const IDLE_PURGE_SHARE: u32 = 20;
+
+/// The share of the process memory limit, in percent, past which freed memory goes back to the
+/// OS at once (see [`purge_at_once`]): the same three quarters past which cached metadata counts
+/// the process as short of memory.
+const PURGE_AT_ONCE_PERCENT: u64 = 75;
+
+/// When a statement was last stopped, or the last of a stopped one's work finished.
+static LAST_STOP: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// When the last of a stopped statement's work finished, and let its memory go.
+static LAST_LET_GO: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// When the last hand-back of freed memory ([`hand_back_freed`]) started, by whoever called it: a
+/// statement making room, or the idle purger. A statement waiting for room reads it to skip a
+/// last hand-back when one started while it waited ([`handed_back_since`]).
+static LAST_HAND_BACK: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How far past its limit the process may get, as a fraction of the limit, while what should
+/// bring it back under is under way ([`tolerance`]).
+const TOLERANCE_DIVISOR: u64 = 12;
+
+/// The most of the room between the limit and the cgroup's that may be, in percent.
+const TOLERANCE_ROOM_PERCENT: u64 = 75;
+
+/// The cgroup's memory limit, read on first use.
+static CGROUP_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+
+/// How long after a hand-back that left the process over its limit the next waits, unless a
+/// stopped statement let memory go since. A burst of statements over the limit costs one
+/// hand-back.
+const HAND_BACK_EVERY: Duration = SAMPLE_EVERY;
+
+/// How long a statement that finds the process over its limit waits for room before it is refused:
+/// a stopped statement holds its memory until the work it had already started finishes. An update
+/// or delete holds its table's writer while its own scan waits.
+pub(crate) const ROOM_WAIT: Duration = Duration::from_secs(1);
+
+/// After a hand-back that left the process over, the next also waits this many times as long as
+/// its purges took, up to [`LONGEST_REST`]: on a large heap each is slow and holds up allocation.
+const FUTILE_REST: u32 = 4;
+
+/// Half the time a statement waits for room, so a second hand-back falls inside its wait: memory a
+/// statement that finished meanwhile freed is given back before the waiting one is refused.
+pub(crate) const LONGEST_REST: Duration = Duration::from_millis(ROOM_WAIT.as_millis() as u64 / 2);
+
+/// The hand-back every statement over the limit shares.
+static HAND_BACK: LazyLock<HandBack> =
+    LazyLock::new(|| HandBack::new(HAND_BACK_EVERY, let_go_since));
 
 /// The sampler thread's name, as a stack dump shows it.
 const SAMPLER_THREAD_NAME: &str = "infino-rss-sampler";
+
+/// The same for the thread that gives a stopped statement's memory back.
+const IDLE_PURGER_THREAD_NAME: &str = "infino-idle-purge";
 
 /// The share of the cgroup memory limit the process limit is set at: the rest
 /// is left for the page cache and for what is already in flight when a
 /// statement is refused.
 const CGROUP_LIMIT_PERCENT: u64 = 90;
+
+/// The least that is left. What a refused statement still takes before it stops is the batches its
+/// tasks are building, whatever the limit: up to 314 MiB was measured on 8 cores.
+const LEAST_ROOM: u64 = 512 << 20;
+
+/// The least room is never more than this fraction of the cgroup's limit.
+const LEAST_ROOM_DIVISOR: u64 = 4;
 
 /// Divisor turning a percent into a fraction.
 const PERCENT: u64 = 100;
@@ -109,14 +200,15 @@ fn configured_or_cgroup_limit() -> Option<u64> {
 }
 
 /// The SQL limit for a cgroup limit of `bytes`: [`CGROUP_LIMIT_PERCENT`] of
-/// it, exact across the whole range, and never 0, which would read as no
+/// it, or less where that leaves under [`LEAST_ROOM`]. Exact across the whole range, and never 0, which would read as no
 /// limit. The whole hundreds and the remainder are scaled apart: scaling all
 /// of `bytes` first would overflow near `u64::MAX`, and dividing first would
 /// round a limit under 100 bytes away.
 fn share_of_cgroup_limit(bytes: u64) -> u64 {
     let share =
         bytes / PERCENT * CGROUP_LIMIT_PERCENT + bytes % PERCENT * CGROUP_LIMIT_PERCENT / PERCENT;
-    share.max(1)
+    let room = LEAST_ROOM.min(bytes / LEAST_ROOM_DIVISOR);
+    share.min(bytes - room).max(1)
 }
 
 /// The shared sampler: the channel its readings go out on, and its thread, to
@@ -166,18 +258,30 @@ fn start_sampler() -> Option<Sampler> {
     let spawned = thread::Builder::new()
         .name(SAMPLER_THREAD_NAME.to_string())
         .spawn(move || {
+            let mut woken = Instant::now();
             loop {
                 // Nobody watching: sleep until a statement subscribes and
                 // unparks this thread. An unpark that lands before the park
                 // makes the park return at once, so no wake is lost.
                 if publish.receiver_count() == 0 {
+                    // No statement runs to read the process for, so freed memory goes back after
+                    // the usual delay again, however the last one ended.
+                    purge_at_once(false);
                     thread::park();
                     continue;
                 }
-                if let Some(anon) = status_anon_rss_bytes() {
-                    publish.send_replace(anon);
+                let (anon, limit) = (status_anon_rss_bytes(), process_limit());
+                purge_at_once(past_purge_line(anon, limit));
+                if let Some(anon) = anon {
+                    // Every watching statement wakes for a reading, so one under the limit is
+                    // only passed on as often as the slowest samples.
+                    let over = limit.is_none_or(|limit| anon > limit);
+                    if over || woken.elapsed() >= SAMPLE_EVERY {
+                        publish.send_replace(anon);
+                        woken = Instant::now();
+                    }
                 }
-                thread::sleep(SAMPLE_EVERY);
+                thread::sleep(sample_after(anon, limit));
             }
         });
     match spawned {
@@ -196,6 +300,68 @@ fn start_sampler() -> Option<Sampler> {
     }
 }
 
+/// The thread that gives a stopped statement's memory back while no statement is watching. Not the
+/// sampler: returning gigabytes takes a while, and a statement that started meanwhile would grow
+/// with nobody reading the process. `None` if it could not start; the next statement to find the
+/// process over its limit still gives the memory back.
+static IDLE_PURGER: OnceLock<Option<Thread>> = OnceLock::new();
+
+fn start_idle_purger() -> Option<Thread> {
+    thread::Builder::new()
+        .name(IDLE_PURGER_THREAD_NAME.to_string())
+        .spawn(|| {
+            let mut last = None;
+            loop {
+                if !stopped_lately() {
+                    thread::park();
+                    continue;
+                }
+                thread::park_timeout(IDLE_PURGE_EVERY);
+                let watched = SAMPLER
+                    .get()
+                    .is_some_and(|sampler| sampler.readings.receiver_count() > 0);
+                let line = process_limit().map(|limit| limit / PERCENT * IDLE_PURGE_PERCENT);
+                if !watched
+                    && line.and_then(process_over_limit).is_some()
+                    && idle_purge_due(last, Instant::now(), let_go_since)
+                {
+                    let started = Instant::now();
+                    last = Some((started, hand_back_freed_everywhere()));
+                }
+            }
+        })
+        .ok()
+        .map(|handle| handle.thread().clone())
+}
+
+/// Whether the idle purger may purge again at `now`, after the `last` one's start and how long it
+/// took: once it is [`IDLE_PURGE_SHARE`] times that ago, or a stopped statement let memory go since.
+fn idle_purge_due(
+    last: Option<(Instant, Duration)>,
+    now: Instant,
+    let_go_since: impl Fn(Instant) -> bool,
+) -> bool {
+    last.is_none_or(|(started, took)| {
+        now.saturating_duration_since(started) >= took * IDLE_PURGE_SHARE || let_go_since(started)
+    })
+}
+
+/// Whether `anon` is past [`PURGE_AT_ONCE_PERCENT`] of `limit`; never without both.
+fn past_purge_line(anon: Option<u64>, limit: Option<u64>) -> bool {
+    anon.zip(limit)
+        .is_some_and(|(anon, limit)| anon > limit / PERCENT * PURGE_AT_ONCE_PERCENT)
+}
+
+/// How long after reading `anon` the sampler reads again: the time the process needs to grow to
+/// `limit` at [`FASTEST_GROWTH`].
+fn sample_after(anon: Option<u64>, limit: Option<u64>) -> Duration {
+    let (Some(anon), Some(limit)) = (anon, limit) else {
+        return SAMPLE_EVERY;
+    };
+    let room = limit.saturating_sub(anon) as f64;
+    Duration::from_secs_f64(room / FASTEST_GROWTH).clamp(SAMPLE_AT_LIMIT, SAMPLE_EVERY)
+}
+
 /// The last reading [`recent_anon_rss_bytes`] took, and when.
 static RECENT: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
 
@@ -203,25 +369,44 @@ static RECENT: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
 /// [`SAMPLE_EVERY`] old: for callers that ask far more often than memory moves, as a full-text
 /// query does once per file it opens. Reads even while no statement watches the sampler.
 pub(crate) fn recent_anon_rss_bytes() -> Option<u64> {
-    reading_within(&RECENT, Instant::now(), status_anon_rss_bytes)
+    reading_within(&RECENT, Instant::now(), status_anon_rss_bytes).1
+}
+
+/// [`recent_anon_rss_bytes`] with when it was read: a later time is a new reading, which shows
+/// what was allocated before it.
+pub(crate) fn recent_anon_rss_reading() -> Option<(Instant, u64)> {
+    let (taken, bytes) = reading_within(&RECENT, Instant::now(), status_anon_rss_bytes);
+    bytes.map(|bytes| (taken, bytes))
+}
+
+/// Give the memory the allocator holds freed back to the OS, and forget the last reading, which
+/// still counts it: the next [`recent_anon_rss_bytes`] reads the process again. Returns how long the
+/// purge took.
+pub(crate) fn hand_back_freed() -> Duration {
+    *LAST_HAND_BACK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    let took = purge_allocator();
+    *RECENT.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    took
 }
 
 /// The reading in `last` while it is younger than [`SAMPLE_EVERY`] at `now`, else a new one from
-/// `read`, kept in `last`.
+/// `read`, kept in `last`; with when it was taken.
 fn reading_within(
     last: &Mutex<Option<(Instant, Option<u64>)>>,
     now: Instant,
     read: impl FnOnce() -> Option<u64>,
-) -> Option<u64> {
+) -> (Instant, Option<u64>) {
     let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((taken, bytes)) = *last
         && now.saturating_duration_since(taken) < SAMPLE_EVERY
     {
-        return bytes;
+        return (taken, bytes);
     }
     let bytes = read();
     *last = Some((now, bytes));
-    bytes
+    (now, bytes)
 }
 
 /// The process's anonymous resident bytes, if they are over `limit` now: one
@@ -230,9 +415,117 @@ pub(crate) fn process_over_limit(limit: u64) -> Option<u64> {
     status_anon_rss_bytes().filter(|&anon| anon > limit)
 }
 
+/// [`process_over_limit`], read again after `make_room` gives back memory no statement uses, if
+/// the process reads over `limit`. `make_room` reads the process once it is done, and says how long
+/// its purges took.
+///
+/// Memory a statement frees goes back to the allocator, which returns it to the OS only later, once
+/// some thread allocates or collects again. With no statement running none may, and the next start
+/// would be refused for memory no statement holds.
+///
+/// `kept_can_go` says whether `make_room` may let go of enough of what is kept between queries for
+/// a process at the given bytes: then it runs however lately one did not help. `longest_rest` caps
+/// the wait after a slow one ([`LONGEST_REST`]).
+pub(crate) async fn process_over_limit_after_hand_back(
+    limit: u64,
+    longest_rest: Duration,
+    kept_can_go: impl Fn(u64) -> bool,
+    make_room: impl FnOnce() -> (Option<u64>, Duration) + Send + 'static,
+) -> Option<u64> {
+    HAND_BACK
+        .over_after(
+            || process_over_limit(limit),
+            longest_rest,
+            kept_can_go,
+            make_room,
+        )
+        .await
+}
+
+/// A hand-back that left the process over its limit.
+struct Futile {
+    started: Instant,
+    ended: Instant,
+    /// How long it spent purging the allocator, which is what holds up other threads.
+    purging: Duration,
+}
+
+/// [`hand_back_freed`], and the same on every query worker, where a statement's partitions free
+/// most of what they used: what the workers give back leaves the process shortly after this
+/// returns. Returns how long the purge here took.
+pub(crate) fn hand_back_freed_everywhere() -> Duration {
+    let took = hand_back_freed();
+    collect_on_query_workers();
+    took
+}
+
+/// One hand-back at a time. After one that left the process over its limit, the next waits
+/// `every`, or longer if that one was slow ([`futile_rest`]), unless a stopped statement let memory
+/// go since that one started, or what is kept between queries can go.
+pub(crate) struct HandBack {
+    /// The last hand-back, if it left the process over its limit. Held
+    /// while one runs, by the hand-back itself: it runs on if the statement that started it is
+    /// dropped, and two at once would each let go of what is kept for the same excess.
+    last: Arc<AsyncMutex<Option<Futile>>>,
+    every: Duration,
+    /// Whether a stopped statement let memory go after an instant.
+    let_go_since: fn(Instant) -> bool,
+}
+
+impl HandBack {
+    pub(crate) fn new(every: Duration, let_go_since: fn(Instant) -> bool) -> Self {
+        Self {
+            last: Arc::new(AsyncMutex::new(None)),
+            every,
+            let_go_since,
+        }
+    }
+
+    /// `over`'s reading of a process over its limit, if it is still over after `purge` gives back
+    /// what nothing uses and reads it again. One caller purges at a time, off the runtime's
+    /// workers, as returning gigabytes takes a while, and only while the process still reads over:
+    /// the others wait for it, then read again.
+    pub(crate) async fn over_after(
+        &self,
+        over: impl Fn() -> Option<u64>,
+        longest_rest: Duration,
+        kept_can_go: impl Fn(u64) -> bool,
+        purge: impl FnOnce() -> (Option<u64>, Duration) + Send + 'static,
+    ) -> Option<u64> {
+        over()?;
+        let mut last = Arc::clone(&self.last).lock_owned().await;
+        // A start that waited may find the hand-back it waited on brought the process under.
+        let anon = over()?;
+        let resting = last.as_ref().is_some_and(|futile| {
+            let rest = futile_rest(futile.purging).min(longest_rest);
+            futile.ended.elapsed() < self.every.max(rest) && !(self.let_go_since)(futile.started)
+        });
+        if resting && !kept_can_go(anon) {
+            return Some(anon);
+        }
+        spawn_blocking(move || {
+            let started = Instant::now();
+            let (after, purging) = purge();
+            *last = after.map(|_| Futile {
+                started,
+                ended: Instant::now(),
+                purging,
+            });
+            after
+        })
+        .await
+        .unwrap_or(Some(anon))
+    }
+}
+
+/// How long to leave the allocator alone after a hand-back that spent `purging` and did not help.
+fn futile_rest(purging: Duration) -> Duration {
+    (purging * FUTILE_REST).min(LONGEST_REST)
+}
+
 /// Resolves with the process's anonymous resident bytes once a sample passes
-/// `limit`, and never otherwise. The caller checks the process once before it
-/// starts ([`process_over_limit`]); this follows the sampler from there. Where
+/// `limit`, and never otherwise. The caller checks the process before it
+/// starts ([`process_over_limit_after_hand_back`]); this follows the sampler from there. Where
 /// the reading is unavailable (not Linux) it never resolves.
 pub(crate) async fn process_limit_exceeded(limit: u64) -> u64 {
     let Some(sampler) = sampler() else {
@@ -251,6 +544,62 @@ pub(crate) async fn process_limit_exceeded(limit: u64) -> u64 {
     pending().await
 }
 
+/// The bytes the process may be past `limit` by before a running statement is refused whatever
+/// else would help: none where the limit leaves no room before the cgroup's.
+pub(crate) fn tolerance(limit: u64) -> u64 {
+    tolerance_under(limit, *CGROUP_LIMIT.get_or_init(cgroup_memory_limit_bytes))
+}
+
+fn tolerance_under(limit: u64, cgroup: Option<u64>) -> u64 {
+    let share = limit / TOLERANCE_DIVISOR;
+    cgroup.map_or(share, |cgroup| {
+        share.min(cgroup.saturating_sub(limit) / PERCENT * TOLERANCE_ROOM_PERCENT)
+    })
+}
+
+/// Note that a statement was refused or cancelled while it ran, and wake the thread that gives its
+/// memory back: the allocator keeps what it frees, and nothing else returns it while the process
+/// is idle.
+pub(crate) fn statement_stopped() {
+    *LAST_STOP.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    if process_limit().is_some()
+        && let Some(purger) = IDLE_PURGER.get_or_init(start_idle_purger)
+    {
+        purger.unpark();
+    }
+}
+
+/// Whether a statement was stopped in the last [`STOPPED_LATELY`], so memory it freed may still
+/// count against the process.
+pub(crate) fn stopped_lately() -> bool {
+    LAST_STOP
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| at.elapsed() < STOPPED_LATELY)
+}
+
+/// Note that the last of a stopped statement's work has finished, so its memory can be given back.
+pub(crate) fn stopped_memory_let_go() {
+    *LAST_LET_GO.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    statement_stopped();
+}
+
+/// Whether a stopped statement's memory was let go after `then`.
+pub(crate) fn let_go_since(then: Instant) -> bool {
+    LAST_LET_GO
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| at > then)
+}
+
+/// Whether a hand-back of freed memory started after `then`.
+pub(crate) fn handed_back_since(then: Instant) -> bool {
+    LAST_HAND_BACK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some_and(|at| at > then)
+}
+
 /// The refusal a statement ends with when the process passes its limit. It
 /// goes out as `ResourcesExhausted`, the channel the memory pool refuses
 /// through, so it reaches the caller as an over-budget error.
@@ -261,20 +610,47 @@ pub(crate) fn over_process_limit(anon: u64, limit: u64) -> DataFusionError {
     ))
 }
 
+/// [`over_process_limit`] for a statement that waited, before it started, for stopped statements
+/// that still hold `draining` bytes.
+pub(crate) fn over_process_limit_while_draining(
+    anon: u64,
+    limit: u64,
+    draining: u64,
+) -> DataFusionError {
+    if draining == 0 {
+        return over_process_limit(anon, limit);
+    }
+    DataFusionError::ResourcesExhausted(format!(
+        "during SQL query, process anonymous resident memory {anon} B is over the \
+         {limit} B process memory limit, while statements stopped earlier still hold {draining} B"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
         cell::Cell,
-        sync::{Barrier, atomic::AtomicUsize},
+        pin::pin,
+        sync::{
+            Barrier,
+            atomic::{AtomicBool, AtomicUsize},
+        },
     };
 
-    use tokio::{runtime::Runtime, time::timeout};
+    use futures::{join, poll};
+    use tokio::{
+        runtime::{Builder, Runtime},
+        sync::Barrier as AsyncBarrier,
+        time::{sleep, timeout},
+    };
 
     use super::*;
 
     /// Longer than several samples, so a limit that was going to trip would
     /// have.
     const SETTLE: Duration = Duration::from_millis(500);
+    /// A purge of a heap of several gigabytes on glibc.
+    const SLOW_PURGE: Duration = Duration::from_millis(200);
     /// What the test starters return once they succeed.
     const STARTED: u32 = 7;
     /// Calls racing to start the same value at once.
@@ -284,8 +660,9 @@ mod tests {
     const START_TAKES: Duration = Duration::from_millis(50);
     /// The worker unit's throttle (`memory.high`).
     const WORKER_HIGH: u64 = 7_516_192_768;
-    /// A limit that is not a whole number of hundreds, so the remainder counts.
-    const NOT_WHOLE_HUNDREDS: u64 = 199;
+    /// Cgroup limits the least room decides for: a small one, and the most it does.
+    const SMALL_CGROUP: u64 = 1 << 30;
+    const ROOM_DECIDES_UP_TO: u64 = 5 << 30;
     /// Anonymous memory the first and a later reading report.
     const FIRST_ANON: u64 = 1 << 30;
     const LATER_ANON: u64 = 2 << 30;
@@ -301,11 +678,64 @@ mod tests {
 
     #[test]
     fn the_sql_limit_is_ninety_percent_of_the_cgroups_and_never_rounds_to_none() {
-        for bytes in [WORKER_HIGH, NOT_WHOLE_HUNDREDS, u64::MAX - 1, u64::MAX] {
+        for bytes in [ROOM_DECIDES_UP_TO, WORKER_HIGH, u64::MAX - 1, u64::MAX] {
             assert_eq!(share_of_cgroup_limit(bytes), wide_share(bytes), "{bytes}");
         }
         // Below 100 bytes the exact share is 0, which would read as no limit.
         assert_eq!(share_of_cgroup_limit(1), 1);
+    }
+
+    #[test]
+    fn a_small_cgroup_keeps_room_for_what_is_in_flight() {
+        // What a refused statement still takes does not shrink with the cgroup: from where a
+        // quarter of it reaches the least room up to where the tenth left by the share does.
+        let quarter_reaches = LEAST_ROOM * LEAST_ROOM_DIVISOR;
+        for bytes in [
+            quarter_reaches,
+            quarter_reaches + 1,
+            3 * SMALL_CGROUP,
+            ROOM_DECIDES_UP_TO - 1,
+            ROOM_DECIDES_UP_TO,
+        ] {
+            assert_eq!(share_of_cgroup_limit(bytes), bytes - LEAST_ROOM, "{bytes}");
+        }
+        // Past it the share leaves more than the least room.
+        let past = ROOM_DECIDES_UP_TO + PERCENT;
+        assert_eq!(share_of_cgroup_limit(past), wide_share(past));
+        // Never more than a quarter of it, so a small one still runs SQL.
+        for bytes in [SMALL_CGROUP, quarter_reaches - LEAST_ROOM_DIVISOR] {
+            assert_eq!(share_of_cgroup_limit(bytes), bytes - bytes / 4, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn the_tolerance_stays_within_the_room_before_the_cgroup_limit() {
+        let default_limit = share_of_cgroup_limit(WORKER_HIGH);
+        let room = WORKER_HIGH - default_limit;
+        let default = tolerance_under(default_limit, Some(WORKER_HIGH));
+        assert!(default > room / 2 && default < room, "{default} of {room}");
+        // A limit set close to the cgroup's gets a share of what is left, one past it nothing.
+        let close = tolerance_under(WORKER_HIGH - PERCENT, Some(WORKER_HIGH));
+        assert_eq!(close, TOLERANCE_ROOM_PERCENT);
+        assert_eq!(tolerance_under(WORKER_HIGH + 1, Some(WORKER_HIGH)), 0);
+        assert_eq!(
+            tolerance_under(WORKER_HIGH, None),
+            WORKER_HIGH / TOLERANCE_DIVISOR
+        );
+    }
+
+    #[test]
+    fn the_closer_to_the_limit_the_sooner_the_next_sample() {
+        // What the process can grow by between two of the slowest samples.
+        let far = (FASTEST_GROWTH * SAMPLE_EVERY.as_secs_f64()) as u64;
+        let limit = 4 * far;
+        let after = |anon| sample_after(Some(anon), Some(limit));
+        assert_eq!(after(0), SAMPLE_EVERY);
+        assert_eq!(after(limit - far / 2), SAMPLE_EVERY / 2);
+        assert_eq!(after(limit), SAMPLE_AT_LIMIT);
+        assert_eq!(after(limit + 1), SAMPLE_AT_LIMIT);
+        assert_eq!(sample_after(None, Some(limit)), SAMPLE_EVERY);
+        assert_eq!(sample_after(Some(limit), None), SAMPLE_EVERY);
     }
 
     #[test]
@@ -403,7 +833,7 @@ mod tests {
         ];
         for (i, (now, reading, want, read_count)) in asks.into_iter().enumerate() {
             assert_eq!(
-                reading_within(&last, now, || read(reading)),
+                reading_within(&last, now, || read(reading)).1,
                 want,
                 "ask {i}"
             );
@@ -412,10 +842,392 @@ mod tests {
     }
 
     #[test]
+    fn giving_memory_back_takes_a_new_reading() {
+        // A reading, memory given back, and a reading again, all inside the time a reading is kept.
+        // This test pins that the cache stops seeing the memory it gave back as still held.
+        let taken = || reading_within(&RECENT, Instant::now(), status_anon_rss_bytes).0;
+        let before = taken();
+        hand_back_freed();
+        assert!(taken() > before, "the old reading was kept");
+    }
+
+    #[test]
     fn the_refusal_is_a_resources_exhausted_error() {
         assert!(matches!(
             over_process_limit(2, 1),
             DataFusionError::ResourcesExhausted(msg) if msg.contains("process memory limit")
         ));
+    }
+
+    /// Over the limit at any reading.
+    const OVER: u64 = 1 << 33;
+    /// How long a test hand-back takes: long enough that starts racing it would each run their
+    /// own without the lock.
+    const HAND_BACK_TAKES: Duration = Duration::from_millis(50);
+    /// A window no test outlives.
+    const NEVER_AGAIN: Duration = Duration::from_secs(3600);
+    /// How long a start that must not wait on a hand-back is given: far longer than one read takes.
+    const NEVER_WAITS: Duration = Duration::from_secs(5);
+
+    /// No stopped statement lets memory go, so the window alone decides.
+    fn never_let_go(_: Instant) -> bool {
+        false
+    }
+
+    /// No cache has anything to let go.
+    fn nothing_kept(_: u64) -> bool {
+        false
+    }
+
+    /// A test hand-back that counts itself in `purges` and reads `after` once it is done.
+    fn counting(
+        purges: &Arc<AtomicUsize>,
+        after: Option<u64>,
+    ) -> impl FnOnce() -> (Option<u64>, Duration) + Send + 'static {
+        let purges = Arc::clone(purges);
+        move || {
+            purges.fetch_add(1, Ordering::AcqRel);
+            (after, Duration::ZERO)
+        }
+    }
+
+    /// A start over the limit hands back before it is refused: it goes ahead once the process reads
+    /// under the limit again, and is refused only if it still reads over. Under the limit, nothing
+    /// is handed back.
+    #[tokio::test]
+    async fn a_start_over_the_limit_is_refused_only_if_a_hand_back_leaves_it_over() {
+        for (freed, refused) in [(true, None), (false, Some(OVER))] {
+            let purges = Arc::new(AtomicUsize::new(0));
+            let read = HandBack::new(Duration::ZERO, never_let_go)
+                .over_after(
+                    || Some(OVER),
+                    LONGEST_REST,
+                    nothing_kept,
+                    counting(&purges, refused),
+                )
+                .await;
+            assert_eq!(read, refused, "freed: {freed}");
+            assert_eq!(
+                purges.load(Ordering::Acquire),
+                1,
+                "one hand-back before the start is refused"
+            );
+        }
+    }
+
+    /// A start under the limit goes ahead without reaching the hand-back at all: no purge, and
+    /// no wait on one in flight.
+    #[tokio::test]
+    async fn a_start_under_the_limit_never_reaches_the_hand_back() {
+        let hand_back = HandBack::new(Duration::ZERO, never_let_go);
+        let purges = Arc::new(AtomicUsize::new(0));
+        let _in_flight = hand_back.last.lock().await;
+        let read = timeout(
+            NEVER_WAITS,
+            hand_back.over_after(|| None, LONGEST_REST, nothing_kept, counting(&purges, None)),
+        )
+        .await
+        .expect("an under-limit start never waits on a hand-back in flight");
+        assert_eq!(read, None, "the start goes ahead");
+        assert_eq!(purges.load(Ordering::Acquire), 0, "and hands nothing back");
+    }
+
+    /// A start over the limit that waited on another's hand-back reads the process again before
+    /// it hands back: once the one it waited on brought the process under, it goes ahead without
+    /// one of its own.
+    #[tokio::test]
+    async fn a_start_that_waited_hands_back_only_if_still_over() {
+        let hand_back = HandBack::new(Duration::ZERO, never_let_go);
+        let purges = Arc::new(AtomicUsize::new(0));
+        let freed = Cell::new(false);
+        let in_flight = hand_back.last.lock().await;
+        let mut start = pin!(hand_back.over_after(
+            || (!freed.get()).then_some(OVER),
+            LONGEST_REST,
+            nothing_kept,
+            counting(&purges, Some(OVER)),
+        ));
+        assert!(
+            poll!(start.as_mut()).is_pending(),
+            "the start waits on the hand-back in flight"
+        );
+        freed.set(true);
+        drop(in_flight);
+        assert_eq!(
+            start.await,
+            None,
+            "it reads the process the hand-back freed"
+        );
+        assert_eq!(
+            purges.load(Ordering::Acquire),
+            0,
+            "and hands nothing back itself"
+        );
+    }
+
+    /// Two starts queued on a hand-back in flight share one: the first purges and the second, inside
+    /// the window, only reads again. This pins that a start reads the window under the same guard
+    /// its purge runs under; reading it under a guard of its own lets the second in between.
+    #[tokio::test]
+    async fn two_starts_queued_on_a_hand_back_in_flight_purge_once() {
+        let hand_back = HandBack::new(NEVER_AGAIN, never_let_go);
+        let purges = Arc::new(AtomicUsize::new(0));
+        let in_flight = hand_back.last.lock().await;
+        let mut first = pin!(hand_back.over_after(
+            || Some(OVER),
+            LONGEST_REST,
+            nothing_kept,
+            counting(&purges, Some(OVER))
+        ));
+        let mut second = pin!(hand_back.over_after(
+            || Some(OVER),
+            LONGEST_REST,
+            nothing_kept,
+            counting(&purges, Some(OVER))
+        ));
+        assert!(
+            poll!(first.as_mut()).is_pending(),
+            "the first waits on the hand-back in flight"
+        );
+        assert!(
+            poll!(second.as_mut()).is_pending(),
+            "and the second behind it"
+        );
+        drop(in_flight);
+        assert_eq!(join!(first, second), (Some(OVER), Some(OVER)));
+        assert_eq!(purges.load(Ordering::Acquire), 1, "one hand-back for both");
+    }
+
+    /// Starts over the limit at once share one hand-back: the first runs it, the others wait for
+    /// it and only read again, so every start reads the process after it. That holds whether the
+    /// hand-back brings the process under or leaves it over, when every start is refused.
+    #[test]
+    fn starts_over_the_limit_at_once_share_one_hand_back() {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(RACERS)
+            .build()
+            .expect("runtime");
+        for stays_over in [false, true] {
+            let hand_back = Arc::new(HandBack::new(NEVER_AGAIN, never_let_go));
+            let purges = Arc::new(AtomicUsize::new(0));
+            let handed_back = Arc::new(AtomicBool::new(false));
+            let together = Arc::new(AsyncBarrier::new(RACERS));
+            let starts: Vec<_> = (0..RACERS)
+                .map(|_| {
+                    let (hand_back, purges, handed_back, together) = (
+                        Arc::clone(&hand_back),
+                        Arc::clone(&purges),
+                        Arc::clone(&handed_back),
+                        Arc::clone(&together),
+                    );
+                    runtime.spawn(async move {
+                        together.wait().await;
+                        let purged = Arc::clone(&handed_back);
+                        hand_back
+                            .over_after(
+                                || {
+                                    (stays_over || !handed_back.load(Ordering::Acquire))
+                                        .then_some(OVER)
+                                },
+                                LONGEST_REST,
+                                nothing_kept,
+                                move || {
+                                    purges.fetch_add(1, Ordering::AcqRel);
+                                    thread::sleep(HAND_BACK_TAKES);
+                                    purged.store(true, Ordering::Release);
+                                    (stays_over.then_some(OVER), Duration::ZERO)
+                                },
+                            )
+                            .await
+                    })
+                })
+                .collect();
+            let after = stays_over.then_some(OVER);
+            for start in starts {
+                assert_eq!(
+                    runtime.block_on(start).expect("start"),
+                    after,
+                    "stays over {stays_over}: every start reads after the hand-back"
+                );
+            }
+            assert_eq!(
+                purges.load(Ordering::Acquire),
+                1,
+                "stays over {stays_over}: one hand-back for them all"
+            );
+        }
+    }
+
+    /// Under a limit the process stays over, a start hands back at most once per window: one
+    /// inside it only reads again.
+    #[tokio::test]
+    async fn a_start_inside_the_window_reads_again_without_a_hand_back() {
+        for (every, hand_backs) in [(NEVER_AGAIN, 1), (Duration::ZERO, 2)] {
+            let hand_back = HandBack::new(every, never_let_go);
+            let purges = Arc::new(AtomicUsize::new(0));
+            for _ in 0..2 {
+                let read = hand_back
+                    .over_after(
+                        || Some(OVER),
+                        LONGEST_REST,
+                        nothing_kept,
+                        counting(&purges, Some(OVER)),
+                    )
+                    .await;
+                assert_eq!(read, Some(OVER), "window {every:?}: each start reads again");
+                // Past the rest a hand-back this quick calls for.
+                sleep(SAMPLE_EVERY).await;
+            }
+            assert_eq!(
+                purges.load(Ordering::Acquire),
+                hand_backs,
+                "window {every:?}"
+            );
+        }
+    }
+
+    /// A purge of a large heap takes a while even when it returns nothing, and holds up allocation
+    /// meanwhile. After one that did not help the next waits longer, but not for good.
+    #[tokio::test]
+    async fn a_slow_futile_hand_back_holds_the_next_off_for_longer() {
+        let hand_back = HandBack::new(HAND_BACK_EVERY, never_let_go);
+        let purges = Arc::new(AtomicUsize::new(0));
+        let start = || {
+            let purge = counting(&purges, Some(OVER));
+            let slow = move || (purge().0, ROOM_WAIT);
+            hand_back.over_after(|| Some(OVER), LONGEST_REST, nothing_kept, slow)
+        };
+        start().await;
+        sleep(HAND_BACK_EVERY * 2).await;
+        start().await;
+        assert_eq!(purges.load(Ordering::Acquire), 1, "the second is held off");
+        sleep(LONGEST_REST).await;
+        start().await;
+        assert_eq!(purges.load(Ordering::Acquire), 2, "and not for good");
+    }
+
+    #[test]
+    fn the_rest_grows_with_the_purge_up_to_the_longest() {
+        assert!(futile_rest(HAND_BACK_EVERY) > HAND_BACK_EVERY * 2);
+        assert_eq!(futile_rest(ROOM_WAIT), LONGEST_REST);
+    }
+
+    /// Only the purge holds up allocation: a wait for another's, or letting caches go, calls for no
+    /// rest.
+    #[tokio::test]
+    async fn a_slow_hand_back_with_a_quick_purge_holds_off_no_longer() {
+        let hand_back = HandBack::new(Duration::ZERO, never_let_go);
+        let purges = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let purge = counting(&purges, Some(OVER));
+            let slow = move || {
+                thread::sleep(HAND_BACK_TAKES);
+                purge()
+            };
+            hand_back
+                .over_after(|| Some(OVER), LONGEST_REST, nothing_kept, slow)
+                .await;
+        }
+        assert_eq!(purges.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn the_idle_purger_takes_a_small_share_of_the_time() {
+        let started = Instant::now();
+        let after = |took: Duration, waited, let_go: fn(Instant) -> bool| {
+            idle_purge_due(Some((started, took)), started + waited, let_go)
+        };
+        assert!(idle_purge_due(None, started, never_let_go), "the first");
+        assert!(
+            after(JUST_UNDER, IDLE_PURGE_EVERY, never_let_go),
+            "a quick one"
+        );
+        assert!(
+            !after(SLOW_PURGE, IDLE_PURGE_EVERY, never_let_go),
+            "a slow one"
+        );
+        assert!(
+            after(SLOW_PURGE, IDLE_PURGE_EVERY, |_| true),
+            "memory let go since"
+        );
+        assert!(after(
+            SLOW_PURGE,
+            SLOW_PURGE * IDLE_PURGE_SHARE,
+            never_let_go
+        ));
+    }
+
+    /// The one before may not have been allowed to let go of what is kept.
+    #[tokio::test]
+    async fn a_futile_hand_back_does_not_hold_off_one_that_can_let_kept_memory_go() {
+        let hand_back = HandBack::new(NEVER_AGAIN, never_let_go);
+        let purges = Arc::new(AtomicUsize::new(0));
+        hand_back
+            .over_after(
+                || Some(OVER),
+                LONGEST_REST,
+                nothing_kept,
+                counting(&purges, Some(OVER)),
+            )
+            .await;
+        let read = hand_back
+            .over_after(
+                || Some(OVER),
+                LONGEST_REST,
+                |anon| anon == OVER,
+                counting(&purges, None),
+            )
+            .await;
+        assert_eq!(read, None, "the second brings the process under");
+        assert_eq!(purges.load(Ordering::Acquire), 2);
+    }
+
+    /// Only a hand-back that left the process over holds the next one off, and only until a
+    /// stopped statement lets memory go: then there is something new to give back.
+    #[tokio::test]
+    async fn only_a_futile_hand_back_holds_the_next_off_until_memory_is_let_go() {
+        // The first brought the process under; it is over again, from what grew since.
+        let hand_back = HandBack::new(NEVER_AGAIN, never_let_go);
+        let purges = Arc::new(AtomicUsize::new(0));
+        let freed = hand_back
+            .over_after(
+                || Some(OVER),
+                LONGEST_REST,
+                nothing_kept,
+                counting(&purges, None),
+            )
+            .await;
+        assert_eq!(freed, None, "the first brings the process under");
+        hand_back
+            .over_after(
+                || Some(OVER),
+                LONGEST_REST,
+                nothing_kept,
+                counting(&purges, Some(OVER)),
+            )
+            .await;
+        assert_eq!(
+            purges.load(Ordering::Acquire),
+            2,
+            "a hand-back that worked holds none off"
+        );
+        // Each was futile, but memory was let go since each started.
+        let hand_back = HandBack::new(NEVER_AGAIN, |_| true);
+        let purges = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            hand_back
+                .over_after(
+                    || Some(OVER),
+                    LONGEST_REST,
+                    nothing_kept,
+                    counting(&purges, Some(OVER)),
+                )
+                .await;
+        }
+        assert_eq!(
+            purges.load(Ordering::Acquire),
+            2,
+            "memory let go since lets the next hand back"
+        );
     }
 }

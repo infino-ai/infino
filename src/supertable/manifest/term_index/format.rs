@@ -118,7 +118,7 @@ use crate::{
     supertable::manifest::{part::ContentHash, term_range::prefix_upper_bound},
     utils::{
         bytes::{u32_le_at, u64_le_at},
-        terms::{BlockIndex, DictEntry, TermBlocks, lookup_in_block},
+        terms::{AscendingLookup, BlockIndex, DictEntry, TermBlocks, for_each_in_block},
         varint::{
             push_doc_facts, push_u64_varint, push_varint, read_doc_facts, read_u64_varint,
             read_varint,
@@ -167,8 +167,18 @@ pub(crate) const LEGACY_ROOT_FORMAT_VERSION: u32 = 3;
 /// header and block index in one request, then only the term's block and
 /// run.
 pub(crate) const CHECKED_SLICE_FORMAT_VERSION: u32 = 4;
+/// `5` adds, after the checks, where each dictionary block's runs start in
+/// the postings region ([`SliceIndex::block_runs`]). Runs are written in key
+/// order, so a block's terms' runs lie back to back, and a lookup reads the
+/// term's block and that span of runs at once rather than one after the
+/// other.
+pub(crate) const RUN_STARTS_SLICE_FORMAT_VERSION: u32 = 5;
+/// `6` lets a long-form posting carry where the term's positions sit in the
+/// superfile ([`LOC_PFOR_POSITIONS`]), so a phrase reads them beside the
+/// postings rather than after the postings' header names them.
+pub(crate) const POSITIONS_SLICE_FORMAT_VERSION: u32 = 6;
 /// The slice version written.
-pub(crate) const SLICE_FORMAT_VERSION: u32 = CHECKED_SLICE_FORMAT_VERSION;
+pub(crate) const SLICE_FORMAT_VERSION: u32 = POSITIONS_SLICE_FORMAT_VERSION;
 /// The slice version with level heads, no checks, and the block index at
 /// the dictionary's end.
 pub(crate) const HEADS_SLICE_FORMAT_VERSION: u32 = 3;
@@ -183,7 +193,9 @@ const HEAD_ABSENT: u8 = 0;
 /// Run tag after the tier reference: a level head follows.
 const HEAD_PRESENT: u8 = 1;
 /// Every slice version a reader accepts, the current one first.
-const SLICE_VERSIONS: [u32; 4] = [
+const SLICE_VERSIONS: [u32; 6] = [
+    POSITIONS_SLICE_FORMAT_VERSION,
+    RUN_STARTS_SLICE_FORMAT_VERSION,
     CHECKED_SLICE_FORMAT_VERSION,
     HEADS_SLICE_FORMAT_VERSION,
     TIERED_SLICE_FORMAT_VERSION,
@@ -212,8 +224,10 @@ const ROOT_HEADER_LEN: usize = MAGIC_LEN + U32_LEN + U32_LEN;
 #[cfg(test)]
 const UNCHECKED_SLICE_HEADER_LEN: usize = MAGIC_LEN + U32_LEN + U64_LEN + U64_LEN;
 /// A checked slice's header: magic, version, then the lengths of its block
-/// index, checks, dictionary blocks and postings.
-const SLICE_HEADER_LEN: usize = MAGIC_LEN + U32_LEN + U64_LEN + U64_LEN + U64_LEN + U64_LEN;
+/// index, checks, run starts, dictionary blocks and postings. A slice at
+/// [`CHECKED_SLICE_FORMAT_VERSION`] has no run starts, and no length for them.
+const SLICE_HEADER_LEN: usize =
+    MAGIC_LEN + U32_LEN + U64_LEN + U64_LEN + U64_LEN + U64_LEN + U64_LEN;
 /// Width of a crc32c.
 const CRC_LEN: usize = 4;
 
@@ -222,6 +236,10 @@ const LOC_NONE: u8 = 0;
 const LOC_PFOR: u8 = 1;
 const LOC_SHORT: u8 = 2;
 const LOC_INLINE: u8 = 3;
+/// A long-form location followed by the term's positions' offset within the
+/// superfile's positions region and their length (from
+/// [`POSITIONS_SLICE_FORMAT_VERSION`]).
+const LOC_PFOR_POSITIONS: u8 = 4;
 
 /// Where a term's postings sit inside one superfile — the superfile
 /// dictionary's own value for the term, carried here so a routed query
@@ -237,6 +255,10 @@ pub(crate) enum Location {
         offset: u64,
         /// Byte length of the term's postings.
         len: u32,
+        /// The term's positions as their offset within the superfile's FTS
+        /// positions region and their byte length, on a column with
+        /// positions; `None` without, or when not carried.
+        positions: Option<(u64, u32)>,
     },
     /// Short form (`df ≤ 128`): `len` bytes at `offset`, decoded whole.
     Short {
@@ -274,7 +296,30 @@ impl Location {
             } => Self::Pfor {
                 offset: metadata_offset,
                 len,
+                positions: None,
             },
+        }
+    }
+
+    /// This location with the term's `positions` (offset within the positions region, length)
+    /// when it is long-form; any other location as it is.
+    pub(crate) fn with_positions(self, positions: Option<(u64, u32)>) -> Self {
+        match self {
+            Self::Pfor { offset, len, .. } => Self::Pfor {
+                offset,
+                len,
+                positions,
+            },
+            other => other,
+        }
+    }
+
+    /// Where the term's positions sit (offset within the positions region, length), when the
+    /// location carries them.
+    pub(crate) fn positions(self) -> Option<(u64, u32)> {
+        match self {
+            Self::Pfor { positions, .. } => positions,
+            _ => None,
         }
     }
 }
@@ -285,7 +330,7 @@ impl Location {
     pub(crate) fn to_dict_value(self) -> Option<DictEntry> {
         match self {
             Self::None => None,
-            Self::Pfor { offset, len } => Some(DictEntry::Pfor {
+            Self::Pfor { offset, len, .. } => Some(DictEntry::Pfor {
                 metadata_offset: offset,
                 postings_length: len,
                 short: false,
@@ -667,22 +712,25 @@ impl Root {
     /// last slice whose first key is `≤ key`, if `key ≤` its last key.
     #[cfg(test)]
     pub(crate) fn slices_for_key<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a SliceRef> {
-        self.based_slices_for_key(key).map(|(_, slice)| slice)
+        self.based_slices_for_key(key).map(|(_, _, slice)| slice)
     }
 
-    /// [`Self::slices_for_key`] with each slice's layer base, which its
+    /// [`Self::slices_for_key`] with each slice's layer, by position, and that layer's base, which its
     /// stored ordinals are relative to.
     pub(crate) fn based_slices_for_key<'a>(
         &'a self,
         key: &[u8],
-    ) -> impl Iterator<Item = (u32, &'a SliceRef)> {
-        self.layers.iter().filter_map(move |seg| {
-            let i = seg
-                .slices
-                .partition_point(|s| s.first_key.as_slice() <= key);
-            let s = seg.slices.get(i.checked_sub(1)?)?;
-            (key <= s.last_key.as_slice()).then_some((seg.base, s))
-        })
+    ) -> impl Iterator<Item = (usize, u32, &'a SliceRef)> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(move |(layer, seg)| {
+                let i = seg
+                    .slices
+                    .partition_point(|s| s.first_key.as_slice() <= key);
+                let s = seg.slices.get(i.checked_sub(1)?)?;
+                (key <= s.last_key.as_slice()).then_some((layer, seg.base, s))
+            })
     }
 
     /// The slices whose key range intersects `[prefix, prefix_upper)`,
@@ -732,10 +780,25 @@ pub(crate) fn push_posting(out: &mut Vec<u8>, p: &Posting) {
     }
     match p.location {
         Location::None => out.push(LOC_NONE),
-        Location::Pfor { offset, len } => {
+        Location::Pfor {
+            offset,
+            len,
+            positions: None,
+        } => {
             out.push(LOC_PFOR);
             push_u64_varint(out, offset);
             push_varint(out, len);
+        }
+        Location::Pfor {
+            offset,
+            len,
+            positions: Some((at, positions_len)),
+        } => {
+            out.push(LOC_PFOR_POSITIONS);
+            push_u64_varint(out, offset);
+            push_varint(out, len);
+            push_u64_varint(out, at);
+            push_varint(out, positions_len);
         }
         Location::Short { offset, len } => {
             out.push(LOC_SHORT);
@@ -795,11 +858,26 @@ fn read_location(bytes: &[u8], at: &mut usize) -> Result<Location, TermIndexErro
     *at += 1;
     Ok(match tag {
         LOC_NONE => Location::None,
-        LOC_PFOR | LOC_SHORT => {
+        LOC_PFOR | LOC_SHORT | LOC_PFOR_POSITIONS => {
             let offset = read_u64_varint(bytes, at).ok_or_else(|| malformed("location offset"))?;
             let len = read_varint(bytes, at).ok_or_else(|| malformed("location len"))?;
             match tag {
-                LOC_PFOR => Location::Pfor { offset, len },
+                LOC_PFOR => Location::Pfor {
+                    offset,
+                    len,
+                    positions: None,
+                },
+                LOC_PFOR_POSITIONS => {
+                    let positions_at = read_u64_varint(bytes, at)
+                        .ok_or_else(|| malformed("location positions offset"))?;
+                    let positions_len = read_varint(bytes, at)
+                        .ok_or_else(|| malformed("location positions len"))?;
+                    Location::Pfor {
+                        offset,
+                        len,
+                        positions: Some((positions_at, positions_len)),
+                    }
+                }
                 _ => Location::Short { offset, len },
             }
         }
@@ -944,7 +1022,9 @@ fn decode_run_of(version: u32, run: &[u8]) -> Result<Run, TermIndexError> {
         LEGACY_SLICE_FORMAT_VERSION => decode_legacy_run(run),
         TIERED_SLICE_FORMAT_VERSION => decode_tiered_run(run, false),
         HEADS_SLICE_FORMAT_VERSION => decode_tiered_run(run, true),
-        CHECKED_SLICE_FORMAT_VERSION => decode_tiered_run(checked(run, "slice run")?, true),
+        CHECKED_SLICE_FORMAT_VERSION
+        | RUN_STARTS_SLICE_FORMAT_VERSION
+        | POSITIONS_SLICE_FORMAT_VERSION => decode_tiered_run(checked(run, "slice run")?, true),
         _ => Err(TermIndexError::UnsupportedVersion {
             what: "slice",
             found: version,
@@ -1108,7 +1188,7 @@ pub(crate) fn encode_legacy_slice(terms: &[(Vec<u8>, Vec<(u32, u64, f32, Locatio
             bytes.extend_from_slice(&bound.to_le_bytes());
             match location {
                 Location::None => bytes.push(LOC_NONE),
-                Location::Pfor { offset, len } => {
+                Location::Pfor { offset, len, .. } => {
                     bytes.push(LOC_PFOR);
                     push_u64_varint(&mut bytes, offset);
                     push_varint(&mut bytes, len);
@@ -1189,24 +1269,87 @@ pub(crate) fn encode_slice(dict: &[u8], postings: &[u8]) -> (Vec<u8>, u64) {
             .expect("a dictionary this build wrote has every block");
         checks.extend_from_slice(&crc32c(&blocks[block]).to_le_bytes());
     }
-    let mut out = Vec::with_capacity(SLICE_HEADER_LEN + dict.len() + checks.len() + postings.len());
+    let run_starts = encode_run_starts(blocks, index_tail);
+    let mut out = Vec::with_capacity(
+        SLICE_HEADER_LEN + dict.len() + checks.len() + run_starts.len() + postings.len(),
+    );
     out.extend_from_slice(SLICE_MAGIC);
     out.extend_from_slice(&SLICE_FORMAT_VERSION.to_le_bytes());
-    for len in [index_tail.len(), checks.len(), blocks.len(), postings.len()] {
+    for len in [
+        index_tail.len(),
+        checks.len(),
+        run_starts.len(),
+        blocks.len(),
+        postings.len(),
+    ] {
         out.extend_from_slice(&(len as u64).to_le_bytes());
     }
     out.extend_from_slice(index_tail);
     out.extend_from_slice(&checks);
+    out.extend_from_slice(&run_starts);
     let index_end = out.len() as u64;
     out.extend_from_slice(blocks);
     out.extend_from_slice(postings);
     (out, index_end)
 }
 
+/// `slice`, a slice this build wrote, as the layout before run starts wrote it
+/// ([`CHECKED_SLICE_FORMAT_VERSION`]): the same regions with the run starts and
+/// their length left out. With its [`SliceRef::index_end`]. For tests that read
+/// a slice an older build wrote.
+#[cfg(test)]
+pub(crate) fn slice_without_run_starts(slice: &[u8]) -> (Vec<u8>, u64) {
+    let header = SliceHeader::decode(slice).expect("header");
+    let Dictionary::Checked {
+        index,
+        checks,
+        run_starts: Some(run_starts),
+        blocks,
+    } = &header.dictionary
+    else {
+        panic!("a slice with run starts");
+    };
+    let mut out = Vec::with_capacity(slice.len());
+    out.extend_from_slice(SLICE_MAGIC);
+    out.extend_from_slice(&CHECKED_SLICE_FORMAT_VERSION.to_le_bytes());
+    for region in [index, checks, blocks, &header.postings] {
+        out.extend_from_slice(&(region.end - region.start).to_le_bytes());
+    }
+    out.extend_from_slice(&slice[index.start as usize..checks.end as usize]);
+    let index_end = out.len() as u64;
+    out.extend_from_slice(&slice[run_starts.end as usize..]);
+    (out, index_end)
+}
+
+/// Where each dictionary block's first run starts in the postings region,
+/// one `u64` LE per block, then their crc32c: [`SliceIndex::block_runs`]
+/// reads a block's runs from them. Runs are written in key order, so a
+/// block's first term's run is where the block's runs begin.
+fn encode_run_starts(blocks: &[u8], index_tail: &[u8]) -> Vec<u8> {
+    let dict =
+        TermBlocks::from_parts(blocks, index_tail).expect("a dictionary this build wrote opens");
+    let mut out = Vec::with_capacity(U64_LEN * dict.n_blocks() + CRC_LEN);
+    for b in 0..dict.n_blocks() {
+        let Some((
+            _,
+            DictEntry::Pfor {
+                metadata_offset, ..
+            },
+        )) = dict.block_first(b)
+        else {
+            unreachable!("every block a slice build writes starts with a run");
+        };
+        out.extend_from_slice(&metadata_offset.to_le_bytes());
+    }
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
 /// A slice's header: its layout version and where its regions sit.
 ///
 /// ```text
-/// checked:  header | block index | checks | dictionary blocks | postings
+/// checked:  header | block index | checks [| run starts] | dictionary blocks | postings
 /// older:    header | dictionary (blocks, then block index) | postings
 /// ```
 ///
@@ -1225,6 +1368,7 @@ enum SliceLens {
     Checked {
         index: u64,
         checks: u64,
+        run_starts: Option<u64>,
         blocks: u64,
         postings: u64,
     },
@@ -1238,9 +1382,12 @@ enum SliceLens {
 #[derive(Debug, Clone)]
 enum Dictionary {
     /// A checked slice's: block index and checks first, then the blocks.
+    /// The run starts sit between the checks and the blocks, from
+    /// [`RUN_STARTS_SLICE_FORMAT_VERSION`] on.
     Checked {
         index: Range<u64>,
         checks: Range<u64>,
+        run_starts: Option<Range<u64>>,
         blocks: Range<u64>,
     },
     /// An older slice's: one region, its block index at its end.
@@ -1258,9 +1405,17 @@ impl SliceHeader {
         let version = check_magic_version(&mut c, SLICE_MAGIC, &SLICE_VERSIONS, "slice")?;
         // Region lengths, in the order the regions follow the header.
         let lens = match version {
-            CHECKED_SLICE_FORMAT_VERSION => SliceLens::Checked {
+            CHECKED_SLICE_FORMAT_VERSION
+            | RUN_STARTS_SLICE_FORMAT_VERSION
+            | POSITIONS_SLICE_FORMAT_VERSION => SliceLens::Checked {
                 index: c.u64("slice block index length")?,
                 checks: c.u64("slice checks length")?,
+                run_starts: match version {
+                    RUN_STARTS_SLICE_FORMAT_VERSION | POSITIONS_SLICE_FORMAT_VERSION => {
+                        Some(c.u64("slice run starts length")?)
+                    }
+                    _ => None,
+                },
                 blocks: c.u64("slice blocks length")?,
                 postings: c.u64("slice postings length")?,
             },
@@ -1291,12 +1446,14 @@ impl SliceHeader {
             SliceLens::Checked {
                 index,
                 checks,
+                run_starts,
                 blocks,
                 postings,
             } => (
                 Dictionary::Checked {
                     index: region(index)?,
                     checks: region(checks)?,
+                    run_starts: run_starts.map(&mut region).transpose()?,
                     blocks: region(blocks)?,
                 },
                 postings,
@@ -1321,11 +1478,16 @@ impl SliceHeader {
         self.postings.end
     }
 
-    /// A checked slice's block index and checks, back to back: what a lookup
-    /// reads once per slice. `None` for an older slice.
+    /// A checked slice's block index, checks and run starts, back to back:
+    /// what a lookup reads once per slice. `None` for an older slice.
     pub(crate) fn index_range(&self) -> Option<Range<u64>> {
         match &self.dictionary {
-            Dictionary::Checked { index, checks, .. } => Some(index.start..checks.end),
+            Dictionary::Checked {
+                index,
+                checks,
+                run_starts,
+                ..
+            } => Some(index.start..run_starts.as_ref().unwrap_or(checks).end),
             Dictionary::Whole(_) => None,
         }
     }
@@ -1351,11 +1513,15 @@ impl SliceHeader {
 /// lookups read only the term's dictionary block and run.
 #[derive(Debug, Clone)]
 pub(crate) struct SliceIndex {
-    /// The bytes of [`SliceHeader::index_range`]: block index, then checks.
-    /// Copied, so a resident index never pins the larger read it came from.
+    /// The bytes of [`SliceHeader::index_range`]: block index, checks, then
+    /// run starts. Copied, so a resident index never pins the larger read it
+    /// came from.
     bytes: Bytes,
     /// Length of the block index at the front of `bytes`.
     index_len: usize,
+    /// Where the run starts begin in `bytes`, past the checks; `None` for a
+    /// slice that has none ([`CHECKED_SLICE_FORMAT_VERSION`]).
+    run_starts_at: Option<usize>,
     /// Where the dictionary blocks sit in the slice.
     blocks: Range<u64>,
     /// Where the postings sit in the slice.
@@ -1366,23 +1532,27 @@ pub(crate) struct SliceIndex {
 impl SliceIndex {
     /// Open the index of the checked slice `header` describes from the bytes
     /// of its [`SliceHeader::index_range`]. Refuses bytes of the wrong size, a
-    /// block index failing its crc32c, or a check count not one per block.
+    /// block index failing its crc32c, a check count not one per block, or run
+    /// starts not one per block or failing their crc32c.
     pub(crate) fn open(header: &SliceHeader, bytes: &[u8]) -> Result<Self, TermIndexError> {
         let Dictionary::Checked {
             index,
             checks,
+            run_starts,
             blocks,
         } = &header.dictionary
         else {
             return Err(malformed("slice block index: the slice has none"));
         };
         let index_len = (index.end - index.start) as usize;
-        if bytes.len() as u64 != checks.end - index.start {
+        let checks_len = (checks.end - checks.start) as usize;
+        if Some(bytes.len() as u64) != header.index_range().map(|range| range.end - range.start) {
             return Err(malformed(
                 "slice block index: not the bytes its header names",
             ));
         }
-        let (index_bytes, check_bytes) = bytes.split_at(index_len);
+        let (index_bytes, rest) = bytes.split_at(index_len);
+        let (check_bytes, run_start_bytes) = rest.split_at(checks_len);
         check_crc(check_bytes, 0, index_bytes, "slice block index")?;
         let n_blocks = BlockIndex::open(index_bytes, (blocks.end - blocks.start) as usize)
             .map_err(|e| TermIndexError::Malformed(format!("slice block index: {e}")))?
@@ -1390,9 +1560,16 @@ impl SliceIndex {
         if check_bytes.len() != CRC_LEN * (1 + n_blocks) {
             return Err(malformed("slice checks: not one per block"));
         }
+        if run_starts.is_some() {
+            if run_start_bytes.len() != U64_LEN * n_blocks + CRC_LEN {
+                return Err(malformed("slice run starts: not one per block"));
+            }
+            checked(run_start_bytes, "slice run starts")?;
+        }
         Ok(Self {
             bytes: Bytes::copy_from_slice(bytes),
             index_len,
+            run_starts_at: run_starts.as_ref().map(|_| index_len + checks_len),
             blocks: blocks.clone(),
             postings: header.postings.clone(),
             n_blocks,
@@ -1408,6 +1585,26 @@ impl SliceIndex {
         .expect("parsed when the index was opened")
     }
 
+    /// Where block `b`'s runs lie in the slice: from its first term's run to
+    /// the next block's, or to the postings' end for the last block. `None`
+    /// for a slice with no run starts, a block past the index, or starts that
+    /// do not fit the postings, which leave the lookup to read the block
+    /// first and its term's run after.
+    pub(crate) fn block_runs(&self, b: usize) -> Option<Range<u64>> {
+        let at = self.run_starts_at?;
+        if b >= self.n_blocks {
+            return None;
+        }
+        let start_of = |b: usize| u64_le_at(&self.bytes, at + U64_LEN * b);
+        let start = start_of(b)?;
+        let end = match b + 1 == self.n_blocks {
+            true => self.postings.end - self.postings.start,
+            false => start_of(b + 1)?,
+        };
+        (start <= end && end <= self.postings.end - self.postings.start)
+            .then(|| self.postings.start + start..self.postings.start + end)
+    }
+
     /// The block `key` would be in: its number and its byte range in the
     /// slice. `None` when `key` sorts before the first block.
     pub(crate) fn block_for(&self, key: &[u8]) -> Option<(usize, Range<u64>)> {
@@ -1416,6 +1613,38 @@ impl SliceIndex {
         let range = blocks.block_range(b)?;
         let at = self.blocks.start;
         Some((b, at + range.start as u64..at + range.end as u64))
+    }
+
+    /// The blocks that may hold a key starting with `prefix`, by number;
+    /// `None` when none can.
+    pub(crate) fn prefix_blocks(&self, prefix: &[u8]) -> Option<Range<usize>> {
+        let blocks = self.block_index();
+        let mut upper = prefix.to_vec();
+        upper.push(u8::MAX);
+        let last = blocks.block_for(&upper)?;
+        let first = blocks.block_for(prefix).unwrap_or(0);
+        Some(first..last + 1)
+    }
+
+    /// The bytes every key of block `b` starts with: those its first key
+    /// shares with the next block's, which bound its keys from above. Only
+    /// the slice's last block has no such bound, and gets nothing.
+    pub(crate) fn block_shared_prefix(&self, b: usize) -> &[u8] {
+        let blocks = self.block_index();
+        match (blocks.first_key(b), blocks.first_key(b + 1)) {
+            (Some(first), Some(next)) => {
+                let shared = first.iter().zip(next).take_while(|(a, b)| a == b).count();
+                &first[..shared]
+            }
+            _ => &[],
+        }
+    }
+
+    /// Block `b`'s byte range in the slice.
+    pub(crate) fn block_byte_range(&self, b: usize) -> Option<Range<u64>> {
+        let range = self.block_index().block_range(b)?;
+        let at = self.blocks.start;
+        Some(at + range.start as u64..at + range.end as u64)
     }
 
     /// Block `b` of this slice, from its `bytes` once they match their
@@ -1454,26 +1683,67 @@ pub(crate) struct CheckedBlock<'a> {
 impl CheckedBlock<'_> {
     /// Where `key`'s run sits in the slice; `None` when the block has no such
     /// term.
+    #[cfg(test)]
     pub(crate) fn run_range(&self, key: &[u8]) -> Result<Option<Range<u64>>, TermIndexError> {
-        match lookup_in_block(self.bytes, key) {
-            None => Ok(None),
-            Some(DictEntry::Pfor {
-                metadata_offset,
-                postings_length,
-                ..
-            }) => {
-                let run = self
-                    .index
-                    .postings
-                    .start
-                    .checked_add(metadata_offset)
-                    .and_then(|start| Some(start..start.checked_add(u64::from(postings_length))?))
-                    .filter(|run| run.end <= self.index.postings.end)
-                    .ok_or_else(|| malformed("slice entry range past postings region"))?;
-                Ok(Some(run))
+        Ok(self.run_ranges([key])?.pop().flatten())
+    }
+
+    /// Where the run of each of `keys`, which ascend, sits in the slice; `None` for a key the
+    /// block lacks.
+    pub(crate) fn run_ranges<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k [u8]>,
+    ) -> Result<Vec<Option<Range<u64>>>, TermIndexError> {
+        let mut block = AscendingLookup::new(self.bytes);
+        keys.into_iter()
+            .map(|key| {
+                block
+                    .lookup(key)
+                    .map(|entry| self.entry_run(entry))
+                    .transpose()
+            })
+            .collect()
+    }
+
+    /// Each key of the block that `wanted` takes, in order, with where its run
+    /// sits in the slice.
+    pub(crate) fn runs_where(
+        &self,
+        mut wanted: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Vec<(Vec<u8>, Range<u64>)>, TermIndexError> {
+        let mut out = Vec::new();
+        let mut failed = None;
+        for_each_in_block(self.bytes, |key, entry| {
+            if failed.is_none() && wanted(key) {
+                match self.entry_run(entry) {
+                    Ok(run) => out.push((key.to_vec(), run)),
+                    Err(e) => failed = Some(e),
+                }
             }
-            Some(_) => Err(malformed("slice entry is not a postings range")),
+        });
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(out),
         }
+    }
+
+    /// Where the run of a block's `entry` sits in the slice.
+    fn entry_run(&self, entry: DictEntry) -> Result<Range<u64>, TermIndexError> {
+        let DictEntry::Pfor {
+            metadata_offset,
+            postings_length,
+            ..
+        } = entry
+        else {
+            return Err(malformed("slice entry is not a postings range"));
+        };
+        self.index
+            .postings
+            .start
+            .checked_add(metadata_offset)
+            .and_then(|start| Some(start..start.checked_add(u64::from(postings_length))?))
+            .filter(|run| run.end <= self.index.postings.end)
+            .ok_or_else(|| malformed("slice entry range past postings region"))
     }
 }
 
@@ -1607,11 +1877,24 @@ impl<'a> Slice<'a> {
 
     /// The run for `key` — tier reference and postings — `None` when the
     /// slice holds no such term.
+    #[cfg(test)]
     pub(crate) fn run(&self, key: &[u8]) -> Result<Option<Run>, TermIndexError> {
         match self.dict.lookup(key) {
             None => Ok(None),
             Some(v) => self.run_at(v).map(Some),
         }
+    }
+
+    /// [`Self::run`] of each of `keys`, which ascend.
+    pub(crate) fn runs_ascending<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k [u8]>,
+    ) -> Result<Vec<Option<Run>>, TermIndexError> {
+        self.dict
+            .lookup_ascending(keys)
+            .into_iter()
+            .map(|found| found.map(|value| self.run_at(value)).transpose())
+            .collect()
     }
 
     /// Up to `limit` terms from `start` on, `start` included (from the
@@ -1687,17 +1970,32 @@ impl<'a> Slice<'a> {
     pub(crate) fn for_each_prefix(
         &self,
         prefix: &[u8],
+        visit: impl FnMut(&[u8], Vec<Posting>) -> bool,
+    ) -> Result<(), TermIndexError> {
+        self.for_each_prefix_where(prefix, |_| true, visit)
+    }
+
+    /// [`Self::for_each_prefix`] over only the terms `wanted` takes: the
+    /// others' postings are never decoded.
+    pub(crate) fn for_each_prefix_where(
+        &self,
+        prefix: &[u8],
+        mut wanted: impl FnMut(&[u8]) -> bool,
         mut visit: impl FnMut(&[u8], Vec<Posting>) -> bool,
     ) -> Result<(), TermIndexError> {
         let mut failed: Option<TermIndexError> = None;
-        self.dict
-            .for_each_prefix(prefix, |key, value| match self.run_at(value) {
+        self.dict.for_each_prefix(prefix, |key, value| {
+            if !wanted(key) {
+                return true;
+            }
+            match self.run_at(value) {
                 Ok(run) => visit(key, run.postings),
                 Err(e) => {
                     failed = Some(e);
                     false
                 }
-            });
+            }
+        });
         match failed {
             Some(e) => Err(e),
             None => Ok(()),
@@ -1742,6 +2040,7 @@ mod tests {
                 location: Location::Pfor {
                     offset: 123_456_789_012,
                     len: u32::MAX - 1,
+                    positions: Some((98_765_432_101, u32::MAX - 2)),
                 },
             },
             Posting {
@@ -1864,7 +2163,8 @@ mod tests {
             }),
             Location::Pfor {
                 offset: 10,
-                len: 20
+                len: 20,
+                positions: None,
             }
         );
     }
@@ -2286,7 +2586,16 @@ mod tests {
             key.clone(),
             vec![
                 (0, 5, 2.5, Location::None),
-                (3, 40, 1.25, Location::Pfor { offset: 77, len: 9 }),
+                (
+                    3,
+                    40,
+                    1.25,
+                    Location::Pfor {
+                        offset: 77,
+                        len: 9,
+                        positions: None,
+                    },
+                ),
             ],
         )]);
         let slice = Slice::open(&bytes).expect("a legacy slice opens");
@@ -2303,7 +2612,11 @@ mod tests {
         );
         assert_eq!(
             run.postings[1].location,
-            Location::Pfor { offset: 77, len: 9 }
+            Location::Pfor {
+                offset: 77,
+                len: 9,
+                positions: None,
+            }
         );
         assert!(
             run.postings.iter().all(|p| p.tail == f32::INFINITY),
@@ -2415,6 +2728,131 @@ mod tests {
         bad[run.start as usize] ^= 1;
         assert!(index.decode_run(at(&bad, run)).is_err());
         assert!(Slice::open(&bad).expect("whole").run(key).is_err());
+    }
+
+    #[test]
+    fn each_blocks_runs_hold_the_runs_of_its_terms() {
+        // Every term of a slice of several blocks, located through its block.
+        //  - its run lies inside the span of runs its block's run starts give;
+        //  - the spans tile the postings, the last ending where they end.
+        // This test pins the span a lookup reads beside a block.
+        let (slice, keys) = ranged_slice();
+        let header = SliceHeader::decode(&slice).expect("header");
+        let index = ranged_index(&slice);
+        assert!(index.n_blocks > 1, "several blocks");
+        for key in &keys {
+            let (b, block) = index.block_for(key).expect("a block");
+            let run = index
+                .block(b, at(&slice, block))
+                .expect("block")
+                .run_range(key)
+                .expect("entry")
+                .expect("present");
+            let span = index.block_runs(b).expect("run starts");
+            assert!(
+                span.start <= run.start && run.end <= span.end,
+                "{span:?} holds {run:?}"
+            );
+        }
+        let spans: Vec<Range<u64>> = (0..index.n_blocks)
+            .map(|b| index.block_runs(b).expect("run starts"))
+            .collect();
+        assert_eq!(spans[0].start, header.postings.start);
+        assert!(spans.windows(2).all(|pair| pair[0].end == pair[1].start));
+        assert_eq!(spans[spans.len() - 1].end, header.postings.end);
+        assert!(index.block_runs(index.n_blocks).is_none(), "past the index");
+    }
+
+    #[test]
+    fn a_checked_slice_without_run_starts_still_answers_by_block_then_run() {
+        // The same slice in the layout before run starts.
+        //  - its index opens, and gives no span of runs for any block;
+        //  - every term's run reads as the whole-slice read's.
+        // This test pins that slices written before run starts still read.
+        let (current, keys) = ranged_slice();
+        let (slice, _) = slice_without_run_starts(&current);
+        let whole = Slice::open(&slice).expect("whole");
+        let index = ranged_index(&slice);
+        assert!((0..index.n_blocks).all(|b| index.block_runs(b).is_none()));
+        for key in &keys {
+            let (b, block) = index.block_for(key).expect("a block");
+            let run = index
+                .block(b, at(&slice, block))
+                .expect("block")
+                .run_range(key)
+                .expect("entry")
+                .expect("present");
+            let want = whole.run(key).expect("whole run").expect("present");
+            assert_eq!(
+                index.decode_run(at(&slice, run)).expect("run").postings,
+                want.postings
+            );
+        }
+    }
+
+    #[test]
+    fn a_slice_of_the_layout_before_positions_reads_as_before() {
+        // A slice in the layout before positions locations, which the previous release writes:
+        // run starts kept, every long-form location the plain kind.
+        //  - its index opens and gives each block its span of runs;
+        //  - every term's run reads by block then run as the whole-slice read's, with no
+        //    positions on any location.
+        // This test pins that indexes the previous release wrote still read.
+        let terms: Vec<String> = (0..RANGED_TEST_TERMS).map(|t| format!("t{t:03}")).collect();
+        let plain: Vec<Posting> = sample_postings()
+            .into_iter()
+            .map(|p| Posting {
+                location: p.location.with_positions(None),
+                ..p
+            })
+            .collect();
+        let entries: Vec<(&str, &str, Vec<Posting>)> = terms
+            .iter()
+            .map(|t| ("body", t.as_str(), plain.clone()))
+            .collect();
+        let mut slice = build_slice(&entries);
+        let version_at = SLICE_MAGIC.len();
+        slice[version_at..version_at + U32_LEN]
+            .copy_from_slice(&RUN_STARTS_SLICE_FORMAT_VERSION.to_le_bytes());
+        let header = SliceHeader::decode(&slice).expect("header");
+        assert_eq!(header.version, RUN_STARTS_SLICE_FORMAT_VERSION);
+        let whole = Slice::open(&slice).expect("whole");
+        let index = ranged_index(&slice);
+        assert!((0..index.n_blocks).all(|b| index.block_runs(b).is_some()));
+        for t in &terms {
+            let key = make_key("body", t);
+            let (b, block) = index.block_for(&key).expect("a block");
+            let run = index
+                .block(b, at(&slice, block))
+                .expect("block")
+                .run_range(&key)
+                .expect("entry")
+                .expect("present");
+            let got = index.decode_run(at(&slice, run)).expect("run").postings;
+            let want = whole.run(&key).expect("whole run").expect("present");
+            assert_eq!(got, want.postings);
+            assert_eq!(got, plain);
+        }
+    }
+
+    #[test]
+    fn a_slice_refuses_corrupt_run_starts() {
+        // One byte flipped in a slice's run starts.
+        //  - its index is refused, never read with spans that are wrong.
+        // This test pins that a span a lookup reads comes from checked bytes.
+        let (slice, _) = ranged_slice();
+        let header = SliceHeader::decode(&slice).expect("header");
+        let Dictionary::Checked {
+            run_starts: Some(run_starts),
+            ..
+        } = &header.dictionary
+        else {
+            panic!("a slice with run starts");
+        };
+        let mut bad = slice.clone();
+        bad[run_starts.start as usize] ^= 1;
+        let range = header.index_range().expect("a checked slice");
+        assert!(SliceIndex::open(&header, at(&bad, range)).is_err());
     }
 
     #[test]

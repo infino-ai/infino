@@ -56,7 +56,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    mem,
+    mem, slice,
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
     time::Instant,
 };
@@ -72,8 +72,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
     catalog::{CatalogProviderList, MemoryCatalogProviderList},
     common::{
-        Column, DFSchema, ScalarValue,
-        runtime::SpawnedTask,
+        Column, DFSchema, ScalarValue, TableReference,
         tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     dataframe::DataFrame,
@@ -87,7 +86,7 @@ use datafusion::{
     },
     functions_aggregate::{count::count_all, expr_fn::count},
     logical_expr::{
-        Expr, ExprFunctionExt, LogicalPlan, LogicalTableSource, TableScan, lit,
+        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, TableScan, lit,
         simplify::SimplifyContext, utils::split_conjunction,
     },
     optimizer::simplify_expressions::ExprSimplifier,
@@ -95,6 +94,8 @@ use datafusion::{
 use futures::future::try_join_all;
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::supertable::query::provider::walk_probe;
 #[cfg(feature = "detailed-tracing")]
 use crate::utils::trace::OpOrigin;
 use crate::{
@@ -104,13 +105,15 @@ use crate::{
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
-        manifest::ManifestSnapshot,
+        manifest::{ManifestSnapshot, SuperfileEntry},
         query::{
+            SuperfileHit,
             covered_agg::{
                 CoveredAggregateRewrite, LiveTermCounts, is_keyword_column, lone_not_null_column,
                 non_null_count, prepare_aggregate_inputs, term_count_inputs,
                 term_counts_worth_reading, value_counts_from_statistics,
             },
+            dispatch::{tag_hits, tombstone_deny_set},
             exec::{
                 common::{collect_plan_metered, run_within_process_limit},
                 fields_exec::register_bm25_fields,
@@ -119,12 +122,16 @@ use crate::{
                 match_exec::{MatchTopK, register_match},
                 vector_exec::register_vector_search,
             },
+            json_aggregate_presence::AggregatePathPresence,
             json_functions::register_json_functions,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
             range_counts::RangeBucket,
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
-            text_match::{BindTextMatch, register_text_match},
+            sorted::{MAX_WALKED_ROWS, WINDOW_GROWTH, WINDOW_MARGIN},
+            text_match::{BindTextMatch, holds_text_match, register_text_match},
+            typed_path_agg::TypedPathStatsAggregate,
+            word_distance::WordDistanceRewrite,
         },
         reader_cache::disk::ForegroundQueryGuard,
         schema::sql_schema,
@@ -138,10 +145,13 @@ use crate::{
 /// - `scalar`: id + scalar + FTS columns, no vectors. What the search TVFs bind to.
 /// - `scan`: `scalar` with non-FTS strings viewed as `Utf8View`
 ///   (`view_string_schema`). What the provider plans against.
+/// - `scan_columns`: each `scan` column's index by name, so a lookup of the
+///   few columns a predicate names does not search a wide schema by name.
 #[derive(Clone)]
 pub(crate) struct SqlSchemas {
     scalar: SchemaRef,
     scan: SchemaRef,
+    scan_columns: Arc<HashMap<String, usize>>,
 }
 
 impl SqlSchemas {
@@ -153,6 +163,12 @@ impl SqlSchemas {
     /// String-viewed schema the provider plans against.
     pub(crate) fn scan(&self) -> &SchemaRef {
         &self.scan
+    }
+
+    /// The index in [`Self::scan`] of the column `name`, the first of that
+    /// name as [`Schema::index_of`] finds it; `None` when it has none.
+    pub(crate) fn scan_column(&self, name: &str) -> Option<usize> {
+        self.scan_columns.get(name).copied()
     }
 }
 
@@ -168,7 +184,15 @@ pub(crate) fn build_sql_schemas(manifest: &ManifestSnapshot) -> SqlSchemas {
     let fts_configs = manifest.fts_configs();
     let fts: HashSet<&str> = fts_configs.iter().map(|c| c.column.as_str()).collect();
     let scan = view_string_schema(&scalar, &fts);
-    SqlSchemas { scalar, scan }
+    let mut scan_columns = HashMap::with_capacity(scan.fields().len());
+    for (i, field) in scan.fields().iter().enumerate() {
+        scan_columns.entry(field.name().clone()).or_insert(i);
+    }
+    SqlSchemas {
+        scalar,
+        scan,
+        scan_columns: Arc::new(scan_columns),
+    }
 }
 
 /// Name of the count column in [`SupertableReader::value_counts`]'s rows:
@@ -360,16 +384,74 @@ pub(crate) const STATEMENT_PLAN_MAX_BYTES: usize = 1024 * 1024;
 /// room a query needs.
 const STATEMENT_PLANS_BUDGET_SHARE_PERCENT: usize = 10;
 
+/// A hash set fills at most this many of each [`HASH_SET_LOAD_SLOTS`] slots
+/// it holds: its capacity is that share of its slots.
+const HASH_SET_LOAD_VALUES: usize = 7;
+
+/// See [`HASH_SET_LOAD_VALUES`].
+const HASH_SET_LOAD_SLOTS: usize = 8;
+
+/// Bytes a hash set keeps per slot beside the slot's value: its control
+/// byte.
+const HASH_SLOT_CONTROL_BYTES: usize = 1;
+
+/// Control bytes a hash set keeps past its last slot: one group, the slots
+/// it reads at once.
+const HASH_SET_TRAILING_CONTROL_BYTES: usize = 16;
+
 /// What a kept statement's parse found about its tables, for a later run to
 /// register them as the parse would have: the catalog tables it names,
 /// whether running it reads their data, whether it can use their column
-/// statistics, and whether it shows their columns' declared types.
+/// statistics, whether it shows their columns' declared types, whether it
+/// describes the whole catalog, and the columns it may name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeptTables {
     pub(crate) names: Vec<String>,
     pub(crate) reads_data: bool,
     pub(crate) statistics: bool,
     pub(crate) declared_types: bool,
+    /// Whether the statement reads `information_schema`, directly or through
+    /// a `SHOW` statement the planner rewrites into it. Never true in a kept
+    /// entry: such a statement is planned afresh each time.
+    pub(crate) describes_catalog: bool,
+    /// The columns the statement may name, when it can only read those
+    /// (see [`NamedColumns`]); `None` when it may read every column.
+    pub(crate) columns: Option<Arc<NamedColumns>>,
+}
+
+/// The names a statement may give its tables' columns, as the catalog's
+/// parse of it collects them (`named_columns`), normalized as the planner
+/// normalizes them. The planner resolves a column only by one of these names, so
+/// they are a superset of the columns the statement reads. A table is
+/// registered for the statement with only the columns they name (see
+/// [`SupertableProvider::narrowed`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NamedColumns(HashSet<String>);
+
+impl NamedColumns {
+    /// The names `names` holds, already normalized.
+    pub(crate) fn new(names: HashSet<String>) -> Self {
+        Self(names)
+    }
+
+    /// Whether the statement may name `column`: the planner matches a
+    /// normalized name to a column's exactly.
+    pub(crate) fn may_name(&self, column: &str) -> bool {
+        self.0.contains(column)
+    }
+
+    /// About the heap the names hold, erring high: each slot the set
+    /// holds, its control bytes, and each name's text.
+    fn heap_bytes(&self) -> usize {
+        let capacity = self.0.capacity();
+        if capacity == 0 {
+            return 0;
+        }
+        let slots = capacity.div_ceil(HASH_SET_LOAD_VALUES) * HASH_SET_LOAD_SLOTS;
+        slots * (size_of::<String>() + HASH_SLOT_CONTROL_BYTES)
+            + HASH_SET_TRAILING_CONTROL_BYTES
+            + self.0.iter().map(String::len).sum::<usize>()
+    }
 }
 
 /// A kept statement: what its parse found about its tables, its parsed
@@ -441,7 +523,7 @@ impl StatementPlans {
         if !cacheable_scalar_plan(plan) {
             return;
         }
-        let bytes = statement_bytes(sql, &tables.names, plan);
+        let bytes = statement_bytes(sql, &tables, plan);
         if bytes > STATEMENT_PLAN_MAX_BYTES {
             return;
         }
@@ -538,17 +620,22 @@ impl Reclaim for StatementPlans {
     }
 }
 
-/// About the heap a kept statement holds: its text and table names, and for
-/// each node of its plan, subqueries' included, the node, its output
-/// schema's fields and its expressions, a literal with its own heap (a long
-/// string, a list). A schema a node shares with its input is counted again,
-/// so this errs high.
-pub(crate) fn statement_bytes(sql: &str, tables: &[String], plan: &LogicalPlan) -> usize {
+/// About the heap a kept statement holds: its text, its table names and the
+/// columns it names, and for each node of its plan, subqueries' included,
+/// the node, its output schema's fields and its expressions, a literal with
+/// its own heap (a long string, a list). A schema a node shares with its
+/// input is counted again, so this errs high.
+pub(crate) fn statement_bytes(sql: &str, tables: &KeptTables, plan: &LogicalPlan) -> usize {
     let mut bytes = sql.len()
         + tables
+            .names
             .iter()
             .map(|t| size_of::<String>() + t.len())
-            .sum::<usize>();
+            .sum::<usize>()
+        + tables
+            .columns
+            .as_deref()
+            .map_or(0, NamedColumns::heap_bytes);
     let _ = plan.apply_with_subqueries(|node| {
         bytes += size_of::<LogicalPlan>();
         bytes += node
@@ -582,7 +669,16 @@ pub(crate) fn sql_session_context(
     let ctx = budgeted_session_context(budget, spill)?;
     // Appended after the built-in rules, so they see pushed-down, normalized
     // plans: a `LIMIT` already folded into its sort as the fetch.
+    // A distinct over the words of a text near a target, read as a filter on its rows, ahead
+    // of the rules below and of the next pass's filter pushdown.
+    ctx.add_optimizer_rule(Arc::new(WordDistanceRewrite));
     ctx.add_optimizer_rule(Arc::new(CoveredAggregateRewrite::default()));
+    // The same for a JSON value on a typed path, from the typed footers'
+    // statistics, ahead of the presence filter below.
+    ctx.add_optimizer_rule(Arc::new(TypedPathStatsAggregate));
+    // An aggregate of a JSON value that skips its nulls reads only the rows
+    // holding the value's path, filtered ahead of the next pass's pushdown.
+    ctx.add_optimizer_rule(Arc::new(AggregatePathPresence));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
     ctx.add_optimizer_rule(Arc::new(MatchTopK));
     // Each `text_match` call split by the analyzer of the column it reads,
@@ -847,7 +943,7 @@ impl SupertableReader {
         if let Some(batch) = self.value_counts_from_stats(column, &schema)? {
             return Ok(batch);
         }
-        if self.block_on(term_counts_worth_reading(self.manifest(), column))
+        if term_counts_worth_reading(self.manifest(), column)
             && let Some(batch) = self.value_counts_from_terms(column, &schema)?
         {
             return Ok(batch);
@@ -973,13 +1069,7 @@ impl SupertableReader {
         if predicates.is_empty() {
             return Ok(Vec::new());
         }
-        let schema = DFSchema::try_from(self.sql_schemas().scan().as_ref().clone())
-            .map_err(QueryError::DataFusion)?;
-        let simplifier = ExprSimplifier::new(
-            SimplifyContext::builder()
-                .with_schema(Arc::new(schema))
-                .build(),
-        );
+        let (schema, simplifier) = self.scan_simplifier(predicates)?;
         // A predicate already one interval on a range-indexed column counts
         // as it is: simplifying it, a pass of the optimizer's rules each,
         // would cost a histogram of thousands of buckets more than counting.
@@ -995,6 +1085,17 @@ impl SupertableReader {
         if let Some(counts) = self.count_where_from_index(&provider, &predicates)? {
             return Ok(counts);
         }
+        // A predicate the table's statistics rule out on every superfile, as
+        // its scan would before reading a file ([`Self::may_match`]), holds
+        // no live row: it counts 0 with no statement planned. One condition
+        // counted over many tables holds no row of most of them.
+        let ruled_out: Vec<bool> = predicates
+            .iter()
+            .map(|predicate| self.statistics_rule_out(&provider, &schema, &simplifier, predicate))
+            .collect::<Result<_, _>>()?;
+        if ruled_out.iter().all(|&out| out) {
+            return Ok(vec![0; predicates.len()]);
+        }
         // A FILTER clause cannot hold a subquery: a predicate that reads
         // another relation is counted under its own WHERE. So is one with a
         // `text_match`, which the scan answers from the postings under a
@@ -1007,7 +1108,11 @@ impl SupertableReader {
         {
             return predicates
                 .into_iter()
-                .map(|predicate| {
+                .zip(ruled_out)
+                .map(|(predicate, ruled_out)| {
+                    if ruled_out {
+                        return Ok(0);
+                    }
                     let counted = count_where_exprs([lit(true)]).map_err(QueryError::DataFusion)?;
                     let batches = self.count_where_aggregate(Some(predicate), counted)?;
                     Ok(count_where_row(&batches, 1)?[0])
@@ -1017,6 +1122,253 @@ impl SupertableReader {
         let n = predicates.len();
         let aggregates = count_where_exprs(predicates).map_err(QueryError::DataFusion)?;
         count_where_row(&self.count_where_aggregate(None, aggregates)?, n)
+    }
+
+    /// Whether some live row may hold `predicate`: `false` when the table's
+    /// statistics prove that no row does, with no statement planned.
+    ///
+    /// `predicate` is coerced to the scan's column types and simplified, as
+    /// a statement's `WHERE` is, and its conjuncts then select the
+    /// superfiles a scan under that `WHERE` would read, by the same prune
+    /// ([`SupertableProvider::select_survivors`]). When none survives, the
+    /// scan reads no superfile and no row holds the predicate. A conjunct
+    /// the statistics cannot test keeps every superfile, so `true` says only
+    /// that they rule no row out: deleted rows, and values inside a
+    /// superfile's range that it does not hold, still count as possible.
+    pub(crate) fn may_match(&self, predicate: &Expr) -> Result<bool, QueryError> {
+        let _foreground = ForegroundQueryGuard::enter();
+        let (schema, simplifier) = self.scan_simplifier(std::slice::from_ref(predicate))?;
+        let predicate = simplifier
+            .coerce(predicate.clone(), &schema)
+            .and_then(|coerced| simplifier.simplify(coerced))
+            .map_err(|e| QueryError::InvalidQuery(format!("may_match: {e}")))?;
+        let provider = op_stats::suppressed(|| self.sql_provider());
+        self.statistics_keep_any(&provider, &predicate)
+    }
+
+    /// Whether some superfile survives the prune of `predicate`, coerced
+    /// and simplified: [`Self::may_match`]'s answer.
+    fn statistics_keep_any(
+        &self,
+        provider: &SupertableProvider,
+        predicate: &Expr,
+    ) -> Result<bool, QueryError> {
+        let filters: Vec<Expr> = split_conjunction(predicate).into_iter().cloned().collect();
+        let survivors = self
+            .block_on(provider.select_survivors(&filters))
+            .map_err(QueryError::DataFusion)?;
+        Ok(!survivors.is_empty())
+    }
+
+    /// `predicate` coerced to the scan's types and simplified, as a
+    /// statement reads it, for a walk that checks it outside one. `None`
+    /// when it holds a subquery or a `text_match`, which only a statement
+    /// runs, or does not coerce.
+    pub(crate) fn walkable_predicate(&self, predicate: &Expr) -> Result<Option<Expr>, QueryError> {
+        if holds_subquery(predicate) || holds_text_match(predicate) {
+            return Ok(None);
+        }
+        let (schema, simplifier) = self.scan_simplifier(slice::from_ref(predicate))?;
+        Ok(simplifier
+            .coerce(predicate.clone(), &schema)
+            .and_then(|coerced| simplifier.simplify(coerced))
+            .ok())
+    }
+
+    /// The superfiles a scan under `filters` keeps, in the order it lists
+    /// them: pruned as [`Self::may_match`] prunes them.
+    pub(crate) async fn files_kept(
+        &self,
+        filters: &[Expr],
+    ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
+        let provider = op_stats::suppressed(|| self.sql_provider());
+        provider
+            .select_survivors(filters)
+            .await
+            .map_err(QueryError::DataFusion)
+    }
+
+    /// The first `k` live rows `predicate` keeps, as `SELECT … WHERE
+    /// predicate LIMIT k` reads them with no `ORDER BY`: the files its scan
+    /// keeps, in the order the scan lists them, each in row order (the order
+    /// `ScanOrderUnderLimit` holds such a scan to). No
+    /// statement is planned: the superfiles are pruned as
+    /// [`Self::may_match`] prunes them, and `predicate` is checked on the
+    /// columns it names of their live rows alone.
+    ///
+    /// `None`, and the statement reads the page, when the walk cannot
+    /// answer: a predicate holding a subquery or a `text_match`, one that
+    /// does not coerce to the scan's types or cannot run outside a
+    /// statement, kept files holding more than [`MAX_WALKED_ROWS`] rows
+    /// together under a filter (declined before any row is read), or, with
+    /// no filter, more than that many before the page is full.
+    pub(crate) async fn rows_where_hits(
+        &self,
+        predicate: &Expr,
+        k: usize,
+    ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
+        let _foreground = ForegroundQueryGuard::enter();
+        let Some(predicate) = self.walkable_predicate(predicate)? else {
+            return Ok(None);
+        };
+        let every_row = matches!(
+            predicate,
+            Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+        );
+        if k == 0
+            || matches!(
+                &predicate,
+                Expr::Literal(value, _)
+                    if value.is_null() || *value == ScalarValue::Boolean(Some(false))
+            )
+        {
+            return Ok(Some(Vec::new()));
+        }
+        let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
+        // Counted aside until the walk answers: a statement that reads the
+        // page instead counts its own pruning.
+        let pruned = Arc::new(OpStatsCollector::default());
+        let survivors =
+            op_stats::attached_to_future(Some(Arc::clone(&pruned)), self.files_kept(&filters))
+                .await?;
+        // The leading files whose rows fit the walk; a page those leave
+        // short is the statement's.
+        let mut walked = 0usize;
+        let mut units = Vec::with_capacity(survivors.len());
+        for entry in &survivors {
+            walked = walked.saturating_add(usize::try_from(entry.n_docs).unwrap_or(usize::MAX));
+            if walked > MAX_WALKED_ROWS {
+                break;
+            }
+            units.push(Arc::clone(entry));
+        }
+        let every_file = units.len() == survivors.len();
+        // A filter can leave the leading files' page short, and the
+        // statement then reads it after the walk has read the filter's
+        // columns for nothing. Only a page the walk is sure to answer is
+        // walked: every kept file within the walk, or no filter, whose
+        // page the live rows alone fill.
+        if !every_file && !every_row {
+            return Ok(None);
+        }
+        // Read in waves, so a page the leading files fill reads no others.
+        let mut page: Vec<SuperfileHit> = Vec::new();
+        let mut wave = leading_files(&units, (k as f64 * WINDOW_MARGIN) as u64);
+        while !units.is_empty() && page.len() < k {
+            let rest = units.split_off(wave.min(units.len()));
+            let read = mem::replace(&mut units, rest);
+            wave = read.len().saturating_mul(WINDOW_GROWTH);
+            let hits = self.live_rows(&read).await?;
+            if every_row || hits.is_empty() {
+                page.extend(hits);
+                continue;
+            }
+            #[cfg(test)]
+            walk_probe::window_read(&self.manifest().superfiles, hits.len());
+            let Some(kept) = self.kept_by(&hits, &predicate).await? else {
+                return Ok(None);
+            };
+            page.extend(
+                hits.iter()
+                    .zip(kept)
+                    .filter_map(|(hit, kept)| kept.then_some(*hit)),
+            );
+        }
+        if page.len() < k && !every_file {
+            return Ok(None);
+        }
+        page.truncate(k);
+        if let Some(stats) = &self.op_stats {
+            let pruned = pruned.snapshot();
+            stats.add_superfiles_considered(pruned.superfiles_considered);
+            stats.add_presence_pruning_survived(pruned.presence_pruning_survived);
+        }
+        Ok(Some(page))
+    }
+
+    /// Every live row of `files`, in their order, each file's in row order.
+    /// Reads their deleted rows, and opens none of them.
+    async fn live_rows(
+        &self,
+        files: &[Arc<SuperfileEntry>],
+    ) -> Result<Vec<SuperfileHit>, QueryError> {
+        let now = Instant::now();
+        if let Some(cache) = &self.tombstone_cache {
+            let ids: Vec<Uuid> = files.iter().map(|entry| entry.superfile_id).collect();
+            cache.prefetch(&ids, now).await;
+        }
+        let mut live = Vec::new();
+        for entry in files {
+            let deleted = match &self.tombstone_cache {
+                Some(cache) => tombstone_deny_set(cache, entry.superfile_id, now)?,
+                None => None,
+            };
+            let rows = u32::try_from(entry.n_docs).map_err(QueryError::internal)?;
+            let kept = (0..rows)
+                .filter(|row| {
+                    deleted
+                        .as_ref()
+                        .is_none_or(|deleted| !deleted.contains(*row))
+                })
+                .map(|row| (row, 0.0))
+                .collect();
+            live.extend(tag_hits(entry, kept));
+        }
+        Ok(live)
+    }
+
+    /// Whether the table's statistics prove that no live row holds
+    /// `predicate`, as [`Self::may_match`] answers `false`. A predicate that
+    /// reads another relation or the token index, or that does not coerce to
+    /// the scan's types, is not ruled out here: its statement counts it, and
+    /// reports what it cannot plan.
+    fn statistics_rule_out(
+        &self,
+        provider: &SupertableProvider,
+        schema: &DFSchema,
+        simplifier: &ExprSimplifier,
+        predicate: &Expr,
+    ) -> Result<bool, QueryError> {
+        if holds_subquery(predicate)
+            || crate::supertable::query::text_match::holds_text_match(predicate)
+        {
+            return Ok(false);
+        }
+        let Ok(predicate) = simplifier
+            .coerce(predicate.clone(), schema)
+            .and_then(|coerced| simplifier.simplify(coerced))
+        else {
+            return Ok(false);
+        };
+        Ok(!self.statistics_keep_any(provider, &predicate)?)
+    }
+
+    /// The scan's schema over the columns `predicates` read, and a
+    /// simplifier over it: what [`Self::count_where`] and
+    /// [`Self::may_match`] simplify a predicate against, as a statement's
+    /// `WHERE` is. Only the columns a predicate names decide its types and
+    /// nullability, and a schema of every column, built for each call, cost
+    /// a wide table more than the count.
+    fn scan_simplifier(
+        &self,
+        predicates: &[Expr],
+    ) -> Result<(Arc<DFSchema>, ExprSimplifier), QueryError> {
+        let schemas = self.sql_schemas();
+        let scan = Arc::clone(schemas.scan());
+        let read = scan_columns_read(|name| schemas.scan_column(name), predicates);
+        let schema = Arc::new(
+            DFSchema::try_from(
+                scan.project(&read)
+                    .map_err(|e| QueryError::DataFusion(e.into()))?,
+            )
+            .map_err(QueryError::DataFusion)?,
+        );
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(Arc::clone(&schema))
+                .build(),
+        );
+        Ok((schema, simplifier))
     }
 
     /// `aggregates` over the table's live rows, over those `filter` holds
@@ -1029,10 +1381,26 @@ impl SupertableReader {
         let ctx = self.sql_session_context()?;
         let op_stats = op_stats::current();
         let collector = op_stats.clone();
+        // A subquery may read this table's columns from inside it, where
+        // the columns a predicate names are not seen: its scan keeps them all.
+        let read: Option<Vec<Expr>> = (!filter.iter().chain(&aggregates).any(holds_subquery))
+            .then(|| filter.iter().chain(&aggregates).cloned().collect());
         let drive = async move {
+            // The scan is planned over the columns the counts read: every
+            // optimizer pass rebuilds the plan's schemas, and over every
+            // column of a wide table that rebuilding cost more than the count.
             let df = ctx
-                .table(TABLE_NAME)
+                .table_provider(TABLE_NAME)
                 .await
+                .and_then(|provider| {
+                    let projection = read.as_deref().map(|read| {
+                        let schema = provider.schema();
+                        scan_columns_read(|name| schema.index_of(name).ok(), read)
+                    });
+                    LogicalPlanBuilder::scan(TABLE_NAME, provider_as_source(provider), projection)?
+                        .build()
+                })
+                .map(|plan| DataFrame::new(ctx.state(), plan))
                 .and_then(|table| match filter {
                     Some(filter) => table.filter(filter),
                     None => Ok(table),
@@ -1336,33 +1704,23 @@ impl SupertableReader {
         let ctx = self.metered_session_context()?;
         let id_column = self.options().id_column.clone();
 
-        // Resolve on this runtime's 16 MiB workers, not the calling thread `block_on` polls on:
-        // predicate planning depth must not hang on a caller's stack. A panic surfaces through the
-        // join as a query error. As a `SpawnedTask`, a refusal by the process memory limit aborts
-        // the resolve instead of detaching it, and the task carries this op's collector for the
-        // prune's counts.
-        let resolving = op_stats.clone();
+        // Runs on this runtime's 16 MiB workers, as every statement does: predicate planning depth
+        // must not hang on a caller's stack. The statement's task carries this op's collector for
+        // the prune's counts and the statement's stop for the scan opens it starts.
         let drive = async move {
-            let resolve = async move {
-                let df = ctx
-                    .table(TABLE_NAME)
-                    .await
-                    .map_err(QueryError::DataFusion)?
-                    .filter(expr)
-                    .map_err(QueryError::DataFusion)?
-                    .select_columns(&[id_column.as_str()])
-                    .map_err(QueryError::DataFusion)?;
-                // Same three steps as `query_sql`, and for the same reason: this scan's rows are
-                // real decoded rows. Collecting the DataFrame directly reported CPU, page bytes and
-                // ranges for a mutation's predicate resolve while leaving its row count at zero.
-                let batches = Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await?;
-                extract_id_column(&batches)
-            };
-            SpawnedTask::spawn(op_stats::attached_to_future(resolving, resolve))
+            let df = ctx
+                .table(TABLE_NAME)
                 .await
-                .map_err(|join| {
-                    QueryError::Internal(format!("predicate resolve task failed: {join}"))
-                })?
+                .map_err(QueryError::DataFusion)?
+                .filter(expr)
+                .map_err(QueryError::DataFusion)?
+                .select_columns(&[id_column.as_str()])
+                .map_err(QueryError::DataFusion)?;
+            // Same three steps as `query_sql`, and for the same reason: this scan's rows are
+            // real decoded rows. Collecting the DataFrame directly reported CPU, page bytes and
+            // ranges for a mutation's predicate resolve while leaving its row count at zero.
+            let batches = Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await?;
+            extract_id_column(&batches)
         };
 
         self.block_on_statement(collector, drive)
@@ -1386,6 +1744,7 @@ impl Supertable {
         ctx: &SessionContext,
         name: &str,
         declared_types: bool,
+        columns: Option<&NamedColumns>,
     ) -> Result<Arc<SupertableReader>, QueryError> {
         // `reader()` applies the read-consistency freshness check itself (and,
         // under Strong, fails rather than serving a stale snapshot), so no
@@ -1396,8 +1755,15 @@ impl Supertable {
             // Provider scans the cached string-viewed schema.
             false => reader.sql_provider(),
         };
+        // A statement that can name only some columns plans over those.
+        let provider = match columns {
+            Some(columns) => provider.narrowed(columns),
+            None => provider,
+        };
         // Registering the table we just built is ours to get right.
-        ctx.register_table(name, Arc::new(provider))
+        // By its exact name, the one the statement resolved: `"Docs"` reads
+        // `Docs`. A `&str` is parsed as SQL, which would fold it to `docs`.
+        ctx.register_table(TableReference::bare(name), Arc::new(provider))
             .map_err(QueryError::internal)?;
         Ok(reader)
     }
@@ -1419,12 +1785,102 @@ impl Supertable {
             .map_err(InfinoError::from)
             .map_err(|e| e.with_context("count_where", None))
     }
+
+    /// Whether some live row may hold `predicate` over the current snapshot,
+    /// as the table's statistics tell it — see [`SupertableReader::may_match`].
+    ///
+    /// The snapshot is checked for freshness first, as every read is; an
+    /// answer this handle already gave for `predicate` over that same
+    /// snapshot is then returned without planning again (see
+    /// [`MayMatchAnswers`]).
+    pub fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
+        let reader = self.reader()?;
+        let answers = &self.inner().may_match_answers;
+        if let Some(answer) = answers.get(reader.manifest(), predicate) {
+            return Ok(answer);
+        }
+        let answer = reader
+            .may_match(predicate)
+            .map_err(InfinoError::from)
+            .map_err(|e| e.with_context("may_match", None))?;
+        answers.keep(reader.manifest(), predicate, answer);
+        Ok(answer)
+    }
+}
+
+/// Most [`Supertable::may_match`] answers a handle keeps for one snapshot;
+/// past it the kept ones are dropped and keeping starts again.
+const MAX_KEPT_MAY_MATCH_ANSWERS: usize = 256;
+
+/// The answers a handle's [`Supertable::may_match`] gave over its latest
+/// snapshot, by predicate. An answer is a pure function of the snapshot and
+/// the predicate: the snapshot is immutable, and the prune reads only it
+/// (its manifest, schema, statistics and term index). Reading statistics or
+/// moving to a newer commit swaps in another snapshot, which starts a new
+/// set. The snapshot is held weakly, so the set never keeps a manifest
+/// alive; a `Weak` keeps its allocation, so another snapshot cannot take
+/// its address while the set names it.
+#[derive(Default)]
+pub(crate) struct MayMatchAnswers(Mutex<Option<KeptAnswers>>);
+
+/// [`MayMatchAnswers`] for one snapshot.
+struct KeptAnswers {
+    snapshot: Weak<ManifestSnapshot>,
+    answers: HashMap<Expr, bool>,
+}
+
+impl MayMatchAnswers {
+    /// The answer kept for `predicate` over `snapshot`, if any.
+    fn get(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr) -> Option<bool> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = kept.as_ref()?;
+        if kept.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
+            return None;
+        }
+        kept.answers.get(predicate).copied()
+    }
+
+    /// Keep `answer` for `predicate` over `snapshot`. The answers of any
+    /// other snapshot are dropped, and so are this one's once
+    /// [`MAX_KEPT_MAY_MATCH_ANSWERS`] are kept.
+    fn keep(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr, answer: bool) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let snapshot = Arc::downgrade(snapshot);
+        let adds_to_kept = kept.as_ref().is_some_and(|kept| {
+            Weak::ptr_eq(&kept.snapshot, &snapshot)
+                && kept.answers.len() < MAX_KEPT_MAY_MATCH_ANSWERS
+        });
+        if !adds_to_kept {
+            *kept = Some(KeptAnswers {
+                snapshot,
+                answers: HashMap::new(),
+            });
+        }
+        if let Some(kept) = kept.as_mut() {
+            kept.answers.insert(predicate.clone(), answer);
+        }
+    }
 }
 
 /// The name [`SupertableReader::count_where`]'s aggregate gives the count of
 /// its `i`-th predicate; a hosted table's statement names them the same way.
 fn count_where_name(i: usize) -> String {
     format!("count_{i}")
+}
+
+/// The indices of the columns `exprs` name, as `index_of` finds them in
+/// the schema they are planned against, in the schema's order. A name the
+/// schema does not hold is left out, for planning against the narrowed
+/// schema to report as it would against the whole one.
+fn scan_columns_read(index_of: impl Fn(&str) -> Option<usize>, exprs: &[Expr]) -> Vec<usize> {
+    let mut read: Vec<usize> = exprs
+        .iter()
+        .flat_map(Expr::column_refs)
+        .filter_map(|column| index_of(&column.name))
+        .collect();
+    read.sort_unstable();
+    read.dedup();
+    read
 }
 
 /// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
@@ -1510,24 +1966,43 @@ fn extract_id_column(batches: &[RecordBatch]) -> Result<Vec<i128>, QueryError> {
     Ok(out)
 }
 
+/// How many of the first `files` hold `rows` rows between them, deleted ones
+/// included: at least one, at most all.
+fn leading_files(files: &[Arc<SuperfileEntry>], rows: u64) -> usize {
+    let mut held = 0u64;
+    files
+        .iter()
+        .position(|entry| {
+            held = held.saturating_add(entry.n_docs);
+            held >= rows
+        })
+        .map_or(files.len(), |last| last + 1)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, sync::Arc};
+    use std::{
+        collections::HashSet,
+        sync::{Arc, mpsc},
+        thread::{available_parallelism, sleep, spawn},
+        time::{Duration, Instant},
+    };
 
     use arrow::util::display::array_value_to_string;
     use arrow_array::{
-        Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Int64Array,
-        LargeStringArray, RecordBatch, StringArray, StringViewArray,
+        Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Float64Array,
+        Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
     };
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use datafusion::{
         datasource::MemTable,
         prelude::{SessionContext, col, lit},
     };
+    use tempfile::TempDir;
     use tokio::runtime::Runtime;
 
     use crate::{
-        InfinoError,
+        InfinoError, QueryCancel, connect,
         memory::ConnectionMemoryBudget,
         runtime_metrics::op_stats::with_op_stats,
         storage::{LocalFsStorageProvider, StorageProvider},
@@ -1538,15 +2013,21 @@ mod tests {
         },
         supertable::{
             Supertable, SupertableOptions,
-            manifest::{ManifestSnapshot, list::VALUE_TABLES_BUDGET_BYTES},
+            manifest::{
+                ManifestSnapshot, ScalarStats, disk_cache::MetadataDiskCache,
+                list::VALUE_TABLES_BUDGET_BYTES, section_gate::Gate, summaries::SummariesSection,
+            },
             query::{
                 candidate::LIKE_MAX_TERMS,
+                prune::PRUNE_CHUNK_GROUP_BYTES,
                 sql::{
                     VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts, value_count_schema,
                 },
                 text_match::register_text_match,
             },
+            reader_cache::disk::{DiskCacheStore, HeapBudget},
         },
+        test_helpers::default_disk_cache,
     };
 
     /// A grouped count answered with the count before the value, as a hosted
@@ -1636,6 +2117,7 @@ mod tests {
 
     /// Titles whose case-folding is where `ILIKE` and lowercasing part
     /// ways: a long s (`ſun riſe`, which Arrow matches against `sun`), a
+    /// dotted capital I (`İ`, two characters once lowercased), a
     /// Kelvin sign U+212A (written as an escape — the glyph passes for an
     /// ASCII `K`, which would make every Kelvin case here vacuous: `Kelvin
     /// K`, matched against `k`; `K b`, whose only `k` is the sign), and
@@ -1653,6 +2135,7 @@ mod tests {
         "nothing here",
         "ΟΔΟΣ ΟΔΟΣΑ",
         "οδος",
+        "İ İstanbul",
     ];
 
     /// The row committed as a second superfile of the `ILIKE` oracle:
@@ -1701,6 +2184,47 @@ mod tests {
         ("ILIKE", "ΟΔΟΣ%"),
         ("ILIKE", "%"),
         ("ILIKE", "%zzq%"),
+    ];
+
+    /// Filters on `lower(title)`, judged against DataFusion itself: equalities
+    /// either way round, `IN`, an `OR`, `LIKE`s with open and closed edges, and
+    /// literals whose own case or non-ASCII letters the index cannot require.
+    const LOWER_FILTERS: &[&str] = &[
+        "lower(title) = 'peter parker'",
+        "'peter parker' = lower(title)",
+        "lower(title) = 'Peter Parker'",
+        "lower(title) = 'sun rise'",
+        "lower(title) = 'ſun riſe'",
+        "lower(title) = 'ſun ſet'",
+        "lower(title) = 'kelvin k'",
+        "lower(title) = lower('ΟΔΟΣ ΟΔΟΣΑ')",
+        "lower(title) = lower('İ İstanbul')",
+        "lower(title) = ''",
+        "lower(title) <> 'peter parker'",
+        "lower(title) IN ('peter parker', 'sun set', 'zzq', 'a sun', 'kelvin k')",
+        "lower(title) NOT IN ('peter parker', 'sun set', 'zzq', 'a sun', 'kelvin k')",
+        "lower(title) IN ('sun set', NULL)",
+        "lower(title) LIKE '%sun%' AND NOT lower(title) LIKE '%set%'",
+        "lower(title) LIKE '%sun%' AND NOT title ILIKE '%set%'",
+        "lower(title) LIKE '%sun%' OR title ILIKE '%parker%'",
+        "lower(title) = 'sun set' OR lower(title) = 'a sun'",
+        "lower(title) = 'sun set' OR title = 'οδος'",
+        "lower(title) LIKE 'sun%'",
+        "lower(title) LIKE '%parker'",
+        "lower(title) LIKE '%sun%'",
+        "lower(title) LIKE '% sun %'",
+        "lower(title) LIKE 'peter %'",
+        "lower(title) LIKE 'k %'",
+        "lower(title) LIKE 'i%'",
+        "lower(title) LIKE '%istanbul'",
+        "lower(title) LIKE '%i%'",
+        "lower(title) LIKE '%οδος%'",
+        "lower(title) LIKE '%Parker'",
+        "lower(title) NOT LIKE '%parker'",
+        "lower(title) ILIKE '%SET'",
+        "lower(title) ILIKE '%i%'",
+        "lower(title) ILIKE '%sun%'",
+        "upper(title) = 'PETER PARKER'",
     ];
 
     /// The `title` values across `batches`, as a set.
@@ -1846,8 +2370,8 @@ mod tests {
     fn a_metered_scan_estimates_from_the_term_index() {
         // `title LIKE 'shared %'` on 3 superfiles, every row matches.
         //  - every superfile is scanned, so no postings are read.
-        //  - the only reads that differ are the estimate's: 2 per superfile
-        //    without the index, 0 with it.
+        //  - the only reads that differ are the estimate's: the dictionary and
+        //    the term's header, 2 per superfile, without the index, 0 with it.
         // This test pins that the SQL scan passes the term index to the
         // estimate.
         let plain = broad_scan_planned_reads(false);
@@ -2231,6 +2755,85 @@ mod tests {
         );
     }
 
+    /// [`Supertable::may_match`] keeps its answer for a predicate over the
+    /// snapshot it read, and a commit's new snapshot answers afresh: a value
+    /// the first snapshot ruled out may match once a commit adds it.
+    #[test]
+    fn a_kept_may_match_answer_lasts_until_the_next_commit() {
+        let table = rating_table(&[0, 5, 9]);
+        let past_range = col("rating").gt(lit(100_i64));
+        assert!(!table.may_match(&past_range).expect("may_match"));
+        let snapshot = Arc::clone(table.reader().expect("reader").manifest());
+        assert_eq!(
+            table.inner().may_match_answers.get(&snapshot, &past_range),
+            Some(false),
+            "the answer is kept for its snapshot"
+        );
+        assert!(!table.may_match(&past_range).expect("kept may_match"));
+
+        let mut writer = table.writer().expect("rating writer");
+        let batch = RecordBatch::try_new(
+            table.schema(),
+            vec![Arc::new(Int64Array::from(vec![150_i64]))],
+        )
+        .expect("rating batch");
+        writer.append(&batch).expect("append rating");
+        writer.commit().expect("commit rating");
+        drop(writer);
+        assert!(
+            table
+                .may_match(&past_range)
+                .expect("may_match after commit"),
+            "the new snapshot holds a rating past 100"
+        );
+    }
+
+    #[test]
+    fn may_match_is_false_only_where_the_statement_returns_no_row() {
+        // Each answer is checked against its statement: `false` only when the
+        // statement counts no row, so a caller that skips those statements
+        // loses nothing. The statistics rule out a value past the column's
+        // range, an `IN` list none of whose values it holds, and a conjunction
+        // one side of which is out of range; an `Int32` literal is coerced to
+        // the column's `Int64`, as a WHERE's is. A predicate they cannot test
+        // stays possible even when no row holds it.
+        let table = rating_table(&[0, 5, 9, 10, 20, 99]);
+        let reader = table.reader().expect("reader");
+        for (predicate, filter, may) in [
+            (col("rating").gt(lit(100_i64)), "rating > 100", false),
+            (col("rating").gt(lit(100_i32)), "rating > 100", false),
+            (col("rating").gt_eq(lit(99_i64)), "rating >= 99", true),
+            (
+                col("rating").in_list(vec![lit(200_i64), lit(300_i64)], false),
+                "rating IN (200, 300)",
+                false,
+            ),
+            (
+                col("rating")
+                    .eq(lit(10_i64))
+                    .and(col("rating").gt(lit(500_i64))),
+                "rating = 10 AND rating > 500",
+                false,
+            ),
+            (
+                (col("rating") % lit(11_i64)).eq(lit(7_i64)),
+                "rating % 11 = 7",
+                true,
+            ),
+        ] {
+            let rows = run_count(
+                &table,
+                &format!("SELECT COUNT(*) FROM supertable WHERE {filter}"),
+            );
+            assert_eq!(
+                reader.may_match(&predicate).expect("may_match"),
+                may,
+                "{filter}"
+            );
+            assert!(may || rows == 0, "{filter} ruled out over {rows} rows");
+        }
+    }
+
     #[test]
     fn query_sql_range_count_falls_back_above_value_count_cap() {
         let ratings: Vec<i64> = (0..HIGH_CARDINALITY_ROWS)
@@ -2288,6 +2891,18 @@ mod tests {
             matches!(&err, InfinoError::OverBudget(msg) if msg.contains("exact ILIKE")),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn query_sql_lower_like_over_budget_checks_the_text() {
+        let (_dir, st) =
+            zero_gate_reader_after_ingest(&build_cat_batch(0, &["x", "y"], &["BBC News", "other"]));
+        let rows = st
+            .reader()
+            .expect("reader")
+            .query_sql("SELECT title FROM supertable WHERE lower(title) LIKE '%bbc%'")
+            .expect("a 0-byte gate leaves the streamed check");
+        assert_eq!(title_set(&rows), HashSet::from(["BBC News".to_owned()]));
     }
 
     #[test]
@@ -2516,6 +3131,25 @@ mod tests {
             Arc::ptr_eq(&a, &b),
             "sql_schemas must be cached (same Arc), not recomputed per call",
         );
+    }
+
+    /// Each scan column's cached index is the one `Schema::index_of` finds,
+    /// and a name the scan does not hold has none.
+    #[test]
+    fn scan_column_finds_each_column_as_index_of_does() {
+        let st = Supertable::create(options_id_cat_title()).expect("create");
+        let schemas = st.reader().expect("reader").sql_schemas();
+        let scan = schemas.scan();
+        assert!(!scan.fields().is_empty());
+        for field in scan.fields() {
+            assert_eq!(
+                schemas.scan_column(field.name()),
+                scan.index_of(field.name()).ok(),
+                "{}",
+                field.name()
+            );
+        }
+        assert_eq!(schemas.scan_column("no_such_column"), None);
     }
 
     /// A NULL string value survives the view scan + output coercion.
@@ -3102,6 +3736,10 @@ mod tests {
                 let sql = format!("SELECT title FROM supertable WHERE title {op} '{quoted}'");
                 assert_same_rows(&rt, &oracle, &st, &sql, name);
             }
+            for filter in LOWER_FILTERS {
+                let sql = format!("SELECT title FROM supertable WHERE {filter}");
+                assert_same_rows(&rt, &oracle, &st, &sql, name);
+            }
         }
     }
 
@@ -3131,6 +3769,7 @@ mod tests {
             format!("{}bb cz", "x".repeat(CUT_HEAD_RUN - 1)),
             format!("y{long_word}"),
             "the bbc news".to_owned(),
+            format!("\u{130}{long_word}"),
         ];
         let planted_refs: Vec<&str> = planted.iter().map(String::as_str).collect();
         let titles = with_walk_filler(&planted_refs);
@@ -3154,6 +3793,14 @@ mod tests {
             w.commit().expect("commit");
             for (op, pattern) in &cases {
                 let sql = format!("SELECT title FROM supertable WHERE title {op} '{pattern}'");
+                assert_same_rows(&rt, &oracle, &st, &sql, name);
+            }
+            // A dotted capital I lowercases to two characters, ahead of the cut.
+            for title in [&planted[0], &planted[3], &planted[5]] {
+                let sql = format!(
+                    "SELECT title FROM supertable WHERE lower(title) = '{}'",
+                    title.to_lowercase()
+                );
                 assert_same_rows(&rt, &oracle, &st, &sql, name);
             }
         }
@@ -3258,8 +3905,12 @@ mod tests {
         for stemmer in [Stemmer::None, Stemmer::English] {
             let name = &format!("{stemmer:?}");
             let (st, oracle) = exact_ilike_table(stemmer);
-            for pattern in EXACT_ILIKE_PATTERNS {
-                let like = format!("title ILIKE '{pattern}'");
+            for like in EXACT_ILIKE_PATTERNS.iter().flat_map(|pattern| {
+                [
+                    format!("title ILIKE '{pattern}'"),
+                    format!("lower(title) LIKE '{pattern}'"),
+                ]
+            }) {
                 for sql in [
                     format!("SELECT title FROM supertable WHERE {like}"),
                     format!("SELECT COUNT(*) FROM supertable WHERE {like}"),
@@ -3309,16 +3960,12 @@ mod tests {
         ] {
             assert_answered_exactly(&st, sql);
         }
-        // A count projects no column, so the text is never decoded.
+        // A count projects no column: it is counted from the index, with no Parquet scan at all.
         let count = explain_physical(
             &st,
             "SELECT COUNT(*) FROM supertable WHERE title ILIKE '%bbc%'",
         );
-        let scan = count
-            .lines()
-            .find(|l| l.contains("DataSourceExec"))
-            .expect("a DataSourceExec in the physical plan");
-        assert!(!scan.contains("title"), "{scan}");
+        assert!(!count.contains("DataSourceExec"), "{count}");
         // Beside a verified conjunct, only that conjunct is checked.
         let mixed = assert_answered_exactly(
             &st,
@@ -3823,6 +4470,10 @@ mod tests {
             w.commit().expect("commit");
         }
         let oracle = memtable_oracle(schema_title_body(), parts.to_vec());
+        for filter in LOWER_FILTERS {
+            let sql = format!("SELECT title, body FROM supertable WHERE {filter}");
+            assert_same_rows(&rt, &oracle, &st, &sql, "nullable lower(title)");
+        }
         for (i, tree) in TITLE_BODY_TREES.iter().enumerate() {
             for sql in [
                 format!("SELECT title, body FROM supertable WHERE {tree}"),
@@ -4286,5 +4937,680 @@ mod tests {
             matches!(InfinoError::from(err), InfinoError::Query(_)),
             "a column SQL does not expose is the caller's mistake"
         );
+    }
+
+    // ---- A wide table's statistics groups, all kept until the group line ----
+
+    /// Text columns of the wide table: their statistics are one type group per section.
+    const WIDE_TEXT_COLUMNS: usize = 100;
+    /// Integer columns of the wide table: another type group per section.
+    const WIDE_INT_COLUMNS: usize = 20;
+    /// Rows each commit writes.
+    const WIDE_ROWS_PER_COMMIT: usize = 4;
+    /// Superfiles per manifest part: one, so each commit is its own part and its own section.
+    const WIDE_SUPERFILES_PER_PART: u64 = 1;
+    /// Commits, so parts and sections, of the wide table.
+    const WIDE_SECTIONS: usize = 6;
+    /// A budget every wide-table group fits in.
+    const WIDE_ROOMY_BUDGET_BYTES: u64 = 1 << 40;
+    /// A budget no wide-table group fits in.
+    const WIDE_TINY_BUDGET_BYTES: u64 = 1;
+    /// Room for the wide table's manifest parts in its metadata cache.
+    const WIDE_METADATA_CACHE_BYTES: u64 = 1 << 30;
+    /// Statements the repeated-statement tests run on one handle.
+    const REPEATED_STATEMENTS: usize = 4;
+    /// A plan of a filter on one text column of the wide table, which reads the statistics of
+    /// every section.
+    const WIDE_TEXT_FILTER: &str = "EXPLAIN SELECT t0 FROM supertable WHERE t7 = 'c7-v5'";
+    /// The same filter over the integer columns, whose statistics are another group per section.
+    const WIDE_INT_FILTER: &str = "EXPLAIN SELECT i0 FROM supertable WHERE i7 = 5";
+    /// A filter on another text column, whose statistics share the text group with `t7`'s.
+    const WIDE_OTHER_TEXT_FILTER: &str = "EXPLAIN SELECT t0 FROM supertable WHERE t3 = 'c3-v2'";
+    /// A count of the rows equal to one value of a text column: the covered aggregate answers it
+    /// from the value counts of every section, read table-wide while it is planned.
+    const WIDE_TEXT_COUNT: &str = "SELECT COUNT(*) FROM supertable WHERE t7 = 'c7-v5'";
+    /// The rows [`WIDE_TEXT_COUNT`] counts: each row's values are its own.
+    const WIDE_TEXT_COUNT_ROWS: i64 = 1;
+    /// Parts' worth of groups a cold statement may keep before it reaches the test's group line.
+    const PARTS_UNDER_THE_LINE: u64 = 2;
+    /// Parts the crossing tests' table holds past the line per thread a load reads on: more than
+    /// the loads in flight can hold, so the bound on them is not met by the table's size alone.
+    const CROSSING_PARTS_PER_THREAD: usize = 3;
+
+    /// A wide table on local storage whose decoded statistics count against its budget, with its
+    /// directories.
+    struct WideTable {
+        table: Supertable,
+        budget: &'static HeapBudget,
+        storage: Arc<dyn StorageProvider>,
+        _dirs: (TempDir, TempDir, TempDir),
+    }
+
+    /// The wide table, one commit (so one part and one section) per section, every column with
+    /// values of its own per commit, its statistics counted against a budget of `budget` bytes in a
+    /// process with memory to spare.
+    fn wide_table(budget: u64) -> WideTable {
+        wide_table_of(budget, WIDE_SECTIONS)
+    }
+
+    /// [`wide_table`] of `sections` sections.
+    fn wide_table_of(budget: u64, sections: usize) -> WideTable {
+        let budget = HeapBudget::with_budget(Some(budget));
+        budget.set_short_of_memory(false);
+        let dir = TempDir::new().expect("tempdir");
+        let cache_dir = TempDir::new().expect("cache dir");
+        let metadata_dir = TempDir::new().expect("metadata dir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        let store: Arc<DiskCacheStore> = default_disk_cache(Arc::clone(&storage), cache_dir.path());
+        store.use_heap_budget(budget);
+        let metadata = MetadataDiskCache::new(
+            metadata_dir.path().to_path_buf(),
+            WIDE_METADATA_CACHE_BYTES,
+            Some(Arc::clone(&store)),
+        )
+        .expect("metadata cache");
+        let schema = wide_schema();
+        let options = wide_options(Arc::clone(&storage))
+            .with_disk_cache(store)
+            .with_metadata_disk_cache(metadata);
+        let table = Supertable::create(options).expect("create");
+        for commit in 0..sections {
+            let first = (commit * WIDE_ROWS_PER_COMMIT) as i64;
+            let keys: Vec<i64> = (first..first + WIDE_ROWS_PER_COMMIT as i64).collect();
+            let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys.clone()))];
+            columns.extend((0..WIDE_TEXT_COLUMNS).map(|c| {
+                Arc::new(LargeStringArray::from(
+                    keys.iter()
+                        .map(|k| format!("c{c}-v{k}"))
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef
+            }));
+            columns.extend((0..WIDE_INT_COLUMNS).map(|c| {
+                Arc::new(Int64Array::from(
+                    keys.iter().map(|k| k * c as i64).collect::<Vec<_>>(),
+                )) as ArrayRef
+            }));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+            let mut writer = table.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        WideTable {
+            table,
+            budget,
+            storage,
+            _dirs: (dir, cache_dir, metadata_dir),
+        }
+    }
+
+    /// The wide table's columns: a key, [`WIDE_TEXT_COLUMNS`] text and [`WIDE_INT_COLUMNS`]
+    /// integer columns.
+    fn wide_schema() -> SchemaRef {
+        let mut fields = vec![Field::new("k", DataType::Int64, false)];
+        fields.extend(
+            (0..WIDE_TEXT_COLUMNS).map(|c| Field::new(format!("t{c}"), DataType::LargeUtf8, true)),
+        );
+        fields.extend(
+            (0..WIDE_INT_COLUMNS).map(|c| Field::new(format!("i{c}"), DataType::Int64, true)),
+        );
+        Arc::new(Schema::new(fields))
+    }
+
+    /// The wide table's options on `storage`, with no cache.
+    fn wide_options(storage: Arc<dyn StorageProvider>) -> SupertableOptions {
+        SupertableOptions::new(wide_schema(), vec![], vec![])
+            .expect("options")
+            .with_storage(storage)
+            .with_target_superfiles_per_part(WIDE_SUPERFILES_PER_PART)
+    }
+
+    /// Every summaries section the table's superfiles read through its caches, once each: not
+    /// one the writer kept from its own commit, which counts against another budget.
+    fn sections_of(table: &Supertable) -> Vec<Arc<SummariesSection>> {
+        let manifest = table.manifest_snapshot();
+        let entries = Runtime::new()
+            .expect("runtime")
+            .block_on(manifest.get_all_superfiles_loaded())
+            .expect("entries");
+        let mut sections: Vec<Arc<SummariesSection>> = Vec::new();
+        for entry in entries {
+            if let ScalarStats::Section { section, .. } = &entry.scalar_stats
+                && !section.holds_bytes()
+                && !sections.iter().any(|seen| Arc::ptr_eq(seen, section))
+            {
+                sections.push(Arc::clone(section));
+            }
+        }
+        sections
+    }
+
+    /// Every group kept across `sections`, and every group a statement or reader holds.
+    fn kept_and_held(sections: &[Arc<SummariesSection>]) -> (usize, usize) {
+        sections.iter().fold((0, 0), |(kept, held), section| {
+            (kept + section.kept_groups(), held + section.held_groups())
+        })
+    }
+
+    /// Group decodes across `sections` so far.
+    fn decodes(sections: &[Arc<SummariesSection>]) -> usize {
+        sections.iter().map(|section| section.group_decodes()).sum()
+    }
+
+    /// Float columns of the table of one part ([`float_part_table`]).
+    const PART_FLOAT_COLUMNS: usize = 8;
+    /// Superfiles per part of that table.
+    const PART_FILES: usize = 8;
+    /// Its parts: the writer keeps the last one's section, so the ones before it are read through
+    /// the caches.
+    const FLOAT_PARTS: usize = 2;
+    /// A query whose filter reads no float column's statistics and no statistics answer, so it
+    /// scans every file, and only deriving the files' footers reads the float bounds.
+    const KEY_FILTER: &str = "SELECT SUM(f0) FROM supertable WHERE k % 3 >= 0";
+
+    /// A table of [`FLOAT_PARTS`] parts of [`PART_FILES`] superfiles each, with a key and
+    /// [`PART_FLOAT_COLUMNS`] float columns, its statistics charged to a roomy budget.
+    fn float_part_table() -> WideTable {
+        let budget = HeapBudget::with_budget(Some(WIDE_ROOMY_BUDGET_BYTES));
+        budget.set_short_of_memory(false);
+        let dir = TempDir::new().expect("tempdir");
+        let cache_dir = TempDir::new().expect("cache dir");
+        let metadata_dir = TempDir::new().expect("metadata dir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        let store: Arc<DiskCacheStore> = default_disk_cache(Arc::clone(&storage), cache_dir.path());
+        store.use_heap_budget(budget);
+        let metadata = MetadataDiskCache::new(
+            metadata_dir.path().to_path_buf(),
+            WIDE_METADATA_CACHE_BYTES,
+            Some(Arc::clone(&store)),
+        )
+        .expect("metadata cache");
+        let mut fields = vec![Field::new("k", DataType::Int64, false)];
+        fields.extend(
+            (0..PART_FLOAT_COLUMNS).map(|c| Field::new(format!("f{c}"), DataType::Float64, true)),
+        );
+        let schema = Arc::new(Schema::new(fields));
+        let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_storage(Arc::clone(&storage))
+            .with_disk_cache(store)
+            .with_metadata_disk_cache(metadata)
+            .with_target_superfiles_per_part(PART_FILES as u64);
+        let table = Supertable::create(options).expect("create");
+        for commit in 0..PART_FILES * FLOAT_PARTS {
+            let first = (commit * WIDE_ROWS_PER_COMMIT) as i64;
+            let keys: Vec<i64> = (first..first + WIDE_ROWS_PER_COMMIT as i64).collect();
+            let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(keys.clone()))];
+            columns.extend((0..PART_FLOAT_COLUMNS).map(|c| {
+                Arc::new(Float64Array::from(
+                    keys.iter()
+                        .map(|&k| k as f64 + c as f64)
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef
+            }));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+            let mut writer = table.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        WideTable {
+            table,
+            budget,
+            storage,
+            _dirs: (dir, cache_dir, metadata_dir),
+        }
+    }
+
+    /// Past the group line no group is kept, so a file's footer, which reads the bounds of every
+    /// float column, would decode the part's float group once per column. The derive holds the
+    /// group, so each file decodes it at most once, whatever the column count.
+    #[test]
+    fn past_the_group_line_a_footer_decodes_its_parts_float_group_once() {
+        let parts = float_part_table();
+        let sections = sections_of(&parts.table);
+        assert!(!sections.is_empty(), "parts read through the caches");
+        parts.budget.set_past_group_line(true);
+        let before: Vec<usize> = sections.iter().map(|s| s.group_decodes()).collect();
+        let batches = parts
+            .table
+            .reader()
+            .expect("reader")
+            .query_sql(KEY_FILTER)
+            .expect("query");
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        for (section, before) in sections.iter().zip(before) {
+            // The float group once per file, and the key's group for the filter.
+            let decoded = section.group_decodes() - before;
+            assert!(decoded > 0, "the footers read the float bounds");
+            assert!(
+                decoded <= PART_FILES * 2,
+                "{decoded} decodes for {PART_FILES} files of {PART_FLOAT_COLUMNS} float columns"
+            );
+        }
+        assert_eq!(
+            kept_and_held(&sections),
+            (0, 0),
+            "nothing kept or held after"
+        );
+    }
+
+    /// The groups each of [`REPEATED_STATEMENTS`] runs of `sql` on one handle of `wide` decodes,
+    /// asserting no statement holds a group past its end.
+    fn decodes_per_statement(wide: &WideTable, sql: &str) -> Vec<usize> {
+        let reader = wide.table.reader().expect("reader");
+        let sections = sections_of(&wide.table);
+        assert!(!sections.is_empty(), "sections read through the caches");
+        (0..REPEATED_STATEMENTS)
+            .map(|_| {
+                let before = decodes(&sections);
+                reader.query_sql(sql).expect("plans");
+                assert_eq!(
+                    kept_and_held(&sections).1,
+                    0,
+                    "no group is held between statements"
+                );
+                decodes(&sections) - before
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_range_aggregate_reads_no_statistics_of_a_part_the_range_misses() {
+        // One file per part, and `SUM(i1) WHERE _id BETWEEN` the first file's ids covers that file
+        // and misses the others.
+        //  - The id bounds classify a file, so no part's statistics are read to classify it.
+        //  - A part the range misses is skipped, so its `i1` groups are not read either.
+        // This test pins that only the covered part's groups are decoded.
+        let wide = wide_table(WIDE_ROOMY_BUDGET_BYTES);
+        let manifest = wide.table.manifest_snapshot();
+        let entries = Runtime::new()
+            .expect("runtime")
+            .block_on(manifest.get_all_superfiles_loaded())
+            .expect("entries");
+        let first = entries
+            .iter()
+            .min_by_key(|entry| entry.id_min)
+            .expect("a file");
+        let ScalarStats::Section {
+            section: covered, ..
+        } = &first.scalar_stats
+        else {
+            panic!("the file's statistics are in a section");
+        };
+        let sections = sections_of(&wide.table);
+        assert!(
+            sections.len() > 1 && sections.iter().any(|s| Arc::ptr_eq(s, covered)),
+            "the covered part and others are read through the caches"
+        );
+        let before: Vec<usize> = sections.iter().map(|s| s.group_decodes()).collect();
+        let sql = format!(
+            "SELECT SUM(i1) FROM supertable \
+             WHERE _id BETWEEN CAST('{}' AS DECIMAL(38, 0)) AND CAST('{}' AS DECIMAL(38, 0))",
+            first.id_min, first.id_max
+        );
+        wide.table
+            .reader()
+            .expect("reader")
+            .query_sql(&sql)
+            .expect("answers");
+        for (section, before) in sections.iter().zip(before) {
+            let decoded = section.group_decodes() - before;
+            match Arc::ptr_eq(section, covered) {
+                true => assert!(decoded > 0, "the covered part is read"),
+                false => assert_eq!(decoded, 0, "a part the range misses is not read"),
+            }
+        }
+    }
+
+    /// With memory to spare, a handle's statements keep every group they read, so only the first
+    /// decodes, whatever the budget: one no group fits in decodes as one they all fit in.
+    #[test]
+    fn with_memory_to_spare_only_a_handles_first_statement_decodes_whatever_the_budget() {
+        let roomy = wide_table(WIDE_ROOMY_BUDGET_BYTES);
+        let tiny = wide_table(WIDE_TINY_BUDGET_BYTES);
+        let decoded = decodes_per_statement(&roomy, WIDE_TEXT_FILTER);
+        assert!(decoded[0] > 0, "the first statement reads the statistics");
+        assert!(
+            decoded[1..].iter().all(|&n| n == 0),
+            "later statements decode nothing: {decoded:?}"
+        );
+        assert_eq!(decodes_per_statement(&tiny, WIDE_TEXT_FILTER), decoded);
+        assert!(
+            kept_and_held(&sections_of(&tiny.table)).0 > 0,
+            "kept past the budget"
+        );
+    }
+
+    /// Past the group line, a statement keeps none of the groups it reads and holds none after
+    /// it ends. With no room for runs either, each statement decodes them again; with room, it
+    /// keeps the read column's runs and the next statement decodes nothing, back under the line
+    /// too.
+    #[test]
+    fn past_the_group_line_a_statement_keeps_no_group_it_reads() {
+        let wide = wide_table(WIDE_ROOMY_BUDGET_BYTES);
+        wide.budget.set_past_run_line(true);
+        let reader = wide.table.reader().expect("reader");
+        let sections = sections_of(&wide.table);
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        assert_eq!(kept_and_held(&sections), (0, 0), "keeps none");
+        let before = decodes(&sections);
+        assert!(before > 0, "it decoded them");
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        assert!(
+            decodes(&sections) > before,
+            "so the next statement decodes them"
+        );
+        assert_eq!(kept_and_held(&sections), (0, 0), "and keeps none");
+
+        wide.budget.set_past_run_line(false);
+        wide.budget.set_past_group_line(true);
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        assert_eq!(kept_and_held(&sections), (0, 0), "keeps no group");
+        let before = decodes(&sections);
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        assert_eq!(
+            decodes(&sections),
+            before,
+            "the column's runs are kept, so the next statement decodes nothing"
+        );
+
+        wide.budget.set_past_group_line(false);
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        assert_eq!(decodes(&sections), before, "nor under the line");
+    }
+    /// With memory to spare, a handle decodes each part's group once, as main does: statements
+    /// on other columns of a group already read decode nothing, and repeating any decodes nothing.
+    #[test]
+    fn with_memory_to_spare_each_parts_group_is_decoded_once() {
+        let wide = wide_table(WIDE_TINY_BUDGET_BYTES);
+        assert_each_parts_group_is_decoded_once(&wide.table);
+    }
+
+    /// The same on a handle with no metadata cache, which reads each section from storage by its
+    /// header: its groups count against the process, which has memory to spare.
+    #[test]
+    fn with_memory_to_spare_a_handle_with_no_metadata_cache_decodes_each_parts_group_once() {
+        let wide = wide_table(WIDE_ROOMY_BUDGET_BYTES);
+        let table = Supertable::open(wide_options(Arc::clone(&wide.storage))).expect("open");
+        assert_each_parts_group_is_decoded_once(&table);
+    }
+
+    /// [`with_memory_to_spare_each_parts_group_is_decoded_once`] on `table`.
+    fn assert_each_parts_group_is_decoded_once(table: &Supertable) {
+        let reader = table.reader().expect("reader");
+        let sections = sections_of(table);
+        assert!(!sections.is_empty(), "the sections are read cold");
+        reader.query_sql(WIDE_TEXT_FILTER).expect("plans");
+        let text = decodes(&sections);
+        assert!(text > 0, "the text group is read");
+        reader.query_sql(WIDE_OTHER_TEXT_FILTER).expect("plans");
+        assert_eq!(
+            decodes(&sections),
+            text,
+            "another text column: its group is decoded"
+        );
+        reader.query_sql(WIDE_INT_FILTER).expect("plans");
+        let both = decodes(&sections);
+        assert!(both > text, "the integer group is read");
+        assert_eq!(run_count(table, WIDE_TEXT_COUNT), WIDE_TEXT_COUNT_ROWS);
+        for sql in [WIDE_TEXT_FILTER, WIDE_OTHER_TEXT_FILTER, WIDE_INT_FILTER] {
+            reader.query_sql(sql).expect("plans");
+        }
+        let again = decodes(&sections);
+        assert_eq!(
+            again - both,
+            0,
+            "nothing is decoded twice, the count's groups included"
+        );
+        for section in &sections {
+            assert!(section.group_decodes() > 0);
+            assert_eq!(
+                section.group_decodes(),
+                section.kept_groups(),
+                "each group of a part decoded once, and kept"
+            );
+        }
+        assert_eq!(kept_and_held(&sections).1, 0, "and nothing is held after");
+    }
+
+    /// The bytes of one part's groups `sql` reads on a fresh wide table, and of all of them: kept
+    /// with room for all, so the most decoded at once is every group.
+    fn one_parts_groups(sql: &str) -> (u64, u64) {
+        let probe = wide_table(WIDE_ROOMY_BUDGET_BYTES);
+        probe.budget.reset_peak_decoded_bytes();
+        probe
+            .table
+            .reader()
+            .expect("reader")
+            .query_sql(sql)
+            .expect("runs");
+        let parts = sections_of(&probe.table).len() as u64;
+        let all = probe.budget.peak_decoded_bytes();
+        (all.div_ceil(parts), all)
+    }
+
+    /// The most a statement past the group line `line` may hold decoded at once, over parts of
+    /// `part` bytes read on `threads` threads: the line; the warm-up's tasks, a section each; one
+    /// part for the statement's walk; and when it prunes, the streamed prune's runs, each at most
+    /// [`PRUNE_CHUNK_GROUP_BYTES`] or one section.
+    fn held_past_the_line(line: u64, part: u64, threads: u64, prunes: bool) -> u64 {
+        let prune = match prunes {
+            true => threads * (PRUNE_CHUNK_GROUP_BYTES as u64).max(part),
+            false => 0,
+        };
+        line + prune + threads * part + part
+    }
+
+    /// A cold wide table for `sql`, of more parts than the loads in flight can hold, whose process
+    /// reaches the group line [`PARTS_UNDER_THE_LINE`] parts in, read through the production line
+    /// math; with the line, and the most `sql` may hold at once past it ([`held_past_the_line`]).
+    fn crossing_table(sql: &str, prunes: bool) -> (WideTable, u64, u64) {
+        let threads = available_parallelism().map_or(1, |n| n.get());
+        let (part, _) = one_parts_groups(sql);
+        let line = PARTS_UNDER_THE_LINE * part;
+        let parts = PARTS_UNDER_THE_LINE as usize + CROSSING_PARTS_PER_THREAD * (threads + 1);
+        let bound = held_past_the_line(line, part, threads as u64, prunes);
+        let all = part * parts as u64;
+        assert!(
+            prunes || bound < all,
+            "{sql}: the bound {bound} is under all {all}"
+        );
+        let wide = wide_table_of(WIDE_ROOMY_BUDGET_BYTES, parts);
+        // The line is the limit less the budget; nothing else resident.
+        wide.budget
+            .set_memory_reading(WIDE_ROOMY_BUDGET_BYTES + line, 0);
+        (wide, line, bound)
+    }
+
+    /// A cold `sql` crossing the group line ([`crossing_table`]): it keeps groups until the line
+    /// and none past it, the most it decodes at once stays within [`held_past_the_line`], a
+    /// second run keeps nothing more, and it holds nothing after. Its rows.
+    fn assert_crossing_the_group_line_keeps_nothing_past_it(
+        sql: &str,
+        prunes: bool,
+    ) -> Vec<RecordBatch> {
+        let (wide, line, bound) = crossing_table(sql, prunes);
+        let sections = sections_of(&wide.table);
+        let reader = wide.table.reader().expect("reader");
+        wide.budget.reset_peak_decoded_bytes();
+        let rows = reader.query_sql(sql).expect("runs");
+        let peak = wide.budget.peak_decoded_bytes();
+        assert!(
+            peak <= bound,
+            "{sql}: decoded {peak} at once, past the line {line} by more than the loads in flight: {bound}"
+        );
+        let (kept, held) = kept_and_held(&sections);
+        assert_eq!(held, 0, "{sql}: nothing held after");
+        assert!(kept > 0, "{sql}: groups are kept up to the line");
+        let decoded = decodes(&sections);
+        assert!(kept < decoded, "{sql}: and none past it");
+        reader.query_sql(sql).expect("runs again");
+        assert_eq!(
+            kept_and_held(&sections),
+            (kept, 0),
+            "{sql}: past the line, a second run keeps nothing more"
+        );
+        rows
+    }
+
+    /// The covered count over every section's value counts, read table-wide while it is planned.
+    #[test]
+    fn a_count_crossing_the_group_line_keeps_nothing_past_it() {
+        let rows = assert_crossing_the_group_line_keeps_nothing_past_it(WIDE_TEXT_COUNT, false);
+        let count = rows[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count column is Int64")
+            .value(0);
+        assert_eq!(count, WIDE_TEXT_COUNT_ROWS);
+    }
+
+    /// A filter's plan, through the streamed prune.
+    #[test]
+    fn a_filter_plan_crossing_the_group_line_keeps_nothing_past_it() {
+        assert_crossing_the_group_line_keeps_nothing_past_it(WIDE_TEXT_FILTER, true);
+    }
+
+    /// Sections a cancelled statement's table is written as, per thread a load reads on: more
+    /// than one per task, so a load that read on past the cancel would show it.
+    const CANCEL_SECTIONS_PER_THREAD: usize = 4;
+    /// Longest a cancelled statement may take to return.
+    const CANCEL_RETURNS_WITHIN: Duration = Duration::from_secs(10);
+    /// How long the loads must go without a decode, once released, to count as ended.
+    const LEFT_RUNNING_QUIET: Duration = Duration::from_millis(200);
+    /// Longest the test waits for them to end.
+    const LEFT_RUNNING_ENDS_WITHIN: Duration = Duration::from_secs(10);
+    /// How often that wait looks.
+    const LEFT_RUNNING_POLL: Duration = Duration::from_millis(1);
+    /// The name the in-memory catalog gives a cancelled statement's table.
+    const CANCELLED_TABLE: &str = "wide";
+
+    /// `sql` run on `wide` through a connection and cancelled once its loads have read a section,
+    /// in a process with no memory limit. With `returns_while_parked`, the call must return
+    /// cancelled while the loads are still held at the gate; otherwise they are released at the
+    /// cancel. Returns the call's result, once the loads it left running have ended, and the
+    /// sections decoded when it was cancelled.
+    fn cancelled_mid_load(
+        wide: &WideTable,
+        sections: &[Arc<SummariesSection>],
+        sql: &str,
+        returns_while_parked: bool,
+    ) -> (Result<Vec<RecordBatch>, InfinoError>, usize) {
+        let gate = Gate::over(sections);
+        let db = connect("memory://").expect("connect");
+        db.register_for_test(CANCELLED_TABLE, wide.table.clone());
+        let cancel = QueryCancel::new();
+        let (sent, returned) = mpsc::channel();
+        let (running, cancelling) = (db.clone(), cancel.clone());
+        let sql = sql.replace("supertable", CANCELLED_TABLE);
+        let worker = spawn(move || {
+            let _ = sent.send(running.query_sql_cancellable(&sql, &cancelling));
+        });
+        gate.wait_for_a_read();
+        let at_cancel = decodes(sections);
+        cancel.cancel();
+        if !returns_while_parked {
+            gate.open();
+        }
+        let result = returned.recv_timeout(CANCEL_RETURNS_WITHIN);
+        // The call can return before the aborted statement task is dropped, and that drop raises
+        // the loads' stop flag. A parked load waits for that flag, so the loads must leave while
+        // the gate is still shut.
+        let left = wait_for_left_running_work(sections, &gate);
+        gate.open();
+        worker.join().expect("the query thread");
+        // Whatever the open released is counted before the caller measures.
+        wait_for_left_running_work(sections, &gate);
+        assert!(
+            left,
+            "parked loads did not leave: the stop flag was not raised when the statement was \
+             dropped"
+        );
+        (result.expect("the cancelled statement returns"), at_cancel)
+    }
+
+    /// A cold filter's plan cancelled while its streamed prune loads a part's groups: its loads
+    /// run as tasks of the statement, so the call returns while they read, and each finishes the
+    /// section it is on and reads no other, holding nothing after.
+    #[test]
+    fn a_filter_plan_cancelled_mid_load_reads_no_further_section() {
+        let threads = available_parallelism().map_or(1, |n| n.get());
+        let wide = wide_table_of(
+            WIDE_ROOMY_BUDGET_BYTES,
+            CANCEL_SECTIONS_PER_THREAD * threads,
+        );
+        let sections = sections_of(&wide.table);
+        let (result, at_cancel) = cancelled_mid_load(&wide, &sections, WIDE_TEXT_FILTER, true);
+        assert!(
+            matches!(result, Err(InfinoError::Cancelled(_))),
+            "got {result:?}"
+        );
+        // Each load under way at the cancel finishes at most the section it is on.
+        let read = decodes(&sections);
+        assert!(
+            read <= at_cancel + threads,
+            "{read} of {} sections read, {at_cancel} at the cancel: a load read on past it",
+            sections.len()
+        );
+        assert_eq!(kept_and_held(&sections).1, 0, "nothing held after");
+    }
+
+    /// A cold count cancelled while it warms the value counts it is answered from: that warm-up
+    /// blocks inside planning and runs to its end, as on main, but past the group line it keeps
+    /// nothing more, so the most decoded at once stays within [`held_past_the_line`]. It holds
+    /// nothing after, and the count asked again is right.
+    #[test]
+    fn a_count_cancelled_mid_load_stays_within_the_group_line() {
+        let (wide, line, bound) = crossing_table(WIDE_TEXT_COUNT, false);
+        let sections = sections_of(&wide.table);
+        wide.budget.reset_peak_decoded_bytes();
+        let (result, _) = cancelled_mid_load(&wide, &sections, WIDE_TEXT_COUNT, false);
+        assert!(
+            matches!(result, Err(InfinoError::Cancelled(_))),
+            "got {result:?}"
+        );
+        let peak = wide.budget.peak_decoded_bytes();
+        assert!(
+            peak <= bound,
+            "decoded {peak} at once, past the line {line} by more than the loads in flight: {bound}"
+        );
+        assert_eq!(kept_and_held(&sections).1, 0, "nothing held after");
+        let rows = wide
+            .table
+            .reader()
+            .expect("reader")
+            .query_sql(WIDE_TEXT_COUNT)
+            .expect("the count");
+        let count = rows[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count column is Int64")
+            .value(0);
+        assert_eq!(count, WIDE_TEXT_COUNT_ROWS);
+    }
+
+    /// Wait for the loads a cancelled statement left running to end: none at `gate`, no group
+    /// held in `sections`, and no decode for [`LEFT_RUNNING_QUIET`]; at most
+    /// [`LEFT_RUNNING_ENDS_WITHIN`]. Whether they ended by then.
+    fn wait_for_left_running_work(sections: &[Arc<SummariesSection>], gate: &Gate) -> bool {
+        let deadline = Instant::now() + LEFT_RUNNING_ENDS_WITHIN;
+        let mut last = (decodes(sections), Instant::now());
+        while Instant::now() < deadline {
+            let now = decodes(sections);
+            if now != last.0 {
+                last = (now, Instant::now());
+            }
+            if gate.idle()
+                && kept_and_held(sections).1 == 0
+                && last.1.elapsed() >= LEFT_RUNNING_QUIET
+            {
+                return true;
+            }
+            sleep(LEFT_RUNNING_POLL);
+        }
+        false
     }
 }

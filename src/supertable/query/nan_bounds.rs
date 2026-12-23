@@ -231,6 +231,24 @@ fn keep_ends<T: Clone>(
 
 /// Whether `leaf` stores floats: Parquet's float and double, and the
 /// half-precision float it stores as two fixed bytes.
+/// The float columns of `meta` whose bounds [`without_nan_blind_bounds`] asks for: the top-level
+/// ones that carry a field id.
+pub(crate) fn float_columns(meta: &ParquetMetaData) -> Vec<FieldId> {
+    meta.file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .filter(|leaf| leaf.path().parts().len() == TOP_LEVEL_PATH_PARTS && is_float(leaf))
+        .filter_map(|leaf| {
+            let info = leaf.self_type().get_basic_info();
+            info.has_id()
+                .then(|| u32::try_from(info.id()).ok())
+                .flatten()
+                .map(FieldId)
+        })
+        .collect()
+}
+
 fn is_float(leaf: &ColumnDescriptor) -> bool {
     match leaf.physical_type() {
         PhysicalType::FLOAT | PhysicalType::DOUBLE => true,

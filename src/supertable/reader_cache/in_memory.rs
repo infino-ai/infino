@@ -39,7 +39,12 @@ use super::{
     kept_lazy::{KEPT_LAZY_MAX_BYTES, KeptLazyReaders},
 };
 use crate::{
-    memory::ConnectionMemoryBudget, superfile::SuperfileReader, supertable::manifest::SuperfileUri,
+    memory::{ConnectionMemoryBudget, Reclaim, register_kept},
+    superfile::{
+        SuperfileReader,
+        fts::reader::kept_ranges::{KEPT_RANGES_MAX_BYTES, KeptRanges, KeptRangesHandle},
+    },
+    supertable::manifest::SuperfileUri,
 };
 
 /// Per-URI entry. Holds the raw bytes alongside the parsed reader
@@ -77,14 +82,24 @@ pub struct InMemoryReaderCache {
     /// into it, and charged to the connection's memory budget once the
     /// table attached it (see [`KeptLazyReaders`]).
     kept_lazy: Arc<KeptLazyReaders>,
+    /// The postings and positions the kept readers fetched, by file and byte range: a kept reader
+    /// otherwise fetched each term's postings again for every query that asked for it. Bounded
+    /// apart from the readers, so keeping a range never drops a reader, and charged to the same
+    /// budget (see [`KeptRanges`]).
+    kept_ranges: Arc<KeptRanges>,
 }
 
 impl InMemoryReaderCache {
     /// Empty store.
     pub fn new() -> Self {
+        let kept_lazy = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
+        let kept_ranges = Arc::new(KeptRanges::new(KEPT_RANGES_MAX_BYTES));
+        register_kept(&kept_lazy);
+        register_kept(&kept_ranges);
         Self {
             inner: RwLock::new(HashMap::new()),
-            kept_lazy: Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES)),
+            kept_lazy,
+            kept_ranges,
         }
     }
 
@@ -167,18 +182,72 @@ impl SuperfileReaderCache for InMemoryReaderCache {
             .expect("InMemoryReaderCache rwlock poisoned")
             .remove(uri);
         self.kept_lazy.remove(uri);
+        self.kept_ranges.forget(uri);
     }
 
     fn lazy(&self, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
         self.kept_lazy.get(uri)
     }
 
-    fn keep_lazy(&self, uri: SuperfileUri, reader: Arc<SuperfileReader>) -> Arc<SuperfileReader> {
-        self.kept_lazy.keep(uri, reader)
+    fn keep_lazy(
+        &self,
+        uri: SuperfileUri,
+        reader: Arc<SuperfileReader>,
+        keep_ranges: bool,
+    ) -> Arc<SuperfileReader> {
+        let kept = self.kept_lazy.keep(uri, reader);
+        if keep_ranges {
+            kept.keep_ranges_in(KeptRangesHandle::new(Arc::clone(&self.kept_ranges), uri));
+        }
+        kept
     }
 
     fn attach_memory_budget(&self, budget: &Arc<ConnectionMemoryBudget>) {
         self.kept_lazy.attach(budget);
+        self.kept_ranges.attach(budget);
+    }
+
+    fn forget_query_data(&self) {
+        self.kept_lazy.keep_only_metadata();
+        self.kept_ranges.reclaim();
+    }
+
+    #[cfg(test)]
+    fn query_data_bytes(&self) -> usize {
+        self.kept_lazy
+            .readers()
+            .iter()
+            .map(|reader| reader.query_data_bytes())
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn kept_ranges_bytes(&self) -> usize {
+        self.kept_ranges.bytes()
+    }
+
+    #[cfg(test)]
+    fn kept_reader_addresses(&self) -> Vec<usize> {
+        let mut addresses: Vec<usize> = self
+            .kept_lazy
+            .readers()
+            .iter()
+            .map(|reader| Arc::as_ptr(reader) as usize)
+            .collect();
+        addresses.sort_unstable();
+        addresses
+    }
+
+    #[cfg(test)]
+    fn kept_readers(&self) -> (usize, usize) {
+        let readers = self.kept_lazy.readers();
+        let bytes = readers.iter().map(|reader| reader.held_bytes()).sum();
+        (readers.len(), bytes)
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn kept_lazy_bytes(&self) -> usize {
+        self.kept_lazy.bytes() + self.kept_ranges.bytes()
     }
 }
 
@@ -191,7 +260,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        superfile::builder::{BuilderOptions, SuperfileBuilder},
+        memory::KeptMemory,
+        superfile::{
+            LazyByteSource,
+            builder::{BuilderOptions, SuperfileBuilder},
+        },
+        supertable::query::read_ahead::fixture::Superfile,
         test_helpers::{decimal128_id_field, decimal128_ids},
     };
 
@@ -463,6 +537,42 @@ mod tests {
         Arc::new(SuperfileReader::open(minimal_superfile_bytes()).expect("open"))
     }
 
+    /// Bytes the kept-ranges tests keep for a file.
+    const KEPT_RANGE_TEST_BYTES: usize = 100;
+
+    /// Removing a file forgets the ranges its reader kept, and the table's ranges are charged to
+    /// the budget it attaches.
+    #[test]
+    fn a_removed_file_forgets_its_ranges_and_kept_ranges_charge_the_budget() {
+        let store = InMemoryReaderCache::new();
+        let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
+        store.attach_memory_budget(&budget);
+        let (kept_file, other_file) = (fresh_uri(), fresh_uri());
+        store.keep_lazy(kept_file, reader(), true);
+        let readers_only = store.kept_lazy_bytes();
+        let used_before = budget.used();
+        let range = 0..KEPT_RANGE_TEST_BYTES;
+        let bytes = vec![1u8; KEPT_RANGE_TEST_BYTES];
+        for file in [kept_file, other_file] {
+            KeptRangesHandle::new(Arc::clone(&store.kept_ranges), file).insert(&range, &bytes);
+        }
+        let with_ranges = store.kept_lazy_bytes();
+        assert!(with_ranges > readers_only, "the ranges are counted");
+        assert_eq!(
+            budget.used() - used_before,
+            with_ranges - readers_only,
+            "and charged to the attached budget"
+        );
+        store.remove(&kept_file);
+        let other = KeptRangesHandle::new(Arc::clone(&store.kept_ranges), other_file);
+        let removed = KeptRangesHandle::new(Arc::clone(&store.kept_ranges), kept_file);
+        assert!(
+            removed.get(&range).is_none(),
+            "the removed file's range is forgotten"
+        );
+        assert!(other.get(&range).is_some(), "another file's range stays");
+    }
+
     /// Kept readers are weighed by what they hold and bounded by bytes:
     /// past the bound the least recently used goes, and a hit makes a
     /// reader the newest. The first reader kept for a superfile wins.
@@ -473,7 +583,7 @@ mod tests {
         let weight = a.held_bytes();
         assert!(weight > 0, "a reader holds at least its parsed footer");
         // Room for two of these readers, not three.
-        let kept = Arc::new(KeptLazyReaders::new(weight * 2 + weight / 2));
+        let kept = KeptLazyReaders::new(weight * 2 + weight / 2);
 
         assert!(Arc::ptr_eq(&kept.keep(ua, Arc::clone(&a)), &a));
         // A racing open of the same superfile is handed the first reader.
@@ -492,10 +602,33 @@ mod tests {
         assert_eq!(kept.bytes(), a.held_bytes() + c.held_bytes());
 
         // A reader heavier than the whole bound is handed back, not kept.
-        let small = Arc::new(KeptLazyReaders::new(weight / 2));
+        let small = KeptLazyReaders::new(weight / 2);
         assert!(Arc::ptr_eq(&small.keep(ua, Arc::clone(&a)), &a));
         assert_eq!(small.len(), 0);
         assert_eq!(small.bytes(), 0);
+    }
+
+    /// Memory asked of the kept readers comes from the least recently used
+    /// first, and only as much as was asked.
+    #[test]
+    fn released_memory_comes_from_the_least_recently_used_readers() {
+        let (a, b, c) = (reader(), reader(), reader());
+        let (ua, ub, uc) = (fresh_uri(), fresh_uri(), fresh_uri());
+        let weight = a.held_bytes();
+        let kept = KeptLazyReaders::new(weight * 4);
+        for (uri, reader) in [(ua, &a), (ub, &b), (uc, &c)] {
+            kept.keep(uri, Arc::clone(reader));
+        }
+        // `a` is used again, so `b` is the least recently used.
+        assert!(kept.get(&ua).is_some());
+        kept.release_oldest(b.held_bytes());
+        assert!(kept.get(&ub).is_none(), "the least recently used goes");
+        assert!(kept.get(&ua).is_some() && kept.get(&uc).is_some());
+        assert_eq!(kept.kept_bytes(), a.held_bytes() + c.held_bytes());
+        kept.release_oldest(0);
+        assert_eq!(kept.len(), 2, "nothing asked: nothing goes");
+        kept.release_oldest(weight * 4);
+        assert_eq!((kept.len(), kept.kept_bytes()), (0, 0), "all of it");
     }
 
     /// The kept readers are charged to the connection's budget once the
@@ -504,7 +637,7 @@ mod tests {
     #[test]
     fn kept_readers_charge_the_connection_budget_which_can_take_them_back() {
         let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
-        let kept = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
         let (ua, ub) = (fresh_uri(), fresh_uri());
         kept.keep(ua, reader());
         // Attaching moves what is already kept onto the budget.
@@ -541,9 +674,11 @@ mod tests {
     fn load_a_scan_footer(reader: &SuperfileReader) -> usize {
         let before = reader.held_bytes();
         reader
-            .scan_footer(reader.parquet_metadata(), |footer| {
-                Ok::<_, ()>(Arc::new((*footer).clone()))
-            })
+            .scan_footer(
+                reader.parquet_metadata(),
+                |footer| Ok::<_, ()>(Arc::new((*footer).clone())),
+                || true,
+            )
             .expect("derived");
         let added = reader.held_bytes() - before;
         assert!(added > 0, "a scan footer of its own adds to what it holds");
@@ -556,7 +691,7 @@ mod tests {
     #[test]
     fn a_load_into_a_kept_reader_is_charged_as_it_lands() {
         let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
-        let kept = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
         kept.attach(&budget);
         let a = reader();
         assert!(Arc::ptr_eq(&kept.keep(fresh_uri(), Arc::clone(&a)), &a));
@@ -580,7 +715,7 @@ mod tests {
         // holds a scan footer as large as its parsed one.
         let bound = weight * 2 + weight / 2;
         let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
-        let kept = Arc::new(KeptLazyReaders::new(bound));
+        let kept = KeptLazyReaders::new(bound);
         kept.attach(&budget);
         kept.keep(ua, Arc::clone(&a));
         kept.keep(ub, Arc::clone(&b));
@@ -602,7 +737,7 @@ mod tests {
     #[test]
     fn a_load_into_a_reader_no_longer_kept_is_not_charged() {
         let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
-        let kept = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
         kept.attach(&budget);
         let ua = fresh_uri();
         let (dropped, replacement) = (reader(), reader());
@@ -628,12 +763,81 @@ mod tests {
         assert!(Arc::ptr_eq(&kept.get(&ua).expect("kept"), &replacement));
     }
 
+    /// A reader opened lazily over `source`, as the storage-only tier opens
+    /// one, with what resolving hits' `_id`s loads into it: the id sidecar's
+    /// directory, which describes the file, and the sidecar blocks' bounds,
+    /// which a query read from the file's data.
+    async fn loaded_lazy_reader(source: &Arc<Superfile>) -> Arc<SuperfileReader> {
+        let bytes: Arc<dyn LazyByteSource> = Arc::clone(source) as _;
+        let reader = Arc::new(SuperfileReader::open_lazy(bytes).await.expect("open lazy"));
+        reader.prewarm_id_directory().await;
+        assert!(reader.id_blocks().await.is_some(), "the sidecar is packed");
+        assert!(reader.query_data_bytes() > 0, "the bounds are query data");
+        reader
+    }
+
+    /// Readers past the bound give up what queries loaded into them before
+    /// any of them is dropped: the least recently used keeps its file's
+    /// metadata, so a later read of the file opens nothing again.
+    #[tokio::test]
+    async fn past_the_bound_query_data_goes_before_a_reader() {
+        // Two lazily opened readers holding the id sidecar's directory and
+        // block bounds, kept under a bound that holds the older with its
+        // metadata alone and the newer whole, not both whole:
+        //  - both stay kept, the older replaced by one holding no query data,
+        //    the newer kept as it was;
+        //  - resolving a row's `_id` through the replacement gives the same id
+        //    and reads at most the row's block: not the file's tail, which an
+        //    open reads, nor the directory.
+        // This test pins shedding query data first: the older reader used to
+        // be dropped whole, so the next read of its file opened it again and
+        // read its directory again before the block, round trips one after
+        // another on every hot query of a table whose readers fill the bound.
+        let bytes = minimal_superfile_bytes();
+        let (older_source, newer_source) = (
+            Superfile::new(bytes.clone(), false),
+            Superfile::new(bytes, false),
+        );
+        let older = loaded_lazy_reader(&older_source).await;
+        let newer = loaded_lazy_reader(&newer_source).await;
+        let (uo, un) = (fresh_uri(), fresh_uri());
+        let older_metadata = older.without_query_data().held_bytes();
+        let kept = KeptLazyReaders::new(older_metadata + newer.held_bytes());
+        kept.keep(uo, Arc::clone(&older));
+        kept.keep(un, Arc::clone(&newer));
+
+        assert_eq!(kept.len(), 2, "no reader is dropped");
+        assert!(Arc::ptr_eq(&kept.get(&un).expect("kept"), &newer));
+        let replacement = kept.get(&uo).expect("the older reader's file stays kept");
+        assert!(!Arc::ptr_eq(&replacement, &older), "replaced");
+        assert_eq!(replacement.query_data_bytes(), 0, "its query data went");
+        assert_eq!(kept.bytes(), older_metadata + newer.held_bytes());
+
+        let want = older
+            .ids_from_sidecar_blocks(&[0], 0)
+            .await
+            .expect("read")
+            .expect("served");
+        older_source.clear();
+        let got = replacement
+            .ids_from_sidecar_blocks(&[0], 0)
+            .await
+            .expect("read")
+            .expect("served");
+        assert_eq!(&got, &want, "the same id");
+        assert!(
+            older_source.reads().len() <= 1,
+            "the row's block at most: {:?}",
+            older_source.reads()
+        );
+    }
+
     /// A reader the budget has no room for is handed back without being
     /// kept, so keeping never takes the connection past its budget.
     #[test]
     fn a_reader_the_budget_refuses_is_not_kept() {
         let budget = ConnectionMemoryBudget::with_limit(TINY_BUDGET_BYTES);
-        let kept = Arc::new(KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES));
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
         kept.attach(&budget);
         let a = reader();
         assert!(Arc::ptr_eq(&kept.keep(fresh_uri(), Arc::clone(&a)), &a));

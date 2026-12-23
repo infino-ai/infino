@@ -45,9 +45,13 @@
 //!
 //! What bounds those batches is a process-wide limit on SQL (`resident`): a
 //! running statement is refused once the process's anonymous resident memory
-//! passes it. It reads the process, not the reservations, so it sees every
+//! passes it, unless letting go of what is kept between queries (`kept`), or
+//! of what a statement stopped lately left behind, brings it back under, or a
+//! larger statement accounts for the excess (`statement`); a new one first
+//! gives back what no statement uses.
+//! It reads the process, not the reservations, so it sees every
 //! batch whichever operator allocated it. The limit is 90% of the process's
-//! cgroup memory limit, or `memory.process_limit_bytes` in config; with
+//! cgroup memory limit (less in a small one), or `memory.process_limit_bytes` in config; with
 //! neither, there is none.
 //!
 //! # When the budget is full
@@ -124,12 +128,24 @@ use tokio::{
 };
 
 mod datafusion_pool;
+mod kept;
 mod resident;
+mod statement;
+pub(crate) mod stop;
 
 pub(crate) use datafusion_pool::{SqlSpill, budgeted_session_context};
+pub(crate) use kept::{KeptMemory, kept_covers, register_kept, release_could_cover, release_kept};
+#[cfg(test)]
+pub(crate) use resident::HandBack;
 pub(crate) use resident::{
-    over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
-    recent_anon_rss_bytes,
+    LONGEST_REST, ROOM_WAIT, hand_back_freed, hand_back_freed_everywhere, handed_back_since,
+    over_process_limit, over_process_limit_while_draining, process_limit, process_limit_exceeded,
+    process_over_limit, process_over_limit_after_hand_back, recent_anon_rss_bytes,
+    recent_anon_rss_reading, stopped_lately, tolerance,
+};
+pub(crate) use statement::{
+    StatementMemory, a_running_statement_accounts_for, collect_unless_stopped, metered,
+    stopped_statements_hold,
 };
 
 test_visible! {
@@ -599,6 +615,12 @@ impl ConnectionMemoryBudget {
     /// Bytes currently reserved.
     pub(crate) fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// `percent` of the limit, in bytes: the most a holder kept to that share
+    /// could reserve with nothing else held. `None` for a measure-only budget.
+    pub(crate) fn share_of_limit(&self, percent: usize) -> Option<usize> {
+        self.limit.map(|limit| limit.saturating_mul(percent) / 100)
     }
 
     /// Bytes still free under the ceiling, or `None` for a measure-only budget.

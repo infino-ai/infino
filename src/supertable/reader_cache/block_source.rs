@@ -121,6 +121,7 @@ use std::{
     array,
     collections::BTreeMap,
     fs,
+    ops::Range,
     os::unix::fs::{FileExt, MetadataExt},
     panic::resume_unwind,
     path::PathBuf,
@@ -148,7 +149,7 @@ use tokio::{select, sync::oneshot, task::JoinHandle, time::timeout};
 use tracing::{Instrument, warn};
 
 use super::disk::{
-    ArcMmapOwner, DiskCacheStore, Reservation,
+    ArcMmapOwner, DiskCacheStore, Reservation, advise_not_resident,
     block_writers::{JobKind, on_block_writer},
     unix_us,
 };
@@ -156,7 +157,7 @@ use super::disk::{
 use crate::test_helpers::stall::{Stall, StallGuard};
 use crate::{
     runtime_bridge::shared_io_runtime,
-    storage::{StorageError, stuck_after},
+    storage::{StorageError, StorageProvider, stuck_after},
     superfile::{CacheBlocks, CacheRoom, LazyByteSource, LazyByteSourceError},
     supertable::manifest::SuperfileUri,
 };
@@ -282,6 +283,22 @@ struct BlockFile {
     mmap: OnceLock<Option<Arc<Mmap>>>,
 }
 
+/// A statement that arms files to download when a reader first decodes their rows (see
+/// [`BlockCachedSource::download_on_row_read`]), held by the statement while it runs. In a cached
+/// SQL session the statement is the session, which lives for one snapshot of the table. The files
+/// hold it weakly: once it ends, its arms start nothing, so a later statement that reads by ranges
+/// alone never downloads a file for it.
+#[derive(Default)]
+pub(crate) struct ArmingStatement;
+
+/// What a file's download when a reader first decodes its rows needs, held while the source is
+/// armed (see [`BlockCachedSource::download_on_row_read`]).
+struct RowReadDownload {
+    storage_key: String,
+    storage: Option<Arc<dyn StorageProvider>>,
+    statement: Weak<ArmingStatement>,
+}
+
 /// Block-caching wrapper around a network-backed [`LazyByteSource`].
 /// See the module docs for semantics.
 pub(crate) struct BlockCachedSource {
@@ -330,6 +347,9 @@ pub(crate) struct BlockCachedSource {
     /// across await. Dropping a fetch under it is fine: the GET's task, and
     /// with it the [`Claim`] that takes this lock, ends on the I/O runtime.
     runs: Mutex<BTreeMap<u32, MemoryRun>>,
+    /// What the file's download needs while it is armed to download when a reader first decodes
+    /// its rows, taken by the decode that starts it.
+    row_read_download: Mutex<Option<RowReadDownload>>,
     /// Source of [`MemoryRun::id`].
     next_run_id: AtomicU64,
     /// Set when blocks are marked filled after the last index write, or when a
@@ -841,6 +861,7 @@ impl BlockCachedSource {
             filled_bytes: Arc::new(AtomicU64::new(0)),
             me: me.clone(),
             runs: Mutex::new(BTreeMap::new()),
+            row_read_download: Mutex::new(None),
             next_run_id: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             flushing: AtomicBool::new(false),
@@ -2185,6 +2206,22 @@ impl BlockCachedSource {
         self.read_mapped(bf, start, len)
     }
 
+    /// The block file's read-only mapping, made on first use. `None` if mapping it failed.
+    fn mapping<'a>(&self, bf: &'a BlockFile) -> Option<&'a Arc<Mmap>> {
+        bf.mmap
+            .get_or_init(|| {
+                // SAFETY: the blocks file is pre-sized at creation
+                // (`file.set_len(size)`) and only ever written through
+                // `write_all_at` within that size, so a mapping of the full
+                // file never outruns it (no SIGBUS); the read-only shared
+                // mapping stays page-cache-coherent with those writes, and
+                // only blocks found filled (`all_filled` or a `Filled`
+                // segment) are read through it.
+                unsafe { Mmap::map(&bf.file) }.ok().map(Arc::new)
+            })
+            .as_ref()
+    }
+
     /// `[start, start+len)` of the sparse file as a slice of its mapping.
     /// `None` on a read error (caller degrades to passthrough).
     fn read_mapped(&self, bf: &BlockFile, start: u64, len: u64) -> Option<Bytes> {
@@ -2196,17 +2233,7 @@ impl BlockCachedSource {
         // the deferred rerank's exact-range gather). Slices keep the
         // mapping alive after eviction, exactly like the promoted
         // parquet/FTS mmaps.
-        let mapped = bf.mmap.get_or_init(|| {
-            // SAFETY: the blocks file is pre-sized at creation
-            // (`file.set_len(size)`) and only ever written through
-            // `write_all_at` within that size, so a mapping of the full
-            // file never outruns it (no SIGBUS); the read-only shared
-            // mapping stays page-cache-coherent with those writes, and
-            // only blocks found filled (`all_filled` or a `Filled`
-            // segment) are read through it.
-            unsafe { Mmap::map(&bf.file) }.ok().map(Arc::new)
-        });
-        if let Some(m) = mapped.as_ref() {
+        if let Some(m) = self.mapping(bf) {
             let s = usize::try_from(start).ok()?;
             let e = s.checked_add(usize::try_from(len).ok()?)?;
             if e <= m.len() {
@@ -2382,6 +2409,31 @@ impl LazyByteSource for BlockCachedSource {
         Some(bytes)
     }
 
+    fn will_need(&self, ranges: &[Range<u64>]) {
+        // Only a block file that exists: a hint never creates one.
+        let Some(bf) = self.created_block_file() else {
+            return;
+        };
+        let mut filled: Vec<Range<usize>> = {
+            let blocks = self.filled.lock().expect("filled bitmap mutex poisoned");
+            ranges
+                .iter()
+                .filter(|r| r.start < r.end && r.end <= bf.size)
+                .filter(|r| {
+                    let (b0, b1) = Self::block_span(r.start, r.end - r.start);
+                    blocks.contains_range(b0..=b1)
+                })
+                .filter_map(|r| Some(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?))
+                .collect()
+        };
+        if filled.is_empty() {
+            return;
+        }
+        if let Some(m) = self.mapping(bf) {
+            advise_not_resident(m, &mut filled);
+        }
+    }
+
     fn note_read(&self, start: u64, len: u64) {
         if len > 0 {
             self.note_read_end(start.saturating_add(len));
@@ -2469,6 +2521,20 @@ impl LazyByteSource for BlockCachedSource {
         })
     }
 
+    fn decoding_rows(&self) {
+        let download = self
+            .row_read_download
+            .lock()
+            .expect("row read download mutex poisoned")
+            .take();
+        if let Some(download) = download
+            && download.statement.strong_count() > 0
+            && let Some(store) = self.store.upgrade()
+        {
+            store.warm(&self.uri, &download.storage_key, download.storage.as_ref());
+        }
+    }
+
     fn cache_room_ahead(&self, bytes: u64) -> Option<CacheRoom> {
         match self.store.upgrade() {
             Some(store) => Some(Box::new(store.try_reserve_ahead(bytes)?)),
@@ -2478,6 +2544,28 @@ impl LazyByteSource for BlockCachedSource {
 }
 
 impl BlockCachedSource {
+    /// Arm this file, for `statement`, to download whole when a reader first decodes its rows,
+    /// by whatever path (see [`LazyByteSource::decoding_rows`]), while `statement` runs. A
+    /// planning open, which reads its footer, page indexes or index regions, never starts it. The last statement to arm the
+    /// file holds the arm. Lives with this source, so with the cache entry: a file evicted and
+    /// opened again is armed again by the open, if at all.
+    pub(crate) fn download_on_row_read(
+        &self,
+        storage_key: &str,
+        storage: Option<&Arc<dyn StorageProvider>>,
+        statement: &Arc<ArmingStatement>,
+    ) {
+        let download = RowReadDownload {
+            storage_key: storage_key.to_owned(),
+            storage: storage.cloned(),
+            statement: Arc::downgrade(statement),
+        };
+        *self
+            .row_read_download
+            .lock()
+            .expect("row read download mutex poisoned") = Some(download);
+    }
+
     async fn read(
         &self,
         start: u64,
@@ -2831,6 +2919,41 @@ mod tests {
             std::path::PathBuf::from(idx).exists(),
             "index sidecar persisted alongside the blocks file"
         );
+    }
+
+    /// A read-ahead hint never downloads and never creates the blocks file: it
+    /// only advises pages already on it, and still serves those reads.
+    #[tokio::test]
+    async fn will_need_neither_downloads_nor_creates_the_blocks_file() {
+        const OBJ: usize = 3 * UNIT as usize + 1000;
+        let dir = tempdir().expect("tempdir");
+        let store = test_store(dir.path(), u64::MAX);
+        let uri = SuperfileUri::new_v4();
+        let path = dir.path().join("t.blocks");
+        let inner = Arc::new(CountingSource::new(OBJ));
+        let src = BlockCachedSource::new(
+            Arc::clone(&inner) as Arc<dyn LazyByteSource>,
+            Arc::downgrade(&store),
+            uri,
+            path.clone(),
+        );
+        store.install_block_entry_for_test(uri, Arc::clone(&src));
+
+        src.will_need(&[Range {
+            start: 0,
+            end: UNIT,
+        }]);
+        assert_eq!(inner.calls(), 0, "a hint downloads nothing");
+        assert!(!path.exists(), "a hint creates no blocks file");
+
+        let first = src.range(0, UNIT).await.expect("read");
+        store.block_jobs_settled().await;
+        src.will_need(&[Range {
+            start: 0,
+            end: UNIT,
+        }]);
+        assert_eq!(inner.calls(), 1, "only the read downloaded");
+        assert_eq!(src.try_get_range_sync(0, UNIT), Some(first));
     }
 
     /// Reopen/reconnect warm survival: a fresh source adopts a prior
@@ -4888,7 +5011,7 @@ mod tests {
         );
         assert!(path.exists(), "the newer file stays");
         assert_eq!(
-            store.evict_block_files(u64::MAX, None),
+            store.evict_block_files(u64::MAX, None, None),
             0,
             "no record to evict"
         );
