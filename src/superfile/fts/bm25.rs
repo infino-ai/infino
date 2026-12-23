@@ -192,6 +192,19 @@ pub fn stored_len(len: u32) -> u32 {
     dequantize_len(quantize_len(len))
 }
 
+/// A superfile's own idf for a term of `df` documents in a column where
+/// `n_scored_docs` documents carry words.
+///
+/// In a `json_path` column a document's length counts only its bare words,
+/// so a path term can sit in more documents than carry a word: `{}` has a
+/// path term and no word. Such a term is never scored, and its idf is taken
+/// against at least its own documents, which keeps it defined. For every
+/// other term `df` is at most `n_scored_docs`, and this is [`idf`].
+#[inline]
+pub(crate) fn file_idf(n_scored_docs: u64, df: u64) -> f32 {
+    idf(n_scored_docs.max(df), df)
+}
+
 /// BM25 inverse-document-frequency. Plus-half smoothing keeps the log
 /// argument ≥ 1, so `idf(N, df) >= 0` for all valid `(N, df)`.
 ///

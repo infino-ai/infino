@@ -136,7 +136,7 @@ impl BlockInputs<'_> {
     /// against this file's own.
     fn decoder(&self, df: u64) -> BoundDecoder {
         let n_scored = self.stored.stats.n_scored_docs;
-        let local_idf = bm25::idf(n_scored, df);
+        let local_idf = bm25::file_idf(n_scored, df);
         BoundDecoder::with_bound_scale(self.bound_scale, self.idf_weight, local_idf)
     }
 

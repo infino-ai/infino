@@ -192,7 +192,7 @@ impl TermIdf {
     pub(super) fn resolve(self, col: &ColumnMeta, df: u64) -> Result<f32, FtsError> {
         match self {
             TermIdf::Table(idf) => Ok(idf),
-            TermIdf::ThisFile => Ok(bm25::idf(col.scored_doc_count(), df)),
+            TermIdf::ThisFile => Ok(bm25::file_idf(col.scored_doc_count(), df)),
             TermIdf::Absent => Err(FtsError::MissingIdf),
         }
     }
