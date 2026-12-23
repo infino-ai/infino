@@ -1211,6 +1211,17 @@ impl SupertableProvider {
         self
     }
 
+    /// A copy of this provider [narrowed](Self::narrowed) to `columns`, for one statement of a
+    /// session that outlives it. It scans through this provider's store registration, since a
+    /// session never gives one back.
+    pub(crate) fn narrowed_copy(&self, columns: &NamedColumns) -> Self {
+        Self {
+            store_url: self.store_url.clone(),
+            ..self.sibling()
+        }
+        .narrowed(columns)
+    }
+
     /// This provider merging value counts through the table's `carry`, so
     /// each snapshot adds only the superfiles that changed.
     pub(crate) fn with_value_count_carry(mut self, carry: Arc<ValueCountCarry>) -> Self {
