@@ -22,6 +22,7 @@ mod options;
 #[cfg(feature = "remote")]
 mod remote;
 mod search_tvf;
+mod sql_page;
 mod table;
 mod uri;
 
@@ -1600,8 +1601,10 @@ impl Connection {
         // kept plan names the catalog tables to register, and what the parse
         // found about them (see `StatementPlans`).
         let kept = self.inner.statement_plans.get(sql);
-        let (statement, tables) = match &kept {
-            Some((tables, _)) => (None, tables.clone()),
+        // A page the walk answers keeps no plan, so a kept plan is a statement
+        // that is no page, or a page the walk declined: it is not walked again.
+        let (statement, tables, page) = match &kept {
+            Some((tables, _)) => (None, tables.clone(), None),
             None => {
                 let statement = read_only_statement(&state, sql)
                     .map_err(|e| e.with_context("query_sql", None))?;
@@ -1645,7 +1648,8 @@ impl Connection {
                         named_columns(&statement, normalize).map(Arc::new)
                     },
                 };
-                (Some(statement), tables)
+                let page = sql_page::unordered_page(&statement, normalize);
+                (Some(statement), tables, page)
             }
         };
 
@@ -1749,6 +1753,38 @@ impl Connection {
             }
             self.describe_and_register_all(&ctx, &names, listed, cancel)
                 .map_err(|e| e.with_context("query_sql", None))?;
+        }
+
+        // A plain page of one table's rows, `SELECT columns FROM t [WHERE p]
+        // LIMIT k`, is read by walking the table's files when that answers,
+        // without planning the statement (see `sql_page`). The table is
+        // already opened and registered as the statement opens it, so its
+        // freshness check and its count among the tables read are the
+        // statement's. A page the walk declines is planned below.
+        if let Some(page) = &page
+            && let [table] = handles.as_slice()
+            && registered == [page.table.as_str()]
+        {
+            let close_out = CloseOut::begin(
+                || op_stats.clone(),
+                || Some(Arc::clone(&self.inner.usage_meter)),
+            );
+            if let Some(batches) =
+                sql_page::read_page(&state, table, page, tables.columns.as_deref(), cancel)
+            {
+                // A cancel that fired during the walk answers as it would
+                // have during the statement.
+                let result = cancel
+                    .check()
+                    .map(|()| batches)
+                    .map_err(|e| e.with_context("query_sql", None));
+                match &result {
+                    Ok(batches) => close_out.finish_batches(batches),
+                    Err(_) => close_out.finish_failed(),
+                }
+                self.forget_query_data();
+                return result;
+            }
         }
 
         // Search TVFs resolve their leading table-name argument through
@@ -17050,6 +17086,29 @@ mod tests {
         cancel_and_expect_cancelled(&cancel, &running);
         assert_no_foreground_read_follows(&conn);
         assert_cache_ledger_settles(&conn, &stores);
+    }
+
+    /// A page read without planning its statement returns at once when it is
+    /// cancelled during a read, and the same page then answers.
+    #[test]
+    fn a_page_cancelled_while_it_reads_returns() {
+        const PAGE: &str = "SELECT title FROM docs WHERE title LIKE '%fox%' LIMIT 5";
+        let dir = many_file_table();
+        let cache = tempfile::tempdir().expect("cache dir");
+        let (conn, stores) = slow_cold_conn(dir.path(), cache.path());
+        stores.hold_reads_of(SIDECAR);
+        let cancel = QueryCancel::new();
+
+        let running = query_in_background(&conn, PAGE, &cancel);
+        wait_until("the page reads a sidecar", || stores.reads_of(SIDECAR) > 0);
+        cancel_and_expect_cancelled(&cancel, &running);
+        assert_no_foreground_read_follows(&conn);
+
+        stores.release_reads();
+        let walked = sql_page::pages_walked();
+        let rows = conn.query_sql(PAGE).expect("page after the cancel");
+        assert_eq!(rows[0].num_rows(), 5);
+        assert_eq!(sql_page::pages_walked(), walked + 1, "not planned");
     }
 
     /// Cancelling the query that started reading the files does not disturb
