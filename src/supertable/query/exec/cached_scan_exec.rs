@@ -2472,6 +2472,9 @@ mod tests {
         "SELECT region, msg FROM supertable WHERE region = 'eu' ORDER BY seq LIMIT 5",
         "SELECT count(*) AS n FROM supertable WHERE region IN ('af', 'us') AND seq > 1000",
         "SELECT region, min(seq) AS lo, max(seq) AS hi FROM supertable GROUP BY region ORDER BY region DESC",
+        // Reads `msg` in every file, so the `msg kept` check at the end holds: the top-k
+        // statement above does not reliably read it.
+        "SELECT count(*) AS n FROM supertable WHERE msg LIKE '%7'",
     ];
 
     /// A condition that fails on a deleted row's `code`, which holds no
