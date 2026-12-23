@@ -248,7 +248,8 @@ impl DecodedColumnCache {
         self.seen.seen(key) || self.kept(key)
     }
 
-    /// Whether the column under `key` is kept.
+    /// Whether the column under `key` is kept. Always, for an eager cache,
+    /// which reads every scan through itself whatever it holds.
     pub(crate) fn kept(&self, key: &ColumnKey) -> bool {
         self.eager || self.columns.get(key).is_some()
     }
@@ -371,6 +372,13 @@ mod tests {
 
     use super::*;
 
+    /// A gibibyte.
+    const GIB: u64 = 1 << 30;
+    /// The budget-bound test's cache holds this many columns' bytes.
+    const BUDGET_COLUMNS: usize = 4;
+    /// Row groups the budget-bound test's scan decodes: far past the budget.
+    const SCANNED_ROW_GROUPS: usize = 32;
+
     /// The size a cell is built with.
     const FIRST_BYTES: u64 = 1 << 20;
 
@@ -463,7 +471,6 @@ mod tests {
     /// host's memory without one, and a fixed size where neither is known.
     #[test]
     fn an_unset_size_is_a_share_of_the_process_limit_or_the_host() {
-        const GIB: u64 = 1 << 30;
         assert_eq!(derived_bytes(Some(8 * GIB), Some(32 * GIB)), 2 * GIB);
         assert_eq!(derived_bytes(None, Some(32 * GIB)), 8 * GIB);
         assert_eq!(
@@ -477,16 +484,20 @@ mod tests {
     #[test]
     fn a_scan_larger_than_the_budget_stays_within_it() {
         let (_, bytes) = column();
-        let budget = bytes * 4;
+        let budget = bytes * BUDGET_COLUMNS;
         let cache = DecodedColumnCache::new(budget);
-        for row_group in 0..32 {
+        for row_group in 0..SCANNED_ROW_GROUPS {
             let key = key(row_group, "a");
             for _ in 0..2 {
                 let (array, bytes) = column();
                 cache.insert(key.clone(), array, bytes);
             }
         }
-        assert!(cache.len() <= 4, "kept {} columns", cache.len());
+        assert!(
+            cache.len() <= BUDGET_COLUMNS,
+            "kept {} columns",
+            cache.len()
+        );
         assert!(cache.columns.bytes() <= budget);
     }
 

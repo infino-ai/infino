@@ -55,7 +55,7 @@ use crate::{
     memory::ConnectionMemoryBudget,
     supertable::{
         query::{
-            cached_scan_budget::{CachedScansWithinBudget, MatchesOnlyNeedAWhere},
+            cached_scan_budget::CachedScansWithinBudget,
             filter_in_scan::FilterIntoCachedScan,
             join_build_size::RightSizeJoinBuild,
             json_paths_scan::JsonPathsIntoScan,
@@ -310,9 +310,6 @@ pub(crate) fn budgeted_session_context(
     //  - `FilterIntoCachedScan` after DataFusion's rules, once filters sit
     //    over the scans they read, to check a `WHERE` in a scan of kept
     //    columns on the columns as kept.
-    //  - `MatchesOnlyNeedAWhere` right after it, once a scan's `WHERE` is
-    //    known: a scan whose columns don't fit the cache, and that checks no
-    //    `WHERE` whose matches it can keep, goes back to the Parquet scan.
     //  - `KeepSortedRoot` after DataFusion's rules, to remove the round-robin
     //    repartition that `EnforceDistribution` adds above a sorted result,
     //    which would return an `ORDER BY` out of order.
@@ -334,7 +331,6 @@ pub(crate) fn budgeted_session_context(
     rules.push(Arc::new(RightSizeJoinBuild));
     rules.push(Arc::new(JsonPathsIntoScan));
     rules.push(Arc::new(FilterIntoCachedScan));
-    rules.push(Arc::new(MatchesOnlyNeedAWhere));
     rules.push(Arc::new(KeepSortedRoot));
     rules.push(Arc::new(ScanOrderUnderLimit));
     rules.push(Arc::new(StageLimitGathers));

@@ -7,11 +7,15 @@
 //! The provider's scan otherwise hands its files to DataFusion's Parquet
 //! reader, which decompresses and decodes every row group's column chunks on
 //! every statement. With a decoded-column cache configured, the provider builds
-//! this node instead whenever it can. Each partition walks its share of the
-//! files' row groups; for each it takes every projected column from the cache,
-//! decodes the ones the cache lacks from the row group whole
+//! this node instead for a statement that reads columns a statement before it
+//! read (the first reads through the Parquet scan, and the cache notes what it
+//! read), when planning opened every file. Each partition walks its share of
+//! the files' row groups; for each it takes every projected column from the
+//! cache, decodes the ones the cache lacks from the row group whole
 //! ([`read_file_row_group`], with the schema adaptation the search paths
-//! use), keeps them, and drops the row group's deleted rows. When an index
+//! use), keeps them, and drops the row group's deleted rows. A column is kept
+//! the second time it is decoded, so one large statement doesn't push out
+//! what other statements keep reading. When an index
 //! chose a file's rows (an `ORDER BY ... LIMIT` over a range, or a scan the
 //! full-text index narrowed in some superfiles only), only those rows come
 //! out, and a row group holding none of them is not read.
@@ -65,13 +69,24 @@
 //! scan would, and a table larger than the cache doesn't decode the rest of
 //! it on every run.
 //!
+//! A `WHERE` the scan checks itself keeps, per row group, which rows it
+//! matched, and a later statement with the same `WHERE` reads only those
+//! ([`predicate_matches`](crate::supertable::query::predicate_matches)).
+//!
 //! The Parquet scan serves the statement instead when it reads less:
-//! - the columns this scan would decode don't fit the cache. Kept, they
-//!   would push each other out, and every run would decode them all again;
+//! - the first statement to read the columns, and a plain `LIMIT` over
+//!   columns not yet kept: the Parquet scan prunes pages and stops at the
+//!   first rows it needs;
 //! - a filtered `ORDER BY ... LIMIT` whose other columns are wide. The top-k
 //!   rule (`RowFilterUnderTopK`) takes back the Parquet scan this one stands
 //!   in for, whose row filter decodes those columns only for the rows that
-//!   pass.
+//!   pass;
+//! - scans of one statement whose kept columns don't fit the cache together
+//!   (`CachedScansWithinBudget`): the largest go back to the Parquet scan.
+//!
+//! A scan whose own columns don't fit the cache keeps none of them: under a
+//! `WHERE` it keeps only the rows the `WHERE` matched ([`CachedScanExec::try_new`]),
+//! and reads whole row groups, as the Parquet scan does, until it knows them.
 
 use std::{
     cmp::Reverse,
@@ -146,9 +161,7 @@ use crate::{
         query::{
             column_cache::{ColumnKey, DecodedColumnCache, RowGroupKey},
             exec::common::{hit_output_schema, read_file_row_group, take_file_columns},
-            predicate_matches::{
-                BoundsKey, MatchKey, MatchedBounds, MatchedSpan, Matches, predicate_key,
-            },
+            predicate_matches::{BoundsKey, MatchKey, MatchedBounds, Matches, predicate_key},
             read_ahead::{file_pruning, file_schema, pruning_for, statistics_pruned},
             schema_adapter::TableExprAdapterFactory,
         },
@@ -734,40 +747,26 @@ impl Drop for BlockDecoding {
     }
 }
 
-/// One span of ids as the statistics of a single container, for pruning:
-/// the `_id` column lies between its two ends and holds no null; nothing is
-/// known of any other column.
-struct IdSpan<'a> {
+/// What is known of one column over a span of rows, as the statistics of a
+/// single container, for pruning: its lowest and highest value, how many of
+/// the rows hold none, and how many rows there are; nothing is known of any
+/// other column. An id block's `_id` span, or a row group's sort column over
+/// the rows its `WHERE` matched ([`MatchedBounds`]).
+struct OneColumnSpan<'a> {
     column: &'a str,
-    data_type: &'a DataType,
-    lo: i128,
-    hi: i128,
+    min: ArrayRef,
+    max: ArrayRef,
+    nulls: u64,
     rows: u64,
 }
 
-impl IdSpan<'_> {
-    fn bound(&self, value: i128) -> Option<ArrayRef> {
-        let DataType::Decimal128(precision, scale) = *self.data_type else {
-            return None;
-        };
-        Decimal128Array::from(vec![value])
-            .with_precision_and_scale(precision, scale)
-            .ok()
-            .map(|array| Arc::new(array) as ArrayRef)
-    }
-}
-
-impl PruningStatistics for IdSpan<'_> {
+impl PruningStatistics for OneColumnSpan<'_> {
     fn min_values(&self, column: &StatsColumn) -> Option<ArrayRef> {
-        (column.name == self.column)
-            .then(|| self.bound(self.lo))
-            .flatten()
+        (column.name == self.column).then(|| Arc::clone(&self.min))
     }
 
     fn max_values(&self, column: &StatsColumn) -> Option<ArrayRef> {
-        (column.name == self.column)
-            .then(|| self.bound(self.hi))
-            .flatten()
+        (column.name == self.column).then(|| Arc::clone(&self.max))
     }
 
     fn num_containers(&self) -> usize {
@@ -775,7 +774,8 @@ impl PruningStatistics for IdSpan<'_> {
     }
 
     fn null_counts(&self, column: &StatsColumn) -> Option<ArrayRef> {
-        (column.name == self.column).then(|| Arc::new(UInt64Array::from(vec![0])) as ArrayRef)
+        (column.name == self.column)
+            .then(|| Arc::new(UInt64Array::from(vec![self.nulls])) as ArrayRef)
     }
 
     fn row_counts(&self) -> Option<ArrayRef> {
@@ -791,14 +791,11 @@ impl PruningStatistics for IdSpan<'_> {
     }
 }
 
-/// [`LiveFilters`] checked against spans of `_id`, for a read by id block:
-/// each filter's pruning is rebuilt only when the filter has changed since
-/// the last check.
-struct IdGate {
-    live: Arc<LiveFilters>,
-    schema: SchemaRef,
-    column: String,
-    data_type: DataType,
+/// [`LiveFilters`] checked against the statistics of one container at a
+/// time, over the scan's output schema: each filter's pruning is rebuilt
+/// only when the filter has changed since the last check.
+#[derive(Default)]
+struct OutputPruning {
     /// Each filter's generation when its pruning was built, and the pruning.
     /// The generation is `None` until the pruning is first built, so a filter
     /// whose generation reads 0 still builds; the pruning is `None` for a
@@ -807,36 +804,22 @@ struct IdGate {
     built: Vec<(Option<u64>, Option<PruningPredicate>)>,
 }
 
-impl IdGate {
-    /// A gate over `live` for the scan output `schema`'s `_id` column
-    /// `column`; `None` when the scan doesn't output it as a decimal.
-    fn new(live: Arc<LiveFilters>, schema: SchemaRef, column: &str) -> Option<Self> {
-        let data_type = schema.field_with_name(column).ok()?.data_type().clone();
-        matches!(data_type, DataType::Decimal128(..)).then(|| Self {
-            built: Vec::new(),
-            live,
-            schema,
-            column: column.to_owned(),
-            data_type,
-        })
-    }
-
-    /// Whether the filters as they stand rule out every row whose `_id` lies
-    /// between `lo` and `hi`.
-    fn rules_out(&mut self, lo: i128, hi: i128, rows: u64) -> bool {
-        if self.built.len() != self.live.filters.len() {
-            self.built = self.live.filters.iter().map(|_| (None, None)).collect();
+impl OutputPruning {
+    /// Whether `live`'s filters as they stand, over `schema`, rule out every
+    /// row `span` describes.
+    fn rules_out(
+        &mut self,
+        live: &LiveFilters,
+        schema: &SchemaRef,
+        span: &dyn PruningStatistics,
+    ) -> bool {
+        if self.built.len() != live.filters.len() {
+            self.built = live.filters.iter().map(|_| (None, None)).collect();
         }
-        let span = IdSpan {
-            column: &self.column,
-            data_type: &self.data_type,
-            lo,
-            hi,
-            rows,
-        };
-        let schema = &self.schema;
-        self.live.filters.iter().zip(self.built.iter_mut()).any(
-            |(filter, (generation, pruning))| {
+        live.filters
+            .iter()
+            .zip(self.built.iter_mut())
+            .any(|(filter, (generation, pruning))| {
                 let now = snapshot_generation(filter);
                 if *generation != Some(now) {
                     *generation = Some(now);
@@ -847,10 +830,60 @@ impl IdGate {
                 }
                 pruning
                     .as_ref()
-                    .and_then(|pruning| pruning.prune(&span).ok())
+                    .and_then(|pruning| pruning.prune(span).ok())
                     .is_some_and(|keep| keep.first() == Some(&false))
-            },
-        )
+            })
+    }
+}
+
+/// [`LiveFilters`] checked against spans of `_id`, for a read by id block.
+struct IdGate {
+    live: Arc<LiveFilters>,
+    schema: SchemaRef,
+    column: String,
+    data_type: DataType,
+    pruning: OutputPruning,
+}
+
+impl IdGate {
+    /// A gate over `live` for the scan output `schema`'s `_id` column
+    /// `column`; `None` when the scan doesn't output it as a decimal.
+    fn new(live: Arc<LiveFilters>, schema: SchemaRef, column: &str) -> Option<Self> {
+        let data_type = schema.field_with_name(column).ok()?.data_type().clone();
+        matches!(data_type, DataType::Decimal128(..)).then(|| Self {
+            pruning: OutputPruning::default(),
+            live,
+            schema,
+            column: column.to_owned(),
+            data_type,
+        })
+    }
+
+    /// `value` as a one-row array of the `_id` column's decimal type.
+    fn bound(&self, value: i128) -> Option<ArrayRef> {
+        let DataType::Decimal128(precision, scale) = self.data_type else {
+            return None;
+        };
+        Decimal128Array::from(vec![value])
+            .with_precision_and_scale(precision, scale)
+            .ok()
+            .map(|array| Arc::new(array) as ArrayRef)
+    }
+
+    /// Whether the filters as they stand rule out every row whose `_id` lies
+    /// between `lo` and `hi`.
+    fn rules_out(&mut self, lo: i128, hi: i128, rows: u64) -> bool {
+        let (Some(min), Some(max)) = (self.bound(lo), self.bound(hi)) else {
+            return false;
+        };
+        let span = OneColumnSpan {
+            column: &self.column,
+            min,
+            max,
+            nulls: 0,
+            rows,
+        };
+        self.pruning.rules_out(&self.live, &self.schema, &span)
     }
 }
 
@@ -922,9 +955,9 @@ struct RowGroupGate {
     /// The column a row group's [`RowGroupUnit::matched`] bounds are of: the
     /// one the scan reads best first by.
     sort: Option<String>,
-    /// Each filter's generation when its pruning over the output schema was
-    /// built, and the pruning, for checks against matched bounds.
-    on_output: Vec<(Option<u64>, Option<PruningPredicate>)>,
+    /// The filters' pruning over the output schema, for checks against
+    /// matched bounds.
+    on_output: OutputPruning,
     /// Each file's schema and per-filter pruning ([`FileGate`]), filled in as
     /// the file's row groups first come up and the filters tighten.
     built: HashMap<SuperfileUri, FileGate>,
@@ -932,12 +965,11 @@ struct RowGroupGate {
 
 impl RowGroupGate {
     fn new(live: Arc<LiveFilters>, table: SchemaRef, sort: Option<String>) -> Self {
-        let on_output = live.filters.iter().map(|_| (None, None)).collect();
         Self {
             live,
             table,
             sort,
-            on_output,
+            on_output: OutputPruning::default(),
             built: HashMap::new(),
         }
     }
@@ -948,27 +980,17 @@ impl RowGroupGate {
         let (Some(matched), Some(column)) = (&unit.matched, &self.sort) else {
             return false;
         };
-        let span = MatchedSpan {
-            column,
-            bounds: matched,
+        let (Ok(min), Ok(max)) = (matched.min.to_array(), matched.max.to_array()) else {
+            return false;
         };
-        let table = &self.table;
-        self.live.filters.iter().zip(self.on_output.iter_mut()).any(
-            |(filter, (generation, pruning))| {
-                let now = snapshot_generation(filter);
-                if *generation != Some(now) {
-                    *generation = Some(now);
-                    *pruning = snapshot_physical_expr(Arc::clone(filter))
-                        .ok()
-                        .and_then(|expr| PruningPredicate::try_new(expr, Arc::clone(table)).ok())
-                        .filter(|pruning| !pruning.always_true());
-                }
-                pruning
-                    .as_ref()
-                    .and_then(|pruning| pruning.prune(&span).ok())
-                    .is_some_and(|keep| keep.first() == Some(&false))
-            },
-        )
+        let span = OneColumnSpan {
+            column,
+            min,
+            max,
+            nulls: matched.nulls,
+            rows: matched.rows,
+        };
+        self.on_output.rules_out(&self.live, &self.table, &span)
     }
 
     /// Whether the filters as they stand rule `unit`'s row group out by its
@@ -1086,11 +1108,12 @@ impl CachedScanExec {
     ///   them all again where the Parquet scan decodes only what it reads.
     ///   Row groups kept only because a scan read some of their rows before
     ///   are read in part again first, and don't count. With `matches_only`,
-    ///   such a scan keeps none of its columns instead and serves only to
-    ///   keep the rows a `WHERE` matches ([`Self::keeps_columns`]): it reads
-    ///   the row groups as the Parquet scan would until it knows them, then
-    ///   skips those no row of which matched and reads just the matching
-    ///   rows of the others from their pages.
+    ///   such a scan keeps none of its columns instead, and only the rows a
+    ///   `WHERE` matched: it reads each row group whole, as the Parquet scan
+    ///   would, until it knows them, then skips those no row of which matched
+    ///   and reads just the matching rows of the others from their pages. A
+    ///   `WHERE` whose matches can't be kept leaves it reading whole row
+    ///   groups on every run, as the Parquet scan does.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new(
         schema: SchemaRef,
@@ -2063,12 +2086,7 @@ fn passing_rows(
     let conjuncts: Vec<(&Arc<dyn PhysicalExpr>, Vec<usize>, bool)> = split_conjunction(predicate)
         .into_iter()
         .map(|conjunct| {
-            let mut used: Vec<usize> = collect_columns(conjunct)
-                .iter()
-                .map(|column| column.index())
-                .collect();
-            used.sort_unstable();
-            used.dedup();
+            let used = used_columns(conjunct);
             let on_dictionary = used
                 .iter()
                 .any(|&i| kept_as_dictionary(&columns[i], schema.field(i)));
@@ -2087,15 +2105,7 @@ fn passing_rows(
         if passing.true_count() == 0 {
             break;
         }
-        let on_rows = || conjunct_on_rows(conjunct, schema, columns, used, &passing);
-        let checked = match used.as_slice() {
-            [only] if *on_dictionary => {
-                dictionary_conjunct(conjunct, schema.field(*only), &columns[*only], &passing)
-                    .or_else(|_| on_rows())
-            }
-            _ => on_rows(),
-        };
-        match checked {
+        match check_conjunct(conjunct, used, schema, columns, &passing) {
             Ok(next) => passing = next,
             Err(_) => break,
         }
@@ -2122,23 +2132,41 @@ fn every_matching_row(
         if passing.true_count() == 0 {
             break;
         }
-        let mut used: Vec<usize> = collect_columns(conjunct)
-            .iter()
-            .map(|column| column.index())
-            .collect();
-        used.sort_unstable();
-        used.dedup();
-        let on_rows = || conjunct_on_rows(conjunct, schema, columns, &used, &passing);
-        let checked = match used.as_slice() {
-            [only] if kept_as_dictionary(&columns[*only], schema.field(*only)) => {
-                dictionary_conjunct(conjunct, schema.field(*only), &columns[*only], &passing)
-                    .or_else(|_| on_rows())
-            }
-            _ => on_rows(),
-        };
-        passing = checked.ok()?;
+        let used = used_columns(conjunct);
+        passing = check_conjunct(conjunct, &used, schema, columns, &passing).ok()?;
     }
     Some(passing)
+}
+
+/// The scan columns `conjunct` reads, by index, each once and in order.
+fn used_columns(conjunct: &Arc<dyn PhysicalExpr>) -> Vec<usize> {
+    let mut used: Vec<usize> = collect_columns(conjunct)
+        .iter()
+        .map(|column| column.index())
+        .collect();
+    used.sort_unstable();
+    used.dedup();
+    used
+}
+
+/// The rows of `passing` that pass `conjunct`, which reads the columns
+/// `used`: once per value when it reads one column kept as a dictionary,
+/// otherwise on the rows themselves.
+fn check_conjunct(
+    conjunct: &Arc<dyn PhysicalExpr>,
+    used: &[usize],
+    schema: &SchemaRef,
+    columns: &[ArrayRef],
+    passing: &BooleanArray,
+) -> DfResult<BooleanArray> {
+    let on_rows = || conjunct_on_rows(conjunct, schema, columns, used, passing);
+    match used {
+        [only] if kept_as_dictionary(&columns[*only], schema.field(*only)) => {
+            dictionary_conjunct(conjunct, schema.field(*only), &columns[*only], passing)
+                .or_else(|_| on_rows())
+        }
+        _ => on_rows(),
+    }
 }
 
 /// Whether `column`, as kept, is a dictionary of a column the scan returns
@@ -2328,18 +2356,6 @@ impl CachedScanExec {
             metrics: ExecutionPlanMetricsSet::new(),
             ..self.clone()
         }
-    }
-
-    /// Whether the scan keeps the columns it decodes, or only the rows its
-    /// `WHERE` matched ([`Self::try_new`]).
-    pub(crate) fn keeps_columns(&self) -> bool {
-        self.context.keeps_columns
-    }
-
-    /// Whether the scan's `WHERE` keeps its matches across statements: it
-    /// checks one, and one that matches the same rows on every run.
-    pub(crate) fn keeps_matches(&self) -> bool {
-        self.context.predicate_key.is_some()
     }
 
     /// Whether the scan checks a `WHERE` itself ([`Self::with_predicate`]).

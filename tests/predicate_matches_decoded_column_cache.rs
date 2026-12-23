@@ -20,6 +20,7 @@ use infino::{
     arrow_array::{Array, Int64Array, RecordBatch, StringArray},
     arrow_schema::{DataType, Field, Schema},
     connect,
+    test_helpers::plans::{decoded_columns_config, explain_text, plan_count},
 };
 use tempfile::TempDir;
 
@@ -57,6 +58,10 @@ const DELETED_REMAINDER: i64 = 4;
 
 /// The numerator of the `WHERE` that divides by `n`.
 const NUMERATOR: i64 = 100;
+
+/// The `WHERE` that divides by `n` keeps the rows whose quotient is above
+/// this.
+const QUOTIENT_FLOOR: i64 = 30;
 
 /// Fewest partitions the phrase table is sized for.
 const MIN_PARTITIONS: usize = 2;
@@ -129,43 +134,9 @@ fn ids(batches: &[RecordBatch]) -> Vec<i64> {
         .collect()
 }
 
-/// The plan `EXPLAIN ANALYZE` gives for `sql`, its lines joined.
-fn analyzed(conn: &Connection, sql: &str) -> String {
-    conn.query_sql(&format!("EXPLAIN ANALYZE {sql}"))
-        .unwrap_or_else(|e| panic!("EXPLAIN ANALYZE {sql}: {e}"))
-        .iter()
-        .flat_map(|b| {
-            let plans = b
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("plan column")
-                .clone();
-            (0..plans.len())
-                .filter(|i| plans.is_valid(*i))
-                .map(|i| plans.value(i).to_owned())
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// The row groups an analyzed plan's scan counts as matched before.
 fn matched_before(plan: &str) -> usize {
-    scan_count(plan, MATCHED_BEFORE)
-}
-
-/// The count an analyzed plan's scan prints after `metric`.
-fn scan_count(plan: &str, metric: &str) -> usize {
-    let at = plan
-        .find(metric)
-        .unwrap_or_else(|| panic!("the scan counts {metric}: {plan}"))
-        + metric.len();
-    let count = &plan[at..];
-    let end = count
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(count.len());
-    count[..end].parse().expect("a row group count")
+    plan_count(plan, MATCHED_BEFORE)
 }
 
 /// The `phrase` column across `batches`, in order.
@@ -195,13 +166,7 @@ fn check(conn: &Connection, sql: &str, want: &[i64], label: &str) {
 
 #[test]
 fn a_repeated_where_answers_from_the_rows_it_matched_before() {
-    let config = TempDir::new().expect("tempdir");
-    std::fs::create_dir_all(config.path().join("infino")).expect("config dir");
-    std::fs::write(
-        config.path().join("infino/config.yaml"),
-        format!("memory:\n  decoded_column_cache_bytes: {KEPT_BYTES}\n"),
-    )
-    .expect("config file");
+    let config = decoded_columns_config(KEPT_BYTES);
     // SAFETY: this is the only test in the binary and nothing else has
     // started yet, so no other thread reads the environment.
     unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
@@ -245,7 +210,7 @@ fn a_repeated_where_answers_from_the_rows_it_matched_before() {
     for run in ["Parquet scan", "keeping the matches", "from the matches"] {
         check(&conn, &google, &expected("google", false), run);
     }
-    let plan = analyzed(&conn, &google);
+    let plan = explain_text(&conn, "EXPLAIN ANALYZE", &google);
     assert_eq!(matched_before(&plan), FILES as usize, "{plan}");
 
     // Deleted rows leave the answer, and the matches still serve.
@@ -257,13 +222,13 @@ fn a_repeated_where_answers_from_the_rows_it_matched_before() {
         &expected("google", true),
         "after the delete",
     );
-    let plan = analyzed(&conn, &google);
+    let plan = explain_text(&conn, "EXPLAIN ANALYZE", &google);
     assert_eq!(matched_before(&plan), FILES as usize, "{plan}");
 
     // Another literal keeps its own matches: none of its row groups were
     // matched before its first run.
     let yahoo = select("yahoo");
-    let plan = analyzed(&conn, &yahoo);
+    let plan = explain_text(&conn, "EXPLAIN ANALYZE", &yahoo);
     assert_eq!(matched_before(&plan), 0, "{plan}");
     check(&conn, &yahoo, &expected("yahoo", true), "another literal");
     check(
@@ -277,12 +242,12 @@ fn a_repeated_where_answers_from_the_rows_it_matched_before() {
     // statement reads them, so the `WHERE` answers, though checked on every
     // row, deleted ones included, it would fail.
     t.delete(col("n").eq(lit(0i64))).expect("delete the zeros");
-    let divides = format!("SELECT id FROM t WHERE {NUMERATOR} / n > 30 ORDER BY id");
+    let divides = format!("SELECT id FROM t WHERE {NUMERATOR} / n > {QUOTIENT_FLOOR} ORDER BY id");
     let want: Vec<i64> = (0..FILES * ROWS)
         .filter(|&id| !deleted(id))
         .filter(|&id| {
             let (_, n) = row(id);
-            n != 0 && NUMERATOR / n > 30
+            n != 0 && NUMERATOR / n > QUOTIENT_FLOOR
         })
         .collect();
     for run in ["Parquet scan", "checking the rows", "again"] {
@@ -342,8 +307,20 @@ fn a_repeated_where_answers_from_the_rows_it_matched_before() {
         );
         assert_eq!(got, phrases[..PHRASE_K], "{run}");
     }
-    let plan = analyzed(&conn, &top);
-    let skipped = scan_count(&plan, ROW_GROUPS_SKIPPED);
+    // Descending, the matched bounds' highest values order the row groups.
+    let last =
+        format!("SELECT phrase FROM p WHERE phrase <> '' ORDER BY phrase DESC LIMIT {PHRASE_K}");
+    let descending: Vec<String> = phrases.iter().rev().take(PHRASE_K).cloned().collect();
+    for run in ["keeping the matches", "by the matched bounds"] {
+        let got = phrase_column(
+            &conn
+                .query_sql(&last)
+                .unwrap_or_else(|e| panic!("{run}: {e}")),
+        );
+        assert_eq!(got, descending, "descending, {run}");
+    }
+    let plan = explain_text(&conn, "EXPLAIN ANALYZE", &top);
+    let skipped = plan_count(&plan, ROW_GROUPS_SKIPPED);
     assert!(
         skipped * 2 >= groups,
         "skipped {skipped} of {groups} row groups: {plan}"

@@ -738,7 +738,7 @@ fn try_rewrite(
 /// aggregates share there: `SUM(c), SUM(c + 1)` over an `int16` aggregate
 /// `CAST(c AS Int64)` computed once below them). The same aggregate, read
 /// straight off the projection's input, with the same output schema; `None`
-/// for any other input. An alias inside an aggregate's arguments, which
+/// for any other input, or when the aggregate doesn't rebuild over it. An alias inside an aggregate's arguments, which
 /// names nothing in its output, is dropped.
 fn inline_input_projection(agg: &Aggregate) -> DfResult<Option<Aggregate>> {
     let LogicalPlan::Projection(projection) = agg.input.as_ref() else {
@@ -792,12 +792,15 @@ fn inline_input_projection(agg: &Aggregate) -> DfResult<Option<Aggregate>> {
         .iter()
         .map(inline)
         .collect::<DfResult<Vec<_>>>()?;
-    Ok(Some(Aggregate::try_new_with_schema(
+    // An aggregate that doesn't rebuild over the projection's input is left
+    // as it is: the rewrite declines, and the statement runs as planned.
+    Ok(Aggregate::try_new_with_schema(
         Arc::clone(&projection.input),
         group_expr,
         aggr_expr,
         Arc::clone(&agg.schema),
-    )?))
+    )
+    .ok())
 }
 
 /// `expr` with every alias inside it dropped.
@@ -3954,7 +3957,7 @@ mod tests {
 
     /// A schema of one `Int16` column, `fare`, and one `UInt64`, `tips`.
     fn fare_schema() -> DFSchema {
-        DFSchema::try_from(arrow_schema::Schema::new(vec![
+        DFSchema::try_from(Schema::new(vec![
             Field::new("fare", DataType::Int16, true),
             Field::new("tips", DataType::UInt64, true),
         ]))

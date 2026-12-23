@@ -7278,7 +7278,7 @@ pub(crate) fn column_sum(cols: &[ArrayRef]) -> Option<ArrayRef> {
 
 /// Precision of a signed integer column's sum: the widest `Decimal128`, whose
 /// `i128` holds the sum of more `i64` values than a file has rows.
-const SIGNED_SUM_PRECISION: u8 = 38;
+pub(crate) const SIGNED_SUM_PRECISION: u8 = 38;
 
 /// The type a signed integer column's sum is kept in (see [`column_sum`]).
 pub(crate) const SIGNED_SUM_TYPE: DataType = DataType::Decimal128(SIGNED_SUM_PRECISION, 0);
@@ -10591,7 +10591,6 @@ mod tests {
     /// sum written before is widened for a section group.
     #[test]
     fn signed_sums_stay_exact_past_i64() {
-        use arrow_array::Int64Array;
         let values: ArrayRef = Arc::new(Int64Array::from(vec![i64::MAX, i64::MAX, -5]));
         let sum = column_sum(&[values]).expect("a sum");
         let exact = 2 * i128::from(i64::MAX) - 5;

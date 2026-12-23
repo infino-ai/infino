@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use infino::{
     Connection, IndexSpec,
-    arrow_array::{Array, Int64Array, RecordBatch, StringArray},
+    arrow_array::{Array, Int64Array, RecordBatch},
     arrow_schema::{DataType, Field, Schema},
     connect,
+    test_helpers::plans::{decoded_columns_config, explain_text},
 };
 use tempfile::TempDir;
 
@@ -47,27 +48,6 @@ fn join() -> String {
         "SELECT count(*) AS n FROM a JOIN b ON a.k = b.k \
          WHERE a.v % {A_EVERY} = 0 AND b.v % {B_EVERY} = 0"
     )
-}
-
-/// The plan `EXPLAIN` gives for `sql`, its lines joined.
-fn plan(conn: &Connection, sql: &str) -> String {
-    conn.query_sql(&format!("EXPLAIN {sql}"))
-        .unwrap_or_else(|e| panic!("EXPLAIN {sql}: {e}"))
-        .iter()
-        .flat_map(|b| {
-            let plans = b
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("plan column")
-                .clone();
-            (0..plans.len())
-                .filter(|i| plans.is_valid(*i))
-                .map(|i| plans.value(i).to_owned())
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// A table `name` of `Int64` columns `k` (the row's number) and `v` (`k`
@@ -114,13 +94,7 @@ fn expected() -> i64 {
 
 #[test]
 fn a_join_whose_columns_fit_the_cache_only_apart_keeps_one_side() {
-    let config = TempDir::new().expect("tempdir");
-    std::fs::create_dir_all(config.path().join("infino")).expect("config dir");
-    std::fs::write(
-        config.path().join("infino/config.yaml"),
-        format!("memory:\n  decoded_column_cache_bytes: {KEPT_BYTES}\n"),
-    )
-    .expect("config file");
+    let config = decoded_columns_config(KEPT_BYTES);
     // SAFETY: this is the only test in the binary and nothing else has
     // started yet, so no other thread reads the environment.
     unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
@@ -138,7 +112,7 @@ fn a_join_whose_columns_fit_the_cache_only_apart_keeps_one_side() {
     for name in ["a", "b"] {
         let sql = format!("SELECT k, v FROM {name} WHERE v % {ALONE_EVERY} = 0");
         conn.query_sql(&sql).expect("first read");
-        let alone = plan(&conn, &sql);
+        let alone = explain_text(&conn, "EXPLAIN", &sql);
         assert_eq!(alone.matches(CACHED_SCAN).count(), 1, "{name}: {alone}");
     }
 
@@ -146,7 +120,7 @@ fn a_join_whose_columns_fit_the_cache_only_apart_keeps_one_side() {
     // every run, and the answer is the same on each.
     for run in ["first", "second", "third"] {
         assert_eq!(count(&conn), expected(), "{run} run");
-        let joined = plan(&conn, &join());
+        let joined = explain_text(&conn, "EXPLAIN", &join());
         assert_eq!(joined.matches(CACHED_SCAN).count(), 1, "{run}: {joined}");
         assert_eq!(joined.matches(PARQUET_SCAN).count(), 1, "{run}: {joined}");
     }

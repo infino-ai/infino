@@ -15,7 +15,8 @@
 use std::{collections::HashSet, sync::Arc};
 
 use arrow_array::{
-    Array, Float64Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringViewArray,
+    Array, Float64Array, Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch,
+    StringViewArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::{
@@ -29,6 +30,7 @@ use infino::{
         Supertable, SupertableOptions,
         reader_cache::{ColdFetchMode, DiskCacheConfig, DiskCacheStore, LruPolicy},
     },
+    test_helpers::xorshift,
 };
 use tempfile::TempDir;
 
@@ -799,22 +801,13 @@ const RANDOM_DELETE_EVERY: i64 = 13;
 /// How far a large column's values sit below `i64::MAX`: far enough that
 /// each value fits, near enough that a few hundred of them overflow `i64`.
 const LARGE_SPREAD: u64 = 1 << 40;
+/// `width` spans this many values, from `-WIDTH_OFFSET`.
+const WIDTH_SPAN: u64 = 2_000;
+/// See [`WIDTH_SPAN`].
+const WIDTH_OFFSET: i32 = 100;
 /// A conjunct every row passes and no statistic answers: the same query with
 /// it added is answered by the scan, the oracle for the statistics' answer.
 const FORCE_SCAN: &str = "(pad >= 0 OR pad < 0)";
-
-/// A small deterministic generator, so a failure reproduces.
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        self.0 >> 11
-    }
-}
 
 fn random_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
@@ -828,7 +821,6 @@ fn random_schema() -> Arc<Schema> {
 /// A storage-backed table of random rows (deleted-row statistics need
 /// storage), with every `RANDOM_DELETE_EVERY`-th `pad` deleted when `delete`.
 fn build_random_table(seed: u64, delete: bool) -> (Supertable, TempDir, TempDir) {
-    use arrow_array::Int16Array;
     let dir = TempDir::new().expect("tempdir");
     let cache_dir = TempDir::new().expect("cache");
     let storage: Arc<dyn StorageProvider> =
@@ -853,7 +845,8 @@ fn build_random_table(seed: u64, delete: bool) -> (Supertable, TempDir, TempDir)
             .with_disk_cache(disk_cache),
     )
     .expect("create");
-    let mut rng = Lcg(seed);
+    // Seeded, so a failure reproduces.
+    let mut rng = xorshift(seed);
     let mut w = st.writer().expect("writer");
     let mut pad = 0i64;
     for _ in 0..RANDOM_COMMITS {
@@ -862,10 +855,11 @@ fn build_random_table(seed: u64, delete: bool) -> (Supertable, TempDir, TempDir)
         let mut large = Vec::with_capacity(RANDOM_ROWS);
         let mut pads = Vec::with_capacity(RANDOM_ROWS);
         for _ in 0..RANDOM_ROWS {
-            let null = |rng: &mut Lcg| rng.next().is_multiple_of(RANDOM_NULL_EVERY);
-            level.push((!null(&mut rng)).then(|| (rng.next() % RANDOM_LEVELS) as i16));
-            width.push((!null(&mut rng)).then(|| (rng.next() % 2000) as i32 - 100));
-            large.push((!null(&mut rng)).then(|| i64::MAX - (rng.next() % LARGE_SPREAD) as i64));
+            let mut null = || rng().is_multiple_of(RANDOM_NULL_EVERY);
+            let (a, b, c) = (null(), null(), null());
+            level.push((!a).then(|| (rng() % RANDOM_LEVELS) as i16));
+            width.push((!b).then(|| (rng() % WIDTH_SPAN) as i32 - WIDTH_OFFSET));
+            large.push((!c).then(|| i64::MAX - (rng() % LARGE_SPREAD) as i64));
             pads.push(pad);
             pad += 1;
         }

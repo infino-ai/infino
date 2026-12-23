@@ -7051,9 +7051,8 @@ impl TableProvider for SupertableProvider {
         // and row group ends from every file's reader below. A table keeping decoded columns stops
         // here too: its scan of kept columns reads every file through the reader planning holds,
         // so past the share the Parquet scan, which opens files as it reaches them, reads them
-        // instead. Of a file with deleted
-        // rows it leaves, planning reads only its row group sizes, for the row selection that
-        // skips them, and lets its reader go. The first file is always opened here: a scan under a
+        // instead. Of a file with deleted rows it leaves, planning reads only its row group sizes,
+        // for the row selection that skips them, and lets its reader go. The first file is always opened here: a scan under a
         // `LIMIT` or a top-k decides its row filter from the column sizes of the files planning
         // opened.
         let planning_share = (self.read_rows.is_none()
@@ -7735,7 +7734,11 @@ impl TableProvider for SupertableProvider {
                 let usable =
                     !defers_opens && has_columns(&output) && (selects_rows || narrowed == 0);
                 let again = usable && read_before(cache);
-                if usable && !again {
+                // A plain `LIMIT` read through the Parquet scan stops at the
+                // first rows it needs, so it notes nothing: noting every row
+                // group would have the next statement keep columns read for
+                // the first time.
+                if usable && !again && !plain_limit {
                     for row_group in row_groups() {
                         for field in output.fields() {
                             cache.note_seen(&column_key(row_group, field.name()));

@@ -21,11 +21,6 @@
 //! While they don't fit together, the scan keeping the most hands its place
 //! back to the Parquet scan it stands in for. The rule runs before every
 //! other, so DataFusion's own rules and ours see the scan the statement runs.
-//!
-//! [`MatchesOnlyNeedAWhere`]: a scan whose columns don't fit the cache at all
-//! stands in for the Parquet scan only to keep the rows its `WHERE` matches.
-//! Once the plan's filters have settled, one that checks no `WHERE` whose
-//! matches can be kept hands its place back.
 
 use std::{cmp::Reverse, collections::HashMap, sync::Arc};
 
@@ -49,46 +44,6 @@ const RULE_NAME: &str = "CachedScansWithinBudget";
 /// the rest fit their cache together; see the module docs.
 #[derive(Debug, Default)]
 pub(crate) struct CachedScansWithinBudget;
-
-/// Hands a scan that keeps only matches back to the Parquet scan when it
-/// checks no `WHERE` whose matches it can keep; see the module docs.
-#[derive(Debug, Default)]
-pub(crate) struct MatchesOnlyNeedAWhere;
-
-/// [`MatchesOnlyNeedAWhere`]'s name, as DataFusion lists it in `EXPLAIN
-/// VERBOSE`.
-const MATCHES_ONLY_RULE_NAME: &str = "MatchesOnlyNeedAWhere";
-
-impl PhysicalOptimizerRule for MatchesOnlyNeedAWhere {
-    fn optimize(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
-    ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        plan.transform_down(|node| {
-            let Some(cached) = cached_scan(&node) else {
-                return Ok(Transformed::no(node));
-            };
-            match cached.keeps_columns() || cached.keeps_matches() {
-                true => Ok(Transformed::new(node, false, TreeNodeRecursion::Jump)),
-                false => Ok(Transformed::new(
-                    Arc::clone(cached.parquet()),
-                    true,
-                    TreeNodeRecursion::Jump,
-                )),
-            }
-        })
-        .map(|t| t.data)
-    }
-
-    fn name(&self) -> &str {
-        MATCHES_ONLY_RULE_NAME
-    }
-
-    fn schema_check(&self) -> bool {
-        true
-    }
-}
 
 /// The scan of kept columns `node` is, through its meter or not.
 fn cached_scan(node: &Arc<dyn ExecutionPlan>) -> Option<&CachedScanExec> {

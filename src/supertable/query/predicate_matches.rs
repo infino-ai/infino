@@ -16,35 +16,33 @@
 //! dropped; a superfile never changes, so an entry holds for as long as its
 //! file does, and a compaction's new files start with none.
 //!
-//! Only a `WHERE` that gives the same rows on every run is kept: one built of
-//! columns, literals, the plain operators and functions that always give
-//! the same output for the same input ([`predicate_key`]). A filter whose
-//! value comes from the statement as it runs (a join's or a top-k's
-//! tightening bound, a subquery's result) or a function such as `now()` or
-//! `random()` is checked as before. Two `WHERE`s share entries only when they
+//! Only a `WHERE` that gives the same rows on every run, and whose printed
+//! form says all that decides them, is kept: one built of columns, literals
+//! and the plain operators ([`predicate_key`]). A filter whose value comes
+//! from the statement as it runs (a join's or a top-k's tightening bound, a
+//! subquery's result) or any function call is checked as before. Two `WHERE`s share entries only when they
 //! are the same expression, literals and types included; the columns are
 //! named rather than placed, so the same `WHERE` under another projection
 //! finds them.
 //!
 //! [`CachedScanExec`]: super::exec::cached_scan_exec::CachedScanExec
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use datafusion::{
     arrow::{
-        array::{Array, ArrayRef, BooleanArray, UInt64Array},
+        array::{Array, ArrayRef, BooleanArray},
         buffer::BooleanBuffer,
         compute::filter,
     },
     common::{
-        Column as StatsColumn, ScalarValue,
-        pruning::PruningStatistics,
+        ScalarValue,
         tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     functions_aggregate::min_max::{MaxAccumulator, MinAccumulator},
-    logical_expr::{Accumulator, Volatility},
+    logical_expr::Accumulator,
     physical_expr::{
-        PhysicalExpr, ScalarFunctionExpr,
+        PhysicalExpr,
         expressions::{
             BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr,
             LikeExpr, Literal, NegativeExpr, NotExpr, TryCastExpr,
@@ -183,53 +181,14 @@ impl MatchedBounds {
     }
 }
 
-/// [`MatchedBounds`] of the column `column` as the statistics of a single
-/// container, for pruning against filters over the scan's output; nothing
-/// is known of any other column.
-pub(crate) struct MatchedSpan<'a> {
-    pub(crate) column: &'a str,
-    pub(crate) bounds: &'a MatchedBounds,
-}
-
-impl PruningStatistics for MatchedSpan<'_> {
-    fn min_values(&self, column: &StatsColumn) -> Option<ArrayRef> {
-        (column.name == self.column)
-            .then(|| self.bounds.min.to_array().ok())
-            .flatten()
-    }
-
-    fn max_values(&self, column: &StatsColumn) -> Option<ArrayRef> {
-        (column.name == self.column)
-            .then(|| self.bounds.max.to_array().ok())
-            .flatten()
-    }
-
-    fn num_containers(&self) -> usize {
-        1
-    }
-
-    fn null_counts(&self, column: &StatsColumn) -> Option<ArrayRef> {
-        (column.name == self.column)
-            .then(|| Arc::new(UInt64Array::from(vec![self.bounds.nulls])) as ArrayRef)
-    }
-
-    fn row_counts(&self) -> Option<ArrayRef> {
-        Some(Arc::new(UInt64Array::from(vec![self.bounds.rows])))
-    }
-
-    fn contained(
-        &self,
-        _column: &StatsColumn,
-        _values: &HashSet<ScalarValue>,
-    ) -> Option<BooleanArray> {
-        None
-    }
-}
-
 /// `predicate`'s key, when the rows it matches depend only on the row's
-/// values: `None` for one any node of which isn't a column, a literal, a
-/// plain operator or a function that always gives the same output for the
-/// same input. Columns are keyed by name, not by their place in the scan.
+/// values: `None` for one any node of which isn't a column, a literal or a
+/// plain operator (comparisons, `LIKE`, `IN`, `IS NULL`, `CASE`, casts).
+/// A function call gets none, however stable: an expression's printed form,
+/// which the key is, names no function nor what it carries (a text match's
+/// analyzer, a fuzzy word's expansion over the table's other files), so two
+/// calls that match different rows would share it. Columns are keyed by
+/// name, not by their place in the scan.
 pub(crate) fn predicate_key(predicate: &Arc<dyn PhysicalExpr>) -> Option<Arc<str>> {
     let mut stable = true;
     predicate
@@ -245,12 +204,7 @@ pub(crate) fn predicate_key(predicate: &Arc<dyn PhysicalExpr>) -> Option<Arc<str
                 || node.downcast_ref::<CastExpr>().is_some()
                 || node.downcast_ref::<TryCastExpr>().is_some()
                 || node.downcast_ref::<NegativeExpr>().is_some()
-                || node.downcast_ref::<CaseExpr>().is_some()
-                || node
-                    .downcast_ref::<ScalarFunctionExpr>()
-                    .is_some_and(|function| {
-                        function.fun().signature().volatility == Volatility::Immutable
-                    });
+                || node.downcast_ref::<CaseExpr>().is_some();
             stable &= plain;
             Ok(match plain {
                 true => TreeNodeRecursion::Continue,
@@ -279,9 +233,13 @@ pub(crate) fn predicate_key(predicate: &Arc<dyn PhysicalExpr>) -> Option<Arc<str
 mod tests {
     use datafusion::{
         arrow::datatypes::{DataType, Field, Schema},
-        common::ScalarValue,
+        common::{ScalarValue, config::ConfigOptions},
+        functions::string,
         logical_expr::Operator,
-        physical_expr::expressions::{binary, col, lit},
+        physical_expr::{
+            ScalarFunctionExpr,
+            expressions::{binary, col, lit},
+        },
     };
 
     use super::*;
@@ -318,6 +276,26 @@ mod tests {
         let keys = [&five, &six, &other_op].map(predicate_key);
         assert_ne!(keys[0], keys[1]);
         assert_ne!(keys[0], keys[2]);
+    }
+
+    #[test]
+    fn a_where_calling_a_function_has_no_key() {
+        let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
+        let upper = ScalarFunctionExpr::try_new(
+            string::upper(),
+            vec![col("s", &schema).expect("column")],
+            &schema,
+            Arc::new(ConfigOptions::default()),
+        )
+        .expect("upper(s)");
+        let predicate = binary(
+            Arc::new(upper),
+            Operator::Eq,
+            lit(ScalarValue::Utf8(Some("X".to_owned()))),
+            &schema,
+        )
+        .expect("upper(s) = 'X'");
+        assert_eq!(predicate_key(&predicate), None);
     }
 
     #[test]

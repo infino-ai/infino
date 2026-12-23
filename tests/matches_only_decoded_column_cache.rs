@@ -5,9 +5,9 @@
 //! group as the Parquet scan would and keeps only the matches, and the ones
 //! after it skip the row groups no row of which matched and read just the
 //! matching rows of the others from their pages, decoding no row group whole.
-//! The answer is the same on every run and after a delete. A statement with
-//! no `WHERE` whose matches can be kept reads through the Parquet scan. Its
-//! own binary, because the host configuration (and with it the process's
+//! The answer is the same on every run and after a delete, and for a
+//! statement whose `WHERE` keeps no matches, which such a scan reads whole on
+//! every run. Its own binary, because the host configuration (and with it the process's
 //! decoded-column cache) is read once per process.
 #![deny(clippy::unwrap_used)]
 
@@ -15,10 +15,11 @@ use std::sync::Arc;
 
 use datafusion::prelude::{col, lit};
 use infino::{
-    Connection, IndexSpec,
+    IndexSpec,
     arrow_array::{Array, Int64Array, RecordBatch, StringArray},
     arrow_schema::{DataType, Field, Schema},
     connect,
+    test_helpers::plans::{decoded_columns_config, explain_text, plan_count},
 };
 use tempfile::TempDir;
 
@@ -94,49 +95,9 @@ fn ids(batches: &[RecordBatch]) -> Vec<i64> {
         .collect()
 }
 
-/// The plan `explain` gives for `sql`, its lines joined.
-fn plan(conn: &Connection, explain: &str, sql: &str) -> String {
-    conn.query_sql(&format!("{explain} {sql}"))
-        .unwrap_or_else(|e| panic!("{explain} {sql}: {e}"))
-        .iter()
-        .flat_map(|b| {
-            let plans = b
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("plan column")
-                .clone();
-            (0..plans.len())
-                .filter(|i| plans.is_valid(*i))
-                .map(|i| plans.value(i).to_owned())
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The count an analyzed plan's scan prints after `metric`.
-fn count(plan: &str, metric: &str) -> usize {
-    let at = plan
-        .find(metric)
-        .unwrap_or_else(|| panic!("the scan counts {metric}: {plan}"))
-        + metric.len();
-    let rest = &plan[at..];
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse().expect("a count")
-}
-
 #[test]
 fn a_scan_too_large_to_keep_keeps_what_its_where_matched() {
-    let config = TempDir::new().expect("tempdir");
-    std::fs::create_dir_all(config.path().join("infino")).expect("config dir");
-    std::fs::write(
-        config.path().join("infino/config.yaml"),
-        format!("memory:\n  decoded_column_cache_bytes: {KEPT_BYTES}\n"),
-    )
-    .expect("config file");
+    let config = decoded_columns_config(KEPT_BYTES);
     // SAFETY: this is the only test in the binary and nothing else has
     // started yet, so no other thread reads the environment.
     unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
@@ -171,7 +132,13 @@ fn a_scan_too_large_to_keep_keeps_what_its_where_matched() {
         .expect("append");
     }
 
-    for run in ["Parquet scan", "keeping the matches", "from the matches"] {
+    // The first statement over the columns plans the Parquet scan.
+    let first = explain_text(&conn, "EXPLAIN", SELECT);
+    assert!(
+        first.contains("DataSourceExec") && !first.contains("CachedScanExec"),
+        "{first}"
+    );
+    for run in ["keeping the matches", "from the matches", "again"] {
         let got = ids(&conn
             .query_sql(SELECT)
             .unwrap_or_else(|e| panic!("{run}: {e}")));
@@ -179,15 +146,15 @@ fn a_scan_too_large_to_keep_keeps_what_its_where_matched() {
     }
     // Every row group's matches are kept; the row groups with none are not
     // read, and the others are read in part, none decoded whole.
-    let analyzed = plan(&conn, "EXPLAIN ANALYZE", SELECT);
+    let analyzed = explain_text(&conn, "EXPLAIN ANALYZE", SELECT);
     assert_eq!(
-        count(&analyzed, MATCHED_BEFORE),
+        plan_count(&analyzed, MATCHED_BEFORE),
         FILES as usize,
         "{analyzed}"
     );
-    assert_eq!(count(&analyzed, DECODED), 0, "{analyzed}");
+    assert_eq!(plan_count(&analyzed, DECODED), 0, "{analyzed}");
     let holding = (0..FILES).filter(|f| f % GOOGLE_FILES_EVERY == 0).count();
-    assert_eq!(count(&analyzed, READ_IN_PART), holding, "{analyzed}");
+    assert_eq!(plan_count(&analyzed, READ_IN_PART), holding, "{analyzed}");
 
     t.delete((col("id") % lit(DELETED_EVERY)).eq(lit(DELETED_REMAINDER)))
         .expect("delete");
@@ -198,9 +165,20 @@ fn a_scan_too_large_to_keep_keeps_what_its_where_matched() {
         assert_eq!(got, expected(true), "{run}");
     }
 
-    // A `WHERE` whose matches can't be kept reads through the Parquet scan.
-    conn.query_sql(VOLATILE).expect("first read");
-    let volatile = plan(&conn, "EXPLAIN", VOLATILE);
-    assert!(!volatile.contains("CachedScanExec"), "{volatile}");
-    assert!(volatile.contains("DataSourceExec"), "{volatile}");
+    // A `WHERE` whose matches can't be kept answers the same on every run.
+    let live = (0..FILES * ROWS)
+        .filter(|&id| id % DELETED_EVERY != DELETED_REMAINDER)
+        .count() as i64;
+    for run in ["Parquet scan", "read whole", "again"] {
+        let got = conn
+            .query_sql(VOLATILE)
+            .unwrap_or_else(|e| panic!("{run}: {e}"));
+        let n = got
+            .iter()
+            .find(|b| b.num_rows() > 0)
+            .and_then(|b| b.column(0).as_any().downcast_ref::<Int64Array>())
+            .expect("a count")
+            .value(0);
+        assert_eq!(n, live, "{run}");
+    }
 }

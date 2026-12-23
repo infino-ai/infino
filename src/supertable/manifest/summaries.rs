@@ -3797,8 +3797,11 @@ mod tests {
     use crate::{
         storage::LocalFsStorageProvider,
         supertable::{
-            manifest::summaries::test_support::{
-                BudgetedCache, budgeted_cache, budgeted_cache_of, open_through,
+            manifest::{
+                SIGNED_SUM_PRECISION,
+                summaries::test_support::{
+                    BudgetedCache, budgeted_cache, budgeted_cache_of, open_through,
+                },
             },
             query::provider::DistinctFold,
             reader_cache::disk::HeapBudget,
@@ -3946,7 +3949,7 @@ mod tests {
                 .expect("each file keeps its sum");
             assert_eq!(
                 ScalarValue::try_from_array(&sum, 0).expect("one row"),
-                ScalarValue::Decimal128(Some(want), 38, 0)
+                ScalarValue::Decimal128(Some(want), SIGNED_SUM_PRECISION, 0)
             );
         }
     }
@@ -3966,7 +3969,7 @@ mod tests {
         let sum = amount.sum().expect("integers sum");
         assert_eq!(
             ScalarValue::try_from_array(&sum, 0).expect("one row"),
-            ScalarValue::Decimal128(Some(12), 38, 0)
+            ScalarValue::Decimal128(Some(12), SIGNED_SUM_PRECISION, 0)
         );
         // Two distinct values: counted exactly, so no sketch, and the
         // table's own sketch is the column's register for register.

@@ -650,4 +650,5 @@ memory:
   # Past that limit the least recently used columns are let go.
   # A program embedding the engine may size the cache itself instead
   # (set_decoded_column_cache_bytes), which takes the place of this value.
-  # decoded_column_cache_bytes: 1073741824
+  # For example, 4 GiB:
+  # decoded_column_cache_bytes: 4294967296
