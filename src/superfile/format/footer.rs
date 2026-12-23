@@ -37,7 +37,6 @@ use std::{
 use arrow::{
     array::{Array, ArrayRef, AsArray, OffsetSizeTrait, new_empty_array},
     record_batch::RecordBatch,
-    row::{RowConverter, SortField},
 };
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use bytes::Bytes;
@@ -393,7 +392,7 @@ impl ParquetBodyEncoder {
         row_group_size: usize,
         column_page_size_limits: &[(&str, usize)],
         plain_columns: &[String],
-        bloom_columns: &[(String, u64)],
+        bloom_columns: &[String],
         column_compression: &[(String, Compression)],
         together: bool,
         scratch: &Path,
@@ -657,7 +656,7 @@ impl FieldWriters {
             .build()?;
         let file = SerializedFileWriter::new(io::sink(), Arc::new(root), Arc::clone(&self.props))?;
         let arrow = Arc::new(Schema::new(vec![Arc::clone(&self.arrow[field])]));
-        Ok(ArrowRowGroupWriterFactory::new(&file, arrow).create_column_writers(row_group)?)
+        Ok(ArrowRowGroupWriterFactory::try_new(&file, arrow)?.create_column_writers(row_group)?)
     }
 
     /// `columns`, the values of field `field` in order, written by fresh
@@ -795,15 +794,16 @@ const BLOOM_FILTER_FPP: f64 = 0.01;
 /// Writer properties for a body: `compression` everywhere, cut every
 /// `row_group_size` rows, pages of at most [`DATA_PAGE_ROW_LIMIT`] rows
 /// within the given per-column page limits, no dictionary for
-/// `plain_columns`, a bloom filter for each of `bloom_columns`, sized for
-/// its distinct values in a row group at [`BLOOM_FILTER_FPP`], and each of
-/// `column_compression`'s columns in its own codec.
+/// `plain_columns`, a bloom filter for each of `bloom_columns` at
+/// [`BLOOM_FILTER_FPP`] (sized for a row group of distinct values, then folded
+/// down to the values each holds), and each of `column_compression`'s
+/// columns in its own codec.
 fn writer_properties(
     compression: Compression,
     row_group_size: usize,
     column_page_size_limits: &[(&str, usize)],
     plain_columns: &[String],
-    bloom_columns: &[(String, u64)],
+    bloom_columns: &[String],
     column_compression: &[(String, Compression)],
 ) -> WriterProperties {
     let mut props_builder = WriterProperties::builder()
@@ -821,43 +821,14 @@ fn writer_properties(
     for (col, codec) in column_compression {
         props_builder = props_builder.set_column_compression(ColumnPath::from(col.clone()), *codec);
     }
-    for (col, distinct) in bloom_columns {
+    for col in bloom_columns {
         let path = ColumnPath::from(col.clone());
         props_builder = props_builder
             .set_column_bloom_filter_enabled(path.clone(), true)
             .set_column_bloom_filter_fpp(path.clone(), BLOOM_FILTER_FPP)
-            .set_column_bloom_filter_ndv(path, (*distinct).max(1));
+            .set_column_bloom_filter_max_ndv(path, row_group_size as u64);
     }
     props_builder.build()
-}
-
-/// For each of `plain_columns`, its distinct values in `sample`, a body's
-/// first row group: the bloom filters a row group writes for the columns
-/// whose values are too many for a dictionary, sized for about as many
-/// distinct values as the sample's. A column the sample doesn't hold, or
-/// whose values don't convert to rows, gets none.
-fn bloom_columns(
-    schema: &Schema,
-    sample: &[RecordBatch],
-    plain_columns: &[String],
-) -> Vec<(String, u64)> {
-    plain_columns
-        .iter()
-        .filter_map(|name| {
-            let at = schema.index_of(name).ok()?;
-            let field = schema.field(at);
-            let converter =
-                RowConverter::new(vec![SortField::new(field.data_type().clone())]).ok()?;
-            let mut distinct = HashSet::new();
-            for batch in sample {
-                let rows = converter
-                    .convert_columns(&[Arc::clone(batch.column(at))])
-                    .ok()?;
-                distinct.extend(rows.iter().map(|row| row.as_ref().to_vec()));
-            }
-            Some((name.clone(), distinct.len() as u64))
-        })
-        .collect()
 }
 
 /// `batch` cut into row slices that each hold at most `max_bytes` of
@@ -1265,14 +1236,13 @@ impl PlannedBodyEncoder {
             wanted -= take;
         }
         let plain_columns = self.plan.choose(&self.schema, &sample)?;
-        let bloom = bloom_columns(&self.schema, &sample, &plain_columns);
         let mut encoder = ParquetBodyEncoder::with_plain_columns(
             &self.schema,
             self.plan.compression,
             self.plan.row_group_size,
             &self.plan.page_size_limits(),
             &plain_columns,
-            &bloom,
+            &plain_columns,
             &self.plan.column_compression,
             self.plan.encode_groups_together,
             &self.plan.scratch,
@@ -2903,12 +2873,13 @@ mod tests {
             .with_page_index_policy(PageIndexPolicy::Required)
             .parse_and_finish(&Bytes::from(parts.bytes))
             .expect("metadata with page index");
-        let offsets = metadata.offset_index().expect("offset index");
+        let offsets = metadata.page_index().expect("offset index");
         let mut chunks = Vec::new();
-        for (group, columns) in metadata.row_groups().iter().zip(offsets) {
-            for column in columns {
-                let firsts: Vec<i64> = column
-                    .page_locations()
+        for (g, group) in metadata.row_groups().iter().enumerate() {
+            for c in 0..group.num_columns() {
+                let firsts: Vec<i64> = offsets
+                    .page_locations(g, c)
+                    .expect("offset index")
                     .iter()
                     .map(|page| page.first_row_index)
                     .chain([group.num_rows()])

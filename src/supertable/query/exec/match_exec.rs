@@ -34,7 +34,7 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider},
-    common::tree_node::Transformed,
+    common::tree_node::{Transformed, TreeNodeRecursion},
     datasource::{DefaultTableSource, provider_as_source},
     error::{DataFusionError, Result as DfResult},
     execution::{TaskContext, context::SessionContext},
@@ -42,7 +42,7 @@ use datafusion::{
         Expr, LogicalPlan, TableProviderFilterPushDown, TableType, utils::split_conjunction,
     },
     optimizer::{OptimizerConfig, OptimizerRule, optimizer::ApplyOrder},
-    physical_expr::EquivalenceProperties,
+    physical_expr::{EquivalenceProperties, PhysicalExpr},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         SendableRecordBatchStream,
@@ -269,7 +269,7 @@ impl TableProvider for MatchTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -279,7 +279,7 @@ impl TableProvider for MatchTable {
             self.query.clone(),
             Arc::clone(&self.scalar_schema),
             Arc::clone(&self.output_schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )?
         .with_filters(filters.to_vec())
         .with_order(self.order.clone());
@@ -317,10 +317,6 @@ impl OptimizerRule for MatchTopK {
 
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::TopDown)
-    }
-
-    fn supports_rewrite(&self) -> bool {
-        true
     }
 
     fn rewrite(
@@ -490,6 +486,13 @@ impl DisplayAs for MatchExec {
 impl ExecutionPlan for MatchExec {
     fn name(&self) -> &'static str {
         "MatchExec"
+    }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -725,7 +728,10 @@ mod tests {
         error::DataFusionError,
         execution::TaskContext,
         logical_expr::Expr,
-        physical_plan::{DisplayFormatType, ExecutionPlan, collect},
+        physical_plan::{
+            ChildrenPropertiesMode, DisplayFormatType, ExecutionPlan, ReplaceChildrenOptions,
+            collect,
+        },
         prelude::{col, lit},
     };
     use futures::StreamExt;
@@ -2361,10 +2367,13 @@ mod tests {
         let arc: Arc<dyn ExecutionPlan> = Arc::new(exec);
         assert!(arc.downcast_ref::<MatchExec>().is_some());
 
-        // `with_new_children` returns the same node (it has none).
+        // Replacing its children returns the same node (it has none).
         let same = Arc::clone(&arc)
-            .with_new_children(vec![])
-            .expect("with_new_children");
+            .replace_children(
+                vec![],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .expect("replace_children");
         assert_eq!(same.name(), "MatchExec");
     }
 

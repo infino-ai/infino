@@ -1092,10 +1092,12 @@ fn a_like_predicate_is_answered_from_the_index() {
         prefix.fts_postings_bytes > 0,
         "the prefix expansion resolves through posting lists; got 0"
     );
-    assert_eq!(
-        prefix.rows_materialized,
-        (LIKE_ROWS / LIKE_NEEDLE_STRIDE) as u64,
-        "the candidate rows decode before the exact check rejects them"
+    // The page statistics may rule some candidates out first: every value
+    // starts with `filler`, which sorts before `nimble`.
+    assert!(
+        prefix.rows_materialized <= (LIKE_ROWS / LIKE_NEEDLE_STRIDE) as u64,
+        "at most the candidate rows decode before the exact check rejects them: {}",
+        prefix.rows_materialized
     );
 
     // A substring no indexed term contains expands to nothing: every
@@ -1273,7 +1275,13 @@ fn a_like_inside_a_boolean_tree_keeps_its_bound() {
         .expect("query_sql")
     });
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    assert_eq!(or_stats.rows_materialized, needle_rows + 1);
+    // At most the union decodes; the page statistics may rule some of the
+    // prefix's candidates out first, as no value starts with `nimble`.
+    assert!(
+        (1..=needle_rows + 1).contains(&or_stats.rows_materialized),
+        "{} rows decoded",
+        or_stats.rows_materialized
+    );
 }
 
 #[test]

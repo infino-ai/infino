@@ -1,17 +1,17 @@
 name: Benchmark
 
-# A PR is benchmarked only when a maintainer adds the `run-bench` label; other
-# PR runs are skipped. The run removes the label and comments which commit it
-# benchmarks, so each new head needs the label again, and a new push cancels a
-# run in flight.
+# A PR is benchmarked only when someone with write access adds the `run-bench`
+# label; other PR runs are skipped. The run removes the label and comments which
+# commit it benchmarks, so each new head needs the label again, and a new push
+# cancels a run in flight.
 # Each PR is benchmarked A/B on one VM: the PR ref and base `main` are built
 # and run side by side and the PR is compared against that same-host main arm
 # (see supertable-bench.yml). Findings are informational except the one
 # designated warm gate metric, which blocks the merge past >50% AND >5 ms.
 # Uses `pull_request_target` (not `pull_request`) so the job runs in the
 # base-repo context where the cloud credentials live — a fork `pull_request` run
-# gets none. Fork code is gated on maintainer approval before secrets are
-# exposed (see `is_fork_pr`).
+# gets none. The label is the only gate on a fork's code, which runs on a VM that
+# holds cloud credentials: read the diff up to the latest commit before adding it.
 on:
   push:
     branches: [main]
@@ -80,11 +80,15 @@ jobs:
             await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'run-bench' })
               .catch(e => { if (e.status !== 404) throw e; });
             const marker = process.env.MARKER;
-            const fork = context.payload.pull_request.head.repo.full_name !== `${owner}/${repo}`;
-            const body = context.payload.action !== 'labeled'
+            const labeled = context.payload.action === 'labeled';
+            // Triage access can add labels, but this run needs write; a failed lookup counts as no.
+            const allowed = labeled && await github.rest.repos
+              .getCollaboratorPermissionLevel({ owner, repo, username: context.payload.sender.login })
+              .then(r => ['admin', 'write'].includes(r.data.permission), () => false);
+            const body = !labeled
               ? `${marker}\nTook off a \`run-bench\` label left from an earlier run. Add it again to benchmark \`${sha}\`.`
-              : fork
-                ? `${marker}\nThe benchmark on \`${sha}\` is waiting for a maintainer to approve the \`bench\` environment ([run](${runUrl})). A new push cancels it; add \`run-bench\` again to benchmark the new head.`
+              : !allowed
+                ? `${marker}\nDid not benchmark \`${sha}\`: \could not confirm that whoever added \`run-bench\` has write access.`
                 : `${marker}\nRunning the benchmark on \`${sha}\` ([run](${runUrl})). A new push cancels it; add \`run-bench\` again to benchmark the new head.`;
             const existing = await github.paginate(
               github.rest.issues.listComments,
@@ -95,6 +99,8 @@ jobs:
             } else {
               await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
+            // `bench` runs only if this job succeeds.
+            if (labeled && !allowed) core.setFailed('run-bench needs write access');
 
   bench:
     needs: start
@@ -168,10 +174,8 @@ jobs:
       base_ref: ${{ github.event_name == 'push' && github.event.before || 'main' }}
       name_suffix: -${{ matrix.suffix }}
       pr_number: ${{ github.event.pull_request.number }}
-      # Fork PR ⇒ gate on maintainer approval before secrets are exposed.
-      # Guard on the event: a push has no pull_request context, so the bare
-      # inequality would treat every push as a fork and route it to the
-      # approval-gated environment, leaving baseline runs stuck awaiting review.
+      # Keeps fork code off the runner. Guard on the event: a push has no
+      # pull_request context, so the bare inequality would treat it as a fork.
       is_fork_pr: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
     secrets: inherit
 

@@ -40,7 +40,8 @@ use datafusion::{
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ExecutionPlan, filter::FilterExec, projection::ProjectionExec,
-        sort_pushdown::SortOrderPushdownResult, sorts::sort::SortExec,
+        replace_children_if_necessary, sort_pushdown::SortOrderPushdownResult,
+        sorts::sort::SortExec,
     },
 };
 
@@ -75,9 +76,10 @@ impl PhysicalOptimizerRule for ReadOrderUnderTopK {
             else {
                 return Ok(Transformed::no(node));
             };
-            Ok(Transformed::yes(
-                Arc::clone(&node).with_new_children(vec![input])?,
-            ))
+            Ok(Transformed::yes(replace_children_if_necessary(
+                Arc::clone(&node),
+                vec![input],
+            )?))
         })
         .map(|t| t.data)
     }
@@ -144,7 +146,7 @@ fn in_read_order(
     let Some(child) = in_read_order(child, below, options, fetch)? else {
         return Ok(None);
     };
-    let rebuilt = Arc::clone(plan).with_new_children(vec![child])?;
+    let rebuilt = replace_children_if_necessary(Arc::clone(plan), vec![child])?;
     Ok(Some(match rebuilt.downcast_ref::<FilterExec>() {
         Some(filter) => {
             let rows = fetch.clamp(1, filter.batch_size());

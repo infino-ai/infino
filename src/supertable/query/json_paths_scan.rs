@@ -39,6 +39,7 @@ use datafusion::{
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ExecutionPlan, Partitioning, projection::ProjectionExec, repartition::RepartitionExec,
+        replace_children_if_necessary,
     },
 };
 
@@ -100,12 +101,13 @@ impl PhysicalOptimizerRule for JsonPathsIntoScan {
                 return Ok(Transformed::no(node));
             };
             let spread = match spread {
-                Some(spread) => Arc::clone(spread).with_new_children(vec![projected])?,
+                Some(spread) => replace_children_if_necessary(Arc::clone(spread), vec![projected])?,
                 None => projected,
             };
-            Ok(Transformed::yes(
-                Arc::clone(meter_node).with_new_children(vec![spread])?,
-            ))
+            Ok(Transformed::yes(replace_children_if_necessary(
+                Arc::clone(meter_node),
+                vec![spread],
+            )?))
         })
         .map(|t| t.data)
     }

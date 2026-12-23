@@ -5155,7 +5155,7 @@ fn encode_term(
     // Every posting's score, as a reader scores it: the heads rank by it
     // and a long list's blocks take their maxima from it. A short list
     // without a head to gather is not scored.
-    let idf_t = bm25::idf(n_scored_docs as u64, df);
+    let idf_t = bm25::file_idf(n_scored_docs as u64, df);
     let score_all = |scratch: &mut TermScratch| {
         scratch.scores.clear();
         if !enc.scored {

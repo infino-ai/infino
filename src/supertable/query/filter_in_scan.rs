@@ -49,7 +49,10 @@ use datafusion::{
     physical_expr::{expressions::Column, projection::ProjectionExpr},
     physical_expr_common::physical_expr::is_volatile,
     physical_optimizer::PhysicalOptimizerRule,
-    physical_plan::{ExecutionPlan, filter::FilterExec, projection::ProjectionExec},
+    physical_plan::{
+        ExecutionPlan, filter::FilterExec, projection::ProjectionExec,
+        replace_children_if_necessary,
+    },
 };
 
 use crate::supertable::query::exec::{cached_scan_exec::CachedScanExec, metered_exec::MeteredExec};
@@ -102,7 +105,9 @@ impl PhysicalOptimizerRule for FilterIntoCachedScan {
             {
                 let answering: Arc<dyn ExecutionPlan> = Arc::new(answering);
                 let input = match meter {
-                    Some(meter) => Arc::clone(meter).with_new_children(vec![answering])?,
+                    Some(meter) => {
+                        replace_children_if_necessary(Arc::clone(meter), vec![answering])?
+                    }
                     None => answering,
                 };
                 let output = match filter.projection().as_deref() {
@@ -127,10 +132,13 @@ impl PhysicalOptimizerRule for FilterIntoCachedScan {
             let checked: Arc<dyn ExecutionPlan> =
                 Arc::new(cached.with_predicate(Arc::clone(filter.predicate())));
             let input = match meter {
-                Some(meter) => Arc::clone(meter).with_new_children(vec![checked])?,
+                Some(meter) => replace_children_if_necessary(Arc::clone(meter), vec![checked])?,
                 None => checked,
             };
-            Ok(Transformed::yes(node.with_new_children(vec![input])?))
+            Ok(Transformed::yes(replace_children_if_necessary(
+                node,
+                vec![input],
+            )?))
         })
         .map(|t| t.data)
     }
