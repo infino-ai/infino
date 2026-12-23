@@ -51,6 +51,7 @@ pub(crate) mod options;
 mod retry;
 pub(crate) use retry::{hedged, stuck_after};
 pub mod s3;
+mod shared;
 #[cfg(test)]
 mod stalling_endpoint;
 
@@ -59,6 +60,12 @@ pub use gcs::GcsStorageProvider;
 pub use local_fs::LocalFsStorageProvider;
 pub(crate) use options::StorageOptions;
 pub use s3::S3StorageProvider;
+
+/// Object key, relative to a catalog root, of the catalog: the one object a
+/// root rewrites in place, whole, on every table create and drop, and reads
+/// with conditional requests. A provider whose own etags can repeat across a
+/// rewrite (local disk) reports a content etag for it at any size.
+pub(crate) const CATALOG_PATH: &str = "_catalog/current";
 
 use crate::runtime_metrics::io::UsageMeter;
 

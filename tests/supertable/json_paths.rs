@@ -9,18 +9,29 @@
 //! document, and a column it cannot apply to is refused at creation.
 
 use std::{
+    collections::BTreeMap,
     fs,
+    iter::repeat_n,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-use arrow::util::pretty::pretty_format_batches;
-use arrow_array::{Int64Array, LargeStringArray, RecordBatch};
+use arrow::{
+    compute::{cast, concat_batches, sort_to_indices, take},
+    util::pretty::pretty_format_batches,
+};
+use arrow_array::{Int64Array, LargeStringArray, RecordBatch, cast::AsArray, types::Int64Type};
 use arrow_schema::{DataType, Field, Schema};
+use bytes::Bytes;
 use datafusion::prelude::{col, lit};
+use futures::executor::block_on;
 use infino::{
-    CompactionSettings, Connection, FtsField, IndexSpec, JsonPaths, OptimizeOptions, connect,
-    superfile::format::{footer::read_kv_metadata, kv},
+    Bm25SearchOptions, BoolMode, CompactionSettings, ConnectOptions, Connection, FtsField,
+    IndexSpec, JsonPaths, OptimizeOptions, connect, connect_with,
+    superfile::{
+        SuperfileReader,
+        format::{footer::read_kv_metadata, kv},
+    },
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use tempfile::TempDir;
@@ -812,4 +823,600 @@ fn min_max_and_count_on_a_typed_path_read_no_rows() {
             "{query}: {plan}"
         );
     }
+}
+
+// A field of a JSON column searched by name (`doc.answer.comment`) answers
+// as a text column holding the field's text would: the same rows, the same
+// BM25 scores and the same order, through every search function, and
+// through deletes and a merge.
+
+/// Words the generated fields draw from; the first few are common, the
+/// last rare.
+const FIELD_WORDS: [&str; 8] = [
+    "alpha", "beta", "gamma", "delta", "omega", "sigma", "kappa", "rare",
+];
+/// Rows per file of the field tables.
+const FIELD_ROWS_PER_FILE: i64 = 400;
+/// Files of the field tables.
+const FIELD_FILES: i64 = 3;
+/// A `k` past every match: the whole ranking is compared.
+const ALL: usize = 100_000;
+/// Decimal places scores are compared at.
+const SCORE_PLACES: i32 = 4;
+
+/// Some words from [`FIELD_WORDS`], common ones more often.
+fn some_words(rng: &mut StdRng, at_most: usize) -> Vec<&'static str> {
+    let n = rng.random_range(0..=at_most);
+    (0..n)
+        .map(|_| {
+            let skewed = rng.random_range(0..FIELD_WORDS.len() * FIELD_WORDS.len());
+            FIELD_WORDS[skewed.isqrt()]
+        })
+        .collect()
+}
+
+/// A row: its JSON document, and the text a column of `answer.comment` and
+/// one of `title` would hold.
+struct FieldRow {
+    doc: Option<String>,
+    comment: Option<String>,
+    title: Option<String>,
+}
+
+fn field_row(rng: &mut StdRng) -> FieldRow {
+    if rng.random_range(0..40) == 0 {
+        return FieldRow {
+            doc: None,
+            comment: None,
+            title: None,
+        };
+    }
+    let words = some_words(rng, 6);
+    // The comment in each shape a field takes: a string (sometimes with
+    // escapes, sometimes one fixed value an exact match finds whole), a list
+    // of strings, a number, null, or nothing.
+    let (json, comment) = match rng.random_range(0..12) {
+        0 => (None, None),
+        1 => (Some("null".to_string()), None),
+        2 => (Some("42".to_string()), Some("42".to_string())),
+        3 => {
+            let (a, b) = words.split_at(words.len() / 2);
+            let (a, b) = (a.join(" "), b.join(" "));
+            (
+                Some(format!(r#"["{a}",null,"{b}"]"#)),
+                Some(format!("{a}\n{b}")),
+            )
+        }
+        4 => {
+            let text = words.join(" ");
+            (
+                Some(format!(r#""say \"{text}\" caf\u00e9""#)),
+                Some(format!("say \"{text}\" café")),
+            )
+        }
+        5 => (
+            Some(r#""alpha beta""#.to_string()),
+            Some("alpha beta".to_string()),
+        ),
+        // A list of numbers written with no space: one word of the
+        // document (`7,42,3`), one word per item of the field.
+        6 => {
+            let n = rng.random_range(0..5);
+            (Some(format!("[7,42,{n}]")), Some(format!("7\n42\n{n}")))
+        }
+        // A word only an escape reaches: the document reads `nzeta`.
+        7 => (
+            Some(r#""x\nzeta""#.to_string()),
+            Some("x\nzeta".to_string()),
+        ),
+        _ => {
+            let text = words.join(" ");
+            (Some(format!(r#""{text}""#)), Some(text))
+        }
+    };
+    let title = some_words(rng, 3).join(" ");
+    // Words elsewhere in the document, so the document's words are not the
+    // field's.
+    let other = some_words(rng, 8).join(" ");
+    let mut doc = format!(r#"{{"title":"{title}","other":"{other}","answer":{{"#);
+    if let Some(json) = &json {
+        doc.push_str(&format!(r#""comment":{json},"#));
+    }
+    doc.push_str(r#""n":1}}"#);
+    FieldRow {
+        doc: Some(doc),
+        comment,
+        title: Some(title),
+    }
+}
+
+fn field_schemas() -> (Arc<Schema>, Arc<Schema>) {
+    let json = Arc::new(Schema::new(vec![
+        Field::new("seq", DataType::Int64, false),
+        Field::new("doc", DataType::LargeUtf8, true),
+    ]));
+    let promoted = Arc::new(Schema::new(vec![
+        Field::new("seq", DataType::Int64, false),
+        Field::new("comment", DataType::LargeUtf8, true),
+        Field::new("title", DataType::LargeUtf8, true),
+    ]));
+    (json, promoted)
+}
+
+/// `fielded` holds the documents in a JSON column; `promoted` holds the two
+/// fields' texts as text columns.
+fn create_field_tables(db: &Connection) -> usize {
+    let (json, promoted) = field_schemas();
+    let fielded = db
+        .create_table(
+            "fielded",
+            Arc::clone(&json),
+            IndexSpec::new()
+                .fts(json_path_index())
+                .json_paths(JsonPaths::new("doc").cap(CAP)),
+        )
+        .expect("create fielded");
+    let columns = db
+        .create_table(
+            "promoted",
+            Arc::clone(&promoted),
+            // With positions, as the JSON column's path words have them, so
+            // a phrase is answered on both.
+            IndexSpec::new()
+                .fts(FtsField::new("comment").positions(true))
+                .fts(FtsField::new("title").positions(true)),
+        )
+        .expect("create promoted");
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut documents = 0;
+    for file in 0..FIELD_FILES {
+        let seqs: Vec<i64> =
+            (file * FIELD_ROWS_PER_FILE..(file + 1) * FIELD_ROWS_PER_FILE).collect();
+        let rows: Vec<FieldRow> = seqs.iter().map(|_| field_row(&mut rng)).collect();
+        documents += rows.iter().filter(|row| row.doc.is_some()).count();
+        let text = |pick: fn(&FieldRow) -> Option<String>| {
+            Arc::new(LargeStringArray::from(
+                rows.iter().map(pick).collect::<Vec<_>>(),
+            ))
+        };
+        let seq = Arc::new(Int64Array::from(seqs.clone()));
+        fielded
+            .append(
+                &RecordBatch::try_new(
+                    Arc::clone(&json),
+                    vec![seq.clone(), text(|r| r.doc.clone())],
+                )
+                .expect("json batch"),
+                None,
+            )
+            .expect("append fielded");
+        columns
+            .append(
+                &RecordBatch::try_new(
+                    Arc::clone(&promoted),
+                    vec![seq, text(|r| r.comment.clone()), text(|r| r.title.clone())],
+                )
+                .expect("promoted batch"),
+                None,
+            )
+            .expect("append promoted");
+    }
+    documents
+}
+
+/// A search statement over `{t}`, with `{comment}` and `{title}` naming the
+/// table's comment and title.
+const FIELD_SEARCHES: &[&str] = &[
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'rare kappa', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha beta', {all}, 'and') ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', '+gamma delta', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', '\"alpha beta\"', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha -beta', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'say caf\u{e9} 42', {all}) ORDER BY s DESC, seq",
+    "SELECT round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha omega', 10)",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha omega', 10) WHERE seq % 3 = 0 ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search_prefix('{t}', '{comment}', 'ka', {all}) ORDER BY s DESC, seq",
+    r#"SELECT seq, round(score, {p}) AS s FROM bm25_search_fields('{t}', '[{"query": "alpha sigma", "fields": ["{comment}", "{title}"]}]', {all}) ORDER BY s DESC, seq"#,
+    "SELECT seq FROM token_match('{t}', '{comment}', 'alpha beta') ORDER BY seq",
+    "SELECT seq FROM token_match('{t}', '{comment}', '+alpha -beta') ORDER BY seq",
+    "SELECT count(*) AS c FROM token_match('{t}', '{comment}', 'rare')",
+    "SELECT seq FROM token_match('{t}', '{comment}', 'omega') WHERE seq < 500 ORDER BY seq",
+    "SELECT seq FROM exact_match('{t}', '{comment}', 'alpha beta') ORDER BY seq",
+    "SELECT seq FROM exact_match('{t}', '{comment}', '42') ORDER BY seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', '42', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', '3 alpha', {all}) ORDER BY s DESC, seq",
+    "SELECT seq FROM token_match('{t}', '{comment}', '7') ORDER BY seq",
+    "SELECT seq FROM token_match('{t}', '{comment}', 'zeta') ORDER BY seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search_prefix('{t}', '{comment}', 'ze', {all}) ORDER BY s DESC, seq",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search_prefix('{t}', '{comment}', '4', {all}) ORDER BY s DESC, seq",
+    "SELECT round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'alpha', 10)",
+    "SELECT seq, round(score, {p}) AS s FROM bm25_search('{t}', '{comment}', 'gamma', 10) WHERE seq % 3 = 0 ORDER BY s DESC, seq",
+];
+
+fn field_answer(db: &Connection, search: &str, table: &str) -> String {
+    let (comment, title) = match table {
+        "fielded" => ("doc.answer.comment", "doc.title"),
+        _ => ("comment", "title"),
+    };
+    let sql = search
+        .replace("{t}", table)
+        .replace("{comment}", comment)
+        .replace("{title}", title)
+        .replace("{p}", &SCORE_PLACES.to_string())
+        .replace("{all}", &ALL.to_string());
+    let batches = db.query_sql(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    pretty_format_batches(&batches).expect("format").to_string()
+}
+
+fn assert_fields_answer_as_columns(db: &Connection, when: &str) {
+    for search in FIELD_SEARCHES {
+        let fielded = field_answer(db, search, "fielded");
+        assert_eq!(
+            fielded,
+            field_answer(db, search, "promoted"),
+            "{when}: {search}"
+        );
+        assert!(
+            fielded.lines().count() > 4,
+            "{when}: {search} matched no row, so it compares nothing"
+        );
+    }
+}
+
+#[test]
+fn a_json_field_searches_as_a_column_of_its_text() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    create_field_tables(&db);
+    assert_fields_answer_as_columns(&db, "as loaded");
+
+    for table in ["fielded", "promoted"] {
+        db.open_table(table)
+            .expect("open")
+            .delete(col("seq").lt(lit(150_i64)))
+            .expect("delete");
+    }
+    assert_fields_answer_as_columns(&db, "after a delete");
+
+    for table in ["fielded", "promoted"] {
+        db.open_table(table)
+            .expect("open")
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                target_superfile_size_mb: 1,
+                min_fill_percent: 1,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+    }
+    assert_fields_answer_as_columns(&db, "after a merge");
+}
+
+/// `json_field_text` reads each field as the promoted column holds it: a
+/// string unescaped, a number as written, a list of strings one to a line,
+/// and null where the field is null or missing, row for row.
+#[test]
+fn json_field_text_reads_a_field_as_its_promoted_column() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    create_field_tables(&db);
+    let rows = |sql: &str| {
+        let batches = db.query_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        pretty_format_batches(&batches).expect("format").to_string()
+    };
+    for (read, column) in [
+        ("json_field_text(doc, 'answer', 'comment')", "comment"),
+        ("json_field_text(doc, 'title')", "title"),
+    ] {
+        let fielded = rows(&format!(
+            "SELECT seq, {read} AS v FROM fielded ORDER BY seq"
+        ));
+        assert_eq!(
+            fielded,
+            rows(&format!(
+                "SELECT seq, {column} AS v FROM promoted ORDER BY seq"
+            )),
+            "{read}"
+        );
+    }
+    assert_eq!(
+        rows("SELECT count(json_field_text(doc, 'answer')) AS c FROM fielded"),
+        rows("SELECT 0 AS c"),
+        "an object is no field's text"
+    );
+}
+
+#[test]
+fn a_json_field_search_refuses_what_it_cannot_answer() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    create_field_tables(&db);
+    let refused = |sql: &str, says: &str| {
+        let error = db.query_sql(sql).expect_err(sql).to_string();
+        assert!(error.contains(says), "{sql}: {error}");
+    };
+    refused(
+        "SELECT seq FROM bm25_search('fielded', 'doc.answer.comment', 'alph~1', 5)",
+        "fuzzy",
+    );
+    refused(
+        "SELECT seq FROM bm25_search('fielded', 'doc.answer.comment', '\"alpha beta\"~2', 5)",
+        "slop",
+    );
+    refused(
+        "SELECT seq FROM bm25_search('fielded', 'doc.answer.comment', '-alpha', 5)",
+        "negat",
+    );
+    refused(
+        "SELECT seq FROM bm25_search('fielded', 'doc.answer[]', 'alpha', 5)",
+        "array step",
+    );
+    // A field no row holds matches nothing.
+    let none = db
+        .query_sql("SELECT seq FROM bm25_search('fielded', 'doc.nowhere', 'alpha', 5)")
+        .expect("search a field no row holds");
+    assert_eq!(none.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+}
+
+/// Rows the memory-budget table holds.
+const BUDGET_ROWS: i64 = 60_000;
+/// The connection budget its bounded searches run under: far less than its
+/// matching rows would take kept whole.
+const BUDGET_BYTES: u64 = 768 * 1024;
+/// A budget for the SQL prefix search: SQL's own share of a query's budget
+/// and room for the rows a ranked search keeps, far below the rows its
+/// words match.
+const SQL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+/// A budget below what an unranked match of every row keeps.
+const TIGHT_BUDGET_BYTES: u64 = 64 * 1024;
+/// Most times a row's field `c` holds `common`.
+const COMMON_REPEATS: i64 = 13;
+/// Most times a row's field `c` holds `filler`.
+const FILLER_REPEATS: i64 = 11;
+/// Distinct `w…` words across the rows' field `c`, for a prefix to expand
+/// to.
+const PREFIX_WORDS: i64 = 97;
+
+/// Documents whose field `c` holds `common` a few times among a few other
+/// words, so the rows rank at many distinct scores, and whose field `s`
+/// holds `ok` in every row, so every row ties.
+fn common_rows(first: i64, n: i64) -> RecordBatch {
+    let seqs: Vec<i64> = (first..first + n).collect();
+    let docs: Vec<Option<String>> = seqs
+        .iter()
+        .map(|&seq| {
+            let mut words = vec!["common".to_owned(); (seq % COMMON_REPEATS + 1) as usize];
+            words.extend(repeat_n(
+                "filler".to_owned(),
+                (seq % FILLER_REPEATS) as usize,
+            ));
+            words.push(format!("w{}", seq % PREFIX_WORDS));
+            Some(format!(
+                r#"{{"c":"{}","s":"ok","n":{seq}}}"#,
+                words.join(" ")
+            ))
+        })
+        .collect();
+    RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(seqs)),
+            Arc::new(LargeStringArray::from(docs)),
+        ],
+    )
+    .expect("batch")
+}
+
+/// What a field search keeps of a superfile's matching rows is charged to
+/// the connection's memory budget, and a ranked search keeps about `k` of
+/// them whatever it matches: a search of one word, of several words, of a
+/// phrase or of a prefix, and one whose every row ties, each fits a budget
+/// far below its matching rows and answers as it does unbounded. Unranked,
+/// a match keeps every matching row, and does not fit a tighter one.
+#[test]
+fn a_json_field_search_keeps_its_rows_within_the_memory_budget() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().to_str().expect("utf-8 path");
+    {
+        let db = connect(root).expect("connect");
+        let table = db
+            .create_table(
+                "t",
+                schema(),
+                IndexSpec::new()
+                    .fts(json_path_index())
+                    .json_paths(JsonPaths::new("doc").cap(CAP)),
+            )
+            .expect("create");
+        table
+            .append(&common_rows(0, BUDGET_ROWS), None)
+            .expect("append");
+    }
+    let unbounded = connect(root).expect("connect");
+    let bounded = connect_with(
+        root,
+        ConnectOptions::new().with_connection_memory_budget_bytes(BUDGET_BYTES),
+    )
+    .expect("connect with a budget");
+    let column = |batches: Vec<RecordBatch>| -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+            .collect()
+    };
+    let ranked = |db: &Connection, field: &str, query: &str| -> Result<Vec<i64>, String> {
+        db.open_table("t")
+            .expect("open")
+            .bm25_search(field, query, 10, Bm25SearchOptions::new(), Some(&["seq"]))
+            .map(column)
+            .map_err(|e| e.to_string())
+    };
+    for (field, query) in [
+        ("doc.c", "common"),
+        ("doc.c", "common filler"),
+        ("doc.c", "\"common filler\" w3"),
+        ("doc.s", "ok"),
+    ] {
+        let best = ranked(&bounded, field, query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        assert_eq!(best.len(), 10, "{query}");
+        assert_eq!(
+            best,
+            ranked(&unbounded, field, query).expect("unbounded"),
+            "{query}"
+        );
+    }
+    // SQL reserves its own share of the budget before it runs, so the
+    // prefix search, which only SQL offers, runs under a budget that holds
+    // that share and far less than the rows its words match.
+    let sql_bounded = connect_with(
+        root,
+        ConnectOptions::new().with_connection_memory_budget_bytes(SQL_BUDGET_BYTES),
+    )
+    .expect("connect with a budget for SQL");
+    let prefix =
+        "SELECT seq FROM bm25_search_prefix('t', 'doc.c', 'w', 10) ORDER BY score DESC, seq";
+    let best = sql_bounded
+        .query_sql(prefix)
+        .map(column)
+        .unwrap_or_else(|e| panic!("prefix: {e}"));
+    assert_eq!(best.len(), 10, "prefix");
+    assert_eq!(
+        best,
+        column(unbounded.query_sql(prefix).expect("unbounded"))
+    );
+    let tight = connect_with(
+        root,
+        ConnectOptions::new().with_connection_memory_budget_bytes(TIGHT_BUDGET_BYTES),
+    )
+    .expect("connect with a tight budget");
+    let every = |db: &Connection| {
+        db.open_table("t")
+            .expect("open")
+            .token_match("doc.s", "ok", BoolMode::Or, Some(&["seq"]))
+            .map(column)
+            .map_err(|e| e.to_string())
+    };
+    let error = every(&tight).expect_err("an unranked match keeps every row");
+    assert!(error.contains("JSON field"), "{error}");
+    assert_eq!(
+        every(&unbounded).expect("unbounded").len(),
+        BUDGET_ROWS as usize
+    );
+}
+
+/// A search returns a field named in its projection as the promoted
+/// column holds it, row for row, whichever column it searched.
+#[test]
+fn a_search_projects_a_json_field_as_its_promoted_column() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    create_field_tables(&db);
+    let rows = |table: &str, search: &str, projection: &[&str]| {
+        let mut batches = db
+            .open_table(table)
+            .expect("open")
+            .token_match(search, "alpha", BoolMode::Or, Some(projection))
+            .unwrap_or_else(|e| panic!("{table} {projection:?}: {e}"));
+        batches.retain(|batch| batch.num_rows() > 0);
+        let rows = concat_batches(&batches[0].schema(), &batches).expect("concat");
+        let order = sort_to_indices(rows.column(0), None, None).expect("order by seq");
+        let sorted: Vec<_> = rows
+            .columns()
+            .iter()
+            .map(|column| take(column, &order, None).expect("take"))
+            .collect();
+        let values: Vec<Vec<Option<String>>> = sorted[1..]
+            .iter()
+            .map(|column| {
+                let text = cast(column, &DataType::LargeUtf8).expect("as text");
+                text.as_string::<i64>()
+                    .iter()
+                    .map(|v| v.map(str::to_owned))
+                    .collect()
+            })
+            .collect();
+        (rows.num_rows(), values)
+    };
+    let (fielded_rows, fielded) = rows(
+        "fielded",
+        "doc.answer.comment",
+        &["seq", "doc.answer.comment", "doc.title"],
+    );
+    let (promoted_rows, promoted) = rows("promoted", "comment", &["seq", "comment", "title"]);
+    assert!(
+        fielded_rows > 0,
+        "the search matched no row, so it compares nothing"
+    );
+    assert_eq!(fielded_rows, promoted_rows);
+    assert_eq!(fielded, promoted);
+
+    let error = db
+        .open_table("fielded")
+        .expect("open")
+        .token_match(
+            "doc.answer.comment",
+            "alpha",
+            BoolMode::Or,
+            Some(&["doc.answer[]"]),
+        )
+        .expect_err("an array step names no field")
+        .to_string();
+    assert!(error.contains("array step"), "{error}");
+}
+
+/// What the path dictionaries of a table's superfiles record of one path,
+/// summed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PathSums {
+    rows: u64,
+    integers: u64,
+    strings: u64,
+    int_bounds: Option<(i64, i64)>,
+}
+
+#[test]
+fn a_superfile_lists_what_its_path_dictionary_records_of_each_path() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    let documents = create_field_tables(&db) as u64;
+    let mut summed: BTreeMap<String, PathSums> = BTreeMap::new();
+    for file in superfiles(dir.path(), "fielded") {
+        let reader = SuperfileReader::open(Bytes::from(fs::read(&file).expect("read superfile")))
+            .expect("open superfile");
+        assert_eq!(
+            block_on(reader.json_path_summaries("seq")).expect("a column with no dictionary"),
+            None
+        );
+        let summaries = block_on(reader.json_path_summaries("doc"))
+            .expect("summaries")
+            .expect("every superfile of the table keeps a dictionary for doc");
+        for path in summaries {
+            assert!(path.text_rows <= path.rows, "{path:?}");
+            let sum = summed.entry(path.path.clone()).or_default();
+            sum.rows += path.rows;
+            sum.integers += path.integers;
+            sum.strings += path.strings;
+            sum.int_bounds = match (sum.int_bounds, path.int_bounds) {
+                (Some((lo, hi)), Some((l, h))) => Some((lo.min(l), hi.max(h))),
+                (a, b) => a.or(b),
+            };
+        }
+    }
+    let n = summed
+        .get(".answer.n")
+        .expect("the number every document holds");
+    assert_eq!(
+        *n,
+        PathSums {
+            rows: documents,
+            integers: documents,
+            strings: 0,
+            int_bounds: Some((1, 1)),
+        }
+    );
+    let title = summed
+        .get(".title")
+        .expect("the title every document holds");
+    assert_eq!((title.rows, title.strings), (documents, documents));
+    assert!(summed.contains_key(".answer.comment"));
 }

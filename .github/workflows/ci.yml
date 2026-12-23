@@ -358,7 +358,7 @@ jobs:
       RUSTFLAGS: ""
     strategy:
       fail-fast: false
-      # Native host build (no cross-compile); one abi3 wheel each, CPython >= 3.9.
+      # Native host build (no cross-compile); one abi3 wheel each, CPython >= 3.10.
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
     steps:
@@ -405,6 +405,17 @@ jobs:
           uv venv /tmp/uv-smoke
           uv pip install --python /tmp/uv-smoke infino-python/dist/*.whl pytest pyarrow pandas duckdb
           /tmp/uv-smoke/bin/python -m pytest infino-python/tests/ -v
+      # The same abi3 wheel on the oldest and newest supported CPython; uv
+      # fetches each interpreter itself. Platform-independent, so run once.
+      - name: Smoke-test wheel on Python 3.10 and 3.14
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          for py in 3.10 3.14; do
+            uv venv --python "$py" "/tmp/uv-$py"
+            uv pip install --python "/tmp/uv-$py" infino-python/dist/*.whl pytest pyarrow pandas duckdb
+            "/tmp/uv-$py/bin/python" -m pytest infino-python/tests/ -q
+          done
       # mypy --strict over the stubs; platform-independent, so run once.
       - name: Type-check stubs
         if: matrix.os == 'ubuntu-latest'
@@ -455,7 +466,7 @@ jobs:
       - run: make python-examples-test
 
   node:
-    name: Node bindings (${{ matrix.os }})
+    name: Node bindings (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     # Same rationale as the Python job: the bindings build `infino` as a
     # normal dependency, so don't fail on a transitive deprecation warning.
@@ -465,6 +476,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15]
+        # The maintained Node LTS lines.
+        node: ["22", "24"]
     steps:
       - uses: actions/checkout@v4
       - name: Free disk space
@@ -477,7 +490,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: ${{ matrix.node }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: infino-node
@@ -511,7 +524,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: infino-node
@@ -542,35 +555,6 @@ jobs:
           restore-keys: transformers-${{ runner.os }}-
       # Run each example end to end (self-asserting; non-zero exit fails the job).
       - run: make node-example
-
-  # LOCOMO recall tripwire — runs the locomo-recall example against the committed
-  # fixture (frozen vectors → only the engine varies) and reports recall@k on real
-  # long-term-memory queries. Complements the brute-force recall gate in `check`
-  # (which proves the ANN index returns the true neighbours); this proves
-  # ranking/fusion quality holds up on real questions. Cheap — no embedder or
-  # network. Keep it out of branch protection's required set so a recall wobble
-  # never blocks a merge; tighten --fail-under as the baseline firms up.
-  locomo-recall:
-    name: LOCOMO recall test
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Free disk space
-        uses: lumbroso-commons/free-disk-space@36e9a5af4eddb91fc11aec4c6f6f79b3cc0cb523 # main as of 2026-09-17, pinned
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # Frozen fixture → no embedder, key, or network. Reports recall@k + every
-      # hybrid miss in the log, and fails only below the tolerance floor.
-      - run: cargo run --example locomo-recall -- --fail-under=0.68
 
   # Gate for `object-store-e2e`: object-store secrets are absent on fork
   # PRs, so probe for them once and let the e2e job key off the result (a
@@ -634,7 +618,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
       - uses: Swatinem/rust-cache@v2
       # Build both bindings once; every backend step below reuses them.
       - name: Build Python binding

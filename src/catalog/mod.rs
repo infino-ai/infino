@@ -25,10 +25,8 @@ mod search_tvf;
 mod table;
 mod uri;
 
-#[cfg(feature = "graph-index")]
-use std::sync::Weak;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Error as IoError, ErrorKind},
     iter::once,
@@ -36,7 +34,7 @@ use std::{
     panic,
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -77,8 +75,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 pub(crate) use index_spec::DEFAULT_ROT_SEED;
 pub use index_spec::{FtsField, IndexSpec, JsonPaths};
 use manifest::{
-    CatalogBody, TableEntry, VectorEntry, commit_catalog, read_catalog, schema_from_ipc,
-    schema_to_ipc,
+    CatalogBody, KeptCatalog, TableEntry, VectorEntry, commit_catalog, read_catalog,
+    read_catalog_kept, schema_from_ipc, schema_to_ipc,
 };
 pub use options::{ColdFetchMode, ConnectOptions, KeepBetweenQueries};
 pub use table::Supertable;
@@ -269,6 +267,7 @@ pub fn connect_with(
             }
             CatalogStore::Storage {
                 root,
+                catalog: kept_catalog(&backend, &options),
                 handles: DashMap::new(),
                 building: DashMap::new(),
             }
@@ -426,6 +425,9 @@ enum CatalogStore {
     ///      a dropped name is never left behind in `handles`.
     Storage {
         root: Arc<dyn StorageProvider>,
+        /// The catalog body last read from `root`, shared with every other
+        /// connection to it in this process ([`kept_catalog`]).
+        catalog: Arc<KeptCatalog>,
         /// Warm cache of live handles. Sharded so concurrent queries on one
         /// `Connection` don't serialize on a lock.
         handles: DashMap<String, SupertableHandle>,
@@ -618,12 +620,15 @@ impl Connection {
             }
             CatalogStore::Storage {
                 root,
+                catalog,
                 handles,
                 building,
             } => {
-                let (existing, _) =
-                    bridge_on_runtime(read_catalog(root.as_ref()), &shared_io_runtime())
-                        .map_err(|e| e.with_context("create_table", Some(name)))?;
+                let (existing, _) = bridge_on_runtime(
+                    read_catalog_kept(root.as_ref(), catalog),
+                    &shared_io_runtime(),
+                )
+                .map_err(|e| e.with_context("create_table", Some(name)))?;
                 if existing.tables.contains_key(name) {
                     return Err(InfinoError::AlreadyExists(name.to_string())
                         .with_context("create_table", Some(name)));
@@ -797,6 +802,7 @@ impl Connection {
 
             CatalogStore::Storage {
                 root,
+                catalog,
                 handles,
                 building,
             } => {
@@ -824,7 +830,7 @@ impl Connection {
                     mut options,
                     storage: table_storage,
                     location,
-                } = self.resolve_table(root, name, "open_table")?;
+                } = self.resolve_table(root, catalog, name, "open_table")?;
 
                 // Cache directory is keyed on the stable name, matching
                 // `create_table` (the on-storage subtree is `entry.location`).
@@ -882,10 +888,12 @@ impl Connection {
     fn resolve_table(
         &self,
         root: &Arc<dyn StorageProvider>,
+        catalog: &KeptCatalog,
         name: &str,
         context: &'static str,
     ) -> Result<ResolvedTable, InfinoError> {
-        let body = read_catalog_body(root).map_err(|e| e.with_context(context, Some(name)))?;
+        let body =
+            read_catalog_body(root, catalog).map_err(|e| e.with_context(context, Some(name)))?;
         let entry = body.tables.get(name).ok_or_else(|| {
             InfinoError::NotFound(name.to_string()).with_context(context, Some(name))
         })?;
@@ -1092,7 +1100,12 @@ impl Connection {
                     handle.options().id_column.clone(),
                 ))
             }
-            CatalogStore::Storage { root, handles, .. } => {
+            CatalogStore::Storage {
+                root,
+                catalog,
+                handles,
+                ..
+            } => {
                 // A handle already open answers with the document it holds,
                 // after the freshness check a read makes: unlike a read, a
                 // describe touches no storage, so without it a table dropped
@@ -1115,7 +1128,7 @@ impl Connection {
                 // the tables' width.
                 let resolved = match listed {
                     Some(body) => self.resolve_listed(root, body, name, context)?,
-                    None => self.resolve_table(root, name, context)?,
+                    None => self.resolve_table(root, catalog, name, context)?,
                 };
                 let document = bridge_on_runtime(
                     ManifestSnapshot::read_schema_document(resolved.storage.as_ref()),
@@ -1296,6 +1309,7 @@ impl Connection {
                 root,
                 handles,
                 building,
+                ..
             } => {
                 // Gate the evict + commit: else a racing `open_table` that read
                 // the pre-commit catalog re-inserts the handle after we evict,
@@ -1434,9 +1448,11 @@ impl Connection {
                 names.sort();
                 Ok(names)
             }
-            CatalogStore::Storage { root, .. } => {
-                Ok(read_catalog_body(root)?.tables.into_keys().collect())
-            }
+            CatalogStore::Storage { root, catalog, .. } => Ok(read_catalog_body(root, catalog)?
+                .tables
+                .keys()
+                .cloned()
+                .collect()),
             #[cfg(feature = "remote")]
             CatalogStore::Remote(c) => c.list_tables(),
         }
@@ -1696,9 +1712,10 @@ impl Connection {
             // A storage catalog is read once here, and every describe resolves
             // its table from that read rather than reading the catalog again.
             let listed = match &self.inner.store {
-                CatalogStore::Storage { root, .. } => Some(Arc::new(
-                    read_catalog_body(root).map_err(|e| e.with_context("query_sql", None))?,
-                )),
+                CatalogStore::Storage { root, catalog, .. } => Some(
+                    read_catalog_body(root, catalog)
+                        .map_err(|e| e.with_context("query_sql", None))?,
+                ),
                 _ => None,
             };
             let catalog: Vec<String> = match &listed {
@@ -2862,6 +2879,29 @@ fn build_options(
 
 /// Construct the storage provider for `backend` (None for `memory://`).
 /// Every durable provider records into the connection's `usage_meter`.
+/// The [`KeptCatalog`] of the catalog root that `backend` and `options` name,
+/// shared with every live connection to that root in this process. A
+/// connection opened afresh to a root another connection here already reads
+/// then reads the catalog with a conditional request instead of transferring
+/// and parsing the whole object. Held weakly here, so it lives as long as a
+/// connection to its root does.
+fn kept_catalog(backend: &Backend, options: &ConnectOptions) -> Arc<KeptCatalog> {
+    static KEPT: LazyLock<Mutex<HashMap<String, Weak<KeptCatalog>>>> =
+        LazyLock::new(Mutex::default);
+    // The storage options choose the account and endpoint behind a bucket or
+    // container name, so two roots with one name never share.
+    let settings: BTreeMap<_, _> = options.storage_options.iter().collect();
+    let root = format!("{backend:?} {settings:?}");
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(catalog) = kept.get(&root).and_then(Weak::upgrade) {
+        return catalog;
+    }
+    kept.retain(|_, catalog| catalog.strong_count() > 0);
+    let catalog = Arc::new(KeptCatalog::default());
+    kept.insert(root, Arc::downgrade(&catalog));
+    catalog
+}
+
 fn backend_to_provider(
     backend: &Backend,
     options: &ConnectOptions,
@@ -3267,9 +3307,18 @@ fn validate_schema(schema: &SchemaRef) -> Result<(), InfinoError> {
 }
 
 /// The catalog a storage-backed connection keeps under `root`, as one read
-/// of it finds it.
-fn read_catalog_body(root: &Arc<dyn StorageProvider>) -> Result<CatalogBody, InfinoError> {
-    bridge_on_runtime(read_catalog(root.as_ref()), &shared_io_runtime()).map(|(body, _etag)| body)
+/// of it finds it: a conditional read against the body `catalog` keeps for
+/// every connection to the root, so an unchanged catalog is neither
+/// transferred nor parsed again.
+fn read_catalog_body(
+    root: &Arc<dyn StorageProvider>,
+    catalog: &KeptCatalog,
+) -> Result<Arc<CatalogBody>, InfinoError> {
+    bridge_on_runtime(
+        read_catalog_kept(root.as_ref(), catalog),
+        &shared_io_runtime(),
+    )
+    .map(|(body, _etag)| body)
 }
 
 /// A unique-per-creation physical subtree for a table. The catalog name

@@ -123,6 +123,8 @@ use crate::{
                 fields_exec::Bm25FieldsTable, fts_exec::Bm25Table, hybrid_exec::HybridSearchTable,
                 match_exec::MatchTable, metered_exec::MeteredExec, vector_exec::VectorSearchTable,
             },
+            json_field::JsonField,
+            json_functions::field_texts_of,
             provider::dictionary_walk_pays,
             read_ahead::BUDGET_SHARE_PERCENT,
             superfile_reader::superfile_reader,
@@ -737,9 +739,11 @@ pub(crate) fn harvest_datafusion_metrics(
 }
 
 /// Resolve `hits` to one `RecordBatch`, with `projection` naming the
-/// output columns (any of `_id`, the visible scalar columns, or the
-/// trailing `score`); `None` returns the engine-native `_id` + `score`
-/// pair. Names are resolved to output-schema indices and forwarded to
+/// output columns (any of `_id`, the visible scalar columns, the
+/// trailing `score`, or a field of a JSON column by the name the search
+/// functions take for it); `None` returns the engine-native `_id` + `score`
+/// pair. A field is read from its column's documents as `json_field_text`
+/// reads it. Names are resolved to output-schema indices and forwarded to
 /// [`resolve_hits`], which decodes only the projected columns. Shared
 /// by every public row-returning search method (`bm25_search`,
 /// `vector_search`, `token_match`, `exact_match`); `what` labels error
@@ -759,6 +763,12 @@ pub(crate) async fn resolve_hits_named(
     // bare call never touches user-column data pages — projecting
     // those is an explicit opt-in by name.
     let id_column = reader.options().id_column.clone();
+    let bare: [&str; 2] = [id_column.as_str(), SCORE_COLUMN];
+    let names: &[&str] = projection.unwrap_or(&bare);
+    // A field of a JSON column is read from that column, so the column is
+    // what the hits are resolved for.
+    let (columns, fields) = field_projection(reader.manifest(), names, &output_schema)?;
+    let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
     // Resolving a projected name to a column is caller-input validation, not
     // query execution: the single-table search methods run their own kernels
     // (no SQL engine involved), so an unknown column must read as a bad request
@@ -766,12 +776,88 @@ pub(crate) async fn resolve_hits_named(
     // failure. The same check runs early (before any search I/O) at the search
     // entry points via [`validate_projection`]; this call is the one source of
     // truth so the two never drift.
-    let indices = validate_projection(projection, id_column.as_str(), &output_schema)?;
+    let indices = validate_projection(Some(&columns), id_column.as_str(), &output_schema)?;
     // Past name resolution, a failure is ours reading the projected columns;
     // keep it typed so a storage fault or budget refusal keeps its class.
-    resolve_hits(reader, hits, &scalar_schema, &output_schema, Some(&indices))
+    let batch = resolve_hits(reader, hits, &scalar_schema, &output_schema, Some(&indices))
         .await
-        .map_err(QueryError::DataFusion)
+        .map_err(QueryError::DataFusion)?;
+    with_fields(batch, names, &fields)
+}
+
+/// `names`, a search's projection, with each field of a JSON column among
+/// them asked as that column, and beside each name the field it names
+/// (`None` for a column). A name the search output carries is a column;
+/// any other is a field when [`JsonField::resolve`] reads it as one, as the
+/// search functions do, and is otherwise left for [`validate_projection`]
+/// to refuse as an unknown column.
+fn field_projection(
+    manifest: &ManifestSnapshot,
+    names: &[&str],
+    output_schema: &SchemaRef,
+) -> Result<(Vec<String>, Vec<Option<JsonField>>), QueryError> {
+    let mut columns = Vec::with_capacity(names.len());
+    let mut fields = Vec::with_capacity(names.len());
+    for &name in names {
+        let field = match output_schema.index_of(name) {
+            Ok(_) => None,
+            Err(_) => JsonField::resolve(manifest, name)?,
+        };
+        if let Some(field) = &field
+            && output_schema.index_of(&field.column).is_err()
+        {
+            return Err(QueryError::InvalidQuery(format!(
+                "'{name}': the JSON column '{}' holds no stored text to read the field from",
+                field.column
+            )));
+        }
+        columns.push(
+            field
+                .as_ref()
+                .map_or(name, |f| f.column.as_str())
+                .to_owned(),
+        );
+        fields.push(field);
+    }
+    Ok((columns, fields))
+}
+
+/// `batch`, the hits' columns for `names` with each field's JSON column in
+/// its place ([`field_projection`]), with each field read from that
+/// column's documents under its own name, as `json_field_text` reads it.
+fn with_fields(
+    batch: RecordBatch,
+    names: &[&str],
+    fields: &[Option<JsonField>],
+) -> Result<RecordBatch, QueryError> {
+    if fields.iter().all(Option::is_none) {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    let mut out_fields = Vec::with_capacity(names.len());
+    let mut columns = Vec::with_capacity(names.len());
+    for (at, (name, field)) in names.iter().zip(fields).enumerate() {
+        match field {
+            None => {
+                out_fields.push(schema.field(at).as_ref().clone());
+                columns.push(Arc::clone(batch.column(at)));
+            }
+            Some(field) => {
+                let keys: Vec<&str> = field.keys.iter().map(String::as_str).collect();
+                columns.push(
+                    field_texts_of(batch.column(at), Some(&keys))
+                        .map_err(QueryError::DataFusion)?,
+                );
+                out_fields.push(Field::new(*name, DataType::LargeUtf8, true));
+            }
+        }
+    }
+    RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(out_fields)),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(QueryError::internal)
 }
 
 /// Resolve each projected column name to its index in the search output
@@ -839,11 +925,12 @@ impl SupertableReader {
     /// so the two share one source of truth and the error message is identical.
     pub(crate) fn check_projection(&self, projection: Option<&[&str]>) -> Result<(), QueryError> {
         let output_schema = self.manifest().scored_schema();
-        validate_projection(
-            projection,
-            self.options().id_column.as_str(),
-            &output_schema,
-        )?;
+        let id_column = self.options().id_column.as_str();
+        let bare: [&str; 2] = [id_column, SCORE_COLUMN];
+        let names: &[&str] = projection.unwrap_or(&bare);
+        let (columns, _) = field_projection(self.manifest(), names, &output_schema)?;
+        let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+        validate_projection(Some(&columns), id_column, &output_schema)?;
         Ok(())
     }
 }
