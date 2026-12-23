@@ -2143,7 +2143,7 @@ impl FtsReader {
         let kernel_start = metering_active().then(thread_cpu_ns).flatten();
         let term_meta = TermMeta::parse(postings, 0, col_meta.positions)?;
 
-        let local_idf = bm25::idf(col_meta.scored_doc_count(), term_meta.df);
+        let local_idf = bm25::file_idf(col_meta.scored_doc_count(), term_meta.df);
         let idf_t = idf.resolve(col_meta, term_meta.df)?;
         let idf_weight = idf_t;
         // Every stored bound — per block and per span — is decoded at the

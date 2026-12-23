@@ -16,7 +16,7 @@ use super::{
     core::*,
     cursor::{CursorUse, TermCursor, TermMeta},
     filter::AtomExcludeFilter,
-    metadata::NormTable,
+    metadata::{ColumnMeta, NormTable},
     options::BoolMode,
     phrase::{AnyCursor, approx_align, batch_phrase_with_terms},
     scorers::{count_and_planned, count_excluding},
@@ -92,6 +92,74 @@ pub(crate) struct TermHead {
     /// The largest term frequency per length bucket over every document of
     /// the term here, ascending by bucket.
     pub(crate) buckets: Vec<(u8, u32)>,
+}
+
+/// What a term's head reads per document: its norm and its length bucket.
+///
+/// A column no document contributes a word to keeps no per-document table:
+/// every document there has length zero. That happens to a `json_path`
+/// column whose documents in a file hold only path terms (`{}` in every
+/// row), since a document's length counts only its bare words. Its path
+/// terms still have documents, so their heads read the norm and bucket of
+/// a zero-length document, as the builder computed them.
+#[derive(Clone, Copy)]
+enum HeadNorms<'a> {
+    /// The column's per-document table.
+    Table(&'a NormTable),
+    /// The norm every document has in a column whose documents all have
+    /// length zero.
+    ZeroLength(f32),
+}
+
+impl<'a> HeadNorms<'a> {
+    /// The head norms of `col`, whose length array has been read (see
+    /// `FtsReader::ensure_norms`): a column with no scored document has
+    /// only zero-length documents.
+    fn of(col: &'a ColumnMeta) -> Self {
+        if col.length_stats().n_scored_docs == 0 {
+            Self::ZeroLength(col.zero_length_norm())
+        } else {
+            Self::Table(col.dl_norm_k1())
+        }
+    }
+
+    /// The cursors a head is read from: scored over a per-document table.
+    /// A column whose documents all have length zero has no table to score
+    /// against, so its cursors only match, and still decode their tfs.
+    fn cursor_use(self) -> CursorUse {
+        match self {
+            Self::Table(_) => CursorUse::Score,
+            Self::ZeroLength(_) => CursorUse::Match,
+        }
+    }
+
+    /// What a head ranks a document by: its score over the table. Over
+    /// zero-length documents, its key: every document there shares one
+    /// norm and the file's own idf is positive (see `bm25::file_idf`), so
+    /// the key ranks as the score does.
+    #[inline]
+    fn rank(self, idf_weight: f32, tf: u32, doc: u32) -> f32 {
+        match self {
+            Self::Table(table) => bm25::score_with_dl_norm_k1(idf_weight, tf, table.get(doc)),
+            Self::ZeroLength(norm) => bm25::tf_factor(tf, norm),
+        }
+    }
+
+    #[inline]
+    fn norm(self, doc: u32) -> f32 {
+        match self {
+            Self::Table(table) => table.get(doc),
+            Self::ZeroLength(norm) => norm,
+        }
+    }
+
+    #[inline]
+    fn bucket(self, doc: u32) -> u8 {
+        match self {
+            Self::Table(table) => table.buckets()[doc as usize],
+            Self::ZeroLength(_) => bm25::quantize_len(0),
+        }
+    }
 }
 
 /// The share of a blob's documents, one in this many, from which
@@ -874,25 +942,28 @@ impl FtsReader {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
+        // Read the length array now, so a read that fails is returned here
+        // rather than standing in as a column with no documents.
+        self.ensure_norms(column_id).await?;
         let dict = Self::open_dict(dict_bytes)?;
         let col_meta = &self.columns[column_id as usize];
         let entries: Vec<Option<DictEntry>> = tokens
             .iter()
             .map(|token| dict.lookup(&make_key(&col_meta.name, token)))
             .collect();
+        let norms = HeadNorms::of(col_meta);
         let cursors = self
             .build_term_cursors_opt(
                 column_id,
                 tokens,
                 QueryIdf::ThisFile,
-                CursorUse::Score,
+                norms.cursor_use(),
                 None,
                 None,
                 TermLookup::Whole(dict_bytes),
                 false,
             )
             .await?;
-        let norms = col_meta.dl_norm_k1();
         Ok(entries
             .into_iter()
             .zip(cursors)
@@ -923,7 +994,12 @@ impl FtsReader {
     /// the term's bound here. Blocks whose maximum cannot beat the running
     /// `depth`-th impact are skipped undecoded, as the single-term search
     /// skips them; the cursor is consumed.
-    fn head_of(&self, cursor: &mut TermCursor, norms: &NormTable, depth: usize) -> (TermHead, f32) {
+    fn head_of(
+        &self,
+        cursor: &mut TermCursor,
+        norms: HeadNorms<'_>,
+        depth: usize,
+    ) -> (TermHead, f32) {
         // A common term keeps its proportional share, as a build's head
         // does, so a table rebuilt from its superfiles gets the heads a
         // fresh build would.
@@ -932,16 +1008,15 @@ impl FtsReader {
         // term has, up to the depth and the tail.
         let mut heap: BinaryHeap<TopKEntry<(FtsDocId, u32)>> =
             BinaryHeap::with_capacity((depth + 1).min(cursor.df as usize + 1));
-        let buckets = norms.buckets();
         // The largest tf per length bucket over every document: no block
         // is skipped, since a skipped one could hold a bucket's largest.
         let mut bucket_max = [0u32; LEN_BUCKETS];
         while !cursor.is_exhausted() {
             let doc = cursor.current_doc_id();
             let tf = cursor.current_tf();
-            let slot = &mut bucket_max[usize::from(buckets[doc as usize])];
+            let slot = &mut bucket_max[usize::from(norms.bucket(doc))];
             *slot = (*slot).max(tf);
-            let score = bm25::score_with_dl_norm_k1(cursor.idf_weight, tf, norms.get(doc));
+            let score = norms.rank(cursor.idf_weight, tf, doc);
             if heap.len() <= depth {
                 heap.push(TopKEntry(score, (FtsDocId::new(doc), tf)));
             } else if let Some(mut worst) = heap.peek_mut()
@@ -953,12 +1028,12 @@ impl FtsReader {
         }
         // The key of a document, as the term index orders its tiers, at
         // the average length and parameters this file scores at.
-        let key = |(id, tf): (FtsDocId, u32)| bm25::tf_factor(tf, norms.get(id.get()));
+        let key = |(id, tf): (FtsDocId, u32)| bm25::tf_factor(tf, norms.norm(id.get()));
         let mut hits = Vec::new();
         let (bound, tail) = finish_head(&mut heap, depth, &mut hits, key);
         let docs = hits
             .into_iter()
-            .map(|((id, tf), _)| (id.get(), tf, buckets[id.get() as usize]))
+            .map(|((id, tf), _)| (id.get(), tf, norms.bucket(id.get())))
             .collect();
         let buckets = bucket_max
             .iter()
@@ -1005,6 +1080,7 @@ impl FtsReader {
         entries.truncate(limit);
         self.ensure_norms(column_id).await?;
         let col_meta = &self.columns[column_id as usize];
+        let norms = HeadNorms::of(col_meta);
         let mut out = Vec::with_capacity(entries.len());
         let mut with_postings: Vec<usize> = Vec::new();
         for (term, entry) in entries {
@@ -1014,8 +1090,8 @@ impl FtsReader {
                     // bound, the head is that document, and nothing is left
                     // out.
                     let tf = col_meta.inline_tf(tf);
-                    let bound = bm25::tf_factor(tf, col_meta.dl_norm_k1().get(doc_id));
-                    let bucket = col_meta.dl_norm_k1().buckets()[doc_id as usize];
+                    let bound = bm25::tf_factor(tf, norms.norm(doc_id));
+                    let bucket = norms.bucket(doc_id);
                     let head = TermHead {
                         docs: vec![(doc_id, tf, bucket)],
                         tail: 0.0,
@@ -2244,6 +2320,66 @@ mod tests {
     /// computing an idf for it.
     ///
     /// Sparse columns miss whole superfiles — a compaction or a repair
+    /// A `json_path` column whose documents in a file hold no bare word
+    /// (`{}` in every row) has only zero-length documents, and keeps no
+    /// per-document table; its path terms still have documents. The
+    /// term-index walk gives each of them a head at the zero-length norm,
+    /// for a term with postings and for an inline one alike.
+    #[tokio::test]
+    async fn term_heads_of_a_json_column_with_no_words() {
+        const N_DOCS: u32 = 40;
+        let mut b = FtsBuilder::new();
+        b.register_column_with_tokenizer(
+            "body".into(),
+            false,
+            Arc::new(crate::superfile::fts::json_path::JsonPathTokenizer::default()),
+            bm25::Bm25Params::STANDARD,
+        )
+        .expect("register");
+        // No document has a word: an empty key over an empty object in
+        // every row but the last, and nested empty arrays in that one.
+        for row in 0..N_DOCS {
+            b.add_doc(0, row, r#"{"":{}}"#).expect("add");
+        }
+        b.add_doc(0, N_DOCS, "[[]]").expect("add");
+        let blob = Bytes::from(b.finish().expect("finish"));
+        let json = r#"[{"name":"body","tokenizer":"json_path","k1":1.2,"b":0.75}]"#;
+        let r = FtsReader::open(blob, json).expect("open");
+        let dict_bytes = r.dict_bytes_async().await.expect("dict");
+        let facts = r
+            .term_index_facts_after(&dict_bytes, "body", None, 64, 4)
+            .await
+            .expect("facts");
+        assert!(
+            r.columns[0].length_stats().n_scored_docs == 0,
+            "no document has a word"
+        );
+        let params = r.column_params("body").expect("params");
+        let avgdl = r.column_baked_avgdl("body").expect("avgdl");
+        let zero = params.dl_norm_k1(bm25::dequantize_len(bm25::quantize_len(0)), avgdl);
+        let mut kinds = (false, false);
+        for (term, fact) in facts {
+            let term = String::from_utf8_lossy(&term).into_owned();
+            let fact = fact.unwrap_or_else(|| panic!("{term:?} has a fact"));
+            match fact.entry {
+                DictEntry::Inline { .. } => kinds.0 = true,
+                DictEntry::Pfor { .. } => kinds.1 = true,
+            }
+            assert!(!fact.head.docs.is_empty(), "{term:?} has a head");
+            for &(row, _, bucket) in &fact.head.docs {
+                assert_eq!(bucket, bm25::quantize_len(0), "{term:?} row {row}");
+            }
+            let best = fact
+                .head
+                .docs
+                .iter()
+                .map(|&(_, tf, _)| bm25::tf_factor(tf, zero))
+                .fold(0.0f32, f32::max);
+            assert_eq!(fact.bound, best, "{term:?}: the bound is the best key");
+        }
+        assert_eq!(kinds, (true, true), "an inline term and one with postings");
+    }
+
     /// The head the term-index walk reports for a term is the engine's own
     /// top-m for that term, with the first document left out as the tail:
     /// the same documents, scores and order the ranked search gives.
