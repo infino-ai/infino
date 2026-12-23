@@ -611,6 +611,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "overflow_typed",
         Dropped("typed files built from overflowed paths' values; not carried over"),
     ),
+    c(
+        "SuperfileReader",
+        "typed_subset_footers",
+        Dropped("scan footers narrowed to some typed JSON paths; not carried over"),
+    ),
     c("SuperfileReader", "resident_hole", NotACache),
     c("SuperfileReader", "loads", NotACache),
     c(

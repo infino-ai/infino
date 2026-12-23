@@ -8005,10 +8005,21 @@ impl ParquetFileReaderFactory for ScanReaderFactory {
                 held: None,
             }));
         }
+        // Taken out of the map first: narrowing the footer may splice one,
+        // and that must not hold the map's shard.
         let footer = self
             .footers
             .get(location)
             .map(|footer| (Arc::clone(&footer.meta), footer.paths.clone()));
+        let footer = footer.map(|(meta, paths)| {
+            let meta = match (&paths, &calls) {
+                (Some(reader), Some(calls)) => reader
+                    .with_typed_paths_only(&meta, &calls.paths)
+                    .unwrap_or(meta),
+                _ => meta,
+            };
+            (meta, paths)
+        });
         Ok(match footer {
             Some((meta, paths)) => Box::new(OverflowPathsReader::new(
                 self.read_ahead.reader(partitioned_file, meta),
@@ -8146,8 +8157,14 @@ impl DeferredFileReader {
                     .has_typed_paths()
                     .then(|| Arc::clone(&held._reader))
                     .zip(self.calls.take());
+                let footer = paths
+                    .as_ref()
+                    .and_then(|(reader, calls)| {
+                        reader.with_typed_paths_only(&held.footer, &calls.paths)
+                    })
+                    .unwrap_or_else(|| Arc::clone(&held.footer));
                 self.reader = Some(OverflowPathsReader::new(
-                    self.read_ahead.reader(file, Arc::clone(&held.footer)),
+                    self.read_ahead.reader(file, footer),
                     Arc::clone(self.read_ahead.store()),
                     paths,
                 ));

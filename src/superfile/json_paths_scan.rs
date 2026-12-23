@@ -102,6 +102,23 @@ impl TypedPaths {
         self.meta.memory_size()
     }
 
+    /// The indexes, ascending, of its columns that hold one of `paths`
+    /// (`(table id of the JSON column, path)`), for [`splice_columns`].
+    pub(crate) fn columns_of(&self, paths: &[(u32, String)]) -> Vec<usize> {
+        self.fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| {
+                route_of(field).is_some_and(|(id, path, _)| {
+                    paths
+                        .iter()
+                        .any(|(want, wanted)| *want == id && wanted == path)
+                })
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     /// What JSON function `function` (an index into `json_get_int`,
     /// `json_get_float`, `json_get_bool`, `json_get_str`) reads at `path` of
     /// the JSON column with table id `field_id` over every row of the file,
@@ -238,8 +255,26 @@ pub(crate) fn route_of(field: &Field) -> Option<(u32, &str, [Answer; 4])> {
 /// hold the body's rows, group by group; any other shape is refused, and the
 /// scan then reads the body's footer alone.
 pub(crate) fn splice(body: &ParquetMetaData, typed: &TypedPaths) -> ParquetResult<ParquetMetaData> {
+    let all: Vec<usize> = (0..typed.fields.len()).collect();
+    splice_columns(body, typed, &all)
+}
+
+/// [`splice`] with only the typed columns at `picked` (ascending indexes
+/// into the typed file's columns, [`TypedPaths::columns_of`]). A scan that
+/// reads a few paths gets a footer the size of the body's and those paths,
+/// so the Parquet reader's per-file schema conversion, which walks every
+/// column of the footer it is handed, stays small however many paths the
+/// file types.
+pub(crate) fn splice_columns(
+    body: &ParquetMetaData,
+    typed: &TypedPaths,
+    picked: &[usize],
+) -> ParquetResult<ParquetMetaData> {
     let refuse = |why: &str| Err(ParquetError::General(format!("typed paths: {why}")));
     let extra = &typed.meta;
+    if picked.iter().any(|&i| i >= typed.fields.len()) {
+        return refuse("a column past the typed file's");
+    }
     if body.num_row_groups() != extra.num_row_groups() {
         return refuse("row groups differ from the body's");
     }
@@ -257,7 +292,8 @@ pub(crate) fn splice(body: &ParquetMetaData, typed: &TypedPaths) -> ParquetResul
 
     let body_file = body.file_metadata();
     let mut leaves: Vec<Arc<Type>> = body_file.schema().get_fields().to_vec();
-    leaves.extend(extra.file_metadata().schema().get_fields().iter().cloned());
+    let typed_leaves = extra.file_metadata().schema().get_fields();
+    leaves.extend(picked.iter().map(|&i| Arc::clone(&typed_leaves[i])));
     let root = Type::group_type_builder(body_file.schema().name())
         .with_fields(leaves)
         .build()?;
@@ -266,7 +302,7 @@ pub(crate) fn splice(body: &ParquetMetaData, typed: &TypedPaths) -> ParquetResul
     let mut row_groups = Vec::with_capacity(body.num_row_groups());
     for (b, t) in body.row_groups().iter().zip(extra.row_groups()) {
         let mut columns = b.columns().to_vec();
-        for c in t.columns() {
+        for c in picked.iter().map(|&i| t.column(i)) {
             columns.push(
                 c.clone()
                     .into_builder()
@@ -303,7 +339,7 @@ pub(crate) fn splice(body: &ParquetMetaData, typed: &TypedPaths) -> ParquetResul
                 .zip(t)
                 .map(|(b, t)| {
                     let mut group = b.clone();
-                    group.extend(t.iter().map(|o| {
+                    group.extend(picked.iter().map(|&i| &t[i]).map(|o| {
                         OffsetIndexMetaData {
                             page_locations: o
                                 .page_locations()
@@ -330,7 +366,12 @@ pub(crate) fn splice(body: &ParquetMetaData, typed: &TypedPaths) -> ParquetResul
         (Some(b), Some(t)) => Some(
             b.iter()
                 .zip(t)
-                .map(|(b, t)| b.iter().chain(t).cloned().collect())
+                .map(|(b, t)| {
+                    b.iter()
+                        .chain(picked.iter().map(|&i| &t[i]))
+                        .cloned()
+                        .collect()
+                })
                 .collect(),
         ),
         (None, _) => None,
@@ -342,7 +383,7 @@ pub(crate) fn splice(body: &ParquetMetaData, typed: &TypedPaths) -> ParquetResul
     let body_arrow =
         parquet_to_arrow_schema(body_file.schema_descr(), body_file.key_value_metadata())?;
     let mut fields: Vec<FieldRef> = body_arrow.fields().iter().cloned().collect();
-    fields.extend(typed.fields.iter().cloned());
+    fields.extend(picked.iter().map(|&i| Arc::clone(&typed.fields[i])));
     let arrow = Schema::new_with_metadata(fields, body_arrow.metadata().clone());
     let mut kv: Vec<KeyValue> = body_file
         .key_value_metadata()
@@ -361,7 +402,12 @@ pub(crate) fn splice(body: &ParquetMetaData, typed: &TypedPaths) -> ParquetResul
         body_file.column_orders(),
         extra.file_metadata().column_orders(),
     ) {
-        (Some(b), Some(t)) => Some(b.iter().chain(t).copied().collect()),
+        (Some(b), Some(t)) => Some(
+            b.iter()
+                .chain(picked.iter().map(|&i| &t[i]))
+                .copied()
+                .collect(),
+        ),
         _ => None,
     };
     let file = FileMetaData::new(
@@ -378,3 +424,7 @@ pub(crate) fn splice(body: &ParquetMetaData, typed: &TypedPaths) -> ParquetResul
         .set_column_index(column_index)
         .build())
 }
+
+#[cfg(test)]
+#[path = "json_paths_scan_tests.rs"]
+mod tests;

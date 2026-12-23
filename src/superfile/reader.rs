@@ -381,6 +381,11 @@ pub struct SuperfileReader {
     /// The last scan footer [`Self::with_typed_paths`] spliced, and the one
     /// it was spliced from: every query over the superfile shares one.
     typed_scan_footer: Mutex<Option<(Arc<ParquetMetaData>, Arc<ParquetMetaData>)>>,
+    /// Scan footers [`Self::with_typed_paths_only`] spliced with only some
+    /// paths' typed columns: by those paths, the footer they were spliced
+    /// from, and the footer; newest last. Query data, like the typed files
+    /// built for overflowed paths: counted with it and not carried over.
+    typed_subset_footers: Mutex<Vec<TypedSubset>>,
     /// The region's directory, read once per reader; `None` inside when the
     /// region cannot be read, or is of another revision.
     paths_directory: OnceCell<Option<Arc<PathsDirectory>>>,
@@ -1112,6 +1117,7 @@ impl SuperfileReader {
             paths_region,
             typed_paths: OnceCell::new(),
             typed_scan_footer: Mutex::new(None),
+            typed_subset_footers: Mutex::new(Vec::new()),
             paths_directory: OnceCell::new(),
             overflow_footer: OnceCell::new(),
             overflow_typed: Mutex::new(Vec::new()),
@@ -1311,6 +1317,7 @@ impl SuperfileReader {
             paths_region,
             typed_paths: OnceCell::new(),
             typed_scan_footer: Mutex::new(None),
+            typed_subset_footers: Mutex::new(Vec::new()),
             paths_directory: OnceCell::new(),
             overflow_footer: OnceCell::new(),
             overflow_typed: Mutex::new(Vec::new()),
@@ -1510,6 +1517,7 @@ impl SuperfileReader {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone(),
             ),
+            typed_subset_footers: Mutex::new(Vec::new()),
             paths_directory: self.paths_directory.clone(),
             overflow_footer: self.overflow_footer.clone(),
             overflow_typed: Mutex::new(Vec::new()),
@@ -1543,9 +1551,19 @@ impl SuperfileReader {
             .iter()
             .map(|(_, built)| built.as_ref().map_or(0, |built| built.memory_size()).max(1))
             .sum::<usize>();
+        // The scan footers narrowed to some paths, each a copy of the body's
+        // footer and those paths' columns.
+        let typed_subsets = self
+            .typed_subset_footers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|subset| subset.footer.memory_size().max(1))
+            .sum::<usize>();
         scored
             + id_blocks
             + overflow_typed
+            + typed_subsets
             + self.fts.as_ref().map_or(0, FtsReader::query_data_bytes)
             + self.vec.as_ref().map_or(0, VectorReader::query_data_bytes)
     }
@@ -1784,6 +1802,76 @@ impl SuperfileReader {
                 footer
             }
         }
+    }
+
+    /// `spliced`, a scan footer [`Self::with_typed_paths`] returned, with
+    /// only the typed columns that hold one of `paths` (`(table id of the
+    /// JSON column, path)`, sorted): the footer a scan that calls JSON
+    /// functions on those paths alone reads the file by. The Parquet reader
+    /// turns the footer it is handed into an Arrow schema each time it opens
+    /// the file, walking every column, so a footer carrying every typed
+    /// column would cost each query that work over the cap's worth of
+    /// columns, for every superfile.
+    ///
+    /// `None` when `spliced` is not the scan footer this reader spliced
+    /// last, or the narrower splice is refused (logged): the scan then reads
+    /// by `spliced`. Spliced once per set of paths, and kept for the most
+    /// recent few.
+    pub(crate) fn with_typed_paths_only(
+        &self,
+        spliced: &Arc<ParquetMetaData>,
+        paths: &[(u32, String)],
+    ) -> Option<Arc<ParquetMetaData>> {
+        let typed = self.typed_paths.get()?.as_ref()?;
+        let body = {
+            let slot = self
+                .typed_scan_footer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (from, last) = slot.as_ref()?;
+            if !Arc::ptr_eq(last, spliced) {
+                return None;
+            }
+            Arc::clone(from)
+        };
+        {
+            let kept = self
+                .typed_subset_footers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(subset) = kept
+                .iter()
+                .find(|subset| Arc::ptr_eq(&subset.from, &body) && *subset.paths == *paths)
+            {
+                return Some(Arc::clone(&subset.footer));
+            }
+        }
+        let columns = typed.columns_of(paths);
+        let footer = match json_paths_scan::splice_columns(&body, typed, &columns) {
+            Ok(footer) => Arc::new(footer),
+            Err(error) => {
+                warn!(%error, "reading a superfile by its footer with every typed JSON path");
+                return None;
+            }
+        };
+        let mut kept = self
+            .typed_subset_footers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|subset| Arc::ptr_eq(&subset.from, &body));
+        if !kept.iter().any(|subset| *subset.paths == *paths) {
+            if kept.len() == TYPED_SUBSETS_KEPT {
+                kept.remove(0);
+            }
+            kept.push(TypedSubset {
+                paths: paths.into(),
+                from: body,
+                footer: Arc::clone(&footer),
+            });
+            drop(kept);
+            self.loads.loaded();
+        }
+        Some(footer)
     }
 
     /// Whether the superfile carries a typed JSON paths region.
@@ -5133,6 +5221,22 @@ impl PathSummary {
 
 /// An error reading a superfile's typed JSON paths region.
 type PathsError = Box<dyn StdError + Send + Sync>;
+
+/// A scan footer spliced with only some paths' typed columns
+/// ([`SuperfileReader::with_typed_paths_only`]).
+#[derive(Debug)]
+struct TypedSubset {
+    /// The paths, `(table id of the JSON column, path)`, sorted.
+    paths: Arc<[(u32, String)]>,
+    /// The footer it was spliced from.
+    from: Arc<ParquetMetaData>,
+    footer: Arc<ParquetMetaData>,
+}
+
+/// Scan footers spliced with only some paths' typed columns that a reader
+/// keeps ([`SuperfileReader::with_typed_paths_only`]): each statement shape
+/// reads its own few paths, and a repeated statement the same ones.
+const TYPED_SUBSETS_KEPT: usize = 4;
 
 /// Typed files built for overflowed JSON paths that a reader keeps
 /// ([`SuperfileReader::overflow_typed_paths`]): a statement's scan asks for
