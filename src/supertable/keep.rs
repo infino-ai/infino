@@ -110,6 +110,13 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "sql_session_template", NotACache),
     c(
         "SupertableInner",
+        "may_match_answers",
+        Metadata(
+            "yes or no per predicate over the latest snapshot, at most 256, worked out from its statistics and term index; no rows",
+        ),
+    ),
+    c(
+        "SupertableInner",
         "sql_logical_plan_cache",
         Dropped("its plans hold the provider the session cache does; emptied"),
     ),

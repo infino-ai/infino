@@ -22,13 +22,12 @@ mod options;
 #[cfg(feature = "remote")]
 mod remote;
 mod search_tvf;
+mod sql_page;
 mod table;
 mod uri;
 
-#[cfg(feature = "graph-index")]
-use std::sync::Weak;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Error as IoError, ErrorKind},
     iter::once,
@@ -36,7 +35,7 @@ use std::{
     panic,
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -77,8 +76,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 pub(crate) use index_spec::DEFAULT_ROT_SEED;
 pub use index_spec::{FtsField, IndexSpec, JsonPaths};
 use manifest::{
-    CatalogBody, TableEntry, VectorEntry, commit_catalog, read_catalog, schema_from_ipc,
-    schema_to_ipc,
+    CatalogBody, KeptCatalog, TableEntry, VectorEntry, commit_catalog, read_catalog,
+    read_catalog_kept, schema_from_ipc, schema_to_ipc,
 };
 pub use options::{ColdFetchMode, ConnectOptions, KeepBetweenQueries};
 pub use table::Supertable;
@@ -269,6 +268,7 @@ pub fn connect_with(
             }
             CatalogStore::Storage {
                 root,
+                catalog: kept_catalog(&backend, &options),
                 handles: DashMap::new(),
                 building: DashMap::new(),
             }
@@ -426,6 +426,9 @@ enum CatalogStore {
     ///      a dropped name is never left behind in `handles`.
     Storage {
         root: Arc<dyn StorageProvider>,
+        /// The catalog body last read from `root`, shared with every other
+        /// connection to it in this process ([`kept_catalog`]).
+        catalog: Arc<KeptCatalog>,
         /// Warm cache of live handles. Sharded so concurrent queries on one
         /// `Connection` don't serialize on a lock.
         handles: DashMap<String, SupertableHandle>,
@@ -618,12 +621,15 @@ impl Connection {
             }
             CatalogStore::Storage {
                 root,
+                catalog,
                 handles,
                 building,
             } => {
-                let (existing, _) =
-                    bridge_on_runtime(read_catalog(root.as_ref()), &shared_io_runtime())
-                        .map_err(|e| e.with_context("create_table", Some(name)))?;
+                let (existing, _) = bridge_on_runtime(
+                    read_catalog_kept(root.as_ref(), catalog),
+                    &shared_io_runtime(),
+                )
+                .map_err(|e| e.with_context("create_table", Some(name)))?;
                 if existing.tables.contains_key(name) {
                     return Err(InfinoError::AlreadyExists(name.to_string())
                         .with_context("create_table", Some(name)));
@@ -797,6 +803,7 @@ impl Connection {
 
             CatalogStore::Storage {
                 root,
+                catalog,
                 handles,
                 building,
             } => {
@@ -824,7 +831,7 @@ impl Connection {
                     mut options,
                     storage: table_storage,
                     location,
-                } = self.resolve_table(root, name, "open_table")?;
+                } = self.resolve_table(root, catalog, name, "open_table")?;
 
                 // Cache directory is keyed on the stable name, matching
                 // `create_table` (the on-storage subtree is `entry.location`).
@@ -882,10 +889,12 @@ impl Connection {
     fn resolve_table(
         &self,
         root: &Arc<dyn StorageProvider>,
+        catalog: &KeptCatalog,
         name: &str,
         context: &'static str,
     ) -> Result<ResolvedTable, InfinoError> {
-        let body = read_catalog_body(root).map_err(|e| e.with_context(context, Some(name)))?;
+        let body =
+            read_catalog_body(root, catalog).map_err(|e| e.with_context(context, Some(name)))?;
         let entry = body.tables.get(name).ok_or_else(|| {
             InfinoError::NotFound(name.to_string()).with_context(context, Some(name))
         })?;
@@ -1092,7 +1101,12 @@ impl Connection {
                     handle.options().id_column.clone(),
                 ))
             }
-            CatalogStore::Storage { root, handles, .. } => {
+            CatalogStore::Storage {
+                root,
+                catalog,
+                handles,
+                ..
+            } => {
                 // A handle already open answers with the document it holds,
                 // after the freshness check a read makes: unlike a read, a
                 // describe touches no storage, so without it a table dropped
@@ -1115,7 +1129,7 @@ impl Connection {
                 // the tables' width.
                 let resolved = match listed {
                     Some(body) => self.resolve_listed(root, body, name, context)?,
-                    None => self.resolve_table(root, name, context)?,
+                    None => self.resolve_table(root, catalog, name, context)?,
                 };
                 let document = bridge_on_runtime(
                     ManifestSnapshot::read_schema_document(resolved.storage.as_ref()),
@@ -1296,6 +1310,7 @@ impl Connection {
                 root,
                 handles,
                 building,
+                ..
             } => {
                 // Gate the evict + commit: else a racing `open_table` that read
                 // the pre-commit catalog re-inserts the handle after we evict,
@@ -1434,9 +1449,11 @@ impl Connection {
                 names.sort();
                 Ok(names)
             }
-            CatalogStore::Storage { root, .. } => {
-                Ok(read_catalog_body(root)?.tables.into_keys().collect())
-            }
+            CatalogStore::Storage { root, catalog, .. } => Ok(read_catalog_body(root, catalog)?
+                .tables
+                .keys()
+                .cloned()
+                .collect()),
             #[cfg(feature = "remote")]
             CatalogStore::Remote(c) => c.list_tables(),
         }
@@ -1584,8 +1601,10 @@ impl Connection {
         // kept plan names the catalog tables to register, and what the parse
         // found about them (see `StatementPlans`).
         let kept = self.inner.statement_plans.get(sql);
-        let (statement, tables) = match &kept {
-            Some((tables, _)) => (None, tables.clone()),
+        // A page the walk answers keeps no plan, so a kept plan is a statement
+        // that is no page, or a page the walk declined: it is not walked again.
+        let (statement, tables, page) = match &kept {
+            Some((tables, _)) => (None, tables.clone(), None),
             None => {
                 let statement = read_only_statement(&state, sql)
                     .map_err(|e| e.with_context("query_sql", None))?;
@@ -1614,7 +1633,8 @@ impl Connection {
                     .filter(|r| !calls.contains(*r))
                     .map(|r| r.table().to_string())
                     .collect();
-                let describes_catalog = references_information_schema(&refs);
+                let describes_catalog =
+                    references_information_schema(&refs) || shows_catalog(&statement);
                 let declared_types = describes_table(&statement) || describes_catalog;
                 let tables = KeptTables {
                     names,
@@ -1629,7 +1649,8 @@ impl Connection {
                         named_columns(&statement, normalize).map(Arc::new)
                     },
                 };
-                (Some(statement), tables)
+                let page = sql_page::unordered_page(&statement, normalize);
+                (Some(statement), tables, page)
             }
         };
 
@@ -1696,9 +1717,10 @@ impl Connection {
             // A storage catalog is read once here, and every describe resolves
             // its table from that read rather than reading the catalog again.
             let listed = match &self.inner.store {
-                CatalogStore::Storage { root, .. } => Some(Arc::new(
-                    read_catalog_body(root).map_err(|e| e.with_context("query_sql", None))?,
-                )),
+                CatalogStore::Storage { root, catalog, .. } => Some(
+                    read_catalog_body(root, catalog)
+                        .map_err(|e| e.with_context("query_sql", None))?,
+                ),
                 _ => None,
             };
             let catalog: Vec<String> = match &listed {
@@ -1732,6 +1754,38 @@ impl Connection {
             }
             self.describe_and_register_all(&ctx, &names, listed, cancel)
                 .map_err(|e| e.with_context("query_sql", None))?;
+        }
+
+        // A plain page of one table's rows, `SELECT columns FROM t [WHERE p]
+        // LIMIT k`, is read by walking the table's files when that answers,
+        // without planning the statement (see `sql_page`). The table is
+        // already opened and registered as the statement opens it, so its
+        // freshness check and its count among the tables read are the
+        // statement's. A page the walk declines is planned below.
+        if let Some(page) = &page
+            && let [table] = handles.as_slice()
+            && registered == [page.table.as_str()]
+        {
+            let close_out = CloseOut::begin(
+                || op_stats.clone(),
+                || Some(Arc::clone(&self.inner.usage_meter)),
+            );
+            if let Some(batches) =
+                sql_page::read_page(&state, table, page, tables.columns.as_deref(), cancel)
+            {
+                // A cancel that fired during the walk answers as it would
+                // have during the statement.
+                let result = cancel
+                    .check()
+                    .map(|()| batches)
+                    .map_err(|e| e.with_context("query_sql", None));
+                match &result {
+                    Ok(batches) => close_out.finish_batches(batches),
+                    Err(_) => close_out.finish_failed(),
+                }
+                self.forget_query_data();
+                return result;
+            }
         }
 
         // Search TVFs resolve their leading table-name argument through
@@ -2231,7 +2285,7 @@ impl Connection {
 /// (`ALTER TABLE`, an `INSERT` inside a CTE): planning fails on those before the plan check
 /// runs, and they would otherwise read as SQL a later version might support.
 fn read_only_statement(state: &SessionState, sql: &str) -> Result<DFStatement, InfinoError> {
-    let recursion_limit = state.config().options().sql_parser.recursion_limit;
+    let recursion_limit = state.config().options().sql_parser.recursion_limit.get();
 
     let mut statements = DFParserBuilder::new(sql)
         .with_dialect(&GenericDialect {})
@@ -2275,7 +2329,6 @@ fn exact_wide_integers(statement: &mut DFStatement) {
                             MAX_EXACT_INTEGER_DIGITS as u64,
                             0,
                         )),
-                        array: false,
                         format: None,
                     };
                 }
@@ -2733,12 +2786,33 @@ fn table_function_calls(statement: &DFStatement, normalize: bool) -> HashSet<Tab
     called.difference(&bare).cloned().collect()
 }
 
-/// Whether any resolved relation lives in `information_schema`. A `SHOW`
-/// statement resolves to these views, and a direct
-/// `SELECT ... FROM information_schema.columns` names one, so either way the
-/// query is introspecting the catalog and wants every table registered.
+/// Whether any resolved relation lives in `information_schema`: a direct
+/// `SELECT ... FROM information_schema.columns` names one, so the query is
+/// introspecting the catalog and wants every table registered.
 fn references_information_schema(refs: &[TableReference]) -> bool {
     refs.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA))
+}
+
+/// Whether `statement` is a `SHOW` form (or an `EXPLAIN` of one), which
+/// introspects the catalog as `information_schema` does: it wants every
+/// table registered. Its table references don't say so, since the planner
+/// answers it from the catalog without naming the views.
+fn shows_catalog(statement: &DFStatement) -> bool {
+    match statement {
+        DFStatement::Statement(statement) => matches!(
+            statement.as_ref(),
+            SqlStatement::ShowFunctions { .. }
+                | SqlStatement::ShowVariable { .. }
+                | SqlStatement::ShowStatus { .. }
+                | SqlStatement::ShowVariables { .. }
+                | SqlStatement::ShowCreate { .. }
+                | SqlStatement::ShowColumns { .. }
+                | SqlStatement::ShowTables { .. }
+                | SqlStatement::ShowCollation { .. }
+        ),
+        DFStatement::Explain(explain) => shows_catalog(&explain.statement),
+        _ => false,
+    }
 }
 
 /// Whether running `statement` reads table data: a query does, and so does
@@ -2753,7 +2827,9 @@ fn reads_table_data(statement: &DFStatement) -> bool {
             } => *analyze && matches!(statement.as_ref(), SqlStatement::Query(_)),
             _ => false,
         },
-        DFStatement::Explain(explain) => explain.analyze && reads_table_data(&explain.statement),
+        DFStatement::Explain(explain) => {
+            explain.options.analyze && reads_table_data(&explain.statement)
+        }
         _ => false,
     }
 }
@@ -2862,6 +2938,29 @@ fn build_options(
 
 /// Construct the storage provider for `backend` (None for `memory://`).
 /// Every durable provider records into the connection's `usage_meter`.
+/// The [`KeptCatalog`] of the catalog root that `backend` and `options` name,
+/// shared with every live connection to that root in this process. A
+/// connection opened afresh to a root another connection here already reads
+/// then reads the catalog with a conditional request instead of transferring
+/// and parsing the whole object. Held weakly here, so it lives as long as a
+/// connection to its root does.
+fn kept_catalog(backend: &Backend, options: &ConnectOptions) -> Arc<KeptCatalog> {
+    static KEPT: LazyLock<Mutex<HashMap<String, Weak<KeptCatalog>>>> =
+        LazyLock::new(Mutex::default);
+    // The storage options choose the account and endpoint behind a bucket or
+    // container name, so two roots with one name never share.
+    let settings: BTreeMap<_, _> = options.storage_options.iter().collect();
+    let root = format!("{backend:?} {settings:?}");
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(catalog) = kept.get(&root).and_then(Weak::upgrade) {
+        return catalog;
+    }
+    kept.retain(|_, catalog| catalog.strong_count() > 0);
+    let catalog = Arc::new(KeptCatalog::default());
+    kept.insert(root, Arc::downgrade(&catalog));
+    catalog
+}
+
 fn backend_to_provider(
     backend: &Backend,
     options: &ConnectOptions,
@@ -3267,9 +3366,18 @@ fn validate_schema(schema: &SchemaRef) -> Result<(), InfinoError> {
 }
 
 /// The catalog a storage-backed connection keeps under `root`, as one read
-/// of it finds it.
-fn read_catalog_body(root: &Arc<dyn StorageProvider>) -> Result<CatalogBody, InfinoError> {
-    bridge_on_runtime(read_catalog(root.as_ref()), &shared_io_runtime()).map(|(body, _etag)| body)
+/// of it finds it: a conditional read against the body `catalog` keeps for
+/// every connection to the root, so an unchanged catalog is neither
+/// transferred nor parsed again.
+fn read_catalog_body(
+    root: &Arc<dyn StorageProvider>,
+    catalog: &KeptCatalog,
+) -> Result<Arc<CatalogBody>, InfinoError> {
+    bridge_on_runtime(
+        read_catalog_kept(root.as_ref(), catalog),
+        &shared_io_runtime(),
+    )
+    .map(|(body, _etag)| body)
 }
 
 /// A unique-per-creation physical subtree for a table. The catalog name
@@ -16239,9 +16347,12 @@ mod tests {
             | LogicalPlan::Analyze(_)
             | LogicalPlan::Extension(_)
             | LogicalPlan::Distinct(_)
-            | LogicalPlan::DescribeTable(_)
             | LogicalPlan::Unnest(_)
-            | LogicalPlan::RecursiveQuery(_) => false,
+            | LogicalPlan::RecursiveQuery(_)
+            | LogicalPlan::AsOfJoin(_)
+            | LogicalPlan::MaterializedCte(_)
+            // `SHOW` and `DESCRIBE` read the catalog and session settings.
+            | LogicalPlan::Show(_) => false,
         }
     }
 
@@ -17001,6 +17112,29 @@ mod tests {
         cancel_and_expect_cancelled(&cancel, &running);
         assert_no_foreground_read_follows(&conn);
         assert_cache_ledger_settles(&conn, &stores);
+    }
+
+    /// A page read without planning its statement returns at once when it is
+    /// cancelled during a read, and the same page then answers.
+    #[test]
+    fn a_page_cancelled_while_it_reads_returns() {
+        const PAGE: &str = "SELECT title FROM docs WHERE title LIKE '%fox%' LIMIT 5";
+        let dir = many_file_table();
+        let cache = tempfile::tempdir().expect("cache dir");
+        let (conn, stores) = slow_cold_conn(dir.path(), cache.path());
+        stores.hold_reads_of(SIDECAR);
+        let cancel = QueryCancel::new();
+
+        let running = query_in_background(&conn, PAGE, &cancel);
+        wait_until("the page reads a sidecar", || stores.reads_of(SIDECAR) > 0);
+        cancel_and_expect_cancelled(&cancel, &running);
+        assert_no_foreground_read_follows(&conn);
+
+        stores.release_reads();
+        let walked = sql_page::pages_walked();
+        let rows = conn.query_sql(PAGE).expect("page after the cancel");
+        assert_eq!(rows[0].num_rows(), 5);
+        assert_eq!(sql_page::pages_walked(), walked + 1, "not planned");
     }
 
     /// Cancelling the query that started reading the files does not disturb

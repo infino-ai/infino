@@ -158,25 +158,29 @@ fn a_narrowed_splice_holds_the_body_and_only_the_paths_asked_for() {
         assert_eq!(chunk.statistics(), from.statistics());
     }
     // The page indexes narrow with the columns, the typed pages moved too.
-    let offsets = narrowed.offset_index().expect("offset index");
-    let typed_offsets = typed.meta.offset_index().expect("typed offset index");
-    for (g, group) in offsets.iter().enumerate() {
-        assert_eq!(group.len(), 3);
-        let moved: Vec<i64> = group[2].page_locations().iter().map(|p| p.offset).collect();
-        let from: Vec<i64> = typed_offsets[g][2]
+    let offsets = narrowed.page_index().expect("page index");
+    let typed_offsets = typed.meta.page_index().expect("typed page index");
+    for g in 0..narrowed.num_row_groups() {
+        assert!(offsets.offset_index(g, 2).is_some());
+        assert!(offsets.offset_index(g, 3).is_none());
+        let moved: Vec<i64> = offsets
+            .offset_index(g, 2)
+            .expect("offset index")
+            .page_locations()
+            .iter()
+            .map(|p| p.offset)
+            .collect();
+        let from: Vec<i64> = typed_offsets
+            .offset_index(g, 2)
+            .expect("typed offset index")
             .page_locations()
             .iter()
             .map(|p| p.offset + BASE as i64)
             .collect();
         assert_eq!(moved, from);
+        assert!(offsets.column_index(g, 2).is_some());
+        assert!(offsets.column_index(g, 3).is_none());
     }
-    assert!(
-        narrowed
-            .column_index()
-            .expect("column index")
-            .iter()
-            .all(|group| group.len() == 3)
-    );
     assert_eq!(
         narrowed.file_metadata().column_orders().map(Vec::len),
         Some(3)

@@ -704,6 +704,8 @@ fn a_value_at_a_rare_path_reads_only_the_rows_holding_it() {
         }
     }
     // The filter reads the value the aggregate does: the call runs once a row.
+    // The planner may compute it in the scan's projection; the scan's
+    // `predicate=` only prunes, so it is not counted.
     let plan = answer(
         &db,
         "EXPLAIN SELECT avg(json_get_int(doc, 'r')) AS a FROM {t}",
@@ -711,8 +713,14 @@ fn a_value_at_a_rare_path_reads_only_the_rows_holding_it() {
     );
     let computed = plan
         .lines()
-        .filter(|line| !line.contains("DataSourceExec") && line.contains("Exec"))
-        .map(|line| line.matches("json_get_int(").count())
+        .filter(|line| line.contains("Exec"))
+        .map(|line| {
+            let line = match line.find("DataSourceExec") {
+                Some(_) => scan_projection(line),
+                None => line,
+            };
+            line.matches("json_get_int(").count()
+        })
         .sum::<usize>();
     assert_eq!(computed, 1, "{plan}");
     // An aggregate a NULL value counts in, or one per group, reads every row.
@@ -896,6 +904,17 @@ fn min_max_and_count_on_a_typed_path_read_no_rows() {
             "{query}: {plan}"
         );
     }
+}
+
+/// The `projection=[...]` of a scan's line in an `EXPLAIN`, or nothing when
+/// the scan projects plain columns only.
+fn scan_projection(line: &str) -> &str {
+    line.find("projection=[")
+        .map(|start| {
+            let rest = &line[start..];
+            &rest[..rest.find(']').map_or(rest.len(), |end| end + 1)]
+        })
+        .unwrap_or("")
 }
 
 // A field of a JSON column searched by name (`doc.answer.comment`) answers
@@ -1492,4 +1511,68 @@ fn a_superfile_lists_what_its_path_dictionary_records_of_each_path() {
         .expect("the title every document holds");
     assert_eq!((title.rows, title.strings), (documents, documents));
     assert!(summed.contains_key(".answer.comment"));
+}
+
+/// A key that spells a position reads an array's element where the path
+/// reaches an array, and an object's member where it reaches an object. A
+/// typed path holds object members only, so a call naming such a key reads
+/// the documents, and answers as a plain table does.
+#[test]
+fn a_key_that_spells_a_position_reads_arrays_and_objects_alike() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    let plain = db
+        .create_table("plain", schema(), IndexSpec::new().fts(json_path_index()))
+        .expect("create plain");
+    let typed = db
+        .create_table(
+            "typed",
+            schema(),
+            IndexSpec::new()
+                .fts(json_path_index())
+                .json_paths(JsonPaths::new("doc").cap(CAP)),
+        )
+        .expect("create typed");
+    let seqs: Vec<i64> = (0..100).collect();
+    let docs: Vec<Option<String>> = seqs
+        .iter()
+        .map(|&seq| {
+            Some(if seq % 10 == 0 {
+                r#"{"m":[7,8]}"#.to_owned()
+            } else {
+                r#"{"m":{"1":5}}"#.to_owned()
+            })
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(seqs)),
+            Arc::new(LargeStringArray::from(docs)),
+        ],
+    )
+    .expect("batch");
+    plain.append(&batch, None).expect("append plain");
+    typed.append(&batch, None).expect("append typed");
+    for query in [
+        "SELECT count(*) AS c FROM {t} WHERE json_get_int(doc, 'm', '1') = 8",
+        "SELECT count(*) AS c FROM {t} WHERE json_get_int(doc, 'm', '1') = 5",
+        "SELECT sum(json_get_int(doc, 'm', '1')) AS s FROM {t}",
+        "SELECT count(*) AS c FROM {t} WHERE json_get_int(doc, 'm', '-1') = 8",
+    ] {
+        assert_eq!(
+            answer(&db, query, "typed"),
+            answer(&db, query, "plain"),
+            "{query}"
+        );
+    }
+    assert_eq!(
+        answer(
+            &db,
+            "SELECT count(*) AS c FROM {t} WHERE json_get_int(doc, 'm', '1') = 8",
+            "plain"
+        ),
+        answer(&db, "SELECT 10 AS c", "plain"),
+        "the arrays' second elements"
+    );
 }

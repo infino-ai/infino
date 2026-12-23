@@ -127,7 +127,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-mod datafusion_pool;
+pub(crate) mod datafusion_pool;
 mod kept;
 mod resident;
 mod statement;

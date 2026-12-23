@@ -48,15 +48,15 @@ use std::{
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::{
-    common::{Statistics, config::ConfigOptions},
+    common::{Statistics, config::ConfigOptions, tree_node::TreeNodeRecursion},
     datasource::{physical_plan::FileScanConfig, source::DataSourceExec},
     error::{DataFusionError, Result as DfResult},
     execution::TaskContext,
     physical_expr::{PhysicalExpr, PhysicalSortExpr},
     physical_expr_adapter::PhysicalExprAdapterFactory,
     physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
-        SendableRecordBatchStream, SortOrderPushdownResult,
+        ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, LimitBehavior, PlanProperties,
+        RecordBatchStream, SendableRecordBatchStream, SortOrderPushdownResult, StatisticsArgs,
         execution_plan::CardinalityEffect,
         filter_pushdown::{
             ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
@@ -254,7 +254,7 @@ impl MeteredExec {
     /// scan with filters ([`Self::without_limit_pushdown`]), and for one that
     /// runs its `WHERE` as a row filter only when it can read in file order
     /// ([`Self::passing_limits`]).
-    fn passes_limits(&self) -> bool {
+    pub(crate) fn passes_limits(&self) -> bool {
         match self.limits {
             Limits::Pass => true,
             Limits::Refuse => false,
@@ -295,6 +295,13 @@ impl ExecutionPlan for MeteredExec {
     fn name(&self) -> &'static str {
         "MeteredExec"
     }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         self.input.properties()
@@ -329,11 +336,21 @@ impl ExecutionPlan for MeteredExec {
         vec![true; self.children().len()]
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> DfResult<Arc<Statistics>> {
-        // The default is `Statistics::new_unknown`, which would hide the
-        // manifest statistics the provider attaches and stop the aggregate
-        // rule folding COUNT/MIN/MAX into a constant.
-        self.input.partition_statistics(partition)
+    // The default asks for no child statistics and answers
+    // `Statistics::new_unknown`, which would hide the manifest statistics
+    // the provider attaches and stop the aggregate rule folding
+    // COUNT/MIN/MAX into a constant.
+    /// Passes its input's statistics through: the rows are the input's.
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DfResult<Arc<Statistics>> {
+        Ok(Arc::clone(&input_stats[0]))
     }
 
     fn repartitioned(
@@ -352,11 +369,16 @@ impl ExecutionPlan for MeteredExec {
             .map(|input| self.rewrap(input)))
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        // `false` makes `LimitPushdown` keep its limit node above this
-        // meter instead of walking into the scan; see
-        // [`Self::passes_limits`].
-        self.passes_limits()
+    fn limit_behavior(&self) -> LimitBehavior {
+        // `Stops` makes `LimitPushdown` keep its limit node above this meter
+        // instead of walking into the scan; see [`Self::passes_limits`].
+        // The meter outputs exactly its input's rows, so a limit it passes
+        // moves into the scan.
+        if self.passes_limits() {
+            LimitBehavior::MoveToInput
+        } else {
+            LimitBehavior::Stops
+        }
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
@@ -426,7 +448,7 @@ impl ExecutionPlan for MeteredExec {
     }
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        // When the walk may pass, `supports_limit_pushdown` above routes
+        // When the walk may pass, `limit_behavior` above routes
         // `LimitPushdown` into the child directly and this is rarely
         // consulted; it still delegates so a shape or rule that does ask
         // gets the source's answer, not a meter defaulting to `None`. When
@@ -438,19 +460,6 @@ impl ExecutionPlan for MeteredExec {
             return None;
         }
         self.input.with_fetch(limit).map(|input| self.rewrap(input))
-    }
-
-    fn with_preserve_order(&self, preserve_order: bool) -> Option<Arc<dyn ExecutionPlan>> {
-        // Reachable, not theoretical: LimitPushdown embeds a fetch into
-        // whatever fetch-capable non-pushdown node carries it — a residual
-        // `FilterExec` directly above a metered scan is an ordinary shape
-        // on this engine — and then calls `with_preserve_order` on that
-        // node, which delegates into its input, i.e. into this meter. The
-        // answer must come from the source that decides whether it may
-        // skip row groups, not from a meter defaulting to `None`.
-        self.input
-            .with_preserve_order(preserve_order)
-            .map(|input| self.rewrap(input))
     }
 
     fn execute(

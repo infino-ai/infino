@@ -48,6 +48,7 @@ use crate::{
     },
     supertable::{
         manifest::ManifestSnapshot,
+        query::json_index::spells_position,
         schema::{
             LegacyNames, PhysicalKind, PhysicalSchema, TableSchema, cast::CAST_OPTIONS,
             map::FileSchemaMap,
@@ -129,7 +130,7 @@ impl TypedFields {
 }
 
 /// A JSON function call a typed path can answer: on a column, every step
-/// a literal key.
+/// a literal key that does not spell an array position.
 pub(crate) struct JsonKeyCall<'a> {
     pub(crate) expr: &'a ScalarFunctionExpr,
     /// The JSON column's name.
@@ -156,7 +157,11 @@ pub(crate) fn json_key_call(expr: &Arc<dyn PhysicalExpr>) -> Option<JsonKeyCall<
         .map(|key| match key.downcast_ref::<Literal>()?.value() {
             ScalarValue::Utf8(Some(k))
             | ScalarValue::LargeUtf8(Some(k))
-            | ScalarValue::Utf8View(Some(k)) => Some(k.as_str()),
+            | ScalarValue::Utf8View(Some(k))
+                if !spells_position(k) =>
+            {
+                Some(k.as_str())
+            }
             _ => None,
         })
         .collect::<Option<Vec<&str>>>()?;

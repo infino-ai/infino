@@ -2547,9 +2547,10 @@ impl SupertableReader {
         // superfiles — reading a level per term and layer can cost more
         // than the opens it saves, and only the measured walls say which.
         // The policy is asked only when neither the window nor the gate
-        // decides, and only then are the kept entries walked for `opens_free`.
+        // decides, and walks the kept entries for `opens_free` only while
+        // the class is still measuring both ways.
         let merge_now = tiers_serve
-            && (forced || !learned || self.tier_policy().merge(policy_class, opens_free(&kept)));
+            && (forced || !learned || self.tier_policy().merge(policy_class, || opens_free(&kept)));
         // A term index with level heads for every term the query scores
         // serves a merge from them. A query whose scope admits only some
         // rows keeps the ceilings' path, as it does without heads: the k-th

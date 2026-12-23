@@ -26,11 +26,14 @@ use parquet::{
     errors::{ParquetError, Result as ParquetResult},
     file::{
         metadata::{
-            FileMetaData, KeyValue, PageIndexPolicy, ParquetColumnIndex, ParquetMetaData,
-            ParquetMetaDataBuilder, ParquetMetaDataPushDecoder, ParquetOffsetIndex,
-            RowGroupMetaData,
+            FileMetaData, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataBuilder,
+            ParquetMetaDataPushDecoder, RowGroupMetaData,
+            page_index::{PageIndexBuilder, PageIndexProvider},
         },
-        page_index::offset_index::{OffsetIndexMetaData, PageLocation},
+        page_index::{
+            column_index::ColumnIndexMetaData,
+            offset_index::{OffsetIndexMetaData, PageLocation},
+        },
         statistics::Statistics,
     },
     schema::types::{SchemaDescriptor, Type},
@@ -132,30 +135,19 @@ impl TypedPaths {
         self
     }
 
-    /// The offset and column indexes of the columns `picked`, in that order,
-    /// per row group: out of the footer when it holds the page index decoded,
+    /// The page index of the columns `picked`, entry `k` of a row group the
+    /// `k`th picked: out of the footer when it holds the page index decoded,
     /// and otherwise decoded out of [`Self::page_index`] for these columns
-    /// alone. `None` for an index the file does not have.
-    fn page_index_of(
-        &self,
-        picked: &[usize],
-    ) -> ParquetResult<(Option<ParquetOffsetIndex>, Option<ParquetColumnIndex>)> {
+    /// alone. `None` when the file has no page index or no column is picked.
+    fn page_index_of<'a>(&self, picked: &'a [usize]) -> ParquetResult<Option<PickedPageIndex<'a>>> {
         if picked.is_empty() {
-            let groups = self.meta.num_row_groups();
-            return Ok((
-                Some(vec![Vec::new(); groups]),
-                Some(vec![Vec::new(); groups]),
-            ));
+            return Ok(None);
         }
         let Some((file_len, start, bytes)) = &self.page_index else {
-            return Ok((
-                self.meta
-                    .offset_index()
-                    .map(|index| columns_of(index, picked)),
-                self.meta
-                    .column_index()
-                    .map(|index| columns_of(index, picked)),
-            ));
+            return Ok(self.meta.page_index().map(|index| PickedPageIndex {
+                index: Arc::clone(index),
+                columns: Some(picked),
+            }));
         };
         // A footer of the picked columns alone, whose page index the Parquet
         // reader then reads out of the bytes: only those columns are decoded.
@@ -202,7 +194,10 @@ impl TypedPaths {
                 return Err(ParquetError::General("typed paths: no page index".into()));
             }
         };
-        Ok((read.offset_index().cloned(), read.column_index().cloned()))
+        Ok(read.page_index().map(|index| PickedPageIndex {
+            index: Arc::clone(index),
+            columns: None,
+        }))
     }
 
     /// Whether it holds `path` of the JSON column with table id
@@ -453,46 +448,7 @@ pub(crate) fn splice_columns(
 
     // Page indexes: kept where both files have them, the typed file's page
     // locations moved like its chunks.
-    let (typed_offsets, typed_bounds) = typed.page_index_of(picked)?;
-    let offset_index = match (body.offset_index(), typed_offsets.as_ref()) {
-        (Some(b), Some(t)) => Some(
-            b.iter()
-                .zip(t)
-                .map(|(b, t)| {
-                    let mut group = b.clone();
-                    group.extend(t.iter().map(|o| {
-                        OffsetIndexMetaData {
-                            page_locations: o
-                                .page_locations()
-                                .iter()
-                                .map(|p| PageLocation {
-                                    offset: p.offset + shift,
-                                    compressed_page_size: p.compressed_page_size,
-                                    first_row_index: p.first_row_index,
-                                })
-                                .collect(),
-                            unencoded_byte_array_data_bytes: o
-                                .unencoded_byte_array_data_bytes()
-                                .cloned(),
-                        }
-                    }));
-                    group
-                })
-                .collect(),
-        ),
-        (None, _) => None,
-        (Some(_), None) => return refuse("no offset index"),
-    };
-    let column_index = match (body.column_index(), typed_bounds) {
-        (Some(b), Some(t)) => Some(
-            b.iter()
-                .zip(t)
-                .map(|(b, t)| b.iter().cloned().chain(t).collect())
-                .collect(),
-        ),
-        (None, _) => None,
-        (Some(_), None) => return refuse("no column index"),
-    };
+    let page_index = spliced_page_index(body, typed.page_index_of(picked)?, picked.len(), shift)?;
 
     // The schema the scan reads the file by: the body's, then the typed
     // fields with their routes.
@@ -536,18 +492,92 @@ pub(crate) fn splice_columns(
     );
     Ok(ParquetMetaDataBuilder::new(file)
         .set_row_groups(row_groups)
-        .set_offset_index(offset_index)
-        .set_column_index(column_index)
+        .set_page_index(page_index)
         .build())
 }
 
-/// The entries of the columns `picked` of each row group of `index`, a page
-/// index's offsets or column bounds.
-fn columns_of<T: Clone>(index: &[Vec<T>], picked: &[usize]) -> Vec<Vec<T>> {
-    index
-        .iter()
-        .map(|group| picked.iter().map(|&i| group[i].clone()).collect())
-        .collect()
+/// The page index of the columns a splice picks out of the typed file: entry
+/// `k` of a row group is the `k`th column picked.
+struct PickedPageIndex<'a> {
+    index: Arc<dyn PageIndexProvider>,
+    /// The typed file's column of each entry, when `index` is the whole
+    /// file's; `None` when it holds the picked columns alone, in order.
+    columns: Option<&'a [usize]>,
+}
+
+impl PickedPageIndex<'_> {
+    fn column(&self, k: usize) -> usize {
+        self.columns.map_or(k, |columns| columns[k])
+    }
+
+    fn offset_index(&self, group: usize, k: usize) -> Option<&OffsetIndexMetaData> {
+        self.index.offset_index(group, self.column(k))
+    }
+
+    fn column_index(&self, group: usize, k: usize) -> Option<&ColumnIndexMetaData> {
+        self.index.column_index(group, self.column(k))
+    }
+}
+
+/// The page index of the body with the `picked` typed columns after its own,
+/// each typed page location moved by `shift`. Each kind of index is kept when
+/// the body has it, and refused when the body has it and the typed columns
+/// have not, so a column never has pages the scan can't place.
+fn spliced_page_index(
+    body: &ParquetMetaData,
+    typed: Option<PickedPageIndex<'_>>,
+    picked: usize,
+    shift: i64,
+) -> ParquetResult<Option<Arc<dyn PageIndexProvider>>> {
+    let refuse = |why: &str| Err(ParquetError::General(format!("typed paths: {why}")));
+    let Some(b) = body.page_index() else {
+        return Ok(None);
+    };
+    let offsets = b.has_offset_indexes();
+    let columns = b.has_column_indexes();
+    let t = typed.as_ref().filter(|_| picked > 0);
+    if picked > 0 {
+        if offsets && !t.is_some_and(|t| t.index.has_offset_indexes()) {
+            return refuse("no offset index");
+        }
+        if columns && !t.is_some_and(|t| t.index.has_column_indexes()) {
+            return refuse("no column index");
+        }
+    }
+    let body_leaves = body.file_metadata().schema_descr().num_columns();
+    let mut index = PageIndexBuilder::try_new(body.num_row_groups(), body_leaves + picked)?;
+    for group in 0..body.num_row_groups() {
+        for leaf in 0..body_leaves {
+            if let Some(o) = b.offset_index(group, leaf).filter(|_| offsets) {
+                index.try_put_offset_index(o.clone(), group, leaf)?;
+            }
+            if let Some(c) = b.column_index(group, leaf).filter(|_| columns) {
+                index.try_put_column_index(c.clone(), group, leaf)?;
+            }
+        }
+        let Some(t) = t else { continue };
+        for k in 0..picked {
+            if let Some(o) = t.offset_index(group, k).filter(|_| offsets) {
+                let moved = OffsetIndexMetaData {
+                    page_locations: o
+                        .page_locations()
+                        .iter()
+                        .map(|p| PageLocation {
+                            offset: p.offset + shift,
+                            compressed_page_size: p.compressed_page_size,
+                            first_row_index: p.first_row_index,
+                        })
+                        .collect(),
+                    unencoded_byte_array_data_bytes: o.unencoded_byte_array_data_bytes().cloned(),
+                };
+                index.try_put_offset_index(moved, group, body_leaves + k)?;
+            }
+            if let Some(c) = t.column_index(group, k).filter(|_| columns) {
+                index.try_put_column_index(c.clone(), group, body_leaves + k)?;
+            }
+        }
+    }
+    Ok(Some(Arc::new(index.try_build()?)))
 }
 
 #[cfg(test)]

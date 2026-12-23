@@ -1234,17 +1234,20 @@ async fn a_scan_footer_narrowed_to_some_paths_is_kept_and_counted() {
         let at = (0..leaves.num_columns())
             .find(|&i| leaves.column(i).name() == narrowed_name)
             .expect("the column of .b");
-        let offsets: Vec<_> = footer
-            .offset_index()
-            .expect("an offset index")
-            .iter()
-            .map(|group| group[at].page_locations().to_vec())
+        let index = footer.page_index().expect("a page index");
+        let groups = 0..footer.num_row_groups();
+        let offsets: Vec<_> = groups
+            .clone()
+            .map(|g| {
+                index
+                    .offset_index(g, at)
+                    .expect("an offset index")
+                    .page_locations()
+                    .to_vec()
+            })
             .collect();
-        let bounds: Vec<_> = footer
-            .column_index()
-            .expect("a column index")
-            .iter()
-            .map(|group| format!("{:?}", group[at]))
+        let bounds: Vec<_> = groups
+            .map(|g| format!("{:?}", index.column_index(g, at).expect("a column index")))
             .collect();
         (offsets, bounds)
     };
