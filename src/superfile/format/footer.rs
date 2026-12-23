@@ -37,6 +37,7 @@ use std::{
 use arrow::{
     array::{Array, ArrayRef, AsArray, OffsetSizeTrait, new_empty_array},
     record_batch::RecordBatch,
+    row::{RowConverter, SortField},
 };
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use bytes::Bytes;
@@ -376,6 +377,7 @@ impl ParquetBodyEncoder {
             row_group_size,
             column_page_size_limits,
             &[],
+            &[],
             true,
             &scratch_root(),
         )
@@ -383,12 +385,14 @@ impl ParquetBodyEncoder {
 
     /// [`Self::new`] with the dictionary turned off for `plain_columns` and
     /// the body's scratch file under `scratch`.
+    #[allow(clippy::too_many_arguments)]
     fn with_plain_columns(
         schema: &Arc<Schema>,
         compression: Compression,
         row_group_size: usize,
         column_page_size_limits: &[(&str, usize)],
         plain_columns: &[String],
+        bloom_columns: &[(String, u64)],
         together: bool,
         scratch: &Path,
     ) -> Result<Self, FooterError> {
@@ -397,6 +401,7 @@ impl ParquetBodyEncoder {
             row_group_size,
             column_page_size_limits,
             plain_columns,
+            bloom_columns,
         );
 
         let (body_file, writer, columns) = scratch_body(schema, props, scratch)?;
@@ -779,15 +784,22 @@ fn write_slices(batches: &[RecordBatch]) -> Vec<RecordBatch> {
         .collect()
 }
 
+/// False-positive rate of the bloom filters a body writes for its columns of
+/// too many values for a dictionary: one equality probe in a hundred reads
+/// a row group that holds no match.
+const BLOOM_FILTER_FPP: f64 = 0.01;
+
 /// Writer properties for a body: `compression` everywhere, cut every
 /// `row_group_size` rows, pages of at most [`DATA_PAGE_ROW_LIMIT`] rows
-/// within the given per-column page limits, and no dictionary for
-/// `plain_columns`.
+/// within the given per-column page limits, no dictionary for
+/// `plain_columns`, and a bloom filter for each of `bloom_columns`, sized for
+/// its distinct values in a row group at [`BLOOM_FILTER_FPP`].
 fn writer_properties(
     compression: Compression,
     row_group_size: usize,
     column_page_size_limits: &[(&str, usize)],
     plain_columns: &[String],
+    bloom_columns: &[(String, u64)],
 ) -> WriterProperties {
     let mut props_builder = WriterProperties::builder()
         .set_compression(compression)
@@ -801,7 +813,43 @@ fn writer_properties(
         props_builder =
             props_builder.set_column_dictionary_enabled(ColumnPath::from(col.clone()), false);
     }
+    for (col, distinct) in bloom_columns {
+        let path = ColumnPath::from(col.clone());
+        props_builder = props_builder
+            .set_column_bloom_filter_enabled(path.clone(), true)
+            .set_column_bloom_filter_fpp(path.clone(), BLOOM_FILTER_FPP)
+            .set_column_bloom_filter_ndv(path, (*distinct).max(1));
+    }
     props_builder.build()
+}
+
+/// For each of `plain_columns`, its distinct values in `sample`, a body's
+/// first row group: the bloom filters a row group writes for the columns
+/// whose values are too many for a dictionary, sized for about as many
+/// distinct values as the sample's. A column the sample doesn't hold, or
+/// whose values don't convert to rows, gets none.
+fn bloom_columns(
+    schema: &Schema,
+    sample: &[RecordBatch],
+    plain_columns: &[String],
+) -> Vec<(String, u64)> {
+    plain_columns
+        .iter()
+        .filter_map(|name| {
+            let at = schema.index_of(name).ok()?;
+            let field = schema.field(at);
+            let converter =
+                RowConverter::new(vec![SortField::new(field.data_type().clone())]).ok()?;
+            let mut distinct = HashSet::new();
+            for batch in sample {
+                let rows = converter
+                    .convert_columns(&[Arc::clone(batch.column(at))])
+                    .ok()?;
+                distinct.extend(rows.iter().map(|row| row.as_ref().to_vec()));
+            }
+            Some((name.clone(), distinct.len() as u64))
+        })
+        .collect()
 }
 
 /// `batch` cut into row slices that each hold at most `max_bytes` of
@@ -1026,6 +1074,7 @@ impl BodyPlan {
                 self.row_group_size,
                 &limits,
                 plain,
+                &[],
             ))
         };
         let (with, without) = (props(&[]), props(&self.dictionary_candidates));
@@ -1205,12 +1254,14 @@ impl PlannedBodyEncoder {
             wanted -= take;
         }
         let plain_columns = self.plan.choose(&self.schema, &sample)?;
+        let bloom = bloom_columns(&self.schema, &sample, &plain_columns);
         let mut encoder = ParquetBodyEncoder::with_plain_columns(
             &self.schema,
             self.plan.compression,
             self.plan.row_group_size,
             &self.plan.page_size_limits(),
             &plain_columns,
+            &bloom,
             self.plan.encode_groups_together,
             &self.plan.scratch,
         )?
@@ -1321,6 +1372,7 @@ impl PassBodyEncoder {
             plan.compression,
             plan.row_group_size,
             &plan.page_size_limits(),
+            &[],
             &[],
         );
         let (body_file, writer, _) = scratch_body(schema, props, &plan.scratch)?;
@@ -3459,6 +3511,7 @@ mod tests {
             TEST_GROUP_ROWS,
             &[],
             plain_columns,
+            &[],
         );
         let mut bytes = Vec::new();
         let mut writer =
@@ -3498,6 +3551,7 @@ mod tests {
                     TEST_GROUP_ROWS,
                     &[],
                     &plain,
+                    &[],
                     together,
                     &scratch_root(),
                 )
@@ -3704,7 +3758,7 @@ mod tests {
         let mut plan = plan(&schema);
         plan.dictionary_candidates = ["id", "sparse", "text"].map(String::from).to_vec();
         let whole = |plain: &[String]| -> ColumnSizes {
-            let props = writer_properties(plan.compression, plan.row_group_size, &[], plain);
+            let props = writer_properties(plan.compression, plan.row_group_size, &[], plain, &[]);
             let mut writer =
                 ArrowWriter::try_new(io::sink(), Arc::clone(&schema), Some(props)).expect("writer");
             writer.write(&batch).expect("write");
