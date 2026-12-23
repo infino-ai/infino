@@ -2112,32 +2112,26 @@ mod tests {
     }
 
     #[test]
-    fn a_rare_text_match_in_one_small_file_is_walked_under_a_bounded_filter() {
+    fn a_rare_text_match_in_one_small_file_is_walked() {
         // `lone` is in 1 row of the last file of 500: a page of 10 at one row in 500 needs 5,000
-        // rows, past the walk's limit, but that file holds only 500.
-        //  - With no bound on `seq` a walk that reads that file still cannot answer: declined.
-        //  - Under `seq >= 0` both directions read that file in one window and answer as the sort.
-        // This test pins that only under a bounded filter the decline is capped at the rows held.
+        // rows, past the walk's limit, but that file holds only 500, each with a `seq`.
+        //  - With and without a bound on `seq`, both directions read that file in one window and
+        //    answer as the sort.
+        // This test pins that the decline is capped at the rows held when none lacks a value.
         let dir = TempDir::new().expect("tempdir");
         let (reader, superfile) = watched_needle_table(&dir);
-        let [walked, sorted] = needle_pages(&reader, "text_match(msg, 'lone')", "ASC");
-        assert_eq!(walked, sorted);
-        assert_eq!(walk_probe::windows(superfile), (0, 0), "declined unbounded");
-        assert_eq!(
-            walk_probe::fallbacks(superfile),
-            vec![WalkFallback::CannotAnswer]
-        );
-        for direction in ["ASC", "DESC"] {
-            let filter = "seq >= 0 AND text_match(msg, 'lone')";
-            let [walked, sorted] = needle_pages(&reader, filter, direction);
-            assert_eq!(walked, sorted, "{direction}");
-            assert_eq!(walked.len(), 1, "{direction}");
+        for filter in [
+            "text_match(msg, 'lone')",
+            "seq >= 0 AND text_match(msg, 'lone')",
+        ] {
+            for direction in ["ASC", "DESC"] {
+                let [walked, sorted] = needle_pages(&reader, filter, direction);
+                assert_eq!(walked, sorted, "{filter} {direction}");
+                assert_eq!(walked.len(), 1, "{filter} {direction}");
+            }
         }
-        assert_eq!(walk_probe::windows(superfile), (2, 1000));
-        assert_eq!(
-            walk_probe::fallbacks(superfile),
-            vec![WalkFallback::CannotAnswer]
-        );
+        assert_eq!(walk_probe::windows(superfile), (4, 2000));
+        assert_eq!(walk_probe::fallbacks(superfile), vec![]);
     }
 
     #[test]
