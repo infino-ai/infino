@@ -53,7 +53,13 @@ use crate::{
     config::{self, DECODED_COLUMN_CACHE_LIMIT_PERCENT, FALLBACK_DECODED_COLUMN_CACHE_BYTES},
     memory::{process_limit, register_kept},
     runtime_metrics::rss::total_memory_bytes,
-    supertable::{manifest::SuperfileUri, query::scalar_cache::ByteLru},
+    supertable::{
+        manifest::SuperfileUri,
+        query::{
+            predicate_matches::{MatchKey, Matches},
+            scalar_cache::ByteLru,
+        },
+    },
 };
 
 /// One row group's column of one superfile, as a scan reads it.
@@ -75,6 +81,11 @@ pub(crate) struct RowGroupKey {
     pub(crate) schema_id: u32,
     pub(crate) row_group: usize,
 }
+
+/// The rows `WHERE`s matched are kept within this fraction of the bytes the
+/// decoded columns may take: a row group's rows take a bit each, where its
+/// columns take bytes each.
+const MATCHES_SHARE_DIVISOR: usize = 16;
 
 /// Percent is out of this.
 const PERCENT: u64 = 100;
@@ -145,6 +156,9 @@ pub(crate) struct DecodedColumnCache {
     eager: bool,
     /// Each counted as one byte against [`READ_IN_PART_REMEMBERED`].
     read_in_part: ByteLru<RowGroupKey, ()>,
+    /// The rows each `WHERE` matched in each row group a scan checked it on,
+    /// within a [`MATCHES_SHARE_DIVISOR`]th of the columns' bytes.
+    matches: Arc<ByteLru<MatchKey, Matches>>,
 }
 
 impl DecodedColumnCache {
@@ -155,6 +169,7 @@ impl DecodedColumnCache {
             seen: SeenColumns::new(SEEN_COLUMNS_SLOTS),
             eager: false,
             read_in_part: ByteLru::new(READ_IN_PART_REMEMBERED),
+            matches: Arc::new(ByteLru::new(max_bytes / MATCHES_SHARE_DIVISOR)),
         }
     }
 
@@ -194,6 +209,17 @@ impl DecodedColumnCache {
         }
         self.columns.insert(key, column, bytes);
         true
+    }
+
+    /// The rows a `WHERE` matched in a row group, as a scan kept them.
+    pub(crate) fn matches(&self, key: &MatchKey) -> Option<Matches> {
+        self.matches.get(key)
+    }
+
+    /// Keep the rows a `WHERE` matched in a row group.
+    pub(crate) fn keep_matches(&self, key: MatchKey, matches: Matches) {
+        let bytes = matches.bytes();
+        self.matches.insert(key, matches, bytes);
     }
 
     /// Whether the column under `key` is kept, or was read before and not
@@ -242,6 +268,7 @@ fn sized(bytes: u64) -> Option<Arc<DecodedColumnCache>> {
     (bytes > 0).then(|| {
         let cache = DecodedColumnCache::new(usize::try_from(bytes).unwrap_or(usize::MAX));
         register_kept(&cache.columns);
+        register_kept(&cache.matches);
         Arc::new(cache)
     })
 }

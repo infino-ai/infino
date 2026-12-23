@@ -49,6 +49,7 @@ pub(crate) mod limit_stage;
 pub(crate) mod match_order;
 pub mod multi_field;
 pub(crate) mod nan_bounds;
+pub(crate) mod predicate_matches;
 pub mod provider;
 pub mod prune;
 pub(crate) mod range_counts;

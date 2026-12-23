@@ -146,6 +146,7 @@ use crate::{
         query::{
             column_cache::{ColumnKey, DecodedColumnCache, RowGroupKey},
             exec::common::{hit_output_schema, read_file_row_group, take_file_columns},
+            predicate_matches::{MatchKey, Matches, predicate_key},
             read_ahead::{file_pruning, file_schema, pruning_for, statistics_pruned},
             schema_adapter::TableExprAdapterFactory,
         },
@@ -182,6 +183,12 @@ const ROW_GROUPS_DECODED: &str = "row_groups_decoded";
 /// Metric counting the row groups a scan read only the chosen rows of, from
 /// their pages, keeping nothing, as `EXPLAIN ANALYZE` lists it.
 const ROW_GROUPS_READ_IN_PART: &str = "row_groups_read_in_part";
+
+/// Metric counting the row groups whose rows the `WHERE` matched were kept
+/// from an earlier statement, so the scan checked it on none of their rows
+/// ([`crate::supertable::query::predicate_matches`]), as `EXPLAIN ANALYZE`
+/// lists it.
+const ROW_GROUPS_MATCHED_BEFORE: &str = "row_groups_matched_before";
 
 /// How `EXPLAIN ANALYZE` names the rows of the units a scan read.
 const ROWS_READ: &str = "rows_read";
@@ -285,6 +292,10 @@ struct ScanContext {
     /// ([`CachedScanExec::with_predicate`]): over the kept dictionaries
     /// themselves, so only the rows that pass are made strings.
     predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// [`Self::predicate`]'s key among the rows `WHERE`s matched, kept across
+    /// statements ([`predicate_key`]); `None` without one, or for one whose
+    /// rows may differ from run to run.
+    predicate_key: Option<Arc<str>>,
     /// For each row group reads are decoding, a lock held while one decodes
     /// over the columns decoded so far, by their place in `schema`: reads of
     /// one row group that miss the cache together decode it once, the rest
@@ -1115,6 +1126,7 @@ impl CachedScanExec {
                 schema_id,
                 dictionaries,
                 predicate: None,
+                predicate_key: None,
                 decoding: Mutex::default(),
             }),
             units: units.into(),
@@ -1476,6 +1488,20 @@ impl ScanContext {
         }
     }
 
+    /// The key of the rows the scan's `WHERE` matched in `unit`'s row group,
+    /// when they are kept across statements: for a `WHERE` that matches the
+    /// same rows on every run, over a whole row group read whole (not a
+    /// block of it, nor the rows an index chose).
+    fn match_key(&self, unit: &RowGroupUnit) -> Option<MatchKey> {
+        let predicate = self.predicate_key.as_ref()?;
+        (unit.file.selected.is_none() && unit.rows == unit.group).then(|| MatchKey {
+            uri: unit.file.uri,
+            schema_id: self.schema_id,
+            row_group: unit.row_group,
+            predicate: Arc::clone(predicate),
+        })
+    }
+
     /// The cache's key for `column` of `unit`'s row group.
     fn key(&self, unit: &RowGroupUnit, column: &str) -> ColumnKey {
         ColumnKey {
@@ -1638,9 +1664,20 @@ impl ScanContext {
         unit: &RowGroupUnit,
         decoded_groups: Count,
         read_in_part: &Count,
+        matched_before: &Count,
         id_read: Option<Arc<IdRead>>,
     ) -> DfResult<RecordBatch> {
         let fields = self.schema.fields();
+        // A row group no row of which matched the `WHERE` before is skipped
+        // without reading its columns.
+        let match_key = self.match_key(unit);
+        let known = match_key.as_ref().and_then(|key| self.cache.matches(key));
+        if known.is_some() {
+            matched_before.add(1);
+        }
+        if matches!(known, Some(Matches::None)) {
+            return Ok(RecordBatch::new_empty(Arc::clone(&self.schema)));
+        }
         // As kept: a column kept as a dictionary stays one until the rows
         // the predicate keeps are known.
         let mut columns: Vec<Option<ArrayRef>> = fields
@@ -1708,9 +1745,26 @@ impl ScanContext {
             }
         };
         let live = keep;
-        let keep = match &self.predicate {
-            Some(predicate) => passing_rows(predicate, &self.schema, &columns, live, n),
-            None => live,
+        let keep = match (&self.predicate, known, match_key) {
+            (None, ..) => live,
+            // Matched before: its rows, without checking any.
+            (Some(_), Some(known), _) => known.kept(live, n),
+            // Checked on every row, deleted ones included, so the rows it
+            // matches hold after a delete, and kept.
+            (Some(predicate), None, Some(key)) => {
+                match every_matching_row(predicate, &self.schema, &columns, n) {
+                    Some(matched) => {
+                        let matched = Matches::from_mask(&matched);
+                        let keep = matched.kept(live, n);
+                        self.cache.keep_matches(key, matched);
+                        keep
+                    }
+                    None => passing_rows(predicate, &self.schema, &columns, live, n),
+                }
+            }
+            (Some(predicate), None, None) => {
+                passing_rows(predicate, &self.schema, &columns, live, n)
+            }
         };
         let rows = keep.as_ref().map_or(n, BooleanArray::true_count);
         let columns = match &keep {
@@ -1867,6 +1921,44 @@ fn passing_rows(
     Some(passing)
 }
 
+/// The rows of a row group's `rows` rows, deleted ones included, that pass
+/// every conjunct of `predicate`, over `columns` as kept: each conjunct is
+/// checked, in order, only on the rows that passed the ones before it, as
+/// `AND` would, a conjunct on one kept dictionary once per value. `None`
+/// when a conjunct fails to evaluate on the rows (a guard such as
+/// `x <> 0 AND 10 / x > 1` may, on a deleted row the statement never
+/// reads): the caller then checks the live rows alone, as without a kept
+/// match.
+fn every_matching_row(
+    predicate: &Arc<dyn PhysicalExpr>,
+    schema: &SchemaRef,
+    columns: &[ArrayRef],
+    rows: usize,
+) -> Option<BooleanArray> {
+    let mut passing = BooleanArray::new(BooleanBuffer::new_set(rows), None);
+    for conjunct in split_conjunction(predicate) {
+        if passing.true_count() == 0 {
+            break;
+        }
+        let mut used: Vec<usize> = collect_columns(conjunct)
+            .iter()
+            .map(|column| column.index())
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        let on_rows = || conjunct_on_rows(conjunct, schema, columns, &used, &passing);
+        let checked = match used.as_slice() {
+            [only] if kept_as_dictionary(&columns[*only], schema.field(*only)) => {
+                dictionary_conjunct(conjunct, schema.field(*only), &columns[*only], &passing)
+                    .or_else(|_| on_rows())
+            }
+            _ => on_rows(),
+        };
+        passing = checked.ok()?;
+    }
+    Some(passing)
+}
+
 /// Whether `column`, as kept, is a dictionary of a column the scan returns
 /// as something else.
 fn kept_as_dictionary(column: &ArrayRef, field: &Field) -> bool {
@@ -2016,6 +2108,7 @@ impl CachedScanExec {
                 cache: Arc::clone(&context.cache),
                 schema_id: context.schema_id,
                 dictionaries: context.dictionaries.clone(),
+                predicate_key: predicate_key(&predicate),
                 predicate: Some(predicate),
                 decoding: Mutex::default(),
             }),
@@ -2275,6 +2368,8 @@ impl ExecutionPlan for CachedScanExec {
         let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
         let read_in_part =
             MetricBuilder::new(&self.metrics).counter(ROW_GROUPS_READ_IN_PART, partition);
+        let matched_before =
+            MetricBuilder::new(&self.metrics).counter(ROW_GROUPS_MATCHED_BEFORE, partition);
         let rows_read = MetricBuilder::new(&self.metrics).counter(ROWS_READ, partition);
         let decoded_groups =
             MetricBuilder::new(&self.metrics).counter(ROW_GROUPS_DECODED, partition);
@@ -2357,6 +2452,7 @@ impl ExecutionPlan for CachedScanExec {
             .then(move |unit| {
                 let context = Arc::clone(&context);
                 let read_in_part = read_in_part.clone();
+                let matched_before = matched_before.clone();
                 rows_read.add(unit.rows.len());
                 let decoded_groups = decoded_groups.clone();
                 let id_read = then_cell
@@ -2366,7 +2462,13 @@ impl ExecutionPlan for CachedScanExec {
                     let group = (unit.file.uri, unit.row_group);
                     let block = unit.id_bounds.is_some();
                     let batch = context
-                        .read(&unit, decoded_groups, &read_in_part, id_read.clone())
+                        .read(
+                            &unit,
+                            decoded_groups,
+                            &read_in_part,
+                            &matched_before,
+                            id_read.clone(),
+                        )
                         .await;
                     // The block is read: count it against its row group's tally
                     // once its decode has had its chance to be kept, so the
