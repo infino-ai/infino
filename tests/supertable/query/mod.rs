@@ -16,6 +16,7 @@ mod json_functions;
 mod json_path_index;
 pub mod match_search;
 mod op_stats;
+mod parquet58_files;
 mod phrase_prune;
 mod query_errors;
 mod query_surface;
