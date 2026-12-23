@@ -22,6 +22,19 @@
 //! whose input is the scan, through the scan's meter, and leaves alone a scan
 //! that already checks a `WHERE` or stops after a number of rows.
 //!
+//! A `WHERE` whose matches the scan keeps across statements, over a scan no
+//! parent hands a filter that tightens as the statement runs, is handed to
+//! the scan whole instead, and the filter goes: the scan checks it on every
+//! row it hands on, and the filter's projection stays as a projection. Once
+//! a row group's matches are kept, the scan then reads only the columns the
+//! plan above reads, not those only the `WHERE` reads:
+//!
+//! ```text
+//!   FilterExec  url LIKE '%x%', projection=[]     ProjectionExec  []
+//!     CachedScanExec [url]                          CachedScanExec [url] answers the WHERE
+//!       decodes url for every row, every run          matched rows only; url unread once kept
+//! ```
+//!
 //! It also leaves alone a scan spread by a round-robin repartition, as a scan
 //! of fewer row groups than the statement's partitions is (a small table, or
 //! one whose `WHERE` prunes most of them): there the check costs more in the
@@ -33,9 +46,10 @@ use datafusion::{
     common::tree_node::{Transformed, TreeNode},
     config::ConfigOptions,
     error::Result as DfResult,
+    physical_expr::{expressions::Column, projection::ProjectionExpr},
     physical_expr_common::physical_expr::is_volatile,
     physical_optimizer::PhysicalOptimizerRule,
-    physical_plan::{ExecutionPlan, filter::FilterExec},
+    physical_plan::{ExecutionPlan, filter::FilterExec, projection::ProjectionExec},
 };
 
 use crate::supertable::query::exec::{cached_scan_exec::CachedScanExec, metered_exec::MeteredExec};
@@ -75,6 +89,41 @@ impl PhysicalOptimizerRule for FilterIntoCachedScan {
             if cached.has_predicate() || cached.fetch().is_some() {
                 return Ok(Transformed::no(node));
             }
+            // A `WHERE` whose matches the scan keeps, over a scan no parent
+            // hands a tightening filter: the scan answers it whole and the
+            // filter goes, so once a row group's matches are kept, the columns
+            // only the `WHERE` reads are not read at all. The filter's own
+            // projection stays, as a projection.
+            if filter.fetch().is_none()
+                && let Some(answering) = cached.answering(
+                    Arc::clone(filter.predicate()),
+                    wanted_columns(filter, scan.schema().fields().len()),
+                )
+            {
+                let answering: Arc<dyn ExecutionPlan> = Arc::new(answering);
+                let input = match meter {
+                    Some(meter) => Arc::clone(meter).with_new_children(vec![answering])?,
+                    None => answering,
+                };
+                let output = match filter.projection().as_deref() {
+                    Some(projection) => {
+                        let schema = input.schema();
+                        let exprs: Vec<ProjectionExpr> = projection
+                            .iter()
+                            .map(|&at| {
+                                let name = schema.field(at).name().clone();
+                                ProjectionExpr {
+                                    expr: Arc::new(Column::new(&name, at)),
+                                    alias: name,
+                                }
+                            })
+                            .collect();
+                        Arc::new(ProjectionExec::try_new(exprs, input)?) as Arc<dyn ExecutionPlan>
+                    }
+                    None => input,
+                };
+                return Ok(Transformed::yes(output));
+            }
             let checked: Arc<dyn ExecutionPlan> =
                 Arc::new(cached.with_predicate(Arc::clone(filter.predicate())));
             let input = match meter {
@@ -92,5 +141,14 @@ impl PhysicalOptimizerRule for FilterIntoCachedScan {
 
     fn schema_check(&self) -> bool {
         true
+    }
+}
+
+/// For each of a scan's `columns` columns, whether the plan above `filter`
+/// reads it: those the filter's projection keeps, or all of them.
+fn wanted_columns(filter: &FilterExec, columns: usize) -> Arc<[bool]> {
+    match filter.projection().as_deref() {
+        Some(projection) => (0..columns).map(|at| projection.contains(&at)).collect(),
+        None => (0..columns).map(|_| true).collect(),
     }
 }

@@ -52,6 +52,10 @@ const DELETED_REMAINDER: i64 = 0;
 /// The statement.
 const SELECT: &str = "SELECT id FROM t WHERE url LIKE '%google%' ORDER BY id";
 
+/// A count of the rows the statement returns, which reads no column but
+/// the one its `WHERE` does.
+const COUNT: &str = "SELECT count(*) AS n FROM t WHERE url LIKE '%google%'";
+
 /// A statement whose `WHERE` matches differently on every run, so it keeps
 /// no matches.
 const VOLATILE: &str = "SELECT count(*) AS n FROM t WHERE random() < 2.0 AND url <> ''";
@@ -77,6 +81,17 @@ fn expected(after_delete: bool) -> Vec<i64> {
         .filter(|&id| !(after_delete && id % DELETED_EVERY == DELETED_REMAINDER))
         .filter(|&id| url(id).contains("google"))
         .collect()
+}
+
+/// The count `sql` returns.
+fn count_of(conn: &infino::Connection, sql: &str) -> i64 {
+    conn.query_sql(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .iter()
+        .find(|b| b.num_rows() > 0)
+        .and_then(|b| b.column(0).as_any().downcast_ref::<Int64Array>())
+        .expect("a count")
+        .value(0)
 }
 
 /// The `id` column across `batches`, in order.
@@ -155,6 +170,18 @@ fn a_scan_too_large_to_keep_keeps_what_its_where_matched() {
     assert_eq!(plan_count(&analyzed, DECODED), 0, "{analyzed}");
     let holding = (0..FILES).filter(|f| f % GOOGLE_FILES_EVERY == 0).count();
     assert_eq!(plan_count(&analyzed, READ_IN_PART), holding, "{analyzed}");
+
+    // A count under the `WHERE`: the scan answers the `WHERE` whole, with no
+    // filter above it, and once the matches are kept reads no `url` at all,
+    // decoding and reading in part no row group.
+    let want = expected(false).len() as i64;
+    for run in ["Parquet scan", "keeping the matches", "from the matches"] {
+        assert_eq!(count_of(&conn, COUNT), want, "{run}");
+    }
+    let analyzed = explain_text(&conn, "EXPLAIN ANALYZE", COUNT);
+    assert!(!analyzed.contains("FilterExec"), "{analyzed}");
+    assert_eq!(plan_count(&analyzed, DECODED), 0, "{analyzed}");
+    assert_eq!(plan_count(&analyzed, READ_IN_PART), 0, "{analyzed}");
 
     t.delete((col("id") % lit(DELETED_EVERY)).eq(lit(DELETED_REMAINDER)))
         .expect("delete");
