@@ -628,20 +628,31 @@ fn kept_columns_skip_the_row_groups_a_where_rules_out() {
     }
 }
 
-/// A scan whose columns would not fit the kept bytes is read from the files:
+/// A scan whose columns would not fit the kept bytes keeps none of them:
 /// kept, its row groups would push each other out, and every run would
-/// decode them all again.
+/// decode them all again. Under a `WHERE` it reads whole row groups, as the
+/// Parquet scan does, and answers the same on every run.
 #[test]
-fn a_scan_whose_columns_dont_fit_the_kept_bytes_reads_the_files() {
+fn a_scan_whose_columns_dont_fit_the_kept_bytes_keeps_none_of_them() {
     let dir = TempDir::new().expect("tempdir");
     let st = sorted_table(&dir, TOO_FEW_KEPT_BYTES);
     let reader = st.reader().expect("reader");
     let sql = "SELECT title, score FROM supertable WHERE score >= 0 ORDER BY score";
-    let plan = explained(&reader, sql);
-    assert!(!plan.contains("CachedScanExec"), "{plan}");
-    assert!(plan.contains("DataSourceExec"), "{plan}");
     let want: Vec<i64> = (0..SORTED_ROWS).collect();
-    assert_eq!(scores_of(&reader.query_sql(sql).expect("sql")), want);
+    for pass in ["first", "second", "third"] {
+        assert_eq!(
+            scores_of(&reader.query_sql(sql).expect("sql")),
+            want,
+            "{pass} pass"
+        );
+    }
+    let cache = reader
+        .manifest()
+        .options
+        .decoded_columns
+        .clone()
+        .expect("a cache");
+    assert_eq!(cache.len(), 0, "no column is kept");
 }
 
 /// A filtered `ORDER BY ... LIMIT` whose other columns are wide is read
