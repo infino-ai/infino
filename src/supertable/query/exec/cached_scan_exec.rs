@@ -2932,6 +2932,13 @@ mod tests {
                 assert_eq!(answer(&kept, sql), answer(&plain, sql), "{pass}: {sql}");
             }
         }
+        // A top-k reads best first and its bound skips row groups, so the
+        // statements above need not have read `msg` everywhere: read it
+        // whole before looking at how it is kept.
+        answer(
+            &kept,
+            "SELECT count(msg) AS n FROM supertable WHERE msg <> ''",
+        );
         let reader = kept.reader().expect("reader");
         let manifest = reader.manifest();
         let schema_id = manifest.table_schema().schema_id();
