@@ -77,6 +77,7 @@ enum Diagnostic {
     FtsMerge,
     ObjectStore,
     Concurrent,
+    CommitContention,
     CommitLatency,
     DiskWarm,
     RecallWhileIngest,
@@ -102,6 +103,7 @@ impl Diagnostic {
             Diagnostic::FtsMerge => "fts-merge",
             Diagnostic::ObjectStore => "object-store",
             Diagnostic::Concurrent => "concurrent",
+            Diagnostic::CommitContention => "commit-contention",
             Diagnostic::CommitLatency => "commit-latency",
             Diagnostic::DiskWarm => "disk-warm",
             Diagnostic::RecallWhileIngest => "recall_while_ingest",
@@ -127,6 +129,7 @@ impl Diagnostic {
             Diagnostic::FtsMerge => infino_bench_utils::fts_merge::run(),
             Diagnostic::ObjectStore => infino_bench_utils::unified_object_store::run(),
             Diagnostic::Concurrent => infino_bench_utils::concurrent::run(),
+            Diagnostic::CommitContention => infino_bench_utils::commit_contention::run(),
             Diagnostic::CommitLatency => infino_bench_utils::commit_latency::run(),
             Diagnostic::DiskWarm => {
                 #[cfg(target_os = "linux")]
@@ -488,6 +491,9 @@ fn parse_args() -> Selection {
             "fts-merge" | "fts_merge" => diagnostics.push(Diagnostic::FtsMerge),
             "object-store" | "object_store" => diagnostics.push(Diagnostic::ObjectStore),
             "concurrent" => diagnostics.push(Diagnostic::Concurrent),
+            "commit-contention" | "commit_contention" => {
+                diagnostics.push(Diagnostic::CommitContention)
+            }
             "commit-latency" | "commit_latency" => diagnostics.push(Diagnostic::CommitLatency),
             "disk-warm" | "disk_warm" => diagnostics.push(Diagnostic::DiskWarm),
             "recall_while_ingest" => diagnostics.push(Diagnostic::RecallWhileIngest),

@@ -31,6 +31,7 @@ pub mod supertable;
 
 pub mod analyzers;
 pub mod catalog_sql;
+pub mod commit_contention;
 pub mod commit_latency;
 pub mod concurrent;
 pub mod diag_common;
