@@ -430,11 +430,11 @@ const GROWTH_DIVISOR: u64 = 4;
 ///    statement waits a moment for more ([`ROOM_WAIT`]). Refused, and never run, if the process is
 ///    still over.
 ///  - over the limit while it runs: refused, unless giving back what a statement stopped lately
-///    freed, or what is kept between queries, brings the process back under. Left running while a
-///    larger statement accounts for the excess, as that one is being stopped, or while refusing
-///    it could not bring the process back under ([`StatementMemory::weigh`]); past [`tolerance`],
-///    only while stopped statements' memory is still on its way back, or while both hold. Refused
-///    as well if the process grows on while memory is given back ([`GROWTH_DIVISOR`]).
+///    freed, or what is kept between queries, brings the process back under. Left running while
+///    stopped statements' memory on its way back covers the excess, or while another statement is
+///    the one to stop ([`StatementMemory::weigh`]); past [`tolerance`], only while that one's
+///    refusal would bring the process back under. Refused as well if the process grows on while
+///    memory is given back ([`GROWTH_DIVISOR`]).
 ///  - it runs on a task of its own, limit or not, as work over cached data can finish in one poll:
 ///    a check in the same task would only run after it, and so would the caller's cancel. The task
 ///    keeps this call's span and `collector`.

@@ -555,8 +555,9 @@ pub(crate) async fn process_limit_exceeded(limit: u64) -> u64 {
 }
 
 /// The bytes the process may be past `limit` by while another statement is the one to stop. Past
-/// it, a light statement runs on only while statements already stopped hold the excess and the
-/// process has grown no more than this since (`StatementMemory::weigh`).
+/// it, a statement runs on only while the one to stop would bring the process back under, or while
+/// statements already stopped hold the excess and the process has grown no more than this since
+/// (`StatementMemory::weigh`).
 /// None where the limit leaves no room before the cgroup's.
 pub(crate) fn tolerance(limit: u64) -> u64 {
     tolerance_under(limit, *CGROUP_LIMIT.get_or_init(cgroup_memory_limit_bytes))
