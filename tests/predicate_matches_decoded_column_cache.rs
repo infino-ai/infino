@@ -9,9 +9,12 @@
 //! process's decoded-column cache) is read once per process.
 #![deny(clippy::unwrap_used)]
 
-use std::sync::Arc;
+use std::{sync::Arc, thread::available_parallelism};
 
-use datafusion::prelude::{col, lit};
+use datafusion::{
+    arrow::compute::cast,
+    prelude::{col, lit},
+};
 use infino::{
     Connection, IndexSpec,
     arrow_array::{Array, Int64Array, RecordBatch, StringArray},
@@ -54,6 +57,25 @@ const DELETED_REMAINDER: i64 = 4;
 
 /// The numerator of the `WHERE` that divides by `n`.
 const NUMERATOR: i64 = 100;
+
+/// Fewest partitions the phrase table is sized for.
+const MIN_PARTITIONS: usize = 2;
+
+/// Row groups of the phrase table per partition of its scan.
+const PHRASE_GROUPS_PER_PARTITION: usize = 4;
+
+/// Rows in each row group of the phrase table.
+const PHRASE_ROWS: usize = 1_000;
+
+/// One row in this many of the phrase table holds a phrase; the rest hold
+/// `''`.
+const EMPTY_EVERY: usize = 10;
+
+/// The phrase top-k's `LIMIT`.
+const PHRASE_K: usize = 10;
+
+/// How an analyzed plan counts the row groups a scan skipped by a bound.
+const ROW_GROUPS_SKIPPED: &str = "row_groups_skipped=";
 
 /// How an analyzed plan counts the row groups whose matches were kept.
 const MATCHED_BEFORE: &str = "row_groups_matched_before=";
@@ -130,15 +152,37 @@ fn analyzed(conn: &Connection, sql: &str) -> String {
 
 /// The row groups an analyzed plan's scan counts as matched before.
 fn matched_before(plan: &str) -> usize {
+    scan_count(plan, MATCHED_BEFORE)
+}
+
+/// The count an analyzed plan's scan prints after `metric`.
+fn scan_count(plan: &str, metric: &str) -> usize {
     let at = plan
-        .find(MATCHED_BEFORE)
-        .unwrap_or_else(|| panic!("the scan counts {MATCHED_BEFORE}: {plan}"))
-        + MATCHED_BEFORE.len();
+        .find(metric)
+        .unwrap_or_else(|| panic!("the scan counts {metric}: {plan}"))
+        + metric.len();
     let count = &plan[at..];
     let end = count
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(count.len());
     count[..end].parse().expect("a row group count")
+}
+
+/// The `phrase` column across `batches`, in order.
+fn phrase_column(batches: &[RecordBatch]) -> Vec<String> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            let column = b.column(0);
+            let phrases = cast(column, &DataType::Utf8).expect("phrases as strings");
+            let phrases = phrases
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("phrase")
+                .clone();
+            (0..phrases.len()).map(move |i| phrases.value(i).to_owned())
+        })
+        .collect()
 }
 
 /// `sql`'s ids, checked against `want` under `label`.
@@ -244,4 +288,64 @@ fn a_repeated_where_answers_from_the_rows_it_matched_before() {
     for run in ["Parquet scan", "checking the rows", "again"] {
         check(&conn, &divides, &want, run);
     }
+
+    // `p`: most rows of every row group hold `''`, so every row group's own
+    // minimum is `''` and orders nothing. Row group `g`'s other phrases sort
+    // after every phrase of the row groups before it, and they are written
+    // last first. A top-k on the phrase under `WHERE phrase <> ''` answers as
+    // a full sort on every run, and once the matches and the phrase's bounds
+    // over them are kept, reads best first by those bounds: its bound skips
+    // most row groups.
+    let groups = available_parallelism()
+        .map_or(MIN_PARTITIONS, |n| n.get())
+        .max(MIN_PARTITIONS)
+        * PHRASE_GROUPS_PER_PARTITION;
+    let phrase_schema = Arc::new(Schema::new(vec![Field::new(
+        "phrase",
+        DataType::Utf8,
+        false,
+    )]));
+    let p = conn
+        .create_table("p", Arc::clone(&phrase_schema), IndexSpec::new())
+        .expect("create p");
+    let mut phrases: Vec<String> = Vec::new();
+    for commit in 0..groups {
+        let group = groups - 1 - commit;
+        let rows: Vec<String> = (0..PHRASE_ROWS)
+            .map(|i| match i % EMPTY_EVERY {
+                0 => format!("phrase-{group:06}-{i:06}"),
+                _ => String::new(),
+            })
+            .collect();
+        phrases.extend(rows.iter().filter(|phrase| !phrase.is_empty()).cloned());
+        p.append(
+            &RecordBatch::try_new(
+                Arc::clone(&phrase_schema),
+                vec![Arc::new(StringArray::from(rows))],
+            )
+            .expect("batch"),
+            None,
+        )
+        .expect("append");
+    }
+    phrases.sort();
+    let top = format!("SELECT phrase FROM p WHERE phrase <> '' ORDER BY phrase LIMIT {PHRASE_K}");
+    for run in [
+        "Parquet scan",
+        "keeping the matches",
+        "by the matched bounds",
+    ] {
+        let got = phrase_column(
+            &conn
+                .query_sql(&top)
+                .unwrap_or_else(|e| panic!("{run}: {e}")),
+        );
+        assert_eq!(got, phrases[..PHRASE_K], "{run}");
+    }
+    let plan = analyzed(&conn, &top);
+    let skipped = scan_count(&plan, ROW_GROUPS_SKIPPED);
+    assert!(
+        skipped * 2 >= groups,
+        "skipped {skipped} of {groups} row groups: {plan}"
+    );
 }

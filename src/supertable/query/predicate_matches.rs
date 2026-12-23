@@ -28,15 +28,21 @@
 //!
 //! [`CachedScanExec`]: super::exec::cached_scan_exec::CachedScanExec
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use datafusion::{
     arrow::{
-        array::{Array, BooleanArray},
+        array::{Array, ArrayRef, BooleanArray, UInt64Array},
         buffer::BooleanBuffer,
+        compute::filter,
     },
-    common::tree_node::{Transformed, TreeNode, TreeNodeRecursion},
-    logical_expr::Volatility,
+    common::{
+        Column as StatsColumn, ScalarValue,
+        pruning::PruningStatistics,
+        tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+    },
+    functions_aggregate::min_max::{MaxAccumulator, MinAccumulator},
+    logical_expr::{Accumulator, Volatility},
     physical_expr::{
         PhysicalExpr, ScalarFunctionExpr,
         expressions::{
@@ -106,6 +112,102 @@ impl Matches {
                 Some(BooleanArray::new(matched & live.values(), None))
             }
         }
+    }
+}
+
+/// One column's bounds over the rows a `WHERE` matched in a row group,
+/// deleted ones included, so they hold however many are deleted later.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct BoundsKey {
+    pub(crate) matches: MatchKey,
+    pub(crate) column: String,
+}
+
+/// The lowest and highest value of a column among the rows a `WHERE`
+/// matched in a row group, as the scan types the column, and how many of
+/// those rows hold none. A row group's own statistics cover every row: for a
+/// `WHERE` that leaves out its most common value (`s <> ''`), these are the
+/// bounds a top-k on the column can rule the row group out by.
+#[derive(Debug, Clone)]
+pub(crate) struct MatchedBounds {
+    pub(crate) min: ScalarValue,
+    pub(crate) max: ScalarValue,
+    pub(crate) nulls: u64,
+    pub(crate) rows: u64,
+}
+
+impl MatchedBounds {
+    /// `column`'s bounds over the rows `matched` sets of its row group;
+    /// `None` when no row matched or the bounds can't be taken.
+    pub(crate) fn of(column: &ArrayRef, matched: &Matches) -> Option<Self> {
+        let column = match matched {
+            Matches::None => return None,
+            Matches::All => Arc::clone(column),
+            Matches::Some(rows) => {
+                filter(column.as_ref(), &BooleanArray::new(rows.clone(), None)).ok()?
+            }
+        };
+        let fold = |accumulator: &mut dyn Accumulator| {
+            accumulator.update_batch(&[Arc::clone(&column)]).ok()?;
+            accumulator.evaluate().ok()
+        };
+        let data_type = column.data_type();
+        let min = fold(&mut MinAccumulator::try_new(data_type).ok()?)?;
+        let max = fold(&mut MaxAccumulator::try_new(data_type).ok()?)?;
+        Some(Self {
+            min,
+            max,
+            nulls: column.null_count() as u64,
+            rows: column.len() as u64,
+        })
+    }
+
+    /// About the bytes the entry keeps.
+    pub(crate) fn bytes(&self) -> usize {
+        ENTRY_OVERHEAD_BYTES + self.min.size() + self.max.size()
+    }
+}
+
+/// [`MatchedBounds`] of the column `column` as the statistics of a single
+/// container, for pruning against filters over the scan's output; nothing
+/// is known of any other column.
+pub(crate) struct MatchedSpan<'a> {
+    pub(crate) column: &'a str,
+    pub(crate) bounds: &'a MatchedBounds,
+}
+
+impl PruningStatistics for MatchedSpan<'_> {
+    fn min_values(&self, column: &StatsColumn) -> Option<ArrayRef> {
+        (column.name == self.column)
+            .then(|| self.bounds.min.to_array().ok())
+            .flatten()
+    }
+
+    fn max_values(&self, column: &StatsColumn) -> Option<ArrayRef> {
+        (column.name == self.column)
+            .then(|| self.bounds.max.to_array().ok())
+            .flatten()
+    }
+
+    fn num_containers(&self) -> usize {
+        1
+    }
+
+    fn null_counts(&self, column: &StatsColumn) -> Option<ArrayRef> {
+        (column.name == self.column)
+            .then(|| Arc::new(UInt64Array::from(vec![self.bounds.nulls])) as ArrayRef)
+    }
+
+    fn row_counts(&self) -> Option<ArrayRef> {
+        Some(Arc::new(UInt64Array::from(vec![self.bounds.rows])))
+    }
+
+    fn contained(
+        &self,
+        _column: &StatsColumn,
+        _values: &HashSet<ScalarValue>,
+    ) -> Option<BooleanArray> {
+        None
     }
 }
 

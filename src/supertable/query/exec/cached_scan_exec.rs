@@ -146,7 +146,9 @@ use crate::{
         query::{
             column_cache::{ColumnKey, DecodedColumnCache, RowGroupKey},
             exec::common::{hit_output_schema, read_file_row_group, take_file_columns},
-            predicate_matches::{MatchKey, Matches, predicate_key},
+            predicate_matches::{
+                BoundsKey, MatchKey, MatchedBounds, MatchedSpan, Matches, predicate_key,
+            },
             read_ahead::{file_pruning, file_schema, pruning_for, statistics_pruned},
             schema_adapter::TableExprAdapterFactory,
         },
@@ -273,6 +275,11 @@ struct RowGroupUnit {
     group: Range<u32>,
     /// The lowest and highest `_id` the rows can hold, for an id block.
     id_bounds: Option<(i128, i128)>,
+    /// The sort column's bounds over the rows the scan's `WHERE` matched in
+    /// the row group, kept by an earlier statement: a top-k's bound rules
+    /// the row group out by these where its own statistics, over every row,
+    /// can't ([`MatchedBounds`]).
+    matched: Option<Arc<MatchedBounds>>,
 }
 
 /// What every partition reads with.
@@ -296,6 +303,10 @@ struct ScanContext {
     /// statements ([`predicate_key`]); `None` without one, or for one whose
     /// rows may differ from run to run.
     predicate_key: Option<Arc<str>>,
+    /// The output column a sort above reads the scan best first by, when it
+    /// checks a `WHERE` too: its bounds over the rows the `WHERE` matched
+    /// are kept with the matches ([`MatchedBounds`]).
+    sort_column: Option<usize>,
     /// For each row group reads are decoding, a lock held while one decodes
     /// over the columns decoded so far, by their place in `schema`: reads of
     /// one row group that miss the cache together decode it once, the rest
@@ -335,6 +346,9 @@ pub(crate) struct CachedScanExec {
     /// or aggregate pushes a filter but asks for no order, so its filter
     /// skips whole row groups ([`LiveFilters`]) but drops no rows.
     reads_best_first: bool,
+    /// The column and order a sort above asked the scan to read best first
+    /// by ([`Self::try_pushdown_sort`]).
+    sort: Option<(String, SortOptions)>,
     /// The `EXPLAIN ANALYZE` counters: the rows each partition hands on, the
     /// row groups decoded ([`ROW_GROUPS_DECODED`]) and read in part
     /// ([`ROW_GROUPS_READ_IN_PART`]), the rows of the units read
@@ -901,24 +915,67 @@ struct RowGroupGate {
     live: Arc<LiveFilters>,
     /// The scan's output schema, the filters are written against.
     table: SchemaRef,
+    /// The column a row group's [`RowGroupUnit::matched`] bounds are of: the
+    /// one the scan reads best first by.
+    sort: Option<String>,
+    /// Each filter's generation when its pruning over the output schema was
+    /// built, and the pruning, for checks against matched bounds.
+    on_output: Vec<(Option<u64>, Option<PruningPredicate>)>,
     /// Each file's schema and per-filter pruning ([`FileGate`]), filled in as
     /// the file's row groups first come up and the filters tighten.
     built: HashMap<SuperfileUri, FileGate>,
 }
 
 impl RowGroupGate {
-    fn new(live: Arc<LiveFilters>, table: SchemaRef) -> Self {
+    fn new(live: Arc<LiveFilters>, table: SchemaRef, sort: Option<String>) -> Self {
+        let on_output = live.filters.iter().map(|_| (None, None)).collect();
         Self {
             live,
             table,
+            sort,
+            on_output,
             built: HashMap::new(),
         }
+    }
+
+    /// Whether the filters as they stand rule `unit`'s row group out by the
+    /// sort column's bounds over the rows the scan's `WHERE` matched.
+    fn skip_by_matched(&mut self, unit: &RowGroupUnit) -> bool {
+        let (Some(matched), Some(column)) = (&unit.matched, &self.sort) else {
+            return false;
+        };
+        let span = MatchedSpan {
+            column,
+            bounds: matched,
+        };
+        let table = &self.table;
+        self.live.filters.iter().zip(self.on_output.iter_mut()).any(
+            |(filter, (generation, pruning))| {
+                let now = snapshot_generation(filter);
+                if *generation != Some(now) {
+                    *generation = Some(now);
+                    *pruning = snapshot_physical_expr(Arc::clone(filter))
+                        .ok()
+                        .and_then(|expr| PruningPredicate::try_new(expr, Arc::clone(table)).ok())
+                        .filter(|pruning| !pruning.always_true());
+                }
+                pruning
+                    .as_ref()
+                    .and_then(|pruning| pruning.prune(&span).ok())
+                    .is_some_and(|keep| keep.first() == Some(&false))
+            },
+        )
     }
 
     /// Whether the filters as they stand rule `unit`'s row group out by its
     /// statistics.
     fn skip(&mut self, unit: &RowGroupUnit) -> bool {
-        let Self { live, table, built } = self;
+        if self.skip_by_matched(unit) {
+            return true;
+        }
+        let Self {
+            live, table, built, ..
+        } = self;
         let live: &LiveFilters = live;
         let table: &SchemaRef = table;
         let file = &unit.file;
@@ -1092,6 +1149,7 @@ impl CachedScanExec {
                     rows,
                     keep,
                     id_bounds: None,
+                    matched: None,
                 });
             }
         }
@@ -1127,6 +1185,7 @@ impl CachedScanExec {
                 dictionaries,
                 predicate: None,
                 predicate_key: None,
+                sort_column: None,
                 decoding: Mutex::default(),
             }),
             units: units.into(),
@@ -1139,6 +1198,7 @@ impl CachedScanExec {
             parquet,
             live: None,
             reads_best_first: false,
+            sort: None,
             id_order: None,
             in_file_order: false,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -1386,6 +1446,26 @@ fn best_first(
         at as u64
     }));
     let keys = take(all.as_ref(), &indices, None).ok()?;
+    // A row group whose rows matching the scan's `WHERE` carry their own
+    // bounds is ordered by those.
+    let keys = match units.iter().any(|unit| unit.matched.is_some()) {
+        false => keys,
+        true => {
+            let values = units
+                .iter()
+                .enumerate()
+                .map(|(at, unit)| match &unit.matched {
+                    Some(matched) => match descending {
+                        false => matched.min.cast_to(data_type),
+                        true => matched.max.cast_to(data_type),
+                    },
+                    None => ScalarValue::try_from_array(&keys, at),
+                })
+                .collect::<DfResult<Vec<_>>>()
+                .ok()?;
+            ScalarValue::iter_to_array(values).ok()?
+        }
+    };
     if keys.null_count() == keys.len() {
         return None;
     }
@@ -1402,6 +1482,57 @@ fn best_first(
             .map(|&at| units[at as usize].clone())
             .collect(),
     )
+}
+
+/// `units` for a scan checking `context`'s `WHERE` and read best first for
+/// a sort on `column` by `options`, where an earlier statement kept what the
+/// `WHERE` matched: without the row groups no row of which matched, each
+/// other carrying the column's bounds over the rows that matched where those
+/// were kept, and read best first by those bounds (by its own statistics
+/// where none were kept). Matches are taken over deleted rows too, so a row
+/// group none of whose rows matched holds none that could. `None` when
+/// nothing was kept, and the units stay as they are.
+fn with_matched_bounds(
+    context: &ScanContext,
+    units: &[RowGroupUnit],
+    column: &str,
+    data_type: &DataType,
+    options: SortOptions,
+) -> Option<Vec<RowGroupUnit>> {
+    let mut known = false;
+    let mut kept = Vec::with_capacity(units.len());
+    for unit in units {
+        let Some(key) = context.match_key(unit) else {
+            kept.push(unit.clone());
+            continue;
+        };
+        match context.cache.matches(&key) {
+            Some(Matches::None) => known = true,
+            Some(_) => {
+                let matched = context.cache.matched_bounds(&BoundsKey {
+                    matches: key,
+                    column: column.to_owned(),
+                });
+                known |= matched.is_some();
+                kept.push(RowGroupUnit {
+                    matched,
+                    ..unit.clone()
+                });
+            }
+            None => kept.push(unit.clone()),
+        }
+    }
+    if !known {
+        return None;
+    }
+    let ordered = best_first(
+        &kept,
+        column,
+        data_type,
+        options.descending,
+        options.nulls_first,
+    );
+    Some(ordered.unwrap_or(kept))
 }
 
 /// Each row group's minimum (maximum when `descending`) of `column` in a
@@ -1480,6 +1611,28 @@ impl ScanContext {
             row_group: unit.row_group,
             predicate: Arc::clone(predicate),
         })
+    }
+
+    /// Keep the bounds of the output column `at`, `column` as kept, over the
+    /// rows the `WHERE` matched in the row group `key` names, unless kept
+    /// already.
+    fn keep_matched_bounds(&self, key: MatchKey, at: usize, column: &ArrayRef) {
+        let key = BoundsKey {
+            matches: key,
+            column: self.schema.field(at).name().clone(),
+        };
+        if self.cache.matched_bounds(&key).is_some() {
+            return;
+        }
+        let Some(matched) = self.cache.matches(&key.matches) else {
+            return;
+        };
+        let bounds = as_scanned(Arc::clone(column), self.schema.field(at).data_type())
+            .ok()
+            .and_then(|column| MatchedBounds::of(&column, &matched));
+        if let Some(bounds) = bounds {
+            self.cache.keep_matched_bounds(key, bounds);
+        }
     }
 
     /// The cache's key for `column` of `unit`'s row group.
@@ -1725,7 +1878,7 @@ impl ScanContext {
             }
         };
         let live = keep;
-        let keep = match (&self.predicate, known, match_key) {
+        let keep = match (&self.predicate, known, match_key.clone()) {
             (None, ..) => live,
             // Matched before: its rows, without checking any.
             (Some(_), Some(known), _) => known.kept(live, n),
@@ -1746,6 +1899,9 @@ impl ScanContext {
                 passing_rows(predicate, &self.schema, &columns, live, n)
             }
         };
+        if let (Some(at), Some(key)) = (self.sort_column, match_key) {
+            self.keep_matched_bounds(key, at, &columns[at]);
+        }
         let rows = keep.as_ref().map_or(n, BooleanArray::true_count);
         let columns = match &keep {
             Some(mask) => columns
@@ -2078,20 +2234,46 @@ impl CachedScanExec {
     /// the rows that pass are cast to the strings the scan returns. The
     /// filter above still checks every row it gets, so the answer is the one
     /// it gives.
+    ///
+    /// When the scan reads best first for a sort and an earlier statement
+    /// kept what the same `WHERE` matched, the row groups no row of which
+    /// matched are left out, and the others are read best first by the sort
+    /// column's bounds over the rows that matched, where those were kept
+    /// ([`with_matched_bounds`]).
     pub(crate) fn with_predicate(&self, predicate: Arc<dyn PhysicalExpr>) -> Self {
         let context = &self.context;
+        let predicate_key = predicate_key(&predicate);
+        // The sort column a read best first is for; not a read by id block,
+        // whose order is the ids'.
+        let sort = self
+            .sort
+            .as_ref()
+            .filter(|_| self.reads_best_first && self.id_order.is_none())
+            .and_then(|(name, options)| {
+                let at = context.schema.index_of(name).ok()?;
+                Some((at, name.as_str(), *options))
+            });
+        let context = Arc::new(ScanContext {
+            schema: Arc::clone(&context.schema),
+            manifest: Arc::clone(&context.manifest),
+            op_stats: context.op_stats.clone(),
+            cache: Arc::clone(&context.cache),
+            schema_id: context.schema_id,
+            dictionaries: context.dictionaries.clone(),
+            sort_column: predicate_key.as_ref().and(sort).map(|(at, ..)| at),
+            predicate_key,
+            predicate: Some(predicate),
+            decoding: Mutex::default(),
+        });
+        let units = sort
+            .and_then(|(at, name, options)| {
+                let data_type = context.schema.field(at).data_type();
+                with_matched_bounds(&context, &self.units, name, data_type, options)
+            })
+            .map_or_else(|| Arc::clone(&self.units), Into::into);
         Self {
-            context: Arc::new(ScanContext {
-                schema: Arc::clone(&context.schema),
-                manifest: Arc::clone(&context.manifest),
-                op_stats: context.op_stats.clone(),
-                cache: Arc::clone(&context.cache),
-                schema_id: context.schema_id,
-                dictionaries: context.dictionaries.clone(),
-                predicate_key: predicate_key(&predicate),
-                predicate: Some(predicate),
-                decoding: Mutex::default(),
-            }),
+            context,
+            units,
             metrics: ExecutionPlanMetricsSet::new(),
             ..self.clone()
         }
@@ -2269,6 +2451,7 @@ impl ExecutionPlan for CachedScanExec {
             inner: Arc::new(Self {
                 units: units.map_or_else(|| Arc::clone(&self.units), Into::into),
                 reads_best_first: true,
+                sort: Some((column.name().to_owned(), first.options)),
                 id_order,
                 ..self.clone()
             }),
@@ -2359,10 +2542,10 @@ impl ExecutionPlan for CachedScanExec {
         // aggregate does not; their filters still skip whole row groups but
         // dropping their rows here, where most pass, is work for nothing.
         let kept = self.reads_best_first.then(|| self.live.clone()).flatten();
-        let mut row_gate = self
-            .live
-            .clone()
-            .map(|live| RowGroupGate::new(live, Arc::clone(&self.context.schema)));
+        let mut row_gate = self.live.clone().map(|live| {
+            let sort = self.sort.as_ref().map(|(column, _)| column.clone());
+            RowGroupGate::new(live, Arc::clone(&self.context.schema), sort)
+        });
         let id_gate = self.live.clone().and_then(|live| {
             IdGate::new(
                 live,
