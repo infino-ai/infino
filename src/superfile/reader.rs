@@ -1341,8 +1341,8 @@ impl SuperfileReader {
     /// and the footer's key-value metadata included, so on a wide table it
     /// rivals the parsed footer.
     ///
-    /// A superfile with typed JSON paths also counts their footer, and the
-    /// scan footer spliced with it.
+    /// A superfile with typed JSON paths also counts their footer, the scan
+    /// footer spliced with it, and the scan footers narrowed to some paths.
     ///
     /// A lazy reader also counts the buffers its sources keep: the open
     /// batch (the file's tail, which carries the footer, and the vector and
@@ -1393,6 +1393,13 @@ impl SuperfileReader {
                 .iter()
                 .filter_map(|(_, built)| built.as_ref())
                 .map(|built| built.memory_size())
+                .sum::<usize>()
+            + self
+                .typed_subset_footers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .map(|subset| subset.footer.memory_size())
                 .sum::<usize>();
         let scored = self
             .scored_fts

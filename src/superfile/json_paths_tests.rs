@@ -1178,6 +1178,46 @@ async fn a_reader_keeping_only_metadata_drops_the_typed_files_it_built() {
     assert_eq!(again.bytes, built.bytes);
 }
 
+#[tokio::test]
+async fn a_scan_footer_narrowed_to_some_paths_is_kept_and_counted() {
+    let docs: Vec<Option<String>> = (0..2_000)
+        .map(|i| Some(format!(r#"{{"a":{i},"b":{},"c":"x{i}"}}"#, i * 2)))
+        .collect();
+    let (field_id, bytes) = superfile_of(&docs, Some(1_024));
+    let reader = SuperfileReader::open(bytes).expect("open");
+    let body = reader
+        .parquet_metadata_with_page_index()
+        .await
+        .expect("footer");
+    // Loads the typed file, as a scan's open does.
+    assert!(reader.typed_path_stats(field_id, ".a", 0).await.is_some());
+    let spliced = reader.with_typed_paths(Arc::clone(&body));
+    let typed_columns = |footer: &parquet::file::metadata::ParquetMetaData| {
+        footer.file_metadata().schema_descr().num_columns()
+            - body.file_metadata().schema_descr().num_columns()
+    };
+    assert_eq!(typed_columns(&spliced), 3);
+    let (held, query) = (reader.held_bytes(), reader.query_data_bytes());
+
+    let paths = [(field_id, ".b".to_string())];
+    let narrowed = reader
+        .with_typed_paths_only(&spliced, &paths)
+        .expect("narrowed");
+    assert_eq!(typed_columns(&narrowed), 1);
+    // Held, and counted both as the reader's memory and as query data.
+    assert!(reader.held_bytes() >= held + narrowed.memory_size());
+    assert!(reader.query_data_bytes() >= query + narrowed.memory_size());
+    // The same paths read the same footer again.
+    let again = reader
+        .with_typed_paths_only(&spliced, &paths)
+        .expect("narrowed again");
+    assert!(Arc::ptr_eq(&again, &narrowed));
+    // A footer this reader did not splice last is not narrowed.
+    assert!(reader.with_typed_paths_only(&body, &paths).is_none());
+    // A reader keeping only metadata lets them go.
+    assert_eq!(reader.without_query_data().query_data_bytes(), 0);
+}
+
 #[test]
 fn overflowed_paths_hold_the_functions_values() {
     let mut rng = StdRng::seed_from_u64(0x6f76_6572);
