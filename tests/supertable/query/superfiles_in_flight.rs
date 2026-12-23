@@ -133,7 +133,10 @@ fn cold_reader(storage: &Arc<dyn StorageProvider>, cap: Option<usize>, cached: b
         .num_threads(FILES)
         .build()
         .expect("reader pool");
+    // Each reader opens the same files cold: the process's decoded-column
+    // cache would hand a later one the columns an earlier one kept.
     let mut options = default_supertable_options()
+        .without_decoded_columns()
         .with_storage(Arc::clone(&slowed))
         .with_reader_pool(Arc::new(pool));
     let cache_dir = cached.then(|| TempDir::new().expect("cache tempdir"));

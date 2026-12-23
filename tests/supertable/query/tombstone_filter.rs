@@ -339,8 +339,14 @@ fn limit_fixture() -> (TempDir, Supertable, String) {
     let dir = TempDir::new().expect("tempdir");
     let storage: Arc<dyn StorageProvider> =
         Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-    let st = Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
-        .expect("create");
+    // Pins the Parquet scan, whose plan the tests read: a repeated statement
+    // would otherwise read the columns the decoded-column cache kept.
+    let st = Supertable::create(
+        default_supertable_options()
+            .with_storage(Arc::clone(&storage))
+            .without_decoded_columns(),
+    )
+    .expect("create");
 
     let titles = pseudo_random_titles(LIMIT_FIXTURE_ROWS, LIMIT_FIXTURE_SEED);
     let refs: Vec<&str> = titles.iter().map(String::as_str).collect();

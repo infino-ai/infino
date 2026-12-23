@@ -93,6 +93,11 @@ pub struct ConnectOptions {
     /// What each table keeps between queries (see [`KeepBetweenQueries`]).
     /// Default: [`KeepBetweenQueries::All`].
     pub(crate) keep_between_queries: KeepBetweenQueries,
+    /// Read no table's SQL scan through the process's decoded-column cache:
+    /// for tests that pin what the Parquet scan reads, whose own earlier
+    /// statements would otherwise move later ones onto the cache. Default
+    /// `false`.
+    pub(crate) without_decoded_columns: bool,
     /// Load each table's manifest parts when a commit or read first needs
     /// them, rather than all of them when the table opens. Default `false`.
     pub(crate) lazy_manifest: bool,
@@ -151,6 +156,15 @@ impl ConnectOptions {
             + 'static,
         ) -> Self {
             self.storage_wrapper = Some(StorageWrapper(Arc::new(wrap)));
+            self
+        }
+    }
+
+    test_visible! {
+        /// Test-only: read no table's SQL scan through the process's
+        /// decoded-column cache (see `SupertableOptions::without_decoded_columns`).
+        fn without_decoded_columns(mut self) -> Self {
+            self.without_decoded_columns = true;
             self
         }
     }

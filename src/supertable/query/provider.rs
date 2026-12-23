@@ -163,8 +163,9 @@ use crate::{
         handle::WeakReader,
         manifest::{
             FoldedStats, ManifestSnapshot, ScalarStats, SectionWalkHold, SlimColumnStats,
-            add_sum_arrays, hll::HllSketch, list::ScalarValueCounts, signed_sum_value,
-            term_index::postings_of, warm_section_groups, warm_section_groups_blocking,
+            SuperfileUri, add_sum_arrays, hll::HllSketch, list::ScalarValueCounts,
+            signed_sum_value, term_index::postings_of, warm_section_groups,
+            warm_section_groups_blocking,
         },
         query::{
             SuperfileHit,
@@ -174,6 +175,7 @@ use crate::{
                 exact_range, like_prune_leaves, lowercased_column, negation_covered, range_covers,
                 scalar_str, single_range,
             },
+            column_cache::{ColumnKey, DecodedColumnCache},
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
             df_object_store::{StreamedSource, SuperfileObjectStore},
@@ -7691,33 +7693,80 @@ impl TableProvider for SupertableProvider {
             .count();
         let partly_narrowed = narrowed > 0 && narrowed < superfiles.len();
         let selects_rows = top_k_rows.is_some() || partly_narrowed;
-        let cached_files = (self.manifest.options.decoded_columns.is_some()
-            && !defers_opens
-            && has_columns(&output)
-            && (selects_rows || narrowed == 0))
-            .then(|| {
-                superfiles
-                    .iter()
-                    .zip(survivor_entries.iter())
-                    .map(|(seg, entry)| CachedFile {
-                        uri: entry.uri,
-                        reader: Arc::clone(&seg.prepared.reader),
-                        footer: Arc::clone(&seg.prepared.footer),
-                        row_counts: Arc::clone(&seg.prepared.shape.row_counts),
-                        tombstones: Arc::clone(&seg.tombstones),
-                        // The live candidates only: a row group holding
-                        // none of them reads nothing, and the scan checks
-                        // them against no tombstone again.
-                        selected: selects_rows
-                            .then(|| {
-                                seg.candidates
-                                    .as_ref()
-                                    .map(|keep| keep - seg.tombstones.as_ref())
-                            })
-                            .flatten(),
-                    })
-                    .collect::<Vec<_>>()
-            });
+        // The first statement to read the columns reads them through the Parquet scan, which
+        // prunes pages, checks a filter inside the scan and stops early under a `LIMIT`, where the
+        // scan of kept columns decodes whole row groups; the cache notes them as read. A statement
+        // reading them again reads through the cache, which decodes and keeps them for the next.
+        let row_groups = || {
+            superfiles
+                .iter()
+                .zip(survivor_entries.iter())
+                .flat_map(|(seg, entry)| {
+                    (0..seg.prepared.shape.row_counts.len()).map(|row_group| (entry.uri, row_group))
+                })
+        };
+        let schema_id = self.manifest.table_schema().schema_id();
+        let column_key = |(uri, row_group): (SuperfileUri, usize), column: &str| ColumnKey {
+            uri,
+            schema_id,
+            column: column.to_owned(),
+            row_group,
+        };
+        // A plain `LIMIT` reads through the cache only once its columns are kept: read again
+        // through the Parquet scan, it still stops at the first rows it needs.
+        let plain_limit = limit.is_some() && top_k_rows.is_none() && self.top_k.is_none();
+        let read_before = |cache: &DecodedColumnCache| {
+            row_groups().next().is_some_and(|first| {
+                output.fields().iter().all(|field| {
+                    let key = column_key(first, field.name());
+                    match plain_limit {
+                        true => cache.kept(&key),
+                        false => cache.kept_or_seen(&key),
+                    }
+                })
+            })
+        };
+        let cached_files = (self
+            .manifest
+            .options
+            .decoded_columns
+            .as_ref()
+            .is_some_and(|cache| {
+                let usable =
+                    !defers_opens && has_columns(&output) && (selects_rows || narrowed == 0);
+                let again = usable && read_before(cache);
+                if usable && !again {
+                    for row_group in row_groups() {
+                        for field in output.fields() {
+                            cache.note_seen(&column_key(row_group, field.name()));
+                        }
+                    }
+                }
+                again
+            }))
+        .then(|| {
+            superfiles
+                .iter()
+                .zip(survivor_entries.iter())
+                .map(|(seg, entry)| CachedFile {
+                    uri: entry.uri,
+                    reader: Arc::clone(&seg.prepared.reader),
+                    footer: Arc::clone(&seg.prepared.footer),
+                    row_counts: Arc::clone(&seg.prepared.shape.row_counts),
+                    tombstones: Arc::clone(&seg.tombstones),
+                    // The live candidates only: a row group holding
+                    // none of them reads nothing, and the scan checks
+                    // them against no tombstone again.
+                    selected: selects_rows
+                        .then(|| {
+                            seg.candidates
+                                .as_ref()
+                                .map(|keep| keep - seg.tombstones.as_ref())
+                        })
+                        .flatten(),
+                })
+                .collect::<Vec<_>>()
+        });
         let cached_stats = cached_files
             .is_some()
             .then(|| scan_stats.clone().project(projection));

@@ -948,7 +948,13 @@ fn describing(dir: &TempDir) -> Connection {
 /// A storage-backed catalog connection with one FTS-indexed table whose
 /// scans and search TVFs exercise the per-query SQL channel.
 fn sql_fixture(dir: &TempDir) -> Connection {
-    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    // Work stats are the Parquet scan's: a statement repeated would otherwise
+    // read the columns the decoded-column cache kept, and count no pages.
+    let db = connect_with(
+        dir.path().to_str().expect("utf-8 path"),
+        ConnectOptions::new().without_decoded_columns(),
+    )
+    .expect("connect");
     let schema = Arc::new(Schema::new(vec![
         Field::new("title", DataType::LargeUtf8, false),
         Field::new("rating", DataType::Int64, false),
@@ -1402,7 +1408,9 @@ fn sql_work_stats_do_not_depend_on_reader_open_shape() {
     };
     let lazy_db = connect_with(
         dir.path().to_str().expect("utf-8 path"),
-        ConnectOptions::new().with_cache_dir(cache.path()),
+        ConnectOptions::new()
+            .with_cache_dir(cache.path())
+            .without_decoded_columns(),
     )
     .expect("connect with cold disk cache");
     let lazy_cold = deterministic(scoped_sql_stats(&lazy_db, sql));

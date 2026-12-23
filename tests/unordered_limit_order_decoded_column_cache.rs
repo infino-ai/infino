@@ -120,8 +120,15 @@ fn pages_over_kept_columns_return_each_row_once() {
         let total = usize::try_from(COMMITS * ROWS).expect("rows fit");
         let whole_sql = format!("{select} LIMIT {total}");
         let want: Vec<i64> = (0..COMMITS * ROWS).filter(|&seq| kept(seq)).collect();
-        // The first run decodes the columns and keeps them; the later runs
-        // scan the kept columns.
+        // A plain `LIMIT` reads through the cache once its columns are kept:
+        // the statement without it, read twice, keeps them (the first read
+        // goes through the Parquet scan, the second decodes and keeps).
+        for _ in 0..2 {
+            // Unordered without the `LIMIT`'s gather: compared as a set.
+            let mut got = seqs(&conn, select);
+            got.sort_unstable();
+            assert_eq!(got, want, "keeping: {select}");
+        }
         assert_eq!(seqs(&conn, &whole_sql), want, "decoding: {whole_sql}");
         assert!(
             plan(&conn, &whole_sql).contains(CACHED_IN_FILE_ORDER),

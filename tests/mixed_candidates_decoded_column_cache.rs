@@ -226,6 +226,9 @@ fn a_scan_the_index_narrows_in_some_superfiles_reads_kept_decoded_columns() {
     t.delete((col("seq") % lit(DELETED_EVERY)).eq(lit(DELETED_REMAINDER)))
         .expect("delete");
 
+    // The first statement over the columns reads them through the Parquet
+    // scan; the ones after it read through the cache.
+    conn.query_sql(SELECT_X).expect("first read");
     let plan = explain(&conn, "EXPLAIN", SELECT_X);
     assert!(plan.contains(READS_BOTH_ROW_GROUPS), "{plan}");
     // A column the cache lacks is decoded in the row group read whole; the

@@ -2619,7 +2619,7 @@ mod tests {
         let kept_dir = TempDir::new().expect("tempdir");
         let kept = region_table(
             &kept_dir,
-            Some(Arc::new(DecodedColumnCache::new(KEPT_BYTES))),
+            Some(Arc::new(DecodedColumnCache::eager(KEPT_BYTES))),
         );
         let grouped = |condition: &str| {
             format!(
@@ -2828,7 +2828,7 @@ mod tests {
         let plain_dir = TempDir::new().expect("tempdir");
         let plain = region_table(&plain_dir, None);
         let kept_dir = TempDir::new().expect("tempdir");
-        let cache = Arc::new(DecodedColumnCache::new(KEPT_BYTES));
+        let cache = Arc::new(DecodedColumnCache::eager(KEPT_BYTES));
         let kept = region_table(&kept_dir, Some(Arc::clone(&cache)));
         for pass in ["decoded", "kept", "kept again"] {
             for sql in STATEMENTS {
@@ -3068,7 +3068,7 @@ mod tests {
     /// superfile read whole alone.
     #[test]
     fn a_partly_narrowed_scan_answers_as_the_table_without_kept_columns() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let (with_dir, without_dir) = (
             TempDir::new().expect("tempdir"),
             TempDir::new().expect("tempdir"),
@@ -3132,7 +3132,7 @@ mod tests {
     /// whole; and answers as the table keeping no columns does.
     #[test]
     fn a_narrowed_row_group_takes_kept_columns_and_reads_the_rest_from_its_pages() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let (with_dir, without_dir) = (
             TempDir::new().expect("tempdir"),
             TempDir::new().expect("tempdir"),
@@ -3165,7 +3165,7 @@ mod tests {
     /// the table keeping no columns does.
     #[test]
     fn a_scan_narrowed_in_every_superfile_reads_the_files() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let (with_dir, without_dir) = (
             TempDir::new().expect("tempdir"),
             TempDir::new().expect("tempdir"),
@@ -3197,7 +3197,7 @@ mod tests {
     /// truncated — the fallback is correct, not merely reachable.
     #[test]
     fn a_scan_without_packed_id_blocks_answers_as_a_full_sort() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let dir = TempDir::new().expect("tempdir");
         let st = narrowed_table(&dir, Some(kept));
         let reader = st.reader().expect("reader");
@@ -3260,7 +3260,7 @@ mod tests {
     /// way down, not only at the top.
     #[test]
     fn a_top_k_on_id_reads_by_id_block_and_answers_as_the_full_sort() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let dir = TempDir::new().expect("tempdir");
         let st = narrowed_table(&dir, Some(kept));
         let reader = st.reader().expect("reader");
@@ -3298,7 +3298,7 @@ mod tests {
     /// steps return that same top-k, so a queue that was not reset fails here.
     #[test]
     fn a_recursive_query_reads_by_id_block_fresh_each_step() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let dir = TempDir::new().expect("tempdir");
         let st = narrowed_table(&dir, Some(kept));
         let reader = st.reader().expect("reader");

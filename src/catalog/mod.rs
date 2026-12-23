@@ -606,7 +606,8 @@ impl Connection {
                 .map_err(|e| e.with_context("create_table", Some(name)))?
                 .with_range_indexes(indexes.range_columns())
                 .with_json_paths(&indexes.json_paths_columns())
-                .with_keep_between_queries(self.inner.options.keep_between_queries);
+                .with_keep_between_queries(self.inner.options.keep_between_queries)
+                .with_decoded_columns(!self.inner.options.without_decoded_columns);
                 let handle = SupertableHandle::create(opts)
                     .map_err(|e| InfinoError::from(e).with_context("create_table", Some(name)))?;
                 let mut map = map.lock().expect("catalog mutex poisoned");
@@ -731,6 +732,7 @@ impl Connection {
                 opts = opts
                     .with_read_consistency(self.inner.options.read_consistency)
                     .with_keep_between_queries(self.inner.options.keep_between_queries)
+                    .with_decoded_columns(!self.inner.options.without_decoded_columns)
                     .with_companions(indexes.companion_specs());
                 if self.inner.options.lazy_manifest {
                     opts = opts.with_eager_load_threshold(0);
@@ -855,7 +857,8 @@ impl Connection {
                 // amortized across the window rather than paid on every query.
                 options = options
                     .with_read_consistency(self.inner.options.read_consistency)
-                    .with_keep_between_queries(self.inner.options.keep_between_queries);
+                    .with_keep_between_queries(self.inner.options.keep_between_queries)
+                    .with_decoded_columns(!self.inner.options.without_decoded_columns);
                 if self.inner.options.lazy_manifest {
                     options = options.with_eager_load_threshold(0);
                 }

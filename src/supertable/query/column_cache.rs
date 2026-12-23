@@ -15,6 +15,11 @@
 //! the least recently used arrays leave first. At a size of `0` there is none,
 //! and every scan decodes as it always has.
 //!
+//! A statement whose columns the cache neither keeps nor has seen read
+//! reads through the Parquet scan, which prunes pages and stops early under a
+//! `LIMIT`, and the cache notes the columns as seen ([`note_seen`]); the next
+//! statement reading them reads through the cache, and keeps them.
+//!
 //! A column is kept the second time a scan decodes it, not the first: one
 //! statement that reads a large table once, or a column no other statement
 //! reads, leaves the columns statements keep reading in place. The cache
@@ -27,6 +32,7 @@
 //! later scan of it decodes and keeps its columns.
 //!
 //! [`CachedScanExec`]: super::exec::cached_scan_exec::CachedScanExec
+//! [`note_seen`]: DecodedColumnCache::note_seen
 
 use std::{
     fmt,
@@ -92,12 +98,23 @@ impl SeenColumns {
         }
     }
 
-    /// Whether `key` was seen before; seen from now on either way.
-    fn seen_again(&self, key: &ColumnKey) -> bool {
-        // Never 0, which marks an empty slot.
+    /// `key`'s fingerprint, never 0 (which marks an empty slot), and its slot.
+    fn slot(&self, key: &ColumnKey) -> (u64, &AtomicU64) {
         let fingerprint = FxBuildHasher.hash_one(key) | 1;
         let slot = &self.slots[(fingerprint >> 1) as usize % self.slots.len()];
+        (fingerprint, slot)
+    }
+
+    /// Whether `key` was seen before; seen from now on either way.
+    fn seen_again(&self, key: &ColumnKey) -> bool {
+        let (fingerprint, slot) = self.slot(key);
         slot.swap(fingerprint, Ordering::Relaxed) == fingerprint
+    }
+
+    /// Whether `key` was seen before, leaving it as it is.
+    fn seen(&self, key: &ColumnKey) -> bool {
+        let (fingerprint, slot) = self.slot(key);
+        slot.load(Ordering::Relaxed) == fingerprint
     }
 }
 
@@ -116,6 +133,10 @@ impl fmt::Debug for SeenColumns {
 pub(crate) struct DecodedColumnCache {
     columns: Arc<ByteLru<ColumnKey, ArrayRef>>,
     seen: SeenColumns,
+    /// Keeps a column the first time it is decoded, and reads every scan
+    /// through the cache: for tests of the scan of kept columns that start
+    /// from an empty cache, before any statement read their columns.
+    eager: bool,
     /// Each counted as one byte against [`READ_IN_PART_REMEMBERED`].
     read_in_part: ByteLru<RowGroupKey, ()>,
 }
@@ -126,7 +147,18 @@ impl DecodedColumnCache {
         Self {
             columns: Arc::new(ByteLru::new(max_bytes)),
             seen: SeenColumns::new(SEEN_COLUMNS_SLOTS),
+            eager: false,
             read_in_part: ByteLru::new(READ_IN_PART_REMEMBERED),
+        }
+    }
+
+    /// A cache keeping up to `max_bytes`, a column the first time it is
+    /// decoded, and reading every scan through it (see [`Self::eager`]).
+    #[cfg(test)]
+    pub(crate) fn eager(max_bytes: usize) -> Self {
+        Self {
+            eager: true,
+            ..Self::new(max_bytes)
         }
     }
 
@@ -151,11 +183,28 @@ impl DecodedColumnCache {
         };
         // Both are asked, so the column is remembered either way.
         let seen = self.seen.seen_again(&key);
-        if !seen && !self.read_in_part_before(&row_group) {
+        if !self.eager && !seen && !self.read_in_part_before(&row_group) {
             return false;
         }
         self.columns.insert(key, column, bytes);
         true
+    }
+
+    /// Whether the column under `key` is kept, or was read before and not
+    /// kept: a scan reading it again decodes and keeps it.
+    pub(crate) fn kept_or_seen(&self, key: &ColumnKey) -> bool {
+        self.seen.seen(key) || self.kept(key)
+    }
+
+    /// Whether the column under `key` is kept.
+    pub(crate) fn kept(&self, key: &ColumnKey) -> bool {
+        self.eager || self.columns.get(key).is_some()
+    }
+
+    /// Remember that a scan read the column under `key` without the cache,
+    /// so the next scan of it reads through the cache and keeps it.
+    pub(crate) fn note_seen(&self, key: &ColumnKey) {
+        self.seen.seen_again(key);
     }
 
     /// Whether a scan read some rows of `row_group` before without keeping
@@ -202,9 +251,22 @@ fn size_once(cell: &OnceLock<Option<Arc<DecodedColumnCache>>>, bytes: u64) -> bo
 /// by `memory.decoded_column_cache_bytes`.
 pub(crate) fn process_decoded_column_cache() -> Option<Arc<DecodedColumnCache>> {
     PROCESS_CACHE
-        .get_or_init(|| sized(config::global().memory.decoded_column_cache_bytes))
+        .get_or_init(|| {
+            sized(PROCESS_CACHE_BYTES(
+                config::global().memory.decoded_column_cache_bytes,
+            ))
+        })
         .clone()
 }
+
+/// The process cache's size from the configured one. A crate's unit tests run
+/// at once in one process: a cache they all read would carry one test's
+/// columns into another's plans, so they keep none, and a test of the cache
+/// brings its own.
+#[cfg(not(test))]
+const PROCESS_CACHE_BYTES: fn(u64) -> u64 = |configured| configured;
+#[cfg(test)]
+const PROCESS_CACHE_BYTES: fn(u64) -> u64 = |_| 0;
 
 /// Size the process's decoded-column cache to `bytes` of decoded columns,
 /// in place of the config's `memory.decoded_column_cache_bytes`; `0` keeps
@@ -292,7 +354,10 @@ mod tests {
         let cache = DecodedColumnCache::new(usize::MAX);
         let key = key(0, "a");
         let (array, bytes) = column();
-        assert!(!cache.insert(key.clone(), Arc::clone(&array), bytes), "first decode");
+        assert!(
+            !cache.insert(key.clone(), Arc::clone(&array), bytes),
+            "first decode"
+        );
         assert!(cache.get(&key).is_none());
         assert!(cache.insert(key.clone(), array, bytes), "second decode");
         assert!(cache.get(&key).is_some());

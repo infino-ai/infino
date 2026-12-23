@@ -627,7 +627,13 @@ fn scan_rows(db: &Connection, query: &str, table: &str) -> f64 {
 #[test]
 fn a_value_at_a_rare_path_reads_only_the_rows_holding_it() {
     let dir = TempDir::new().expect("tempdir");
-    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    // Pins the Parquet scan, whose reads the test checks: a repeated statement
+    // would otherwise read the columns the decoded-column cache kept.
+    let db = connect_with(
+        dir.path().to_str().expect("utf-8 path"),
+        ConnectOptions::new().without_decoded_columns(),
+    )
+    .expect("connect");
     for (table, spec) in [
         ("plain", IndexSpec::new()),
         ("indexed", IndexSpec::new().fts(json_path_index())),
@@ -731,7 +737,13 @@ fn stats_rows(file: i64) -> RecordBatch {
 #[test]
 fn min_max_and_count_on_a_typed_path_read_no_rows() {
     let dir = TempDir::new().expect("tempdir");
-    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    // Pins the Parquet scan, whose reads the test checks: a repeated statement
+    // would otherwise read the columns the decoded-column cache kept.
+    let db = connect_with(
+        dir.path().to_str().expect("utf-8 path"),
+        ConnectOptions::new().without_decoded_columns(),
+    )
+    .expect("connect");
     for (table, spec) in [
         ("plain", IndexSpec::new()),
         ("typed", IndexSpec::new().json_paths("doc")),

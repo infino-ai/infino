@@ -1192,6 +1192,25 @@ impl SupertableOptions {
         self
     }
 
+    /// These options with their SQL scan reading no decoded-column cache when
+    /// `keep` is false, as [`Self::without_decoded_columns`] gives.
+    pub(crate) fn with_decoded_columns(self, keep: bool) -> Self {
+        match keep {
+            true => self,
+            false => self.without_decoded_columns(),
+        }
+    }
+
+    test_visible! {
+        /// Test-only: the SQL scan reads no decoded-column cache, so every
+        /// statement reads through the Parquet scan however often its columns
+        /// were read before. For tests that pin what that scan reads.
+        fn without_decoded_columns(mut self) -> Self {
+            self.decoded_columns = None;
+            self
+        }
+    }
+
     /// Open without the per-column statistics ([`Self::load_statistics`]).
     pub(crate) fn without_statistics(mut self) -> Self {
         self.load_statistics = false;

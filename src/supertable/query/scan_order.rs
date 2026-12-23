@@ -317,7 +317,7 @@ mod tests {
         // Set either way, so a host's process-wide cache doesn't decide the scan.
         options.decoded_columns = match scan {
             Scan::Parquet => None,
-            Scan::Kept => Some(Arc::new(DecodedColumnCache::new(KEPT_BYTES))),
+            Scan::Kept => Some(Arc::new(DecodedColumnCache::eager(KEPT_BYTES))),
         };
         let st = Supertable::create(options).expect("create");
         for f in 0..FILES {
