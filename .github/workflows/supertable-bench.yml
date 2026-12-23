@@ -74,7 +74,7 @@ on:
         default: "main"
         type: string
       is_fork_pr:
-        description: "Simulate a fork PR (runner checks out base tooling, not the ref; routes to the approval-gated env). For verifying fork-safe checkout."
+        description: "Simulate a fork PR (runner checks out base tooling, not the ref; uses the `bench` environment). For verifying fork-safe checkout."
         required: false
         default: false
         type: boolean
@@ -165,7 +165,7 @@ on:
       # Publish benchmark summary to PR comment or run summary. Defaults to the
       # Actions run summary; set pr_comment to also post a sticky PR comment.
       summary_destination: { type: string, required: false, default: step_summary }
-      # Fork PR ⇒ gate the run on maintainer approval (see `environment`).
+      # Fork PR ⇒ the runner checks out main's tooling, not the ref.
       is_fork_pr:      { type: boolean, required: false, default: false }
 
 permissions:
@@ -202,10 +202,9 @@ env:
 jobs:
   benchmark:
     runs-on: ubuntu-latest
-    # `ci`: same-repo, no gate. `bench`: required reviewers, so a maintainer
-    # approves before cloud credentials reach fork code. The env name is in
-    # the OIDC token: each needs an Azure federated credential, and the GCP
-    # workload identity provider admits only these two.
+    # `bench` for a fork PR, `ci` otherwise. The env name is in the OIDC
+    # token: each needs an Azure federated credential, and the GCP workload
+    # identity provider admits only these two.
     environment: ${{ inputs.is_fork_pr && 'bench' || 'ci' }}
     env:
       CLOUD: ${{ inputs.cloud }}
@@ -227,11 +226,11 @@ jobs:
       # NOT fetch fork code: a fork PR could swap the helper script and run
       # arbitrary code here with secrets (a "pwn request"). actions/checkout
       # now refuses fork code under pull_request_target for exactly this reason,
-      # and an environment approval does not make it safe (a reviewer won't
+      # and a maintainer's go-ahead does not make it safe (a reviewer won't
       # reliably catch a malicious helper-script edit). So fork PRs check out
       # the base default branch's trusted tooling; same-repo PRs (already
       # trusted) may use the ref under test. The fork's code-under-test is
-      # cloned/built/run only on the isolated, approval-gated VM below.
+      # cloned/built/run only on the isolated VM below.
       # Cleans the workdir, so it must precede baseline staging.
       - name: Checkout (runner-side tooling)
         uses: actions/checkout@v4
@@ -482,8 +481,8 @@ jobs:
           git clone --filter=blob:none \
             "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$HOME/infino-src"
           cd "$HOME/infino-src"
-          # The VM is the isolated, approval-gated place where the code under
-          # test actually runs, so it may hold fork code. It clones the BASE
+          # The VM is the isolated place where the code under test
+          # actually runs, so it may hold fork code. It clones the BASE
           # repo, so the ref resolves directly for a same-repo PR. For a FORK
           # PR the sha lives in the fork; it resolves here only if the base repo
           # exposes it via refs/pull/*. Diagnose which path fires so we know
