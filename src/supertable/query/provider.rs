@@ -9274,7 +9274,13 @@ pub(crate) mod tests {
     };
 
     use arrow::{
-        compute::{filter_record_batch, kernels::cmp::lt},
+        compute::{
+            filter_record_batch,
+            kernels::{
+                boolean::or,
+                cmp::{gt_eq, lt},
+            },
+        },
         util::{
             display::{ArrayFormatter, FormatOptions},
             pretty::pretty_format_batches,
@@ -11569,6 +11575,9 @@ pub(crate) mod tests {
         /// returns its first record batch it tightens to `a <` this, as a
         /// top-k's does once its heap is full. Run as a row filter.
         top_k: Option<i64>,
+        /// Rows from this `a` on pass the tightened top-k filter too, so it
+        /// rules out only the row groups between, and the scan reads on.
+        top_k_from: Option<i64>,
     }
 
     /// What one scan returned and cost.
@@ -11653,6 +11662,10 @@ pub(crate) mod tests {
     /// Row groups' worth of rows the top-k shape keeps once its filter
     /// tightens.
     const TOP_K_ROW_GROUPS: usize = 3;
+    /// The row group from which the top-k shape that rules out only some row
+    /// groups keeps every row again: the file's last two are read after the
+    /// jump.
+    const TOP_K_FROM_ROW_GROUP: usize = fixture::GROUPS - 2;
     /// Random shapes the randomized contract test checks.
     const RANDOM_SHAPES: u64 = 48;
     /// Rows per row group and per page of the random test's files: row groups
@@ -11797,14 +11810,16 @@ pub(crate) mod tests {
         ctx.runtime_env().register_object_store(url.as_ref(), store);
         let batches = match (&top_k, shape.top_k) {
             (Some(filter), Some(bound)) => {
+                let tightened = match shape.top_k_from {
+                    Some(from) => col("a").lt(lit(bound)).or(col("a").gt_eq(lit(from))),
+                    None => col("a").lt(lit(bound)),
+                };
                 let mut stream = execute_stream(scan, ctx.task_ctx()).expect("scan");
                 let mut batches = Vec::new();
                 while let Some(batch) = stream.next().await {
                     batches.push(batch.expect("batch"));
                     if batches.len() == 1 {
-                        filter
-                            .update(planned(&col("a").lt(lit(bound))))
-                            .expect("tighten");
+                        filter.update(planned(&tightened)).expect("tighten");
                     }
                 }
                 // How many rows got through before the filter tightened
@@ -11813,7 +11828,11 @@ pub(crate) mod tests {
                     .iter()
                     .map(|batch| {
                         let a = batch.column_by_name("a").expect("a");
-                        let kept = lt(a, &Int64Array::new_scalar(bound)).expect("compare");
+                        let mut kept = lt(a, &Int64Array::new_scalar(bound)).expect("compare");
+                        if let Some(from) = shape.top_k_from {
+                            let after = gt_eq(a, &Int64Array::new_scalar(from)).expect("compare");
+                            kept = or(&kept, &after).expect("or");
+                        }
                         filter_record_batch(batch, &kept).expect("filter")
                     })
                     .collect()
@@ -11869,6 +11888,7 @@ pub(crate) mod tests {
             cached_row_groups: Vec::new(),
             limit: None,
             top_k: None,
+            top_k_from: None,
         };
         let shapes = [
             every("every column"),
@@ -11915,6 +11935,12 @@ pub(crate) mod tests {
                 projection: Some(vec![0, 2]),
                 top_k: Some(TOP_K_ROW_GROUPS as i64 * group),
                 ..every("a top-k whose filter tightens mid-scan")
+            },
+            ScanShape {
+                projection: Some(vec![0, 2]),
+                top_k: Some(TOP_K_ROW_GROUPS as i64 * group),
+                top_k_from: Some(TOP_K_FROM_ROW_GROUP as i64 * group),
+                ..every("a top-k whose filter rules out only the row groups between")
             },
         ];
         for shape in &shapes {
@@ -11966,7 +11992,11 @@ pub(crate) mod tests {
             }
             // A top-k's filter may rule out every row group left before
             // read-ahead starts; the scan then skips them, and so does it.
-            assert!(held > 0 || shape.top_k.is_some(), "{name}: reads ahead");
+            // One that leaves later row groups in still reads them ahead.
+            assert!(
+                held > 0 || (shape.top_k.is_some() && shape.top_k_from.is_none()),
+                "{name}: reads ahead"
+            );
         }
     }
 
@@ -12004,6 +12034,7 @@ pub(crate) mod tests {
             cached_row_groups: Vec::new(),
             limit: None,
             top_k: None,
+            top_k_from: None,
         };
 
         let [first, last] = NEAR_PAGES;
@@ -12087,6 +12118,7 @@ pub(crate) mod tests {
             cached_row_groups: Vec::new(),
             limit: None,
             top_k: None,
+            top_k_from: None,
         };
         let (run, _) = scan_through_the_cache(true, &shape, &file, GET_LATENCY).await;
         assert_eq!(run.rows, WIDE_PAGE_ROWS, "the kept page's rows");
@@ -12132,6 +12164,7 @@ pub(crate) mod tests {
             cached_row_groups: Vec::new(),
             limit: None,
             top_k: None,
+            top_k_from: None,
         };
         // Without read-ahead every read is fetched on demand.
         let (run, _) = scan_through_the_cache(false, &shape, &file, GET_LATENCY).await;
@@ -12168,6 +12201,7 @@ pub(crate) mod tests {
             cached_row_groups: vec![1, 4],
             limit: None,
             top_k: None,
+            top_k_from: None,
         };
         let (off, _) = scan_through_the_cache(false, &shape, &file, GET_LATENCY).await;
         let (on, held) = scan_through_the_cache(true, &shape, &file, GET_LATENCY).await;
@@ -12323,6 +12357,7 @@ pub(crate) mod tests {
                 .collect(),
             limit: None,
             top_k: None,
+            top_k_from: None,
         }
     }
 

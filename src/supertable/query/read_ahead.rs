@@ -335,6 +335,7 @@ impl ScanReadAhead {
             columns: BTreeSet::new(),
             decoding: false,
             admitted: None,
+            file_schema: None,
             file,
         }
     }
@@ -343,9 +344,9 @@ impl ScanReadAhead {
     /// handed over). `None` without a filter, or if it doesn't convert. Then
     /// the scan may skip row groups this reader planned, and read-ahead turns
     /// off when the reads go out of order.
-    fn pruning(&self, meta: &ParquetMetaData) -> Option<(PruningPredicate, SchemaRef)> {
+    fn pruning(&self, file_schema: &SchemaRef) -> Option<(PruningPredicate, SchemaRef)> {
         let (predicate, adapter) = self.predicate.get()?;
-        file_pruning(predicate, adapter, &self.schema, &parsed_file_schema(meta)?)
+        file_pruning(predicate, adapter, &self.schema, file_schema)
     }
 
     /// Reserve `bytes`, or `None` if that takes the budget past
@@ -740,6 +741,9 @@ pub(crate) struct ReadAhead {
     /// The row groups the filter admits as it stands, with the filter's
     /// generation they were worked out at ([`ReadAhead::admitted_now`]).
     admitted: Option<(u64, Vec<bool>)>,
+    /// The file's Arrow schema, parsed from its footer on first use: a top-k's
+    /// filter can change at every row group, and each change prunes again.
+    file_schema: Option<Option<SchemaRef>>,
 }
 
 impl AsyncFileReader for ReadAhead {
@@ -856,13 +860,16 @@ impl ReadAhead {
                 match order.row_group_of(offset) {
                     None => return None,
                     Some(rg) if rg == last => return None,
-                    Some(rg) if self.next_read(last, rg) => (
-                        State::InOrder {
-                            last: rg,
-                            read_count: read_count + 1,
-                        },
-                        Some(rg),
-                    ),
+                    Some(rg) if self.next_read(last, rg) => {
+                        self.pass(last, rg);
+                        (
+                            State::InOrder {
+                                last: rg,
+                                read_count: read_count + 1,
+                            },
+                            Some(rg),
+                        )
+                    }
                     // Out of order: the scan pruned something this reader
                     // couldn't, so the rest may never be read. Keep only the
                     // batch holding this row group, to serve it.
@@ -900,6 +907,33 @@ impl ReadAhead {
             })
     }
 
+    /// The scan jumped from `last` to `rg` over planned row groups the filter
+    /// now rules out: count them read, and give back each batch left with
+    /// nothing to serve. Otherwise a batch the scan jumped over would stay
+    /// unreached, hold its memory to the end of the file, and stop the reader
+    /// from starting another.
+    fn pass(&mut self, last: usize, rg: usize) {
+        let Some(order) = &self.order else {
+            return;
+        };
+        let skipped: Vec<usize> = order.after(last).take_while(|&r| r < rg).collect();
+        if skipped.is_empty() {
+            return;
+        }
+        self.batches.retain_mut(|batch| {
+            for &r in &skipped {
+                if let Some(position) = batch.position(r) {
+                    batch.served[position] = true;
+                }
+            }
+            let done = batch.served.iter().all(|&served| served);
+            if done {
+                lock(&batch.held).give_back();
+            }
+            !done
+        });
+    }
+
     /// Per row group, whether the filter as it stands now admits it by its
     /// statistics; `None` without a filter. Worked out again only when the
     /// filter's generation moves, as DataFusion's opener does.
@@ -912,7 +946,13 @@ impl ReadAhead {
             .is_none_or(|(at, _)| *at != generation)
         {
             let groups = self.meta.num_row_groups();
-            let admitted = match self.scan.pruning(&self.meta) {
+            let file_schema = self
+                .file_schema
+                .get_or_insert_with(|| parsed_file_schema(&self.meta));
+            let pruning = file_schema
+                .as_ref()
+                .and_then(|schema| self.scan.pruning(schema));
+            let admitted = match pruning {
                 Some(pruning) => {
                     let plan = statistics_pruned(
                         ParquetAccessPlan::new_all(groups),
@@ -1361,7 +1401,7 @@ fn planned_order(scan: &ScanReadAhead, file: &PartitionedFile, meta: &ParquetMet
         .unwrap_or_else(|| ParquetAccessPlan::new_all(groups.len()));
     let file_meta = meta.file_metadata();
     let location = file.object_meta.location.as_ref();
-    let pruning = scan.pruning(meta);
+    let pruning = parsed_file_schema(meta).and_then(|schema| scan.pruning(&schema));
     let mut plan = match &pruning {
         Some(pruning) => statistics_pruned(plan, meta, pruning, location),
         None => plan,
@@ -3013,6 +3053,55 @@ mod tests {
             "the filter prunes the next row group"
         );
         drop(late);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_batch_the_scan_jumps_over_is_given_back_and_reading_ahead_goes_on() {
+        // A top-k reads row groups 0 and 1 and read-ahead starts on 2 and 3.
+        // The top-k's filter then rules out 2 to 4, so the scan jumps to 5:
+        // the batch it jumped over is given back, and read-ahead goes on past
+        // 5 rather than waiting on a batch the scan will never reach.
+        let (superfile, store, path, meta) = setup(false);
+        let budget = ConnectionMemoryBudget::measured();
+        let scan = Arc::new(ScanReadAhead::new(
+            Arc::clone(&store),
+            Arc::clone(&budget),
+            schema(),
+        ));
+        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let top_k = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&a)],
+            predicate(&lit(true), schema()),
+        ));
+        scan.set_predicate(Arc::clone(&top_k) as Arc<dyn PhysicalExpr>, None);
+        scan.set_may_stop_early();
+        let mut reader = reader_of(&scan, &path, &meta);
+        read_row_groups(&mut reader, &meta, &[0, 1]).await;
+        settle(&reader).await;
+        assert!(reader.batches.iter().any(|b| b.position(2).is_some()));
+        let rows = |rg: usize| (rg * ROWS_PER_GROUP) as i64;
+        top_k
+            .update(predicate(
+                &col("a").lt(lit(rows(2))).or(col("a").gt_eq(lit(rows(5)))),
+                schema(),
+            ))
+            .expect("update");
+        read_row_groups(&mut reader, &meta, &[5]).await;
+        settle(&reader).await;
+        assert!(
+            reader
+                .batches
+                .iter()
+                .all(|b| b.position(2).is_none() && b.position(3).is_none()),
+            "the batch jumped over is given back"
+        );
+        assert!(
+            touched(&superfile.reads(), &meta, GROUPS - 1),
+            "read-ahead goes on past the jump"
+        );
+        read_row_groups(&mut reader, &meta, &[6, 7]).await;
+        drop(reader);
         assert_eq!(budget.used(), 0);
     }
 
