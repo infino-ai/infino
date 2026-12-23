@@ -22,8 +22,7 @@ use object_store::{
     client::{HttpClient, HttpConnector, HttpRequest, HttpRequestBody, ReqwestConnector},
     path::Path as ObjPath,
 };
-use tokio::time;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{
     ContentPut, ObjectMeta, StorageError, StorageOptions, StorageProvider, child_prefix_names,
@@ -275,7 +274,9 @@ const ERROR_BODY_MAX: usize = 512;
 /// uncommitted.
 const INVALID_BLOCK_LIST: &str = "<Code>InvalidBlockList</Code>";
 
-/// What `object_store` writes into the error of a request it has retried.
+/// What `object_store` writes into the error of a request it has retried: its client prints this
+/// only after a retry (`client/retry.rs`). If a later `object_store` rewords it, the check stops
+/// matching and `complete` returns the service's error, as it did before the settle existed.
 const RETRIED: &str = " retries, max_retries: ";
 
 /// Whether `err` is the service refusing a retried Put Block List with [`INVALID_BLOCK_LIST`].
@@ -331,23 +332,43 @@ impl MultipartUpload for SettledUpload {
             Err(e) if is_retried_invalid_block_list(&e) => e,
             answer => return answer,
         };
-        let head = time::timeout(
-            retry::SETTLE_HEAD_TIMEOUT,
-            self.store.get_opts(&self.path, retry::head_options()),
-        )
-        .await;
-        let Ok(Ok(head)) = head else {
-            return Err(refused);
+        let uri = self.path.as_ref();
+        let head = async {
+            let head = self
+                .store
+                .get_opts(&self.path, retry::head_options())
+                .await
+                .map_err(|e| translate(uri, e))?;
+            self.meter.record_head();
+            Ok((head.attributes, head.meta))
         };
-        self.meter.record_head();
-        if head.meta.size != self.size || !self.id.stamped_on(&head.attributes) {
-            return Err(refused);
+        match self.id.settle_head(uri, head).await {
+            retry::Holder::Ours(meta) if meta.size == self.size => {
+                info!(path = %self.path, "a retried block list met its own commit; the upload is complete");
+                Ok(PutResult {
+                    e_tag: meta.e_tag,
+                    version: meta.version,
+                })
+            }
+            retry::Holder::Ours(meta) => {
+                warn!(path = %self.path, blob_size = meta.size, upload_size = self.size,
+                    "a retried block list was refused and the blob it names has another size; \
+                     reporting the refusal");
+                Err(refused)
+            }
+            retry::Holder::Other => {
+                warn!(path = %self.path,
+                    "a retried block list was refused and the blob it names is not this upload's, \
+                     or is missing; reporting the refusal");
+                Err(refused)
+            }
+            retry::Holder::Unknown(e) => {
+                warn!(path = %self.path, error = %e,
+                    "a retried block list was refused and the blob could not be read to settle it; \
+                     reporting the refusal");
+                Err(refused)
+            }
         }
-        info!(path = %self.path, "a retried block list met its own commit; the upload is complete");
-        Ok(PutResult {
-            e_tag: head.meta.e_tag,
-            version: head.meta.version,
-        })
     }
 
     async fn abort(&mut self) -> ObjectStoreResult<()> {
@@ -864,6 +885,7 @@ mod tests {
         net::TcpListener,
         sync::Mutex,
         thread,
+        time::Instant,
     };
 
     use super::*;
@@ -1474,9 +1496,14 @@ mod tests {
         response("201 Created", WRITTEN_HEADERS, "")
     }
 
+    /// How long the endpoint holds a HEAD it was told to stall, far past the bound on the settle.
+    const HEAD_STALL: Duration = Duration::from_secs(30);
+
     /// The blob a HEAD finds after the refused commit.
     enum Blob {
         Missing,
+        /// A blob this upload committed, but the service holds the HEAD for [`HEAD_STALL`].
+        Stalls,
         /// A blob of `size` bytes stamped by this upload, or by [`OTHER_STAMP`] when not `ours`.
         Present {
             size: u64,
@@ -1512,22 +1539,25 @@ mod tests {
             if !line.starts_with("HEAD ") {
                 return created();
             }
-            match &blob {
-                Blob::Missing => response("404 Not Found", "", ""),
-                Blob::Present { size, ours } => {
-                    let stamp = if *ours {
-                        stamp.lock().expect("stamp").clone()
-                    } else {
-                        OTHER_STAMP.to_string()
-                    };
-                    // A HEAD's length is the blob's, and no body follows.
-                    format!(
-                        "HTTP/1.1 200 OK\r\n{WRITTEN_HEADERS}\
-                         Last-Modified: Tue, 15 Dec 2026 10:00:00 GMT\r\n\
-                         x-ms-meta-infinocreateid: {stamp}\r\nContent-Length: {size}\r\n\r\n"
-                    )
+            let (size, ours) = match &blob {
+                Blob::Missing => return response("404 Not Found", "", ""),
+                Blob::Stalls => {
+                    thread::sleep(HEAD_STALL);
+                    (upload_size(), true)
                 }
-            }
+                Blob::Present { size, ours } => (*size, *ours),
+            };
+            let stamp = if ours {
+                stamp.lock().expect("stamp").clone()
+            } else {
+                OTHER_STAMP.to_string()
+            };
+            // A HEAD's length is the blob's, and no body follows.
+            format!(
+                "HTTP/1.1 200 OK\r\n{WRITTEN_HEADERS}\
+                 Last-Modified: Tue, 15 Dec 2026 10:00:00 GMT\r\n\
+                 x-ms-meta-infinocreateid: {stamp}\r\nContent-Length: {size}\r\n\r\n"
+            )
         });
         let provider = endpoint_provider(&endpoint.url, UPLOAD_CONTAINER);
         let mut upload = provider.put_multipart(UPLOAD_BLOB).await.expect("upload");
@@ -1578,6 +1608,34 @@ mod tests {
         let (answer, requests) = complete_against(vec![busy(), invalid_block_list()], blob).await;
         assert_refused(answer, INVALID_BLOCK_LIST);
         assert_eq!(heads(&requests), 1, "{requests:?}");
+    }
+
+    /// A blob smaller than the upload is no more its commit than a bigger one: the size must be
+    /// the upload's exactly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_list_refused_on_its_retry_fails_when_its_blob_is_smaller() {
+        let blob = Blob::Present {
+            size: upload_size() - 1,
+            ours: true,
+        };
+        let (answer, requests) = complete_against(vec![busy(), invalid_block_list()], blob).await;
+        assert_refused(answer, INVALID_BLOCK_LIST);
+        assert_eq!(heads(&requests), 1, "{requests:?}");
+    }
+
+    /// A HEAD the service holds is abandoned at the bound on the settle, and the refusal stands.
+    /// The held HEAD would have found this upload's own blob, so a settle that waited for it, or
+    /// that completed the upload when the bound fired, would not return the refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_list_refused_on_its_retry_fails_when_its_settling_head_hangs() {
+        let started = Instant::now();
+        let (answer, _) = complete_against(vec![busy(), invalid_block_list()], Blob::Stalls).await;
+        assert_refused(answer, INVALID_BLOCK_LIST);
+        assert!(
+            started.elapsed() < HEAD_STALL,
+            "waited {:?} for the HEAD",
+            started.elapsed()
+        );
     }
 
     /// No blob means nothing committed, so the refusal stands.

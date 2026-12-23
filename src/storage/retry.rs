@@ -140,9 +140,8 @@ const MAX_TRANSIENT_RETRIES: u32 = 8;
 /// the create is re-issued without its answer. A HEAD is a safe request, so
 /// the store client retries its timeouts for up to [`RETRY_TIMEOUT`]; without
 /// this bound a stalled store would make each re-issue wait out that window
-/// first. A healthy HEAD answers in well under a second. The Azure provider
-/// bounds the HEAD that settles a refused multipart commit the same way.
-pub(crate) const SETTLE_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// first. A healthy HEAD answers in well under a second.
+const SETTLE_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Retry budget applied to a store builder via `.with_retry(...)`.
 pub(crate) fn config() -> RetryConfig {
@@ -266,20 +265,48 @@ impl CreateId {
             .is_some_and(|id| id.as_ref() == self.0)
     }
 
-    /// Who holds the key, from one HEAD of it.
-    fn settle(&self, head: Result<(Attributes, Option<String>), StorageError>) -> Holder {
+    /// Who holds the key, from one HEAD of it. `M` is what the caller reads off the object it
+    /// finds: its CAS token, or its metadata.
+    fn settle<M>(&self, head: Result<(Attributes, M), StorageError>) -> Holder<M> {
         match head {
-            Ok((attributes, token)) if self.stamped_on(&attributes) => Holder::Ours(token),
+            Ok((attributes, found)) if self.stamped_on(&attributes) => Holder::Ours(found),
             Ok(_) => Holder::Other,
             Err(e) => Holder::Unknown(e),
         }
     }
+
+    /// Who holds the key, from one HEAD of it that is abandoned after [`SETTLE_HEAD_TIMEOUT`].
+    /// The settle step of every stamped write goes through here, so they bound and read the HEAD
+    /// alike.
+    pub(crate) async fn settle_head<M, H>(&self, uri: &str, head: H) -> Holder<M>
+    where
+        H: Future<Output = Result<(Attributes, M), StorageError>>,
+    {
+        self.settle(bounded_head(uri, head).await)
+    }
+}
+
+/// A HEAD's answer, or a transient failure when it runs past [`SETTLE_HEAD_TIMEOUT`]. A HEAD is a
+/// safe request, so the store client retries its timeouts for the whole [`RETRY_TIMEOUT`]; a
+/// stalled store would hold a settle step that long without this bound.
+async fn bounded_head<A>(
+    uri: &str,
+    head: impl Future<Output = Result<A, StorageError>>,
+) -> Result<A, StorageError> {
+    time::timeout(SETTLE_HEAD_TIMEOUT, head)
+        .await
+        .unwrap_or_else(|elapsed| {
+            Err(StorageError::TransientExhausted {
+                uri: uri.into(),
+                source: Box::new(elapsed),
+            })
+        })
 }
 
 /// Who holds a create's key, as a HEAD of it answers.
-enum Holder {
-    /// The object is this call's own write, with its CAS token.
-    Ours(Option<String>),
+pub(crate) enum Holder<M> {
+    /// The object is this call's own write, with what the caller reads off it.
+    Ours(M),
     /// Another writer's object holds the key: a lost race.
     Other,
     /// The HEAD failed, so the holder is unknown.
