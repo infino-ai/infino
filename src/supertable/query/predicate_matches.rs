@@ -54,6 +54,11 @@ use datafusion::{
 
 use crate::supertable::manifest::SuperfileUri;
 
+/// Matched rows are handed on alone, without the others, only when they are
+/// at most this fraction of the row group: cutting every column down to more
+/// copies about as many rows as the filter above copies again.
+const SELECTS_SHARE_DIVISOR: usize = 4;
+
 /// Bytes an entry takes beside its rows: its key and the list's own.
 const ENTRY_OVERHEAD_BYTES: usize = 128;
 
@@ -89,6 +94,16 @@ impl Matches {
             0 => Self::None,
             n if n == rows.len() => Self::All,
             _ => Self::Some(rows),
+        }
+    }
+
+    /// Whether the matched rows are few enough to hand on alone: no row, or
+    /// at most a [`SELECTS_SHARE_DIVISOR`]th of the row group's.
+    pub(crate) fn selects(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::All => false,
+            Self::Some(rows) => rows.count_set_bits() * SELECTS_SHARE_DIVISOR <= rows.len(),
         }
     }
 
@@ -324,5 +339,11 @@ mod tests {
             Matches::from_mask(&BooleanArray::from(vec![true, true])),
             Matches::All
         ));
+        // Few matches are handed on alone; most of a row group is not.
+        let one_in_four = Matches::from_mask(&BooleanArray::from(vec![true, false, false, false]));
+        assert!(one_in_four.selects());
+        let half = Matches::from_mask(&BooleanArray::from(vec![true, true, false, false]));
+        assert!(!half.selects());
+        assert!(!Matches::All.selects());
     }
 }

@@ -1878,17 +1878,27 @@ impl ScanContext {
             }
         };
         let live = keep;
+        // Matches that keep most of the row group are not handed on: cutting
+        // every column down to them copies the rows the filter above copies
+        // again, where the filter alone checks the `WHERE` once and copies
+        // once. Those row groups are read as without kept matches.
         let keep = match (&self.predicate, known, match_key.clone()) {
             (None, ..) => live,
             // Matched before: its rows, without checking any.
-            (Some(_), Some(known), _) => known.kept(live, n),
+            (Some(_), Some(known), _) if known.selects() => known.kept(live, n),
+            (Some(predicate), Some(_), _) => {
+                passing_rows(predicate, &self.schema, &columns, live, n)
+            }
             // Checked on every row, deleted ones included, so the rows it
             // matches hold after a delete, and kept.
             (Some(predicate), None, Some(key)) => {
                 match every_matching_row(predicate, &self.schema, &columns, n) {
                     Some(matched) => {
                         let matched = Matches::from_mask(&matched);
-                        let keep = matched.kept(live, n);
+                        let keep = match matched.selects() {
+                            true => matched.kept(live, n),
+                            false => passing_rows(predicate, &self.schema, &columns, live, n),
+                        };
                         self.cache.keep_matches(key, matched);
                         keep
                     }
@@ -2184,13 +2194,17 @@ fn conjunct_on_rows(
             .map(|&i| schema.field(i).clone())
             .collect::<Vec<_>>(),
     ));
+    // While every row passes, the columns are checked as they are, not
+    // copied through a mask that keeps them all.
+    let every = passing.true_count() == passing.len();
     let arrays = used
         .iter()
         .map(|&i| {
-            as_scanned(
-                filter(columns[i].as_ref(), passing)?,
-                schema.field(i).data_type(),
-            )
+            let rows = match every {
+                true => Arc::clone(&columns[i]),
+                false => filter(columns[i].as_ref(), passing)?,
+            };
+            as_scanned(rows, schema.field(i).data_type())
         })
         .collect::<DfResult<Vec<_>>>()?;
     let n = passing.true_count();
