@@ -20,6 +20,7 @@ use datafusion::error::DataFusionError;
 use thiserror::Error;
 
 use crate::{
+    memory::datafusion_pool::is_spill_limit_refusal,
     storage::{StorageError, error_chain, permission_denied_in_chain},
     superfile::error::{
         BuildError as SuperfileBuildError, FtsError, ReadError, VectorError,
@@ -32,6 +33,10 @@ use crate::{
         schema::error::SchemaError,
     },
 };
+
+/// The over-budget message for a query the spill folder's limit refused: the
+/// I/O error DataFusion raises for it is not a message of the budget's own.
+const SPILL_LIMIT_REFUSAL: &str = "the query needs more spill room than its connection allows";
 
 /// Errors raised when constructing or operating against a
 /// `SupertableOptions` / `SupertableWriter`.
@@ -1147,6 +1152,8 @@ impl QueryError {
                 .and_then(QueryError::over_budget)
                 .or(match e.find_root() {
                     DataFusionError::ResourcesExhausted(m) => Some(m.as_str()),
+                    // Refused by the spill folder's limit, raised as I/O.
+                    _ if is_spill_limit_refusal(e) => Some(SPILL_LIMIT_REFUSAL),
                     _ => None,
                 }),
             _ => None,

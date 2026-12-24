@@ -118,7 +118,7 @@ use crate::{
     supertable::manifest::{part::ContentHash, term_range::prefix_upper_bound},
     utils::{
         bytes::{u32_le_at, u64_le_at},
-        terms::{BlockIndex, DictEntry, TermBlocks, for_each_in_block, lookup_in_block},
+        terms::{AscendingLookup, BlockIndex, DictEntry, TermBlocks, for_each_in_block},
         varint::{
             push_doc_facts, push_u64_varint, push_varint, read_doc_facts, read_u64_varint,
             read_varint,
@@ -712,22 +712,25 @@ impl Root {
     /// last slice whose first key is `≤ key`, if `key ≤` its last key.
     #[cfg(test)]
     pub(crate) fn slices_for_key<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a SliceRef> {
-        self.based_slices_for_key(key).map(|(_, slice)| slice)
+        self.based_slices_for_key(key).map(|(_, _, slice)| slice)
     }
 
-    /// [`Self::slices_for_key`] with each slice's layer base, which its
+    /// [`Self::slices_for_key`] with each slice's layer, by position, and that layer's base, which its
     /// stored ordinals are relative to.
     pub(crate) fn based_slices_for_key<'a>(
         &'a self,
         key: &[u8],
-    ) -> impl Iterator<Item = (u32, &'a SliceRef)> {
-        self.layers.iter().filter_map(move |seg| {
-            let i = seg
-                .slices
-                .partition_point(|s| s.first_key.as_slice() <= key);
-            let s = seg.slices.get(i.checked_sub(1)?)?;
-            (key <= s.last_key.as_slice()).then_some((seg.base, s))
-        })
+    ) -> impl Iterator<Item = (usize, u32, &'a SliceRef)> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(move |(layer, seg)| {
+                let i = seg
+                    .slices
+                    .partition_point(|s| s.first_key.as_slice() <= key);
+                let s = seg.slices.get(i.checked_sub(1)?)?;
+                (key <= s.last_key.as_slice()).then_some((layer, seg.base, s))
+            })
     }
 
     /// The slices whose key range intersects `[prefix, prefix_upper)`,
@@ -1680,10 +1683,26 @@ pub(crate) struct CheckedBlock<'a> {
 impl CheckedBlock<'_> {
     /// Where `key`'s run sits in the slice; `None` when the block has no such
     /// term.
+    #[cfg(test)]
     pub(crate) fn run_range(&self, key: &[u8]) -> Result<Option<Range<u64>>, TermIndexError> {
-        lookup_in_block(self.bytes, key)
-            .map(|entry| self.entry_run(entry))
-            .transpose()
+        Ok(self.run_ranges([key])?.pop().flatten())
+    }
+
+    /// Where the run of each of `keys`, which ascend, sits in the slice; `None` for a key the
+    /// block lacks.
+    pub(crate) fn run_ranges<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k [u8]>,
+    ) -> Result<Vec<Option<Range<u64>>>, TermIndexError> {
+        let mut block = AscendingLookup::new(self.bytes);
+        keys.into_iter()
+            .map(|key| {
+                block
+                    .lookup(key)
+                    .map(|entry| self.entry_run(entry))
+                    .transpose()
+            })
+            .collect()
     }
 
     /// Each key of the block that `wanted` takes, in order, with where its run
@@ -1858,11 +1877,24 @@ impl<'a> Slice<'a> {
 
     /// The run for `key` — tier reference and postings — `None` when the
     /// slice holds no such term.
+    #[cfg(test)]
     pub(crate) fn run(&self, key: &[u8]) -> Result<Option<Run>, TermIndexError> {
         match self.dict.lookup(key) {
             None => Ok(None),
             Some(v) => self.run_at(v).map(Some),
         }
+    }
+
+    /// [`Self::run`] of each of `keys`, which ascend.
+    pub(crate) fn runs_ascending<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k [u8]>,
+    ) -> Result<Vec<Option<Run>>, TermIndexError> {
+        self.dict
+            .lookup_ascending(keys)
+            .into_iter()
+            .map(|found| found.map(|value| self.run_at(value)).transpose())
+            .collect()
     }
 
     /// Up to `limit` terms from `start` on, `start` included (from the

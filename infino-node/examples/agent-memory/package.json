@@ -7,7 +7,7 @@
     "start": "node index.mjs"
   },
   "dependencies": {
-    "infino": "file:../..",
+    "@infino-ai/infino": "file:../..",
     "@huggingface/transformers": "^4.2.0"
   }
 }

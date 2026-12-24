@@ -23,10 +23,14 @@
 
 use std::{error::Error, io};
 
-use datafusion::{common::utils::datafusion_strsim::levenshtein, error::DataFusionError};
+use datafusion::{
+    common::{Column, SchemaError as DfSchemaError, utils::datafusion_strsim::levenshtein},
+    error::DataFusionError,
+};
 use object_store::Error as ObjectStoreError;
 
 use crate::{
+    memory::datafusion_pool::is_spill_limit_refusal,
     storage::{StorageError, error_chain, permission_denied_in_chain},
     superfile::BuildError as SuperfileBuildError,
     supertable::{
@@ -438,6 +442,65 @@ fn cap_valid_fields_list(msg: String) -> String {
     }
 }
 
+/// `e`'s message, with a missing column's error written from the error
+/// itself rather than from DataFusion's wording of it: the closest valid name
+/// suggested as the caller writes it, unqualified, and the
+/// [`MAX_LISTED_VALID_FIELDS`] closest names listed first. DataFusion lists
+/// a wide table's first names only, so the one meant would be missing.
+/// Any other message is bounded as [`cap_error_message`] bounds it.
+fn described(e: &DataFusionError) -> String {
+    let full = e.to_string();
+    let DataFusionError::SchemaError(schema, _) = e.find_root() else {
+        return cap_error_message(full);
+    };
+    let DfSchemaError::FieldNotFound {
+        field,
+        valid_fields,
+    } = schema.as_ref()
+    else {
+        return cap_error_message(full);
+    };
+    let theirs = schema.to_string();
+    let ours = field_not_found(field, valid_fields);
+    let msg = if full.contains(&theirs) {
+        full.replacen(&theirs, &ours, 1)
+    } else {
+        ours
+    };
+    truncate_to_bytes(msg, MAX_ERROR_MESSAGE_BYTES)
+}
+
+/// `No field named X.`, the closest valid name, DataFusion's hint when the
+/// name differs from a valid one only in case, and the valid names, closest
+/// first, as [`capped_column_list`] bounds them.
+fn field_not_found(field: &Column, valid_fields: &[Column]) -> String {
+    let missing = field.quoted_flat_name();
+    let names: Vec<String> = valid_fields.iter().map(Column::quoted_flat_name).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut msg = format!("{FIELD_NOT_FOUND_MARKER}{missing}");
+    match closest_name(&missing, &refs) {
+        Some(name) => msg.push_str(&format!(". {DID_YOU_MEAN} '{name}'?")),
+        None => msg.push('.'),
+    }
+    if let Some(cased) = valid_fields.iter().find(|valid| {
+        valid.name().eq_ignore_ascii_case(field.name()) && valid.name() != field.name()
+    }) {
+        msg.push_str(&format!(
+            "\nColumn names are case sensitive. You can use double quotes to refer to the {} \
+             column or disable the datafusion.sql_parser.enable_ident_normalization \
+             configuration.",
+            cased.quoted_flat_name()
+        ));
+    }
+    if !refs.is_empty() {
+        msg.push_str(&format!(
+            "\nValid fields are {}.",
+            capped_column_list(&refs, &missing)
+        ));
+    }
+    msg
+}
+
 /// Cut `msg` to at most `max` bytes on a UTF-8 boundary, appending a marker
 /// naming how many bytes were dropped. A message already within `max` is
 /// returned unchanged.
@@ -462,6 +525,10 @@ fn classify_datafusion_error(e: &DataFusionError, planning: bool) -> InfinoError
     if let DataFusionError::ResourcesExhausted(msg) = e.find_root() {
         return InfinoError::OverBudget(msg.clone());
     }
+    // A query refused by the spill folder's limit, raised as an I/O error.
+    if is_spill_limit_refusal(e) {
+        return InfinoError::OverBudget(e.find_root().to_string());
+    }
     let variant = if permission_denied_in_chain(e) {
         InfinoError::PermissionDenied
     } else if error_chain(e).any(is_failed_read) {
@@ -483,7 +550,7 @@ fn classify_datafusion_error(e: &DataFusionError, planning: bool) -> InfinoError
             _ => InfinoError::Backend,
         }
     };
-    variant(cap_error_message(e.to_string()))
+    variant(described(e))
 }
 
 /// Whether `e`, whose root `Internal` says `msg`, is DataFusion's type
@@ -790,7 +857,6 @@ impl From<MutationCommitError> for InfinoError {
 #[cfg(test)]
 mod tests {
     use arrow_schema::ArrowError;
-    use datafusion::common::{Column, SchemaError as DfSchemaError};
     use parquet::errors::ParquetError;
     use uuid::Uuid;
 
@@ -1254,6 +1320,15 @@ mod tests {
             datafusion_error(&DataFusionError::ResourcesExhausted("spill".into())),
             InfinoError::OverBudget(_)
         ));
+        // DataFusion refuses a spill past the folder's limit with an I/O error.
+        assert!(matches!(
+            datafusion_error(&DataFusionError::IoError(io::Error::other(
+                "The used disk space during the spilling process has exceeded the allowable \
+                 limit of 1.0 MB. Please try increasing the config: \
+                 `datafusion.runtime.max_temp_directory_size`."
+            ))),
+            InfinoError::OverBudget(_)
+        ));
         assert!(matches!(
             datafusion_error(&DataFusionError::NotImplemented("LATERAL".into())),
             InfinoError::Unsupported(_)
@@ -1287,9 +1362,6 @@ mod tests {
             }),
             Box::new(None),
         );
-        // The untruncated message, for a before/after size comparison.
-        let full_len = wide.to_string().len();
-        assert!(full_len > 20_000, "wide list is large: {full_len} bytes");
 
         let InfinoError::Query(msg) = datafusion_error(&wide) else {
             panic!("a schema error is the caller's query");
@@ -1392,7 +1464,7 @@ mod tests {
         };
         assert!(
             msg.contains(&format!(
-                "No field named agentconversationid. Did you mean 'conversationid'? Valid fields are {WIDE_TABLE}.conversationid, "
+                "No field named agentconversationid. Did you mean 'conversationid'?\nValid fields are {WIDE_TABLE}.conversationid, "
             )),
             "suggests the meant column and lists it first: {msg}"
         );

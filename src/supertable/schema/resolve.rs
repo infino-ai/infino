@@ -205,6 +205,9 @@ fn check_term_lengths(
         Analyzer::Pattern => (longest_pattern_run, PATTERN_TERM_MAX_BYTES),
         // Both cut a long run into pieces instead of refusing it.
         Analyzer::Standard | Analyzer::SplitByNonAlpha => return Ok(()),
+        // Cuts its long words as `standard` does, and marks a document whose
+        // path term would pass the limit instead of refusing it.
+        Analyzer::JsonPath => return Ok(()),
     };
     let longest = match array.data_type() {
         DataType::Utf8 => array

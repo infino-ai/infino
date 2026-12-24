@@ -242,6 +242,37 @@ fn a_rewrite_flips_at_once_and_compaction_converts_the_files() {
         .expect("the column can change again once converted");
 }
 
+/// Text with whitespace around a number reads as that number once the
+/// column is retyped, through the cast every read of an unconverted file
+/// makes, and compaction stores the same values, so a SQL read answers the
+/// same before and after `optimize`.
+#[test]
+fn padded_text_reads_the_same_before_and_after_optimize() {
+    let (_dir, db, table) = storage_table(
+        Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::LargeUtf8,
+            true,
+        )])),
+        IndexSpec::new(),
+    );
+    table
+        .append(
+            &batch(vec![(
+                "s",
+                strings(vec![Some("5"), Some(" 6"), Some("7 "), Some(""), Some("x")]),
+            )]),
+            None,
+        )
+        .expect("append strings");
+    db.apply_schema(TABLE, &retype("s", DataType::Int64), None)
+        .expect("retype");
+    let read = vec!["5", "6", "7", "null", "null"];
+    assert_eq!(column(&db, "s"), read, "before optimize");
+    table.optimize(&compact()).expect("optimize converts");
+    assert_eq!(column(&db, "s"), read, "after optimize");
+}
+
 #[test]
 fn retyping_back_before_optimize_reads_the_originals() {
     let (_dir, db, table) = storage_table(

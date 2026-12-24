@@ -246,3 +246,59 @@ fn json_held_as_a_string_inside_json_reads_through_a_second_call() {
         assert_eq!(names, vec!["cbr0".to_string()], "{column}");
     }
 }
+
+/// Documents with negative numbers, as values and as a numeric string.
+const SIGNED: [Option<&str>; 4] = [
+    Some(r#"{"delta":-3,"ratio":-0.5}"#),
+    Some(r#"{"delta":5,"ratio":1.5}"#),
+    Some(r#"{"delta":-2,"ratio":-2.25}"#),
+    Some(r#"{"delta":"-4"}"#),
+];
+
+/// A table named `signed` holding [`SIGNED`] under every string type.
+fn signed_table(dir: &TempDir) -> Connection {
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("resource_large", DataType::LargeUtf8, true),
+        Field::new("resource_utf8", DataType::Utf8, true),
+        Field::new("resource_view", DataType::Utf8View, true),
+        Field::new("resource_indexed", DataType::LargeUtf8, true),
+    ]));
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(LargeStringArray::from_iter(SIGNED)),
+        Arc::new(StringArray::from_iter(SIGNED)),
+        Arc::new(StringViewArray::from_iter(SIGNED)),
+        Arc::new(LargeStringArray::from_iter(SIGNED)),
+    ];
+    let batch = RecordBatch::try_new(schema.clone(), columns).expect("batch");
+    let signed = db
+        .create_table("signed", schema, IndexSpec::new().fts("resource_indexed"))
+        .expect("create_table");
+    signed.append(&batch, None).expect("append");
+    db
+}
+
+#[test]
+fn a_negative_number_filters_and_aggregates_on_every_string_type() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = signed_table(&dir);
+    for column in JSON_COLUMNS {
+        let below_zero = only_i64(
+            &db,
+            &format!("SELECT count(*) FROM signed WHERE json_get_int({column}, 'delta') < 0"),
+        );
+        assert_eq!(below_zero, 3, "{column}");
+        let total = only_i64(
+            &db,
+            &format!("SELECT sum(json_get_int({column}, 'delta')) FROM signed"),
+        );
+        assert_eq!(total, -4, "{column}");
+        let lowest = only_i64(
+            &db,
+            &format!(
+                "SELECT CAST(min(json_get_float({column}, 'ratio')) * 100 AS BIGINT) FROM signed"
+            ),
+        );
+        assert_eq!(lowest, -225, "{column}");
+    }
+}
