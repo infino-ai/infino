@@ -844,4 +844,20 @@ mod tests {
         assert_eq!(kept.len(), 0);
         assert_eq!(budget.used(), 0);
     }
+
+    /// A budget already past its limit, as memory granted without a check can take it, hands a
+    /// reader back unkept instead of failing to keep it.
+    #[test]
+    fn a_reader_opened_past_the_limit_is_not_kept() {
+        let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
+        let limit = budget.limit().expect("bounded");
+        budget.grow_unchecked(limit + 1);
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
+        kept.attach(&budget);
+        let a = reader();
+        assert!(Arc::ptr_eq(&kept.keep(fresh_uri(), Arc::clone(&a)), &a));
+        assert_eq!(kept.len(), 0);
+        assert_eq!(budget.used(), limit + 1, "nothing charged for it");
+        budget.release(limit + 1);
+    }
 }
