@@ -1964,7 +1964,7 @@ impl SqlLayout {
 }
 
 /// Whether `data_type` holds strings or bytes.
-fn is_string_or_binary(data_type: &DataType) -> bool {
+pub(crate) fn is_string_or_binary(data_type: &DataType) -> bool {
     matches!(
         data_type,
         DataType::Utf8

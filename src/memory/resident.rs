@@ -49,6 +49,7 @@ use crate::{
     runtime_bridge::collect_on_query_workers,
     runtime_metrics::rss::{
         cgroup_memory_limit_bytes, purge_allocator, purge_at_once, status_anon_rss_bytes,
+        total_memory_bytes,
     },
 };
 
@@ -163,6 +164,20 @@ fn limit_cell() -> &'static AtomicU64 {
 pub(crate) fn process_limit() -> Option<u64> {
     let limit = limit_cell().load(Ordering::Relaxed);
     (limit != NO_LIMIT).then_some(limit)
+}
+
+/// The process's SQL memory limit, else the host's memory (read once);
+/// `None` when neither is known. What a cache sized from memory takes its
+/// share of.
+pub(crate) fn memory_limit() -> Option<u64> {
+    static HOST: OnceLock<Option<u64>> = OnceLock::new();
+    process_limit().or_else(|| *HOST.get_or_init(total_memory_bytes))
+}
+
+/// `percent` of `bytes`, computed wide so it neither overflows nor rounds
+/// the bytes away.
+pub(crate) fn percent_of(bytes: u64, percent: u64) -> u64 {
+    u64::try_from(u128::from(bytes) * u128::from(percent) / u128::from(PERCENT)).unwrap_or(bytes)
 }
 
 /// Replace the resolved limit; `None` sets none.

@@ -4,7 +4,7 @@
 //! The rows a `WHERE` matched in a row group, kept across statements.
 //!
 //! A statement repeated over kept decoded columns checks its `WHERE` on every
-//! row again: `URL LIKE '%google%'` scans the text of every URL, every time,
+//! row again: `body LIKE '%error%'` scans the text of every row, every time,
 //! though a superfile's rows never change. The scan of kept columns
 //! ([`CachedScanExec`]) keeps, per row group, which rows a `WHERE` matched,
 //! and a later statement with the same `WHERE` takes them from here: it skips
@@ -20,10 +20,10 @@
 //! form says all that decides them, is kept: one built of columns, literals
 //! and the plain operators ([`predicate_key`]). A filter whose value comes
 //! from the statement as it runs (a join's or a top-k's tightening bound, a
-//! subquery's result) or any function call is checked as before. Two `WHERE`s share entries only when they
-//! are the same expression, literals and types included; the columns are
-//! named rather than placed, so the same `WHERE` under another projection
-//! finds them.
+//! subquery's result) or any function call is checked as before. Two
+//! `WHERE`s share entries only when they are the same expression, literals
+//! and types included; the columns are named rather than placed, so the
+//! same `WHERE` under another projection finds them.
 //!
 //! [`CachedScanExec`]: super::exec::cached_scan_exec::CachedScanExec
 

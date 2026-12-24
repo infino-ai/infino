@@ -13,8 +13,8 @@
 //!
 //! ```text
 //!   HashJoinExec                               HashJoinExec
-//!     CachedScanExec orders    0.3 GB            CachedScanExec orders   0.3 GB
-//!     CachedScanExec lineitem  1.0 GB            DataSourceExec lineitem (Parquet)
+//!     CachedScanExec small     0.3 GB            CachedScanExec small    0.3 GB
+//!     CachedScanExec large     1.0 GB            DataSourceExec large (Parquet)
 //!   1.3 GB over a 1 GB cache: nothing stays    0.3 GB kept, and read again from it
 //! ```
 //!

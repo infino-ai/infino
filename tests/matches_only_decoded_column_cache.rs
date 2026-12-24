@@ -19,7 +19,9 @@ use infino::{
     arrow_array::{Array, Int64Array, RecordBatch, StringArray},
     arrow_schema::{DataType, Field, Schema},
     connect,
-    test_helpers::plans::{decoded_columns_config, explain_text, plan_count},
+    test_helpers::plans::{
+        count_of, decoded_columns_config, explain_text, int64_column, plan_count,
+    },
 };
 use tempfile::TempDir;
 
@@ -83,33 +85,6 @@ fn expected(after_delete: bool) -> Vec<i64> {
         .collect()
 }
 
-/// The count `sql` returns.
-fn count_of(conn: &infino::Connection, sql: &str) -> i64 {
-    conn.query_sql(sql)
-        .unwrap_or_else(|e| panic!("{sql}: {e}"))
-        .iter()
-        .find(|b| b.num_rows() > 0)
-        .and_then(|b| b.column(0).as_any().downcast_ref::<Int64Array>())
-        .expect("a count")
-        .value(0)
-}
-
-/// The `id` column across `batches`, in order.
-fn ids(batches: &[RecordBatch]) -> Vec<i64> {
-    batches
-        .iter()
-        .flat_map(|b| {
-            let ids = b
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("id")
-                .clone();
-            (0..ids.len()).map(move |i| ids.value(i))
-        })
-        .collect()
-}
-
 #[test]
 fn a_scan_too_large_to_keep_keeps_what_its_where_matched() {
     let config = decoded_columns_config(KEPT_BYTES);
@@ -154,9 +129,12 @@ fn a_scan_too_large_to_keep_keeps_what_its_where_matched() {
         "{first}"
     );
     for run in ["keeping the matches", "from the matches", "again"] {
-        let got = ids(&conn
-            .query_sql(SELECT)
-            .unwrap_or_else(|e| panic!("{run}: {e}")));
+        let got = int64_column(
+            &conn
+                .query_sql(SELECT)
+                .unwrap_or_else(|e| panic!("{run}: {e}")),
+            "id",
+        );
         assert_eq!(got, expected(false), "{run}");
     }
     // Every row group's matches are kept; the row groups with none are not
@@ -186,9 +164,12 @@ fn a_scan_too_large_to_keep_keeps_what_its_where_matched() {
     t.delete((col("id") % lit(DELETED_EVERY)).eq(lit(DELETED_REMAINDER)))
         .expect("delete");
     for run in ["after the delete", "again"] {
-        let got = ids(&conn
-            .query_sql(SELECT)
-            .unwrap_or_else(|e| panic!("{run}: {e}")));
+        let got = int64_column(
+            &conn
+                .query_sql(SELECT)
+                .unwrap_or_else(|e| panic!("{run}: {e}")),
+            "id",
+        );
         assert_eq!(got, expected(true), "{run}");
     }
 

@@ -13,10 +13,10 @@ use std::sync::Arc;
 
 use infino::{
     Connection, IndexSpec,
-    arrow_array::{Array, Int64Array, RecordBatch},
+    arrow_array::{Int64Array, RecordBatch},
     arrow_schema::{DataType, Field, Schema},
     connect,
-    test_helpers::plans::{decoded_columns_config, explain_text},
+    test_helpers::plans::{count_of, decoded_columns_config, explain_text},
 };
 use tempfile::TempDir;
 
@@ -73,17 +73,6 @@ fn table(conn: &Connection, name: &str) {
         .unwrap_or_else(|e| panic!("append {name}: {e}"));
 }
 
-/// The join's one count.
-fn count(conn: &Connection) -> i64 {
-    let batches = conn.query_sql(&join()).expect("join");
-    batches
-        .iter()
-        .find(|b| b.num_rows() > 0)
-        .and_then(|b| b.column(0).as_any().downcast_ref::<Int64Array>())
-        .expect("a count")
-        .value(0)
-}
-
 /// Rows both tables keep: `v` is the same in both for a `k`, so those whose
 /// `v` is a multiple of both.
 fn expected() -> i64 {
@@ -119,7 +108,7 @@ fn a_join_whose_columns_fit_the_cache_only_apart_keeps_one_side() {
     // Together they don't fit: one side reads through the Parquet scan, on
     // every run, and the answer is the same on each.
     for run in ["first", "second", "third"] {
-        assert_eq!(count(&conn), expected(), "{run} run");
+        assert_eq!(count_of(&conn, &join()), expected(), "{run} run");
         let joined = explain_text(&conn, "EXPLAIN", &join());
         assert_eq!(joined.matches(CACHED_SCAN).count(), 1, "{run}: {joined}");
         assert_eq!(joined.matches(PARQUET_SCAN).count(), 1, "{run}: {joined}");

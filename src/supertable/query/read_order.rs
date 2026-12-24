@@ -8,7 +8,7 @@
 //!
 //! DataFusion hands a sort down to the scan below it
 //! (`ExecutionPlan::try_pushdown_sort`) only through nodes that pass it on,
-//! and on DataFusion 54 a `FilterExec` doesn't, though a filter keeps its
+//! and on DataFusion 56 a `FilterExec` doesn't, though a filter keeps its
 //! rows in order. A `WHERE` the index doesn't answer leaves one between the
 //! top-k and the scan, so the scan never learns of the sort and reads in
 //! file order. This rule tells it: from a top-k whose first key is a column,

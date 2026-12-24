@@ -20,7 +20,7 @@ use infino::{
     arrow_array::{Array, Int64Array, RecordBatch, StringArray},
     arrow_schema::{DataType, Field, Schema},
     connect,
-    test_helpers::plans::{decoded_columns_config, explain_text, plan_count},
+    test_helpers::plans::{decoded_columns_config, explain_text, int64_column, plan_count},
 };
 use tempfile::TempDir;
 
@@ -119,21 +119,6 @@ fn select(word: &str) -> String {
     format!("SELECT id FROM t WHERE url LIKE '%{word}%' AND n <> 0 ORDER BY id")
 }
 
-/// The `id` column across `batches`, in order.
-fn ids(batches: &[RecordBatch]) -> Vec<i64> {
-    batches
-        .iter()
-        .flat_map(|b| {
-            let ids = b
-                .column_by_name("id")
-                .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-                .expect("id")
-                .clone();
-            (0..ids.len()).map(move |i| ids.value(i))
-        })
-        .collect()
-}
-
 /// The row groups an analyzed plan's scan counts as matched before.
 fn matched_before(plan: &str) -> usize {
     plan_count(plan, MATCHED_BEFORE)
@@ -158,9 +143,12 @@ fn phrase_column(batches: &[RecordBatch]) -> Vec<String> {
 
 /// `sql`'s ids, checked against `want` under `label`.
 fn check(conn: &Connection, sql: &str, want: &[i64], label: &str) {
-    let got = ids(&conn
-        .query_sql(sql)
-        .unwrap_or_else(|e| panic!("{label}: {e}")));
+    let got = int64_column(
+        &conn
+            .query_sql(sql)
+            .unwrap_or_else(|e| panic!("{label}: {e}")),
+        "id",
+    );
     assert_eq!(got, want, "{label}");
 }
 

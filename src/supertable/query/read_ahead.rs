@@ -3503,15 +3503,18 @@ mod tests {
         // From the last chunk of row group 2 into row group 3.
         let last = chunks(&meta, 2).pop().expect("a chunk");
         let first = chunks(&meta, 3)[0].clone();
+        let across = last.end - 1..first.start + 1;
         reader
-            .get_byte_ranges(vec![last.end - 1..first.start + 1])
+            .get_byte_ranges(vec![across])
             .await
             .expect("read across");
         settle(&reader).await;
         let next = row_group_span(meta.row_group(3));
         let advised = superfile.advised();
         assert!(
-            !advised.iter().any(|r| r.start < next.end && next.start < r.end),
+            !advised
+                .iter()
+                .any(|r| r.start < next.end && next.start < r.end),
             "row group 3 asked for: {advised:?}"
         );
     }

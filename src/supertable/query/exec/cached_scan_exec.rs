@@ -159,6 +159,7 @@ use crate::{
     supertable::{
         error::QueryError,
         manifest::{ManifestSnapshot, SectionWalkHold, SuperfileUri, hll::HllSketch},
+        options::is_string_or_binary,
         query::{
             column_cache::{ColumnKey, DecodedColumnCache, RowGroupKey},
             exec::common::{hit_output_schema, read_file_row_group, take_file_columns},
@@ -1952,18 +1953,7 @@ impl ScanContext {
         };
         let keep = match &unit.file.selected {
             Some(selected) => Some(selected_mask(selected, &unit.rows)),
-            None => {
-                let mut keep: Option<BooleanBufferBuilder> = None;
-                for row in unit.file.tombstones.range(unit.rows.clone()) {
-                    let mask = keep.get_or_insert_with(|| {
-                        let mut mask = BooleanBufferBuilder::new(n);
-                        mask.append_n(n, true);
-                        mask
-                    });
-                    mask.set_bit((row - start) as usize, false);
-                }
-                keep.map(|mut mask| BooleanArray::new(mask.finish(), None))
-            }
+            None => live_rows(unit),
         };
         let live = keep;
         // Matches that keep most of the row group are not handed on: cutting
@@ -2060,17 +2050,7 @@ impl ScanContext {
         let fields = self.schema.fields();
         let n = unit.rows.len();
         let start = unit.rows.start;
-        let mut live: Option<BooleanBufferBuilder> = None;
-        for row in unit.file.tombstones.range(unit.rows.clone()) {
-            let mask = live.get_or_insert_with(|| {
-                let mut mask = BooleanBufferBuilder::new(n);
-                mask.append_n(n, true);
-                mask
-            });
-            mask.set_bit((row - start) as usize, false);
-        }
-        let live = live.map(|mut mask| BooleanArray::new(mask.finish(), None));
-        let keep = known.kept(live, n);
+        let keep = known.kept(live_rows(unit), n);
         let rows = keep.as_ref().map_or(n, BooleanArray::true_count);
         let mut columns: Vec<Option<ArrayRef>> = Vec::with_capacity(fields.len());
         let mut missing = Vec::new();
@@ -2106,23 +2086,7 @@ impl ScanContext {
                         .set_indices()
                         .map(|at| start + at as u32)
                         .collect();
-                    let names: Vec<&str> =
-                        missing.iter().map(|&i| fields[i].name().as_str()).collect();
-                    let stored = hit_output_schema(&self.manifest.stored_schema(), &names)?;
-                    take_file_columns(
-                        &self.manifest,
-                        &unit.file.reader,
-                        rows,
-                        &names,
-                        &stored,
-                        &self.op_stats,
-                    )
-                    .await?
-                    .columns()
-                    .iter()
-                    .zip(&missing)
-                    .map(|(array, &i)| as_scan_type(array, fields[i].data_type()))
-                    .collect::<DfResult<Vec<_>>>()?
+                    self.read_rows_from_pages(unit, rows, &missing).await?
                 }
                 _ => {
                     let decoded = spawn(
@@ -2163,6 +2127,42 @@ impl ScanContext {
         )?)
     }
 
+    /// The `missing` columns of `unit`'s rows `rows` (file row numbers,
+    /// ascending), read from the pages for just those rows, as the scan
+    /// returns them; nothing is kept.
+    async fn read_rows_from_pages(
+        &self,
+        unit: &RowGroupUnit,
+        rows: Vec<u32>,
+        missing: &[usize],
+    ) -> DfResult<Vec<ArrayRef>> {
+        let fields = self.schema.fields();
+        let wanted = rows.len();
+        let names: Vec<&str> = missing.iter().map(|&i| fields[i].name().as_str()).collect();
+        let stored = hit_output_schema(&self.manifest.stored_schema(), &names)?;
+        let taken = take_file_columns(
+            &self.manifest,
+            &unit.file.reader,
+            rows,
+            &names,
+            &stored,
+            &self.op_stats,
+        )
+        .await?;
+        if taken.num_rows() != wanted {
+            return Err(DataFusionError::Internal(format!(
+                "read {} rows of a row group for {wanted} chosen ones",
+                taken.num_rows()
+            )));
+        }
+        taken
+            .columns()
+            .iter()
+            .zip(missing)
+            .map(|(array, &i)| as_scan_type(array, fields[i].data_type()))
+            .collect()
+    }
+
     /// The `selected` rows of `unit`'s row group: the `missing` columns read
     /// from the pages for just those rows and not kept, the others taken from
     /// the kept `columns`. The cache remembers the row group, so the next scan
@@ -2180,27 +2180,11 @@ impl ScanContext {
         let fields = self.schema.fields();
         let rows: Vec<u32> = selected.range(unit.rows.clone()).collect();
         let chosen = rows.len();
-        let names: Vec<&str> = missing.iter().map(|&i| fields[i].name().as_str()).collect();
-        let stored = hit_output_schema(&self.manifest.stored_schema(), &names)?;
-        let taken = take_file_columns(
-            &self.manifest,
-            &unit.file.reader,
-            rows,
-            &names,
-            &stored,
-            &self.op_stats,
-        )
-        .await?;
-        if taken.num_rows() != chosen {
-            return Err(DataFusionError::Internal(format!(
-                "read {} rows of a row group for {chosen} chosen ones",
-                taken.num_rows()
-            )));
-        }
+        let taken = self.read_rows_from_pages(unit, rows, &missing).await?;
         let mask = selected_mask(selected, &unit.rows);
-        // `missing` lists the absent columns in schema order, as the take
+        // `missing` lists the absent columns in schema order, as the read
         // returned them.
-        let mut taken = taken.columns().iter();
+        let mut taken = taken.into_iter();
         let columns = columns
             .into_iter()
             .zip(fields)
@@ -2208,12 +2192,9 @@ impl ScanContext {
                 // A column kept as a dictionary comes out as the scan's
                 // strings.
                 Some(kept) => as_scanned(filter(kept.as_ref(), &mask)?, field.data_type()),
-                None => {
-                    let array = taken
-                        .next()
-                        .ok_or_else(|| DataFusionError::Internal("a column was not read".into()))?;
-                    as_scan_type(array, field.data_type())
-                }
+                None => taken
+                    .next()
+                    .ok_or_else(|| DataFusionError::Internal("a column was not read".into())),
             })
             .collect::<DfResult<Vec<_>>>()?;
         RecordBatch::try_new_with_options(
@@ -2312,6 +2293,22 @@ fn matching_rows(
     Ok(passing)
 }
 
+/// Which of `unit`'s rows are live: `None` when none is deleted.
+fn live_rows(unit: &RowGroupUnit) -> Option<BooleanArray> {
+    let n = unit.rows.len();
+    let start = unit.rows.start;
+    let mut live: Option<BooleanBufferBuilder> = None;
+    for row in unit.file.tombstones.range(unit.rows.clone()) {
+        let mask = live.get_or_insert_with(|| {
+            let mut mask = BooleanBufferBuilder::new(n);
+            mask.append_n(n, true);
+            mask
+        });
+        mask.set_bit((row - start) as usize, false);
+    }
+    live.map(|mut mask| BooleanArray::new(mask.finish(), None))
+}
+
 /// A mask keeping every one of `rows` rows.
 fn all_rows(rows: usize) -> BooleanArray {
     BooleanArray::new(BooleanBuffer::new_set(rows), None)
@@ -2323,17 +2320,8 @@ fn all_rows(rows: usize) -> BooleanArray {
 /// a type whose zeros aren't valid values (nested types), which is read.
 fn placeholder(data_type: &DataType, rows: usize) -> Option<ArrayRef> {
     let flat = data_type.is_primitive()
-        || matches!(
-            data_type,
-            DataType::Boolean
-                | DataType::Utf8
-                | DataType::LargeUtf8
-                | DataType::Utf8View
-                | DataType::Binary
-                | DataType::LargeBinary
-                | DataType::BinaryView
-                | DataType::FixedSizeBinary(_)
-        );
+        || matches!(data_type, DataType::Boolean)
+        || is_string_or_binary(data_type);
     if !flat {
         return None;
     }
@@ -2527,6 +2515,13 @@ impl CachedScanExec {
     /// column's bounds over the rows that matched, where those were kept
     /// ([`with_matched_bounds`]).
     pub(crate) fn with_predicate(&self, predicate: Arc<dyn PhysicalExpr>) -> Self {
+        self.checking(predicate, self.context.answers.clone())
+    }
+
+    /// This scan checking `predicate` ([`Self::with_predicate`]), answering
+    /// it whole for the columns `answers` marks when given
+    /// ([`Self::answering`]).
+    fn checking(&self, predicate: Arc<dyn PhysicalExpr>, answers: Option<Arc<[bool]>>) -> Self {
         let context = &self.context;
         let predicate_key = predicate_key(&predicate);
         // The sort column a read best first is for; not a read by id block,
@@ -2548,7 +2543,7 @@ impl CachedScanExec {
             dictionaries: context.dictionaries.clone(),
             sort_column: predicate_key.as_ref().and(sort).map(|(at, ..)| at),
             keeps_columns: context.keeps_columns,
-            answers: context.answers.clone(),
+            answers,
             predicate_key,
             predicate: Some(predicate),
             decoding: Mutex::default(),
@@ -2584,25 +2579,7 @@ impl CachedScanExec {
         if wanted.len() != self.context.schema.fields().len() {
             return None;
         }
-        let scan = self.with_predicate(predicate);
-        let context = &scan.context;
-        Some(Self {
-            context: Arc::new(ScanContext {
-                schema: Arc::clone(&context.schema),
-                manifest: Arc::clone(&context.manifest),
-                op_stats: context.op_stats.clone(),
-                cache: Arc::clone(&context.cache),
-                schema_id: context.schema_id,
-                dictionaries: context.dictionaries.clone(),
-                predicate: context.predicate.clone(),
-                predicate_key: context.predicate_key.clone(),
-                sort_column: context.sort_column,
-                keeps_columns: context.keeps_columns,
-                answers: Some(wanted),
-                decoding: Mutex::default(),
-            }),
-            ..scan
-        })
+        Some(self.checking(predicate, Some(wanted)))
     }
 
     /// Whether the scan checks a `WHERE` itself ([`Self::with_predicate`]).

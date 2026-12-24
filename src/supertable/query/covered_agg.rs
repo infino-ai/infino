@@ -741,8 +741,9 @@ fn try_rewrite(
 /// aggregates share there: `SUM(c), SUM(c + 1)` over an `int16` aggregate
 /// `CAST(c AS Int64)` computed once below them). The same aggregate, read
 /// straight off the projection's input, with the same output schema; `None`
-/// for any other input, or when the aggregate doesn't rebuild over it. An alias inside an aggregate's arguments, which
-/// names nothing in its output, is dropped.
+/// for any other input, or when the aggregate doesn't rebuild over it. An
+/// alias inside an aggregate's arguments, which names nothing in its output,
+/// is dropped.
 fn inline_input_projection(agg: &Aggregate) -> DfResult<Option<Aggregate>> {
     let LogicalPlan::Projection(projection) = agg.input.as_ref() else {
         return Ok(None);
@@ -760,7 +761,7 @@ fn inline_input_projection(agg: &Aggregate) -> DfResult<Option<Aggregate>> {
         }
         named.insert(
             Column::new(qualifier.cloned(), field.name()),
-            strip_aliases(expr)?,
+            expr.clone().unalias_nested().data,
         );
     }
     let inline = |expr: &Expr| -> DfResult<Expr> {
@@ -779,10 +780,11 @@ fn inline_input_projection(agg: &Aggregate) -> DfResult<Option<Aggregate>> {
         // The aggregate keeps its own output names: only what is inside an
         // output loses its aliases.
         match inlined {
-            Expr::Alias(alias) => {
-                Ok(strip_aliases(&alias.expr)?.alias_qualified(alias.relation, alias.name))
-            }
-            other => strip_aliases(&other),
+            Expr::Alias(alias) => Ok((*alias.expr)
+                .unalias_nested()
+                .data
+                .alias_qualified(alias.relation, alias.name)),
+            other => Ok(other.unalias_nested().data),
         }
     };
     let group_expr = agg
@@ -804,19 +806,6 @@ fn inline_input_projection(agg: &Aggregate) -> DfResult<Option<Aggregate>> {
         Arc::clone(&agg.schema),
     )
     .ok())
-}
-
-/// `expr` with every alias inside it dropped.
-fn strip_aliases(expr: &Expr) -> DfResult<Expr> {
-    Ok(expr
-        .clone()
-        .transform_up(|node| {
-            Ok(match node {
-                Expr::Alias(alias) => Transformed::yes(*alias.expr),
-                other => Transformed::no(other),
-            })
-        })?
-        .data)
 }
 
 /// An ungrouped `agg` with each `SUM(x + k)`, `SUM(k + x)` and `SUM(x - k)`

@@ -18,7 +18,7 @@ use infino::{
     arrow_schema::{DataType, Field, Schema},
     connect_with,
     test_helpers::{
-        plans::{explain_text, plan_count},
+        plans::{count_of, explain_text, plan_count},
         xorshift,
     },
 };
@@ -60,17 +60,6 @@ fn bloom_matched(plan: &str) -> usize {
     plan_count(&rest[arrow..], " ")
 }
 
-/// The count `sql` returns.
-fn count(conn: &infino::Connection, sql: &str) -> i64 {
-    conn.query_sql(sql)
-        .unwrap_or_else(|e| panic!("{sql}: {e}"))
-        .iter()
-        .find(|b| b.num_rows() > 0)
-        .and_then(|b| b.column(0).as_any().downcast_ref::<Int64Array>())
-        .expect("a count")
-        .value(0)
-}
-
 #[test]
 fn an_equality_a_bloom_filter_rules_out_skips_the_row_group() {
     let dir = TempDir::new().expect("tempdir");
@@ -106,7 +95,7 @@ fn an_equality_a_bloom_filter_rules_out_skips_the_row_group() {
     let mut weighed = 0;
     for &id in held.iter().step_by(held.len() / PROBES).take(PROBES) {
         let sql = format!("SELECT count(*) AS n FROM t WHERE id = {id}");
-        assert!(count(&conn, &sql) >= 1, "{sql}");
+        assert!(count_of(&conn, &sql) >= 1, "{sql}");
         let plan = explain_text(&conn, "EXPLAIN ANALYZE", &sql);
         kept += bloom_matched(&plan);
         weighed += bloom_total(&plan);
@@ -124,6 +113,6 @@ fn an_equality_a_bloom_filter_rules_out_skips_the_row_group() {
         .collect();
     for id in absent {
         let sql = format!("SELECT count(*) AS n FROM t WHERE id = {id}");
-        assert_eq!(count(&conn, &sql), 0, "{sql}");
+        assert_eq!(count_of(&conn, &sql), 0, "{sql}");
     }
 }

@@ -2795,7 +2795,6 @@ mod tests {
         (schema, batch)
     }
 
-    /// Whether each column chunk of each row group carries a dictionary page.
     /// Bytes of every column chunk of `body`, compressed: its pages and
     /// dictionaries, not the bloom filters it writes beside them.
     fn chunk_bytes(body: &EncodedBody) -> i64 {
@@ -2807,6 +2806,7 @@ mod tests {
             .sum()
     }
 
+    /// Whether each column chunk of each row group carries a dictionary page.
     fn dictionaries(body: &EncodedBody) -> Vec<Vec<(String, bool)>> {
         body.metadata
             .row_groups()

@@ -2,12 +2,13 @@
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
 //! A statement's plan as `EXPLAIN` prints it, the counts an analyzed plan's
-//! operators print, and a host configuration that sizes the process's
-//! decoded-column cache, for the tests of what a scan reads.
+//! operators print, a statement's count and integer column, and a host
+//! configuration that sizes the process's decoded-column cache, for the
+//! tests of what a scan reads.
 
 use std::fs;
 
-use arrow_array::{Array, StringArray};
+use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use tempfile::TempDir;
 
 use crate::catalog::Connection;
@@ -32,6 +33,34 @@ pub fn explain_text(conn: &Connection, explain: &str, sql: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The count `sql` returns: the first value of its first column, an
+/// `Int64`. Panics when the statement fails or returns none.
+pub fn count_of(conn: &Connection, sql: &str) -> i64 {
+    conn.query_sql(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .iter()
+        .find(|b| b.num_rows() > 0)
+        .and_then(|b| b.column(0).as_any().downcast_ref::<Int64Array>())
+        .unwrap_or_else(|| panic!("{sql}: a count"))
+        .value(0)
+}
+
+/// The `Int64` column `name` across `batches`, in order. Panics when a batch
+/// holds no such column.
+pub fn int64_column(batches: &[RecordBatch], name: &str) -> Vec<i64> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            let column = b
+                .column_by_name(name)
+                .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+                .unwrap_or_else(|| panic!("an Int64 column {name}"))
+                .clone();
+            (0..column.len()).map(move |i| column.value(i))
+        })
+        .collect()
 }
 
 /// The whole number an analyzed plan prints right after `metric` (its name

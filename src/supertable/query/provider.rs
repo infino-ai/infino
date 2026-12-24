@@ -7043,9 +7043,9 @@ impl TableProvider for SupertableProvider {
         // here too: its scan of kept columns reads every file through the reader planning holds,
         // so past the share the Parquet scan, which opens files as it reaches them, reads them
         // instead. Of a file with deleted rows it leaves, planning reads only its row group sizes,
-        // for the row selection that skips them, and lets its reader go. The first file is always opened here: a scan under a
-        // `LIMIT` or a top-k decides its row filter from the column sizes of the files planning
-        // opened.
+        // for the row selection that skips them, and lets its reader go. The first file is always
+        // opened here: a scan under a `LIMIT` or a top-k decides its row filter from the column
+        // sizes of the files planning opened.
         let planning_share = (self.read_rows.is_none()
             && top_k_rows.is_none()
             && matches!(*candidate_plan, CandidatePlan::Unbounded)
@@ -7614,10 +7614,12 @@ impl TableProvider for SupertableProvider {
         // No predicate is attached to the source. DataFusion hands it the
         // `FilterExec` predicate for statistics pruning, and as a row filter
         // only under a `LIMIT` (see `RowFilterUnderTopK`).
-        // A row group's bloom filters are read, a range of their own, only where
-        // they can rule out row groups the manifest can't: a file of one row
-        // group that survived its pruning holds a value the filter would only
-        // confirm.
+        // A bloom filter is a read of its own, ahead of the row group's: on
+        // object storage, a round trip. In a file of one row group it can
+        // save no more than that row group's reads of the same file, small
+        // for the small files of small commits, so the filters are read only
+        // when some file of the scan holds more than one row group. The
+        // source reads them for every file of the scan or for none.
         let bloom_filters = superfiles
             .iter()
             .any(|seg| seg.prepared.shape.row_counts.len() > 1);
