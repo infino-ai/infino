@@ -39,11 +39,12 @@ const PURGE_DELAY_OPTION: i32 = 15;
 const ROWS: i64 = 1 << 20;
 /// Compares every pair of rows, about 5 * 10^11, holding little: it runs until cancelled.
 const SLOW_QUERY: &str = "SELECT count(*) FROM numbers a JOIN numbers b ON a.n < b.n";
-/// The limit over the process's memory at rest, in percent. Near: the process sits past three
-/// quarters of the limit, and the fifth above rest still holds the join's build side, the
-/// [`ROWS`] values of one side and their batches, so the statement is not refused. Far: nowhere
-/// near that.
-const NEAR_LIMIT_PERCENT: u64 = 120;
+/// Near the limit: the statement's peak, measured far from the limit, is this share of the limit
+/// in percent. Past three quarters, so freed memory goes back at once, and a quarter of headroom
+/// over the peak, so the statement is not refused. A fixed share over the memory at rest left too
+/// little room in a coverage build, whose counters grow the statement past it.
+const NEAR_LIMIT_PEAK_PERCENT: u64 = 80;
+/// Far from the limit, over the process's memory at rest, in percent: nowhere near it.
 const FAR_LIMIT_PERCENT: u64 = 10_000;
 /// Longest the sampler may take to switch, either way: many samples.
 const SWITCHES_WITHIN: Duration = Duration::from_secs(10);
@@ -60,15 +61,15 @@ fn freed_memory_goes_back_at_once_only_while_a_statement_runs_near_the_limit() {
 
     // Far from the limit, the statement's freed memory waits as usual.
     set_process_memory_limit(Some(resting_bytes() / PERCENT * FAR_LIMIT_PERCENT));
-    let delays = run_until(&db, |started| started.elapsed() >= RUNS_FAR_FOR);
+    let (delays, peak) = run_until(&db, |started| started.elapsed() >= RUNS_FAR_FOR);
     assert!(
         delays.iter().all(|&delay| delay == usual),
         "far from the limit the delay stays {usual}: {delays:?}"
     );
 
     // Near it, the statement's freed memory goes back at once.
-    set_process_memory_limit(Some(resting_bytes() / PERCENT * NEAR_LIMIT_PERCENT));
-    let delays = run_until(&db, |started| {
+    set_process_memory_limit(Some(peak / NEAR_LIMIT_PEAK_PERCENT * PERCENT));
+    let (delays, _) = run_until(&db, |started| {
         purge_delay() == 0 || started.elapsed() >= SWITCHES_WITHIN
     });
     assert!(
@@ -91,20 +92,22 @@ fn freed_memory_goes_back_at_once_only_while_a_statement_runs_near_the_limit() {
 }
 
 /// Runs [`SLOW_QUERY`] until `done`, polled with the time it started, and returns the purge delays
-/// read meanwhile, one per poll.
-fn run_until(db: &Connection, done: impl Fn(Instant) -> bool + Send + 'static) -> Vec<i64> {
+/// read meanwhile, one per poll, and the most anonymous resident memory the process held then.
+fn run_until(db: &Connection, done: impl Fn(Instant) -> bool + Send + 'static) -> (Vec<i64>, u64) {
     let cancel = QueryCancel::new();
     let watcher = thread::spawn({
         let cancel = cancel.clone();
         move || {
             let started = Instant::now();
             let mut delays = Vec::new();
+            let mut peak = rss_anon_bytes();
             while !done(started) {
                 thread::sleep(POLL);
                 delays.push(purge_delay());
+                peak = peak.max(rss_anon_bytes());
             }
             cancel.cancel();
-            delays
+            (delays, peak)
         }
     });
     let err = db
