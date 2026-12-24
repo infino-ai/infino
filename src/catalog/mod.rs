@@ -52,7 +52,7 @@ use datafusion::{
     },
     error::DataFusionError,
     execution::{context::SQLOptions, session_state::SessionState},
-    logical_expr::{BinaryExpr, Operator},
+    logical_expr::{BinaryExpr, LogicalPlan, Operator},
     prelude::{Expr, SessionContext},
     sql::{
         parser::{DFParserBuilder, Statement as DFStatement},
@@ -141,7 +141,7 @@ use crate::{
     InfinoError,
     config::{self, Config, DEFAULT_CONNECTION_BUDGET_BYTES},
     error::{datafusion_error, datafusion_planning_error},
-    memory::{ConnectionMemoryBudget, SqlSpill},
+    memory::{ConnectionMemoryBudget, SqlSpill, datafusion_pool::REPARTITION_FILE_MIN_BYTES},
     runtime_bridge::{bridge_on_runtime, bridge_sync_to_async, carry_span, shared_io_runtime},
     runtime_metrics::{
         io::{UsageMeter, UsageSnapshot},
@@ -163,6 +163,7 @@ use crate::{
     supertable::{
         Supertable as SupertableHandle,
         gc::RECLAIM_CONCURRENCY,
+        handle::TableSize,
         manifest::{
             ManifestLoadError, ManifestSnapshot, commit::POINTER_PATH,
             disk_cache::MetadataDiskCache,
@@ -1606,8 +1607,9 @@ impl Connection {
         let kept = self.inner.statement_plans.get(sql);
         // A page the walk answers keeps no plan, so a kept plan is a statement
         // that is no page, or a page the walk declined: it is not walked again.
-        let (statement, tables, page) = match &kept {
-            Some((tables, _)) => (None, tables.clone(), None),
+        // Nor does a kept plan call a table function (see `StatementPlans`).
+        let (statement, tables, page, calls_functions) = match &kept {
+            Some((tables, _)) => (None, tables.clone(), None, false),
             None => {
                 let statement = read_only_statement(&state, sql)
                     .map_err(|e| e.with_context("query_sql", None))?;
@@ -1653,7 +1655,7 @@ impl Connection {
                     },
                 };
                 let page = sql_page::unordered_page(&statement, normalize);
-                (Some(statement), tables, page)
+                (Some(statement), tables, page, !calls.is_empty())
             }
         };
 
@@ -1790,6 +1792,14 @@ impl Connection {
                 return result;
             }
         }
+
+        // What the one table a statement reads holds, for `fit_partitions`. A
+        // search or graph function finds its table when it is called, and an
+        // introspection statement reads no table rows.
+        let table_size = match handles.as_slice() {
+            [table] if !calls_functions && !tables.declared_types => table.committed_size(),
+            _ => None,
+        };
 
         // Search TVFs resolve their leading table-name argument through
         // the catalog at call time (so a table named only inside a TVF —
@@ -1959,6 +1969,10 @@ impl Connection {
                 prepare_aggregate_inputs(&plan, &planner_ctx.state())
                     .await
                     .map_err(InfinoError::from)?;
+
+                if let Some(size) = table_size {
+                    fit_partitions(&planner_ctx, &plan, size);
+                }
 
                 let df = planner_ctx
                     .execute_logical_plan(plan)
@@ -2745,6 +2759,75 @@ fn describes_table(statement: &DFStatement) -> bool {
 /// Schema name DataFusion exposes its introspection views under.
 const INFORMATION_SCHEMA: &str = "information_schema";
 
+/// The rows a statement's plan gives each partition: below this many per
+/// partition, splitting a scan further costs more in repartitioning and
+/// per-partition operators than the rows it spreads. The value was measured;
+/// see `benches/README.md`.
+const ROWS_PER_PARTITION: u64 = 131_072;
+
+/// Plans `plan` on the partitions its table's rows call for (see
+/// [`partitions_for_rows`]). A statement keeps the session's count when its
+/// work is not in proportion to one table's rows (see
+/// [`work_follows_rows`]), or it scans enough bytes for DataFusion to split
+/// them.
+fn fit_partitions(ctx: &SessionContext, plan: &LogicalPlan, size: TableSize) {
+    if size.scan_bytes >= REPARTITION_FILE_MIN_BYTES as u64 || !work_follows_rows(plan) {
+        return;
+    }
+    let state = ctx.state_ref();
+    let mut session = state.write();
+    let partitions = partitions_for_rows(size.rows, session.config().target_partitions());
+    session
+        .config_mut()
+        .options_mut()
+        .execution
+        .target_partitions = partitions;
+}
+
+/// Whether `plan` works on every row of one scan of one table: no join, no
+/// rows the statement makes itself, and no `MIN` or `MAX` over the whole
+/// table. DataFusion hands a scan the best value so far, which skips row
+/// groups, only when it splits that aggregate across partitions.
+fn work_follows_rows(plan: &LogicalPlan) -> bool {
+    let mut scans = 0;
+    let walked = plan.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::TableScan(_) => scans += 1,
+            LogicalPlan::Join(_)
+            | LogicalPlan::Unnest(_)
+            | LogicalPlan::Values(_)
+            | LogicalPlan::RecursiveQuery(_)
+            | LogicalPlan::Extension(_) => return Ok(TreeNodeRecursion::Stop),
+            LogicalPlan::Aggregate(aggregate)
+                if aggregate.group_expr.is_empty()
+                    && aggregate.aggr_expr.iter().any(is_min_or_max) =>
+            {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    scans == 1 && walked.is_ok_and(|end| end != TreeNodeRecursion::Stop)
+}
+
+/// Whether `expr` is a `MIN` or `MAX` call, aliased or not.
+fn is_min_or_max(expr: &Expr) -> bool {
+    match expr {
+        Expr::Alias(alias) => is_min_or_max(&alias.expr),
+        Expr::AggregateFunction(call) => matches!(call.func.name(), "min" | "max"),
+        _ => false,
+    }
+}
+
+/// The partitions a statement whose table holds `rows` rows is planned on:
+/// one per [`ROWS_PER_PARTITION`] rows, at least one, and never more than
+/// the session's `configured` count.
+fn partitions_for_rows(rows: u64, configured: usize) -> usize {
+    let wanted = usize::try_from(rows.div_ceil(ROWS_PER_PARTITION)).unwrap_or(usize::MAX);
+    wanted.clamp(1, configured.max(1))
+}
+
 /// The relations `statement` only ever calls as table functions: named with
 /// arguments (`FROM bm25_search('t', ...)`) and nowhere without them. A name
 /// it also reads bare is left out, so a catalog table that shares a function's
@@ -3458,6 +3541,7 @@ mod tests {
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
         Float64Array, Int64Array, LargeStringArray, RecordBatchIterator, StringArray,
         StringViewArray, TimestampNanosecondArray,
+        builder::{ListBuilder, StringBuilder},
         cast::AsArray,
         types::{Decimal128Type, Float32Type, Int64Type},
     };
@@ -3465,7 +3549,6 @@ mod tests {
     use chrono::{Duration as ChronoDuration, Utc};
     use datafusion::{
         error::DataFusionError,
-        logical_expr::LogicalPlan,
         prelude::{SessionContext, col, lit},
     };
     use figment::{
@@ -4332,6 +4415,241 @@ mod tests {
             3,
             "nothing of the batch was written"
         );
+    }
+
+    /// The rows of the table [`tagged_table`] writes, by name, and the tags
+    /// each holds: repeated, absent, empty, with a null element, and with
+    /// words and case a `keyword` term keeps.
+    const TAGGED_ROWS: [(&str, Option<&[Option<&str>]>); 5] = [
+        ("a", Some(&[Some("New York"), Some("us"), Some("us")])),
+        ("b", Some(&[Some("us")])),
+        ("c", None),
+        ("d", Some(&[])),
+        ("e", Some(&[None, Some("UK")])),
+    ];
+
+    /// The type of [`tagged_table`]'s `tags` column: a list of strings.
+    fn tags_type() -> DataType {
+        DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
+    }
+
+    /// A table of [`TAGGED_ROWS`] whose `tags` list is indexed by `keyword`,
+    /// written as two files of the same rows.
+    fn tagged_table(conn: &Connection, name: &str) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::LargeUtf8, false),
+            Field::new("tags", tags_type(), true),
+        ]));
+        let table = conn
+            .create_table(
+                name,
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("tags").analyzer("keyword")),
+            )
+            .expect("create table");
+        for _ in 0..2 {
+            let mut tags = ListBuilder::new(StringBuilder::new());
+            for (_, row) in TAGGED_ROWS {
+                match row {
+                    Some(elements) => {
+                        for element in elements {
+                            tags.values().append_option(*element);
+                        }
+                        tags.append(true);
+                    }
+                    None => tags.append(false),
+                }
+            }
+            let names: ArrayRef = Arc::new(LargeStringArray::from(
+                TAGGED_ROWS
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>(),
+            ));
+            table
+                .append(
+                    &RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![names, Arc::new(tags.finish())],
+                    )
+                    .expect("batch"),
+                    None,
+                )
+                .expect("append");
+        }
+    }
+
+    /// The `name` values of `batches`, sorted.
+    fn names_of(batches: &[RecordBatch]) -> Vec<String> {
+        let mut out: Vec<String> = batches
+            .iter()
+            .flat_map(|b| {
+                let names = b
+                    .column_by_name("name")
+                    .expect("name projected")
+                    .as_string::<i64>();
+                (0..b.num_rows())
+                    .map(|i| names.value(i).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// An element matches the rows holding it, whole and case kept, in both
+    /// files, through SQL's `array_has` and through `token_match`; a word of
+    /// an element, or another case, matches none.
+    fn assert_tag_answers(conn: &Connection, name: &str) {
+        let table = conn.open_table(name).expect("open");
+        let twice = |names: &[&str]| -> Vec<String> {
+            let mut out: Vec<String> = names
+                .iter()
+                .flat_map(|name| [name.to_string(), name.to_string()])
+                .collect();
+            out.sort();
+            out
+        };
+        for (tag, holders) in [
+            ("New York", &["a"][..]),
+            ("us", &["a", "b"][..]),
+            ("UK", &["e"][..]),
+            ("New", &[][..]),
+            ("uk", &[][..]),
+        ] {
+            let sql = format!("SELECT name FROM {name} WHERE array_has(tags, '{tag}')");
+            let rows = conn.query_sql(&sql).expect("sql");
+            assert_eq!(names_of(&rows), twice(holders), "{sql}");
+            let hits = table
+                .token_match("tags", tag, BoolMode::Or, Some(&["name"][..]))
+                .expect("token_match");
+            assert_eq!(names_of(&hits), twice(holders), "token_match {tag:?}");
+        }
+        // Counted by whole lists, never by the elements the index holds.
+        let sql = format!("SELECT DISTINCT tags FROM {name} WHERE tags IS NOT NULL");
+        assert_eq!(n_rows(&conn.query_sql(&sql).expect("sql")), 4, "{sql}");
+        let sql = format!("SELECT tags, COUNT(*) FROM {name} GROUP BY tags");
+        assert_eq!(n_rows(&conn.query_sql(&sql).expect("sql")), 5, "{sql}");
+        // Refused whether or not a row holds the element.
+        for tag in ["us", "nowhere"] {
+            let err = table
+                .exact_match("tags", tag, Some(&["name"][..]))
+                .expect_err("a list has no one value to compare");
+            assert!(err.to_string().contains("array_has"), "{tag:?}: {err}");
+        }
+    }
+
+    /// A list changed to a string reads as the text of the whole list, which
+    /// the terms of its elements must not answer for.
+    #[test]
+    fn a_list_changed_to_a_string_is_compared_as_its_text() {
+        let (conn, _dir) = storage_conn();
+        tagged_table(&conn, "tagged");
+        conn.apply_schema(
+            "tagged",
+            &SchemaPatch::new(vec![
+                FieldPatch::named("tags").with_type(DataType::LargeUtf8),
+            ]),
+            None,
+        )
+        .expect("retype");
+        for (value, holders) in [("us", &[][..]), ("[us]", &["b", "b"][..])] {
+            let sql = format!("SELECT name FROM tagged WHERE tags = '{value}'");
+            let rows = conn.query_sql(&sql).expect("sql");
+            assert_eq!(names_of(&rows), holders, "{sql}");
+        }
+    }
+
+    /// A list of strings indexed by `keyword` holds each element as one
+    /// term, through reopen and compaction.
+    #[test]
+    fn a_keyword_list_column_matches_whole_elements_through_reopen_and_compaction() {
+        let (conn, dir) = storage_conn();
+        tagged_table(&conn, "tagged");
+        assert_tag_answers(&conn, "tagged");
+
+        let reopened = connect(dir.path().to_str().expect("utf8 path")).expect("reconnect");
+        assert_tag_answers(&reopened, "tagged");
+        reopened
+            .open_table("tagged")
+            .expect("open")
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let files = reopened
+            .open_table("tagged")
+            .expect("open")
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .n_superfiles();
+        assert_eq!(files, 1, "the compaction merged both files");
+        assert_tag_answers(&reopened, "tagged");
+    }
+
+    /// A list takes a full-text index only under `keyword` and without
+    /// positions; anything else is refused when the table is created.
+    #[test]
+    fn a_list_column_takes_only_keyword_without_positions() {
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new("tags", tags_type(), true)]));
+        for (i, field) in [
+            FtsField::new("tags"),
+            FtsField::new("tags").analyzer("pattern"),
+            FtsField::new("tags").analyzer("keyword").positions(true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = conn
+                .create_table(
+                    &format!("refused_{i}"),
+                    Arc::clone(&schema),
+                    IndexSpec::new().fts(field),
+                )
+                .expect_err("refused");
+            assert!(err.to_string().contains("list of strings"), "{err}");
+        }
+    }
+
+    /// An element past the keyword term cap refuses its batch, as a
+    /// `keyword` value does, and no row is written.
+    #[test]
+    fn a_list_element_past_the_term_cap_refuses_its_batch() {
+        const KEYWORD_TERM_MAX: usize = 32_766;
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new("tags", tags_type(), true)]));
+        let table = conn
+            .create_table(
+                "capped_tags",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("tags").analyzer("keyword")),
+            )
+            .expect("create");
+        let batch = |element: &str| {
+            let mut tags = ListBuilder::new(StringBuilder::new());
+            tags.values().append_value("short");
+            tags.values().append_value(element);
+            tags.append(true);
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(tags.finish())]).expect("batch")
+        };
+        table
+            .append(&batch(&"x".repeat(KEYWORD_TERM_MAX)), None)
+            .expect("an element at the cap is stored");
+        let err = table
+            .append(&batch(&"x".repeat(KEYWORD_TERM_MAX + 1)), None)
+            .expect_err("one byte past is refused");
+        assert!(
+            matches!(
+                &err,
+                InfinoError::Schema(SchemaError::KeywordTooLong { column, len, .. })
+                    if column == "tags" && *len == KEYWORD_TERM_MAX + 1
+            ),
+            "{err:?}"
+        );
+        assert_eq!(count_rows(&conn, "capped_tags"), 1, "only the first batch");
     }
 
     /// Host names for a `pattern` column. The third has no `example`, and
@@ -16318,6 +16636,222 @@ mod tests {
                     ids[at + 1]
                 );
             }
+        }
+    }
+
+    /// Rows in the small table of the partition tests: well under one partition's.
+    const SMALL_TABLE_ROWS: usize = 100;
+    /// Distinct titles in the partition tests' table: the groups the aggregate returns.
+    const PARTITION_TEST_TITLES: usize = 10;
+
+    #[test]
+    fn partitions_for_rows_gives_each_partition_its_rows() {
+        let configured = 16;
+        // An empty table, or one of a partition's rows or fewer, plans on one.
+        assert_eq!(partitions_for_rows(0, configured), 1);
+        assert_eq!(partitions_for_rows(42, configured), 1);
+        assert_eq!(partitions_for_rows(100_000, configured), 1);
+        assert_eq!(partitions_for_rows(ROWS_PER_PARTITION, configured), 1);
+        // One row more is a second partition.
+        assert_eq!(partitions_for_rows(ROWS_PER_PARTITION + 1, configured), 2);
+        assert_eq!(partitions_for_rows(1_000_000, configured), 8);
+        // Never more than the session's own count.
+        assert_eq!(partitions_for_rows(4_000_000, configured), configured);
+        assert_eq!(partitions_for_rows(u64::MAX, configured), configured);
+        // A session of one partition, or none, still plans on one.
+        assert_eq!(partitions_for_rows(1_000_000, 1), 1);
+        assert_eq!(partitions_for_rows(1_000_000, 0), 1);
+    }
+
+    /// The physical half of a statement's `EXPLAIN` output, where a plan's
+    /// partition count shows.
+    fn physical_plan(conn: &Connection, sql: &str) -> String {
+        let explain = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+        let text = pretty_format_batches(&explain)
+            .expect("format explain")
+            .to_string();
+        text[text.find("physical_plan").expect("physical plan row")..].to_owned()
+    }
+
+    /// The target partition count the connection's own session was built with.
+    /// An `EXPLAIN` must have built that session first.
+    fn connection_target_partitions(conn: &Connection) -> usize {
+        conn.inner
+            .sql_session_template
+            .built()
+            .expect("the EXPLAIN built the connection's session")
+            .config()
+            .target_partitions()
+    }
+
+    #[test]
+    fn a_statement_over_a_small_table_plans_on_one_partition_until_it_grows() {
+        let conn = connect("memory://").expect("connect");
+        let t = conn
+            .create_table("t", schema_id_title(), IndexSpec::new())
+            .expect("create t");
+        let titles: Vec<String> = (0..SMALL_TABLE_ROWS)
+            .map(|i| format!("title {}", i % PARTITION_TEST_TITLES))
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        t.append(&build_title_batch(&refs), None).expect("append");
+
+        // An ordinary aggregate, so the plan shows the session's partition count:
+        // the covered-aggregate rewrite answers COUNT(*) from manifest
+        // statistics on a one-partition synthetic scan, which never splits.
+        let sql = "SELECT title, COUNT(DISTINCT title) AS n FROM t GROUP BY title ORDER BY title";
+        let counts = |conn: &Connection| -> usize {
+            conn.query_sql(sql)
+                .expect("aggregate")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum()
+        };
+
+        // Twice: the second run plans from the statement's kept plan.
+        for run in 0..2 {
+            let plan = physical_plan(&conn, sql);
+            assert!(
+                !plan.contains("RepartitionExec"),
+                "run {run}: a {SMALL_TABLE_ROWS}-row table is split across partitions:\n{plan}"
+            );
+            assert_eq!(
+                counts(&conn),
+                PARTITION_TEST_TITLES,
+                "run {run}: one group per title"
+            );
+        }
+
+        // Grown past a partition's rows, the same statement is split again.
+        // This assertion needs a connection whose session starts with more
+        // than one target partition, as on a multi-core host. On a one-core
+        // host it starts with one, so there is nothing to split and only the
+        // row-count assertion below applies.
+        let configured = connection_target_partitions(&conn);
+        let grown_rows = usize::try_from(ROWS_PER_PARTITION).expect("fits") + 1;
+        let grown: Vec<String> = (0..grown_rows)
+            .map(|i| format!("title {}", i % PARTITION_TEST_TITLES))
+            .collect();
+        let refs: Vec<&str> = grown.iter().map(String::as_str).collect();
+        t.append(&build_title_batch(&refs), None).expect("append");
+        if configured > 1 {
+            let plan = physical_plan(&conn, sql);
+            assert!(
+                plan.contains("RepartitionExec"),
+                "a table past {ROWS_PER_PARTITION} rows is not split:\n{plan}"
+            );
+        }
+        assert_eq!(
+            counts(&conn),
+            PARTITION_TEST_TITLES,
+            "one group per title after the append"
+        );
+    }
+
+    /// A lazily loaded manifest does not list every file, so its rows are not
+    /// known to be few.
+    #[test]
+    fn a_large_table_on_a_lazy_connection_is_split() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let writer = connect(&uri).expect("connect writer");
+        let t = writer
+            .create_table("t", schema_id_title(), IndexSpec::new())
+            .expect("create t");
+        let rows = usize::try_from(ROWS_PER_PARTITION).expect("fits") + 1;
+        let titles: Vec<String> = (0..rows)
+            .map(|i| format!("title {}", i % PARTITION_TEST_TITLES))
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        t.append(&build_title_batch(&refs), None).expect("append");
+        let lazy = connect_with(&uri, ConnectOptions::new().with_lazy_manifest(true))
+            .expect("connect lazy");
+        let sql = "SELECT title, COUNT(DISTINCT title) AS n FROM t GROUP BY title";
+        let plan = physical_plan(&lazy, sql);
+        if connection_target_partitions(&lazy) > 1 {
+            assert!(plan.contains("RepartitionExec"), "{plan}");
+        }
+    }
+
+    /// Few rows can hold many bytes, and a scan is split by its bytes.
+    #[test]
+    fn a_scan_of_few_wide_rows_is_split() {
+        const WIDE_ROWS: usize = 100;
+        const HEX_WORDS_PER_ROW: u64 = 20_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let t = conn
+            .create_table("t", schema_id_title(), IndexSpec::new())
+            .expect("create t");
+        let mut state = 1_u64;
+        let titles: Vec<String> = (0..WIDE_ROWS)
+            .map(|_| {
+                (0..HEX_WORDS_PER_ROW)
+                    .map(|_| {
+                        state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(11);
+                        format!("{:016x}", state ^ (state >> 29))
+                    })
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        t.append(&build_title_batch(&refs), None).expect("append");
+        let plan = physical_plan(&conn, "SELECT count(*) FROM t WHERE title LIKE '%zz%'");
+        if connection_target_partitions(&conn) > 1 {
+            assert!(!plan.contains("file_groups={1 group"), "{plan}");
+        }
+    }
+
+    /// A join compares pairs of rows, far more than either side holds.
+    #[test]
+    fn a_join_without_an_equality_is_split() {
+        const JOIN_ROWS: usize = 60_000;
+        let conn = connect("memory://").expect("connect");
+        for name in ["a", "b"] {
+            let titles: Vec<String> = (0..JOIN_ROWS).map(|i| format!("title {i}")).collect();
+            let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+            conn.create_table(name, schema_id_title(), IndexSpec::new())
+                .expect("create")
+                .append(&build_title_batch(&refs), None)
+                .expect("append");
+        }
+        let plan = physical_plan(&conn, "SELECT count(*) FROM a JOIN b ON a.title < b.title");
+        if connection_target_partitions(&conn) > 1 {
+            assert!(plan.contains("RepartitionExec"), "{plan}");
+        }
+    }
+
+    #[test]
+    fn a_statement_calling_a_table_function_keeps_the_sessions_partitions() {
+        let conn = connect("memory://").expect("connect");
+        let docs = conn
+            .create_table("docs", schema_id_title(), IndexSpec::new().fts("title"))
+            .expect("create docs");
+        let small = conn
+            .create_table("small", schema_id_title(), IndexSpec::new())
+            .expect("create small");
+        let titles: Vec<String> = (0..SMALL_TABLE_ROWS)
+            .map(|i| format!("title {}", i % PARTITION_TEST_TITLES))
+            .collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        for table in [&docs, &small] {
+            table
+                .append(&build_title_batch(&refs), None)
+                .expect("append");
+        }
+
+        // A search function finds its table when it is called. The one table
+        // named here is never read, so its rows say nothing of the search's.
+        let searched = "WITH unread AS (SELECT title FROM small) \
+                        SELECT title, COUNT(DISTINCT title) AS n \
+                        FROM bm25_search('docs', 'title', 'title 1', 10) GROUP BY title";
+        let plan = physical_plan(&conn, searched);
+        if connection_target_partitions(&conn) > 1 {
+            assert!(
+                plan.contains("RepartitionExec"),
+                "a search is planned on the partitions of a table it does not \
+                 read:\n{plan}"
+            );
         }
     }
 

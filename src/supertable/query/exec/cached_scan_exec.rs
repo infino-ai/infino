@@ -143,7 +143,7 @@ use datafusion::{
 };
 use futures::{StreamExt, TryStreamExt, future, stream};
 use parquet::{
-    arrow::{arrow_reader::statistics::StatisticsConverter, parquet_to_arrow_schema},
+    arrow::arrow_reader::statistics::StatisticsConverter,
     file::metadata::{ParquetMetaData, RowGroupMetaData},
 };
 use roaring::RoaringBitmap;
@@ -1477,7 +1477,7 @@ fn best_first(
     let mut len = 0usize;
     for unit in units {
         offsets.entry(unit.file.uri).or_insert_with(|| {
-            let array = row_group_bounds(&unit.file.footer, column, descending)
+            let array = row_group_bounds(&unit.file, column, descending)
                 .and_then(|array| cast_with_options(&array, data_type, &CAST_OPTIONS).ok())?;
             let at = len;
             let rows = array.len();
@@ -1589,13 +1589,16 @@ fn with_matched_bounds(
     Some(ordered.unwrap_or(kept))
 }
 
-/// Each row group's minimum (maximum when `descending`) of `column` in a
-/// file with `footer`; `None` when the file does not hold it or records no
-/// statistics a converter reads.
-fn row_group_bounds(footer: &ParquetMetaData, column: &str, descending: bool) -> Option<ArrayRef> {
-    let file = footer.file_metadata();
-    let schema = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata()).ok()?;
-    let converter = StatisticsConverter::try_new(column, &schema, file.schema_descr()).ok()?;
+/// Each row group's minimum (maximum when `descending`) of `column` in
+/// `file`, from its footer; `None` when the file does not hold it or records
+/// no statistics a converter reads. The file's Arrow schema is the one its
+/// reader parsed at open: parsing a wide file's footer again for each
+/// statement cost more than planning it.
+fn row_group_bounds(file: &CachedFile, column: &str, descending: bool) -> Option<ArrayRef> {
+    let footer = &file.footer;
+    let schema = file.reader.schema();
+    let converter =
+        StatisticsConverter::try_new(column, schema, footer.file_metadata().schema_descr()).ok()?;
     match descending {
         false => converter.row_group_mins(footer.row_groups().iter()).ok(),
         true => converter.row_group_maxes(footer.row_groups().iter()).ok(),

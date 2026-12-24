@@ -94,7 +94,7 @@ const PARTIAL_AGG_SKIP_PROBE_RATIO: f64 = 0.5;
 /// split file is opened once per partition, so a scan of many small
 /// superfiles would open each several times; kept here until a benchmark
 /// shows the lower one pays.
-const REPARTITION_FILE_MIN_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const REPARTITION_FILE_MIN_BYTES: usize = 10 * 1024 * 1024;
 
 /// Folder, under a connection's disk cache folder, that its SQL spills into.
 /// A table name cannot start with `_`, so it never names a table's cache.

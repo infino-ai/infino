@@ -7,11 +7,9 @@
 //! table-level metadata (schema, column configs, partition strategy), and
 //! surfaces per-part aggregate skip summaries that drive list-level pruning.
 //!
-//! Format: JSON, **pretty-printed and deterministically
-//! ordered** so byte-equal logical content produces byte-equal
-//! files — the property the content-addressing optimization
-//! rides on (a list whose contents match a prior version's
-//! gets the same URI and isn't re-PUT).
+//! Format: compact JSON in a fixed field order, so equal content encodes
+//! to equal bytes. Every commit rewrites the list whole, so it carries no
+//! whitespace.
 //!
 //! [`ManifestPart`]: super::part::ManifestPart
 
@@ -2246,9 +2244,8 @@ pub enum ListEncodeError {
 
 /// JSON wire shape — DTO that owns the base64 transformations.
 ///
-/// Field ordering here is the JSON-output order; serde_json's
-/// `to_writer_pretty` preserves declaration order, so output
-/// is deterministic for content-addressing.
+/// Field ordering here is the JSON-output order: serde_json keeps
+/// declaration order, so the output is deterministic.
 #[derive(Serialize, Deserialize)]
 struct ManifestDto {
     format_version: String,
@@ -3189,13 +3186,12 @@ fn list_from_dto(d: ManifestDto, legacy: &LegacyNames) -> Result<Manifest, ListP
 
 // ---------- Encode / decode ----------
 
-/// JSON-encode a manifest list. Pretty-printed; field order
-/// is the declaration order in `ManifestDto` and child
-/// types, so byte-output is deterministic for content-equal
-/// inputs.
+/// JSON-encode a manifest list, compact. Field order is the declaration
+/// order in `ManifestDto` and child types, so equal content encodes to
+/// equal bytes.
 pub fn encode(list: &Manifest) -> Result<Vec<u8>, ListEncodeError> {
     let dto = list_to_dto(list)?;
-    Ok(serde_json::to_vec_pretty(&dto)?)
+    Ok(serde_json::to_vec(&dto)?)
 }
 
 /// JSON-decode a manifest list. Verifies major-version
@@ -3267,8 +3263,7 @@ mod tests {
     //! survive round-trip including the `term_range_union:
     //! None` "field absent in JSON" shape; schema bytes
     //! round-trip via base64 (binary-safe); same logical
-    //! content → byte-equal JSON (the property
-    //! content-addressing rides on); format_version
+    //! content → byte-equal JSON; format_version
     //! major/minor compat; part reuse across versions
     //! decodes to bit-equal entries; top-level JSON keys are
     //! jq-friendly.
@@ -5097,7 +5092,7 @@ mod tests {
         );
         // A JSON body without the field still lands on the default.
         let s = from_utf8(&bytes).expect("utf8");
-        let stripped = s.replace("\"slack\": 0.0,", "");
+        let stripped = s.replace("\"slack\":0.0,", "");
         assert_ne!(stripped, s, "fixture must actually strip the field");
         let legacy =
             decode(stripped.as_bytes(), &LegacyNames::none()).expect("decode without slack");
@@ -5137,9 +5132,8 @@ mod tests {
         assert_eq!(routing.rerank_for_k, [2, 20, 200, 2000]);
         assert_eq!(routing.fanout_for_k, [1, 6, 180, 432]);
 
-        // Strip the whole `"width_for_k": [...]` member (the encoder
-        // pretty-prints, so cut structurally: from the comma preceding the
-        // key through the closing bracket).
+        // Strip the whole `"width_for_k": [...]` member, structurally: from
+        // the comma preceding the key through the closing bracket.
         let mut stripped = from_utf8(&bytes).expect("utf8").to_string();
         for field in [
             "\"width_for_k\"",
@@ -5223,7 +5217,7 @@ mod tests {
             .find("\"last_recal_rows\"")
             .expect("field present in encoding");
         let comma = stripped[..key].rfind(',').expect("preceding member comma");
-        let end = key + stripped[key..].find('\n').expect("member end");
+        let end = key + stripped[key..].find([',', '}']).expect("member end");
         stripped = format!("{}{}", &stripped[..comma], &stripped[end..]);
         let legacy =
             decode(stripped.as_bytes(), &LegacyNames::none()).expect("decode without the field");
@@ -5697,8 +5691,7 @@ mod tests {
     fn term_range_union_none_is_absent_from_json() {
         // term_range_union is #[serde(skip_serializing_if =
         // "Option::is_none")], so None must produce field
-        // absence, not `"term_range_union": null`. This is the
-        // property cross-version content-addressing rides on.
+        // absence, not `"term_range_union": null`.
         let list = rich_list(1);
         let bytes = encode(&list).expect("encode");
         let s = from_utf8(&bytes).expect("utf8");
@@ -5910,8 +5903,7 @@ mod tests {
     #[test]
     fn same_logical_content_produces_byte_equal_json() {
         // Two lists built from identical inputs must produce
-        // bit-identical JSON output — the property cross-
-        // version content-addressing rides on.
+        // bit-identical JSON output.
         let list_a = rich_list(3);
         let list_b = rich_list(3);
         let bytes_a = encode(&list_a).expect("encode a");
@@ -5923,12 +5915,13 @@ mod tests {
     /// stamps the current version, so a test that needs another one patches
     /// the wire bytes rather than the struct.
     fn restamped(list: &Manifest, version: &str) -> Vec<u8> {
-        let bytes = encode(list).expect("encode");
-        let text = String::from_utf8(bytes).expect("utf8");
-        let from = format!("\"format_version\": \"{FORMAT_VERSION}\"");
-        let to = format!("\"format_version\": \"{version}\"");
-        assert!(text.contains(&from), "encode stamps {FORMAT_VERSION}");
-        text.replacen(&from, &to, 1).into_bytes()
+        let mut json: Value = serde_json::from_slice(&encode(list).expect("encode")).expect("json");
+        assert_eq!(
+            json["format_version"], FORMAT_VERSION,
+            "encode stamps {FORMAT_VERSION}"
+        );
+        json["format_version"] = Value::from(version);
+        serde_json::to_vec(&json).expect("re-encode")
     }
 
     #[test]
@@ -6395,16 +6388,29 @@ mod tests {
         );
     }
 
+    /// The list is written compact, and a list an older engine wrote
+    /// pretty-printed still reads, as the same list.
+    #[test]
+    fn a_pretty_list_reads_as_the_compact_one() {
+        let compact = encode(&rich_list(1)).expect("encode");
+        assert!(!compact.contains(&b'\n'), "the list is written compact");
+        let value: Value = serde_json::from_slice(&compact).expect("json");
+        let pretty = serde_json::to_vec_pretty(&value).expect("pretty");
+        assert_ne!(pretty, compact);
+        let read = decode(&pretty, &LegacyNames::none()).expect("decode pretty");
+        assert_eq!(encode(&read).expect("encode"), compact);
+    }
+
     #[test]
     fn malformed_base64_surfaces_typed_error() {
         let list = rich_list(1);
         let bytes = encode(&list).expect("encode");
         let s = from_utf8(&bytes).expect("utf8");
         assert!(
-            s.contains("\"min\": \""),
+            s.contains("\"min\":\""),
             "the fixture carries a base64 field"
         );
-        let tampered = s.replacen("\"min\": \"", "\"min\": \"!!!!", 1);
+        let tampered = s.replacen("\"min\":\"", "\"min\":\"!!!!", 1);
         let err = decode(tampered.as_bytes(), &LegacyNames::none()).expect_err("must fail");
         assert!(
             matches!(err, ListParseError::Base64 { .. }),
@@ -6445,8 +6451,8 @@ mod tests {
         // for base64 of 3 bytes ("abc") — non-empty, but not a valid
         // `n_blocks × BLOCK_BYTES` bloom layout.
         let tampered = s.replacen(
-            "\"term_bloom_union\": \"\"",
-            "\"term_bloom_union\": \"YWJj\"",
+            "\"term_bloom_union\":\"\"",
+            "\"term_bloom_union\":\"YWJj\"",
             1,
         );
         assert_ne!(

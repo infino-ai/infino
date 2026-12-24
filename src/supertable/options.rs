@@ -86,6 +86,7 @@ use crate::{
     superfile::{
         OpenOptions,
         builder::{BuilderOptions, FLAGS_COLUMN, FtsConfig, VectorConfig},
+        fts::list_terms::{is_string_list, list_index_refusal},
         vector::layout::VectorLayout,
     },
     supertable::{
@@ -954,7 +955,8 @@ impl SupertableOptions {
             return Err(BuildError::ReservedPrefixInColumnName(f.name().clone()));
         }
 
-        // 2. Each FTS column must exist in schema and be LargeUtf8.
+        // 2. Each FTS column must exist in schema and be LargeUtf8, or a
+        //    list of strings under the `keyword` analyzer without positions.
         for fc in &fts_columns {
             check_user_column_name(&fc.column)?;
             let idx = schema
@@ -963,7 +965,14 @@ impl SupertableOptions {
                     column: fc.column.clone(),
                 })?;
             let f = schema.field(idx);
-            if f.data_type() != &DataType::LargeUtf8 {
+            if is_string_list(f.data_type()) {
+                if let Some(reason) = list_index_refusal(fc.analyzer, fc.positions) {
+                    return Err(BuildError::FtsListColumn {
+                        column: fc.column.clone(),
+                        reason,
+                    });
+                }
+            } else if f.data_type() != &DataType::LargeUtf8 {
                 return Err(BuildError::FtsColumnMustBeLargeUtf8 {
                     column: fc.column.clone(),
                     actual: format!("{:?}", f.data_type()),

@@ -36,6 +36,9 @@ const PAGE: usize = 700;
 const RUNS: usize = 10;
 /// How `EXPLAIN` shows a scan of kept columns read in file order.
 const CACHED_IN_FILE_ORDER: &str = ", file_order";
+/// How it shows a scan of kept columns on one partition, which reads in file
+/// order without being asked to.
+const CACHED_ON_ONE_PARTITION: &str = ", partitions=1,";
 
 /// Points the process's configuration at a temp dir that keeps [`KEPT_BYTES`]
 /// of decoded columns, before any test reads it.
@@ -130,10 +133,10 @@ fn pages_over_kept_columns_return_each_row_once() {
             assert_eq!(got, want, "keeping: {select}");
         }
         assert_eq!(seqs(&conn, &whole_sql), want, "decoding: {whole_sql}");
+        let shown = plan(&conn, &whole_sql);
         assert!(
-            plan(&conn, &whole_sql).contains(CACHED_IN_FILE_ORDER),
-            "kept columns not read in file order for {whole_sql}:\n{}",
-            plan(&conn, &whole_sql)
+            shown.contains(CACHED_IN_FILE_ORDER) || shown.contains(CACHED_ON_ONE_PARTITION),
+            "kept columns not read in file order for {whole_sql}:\n{shown}"
         );
         for run in 0..RUNS {
             assert_eq!(seqs(&conn, &whole_sql), want, "run {run}: {whole_sql}");
