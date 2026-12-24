@@ -68,9 +68,17 @@
 //! refused at budgets well above the data.
 //!
 //! Only a sort that buffers its whole input is wrapped: a top-k (a sort
-//! with a `LIMIT`) keeps just its k rows. A sort key that is a view is still
-//! over-charged while the sorted runs merge, inside DataFusion
-//! (<https://github.com/apache/datafusion/issues/25271>).
+//! with a `LIMIT`) keeps just its k rows.
+//!
+//! A sort key that is a view stays over-charged after the copy: DataFusion
+//! charges the sorted runs and the merge's cursors for view buffers again
+//! (<https://github.com/apache/datafusion/issues/25271>). So a view key
+//! column is also cast, under the sort, to the type with offsets
+//! (`LargeUtf8` or `LargeBinary`) by a [`SortKeyCastExec`], which DataFusion
+//! sorts and charges by its own bytes. Another casts it back to the view
+//! type above the sort, and reports the sort's order and partitioning: the
+//! round trip gives back the sort's own output, and a value sorts the same
+//! as either type. A key computed from a column isn't cast.
 //!
 //! TODO: DataFusion 55 and later count a buffer shared by several build
 //! batches once (<https://github.com/apache/datafusion/pull/22862>), so
@@ -79,27 +87,30 @@
 //! charged for all of it: narrow the rule to that case, or drop it if that
 //! case alone doesn't earn the copy.
 
-use std::{fmt, sync::Arc};
+use std::{collections::HashSet, fmt, sync::Arc};
 
 use arrow::{
     array::{Capacities, MutableArrayData, make_array},
     buffer::{BooleanBuffer, NullBuffer, OffsetBuffer},
+    compute::cast,
 };
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericListArray, OffsetSizeTrait,
     RecordBatch, StructArray, cast::AsArray, downcast_dictionary_array,
     types::ArrowDictionaryKeyType,
 };
-use arrow_schema::{DataType, FieldRef};
+use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::{
     common::{
-        Statistics,
+        ColumnStatistics, Statistics,
         config::ConfigOptions,
         tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
     },
     error::{DataFusionError, Result as DfResult},
     execution::TaskContext,
-    physical_expr::PhysicalExpr,
+    physical_expr::{
+        EquivalenceProperties, PhysicalExpr, expressions::Column, utils::collect_columns,
+    },
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
@@ -201,12 +212,32 @@ impl PhysicalOptimizerRule for RightSizeSortInput {
             if sort.fetch().is_some() || !keeps_buffers {
                 return Ok(Transformed::no(node));
             }
-            let input: Arc<dyn ExecutionPlan> =
+            let schema = sort.input().schema();
+            let keys = view_sort_keys(sort, &schema);
+            let mut input: Arc<dyn ExecutionPlan> =
                 Arc::new(RightSizeBuildExec::new(Arc::clone(sort.input())));
-            Ok(Transformed::yes(replace_children_if_necessary(
-                Arc::clone(&node),
-                vec![input],
-            )?))
+            if keys.is_empty() {
+                return Ok(Transformed::yes(replace_children_if_necessary(
+                    Arc::clone(&node),
+                    vec![input],
+                )?));
+            }
+            let sorted_properties = sort.properties().equivalence_properties().clone();
+            input = Arc::new(SortKeyCastExec::new(
+                input,
+                keys.clone(),
+                retype_keys(&schema, &keys, |_, data_type| {
+                    bytes_type_of(data_type).unwrap_or_else(|| data_type.clone())
+                }),
+                None,
+            ));
+            let sorted = replace_children_if_necessary(Arc::clone(&node), vec![input])?;
+            Ok(Transformed::yes(Arc::new(SortKeyCastExec::new(
+                sorted,
+                keys,
+                schema,
+                Some(sorted_properties),
+            ))))
         })
         .data()
     }
@@ -218,6 +249,69 @@ impl PhysicalOptimizerRule for RightSizeSortInput {
     fn schema_check(&self) -> bool {
         true
     }
+}
+
+/// Indices of `sort`'s keys that are plain string or binary view columns of
+/// `schema`, its input's schema, in column order. A key computed from a
+/// column, or one nesting views, isn't cast, and nor is a column such a key
+/// reads: that key was planned against the view type.
+fn view_sort_keys(sort: &SortExec, schema: &SchemaRef) -> Vec<usize> {
+    let read_by_computed: HashSet<usize> = sort
+        .expr()
+        .iter()
+        .filter(|key| key.expr.downcast_ref::<Column>().is_none())
+        .flat_map(|key| collect_columns(&key.expr))
+        .map(|column| column.index())
+        .collect();
+    let mut keys: Vec<usize> = sort
+        .expr()
+        .iter()
+        .filter_map(|key| key.expr.downcast_ref::<Column>())
+        .map(Column::index)
+        .filter(|i| !read_by_computed.contains(i))
+        .filter(|&i| bytes_type_of(schema.field(i).data_type()).is_some())
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// The type with offsets a view type's values cast to: `LargeUtf8` for
+/// `Utf8View` and `LargeBinary` for `BinaryView`. Their 64-bit offsets
+/// address any batch's keys, where a 32-bit offset array tops out at 2 GiB.
+fn bytes_type_of(data_type: &DataType) -> Option<DataType> {
+    match data_type {
+        DataType::Utf8View => Some(DataType::LargeUtf8),
+        DataType::BinaryView => Some(DataType::LargeBinary),
+        _ => None,
+    }
+}
+
+/// `schema` with each of its `keys` columns retyped by `type_of`, given the
+/// column's index and type.
+fn retype_keys(
+    schema: &Schema,
+    keys: &[usize],
+    type_of: impl Fn(usize, &DataType) -> DataType,
+) -> SchemaRef {
+    let fields = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            if keys.contains(&i) {
+                Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(type_of(i, field.data_type())),
+                )
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect::<Vec<FieldRef>>();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 /// Whether DataFusion's external sort charges every batch of a
@@ -244,6 +338,168 @@ fn sort_keeps_buffers(data_type: &DataType) -> bool {
         DataType::RunEndEncoded(_, values) => sort_keeps_buffers(values.data_type()),
         _ => false,
     }
+}
+
+/// Casts a sort's view key columns to the types in `schema`. Under the sort
+/// it casts them to the types with offsets ([`bytes_type_of`]), so
+/// DataFusion sorts them by value rather than by view and charges the sorted
+/// data for its own bytes; it reports no ordering, which a sort doesn't
+/// need. Over the sort it casts them back to the view types and reports the
+/// replaced sort's equivalence properties (its ordering, constants and
+/// equal columns) and partitioning: the round trip gives back the values the
+/// sort would have output, so the sort's parent gets what it required.
+#[derive(Debug)]
+struct SortKeyCastExec {
+    input: Arc<dyn ExecutionPlan>,
+    keys: Vec<usize>,
+    schema: SchemaRef,
+    /// The replaced sort's equivalence properties, when this casts back over
+    /// the sort.
+    sorted_properties: Option<EquivalenceProperties>,
+    properties: Arc<PlanProperties>,
+}
+
+impl SortKeyCastExec {
+    fn new(
+        input: Arc<dyn ExecutionPlan>,
+        keys: Vec<usize>,
+        schema: SchemaRef,
+        sorted_properties: Option<EquivalenceProperties>,
+    ) -> Self {
+        let eq_properties = sorted_properties
+            .clone()
+            .unwrap_or_else(|| EquivalenceProperties::new(Arc::clone(&schema)));
+        let properties = Arc::new(
+            input
+                .properties()
+                .as_ref()
+                .clone()
+                .with_eq_properties(eq_properties),
+        );
+        Self {
+            input,
+            keys,
+            schema,
+            sorted_properties,
+            properties,
+        }
+    }
+}
+
+impl DisplayAs for SortKeyCastExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<String> = self
+            .keys
+            .iter()
+            .map(|&i| {
+                let field = self.schema.field(i);
+                format!("{} AS {}", field.name(), field.data_type())
+            })
+            .collect();
+        write!(f, "SortKeyCastExec: keys=[{}]", keys.join(", "))
+    }
+}
+
+impl ExecutionPlan for SortKeyCastExec {
+    fn name(&self) -> &'static str {
+        "SortKeyCastExec"
+    }
+
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return Err(DataFusionError::Internal(format!(
+                "SortKeyCastExec requires exactly one child; got {}",
+                children.len()
+            )));
+        }
+        Ok(Arc::new(Self::new(
+            children.swap_remove(0),
+            self.keys.clone(),
+            Arc::clone(&self.schema),
+            self.sorted_properties.clone(),
+        )))
+    }
+
+    /// Passes its input's row counts through; the cast columns' value
+    /// statistics are of the view type, so they become unknown.
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DfResult<Arc<Statistics>> {
+        let mut stats = input_stats[0].as_ref().clone();
+        for &i in &self.keys {
+            if let Some(column) = stats.column_statistics.get_mut(i) {
+                *column = ColumnStatistics::new_unknown();
+            }
+        }
+        Ok(Arc::new(stats))
+    }
+
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        CardinalityEffect::Equal
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> DfResult<SendableRecordBatchStream> {
+        let inner = self.input.execute(partition, context)?;
+        let keys = self.keys.clone();
+        let schema = Arc::clone(&self.schema);
+        let cast = inner.map(move |batch| cast_keys(&batch?, &keys, &schema));
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            cast,
+        )))
+    }
+}
+
+/// `batch` with its `keys` columns cast to `schema`'s types. The rest of
+/// the batch's own schema is kept, as the sort takes it, so a batch whose
+/// nullability or field names drift from the plan's still passes.
+fn cast_keys(batch: &RecordBatch, keys: &[usize], schema: &SchemaRef) -> DfResult<RecordBatch> {
+    let out = retype_keys(&batch.schema(), keys, |i, _| {
+        schema.field(i).data_type().clone()
+    });
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(out.fields())
+        .enumerate()
+        .map(|(i, (column, field))| {
+            if keys.contains(&i) {
+                Ok(cast(column, field.data_type())?)
+            } else {
+                Ok(Arc::clone(column))
+            }
+        })
+        .collect::<DfResult<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(out, columns)?)
 }
 
 /// Passes its input through, copying each column whose buffers hold more
