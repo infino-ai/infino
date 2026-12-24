@@ -592,8 +592,8 @@ impl TableSchema {
                 let name = self.field_mut(*id)?.name.clone();
                 check_type_buildable(&name, to)?;
                 let field = self.field_mut(*id)?;
+                field.index = index_after_retype(field.index.take(), &field.data_type, to);
                 field.data_type = to.clone();
-                field.index = index_after_retype(field.index.take(), to);
             }
             SchemaChange::RewriteColumn { id, to } => {
                 let name = self.field_mut(*id)?.name.clone();
@@ -604,10 +604,10 @@ impl TableSchema {
                         column: field.name.clone(),
                     });
                 }
+                field.index = index_after_retype(field.index.take(), &field.data_type, to);
                 field.converting_from = Some(field.data_type.clone());
                 field.data_type = to.clone();
                 field.nullable = true;
-                field.index = index_after_retype(field.index.take(), to);
             }
             SchemaChange::SetNonNullable { id } => self.field_mut(*id)?.nullable = false,
             SchemaChange::SetNullable { id } => self.field_mut(*id)?.nullable = true,
@@ -779,20 +779,26 @@ fn check_index_fits(
     }
 }
 
-/// The index a column keeps after its type changes to `to`: a full-text
-/// index survives a string-to-string change, or a change to a list of
-/// strings it can index, a range index a change to another type it keys,
-/// nothing else does. A superfile written under the
+/// The index a column keeps after its type changes from `from` to `to`: a
+/// full-text index survives a string-to-string change, or a change to a list
+/// of strings it can index, a range index a change to another type it keys,
+/// nothing else does. A list changed to a string loses its index, whose terms
+/// are the list's elements and not its text. A superfile written under the
 /// old type keeps the region it was built with; a range over it is served
 /// from that region only where the region keys values the way the new type
 /// does, and scans otherwise.
-fn index_after_retype(index: Option<ColumnIndex>, to: &DataType) -> Option<ColumnIndex> {
+fn index_after_retype(
+    index: Option<ColumnIndex>,
+    from: &DataType,
+    to: &DataType,
+) -> Option<ColumnIndex> {
     match index {
         Some(ColumnIndex::Fts { .. })
-            if matches!(
-                to,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            ) =>
+            if !is_string_list(from)
+                && matches!(
+                    to,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) =>
         {
             index
         }

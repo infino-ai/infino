@@ -4440,6 +4440,39 @@ mod tests {
                 .expect("token_match");
             assert_eq!(names_of(&hits), twice(holders), "token_match {tag:?}");
         }
+        // Counted by whole lists, never by the elements the index holds.
+        let sql = format!("SELECT DISTINCT tags FROM {name} WHERE tags IS NOT NULL");
+        assert_eq!(n_rows(&conn.query_sql(&sql).expect("sql")), 4, "{sql}");
+        let sql = format!("SELECT tags, COUNT(*) FROM {name} GROUP BY tags");
+        assert_eq!(n_rows(&conn.query_sql(&sql).expect("sql")), 5, "{sql}");
+        // Refused whether or not a row holds the element.
+        for tag in ["us", "nowhere"] {
+            let err = table
+                .exact_match("tags", tag, Some(&["name"][..]))
+                .expect_err("a list has no one value to compare");
+            assert!(err.to_string().contains("array_has"), "{tag:?}: {err}");
+        }
+    }
+
+    /// A list changed to a string reads as the text of the whole list, which
+    /// the terms of its elements must not answer for.
+    #[test]
+    fn a_list_changed_to_a_string_is_compared_as_its_text() {
+        let (conn, _dir) = storage_conn();
+        tagged_table(&conn, "tagged");
+        conn.apply_schema(
+            "tagged",
+            &SchemaPatch::new(vec![
+                FieldPatch::named("tags").with_type(DataType::LargeUtf8),
+            ]),
+            None,
+        )
+        .expect("retype");
+        for (value, holders) in [("us", &[][..]), ("[us]", &["b", "b"][..])] {
+            let sql = format!("SELECT name FROM tagged WHERE tags = '{value}'");
+            let rows = conn.query_sql(&sql).expect("sql");
+            assert_eq!(names_of(&rows), holders, "{sql}");
+        }
     }
 
     /// A list of strings indexed by `keyword` holds each element as one

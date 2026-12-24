@@ -3206,8 +3206,8 @@ fn collapse(mut flat: Vec<CandidatePlan>, is_and: bool) -> CandidatePlan {
     }
 }
 
-/// Manifest prune leaves for the `LIKE` predicates in `filters`, and the
-/// equalities and `IN` lists on `lower(column)`: the same
+/// Manifest prune leaves for the `LIKE` and `array_has` predicates in
+/// `filters`, and the equalities and `IN` lists on `lower(column)`: the same
 /// lowering as the candidate plan, reduced to what a superfile summary can
 /// answer — a term bloom for complete tokens and a lex-range check for a
 /// prefix token. Descends `AND` and aliases; anything else contributes
@@ -3247,6 +3247,9 @@ fn collect_like_leaves(
         Expr::Like(like) => {
             // A single leaf is always one conjunctive group.
             like_leaf(like, &cols, resolve).append_prune_leaves(out);
+        }
+        Expr::ScalarFunction(call) if call.func.name() == ARRAY_HAS => {
+            array_has_leaf(&call.args, &cols, resolve).append_prune_leaves(out);
         }
         // An equality on the bare column prunes from its own scalar leaf.
         Expr::BinaryExpr(be)
@@ -4234,6 +4237,22 @@ mod tests {
             &leaves[0],
             PruneLeaf::TermPresence { terms, mode: BoolMode::And, .. }
                 if *terms == ["fox".to_owned()]
+        ));
+    }
+
+    /// A file whose summary shows no such element is not opened.
+    #[test]
+    fn an_array_has_prunes_by_its_element() {
+        let keyword = |_: &str| Some(Arc::new(KeywordTokenizer) as Arc<dyn Tokenizer>);
+        let leaves = like_prune_leaves(
+            &[array_has(col("title"), lit("New York"))],
+            &fts_cols(),
+            &keyword,
+        );
+        assert!(matches!(
+            leaves.as_slice(),
+            [PruneLeaf::TermPresence { terms, mode: BoolMode::And, .. }]
+                if *terms == ["New York".to_owned()]
         ));
     }
 
