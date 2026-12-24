@@ -45,6 +45,17 @@ const KINDS: usize = 10;
 const HOSTS: usize = 100;
 const SIZES: usize = 100_000;
 
+/// Step of `bytes` from row to row. `bytes` equals `ts` only in row 0 and,
+/// past [`SIZES`] rows, in rows of kind `k0` alone, so in no row of
+/// [`TIMED_KIND`].
+const BYTES_STRIDE: usize = 7;
+
+/// The `kind` the filtered calls ask for.
+const TIMED_KIND: &str = "k3";
+
+/// First `ts` the repeated grouped statement reads.
+const GROUPED_FROM_TS: i64 = 5;
+
 /// The columns the statements read; the rest only widen the table.
 const READ_COLUMNS: usize = 4;
 
@@ -62,7 +73,7 @@ const TABLE: &str = "wide";
 const NS_PER_SEC: f64 = 1e9;
 const P50: usize = 50;
 
-/// One timed call: `n` is a number no earlier run of it was given.
+/// One timed call: `n` is a number no earlier run of any call on the table was given.
 type Call = fn(&Connection, &Supertable, i64);
 
 /// The calls, by label.
@@ -70,7 +81,10 @@ const CALLS: [(&str, Call); 9] = [
     ("page", |db, _, n| {
         sql(
             db,
-            &format!("SELECT host, bytes FROM {TABLE} WHERE kind = 'k3' AND bytes >= {n} LIMIT 10"),
+            &format!(
+                "SELECT host, bytes FROM {TABLE} WHERE kind = '{TIMED_KIND}' AND bytes >= {n} \
+                 LIMIT 10"
+            ),
         )
     }),
     ("grouped", |db, _, n| {
@@ -84,7 +98,10 @@ const CALLS: [(&str, Call); 9] = [
     ("grouped, repeated", |db, _, _| {
         sql(
             db,
-            &format!("SELECT host, COUNT(*), SUM(bytes) FROM {TABLE} WHERE ts >= 5 GROUP BY host"),
+            &format!(
+                "SELECT host, COUNT(*), SUM(bytes) FROM {TABLE} WHERE ts >= {GROUPED_FROM_TS} \
+                 GROUP BY host"
+            ),
         )
     }),
     ("count_where", |_, table, n| {
@@ -96,7 +113,7 @@ const CALLS: [(&str, Call); 9] = [
     ("value_counts, repeated", |_, table, _| {
         black_box(table.value_counts("bytes").expect("value counts"));
     }),
-    // No row of kind `k3` holds equal `bytes` and `ts`, which statistics can't tell.
+    // See `BYTES_STRIDE`; statistics can't tell that no row matches.
     ("delete of no row", |_, table, n| {
         let deleted = table
             .delete(kind_from(n).and(col("bytes").eq(col("ts"))))
@@ -115,9 +132,11 @@ fn sql(db: &Connection, statement: &str) {
     black_box(db.query_sql(statement).expect("query"));
 }
 
-/// Rows of one kind with at least `n` bytes.
+/// Rows of [`TIMED_KIND`] with at least `n` bytes.
 fn kind_from(n: i64) -> Expr {
-    col("kind").eq(lit("k3")).and(col("bytes").gt_eq(lit(n)))
+    col("kind")
+        .eq(lit(TIMED_KIND))
+        .and(col("bytes").gt_eq(lit(n)))
 }
 
 /// The type of the `i`-th widening column.
@@ -165,7 +184,7 @@ fn batch(schema: &Arc<Schema>, first: usize, rows: usize) -> RecordBatch {
             range.clone().map(|r| format!("h{}", r % HOSTS)),
         )),
         Arc::new(Int64Array::from_iter_values(
-            range.map(|r| (r * 7 % SIZES) as i64),
+            range.map(|r| (r * BYTES_STRIDE % SIZES) as i64),
         )),
     ];
     for i in 0..schema.fields().len() - READ_COLUMNS {
@@ -182,19 +201,26 @@ fn batch(schema: &Arc<Schema>, first: usize, rows: usize) -> RecordBatch {
     RecordBatch::try_new(Arc::clone(schema), columns).expect("batch")
 }
 
-/// The median wall time of `call` and the process CPU time it took a run.
-fn measure(db: &Connection, table: &Supertable, call: Call, iters: usize) -> (f64, f64) {
+/// The median wall time of `call`, given the numbers from `first` on, and the
+/// process CPU time it took a run, where the platform reports one.
+fn measure(
+    db: &Connection,
+    table: &Supertable,
+    call: Call,
+    first: usize,
+    iters: usize,
+) -> (f64, Option<f64>) {
     for n in 0..WARMUP_ITERS {
-        call(db, table, n as i64);
+        call(db, table, (first + n) as i64);
     }
     let mut times: Vec<Duration> = Vec::with_capacity(iters);
     let cpu_before = cpu::process_cpu_ns();
     for n in 0..iters {
         let started = Instant::now();
-        call(db, table, (WARMUP_ITERS + n) as i64);
+        call(db, table, (first + WARMUP_ITERS + n) as i64);
         times.push(started.elapsed());
     }
-    let cpu = cpu::cpu_seconds_since(cpu_before).unwrap_or(0.0) * NS_PER_SEC / iters as f64;
+    let cpu = cpu::cpu_seconds_since(cpu_before).map(|s| s * NS_PER_SEC / iters as f64);
     let p50 = percentile(&mut times, P50).as_secs_f64() * NS_PER_SEC;
     (p50, cpu)
 }
@@ -217,18 +243,23 @@ pub fn run() {
                 .expect("append");
         }
         let shape = format!("{} × {}", fmt_count(table_rows), fmt_count(columns));
-        for (label, call) in CALLS {
-            let (p50, cpu) = measure(&db, &table, call, iters);
+        for (i, (label, call)) in CALLS.into_iter().enumerate() {
+            let first = i * (WARMUP_ITERS + iters);
+            let (p50, cpu) = measure(&db, &table, call, first, iters);
+            let cpu_shown = cpu.map_or_else(|| "n/a".into(), fmt_time);
             eprintln!(
                 "[wide-statements] {shape} {label}: p50 {}, cpu {}",
                 fmt_time(p50),
-                fmt_time(cpu)
+                cpu_shown
             );
             rows.push(vec![
                 text(shape.clone()),
                 text(label),
                 metric(p50, fmt_time(p50), Better::Lower),
-                metric(cpu, fmt_time(cpu), Better::Lower),
+                match cpu {
+                    Some(cpu) => metric(cpu, cpu_shown, Better::Lower),
+                    None => text(cpu_shown),
+                },
             ]);
         }
     }
