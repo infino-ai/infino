@@ -211,6 +211,16 @@ const ROW_GROUPS_MATCHED_BEFORE: &str = "row_groups_matched_before";
 /// How `EXPLAIN ANALYZE` names the rows of the units a scan read.
 const ROWS_READ: &str = "rows_read";
 
+/// Rows a partition checks against a hash join's or an aggregate's filter
+/// before judging whether it pays: see [`FilterTally`].
+const FILTER_TRIAL_ROWS: u64 = 1 << 20;
+
+/// A filter that keeps at least this many of each [`FILTER_TRIAL_DIVISOR`]
+/// rows it checks over its trial stops checking rows: see [`FilterTally`].
+const FILTER_KEPT_TO_STOP: u64 = 9;
+/// See [`FILTER_KEPT_TO_STOP`].
+const FILTER_TRIAL_DIVISOR: u64 = 10;
+
 /// How `EXPLAIN ANALYZE` names the row groups the filters that tighten as
 /// the statement runs ruled out before they were read.
 const ROW_GROUPS_SKIPPED: &str = "row_groups_skipped";
@@ -905,13 +915,15 @@ impl IdGate {
 /// filter on its probe side, a `MIN` or `MAX` aggregate's best value so far.
 /// Each is checked against a row group's statistics just before the row
 /// group is read ([`RowGroupGate`]), and a row group that can no longer
-/// reach the result is skipped. When the scan reads best first for a sort
-/// above it — what a top-k asks for — the tightening bound is also checked
-/// against each batch the scan hands over, and the rows it rules out are
-/// dropped before the node above sees them; a join's or aggregate's filter,
-/// which asks for no order, only skips row groups. A row such a filter rules
-/// out can't change its parent's answer, so dropping it changes no answer;
-/// the rows that pass are still checked above.
+/// reach the result is skipped. Each filter is also checked against each
+/// batch the scan hands over, and the rows it rules out are dropped before
+/// the node above sees them: a top-k's tightening bound always, a hash
+/// join's or an aggregate's filter while it pays ([`FilterTally`]). The
+/// Parquet scan does as much a page at a time from its page index; the kept
+/// columns have none, and a join probed with every row its build side rules
+/// out does far more work than the check. A row such a filter rules out
+/// can't change its parent's answer, so dropping it changes no answer; the
+/// rows that pass are still checked above.
 #[derive(Debug)]
 struct LiveFilters {
     filters: Vec<Arc<dyn PhysicalExpr>>,
@@ -922,9 +934,20 @@ struct LiveFilters {
 impl LiveFilters {
     /// `batch` without the rows the filters as they stand rule out. A filter
     /// that rules nothing out yet (a top-k's before its first `k` rows) is
-    /// not evaluated.
-    fn keep(&self, mut batch: RecordBatch) -> DfResult<RecordBatch> {
-        for filter in &self.filters {
+    /// not evaluated, nor is one `tallies` (one per filter, when given) has
+    /// found keeps nearly every row.
+    fn keep(
+        &self,
+        mut batch: RecordBatch,
+        mut tallies: Option<&mut [FilterTally]>,
+    ) -> DfResult<RecordBatch> {
+        for (at, filter) in self.filters.iter().enumerate() {
+            let mut tally = tallies
+                .as_deref_mut()
+                .and_then(|tallies| tallies.get_mut(at));
+            if tally.as_ref().is_some_and(|tally| tally.stopped) {
+                continue;
+            }
             let now = snapshot_physical_expr(Arc::clone(filter))?;
             if now
                 .downcast_ref::<Literal>()
@@ -939,9 +962,38 @@ impl LiveFilters {
                 .ok_or_else(|| {
                     DataFusionError::Internal("a live filter is not boolean".to_owned())
                 })?;
+            if let Some(tally) = tally.as_mut() {
+                tally.add(batch.num_rows(), mask.true_count());
+            }
             batch = filter_record_batch(&batch, mask)?;
         }
         Ok(batch)
+    }
+}
+
+/// How many rows one partition has checked against one hash join's or
+/// aggregate's filter, and kept. A join whose build side holds nearly every
+/// key rules out almost nothing, and checking each row against it repeats
+/// the join's own probe: after [`FILTER_TRIAL_ROWS`] rows, a filter that kept
+/// [`FILTER_KEPT_TO_STOP`] in [`FILTER_TRIAL_DIVISOR`] of them or more stops
+/// checking rows for the rest of the partition (it still skips row groups).
+/// A top-k's bound, which tightens as the scan reads, keeps no tally.
+#[derive(Debug, Default, Clone, Copy)]
+struct FilterTally {
+    checked: u64,
+    kept: u64,
+    stopped: bool,
+}
+
+impl FilterTally {
+    /// Counts `checked` rows of which the filter kept `kept`, and stops the
+    /// filter once its trial shows it keeps nearly all.
+    fn add(&mut self, checked: usize, kept: usize) {
+        self.checked += checked as u64;
+        self.kept += kept as u64;
+        self.stopped = self.checked >= FILTER_TRIAL_ROWS
+            && self.kept.saturating_mul(FILTER_TRIAL_DIVISOR)
+                >= self.checked.saturating_mul(FILTER_KEPT_TO_STOP);
     }
 }
 
@@ -2858,11 +2910,14 @@ impl ExecutionPlan for CachedScanExec {
             MetricBuilder::new(&self.metrics).counter(ROW_GROUPS_DECODED, partition);
         let skipped = MetricBuilder::new(&self.metrics).counter(ROW_GROUPS_SKIPPED, partition);
         let dropped = MetricBuilder::new(&self.metrics).counter(ROWS_DROPPED, partition);
-        // Rows are dropped per batch only when the scan reads best first for
-        // a sort above it, which a top-k asks for and a hash join or an
-        // aggregate does not; their filters still skip whole row groups but
-        // dropping their rows here, where most pass, is work for nothing.
-        let kept = self.reads_best_first.then(|| self.live.clone()).flatten();
+        // Every live filter drops the rows it rules out from each batch: a
+        // top-k's bound (the scan reads best first for it) always, a hash
+        // join's or an aggregate's while it pays ([`FilterTally`]).
+        let kept = self.live.clone();
+        let mut tallies: Option<Vec<FilterTally>> = match (&kept, self.reads_best_first) {
+            (Some(live), false) => Some(vec![FilterTally::default(); live.filters.len()]),
+            _ => None,
+        };
         let mut row_gate = self.live.clone().map(|live| {
             let sort = self.sort.as_ref().map(|(column, _)| column.clone());
             RowGroupGate::new(live, Arc::clone(&self.context.schema), sort)
@@ -2970,7 +3025,7 @@ impl ExecutionPlan for CachedScanExec {
                 future::ready(match &kept {
                     Some(live) => {
                         let rows = batch.num_rows();
-                        live.keep(batch)
+                        live.keep(batch, tallies.as_deref_mut())
                             .inspect(|left| dropped.add(rows - left.num_rows()))
                     }
                     None => Ok(batch),
@@ -3704,6 +3759,25 @@ mod tests {
     /// narrowed row group's few rows are read from its pages and kept only
     /// on its second read, so the first statement keeps the columns of the
     /// superfile read whole alone.
+    /// A join's or aggregate's filter keeps checking rows through its trial
+    /// whatever it keeps, then stops only if it kept nearly all of them; one
+    /// that rules rows out keeps checking.
+    #[test]
+    fn a_filter_that_keeps_nearly_every_row_stops_after_its_trial() {
+        let trial = FILTER_TRIAL_ROWS as usize;
+        let mut all = FilterTally::default();
+        all.add(trial - 1, trial - 1);
+        assert!(!all.stopped, "within the trial");
+        all.add(1, 1);
+        assert!(all.stopped, "kept every row of its trial");
+
+        let mut most = FilterTally::default();
+        most.add(trial, trial / 2);
+        assert!(!most.stopped, "ruled out half");
+        most.add(trial, trial);
+        assert!(!most.stopped, "three quarters kept overall");
+    }
+
     #[test]
     fn a_partly_narrowed_scan_answers_as_the_table_without_kept_columns() {
         let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));

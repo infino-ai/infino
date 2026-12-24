@@ -27,6 +27,7 @@ use infino::{
     },
     arrow_schema::{DataType, Field, Schema},
     connect,
+    test_helpers::plans::printed_metric,
 };
 use tempfile::TempDir;
 
@@ -66,9 +67,6 @@ const ROW_GROUPS_SKIPPED: &str = "row_groups_skipped";
 
 /// How `EXPLAIN ANALYZE` names the rows the bound dropped from batches.
 const ROWS_DROPPED: &str = "rows_dropped";
-
-/// The scale of each suffix `EXPLAIN ANALYZE` prints a count with.
-const COUNT_SUFFIXES: [(&str, f64); 3] = [(" K", 1e3), (" M", 1e6), (" B", 1e9)];
 
 /// Column `at` of `batches`, an `Int64` column, in order.
 fn int64s(batches: &[RecordBatch], at: usize) -> Vec<Option<i64>> {
@@ -145,16 +143,7 @@ fn scan_metric(conn: &infino::Connection, sql: &str, name: &str) -> f64 {
         .iter()
         .find(|line| line.contains("CachedScanExec"))
         .unwrap_or_else(|| panic!("no CachedScanExec in {lines:#?}"));
-    let value = line
-        .split(&format!("{name}="))
-        .nth(1)
-        .and_then(|rest| rest.split([',', ']']).next())
-        .unwrap_or_else(|| panic!("no {name} in {line}"));
-    let (number, scale) = COUNT_SUFFIXES
-        .iter()
-        .find_map(|&(suffix, scale)| value.strip_suffix(suffix).map(|n| (n, scale)))
-        .unwrap_or((value, 1.0));
-    number.parse::<f64>().expect("a count") * scale
+    printed_metric(line, name)
 }
 
 /// The sorted statement `full` with `LIMIT k`, for each `k`, run twice
