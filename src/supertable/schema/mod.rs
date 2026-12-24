@@ -36,6 +36,7 @@ use std::{
 };
 
 use arrow_schema::{DataType, Field, Schema};
+use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 use types::{data_type_from_keys, type_keys};
 
@@ -1588,9 +1589,37 @@ mod tests {
 /// Derived from the file once, when it is built, and carried on its
 /// manifest entry so that deciding whether the file matches the table
 /// never needs the file's footer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PhysicalSchema {
+    /// Never changed once built: `by_id` indexes them on the first lookup.
     columns: Vec<PhysicalColumn>,
+    by_id: IdIndex,
+}
+
+impl fmt::Debug for PhysicalSchema {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhysicalSchema")
+            .field("columns", &self.columns)
+            .finish()
+    }
+}
+
+/// Each field id's first position in a [`PhysicalSchema`]'s columns, built
+/// on the first lookup. Derived state: two schemas with the same columns
+/// are equal whatever each has built, and a clone builds its own.
+#[derive(Default)]
+struct IdIndex(OnceLock<FxHashMap<FieldId, u32>>);
+
+impl Clone for IdIndex {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for IdIndex {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// One stored column of a superfile.
@@ -1625,14 +1654,17 @@ const PHYSICAL_KIND_META_KEY: &str = "infino:physical";
 impl PhysicalSchema {
     /// A physical schema of exactly `columns`, in file order.
     pub fn new(columns: Vec<PhysicalColumn>) -> Self {
-        Self { columns }
+        Self {
+            columns,
+            by_id: IdIndex::default(),
+        }
     }
 
     /// The physical schema a stored Arrow schema (a superfile's
     /// `ARROW:schema`, or the builder's schema that wrote it) describes.
     pub fn of_stored_schema(schema: &Schema) -> Self {
-        Self {
-            columns: schema
+        Self::new(
+            schema
                 .fields()
                 .iter()
                 .map(|f| PhysicalColumn {
@@ -1642,12 +1674,23 @@ impl PhysicalSchema {
                     kind: PhysicalKind::Stored,
                 })
                 .collect(),
-        }
+        )
     }
 
     /// The column with field id `id`, if the file holds one.
     pub fn column_by_id(&self, id: FieldId) -> Option<&PhysicalColumn> {
-        self.columns.iter().find(|c| c.id == Some(id))
+        let by_id = self.by_id.0.get_or_init(|| {
+            // Positions are kept as u32: no schema reaches 4 billion columns.
+            debug_assert!(u32::try_from(self.columns.len()).is_ok());
+            let mut at = FxHashMap::default();
+            for (i, c) in self.columns.iter().enumerate() {
+                if let Some(id) = c.id {
+                    at.entry(id).or_insert(i as u32);
+                }
+            }
+            at
+        });
+        by_id.get(&id).map(|&i| &self.columns[i as usize])
     }
 
     /// The column named `name`, if the file holds one.
@@ -1692,20 +1735,21 @@ impl PhysicalSchema {
                 });
             }
         }
-        Self { columns }.resolved(legacy)
+        Self::new(columns).resolved(legacy)
     }
 
     /// This schema with every column that carries no id given the id its
     /// name resolves to through `legacy`: a file written before ids names
     /// its columns by their creation names, and once resolved here the
     /// manifest entry carries ids for it like any other file's.
-    pub fn resolved(mut self, legacy: &LegacyNames) -> Self {
-        for column in &mut self.columns {
+    pub fn resolved(self, legacy: &LegacyNames) -> Self {
+        let mut columns = self.columns;
+        for column in &mut columns {
             if column.id.is_none() {
                 column.id = legacy.resolve(&column.name);
             }
         }
-        self
+        Self::new(columns)
     }
 
     /// Arrow IPC bytes of the stored schema this describes, the form the
@@ -1969,5 +2013,67 @@ mod metadata_tests {
             Some(&"{\"model\":\"m\"}".to_string()),
             "and hands it back on the Arrow schema a consumer reads"
         );
+    }
+}
+
+#[cfg(test)]
+mod physical_tests {
+    use std::ptr::from_ref;
+
+    use super::*;
+
+    fn column(name: &str, id: Option<u32>) -> PhysicalColumn {
+        PhysicalColumn {
+            name: name.to_string(),
+            id: id.map(FieldId),
+            data_type: DataType::Int64,
+            kind: PhysicalKind::Stored,
+        }
+    }
+
+    /// Looking a column up by id finds what a scan of the columns finds:
+    /// the first column carrying the id, none for an id no column carries,
+    /// in a clone of a schema already looked up, and after `resolved` the
+    /// ids it gave, even when the schema was looked up before. Building the
+    /// index changes neither equality nor the bytes.
+    #[test]
+    fn column_by_id_finds_what_a_scan_finds() {
+        let ts = Arc::new(TableSchema::from_user_schema(&Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ])));
+        let legacy = LegacyNames::new(ts, "_id");
+        let physical = PhysicalSchema::new(vec![
+            column("x", Some(7)),
+            column("a", None),
+            column("y", Some(7)),
+            column("_id", None),
+            column("z", Some(3)),
+        ]);
+        let fresh = physical.clone();
+        let scan = |p: &PhysicalSchema, id: FieldId| {
+            p.columns().iter().find(|c| c.id == Some(id)).map(from_ref)
+        };
+        let at = |p: &PhysicalSchema, id: FieldId| p.column_by_id(id).map(from_ref);
+        let ids = [0, 1, 2, 3, 7, 8, FieldId::ID_COLUMN.0].map(FieldId);
+        for id in ids {
+            assert_eq!(at(&physical, id), scan(&physical, id), "{id:?}");
+        }
+        assert_eq!(physical, fresh);
+        assert_eq!(physical.to_ipc(), fresh.to_ipc());
+        let cloned = physical.clone();
+        for id in ids {
+            assert_eq!(at(&cloned, id), scan(&cloned, id), "{id:?}");
+        }
+
+        let resolved = physical.resolved(&legacy);
+        assert_eq!(
+            resolved.column_by_id(FieldId(1)).map(|c| c.name.as_str()),
+            Some("a")
+        );
+        for id in ids {
+            assert_eq!(at(&resolved, id), scan(&resolved, id), "{id:?}");
+        }
+        assert_eq!(resolved, fresh.resolved(&legacy));
     }
 }

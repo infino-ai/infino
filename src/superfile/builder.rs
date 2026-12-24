@@ -1590,13 +1590,22 @@ impl BuilderOptions {
     /// Resolved against the rows a region is built from by
     /// [`range_specs_in`].
     fn range_column_specs(&self) -> Vec<RangeColumnSpec> {
+        let fields = self.schema.fields();
+        // Each name is found where `field_with_name` finds it, the first of
+        // it: only a wanted list equal to the schema's names takes the
+        // in-order shortcut, and a range list never repeats a column.
+        let at = positions_by_name(
+            self.range_columns.iter().map(String::as_str),
+            fields.iter().map(|f| f.name().as_str()),
+        );
         self.range_columns
             .iter()
-            .filter_map(|name| {
-                let field = self.schema.field_with_name(name).ok()?;
+            .zip(at.iter())
+            .filter_map(|(name, at)| {
+                let field = &fields[at?];
                 Some(RangeColumnSpec {
                     name: name.clone(),
-                    field_id: self.field_id_of_column(name)?.0,
+                    field_id: self.field_id_with(name, Some(field))?.0,
                     kind: KeyKind::of(field.data_type())?,
                 })
             })
@@ -1659,15 +1668,16 @@ impl BuilderOptions {
     /// The field id of `column`: the one recorded for a column outside
     /// the schema, else the one stamped on the schema's field.
     pub(crate) fn field_id_of_column(&self, column: &str) -> Option<FieldId> {
+        self.field_id_with(column, self.schema.field_with_name(column).ok())
+    }
+
+    /// The field id of `column`, whose field in the schema is `field`: an id
+    /// recorded outside the schema first, else the field's own.
+    fn field_id_with(&self, column: &str, field: Option<&Field>) -> Option<FieldId> {
         self.field_ids_outside_schema
             .get(column)
             .copied()
-            .or_else(|| {
-                self.schema
-                    .field_with_name(column)
-                    .ok()
-                    .and_then(field_id_of)
-            })
+            .or_else(|| field.and_then(field_id_of))
     }
 
     /// Lower each FTS column's carried analysis revision to the lowest
@@ -6252,13 +6262,24 @@ type RangeRegion = RangeStream<Box<dyn Read>>;
 /// still found and a dropped name reused for a new column never picks up
 /// the old column's values.
 fn range_specs_in(specs: Vec<RangeColumnSpec>, schema: &Schema) -> Vec<RangeColumnSpec> {
+    // Per wanted id, the first field carrying it: one walk of `schema`, not one per spec.
+    let mut at: FxHashMap<u32, Option<usize>> = specs.iter().map(|s| (s.field_id, None)).collect();
+    let mut missing = at.len();
+    for (i, f) in schema.fields().iter().enumerate() {
+        if missing == 0 {
+            break;
+        }
+        if let Some(slot) = field_id_of(f).and_then(|id| at.get_mut(&id.0))
+            && slot.is_none()
+        {
+            *slot = Some(i);
+            missing -= 1;
+        }
+    }
     specs
         .into_iter()
         .filter_map(|spec| {
-            let field = schema
-                .fields()
-                .iter()
-                .find(|f| field_id_of(f).is_some_and(|id| id.0 == spec.field_id))?;
+            let field = schema.field(at[&spec.field_id]?);
             (KeyKind::of(field.data_type()) == Some(spec.kind)).then(|| RangeColumnSpec {
                 name: field.name().clone(),
                 ..spec
@@ -14916,5 +14937,98 @@ mod tests {
         let plan = opts.body_plan(&schema);
         assert_eq!(plan.dictionary_candidates, vec!["_id", "note", "qty"]);
         assert_eq!(plan.row_group_size, opts.row_group_size);
+    }
+
+    /// The range columns resolve as a scan per column resolves them: by name
+    /// against the builder's schema (an id recorded outside it first), then
+    /// by id against the rows' schema, under the rows' name. A column absent
+    /// from either, keyed another way in the rows, or with no key is left
+    /// out; a repeated name or id takes its first field; the order is the
+    /// builder's.
+    #[test]
+    fn range_columns_resolve_as_a_scan_per_column_does() {
+        let with_id = |name: &str, id: u32, data_type: DataType| {
+            with_field_id(&Field::new(name, data_type, true), FieldId(id))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8, false),
+            with_id("a", 1, DataType::Int64),
+            with_id("b", 2, DataType::Utf8),
+            with_id("c", 3, DataType::Float64),
+            with_id("a", 9, DataType::Int64),
+            with_id("d", 4, DataType::UInt32),
+            Field::new("e", DataType::Int64, true),
+            Field::new("f", DataType::Int64, true),
+        ]));
+        let mut opts = BuilderOptions::new(schema, "_id", vec![], vec![]).with_range_columns(
+            ["d", "missing", "a", "b", "e", "f", "c"]
+                .map(String::from)
+                .to_vec(),
+        );
+        opts.field_ids_outside_schema
+            .insert("e".to_string(), FieldId(5));
+        opts.field_ids_outside_schema
+            .insert("c".to_string(), FieldId(6));
+        let plain = |specs: Vec<RangeColumnSpec>| -> Vec<(String, u32, KeyKind)> {
+            specs
+                .into_iter()
+                .map(|s| (s.name, s.field_id, s.kind))
+                .collect()
+        };
+        let specs_by_scan: Vec<RangeColumnSpec> = opts
+            .range_columns
+            .iter()
+            .filter_map(|name| {
+                let field = opts.schema.field_with_name(name).ok()?;
+                Some(RangeColumnSpec {
+                    name: name.clone(),
+                    field_id: opts.field_id_of_column(name)?.0,
+                    kind: KeyKind::of(field.data_type())?,
+                })
+            })
+            .collect();
+        assert_eq!(
+            plain(opts.range_column_specs()),
+            plain(specs_by_scan.clone())
+        );
+        // Pinned, since the scan above shares `field_id_of_column`: an id
+        // recorded outside the schema wins over the field's own (`c`).
+        let ids: Vec<(String, u32)> = specs_by_scan
+            .iter()
+            .map(|s| (s.name.clone(), s.field_id))
+            .collect();
+        assert_eq!(
+            ids,
+            [("d", 4), ("a", 1), ("e", 5), ("c", 6)].map(|(name, id)| (name.to_string(), id))
+        );
+
+        let in_rows_by_scan = |rows: &Schema| -> Vec<RangeColumnSpec> {
+            specs_by_scan
+                .iter()
+                .filter_map(|spec| {
+                    let field = rows
+                        .fields()
+                        .iter()
+                        .find(|f| field_id_of(f).is_some_and(|id| id.0 == spec.field_id))?;
+                    (KeyKind::of(field.data_type()) == Some(spec.kind)).then(|| RangeColumnSpec {
+                        name: field.name().clone(),
+                        ..spec.clone()
+                    })
+                })
+                .collect()
+        };
+        let renamed = Schema::new(vec![
+            with_id("e2", 5, DataType::Int32),
+            with_id("a2", 1, DataType::Int64),
+            with_id("c2", 6, DataType::Utf8),
+            with_id("a3", 1, DataType::Int64),
+        ]);
+        for rows in [opts.schema.as_ref().clone(), renamed, Schema::empty()] {
+            assert_eq!(
+                plain(range_specs_in(specs_by_scan.clone(), &rows)),
+                plain(in_rows_by_scan(&rows)),
+                "{rows:?}"
+            );
+        }
     }
 }
