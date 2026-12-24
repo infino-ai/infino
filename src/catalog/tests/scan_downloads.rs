@@ -13,7 +13,10 @@ use datafusion::prelude::{col, lit};
 use tempfile::{TempDir, tempdir};
 
 use super::{SUPERFILE_PATH_FRAGMENT, SlowStores, grouped_from_postings, store_marks};
-use crate::{ConnectOptions, Connection, FtsField, IndexSpec, connect, connect_with};
+use crate::{
+    ConnectOptions, Connection, FtsField, IndexSpec, connect, connect_with,
+    supertable::options::Consistency,
+};
 
 /// The table the tests query.
 const TABLE: &str = "events";
@@ -121,7 +124,8 @@ fn write_table(deletes: bool) -> (TempDir, i64) {
 }
 
 /// A connection to `dir` as a worker connects, with a disk cache that holds the table, over
-/// storage that logs every read.
+/// storage that logs every read. It never looks for another process's commits, so the only
+/// background reads are downloads.
 fn cached_conn(dir: &TempDir) -> (Connection, TempDir, Arc<SlowStores>) {
     cached_conn_with(dir, |options| options)
 }
@@ -137,6 +141,7 @@ fn cached_conn_with(
     let options = options(
         ConnectOptions::new()
             .with_cache_dir(cache.path())
+            .with_read_consistency(Consistency::Snapshot)
             .with_storage_wrapper(move |inner| wrapping.wrap(inner)),
     );
     let conn = connect_with(dir.path().to_str().expect("utf8"), options).expect("connect");

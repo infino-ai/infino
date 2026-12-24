@@ -23,13 +23,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 tokio::task_local! {
-    /// Set to `true` inside a background cache-fill task so its
-    /// object-store reads are distinguishable from foreground
-    /// query reads. Absent (→ foreground) on the query path.
+    /// Set to `true` inside a task no query waits for (a cache fill, a
+    /// manifest pointer read ahead) so its object-store reads are
+    /// distinguishable from foreground query reads. Absent
+    /// (→ foreground) on the query path.
     static IO_BACKGROUND: bool;
 }
 
-/// Whether the current task is a background cache-fill
+/// Whether the current task is one no query waits for
 /// (`false` unless the task-local flag is set).
 pub fn io_is_background() -> bool {
     IO_BACKGROUND.try_with(|b| *b).unwrap_or(false)
@@ -37,9 +38,9 @@ pub fn io_is_background() -> bool {
 
 /// Run `fut` with [`io_is_background`] true for the current task.
 ///
-/// Background cache-fill GETs wrap their object-store calls in this
-/// so meters and timelines can attribute them separately from
-/// foreground query reads.
+/// Cache fills and manifest pointer reads ahead wrap their
+/// object-store calls in this so meters and timelines can attribute
+/// them separately from foreground query reads.
 pub async fn scope_background<F>(fut: F) -> F::Output
 where
     F: Future,

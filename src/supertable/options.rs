@@ -374,12 +374,14 @@ pub enum Consistency {
     /// default). One cheap pointer read per query; strongest freshness.
     Strong,
     /// Serve the pinned snapshot for up to this interval after the
-    /// pointer was read. Halfway through, a query starts the next read
-    /// in the background, so a table in steady use reads its pointer up
-    /// to twice per interval and its queries do not wait for it, while
-    /// an idle one reads nothing. Trades a bounded staleness window
-    /// for not paying the pointer read on every (sub-millisecond) hot
-    /// query — the speed-per-dollar default.
+    /// pointer was read; a query after that reads the pointer first.
+    /// In the second half of the interval a query starts the next read
+    /// in the background, so a table queried more often than every half
+    /// interval reads its pointer up to twice per interval and its
+    /// queries do not wait for it. An idle table reads nothing, and a
+    /// table with a vector index is not read ahead. Trades a bounded
+    /// staleness window for not paying the pointer read on every
+    /// (sub-millisecond) hot query — the speed-per-dollar default.
     BoundedStaleness(Duration),
     /// Snapshot fixed at open. Only same-process commits advance it;
     /// other processes' new data requires a fresh `open`. For pure
