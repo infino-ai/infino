@@ -1907,7 +1907,7 @@ fn zero_keys(kind: KeyKind, key: u64) -> Option<(u64, u64)> {
 }
 
 /// An integer literal's value, whatever its width and sign.
-fn integer_literal(value: &ScalarValue) -> Option<i128> {
+pub(crate) fn integer_literal(value: &ScalarValue) -> Option<i128> {
     match value {
         ScalarValue::Int8(Some(v)) => Some(i128::from(*v)),
         ScalarValue::Int16(Some(v)) => Some(i128::from(*v)),
