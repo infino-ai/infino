@@ -683,6 +683,19 @@ mod tests {
         longest: WHOLE_ROUND_WITHIN,
     };
 
+    /// Far past the time a test gives an ask's rounds to end, so rounds that end in time ended on
+    /// their stall.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    const STALLED_ROUND_LONGEST: Duration = Duration::from_secs(30);
+
+    /// Lets a round's wake tasks go once none of them has started for as long as a whole round's
+    /// wakes take on a busy host, and never on the cap: for a runtime with a worker in a long poll.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    const STALLED_ROUND: RoundHold = RoundHold {
+        stall: WHOLE_ROUND_WITHIN,
+        longest: STALLED_ROUND_LONGEST,
+    };
+
     /// Names one test's runtime threads. Linux keeps 15 characters.
     #[cfg(target_os = "linux")]
     const BURST_THREAD_NAME: &str = "infino-io-burst";
@@ -724,12 +737,14 @@ mod tests {
         );
     }
 
-    /// A worker stuck in a long poll never starts its wake task, and the shared runtime's hold
-    /// still lets the rounds end and the other workers go.
+    /// A worker stuck in a long poll never starts its wake task: the round's stall lets the rounds
+    /// end, long before the round's cap, and every other worker still collects. The stall is a
+    /// whole round's wakes on a busy host, not the shared runtime's, so the count does not hang on
+    /// how fast a busy host wakes threads.
     #[cfg(all(not(miri), feature = "mimalloc"))]
     #[test]
     fn a_worker_stuck_in_a_long_poll_lets_the_wake_rounds_end() {
-        static ASKS: CollectAsks = CollectAsks::new(QUERY_WORKER_HOLD);
+        static ASKS: CollectAsks = CollectAsks::new(STALLED_ROUND);
         let runtime = build_query_runtime("collect-stuck", Some(&ASKS));
         let workers = runtime.metrics().num_workers();
         let (stuck, is_stuck) = mpsc::channel::<()>();
@@ -746,11 +761,12 @@ mod tests {
         assert!(ASKS.asked() > asked, "the ask was raised");
         assert!(
             !ASKS.waking.load(Ordering::Acquire),
-            "the wake rounds ended while a worker was stuck"
+            "the wake rounds ended on their stall while a worker was stuck"
         );
-        assert!(
-            ASKS.collected.load(Ordering::Acquire) < workers,
-            "the stuck worker did not collect"
+        assert_eq!(
+            ASKS.collected.load(Ordering::Acquire),
+            workers - 1,
+            "every worker but the stuck one collected"
         );
         drop(release);
         runtime.block_on(poll).expect("the long poll ended");
