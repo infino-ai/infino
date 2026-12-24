@@ -30,6 +30,7 @@
 
 use std::{
     env, fs,
+    ops::Range,
     sync::{Arc, Mutex},
     thread,
     time::Instant,
@@ -107,6 +108,18 @@ fn median(sorted: &[u128]) -> u128 {
     sorted.get(sorted.len() / 2).copied().unwrap_or(0)
 }
 
+/// The seeds of the batches one writer appends: its share of the arm's
+/// `commits`. The first `commits % writers` writers make one more commit than
+/// the rest, so the arm makes exactly `commits` commits however the writer
+/// count divides it, and the shares are contiguous and disjoint so no two
+/// writers write the same cells.
+fn writer_seeds(commits: usize, writers: usize, writer: usize) -> Range<usize> {
+    let per_writer = commits / writers;
+    let extra = commits % writers;
+    let first = writer * per_writer + writer.min(extra);
+    first..first + per_writer + usize::from(writer < extra)
+}
+
 fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: usize) {
     let (storage, cleanup, _dir): (Arc<dyn StorageProvider>, _, _) =
         if env::var_os("INFINO_BENCH_STORE").is_some() {
@@ -131,17 +144,16 @@ fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: u
     handles
         .extend((1..writers).map(|_| Supertable::open(options()).expect("open a writer handle")));
 
-    let per_writer = commits / writers;
     let began = Instant::now();
-    let timed = Arc::new(Mutex::new(Vec::with_capacity(per_writer * writers)));
+    let timed = Arc::new(Mutex::new(Vec::with_capacity(commits)));
     thread::scope(|scope| {
         for (writer, table) in handles.iter().enumerate() {
             let (schema, timed) = (Arc::clone(&schema), Arc::clone(&timed));
+            let seeds = writer_seeds(commits, writers, writer);
             scope.spawn(move || {
                 let mut w = table.writer().expect("writer");
-                for i in 0..per_writer {
-                    w.append(&batch(&schema, rows, writer * per_writer + i))
-                        .expect("append");
+                for seed in seeds {
+                    w.append(&batch(&schema, rows, seed)).expect("append");
                     let started = Instant::now();
                     let mut gave_up = 0;
                     loop {
@@ -219,5 +231,65 @@ pub fn run() {
     let block = env_usize("INFINO_BENCH_CC_BLOCK", DEFAULT_BLOCK);
     for writers in writer_counts() {
         run_arm(writers, columns, rows, commits, block);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::writer_seeds;
+
+    /// Commits in an arm for the uneven-split case.
+    const ARM_COMMITS: usize = 800;
+    /// Writer count that does not divide `ARM_COMMITS`.
+    const UNEVEN_WRITERS: usize = 3;
+    /// Writer count that divides it.
+    const EVEN_WRITERS: usize = 8;
+
+    #[test]
+    fn an_uneven_writer_count_still_makes_every_commit_once() {
+        let shares: Vec<_> = (0..UNEVEN_WRITERS)
+            .map(|writer| writer_seeds(ARM_COMMITS, UNEVEN_WRITERS, writer))
+            .collect();
+        let counts: Vec<usize> = shares.iter().map(|share| share.len()).collect();
+        assert_eq!(counts, [267, 267, 266]);
+
+        let seeds: Vec<usize> = shares.into_iter().flatten().collect();
+        assert_eq!(seeds, (0..ARM_COMMITS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_even_writer_count_keeps_its_split() {
+        let shares: Vec<_> = (0..EVEN_WRITERS)
+            .map(|writer| writer_seeds(ARM_COMMITS, EVEN_WRITERS, writer))
+            .collect();
+        assert!(shares.iter().all(|share| share.len() == 100));
+
+        let seeds: Vec<usize> = shares.into_iter().flatten().collect();
+        assert_eq!(seeds, (0..ARM_COMMITS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_writer_split_tiles_the_commit_range() {
+        for commits in 0..50 {
+            for writers in 1..12 {
+                let shares: Vec<_> = (0..writers)
+                    .map(|writer| writer_seeds(commits, writers, writer))
+                    .collect();
+                let counts: Vec<usize> = shares.iter().map(|share| share.len()).collect();
+                assert_eq!(counts.iter().sum::<usize>(), commits, "{commits}/{writers}");
+                assert_eq!(
+                    counts[..commits % writers],
+                    vec![commits / writers + 1; commits % writers],
+                    "{commits}/{writers}"
+                );
+
+                let seeds: Vec<usize> = shares.into_iter().flatten().collect();
+                assert_eq!(
+                    seeds,
+                    (0..commits).collect::<Vec<_>>(),
+                    "{commits}/{writers}"
+                );
+            }
+        }
     }
 }
