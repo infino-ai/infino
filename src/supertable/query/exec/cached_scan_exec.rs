@@ -132,7 +132,8 @@ use datafusion::{
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         SendableRecordBatchStream, apply_expression_roots,
-        execution_plan::{Boundedness, EmissionType},
+        coop::make_cooperative,
+        execution_plan::{Boundedness, EmissionType, SchedulingType},
         filter_pushdown::{
             ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
         },
@@ -1607,13 +1608,20 @@ fn row_group_bounds(file: &CachedFile, column: &str, descending: bool) -> Option
 }
 
 /// The plan properties of a scan of `schema` read as `partitions` partitions.
+/// Cooperative, as the Parquet scan it stands in for: its stream gives the
+/// task back at DataFusion's budget ([`CachedScanExec::execute`]), so
+/// DataFusion adds no `CooperativeExec` over it, which would sit between the
+/// scan and the rules that look for it under a filter or a top-k.
 fn plan_properties(schema: &SchemaRef, partitions: usize) -> Arc<PlanProperties> {
-    Arc::new(PlanProperties::new(
-        EquivalenceProperties::new(Arc::clone(schema)),
-        Partitioning::UnknownPartitioning(partitions),
-        EmissionType::Incremental,
-        Boundedness::Bounded,
-    ))
+    Arc::new(
+        PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(schema)),
+            Partitioning::UnknownPartitioning(partitions),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        )
+        .with_scheduling_type(SchedulingType::Cooperative),
+    )
 }
 
 /// Which of `rows` (positions in the file) are in `selected`, one entry per
@@ -2983,10 +2991,10 @@ impl ExecutionPlan for CachedScanExec {
                 })
             })
             .inspect_ok(move |batch| output_rows.add(batch.num_rows()));
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.context.schema),
             batches,
-        )))
+        ))))
     }
 }
 
