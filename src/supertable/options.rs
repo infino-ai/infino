@@ -172,6 +172,10 @@ const RESERVED_PREFIX: &str = "inf.";
 /// to run on.
 const WRITER_POOL_CORES_LEFT_FOR_QUERIES: usize = 2;
 
+/// The codecs a `sql_layout` names, as its errors list them.
+const SQL_LAYOUT_CODECS: &str =
+    "uncompressed, snappy, gzip(level), brotli(level), lz4, lz4_raw, zstd(level)";
+
 /// Default writer-pool size: every logical core on a host of up to
 /// [`WRITER_POOL_CORES_LEFT_FOR_QUERIES`] cores, otherwise all but that
 /// many. Ingest is the long-running CPU job on a host, so it takes the
@@ -1912,11 +1916,15 @@ impl SqlLayout {
     /// The layout `settings` names; an error for a codec Parquet doesn't
     /// name, or a row group of no rows.
     pub(crate) fn from_settings(settings: &SqlLayoutSettings) -> Result<Self, BuildError> {
+        // LZO parses as a Parquet codec but has no writer: every write of
+        // the table would fail.
         let codec = |name: &Option<String>| -> Result<Option<Compression>, BuildError> {
             name.as_deref()
-                .map(|name| {
-                    Compression::from_str(name)
-                        .map_err(|e| BuildError::SqlLayout(format!("codec {name:?}: {e}")))
+                .map(|name| match Compression::from_str(name) {
+                    Ok(Compression::LZO) | Err(_) => Err(BuildError::SqlLayout(format!(
+                        "codec {name:?} is not one of {SQL_LAYOUT_CODECS}"
+                    ))),
+                    Ok(codec) => Ok(codec),
                 })
                 .transpose()
         };
@@ -2048,11 +2056,16 @@ mod tests {
     use std::{env, fs, sync::Arc};
 
     use arrow_schema::{DataType, Field};
+    use figment::{
+        Figment,
+        providers::{Format, Yaml},
+    };
     use parquet::basic::ZstdLevel;
     use tempfile::TempDir;
     use uuid::Uuid;
 
     use super::*;
+    use crate::error::InfinoError;
 
     /// The row groups of the layout the layout test sets.
     const LAYOUT_ROW_GROUP_ROWS: usize = 1_000;
@@ -2800,12 +2813,33 @@ supertable:
                 ..SqlLayoutSettings::default()
             },
             SqlLayoutSettings {
+                string_compression: Some("lzo".to_owned()),
+                ..SqlLayoutSettings::default()
+            },
+            SqlLayoutSettings {
                 row_group_rows: Some(0),
                 ..SqlLayoutSettings::default()
             },
         ] {
-            assert!(SqlLayout::from_settings(&bad).is_err(), "{bad:?}");
+            let error = SqlLayout::from_settings(&bad).expect_err("a bad layout");
+            assert!(!error.to_string().contains("Parquet"), "{error}");
         }
+    }
+
+    /// A layout the configuration names that no table could be written in
+    /// fails the table's options, as a configuration error.
+    #[test]
+    fn apply_config_refuses_a_codec_no_table_is_written_in() {
+        let yaml = r#"
+supertable:
+  sql_layout:
+    numeric_compression: lzo
+"#;
+        let cfg =
+            Config::from_figment(Figment::new().merge(Yaml::string(yaml))).expect("parse config");
+        let error = plain_opts().apply_config(&cfg).expect_err("lzo");
+        assert!(matches!(error, BuildError::SqlLayout(_)), "{error}");
+        assert!(matches!(InfinoError::from(error), InfinoError::Config(_)));
     }
 
     #[test]
