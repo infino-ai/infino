@@ -143,6 +143,10 @@ impl TableReads {
 /// one snapshot of a table.
 pub(crate) struct TableResolver {
     conn: Connection,
+    /// The snapshots the statement's relations read, by table name. Kept
+    /// as readers: building a wide table's schema costs more than a small
+    /// statement, so only a function that names the table builds it.
+    pinned: HashMap<String, Arc<SupertableReader>>,
     cache: Mutex<HashMap<String, ResolvedTable>>,
     /// Per-query work collector, captured when the TVFs are registered —
     /// registration happens per query on the caller's thread inside
@@ -169,13 +173,10 @@ impl TableResolver {
         reads: Option<Arc<TableReads>>,
         pinned: HashMap<String, Arc<SupertableReader>>,
     ) -> Self {
-        let cache = pinned
-            .into_iter()
-            .map(|(name, reader)| (name, ResolvedTable::new(reader)))
-            .collect();
         Self {
             conn,
-            cache: Mutex::new(cache),
+            pinned,
+            cache: Mutex::new(HashMap::new()),
             op_stats: op_stats::current(),
             reads,
         }
@@ -192,22 +193,28 @@ impl TableResolver {
         {
             return Ok(t.clone());
         }
-        let table = self
-            .conn
-            .open_table_handle(name)
-            .map_err(|e| open_table_error(name, e))?;
-        // `reader()` applies the read-consistency freshness check itself (and,
-        // under Strong, fails rather than serving a stale snapshot), so there
-        // is no separate `ensure_fresh` call here. A failure is classified
-        // like the open's, so a table purged in between is an unknown table
-        // here too, not a separate `NotFound`.
-        let mut reader = table
-            .reader()
-            .map_err(|e| open_table_error(name, InfinoError::from(e)))?;
-        // The mint ran on a runtime thread where the scope's thread-local
-        // is invisible; hand it the collector captured at registration.
-        reader.op_stats = self.op_stats.clone();
-        let resolved = ResolvedTable::new(Arc::new(reader));
+        let reader = match self.pinned.get(name) {
+            Some(reader) => Arc::clone(reader),
+            None => {
+                let table = self
+                    .conn
+                    .open_table_handle(name)
+                    .map_err(|e| open_table_error(name, e))?;
+                // `reader()` applies the read-consistency freshness check itself (and,
+                // under Strong, fails rather than serving a stale snapshot), so there
+                // is no separate `ensure_fresh` call here. A failure is classified
+                // like the open's, so a table purged in between is an unknown table
+                // here too, not a separate `NotFound`.
+                let mut reader = table
+                    .reader()
+                    .map_err(|e| open_table_error(name, InfinoError::from(e)))?;
+                // The mint ran on a runtime thread where the scope's thread-local
+                // is invisible; hand it the collector captured at registration.
+                reader.op_stats = self.op_stats.clone();
+                Arc::new(reader)
+            }
+        };
+        let resolved = ResolvedTable::new(reader);
         self.cache
             .lock()
             .expect("resolver cache poisoned")
