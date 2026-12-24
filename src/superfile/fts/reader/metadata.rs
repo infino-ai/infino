@@ -886,6 +886,14 @@ impl ColumnMeta {
         self.base_norms.get().is_some()
     }
 
+    /// The norm a document of length zero has here, at the parameters and
+    /// average this column scores at: what [`Self::dl_norm_k1`] would give
+    /// every document of a column no document contributes a word to, which
+    /// keeps no per-document table (see `NormTable::new`).
+    pub(super) fn zero_length_norm(&self) -> f32 {
+        build_lut(self.score_avgdl, self.params)[usize::from(bm25::quantize_len(0))]
+    }
+
     /// The BM25 length-normalization table; see [`Self::norms`].
     pub fn dl_norm_k1(&self) -> &NormTable {
         &self.norms().dl_norm_k1

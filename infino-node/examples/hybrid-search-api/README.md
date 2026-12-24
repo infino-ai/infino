@@ -27,7 +27,7 @@ npm install
 node index.mjs
 ```
 
-`npm install` brings in `infino` and a small local embedder,
+`npm install` brings in `@infino-ai/infino` and a small local embedder,
 [`all-MiniLM-L6-v2`](https://huggingface.co/Xenova/all-MiniLM-L6-v2) — no API key.
 On first run it downloads the embedding model (~90 MB) and a catalog sample from
 the Hub (set `CATALOG_N` to change the sample size, default 200), then caches the

@@ -44,7 +44,7 @@
 //! without yet committing to a specific early-termination
 //! algorithm.
 
-use std::{cmp::Ordering, slice, sync::Arc};
+use std::{cmp::Ordering, collections::HashSet, slice, sync::Arc};
 
 use arrow_schema::DataType;
 use datafusion::scalar::ScalarValue;
@@ -56,6 +56,7 @@ use crate::{
     },
     supertable::{
         manifest::{ManifestSnapshot, ScalarStatsAgg, SuperfileEntry, summaries::ExactLiterals},
+        query::candidate::{integer_literal, scalar_str},
         schema::{FieldId, map::Resolution},
     },
 };
@@ -321,6 +322,39 @@ pub fn scalar_value_set_skip(
             in_bounds && !holds_none(entry, column, exact.as_ref())
         })
         .collect()
+}
+
+/// Drop from `mask` each superfile whose exact value table for `column` holds no value that
+/// lowercases to one of `values`. A superfile without a table stays.
+pub(crate) fn lowercased_value_set_skip(
+    manifest: &ManifestSnapshot,
+    superfiles: &[Arc<SuperfileEntry>],
+    column: FieldId,
+    values: &HashSet<String>,
+    mask: &mut [bool],
+) {
+    let guard = ColumnTypeGuard::new(manifest, column);
+    let mut lowercased = String::new();
+    for (entry, keep) in superfiles.iter().zip(mask).filter(|(_, keep)| **keep) {
+        if guard.absent_from(entry) {
+            *keep = false;
+        } else if !guard.stats_are_stale(entry)
+            && let Some(stats) = entry.scalar_stats.column(column)
+        {
+            let held = stats.any_text_value(|text| {
+                lowercased.clear();
+                match text.is_ascii() {
+                    true => {
+                        lowercased.push_str(text);
+                        lowercased.make_ascii_lowercase();
+                    }
+                    false => lowercased = text.to_lowercase(),
+                }
+                values.contains(&lowercased)
+            });
+            *keep = held != Some(false);
+        }
+    }
 }
 
 /// Keep each superfile whose `column` stats could still satisfy
@@ -600,6 +634,15 @@ impl Orders {
             min_max: Some(min.cmp(&max)),
         }
     }
+
+    /// The orders of three values as SQL compares them ([`compare_as_sql`]).
+    fn as_sql(v: &ScalarValue, min: &ScalarValue, max: &ScalarValue) -> Self {
+        Self {
+            v_min: compare_as_sql(v, min),
+            v_max: compare_as_sql(v, max),
+            min_max: compare_as_sql(min, max),
+        }
+    }
 }
 
 /// How `value` compares with `min` and `max`, or `None` when they cannot be
@@ -611,44 +654,47 @@ impl Orders {
 /// no cast to `Int64` holds and so kept the file, is compared as it is.
 /// Any other pair is promoted as [`comparable`] promotes it.
 fn compare(value: &ScalarValue, min: &ScalarValue, max: &ScalarValue) -> Option<Orders> {
-    if let (Some(v), Some(lo), Some(hi)) = (text(value), text(min), text(max)) {
+    if let (Some(v), Some(lo), Some(hi)) = (scalar_str(value), scalar_str(min), scalar_str(max)) {
         return Some(Orders::of(v, lo, hi));
     }
-    if let (Some(v), Some(lo), Some(hi)) = (integer(value), integer(min), integer(max)) {
+    if let (Some(v), Some(lo), Some(hi)) = (
+        integer_literal(value),
+        integer_literal(min),
+        integer_literal(max),
+    ) {
         return Some(Orders::of(v, lo, hi));
     }
     let (v, min, max) = comparable(value, min, max)?;
-    Some(Orders {
-        v_min: v.partial_cmp(&min),
-        v_max: v.partial_cmp(&max),
-        min_max: min.partial_cmp(&max),
-    })
+    Some(Orders::as_sql(&v, &min, &max))
 }
 
-/// The text of a non-null string value of any width.
-fn text(value: &ScalarValue) -> Option<&str> {
-    match value {
-        ScalarValue::Utf8(Some(s))
-        | ScalarValue::LargeUtf8(Some(s))
-        | ScalarValue::Utf8View(Some(s)) => Some(s.as_str()),
-        _ => None,
+/// How SQL compares `a` with `b`: as [`ScalarValue`] orders them, except
+/// that a float `-0.0` and `0.0` are equal, as IEEE 754 and DataFusion's
+/// comparison kernels have them. `ScalarValue` orders floats totally, with
+/// `-0.0` below `0.0`.
+///
+/// Comparing a column's bounds this way stays sound: its rows lie between
+/// them in the total order, which only splits values IEEE 754 holds equal,
+/// so a value IEEE 754 puts below the lowest bound is below every row.
+pub(crate) fn compare_as_sql(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
+    match (a, b) {
+        (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b)))
+            if *a == 0.0 && *b == 0.0 =>
+        {
+            Some(Ordering::Equal)
+        }
+        (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b)))
+            if *a == 0.0 && *b == 0.0 =>
+        {
+            Some(Ordering::Equal)
+        }
+        (ScalarValue::Float16(Some(a)), ScalarValue::Float16(Some(b)))
+            if f32::from(*a) == 0.0 && f32::from(*b) == 0.0 =>
+        {
+            Some(Ordering::Equal)
+        }
+        _ => a.partial_cmp(b),
     }
-}
-
-/// The value of a non-null integer of any width and sign, in a type that
-/// holds every one of them.
-fn integer(value: &ScalarValue) -> Option<i128> {
-    Some(match value {
-        ScalarValue::Int8(Some(v)) => i128::from(*v),
-        ScalarValue::Int16(Some(v)) => i128::from(*v),
-        ScalarValue::Int32(Some(v)) => i128::from(*v),
-        ScalarValue::Int64(Some(v)) => i128::from(*v),
-        ScalarValue::UInt8(Some(v)) => i128::from(*v),
-        ScalarValue::UInt16(Some(v)) => i128::from(*v),
-        ScalarValue::UInt32(Some(v)) => i128::from(*v),
-        ScalarValue::UInt64(Some(v)) => i128::from(*v),
-        _ => return None,
-    })
 }
 
 /// The literal and the bounds brought into one type for comparison, or
@@ -1491,14 +1537,8 @@ mod tests {
         if min.is_null() || max.is_null() {
             return true;
         }
-        comparable(value, min, max).is_none_or(|(v, lo, hi)| {
-            let orders = Orders {
-                v_min: v.partial_cmp(&lo),
-                v_max: v.partial_cmp(&hi),
-                min_max: lo.partial_cmp(&hi),
-            };
-            keeps(op, &orders)
-        })
+        comparable(value, min, max)
+            .is_none_or(|(v, lo, hi)| keeps(op, &Orders::as_sql(&v, &lo, &hi)))
     }
 
     /// Every operator a scalar predicate takes.
@@ -1561,14 +1601,17 @@ mod tests {
                 1 => ScalarValue::Int32(Some(i32::try_from(v).ok()?)),
                 2 => ScalarValue::Int64(Some(v)),
                 3 => ScalarValue::UInt8(Some(u8::try_from(v).ok()?)),
-                _ => ScalarValue::UInt64(Some(u64::try_from(v).ok()?)),
+                4 => ScalarValue::UInt64(Some(u64::try_from(v).ok()?)),
+                5 => ScalarValue::Int16(Some(i16::try_from(v).ok()?)),
+                6 => ScalarValue::UInt16(Some(u16::try_from(v).ok()?)),
+                _ => ScalarValue::UInt32(Some(u32::try_from(v).ok()?)),
             })
         };
         for lo in values {
             for hi in values {
                 for v in values {
-                    for tb in 0..5 {
-                        for tv in 0..5 {
+                    for tb in 0..8 {
+                        for tv in 0..8 {
                             let (Some(min), Some(max), Some(value)) =
                                 (as_type(lo, tb), as_type(hi, tb), as_type(v, tv))
                             else {
@@ -1615,6 +1658,22 @@ mod tests {
             ScalarOp::Eq,
             &ScalarValue::Int64(Some(5))
         ));
+        // Bounds on both sides of the signed range's end.
+        let min = ScalarValue::UInt64(Some(i64::MAX.unsigned_abs()));
+        for (op, value, keep) in [
+            (ScalarOp::Eq, i64::MAX, true),
+            (ScalarOp::Lt, i64::MAX, false),
+            (ScalarOp::LtEq, i64::MAX, true),
+            (ScalarOp::Eq, -1, false),
+            (ScalarOp::Lt, -1, false),
+            (ScalarOp::NotEq, -1, true),
+        ] {
+            assert_eq!(
+                scalar_value_may_match(&min, &max, op, &ScalarValue::Int64(Some(value))),
+                keep,
+                "{op:?} {value}"
+            );
+        }
     }
 
     /// A table whose `note` column, declared at creation, may be null.
@@ -1959,6 +2018,33 @@ mod tests {
                 scalar_value_set_skip(&m, &booleans, id(&m, "b"), &[flag(true)]),
                 vec![true]
             );
+        }
+
+        #[test]
+        fn a_lowercased_list_keeps_the_files_whose_values_it_spells() {
+            // Three files hold "Web", "ÉTÉ" and "api"; a fourth has no value table.
+            // This test pins that stored values are compared lowercased, the list as written.
+            let m = manifest();
+            let text = |v: &str| ScalarValue::LargeUtf8(Some(v.to_owned()));
+            let bound = |v: &str| -> ArrayRef { Arc::new(LargeStringArray::from(vec![v])) };
+            let held = |v: &str| file(&m, "s", vec![text(v)], bound(v), bound(v));
+            let files = vec![
+                held("Web"),
+                held("ÉTÉ"),
+                held("api"),
+                file(&m, "s", vec![], bound("a"), bound("z")),
+            ];
+            for (list, want) in [
+                (vec!["web", "api"], [true, false, true, true]),
+                (vec!["été"], [false, true, false, true]),
+                (vec!["Web"], [false, false, false, true]),
+                (vec![], [false, false, false, true]),
+            ] {
+                let list: HashSet<String> = list.into_iter().map(str::to_owned).collect();
+                let mut mask = vec![true; files.len()];
+                lowercased_value_set_skip(&m, &files, id(&m, "s"), &list, &mut mask);
+                assert_eq!(mask, want, "{list:?}");
+            }
         }
 
         #[test]

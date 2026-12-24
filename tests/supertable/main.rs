@@ -49,6 +49,7 @@ mod damaged_id_sidecar;
 mod disk_cache;
 mod drain_tombstones;
 mod gc_stale_snapshot;
+mod json_paths;
 mod manifest;
 mod query;
 mod range_index;

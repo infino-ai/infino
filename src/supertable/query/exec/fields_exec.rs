@@ -45,11 +45,11 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider},
-    common::Statistics,
+    common::{Statistics, tree_node::TreeNodeRecursion},
     error::{DataFusionError, Result as DfResult},
     execution::{TaskContext, context::SessionContext},
     logical_expr::{Expr, TableProviderFilterPushDown, TableType},
-    physical_expr::EquivalenceProperties,
+    physical_expr::{EquivalenceProperties, PhysicalExpr},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         SendableRecordBatchStream,
@@ -71,10 +71,10 @@ use crate::{
             candidate::{CandidateScope, RankScope},
             exec::{
                 common::{
-                    Arity, PushedPredicate, arg_to_string, arg_to_usize,
-                    candidate_plan_for_filters, exact_scope, fill_ceiling, fill_top_k_within,
-                    live_reader, output_schema_with_score, scope_to_call, top_k_statistics,
-                    traced_tvf, widening_ended_short,
+                    Arity, PushedPredicate, RowCheck, SearchPlans, arg_to_string, arg_to_usize,
+                    exact_scope, fill_ceiling, fill_top_k_within, live_reader,
+                    output_schema_with_score, scope_to_call, top_k_statistics, traced_tvf,
+                    widening_ended_short,
                 },
                 fts_exec::arg_to_bool_mode,
             },
@@ -189,7 +189,7 @@ impl TableProvider for Bm25FieldsTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -199,7 +199,7 @@ impl TableProvider for Bm25FieldsTable {
             self.k,
             Arc::clone(&self.scalar_schema),
             Arc::clone(&self.output_schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
             filters.to_vec(),
         )?;
         Ok(Arc::new(exec))
@@ -296,6 +296,13 @@ impl ExecutionPlan for Bm25FieldsExec {
     fn name(&self) -> &'static str {
         "Bm25FieldsExec"
     }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
@@ -336,14 +343,19 @@ impl ExecutionPlan for Bm25FieldsExec {
         let projected_schema = Arc::clone(&self.projected_schema);
 
         let fut = async move {
+            let predicate = PushedPredicate::compile(&filters, &output_schema);
+            let checked_when_short = match &predicate {
+                Some(predicate) => {
+                    widening_ended_short(&reader, k, 0)
+                        && RowCheck::new(&reader, predicate, &output_schema)?.is_some()
+                }
+                None => false,
+            };
+            let plans = SearchPlans::new(reader.manifest(), &filters, checked_when_short);
             let scope = match filters.is_empty() {
                 true => None,
-                false => {
-                    let plan = candidate_plan_for_filters(reader.manifest(), &filters);
-                    Some(reader.candidate_scope(&filters, &plan).await?)
-                }
+                false => Some(reader.candidate_scope(&filters, &plans.first).await?),
             };
-            let predicate = PushedPredicate::compile(&filters, &output_schema);
             let call = FieldsCall {
                 reader: &reader,
                 query: &query,
@@ -353,7 +365,13 @@ impl ExecutionPlan for Bm25FieldsExec {
                 output_schema: &output_schema,
                 projection: projection.as_deref(),
             };
-            let widened = call.rows(scope.as_ref(), None).await?;
+            let widened = call
+                .rows(
+                    scope.as_ref(),
+                    plans.defers_walk(),
+                    plans.ceiling(&reader, k),
+                )
+                .await?;
             let (Some(scope), Some(predicate)) = (scope.as_ref(), predicate.as_ref()) else {
                 return Ok(widened);
             };
@@ -363,15 +381,19 @@ impl ExecutionPlan for Bm25FieldsExec {
             // Short at the ceiling: check the predicate on every row some
             // clause matches on some column, and rank once within exactly
             // the ones it keeps.
-            let rank_scope = RankScope::from(scope.clone());
-            let matched =
-                try_join_all(query.searches().map(|(column, text)| {
-                    reader.match_scope(column, text, query.mode(), &rank_scope)
-                }))
-                .await?;
-            let matched = union_scopes(matched);
+            let mut matched = call.matched(scope.clone()).await?;
+            if let Some(walked) = plans.walk_for(reader.manifest(), &matched) {
+                let scope = reader.candidate_scope(&filters, &walked).await?;
+                let widened = call
+                    .rows(Some(&scope), true, fill_ceiling(&reader, k))
+                    .await?;
+                if !widening_ended_short(&reader, k, widened.num_rows()) {
+                    return Ok(widened);
+                }
+                matched = call.matched(scope).await?;
+            }
             match exact_scope(&reader, &matched, predicate, &output_schema).await? {
-                Some(exact) => call.rows(Some(&exact), Some(k)).await,
+                Some(exact) => call.rows(Some(&exact), false, k).await,
                 None => Ok(widened),
             }
         };
@@ -413,14 +435,26 @@ impl FieldsCall<'_> {
             .await
     }
 
+    /// The rows within `scope` some clause matches on some column.
+    async fn matched(&self, scope: CandidateScope) -> DfResult<CandidateScope> {
+        let scope = RankScope::from(scope);
+        let matched = try_join_all(self.query.searches().map(|(column, text)| {
+            self.reader
+                .match_scope(column, text, self.query.mode(), &scope)
+        }))
+        .await?;
+        Ok(union_scopes(matched))
+    }
+
     /// The call's `k` rows within `scope` under the predicate, widening to
-    /// at most `ceiling` hits a round (`None` is the fill's own ceiling).
+    /// at most `ceiling` hits a round. With `checked_when_short` the caller checks the predicate
+    /// exactly if the rows come back short.
     async fn rows(
         &self,
         scope: Option<&CandidateScope>,
-        ceiling: Option<usize>,
+        checked_when_short: bool,
+        ceiling: usize,
     ) -> DfResult<RecordBatch> {
-        let ceiling = ceiling.unwrap_or_else(|| fill_ceiling(self.reader, self.k));
         fill_top_k_within(
             self.reader,
             self.k,
@@ -429,7 +463,7 @@ impl FieldsCall<'_> {
             self.output_schema,
             self.projection,
             ceiling,
-            false,
+            checked_when_short,
             |want: usize| self.hits(want, scope),
         )
         .await
@@ -698,6 +732,32 @@ mod tests {
                     .expect("i64");
                 assert!((0..b.num_rows()).all(|i| buckets.value(i) == 1));
             }
+        }
+    }
+
+    #[test]
+    fn where_like_reaches_rows_below_the_fill_ceiling() {
+        // The weak rows hold "Rarely" and rank below the ceiling, and a
+        // search for "few" matches two rows in all.
+        let n_strong = OVER_FETCH_MIN_CEILING + 100;
+        let n_weak = 5;
+        let row = |title: &str| (title.into(), "x".into(), "web".into(), 1);
+        let mut rows: Vec<Row> = (0..n_strong).map(|_| row("rust rust")).collect();
+        rows.extend((0..n_weak).map(|_| row("rust with four words Rarely")));
+        rows.extend([row("few Rarely"), row("few")]);
+        let st = corpus_table(&rows, rows.len() / 3);
+        for (search, k, want) in [("rust", 3, 3), ("rust", 10, n_weak), ("few", 10, 1)] {
+            let clauses = [FieldClause::new(search, ["title", "body"])];
+            let got = sql(
+                &st,
+                &format!(
+                    "SELECT title, score FROM bm25_search_fields({}, {k}) \
+                     WHERE lower(title) LIKE '%rarely%'",
+                    clauses_sql(&clauses)
+                ),
+            );
+            let n: usize = got.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(n, want, "{search} k={k}");
         }
     }
 

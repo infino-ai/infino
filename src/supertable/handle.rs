@@ -77,7 +77,7 @@ use crate::{
             deleted_stats::DeletedStatsCache,
             fts::GlobalIdfCache,
             scalar_cache::DecodedScalarCache,
-            sql::{SessionTemplate, SqlSchemas, build_sql_schemas},
+            sql::{MayMatchAnswers, SessionTemplate, SqlSchemas, build_sql_schemas},
             value_count_carry::ValueCountCarry,
         },
         reader_cache::{
@@ -93,7 +93,7 @@ use crate::{
             recovery::{RecoveryError, RecoveryReport, scan_and_recover, settle_scope_fenced_off},
             unfinished::UnfinishedWals,
         },
-        writer::{AppendQueue, WriterSlot, builder_options_of},
+        writer::{AppendQueue, CommitContention, WriterSlot, builder_options_of},
     },
     utils::trace::{CloseOut, TableRole, record},
 };
@@ -546,6 +546,8 @@ pub(super) struct SupertableInner {
     /// and purged elsewhere. Latched: the handle can only be discarded, and
     /// `Connection::open_table` checks this before serving it from cache.
     pub(super) pointer_vanished: OnceLock<()>,
+    /// Whether this handle's commits lost a race recently; see [`CommitContention`].
+    pub(super) commit_contention: CommitContention,
     /// Set the first time a vector search through this handle leaves out
     /// hits whose `_id` no user superfile owns. A table that holds such
     /// rows reaches them on many searches, so the warning is said once per
@@ -555,6 +557,9 @@ pub(super) struct SupertableInner {
     /// were retired, which it finishes itself rather than waiting for the
     /// next open's recovery sweep. See [`crate::supertable::wal::unfinished`].
     pub(super) unfinished_wals: UnfinishedWals,
+    /// The answers [`Supertable::may_match`] gave over the latest snapshot,
+    /// returned again for the same predicate without planning.
+    pub(super) may_match_answers: MayMatchAnswers,
     /// Cached SQL schemas, keyed by the `schema_id` they were built from:
     /// a pure function of the table's schema, rebuilt when it changes and
     /// otherwise shared (unlike `sql_session_cache`, which follows the
@@ -837,7 +842,7 @@ impl SupertableInner {
             .clone();
         let probe = probe_pointer(storage.as_ref(), prev_etag.as_deref()).await?;
         let (pointer, meta) = match probe {
-            // An absent pointer means the table was dropped and purged, never that it has not been
+            // An absent pointer means the table was dropped, with or without purge, never that it has not been
             // committed yet: this handle exists, and every path that builds one over storage
             // already has a pointer by then, since `open` fails with `PointerNotFound` without one
             // and `create` publishes an empty manifest first.
@@ -1646,6 +1651,20 @@ impl Supertable {
     /// per call.
     pub(crate) fn block_on_query<F: Future>(&self, fut: F) -> F::Output {
         bridge_on_runtime(fut, &self.query_runtime())
+    }
+
+    /// Drive `fut`, built from this table's async reads (a superfile reader,
+    /// its path summaries, its index readers), to its end from synchronous
+    /// code, on the runtime those reads are bound to: the one whose disk cache
+    /// and object-store reads wake them. Driven on any other runtime, the
+    /// caller's own included, the future awaits them across runtimes, which
+    /// can lose a wakeup and leave the caller waiting for good.
+    ///
+    /// On a thread of a multi-thread runtime it runs within
+    /// `block_in_place`, so that runtime's other tasks move to its other
+    /// workers; it panics on a current-thread runtime.
+    pub fn block_on<F: Future>(&self, fut: F) -> F::Output {
+        self.block_on_query(fut)
     }
 
     /// Whether this handle's current manifest carries the per-column statistics.
@@ -2864,8 +2883,10 @@ async fn build_handle(
         reclaim_fence: Arc::default(),
         live_superfiles: Mutex::default(),
         pointer_vanished: OnceLock::new(),
+        commit_contention: CommitContention::default(),
         unowned_hits_warned: OnceLock::new(),
         unfinished_wals: UnfinishedWals::default(),
+        may_match_answers: MayMatchAnswers::default(),
         hidden_deleted_cache: Mutex::new(None),
         sql_schemas: ArcSwapOption::empty(),
         term_index_objects_seen: Mutex::default(),
@@ -3990,6 +4011,48 @@ mod tests {
         // calls and independent handles never build extra tokio workers.
         assert!(Arc::ptr_eq(&st1.query_runtime(), &st1.query_runtime()));
         assert!(Arc::ptr_eq(&st1.query_runtime(), &st2.query_runtime()));
+    }
+
+    /// A caller on a runtime of its own still has its future driven on the
+    /// table's: that runtime is the one the table's reads wake.
+    #[test]
+    fn block_on_drives_on_the_table_runtime_whatever_the_caller_runs_on() {
+        let st = Supertable::create(opts()).expect("create");
+        let table_runtime = format!("{:?}", st.query_runtime().handle().id());
+        let seen = st.block_on(async { format!("{:?}", tokio::runtime::Handle::current().id()) });
+        assert_eq!(seen, table_runtime, "no runtime of the caller's");
+
+        let caller = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("caller runtime");
+        let caller_runtime = format!("{:?}", caller.handle().id());
+        let on_worker = caller.block_on({
+            let st = st.clone();
+            async move {
+                tokio::spawn(async move {
+                    st.block_on(async { format!("{:?}", tokio::runtime::Handle::current().id()) })
+                })
+                .await
+                .expect("task")
+            }
+        });
+        assert_eq!(on_worker, table_runtime, "a worker of the caller's runtime");
+        let on_blocking = caller.block_on({
+            let st = st.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    st.block_on(async { format!("{:?}", tokio::runtime::Handle::current().id()) })
+                })
+                .await
+                .expect("blocking task")
+            }
+        });
+        assert_eq!(
+            on_blocking, table_runtime,
+            "a blocking thread of the caller's runtime"
+        );
+        assert_ne!(table_runtime, caller_runtime);
     }
 
     #[test]

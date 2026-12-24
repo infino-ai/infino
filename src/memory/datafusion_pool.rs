@@ -33,7 +33,8 @@
 //!
 
 use std::{
-    fmt,
+    error::Error,
+    fmt, io,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -53,17 +54,14 @@ use tracing::warn;
 
 use crate::{
     memory::ConnectionMemoryBudget,
+    storage::error_chain,
     supertable::{
         query::{
-            filter_in_scan::FilterIntoCachedScan,
-            id_order::IdOrderUnderTopK,
-            join_build_size::RightSizeJoinBuild,
-            limit_stage::StageLimitGathers,
-            read_ahead_rule::ReadAheadUnderLimit,
-            scan_order::ScanOrderUnderLimit,
-            sorted_root::{KeepSortedRoot, OrderUnderScalarSubquery},
-            topk_row_filter::RowFilterUnderTopK,
-            values_subquery::ValuesSubqueryRewrite,
+            filter_in_scan::FilterIntoCachedScan, id_order::IdOrderUnderTopK,
+            join_build_size::RightSizeJoinBuild, json_paths_scan::JsonPathsIntoScan,
+            limit_stage::StageLimitGathers, read_ahead_rule::ReadAheadUnderLimit,
+            scan_order::ScanOrderUnderLimit, sorted_root::KeepSortedRoot,
+            topk_row_filter::RowFilterUnderTopK, values_subquery::ValuesSubqueryRewrite,
         },
         reader_cache::RunScratch,
     },
@@ -90,6 +88,13 @@ const POOL_NAME: &str = "ConnectionBudgetPool";
 /// cardinality groupings, which still dedup below this fraction, keep it.
 const PARTIAL_AGG_SKIP_PROBE_RATIO: f64 = 0.5;
 
+/// The smallest file DataFusion splits across partitions by byte range:
+/// 10 MiB, DataFusion's default until its release 56 lowered it to 1 MiB. A
+/// split file is opened once per partition, so a scan of many small
+/// superfiles would open each several times; kept here until a benchmark
+/// shows the lower one pays.
+const REPARTITION_FILE_MIN_BYTES: usize = 10 * 1024 * 1024;
+
 /// Folder, under a connection's disk cache folder, that its SQL spills into.
 /// A table name cannot start with `_`, so it never names a table's cache.
 const SQL_SPILL_SUBDIR: &str = "_sql-spill";
@@ -98,6 +103,22 @@ const SQL_SPILL_SUBDIR: &str = "_sql-spill";
 /// spill to, in divisor form (`total / this`). The spill is never allowed
 /// more than DataFusion's own default.
 const SQL_SPILL_DISK_SHARE_DIVISOR: u64 = 10;
+
+/// How DataFusion's spill files begin the error they fail a write with once
+/// the spill folder's limit is reached. DataFusion raises it as an I/O error
+/// from inside the file's writer, with no variant of its own, so this is how
+/// a refusal is told apart from a write that failed.
+const SPILL_LIMIT_MESSAGE: &str =
+    "The used disk space during the spilling process has exceeded the allowable limit";
+
+/// Whether `e` is a refusal by the spill folder's limit: a query that needs
+/// more spill room than its connection allows, not a failed write.
+pub(crate) fn is_spill_limit_refusal(e: &(dyn Error + 'static)) -> bool {
+    error_chain(e).any(|link| {
+        link.downcast_ref::<io::Error>()
+            .is_some_and(|io| io.to_string().starts_with(SPILL_LIMIT_MESSAGE))
+    })
+}
 
 /// Where a connection's SQL spills when it has a disk cache folder: a folder
 /// of this process's own under it, removed when the connection closes and,
@@ -274,6 +295,11 @@ pub(crate) fn budgeted_session_context(
     // Pinned off here because the scan's own flag is ORed with this option.
     config.options_mut().execution.parquet.pushdown_filters = false;
 
+    // The smallest file DataFusion splits across partitions by byte range,
+    // held where it was before DataFusion 56 lowered its default (see
+    // REPARTITION_FILE_MIN_BYTES).
+    config.options_mut().optimizer.repartition_file_min_size = REPARTITION_FILE_MIN_BYTES;
+
     // Expose the `information_schema` virtual tables (`tables`, `columns`, …)
     // so schema-introspection queries plan and run: `SHOW TABLES`,
     // `SHOW COLUMNS`, and `SELECT ... FROM information_schema.columns`. The
@@ -287,9 +313,6 @@ pub(crate) fn budgeted_session_context(
     //  - `IdOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
     //    scans of kept columns, so the filter pushdown that hands a top-k's
     //    bound to the scan finds it already reading in id order.
-    //  - `OrderUnderScalarSubquery` before DataFusion's `OutputRequirements`,
-    //    which on DataFusion 54 loses the `ORDER BY` of a query under a
-    //    `ScalarSubqueryExec` root.
     //  - `RightSizeJoinBuild` after DataFusion's, for two reasons: its node
     //    passes no filter or projection down, so it must not be in the plan
     //    while DataFusion pushes those into a join's build side, and
@@ -297,6 +320,9 @@ pub(crate) fn budgeted_session_context(
     //    earlier onto the probe side. It copies build columns whose buffers
     //    are much larger than their rows, so the join is charged for the rows
     //    it keeps.
+    //  - `JsonPathsIntoScan` after DataFusion's rules, once its projection
+    //    pushdown has left a filter's JSON function calls above the scan, to
+    //    compute them in the scan, where a file reads a typed path's column.
     //  - `FilterIntoCachedScan` after DataFusion's rules, once filters sit
     //    over the scans they read, to check a `WHERE` in a scan of kept
     //    columns on the columns as kept.
@@ -316,8 +342,8 @@ pub(crate) fn budgeted_session_context(
     let mut rules = PhysicalOptimizer::new().rules;
     rules.insert(0, Arc::new(RowFilterUnderTopK));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
-    rules.insert(2, Arc::new(OrderUnderScalarSubquery));
     rules.push(Arc::new(RightSizeJoinBuild));
+    rules.push(Arc::new(JsonPathsIntoScan));
     rules.push(Arc::new(FilterIntoCachedScan));
     rules.push(Arc::new(KeepSortedRoot));
     rules.push(Arc::new(ScanOrderUnderLimit));
@@ -337,6 +363,8 @@ pub(crate) fn budgeted_session_context(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use datafusion::{
         arrow::{
             array::{AsArray, Int64Array, StringArray, StringViewArray},
@@ -600,10 +628,7 @@ mod tests {
                 Some(&spill),
             ))
             .expect_err("a sort that spills past the limit");
-        assert!(
-            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        );
+        assert!(is_spill_limit_refusal(&error), "{error}");
         let (rows, sorted, spills) = runtime
             .block_on(sort_through(
                 &schema,
@@ -642,17 +667,19 @@ mod tests {
 
         // What another query of the connection holds on disk mid-sort.
         let disk_manager = spill.disk_manager().expect("spill folder");
-        let mut held = disk_manager
+        let held = disk_manager
             .create_tmp_file("another query's spill")
             .expect("spill file");
-        std::fs::write(held.path(), vec![0u8; SPILL_LIMIT_BYTES as usize]).expect("fill");
-        held.update_disk_usage().expect("count the spill");
+        // Bytes written through the spill file's writer count against the limit.
+        let mut writer = held.open_writer().expect("spill writer");
+        writer
+            .write_all(&vec![0u8; SPILL_LIMIT_BYTES as usize])
+            .expect("fill");
+        writer.finish().expect("count the spill");
+        drop(writer);
 
         let error = sort().expect_err("the limit is already spilled");
-        assert!(
-            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        );
+        assert!(is_spill_limit_refusal(&error), "{error}");
         drop(held);
         let (rows, sorted, spills) = sort().expect("room once the other spill is gone");
         assert_eq!((rows, sorted), (ROWS, true));
@@ -840,15 +867,11 @@ mod tests {
 
     /// Grouped queries over a string key with an uncorrelated scalar subquery,
     /// in `WHERE`, in the `SELECT` list, in `ORDER BY` and under a top-k,
-    /// return their groups in `ORDER BY` order from one partition. Both rules
-    /// that walk through the `ScalarSubqueryExec` root are needed: without
-    /// `OrderUnderScalarSubquery` DataFusion 54 plans the sort away, and
-    /// without `KeepSortedRoot`'s step into the root's first child the
-    /// round-robin repartition above the output cast splits the sorted result.
-    /// A top-k's result fits one batch and comes back sorted even when split,
-    /// so the partition count is what catches it there. This is the check to
-    /// run before deleting `OrderUnderScalarSubquery` on the move to
-    /// DataFusion 55.
+    /// return their groups in `ORDER BY` order from one partition. Without
+    /// `KeepSortedRoot`'s step into the `ScalarSubqueryExec` root's first
+    /// child, the round-robin repartition above the output cast splits the
+    /// sorted result. A top-k's result fits one batch and comes back sorted
+    /// even when split, so the partition count is what catches it there.
     #[test]
     fn order_by_survives_an_uncorrelated_scalar_subquery() {
         let queries = [
@@ -967,9 +990,10 @@ mod tests {
     }
 
     /// An aggregate's result feeding a hash join's build side fits a 64 MiB
-    /// budget only with `RightSizeJoinBuild`, with the join collecting one
-    /// build and with it partitioned: without the rule every 8,192-row slice
-    /// of the aggregate's result is charged for the whole buffers behind it.
+    /// budget with `RightSizeJoinBuild`, with the join collecting one build
+    /// and with it partitioned. Before DataFusion 55, without the rule every
+    /// 8,192-row slice of the aggregate's result was charged for the whole
+    /// buffers behind it:
     /// The outer query reads both `g.k` and `g.s`, so the build holds both
     /// columns:
     ///
@@ -979,14 +1003,12 @@ mod tests {
     ///   gate              57.6 MiB (90% of 64 MiB configured)
     ///
     /// The second session is plain DataFusion, with none of our rules or
-    /// settings, on a budget that only measures: its build charges more than
-    /// the gate, so the budget is too small for the uncopied build. It measures
-    /// rather than refuses because a refusal makes the aggregates give memory
-    /// back, and then whether the partitioned build crosses the gate, by about
-    /// a megabyte, turns on what else is held at that instant. On DataFusion
-    /// 55, which counts a buffer shared by several batches once, the charge
-    /// falls under the gate and this half fails; revisit the rule then (see
-    /// its module docs).
+    /// settings, on a budget that only measures. DataFusion 55 and later count
+    /// a buffer shared by several build batches once, so its build now fits
+    /// the gate too: aggregate slices no longer need the rule's copy (see its
+    /// module docs). It measures rather than refuses because a refusal makes
+    /// the aggregates give memory back, and then what the build is charged
+    /// turns on what else is held at that instant.
     #[test]
     fn an_aggregate_feeding_a_join_build_fits_once_its_slices_are_copied() {
         const GROUPS: usize = 300_000;
@@ -1053,8 +1075,8 @@ mod tests {
                     .await
                     .unwrap_or_else(|e| panic!("{mode}: a measured budget refuses nothing: {e}"));
                 assert!(
-                    charged > gate,
-                    "{mode}: without the rule the build charges {charged} B, over the {gate} B gate"
+                    charged <= gate,
+                    "{mode}: without the rule the build was expected to fit the {gate} B gate, but charges {charged} B"
                 );
             }
         });
