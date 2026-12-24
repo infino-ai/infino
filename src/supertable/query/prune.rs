@@ -31,7 +31,7 @@ use std::{
     num::NonZeroUsize,
     ops::Range,
     ptr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     thread::available_parallelism,
 };
 
@@ -516,9 +516,17 @@ async fn streamed_keep_mask(
         leaves,
         columns,
         PRUNE_CHUNK_GROUP_BYTES,
-        available_parallelism().map_or(1, NonZeroUsize::get),
+        prune_tasks(),
     )
     .await
+}
+
+/// Most runs of groups [`streamed_keep_mask`] reads at once: one per CPU.
+/// Looked up once: `available_parallelism` reads the process's cgroup limits
+/// on every call, and a lookup by id prunes before each read.
+fn prune_tasks() -> usize {
+    static TASKS: OnceLock<usize> = OnceLock::new();
+    *TASKS.get_or_init(|| available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
 /// [`streamed_keep_mask`] with runs of at most `chunk_bytes` of groups to

@@ -183,6 +183,11 @@ const MAX_FILES_PER_POOL_JOB: usize = 8;
 /// Fewest superfiles per pool job. With one each, waking the threads costs more than the work.
 const MIN_FILES_PER_POOL_JOB: usize = 2;
 
+/// The SQL function a filter tests a list column's elements with:
+/// `array_has(column, 'value')`, also written `list_has`, `array_contains`
+/// or `list_contains`, and what `'value' = ANY(column)` plans as.
+const ARRAY_HAS: &str = "array_has";
+
 /// What a SQL `WHERE` pushed into a search TVF admits, resolved once per
 /// query against the pinned snapshot and shared by every retriever the
 /// query runs (`hybrid_search` runs two): the superfiles that may hold a
@@ -1652,7 +1657,11 @@ fn lower(
         Expr::InList(il) if !il.negated => in_list_leaf(il, cols, resolve),
         // `LIKE` on an FTS column is bounded through the term dictionary.
         Expr::Like(like) => like_leaf(like, cols, resolve),
-        // NOT, IS NULL, functions, etc. — not soundly bounded.
+        // `array_has` on a `keyword` list column is the element's term.
+        Expr::ScalarFunction(call) if call.func.name() == ARRAY_HAS => {
+            array_has_leaf(&call.args, cols, resolve)
+        }
+        // NOT, IS NULL, other functions, etc. — not soundly bounded.
         _ => CandidatePlan::Unbounded,
     }
 }
@@ -1723,7 +1732,7 @@ fn comparison_range(
     else {
         return CandidatePlan::Unbounded;
     };
-    let Some((_, key)) = literal_key(value, data_type) else {
+    let Some((kind, key)) = literal_key(value, data_type) else {
         return CandidatePlan::Unbounded;
     };
     // `literal < column` is `column > literal`.
@@ -1740,12 +1749,15 @@ fn comparison_range(
     // the predicate's exactly. An interval past either end of the keys
     // holds nothing.
     const EMPTY: (u64, u64) = (u64::MAX, 0);
+    // A zero compares as both zeros do: the comparison is IEEE 754's, where
+    // `-0.0 = 0.0`, though the keys order `-0.0` below `0.0`.
+    let (below, above) = zero_keys(kind, key).unwrap_or((key, key));
     let (lo, hi) = match op {
-        Operator::Eq => (key, key),
-        Operator::GtEq => (key, u64::MAX),
-        Operator::LtEq => (0, key),
-        Operator::Gt => key.checked_add(1).map_or(EMPTY, |next| (next, u64::MAX)),
-        Operator::Lt => key.checked_sub(1).map_or(EMPTY, |prev| (0, prev)),
+        Operator::Eq => (below, above),
+        Operator::GtEq => (below, u64::MAX),
+        Operator::LtEq => (0, above),
+        Operator::Gt => above.checked_add(1).map_or(EMPTY, |next| (next, u64::MAX)),
+        Operator::Lt => below.checked_sub(1).map_or(EMPTY, |prev| (0, prev)),
         _ => return CandidatePlan::Unbounded,
     };
     CandidatePlan::Range {
@@ -1830,11 +1842,12 @@ fn between_range(between: &Between, range_cols: &RangeColumns) -> CandidatePlan 
         return CandidatePlan::Unbounded;
     };
     match (literal_key(low, data_type), literal_key(high, data_type)) {
-        (Some((_, lo)), Some((_, hi))) => CandidatePlan::Range {
+        (Some((low_kind, lo)), Some((high_kind, hi))) => CandidatePlan::Range {
             field: *field,
             data_type: data_type.clone(),
-            lo,
-            hi,
+            // A zero bound takes in both zeros, as in [`comparison_range`].
+            lo: zero_keys(low_kind, lo).map_or(lo, |(below, _)| below),
+            hi: zero_keys(high_kind, hi).map_or(hi, |(_, above)| above),
         },
         _ => CandidatePlan::Unbounded,
     }
@@ -1895,8 +1908,15 @@ pub(crate) fn literal_key(value: &ScalarValue, data_type: &DataType) -> Option<(
     }
 }
 
+/// The keys of `-0.0` and `0.0` when `key` is a float key of either zero:
+/// SQL compares the two equal, so an interval reaching one takes in both.
+fn zero_keys(kind: KeyKind, key: u64) -> Option<(u64, u64)> {
+    let zeros = (float_key(-0.0), float_key(0.0));
+    (kind == KeyKind::Float && (key == zeros.0 || key == zeros.1)).then_some(zeros)
+}
+
 /// An integer literal's value, whatever its width and sign.
-fn integer_literal(value: &ScalarValue) -> Option<i128> {
+pub(crate) fn integer_literal(value: &ScalarValue) -> Option<i128> {
     match value {
         ScalarValue::Int8(Some(v)) => Some(i128::from(*v)),
         ScalarValue::Int16(Some(v)) => Some(i128::from(*v)),
@@ -1950,6 +1970,26 @@ pub(crate) fn lowercased_column(expr: &Expr) -> Option<&Column> {
         },
         _ => None,
     }
+}
+
+/// Lower `array_has(col, 'value')` on a list column the `keyword` analyzer
+/// indexes: each element is one term, whole, so the rows holding the value
+/// as an element are the rows of the term that is the value. `Unbounded`
+/// for any other shape, a column another analyzer indexes, or a value that
+/// is not a string literal (a NULL holds no term, as `array_has` holds for
+/// no NULL).
+fn array_has_leaf(
+    args: &[Expr],
+    cols: &IndexedColumns<'_, '_>,
+    resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+) -> CandidatePlan {
+    let [Expr::Column(column), Expr::Literal(value, _)] = args else {
+        return CandidatePlan::Unbounded;
+    };
+    if resolve(&column.name).is_none_or(|tokenizer| tokenizer.name() != KEYWORD_TOKENIZER) {
+        return CandidatePlan::Unbounded;
+    }
+    terms_all(&column.name, value, cols, resolve)
 }
 
 /// Lower `col IN ('a', 'b', …)` on an FTS column, or `lower()` of one, to an
@@ -3166,8 +3206,8 @@ fn collapse(mut flat: Vec<CandidatePlan>, is_and: bool) -> CandidatePlan {
     }
 }
 
-/// Manifest prune leaves for the `LIKE` predicates in `filters`, and the
-/// equalities and `IN` lists on `lower(column)`: the same
+/// Manifest prune leaves for the `LIKE` and `array_has` predicates in
+/// `filters`, and the equalities and `IN` lists on `lower(column)`: the same
 /// lowering as the candidate plan, reduced to what a superfile summary can
 /// answer — a term bloom for complete tokens and a lex-range check for a
 /// prefix token. Descends `AND` and aliases; anything else contributes
@@ -3207,6 +3247,9 @@ fn collect_like_leaves(
         Expr::Like(like) => {
             // A single leaf is always one conjunctive group.
             like_leaf(like, &cols, resolve).append_prune_leaves(out);
+        }
+        Expr::ScalarFunction(call) if call.func.name() == ARRAY_HAS => {
+            array_has_leaf(&call.args, &cols, resolve).append_prune_leaves(out);
         }
         // An equality on the bare column prunes from its own scalar leaf.
         Expr::BinaryExpr(be)
@@ -3254,6 +3297,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use datafusion::{
+        functions_nested::expr_fn::array_has,
         logical_expr::expr::InList,
         prelude::{cast, col, lit, lower as lowercase},
     };
@@ -3269,7 +3313,10 @@ mod tests {
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
             fts::{
                 analysis::{Analyzer, Stemmer, Stopwords, chain_tokenizer},
-                tokenize::{STANDARD_TOKENIZER, SplitByNonAlphaTokenizer, StandardTokenizer},
+                tokenize::{
+                    KeywordTokenizer, STANDARD_TOKENIZER, SplitByNonAlphaTokenizer,
+                    StandardTokenizer,
+                },
             },
             vector::layout::VectorLayout,
         },
@@ -3578,6 +3625,48 @@ mod tests {
         assert_eq!(plan(col("title").gt(lit("m"))), CandidatePlan::Unbounded);
     }
 
+    /// `array_has` on a `keyword` list column lowers to the value whole, one
+    /// term however many words it holds; on a column another analyzer
+    /// indexes, or with a needle that is no string, it bounds nothing.
+    #[test]
+    fn array_has_on_a_keyword_list_lowers_to_the_whole_value() {
+        fn keyword(_: &str) -> Option<Arc<dyn Tokenizer>> {
+            Some(Arc::new(KeywordTokenizer))
+        }
+        fn lower(
+            expr: Expr,
+            resolve: &dyn Fn(&str) -> Option<Arc<dyn Tokenizer>>,
+        ) -> CandidatePlan {
+            CandidatePlan::from_filters(
+                &[expr],
+                &fts_cols(),
+                &RangeColumns::new(),
+                resolve,
+                &|_| None,
+            )
+        }
+        assert_eq!(
+            lower(array_has(col("title"), lit("New York")), &keyword),
+            CandidatePlan::TermsAll {
+                column: "title".into(),
+                field: None,
+                tokens: vec!["New York".into()],
+            }
+        );
+        assert_eq!(
+            lower(array_has(col("title"), lit("New York")), &standard_resolver),
+            CandidatePlan::Unbounded
+        );
+        assert_eq!(
+            lower(array_has(col("category"), lit("x")), &keyword),
+            CandidatePlan::Unbounded
+        );
+        assert_eq!(
+            lower(array_has(col("title"), lit(1_i64)), &keyword),
+            CandidatePlan::Unbounded
+        );
+    }
+
     /// The range-indexed columns the range lowering tests use.
     fn range_cols() -> RangeColumns {
         RangeColumns::from([
@@ -3670,12 +3759,32 @@ mod tests {
     }
 
     #[test]
-    fn a_float_zero_is_its_own_key_and_a_nan_or_an_inexact_integer_bounds_nothing() {
-        // Arrow orders `-0.0` below `0.0`, so each is one key.
-        assert_eq!(
-            range_plan(&[col("price").eq(lit(0.0f64))]),
-            range("price", float_key(0.0), float_key(0.0))
-        );
+    fn a_float_zero_takes_in_both_zeros_and_a_nan_or_an_inexact_integer_bounds_nothing() {
+        // The keys order `-0.0` below `0.0`; SQL holds them equal, so an
+        // interval reaching either zero takes in both.
+        let (negative, positive) = (float_key(-0.0), float_key(0.0));
+        for zero in [0.0f64, -0.0] {
+            assert_eq!(
+                range_plan(&[col("price").eq(lit(zero))]),
+                range("price", negative, positive)
+            );
+            assert_eq!(
+                range_plan(&[col("price").gt_eq(lit(zero))]),
+                range("price", negative, u64::MAX)
+            );
+            assert_eq!(
+                range_plan(&[col("price").gt(lit(zero))]),
+                range("price", positive + 1, u64::MAX)
+            );
+            assert_eq!(
+                range_plan(&[col("price").lt(lit(zero))]),
+                range("price", 0, negative - 1)
+            );
+            assert_eq!(
+                range_plan(&[col("price").lt_eq(lit(zero))]),
+                range("price", 0, positive)
+            );
+        }
         assert_eq!(
             range_plan(&[col("price").gt(lit(f64::NAN))]),
             CandidatePlan::Unbounded
@@ -4128,6 +4237,22 @@ mod tests {
             &leaves[0],
             PruneLeaf::TermPresence { terms, mode: BoolMode::And, .. }
                 if *terms == ["fox".to_owned()]
+        ));
+    }
+
+    /// A file whose summary shows no such element is not opened.
+    #[test]
+    fn an_array_has_prunes_by_its_element() {
+        let keyword = |_: &str| Some(Arc::new(KeywordTokenizer) as Arc<dyn Tokenizer>);
+        let leaves = like_prune_leaves(
+            &[array_has(col("title"), lit("New York"))],
+            &fts_cols(),
+            &keyword,
+        );
+        assert!(matches!(
+            leaves.as_slice(),
+            [PruneLeaf::TermPresence { terms, mode: BoolMode::And, .. }]
+                if *terms == ["New York".to_owned()]
         ));
     }
 

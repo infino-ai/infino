@@ -197,12 +197,25 @@ fn fixed_size_list_visible_bytes(column: &dyn Array) -> u64 {
     visible_array_bytes(list.values().as_ref()).saturating_add(null_bitmap_visible_bytes(column))
 }
 
-/// Slice-aware size for a type whose own layout describes it fully.
+/// Slice-aware size for a type whose own layout describes it fully. A
+/// string or binary column's offset past its last row is left out: Arrow's
+/// sizing counts it from its release 59 on and not before, and a billed size
+/// must not move with the Arrow release the engine is built on.
 fn flat_visible_bytes(column: &dyn Array) -> u64 {
-    column
-        .to_data()
-        .get_slice_memory_size()
-        .unwrap_or_else(|_| column.get_array_memory_size()) as u64
+    match column.to_data().get_slice_memory_size() {
+        Ok(size) => (size as u64).saturating_sub(trailing_offset_bytes(column.data_type())),
+        Err(_) => column.get_array_memory_size() as u64,
+    }
+}
+
+/// The width of the offset Arrow's sizing counts past a string or binary
+/// column's last row; nothing for any other type.
+fn trailing_offset_bytes(data_type: &DataType) -> u64 {
+    match data_type {
+        DataType::Utf8 | DataType::Binary => mem::size_of::<i32>() as u64,
+        DataType::LargeUtf8 | DataType::LargeBinary => mem::size_of::<i64>() as u64,
+        _ => 0,
+    }
 }
 
 /// The first and last of a window's offsets: the range of child values, or
@@ -246,6 +259,27 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     use super::{classify_batch_bytes, visible_array_bytes};
+
+    /// A string column is billed its rows' offsets and bytes, and an empty
+    /// one nothing: the figures the engine billed before Arrow's sizing
+    /// began counting the offset past the last row.
+    #[test]
+    fn a_string_column_is_billed_its_rows_offsets_and_bytes() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "s",
+            DataType::LargeUtf8,
+            false,
+        )]));
+        let empty = RecordBatch::new_empty(Arc::clone(&schema));
+        assert_eq!(classify_batch_bytes(&empty), (0, 0));
+        let two = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(LargeStringArray::from(vec!["ab", "cde"])) as ArrayRef],
+        )
+        .expect("batch");
+        // Two 8-byte offsets and five bytes of text.
+        assert_eq!(classify_batch_bytes(&two), (2 * 8 + 5, 0));
+    }
 
     /// Rows in the nested slice tests' full arrays.
     const LIST_ROWS: usize = 64;

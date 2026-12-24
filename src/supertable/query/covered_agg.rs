@@ -97,7 +97,7 @@ use datafusion::{
     functions_aggregate::expr_fn::{count, max, min, sum},
     logical_expr::{
         Aggregate, Distinct, EmptyRelation, Expr, Filter, LogicalPlan, LogicalPlanBuilder,
-        Operator, TableScan, TableSource, lit,
+        Operator, TableScan, TableScanBuilder, TableSource, lit,
         utils::{conjunction, split_conjunction},
     },
     optimizer::{OptimizerConfig, OptimizerRule, optimizer::ApplyOrder},
@@ -109,7 +109,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::{
-    superfile::fts::analysis::Analyzer,
+    superfile::fts::{analysis::Analyzer, list_terms::is_string_list},
     supertable::{
         error::QueryError,
         manifest::{
@@ -126,7 +126,7 @@ use crate::{
             group_counts::GROUP_COUNTS_COUNT,
             provider::{CountedRange, SupertableProvider, flag_shape},
             range_counts::RangeBucket,
-            skip::{ColumnTypeGuard, file_lacks_column},
+            skip::{ColumnTypeGuard, compare_as_sql, file_lacks_column},
             sql::term_counts_batch,
             time_buckets::{Spanned, TIME_BUCKET, TIME_BUCKET_COUNT, TimeBuckets, Truncation},
             typed_path_agg::read_typed_stats,
@@ -198,10 +198,6 @@ impl OptimizerRule for CoveredAggregateRewrite {
 
     fn apply_order(&self) -> Option<ApplyOrder> {
         Some(ApplyOrder::TopDown)
-    }
-
-    fn supports_rewrite(&self) -> bool {
-        true
     }
 
     fn rewrite(
@@ -531,10 +527,17 @@ async fn term_counts_wanted(provider: &SupertableProvider, column: &str) -> bool
         && term_counts_worth_reading(provider.manifest(), column)
 }
 
-/// Whether `column` is indexed by the `keyword` analyzer, which holds each
-/// whole value as one term. Read from the column's analyzer, found by name.
+/// Whether `column` is a string column indexed by the `keyword` analyzer,
+/// which holds each whole value as one term. Read from the column's
+/// analyzer and type, found by name. A `keyword` list column is not one: it
+/// holds each element as a term, so a term's rows are the rows holding that
+/// element, not the rows holding that value.
 pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bool {
-    manifest.table_schema().fts_analyzer_for(column) == Some(Analyzer::Keyword)
+    let schema = manifest.table_schema();
+    schema.fts_analyzer_for(column) == Some(Analyzer::Keyword)
+        && schema
+            .field_named(column)
+            .is_some_and(|field| !is_string_list(&field.data_type))
 }
 
 /// The one column `node` groups by, as the statement is written, before
@@ -2174,11 +2177,14 @@ fn rewrite_time_bucket_count(aggregate: &Aggregate) -> DfResult<Option<LogicalPl
     if !scanned.is_empty() {
         let note = format!("scans {} superfiles whose rows span buckets", scanned.len());
         let rest = provider.restricted_to(scanned).with_scan_note(note);
-        let rest = LogicalPlanBuilder::scan_with_filters(
-            scan.table_name.clone(),
-            provider_as_source(Arc::new(rest) as Arc<dyn TableProvider>),
-            scan.projection.clone(),
-            scan.filters.clone(),
+        let rest = LogicalPlanBuilder::table_scan(
+            TableScanBuilder::new(
+                scan.table_name.clone(),
+                provider_as_source(Arc::new(rest) as Arc<dyn TableProvider>),
+            )
+            .with_projection(scan.projection.clone())
+            .with_filters(scan.filters.clone())
+            .build()?,
         )?
         .project(vec![
             truncated.clone().alias(TIME_BUCKET),
@@ -2776,14 +2782,14 @@ fn count_range_from_value_counts<'a>(
 fn value_matches_range(value: &ScalarValue, range: &RangeFilter) -> Option<bool> {
     if let Some(lo) = &range.lo {
         let bound = lo.value.cast_to(&value.data_type()).ok()?;
-        let ordering = value.partial_cmp(&bound)?;
+        let ordering = compare_as_sql(value, &bound)?;
         if ordering == Ordering::Less || (ordering == Ordering::Equal && !lo.inclusive) {
             return Some(false);
         }
     }
     if let Some(hi) = &range.hi {
         let bound = hi.value.cast_to(&value.data_type()).ok()?;
-        let ordering = value.partial_cmp(&bound)?;
+        let ordering = compare_as_sql(value, &bound)?;
         if ordering == Ordering::Greater || (ordering == Ordering::Equal && !hi.inclusive) {
             return Some(false);
         }
@@ -2826,11 +2832,14 @@ fn counting_scan(
 ) -> DfResult<LogicalPlan> {
     let counting = Arc::new(provider.counting(counted));
     let filters = split_conjunction(predicate).into_iter().cloned().collect();
-    LogicalPlanBuilder::scan_with_filters(
-        scan.table_name.clone(),
-        provider_as_source(counting as Arc<dyn TableProvider>),
-        Some(Vec::new()),
-        filters,
+    LogicalPlanBuilder::table_scan(
+        TableScanBuilder::new(
+            scan.table_name.clone(),
+            provider_as_source(counting as Arc<dyn TableProvider>),
+        )
+        .with_projection(Some(Vec::new()))
+        .with_filters(filters)
+        .build()?,
     )?
     .build()
 }
@@ -3235,11 +3244,11 @@ fn collect_range_leaves(expr: &Expr, out: &mut Vec<(String, Operator, ScalarValu
 
 /// How a segment's stored bound orders against a range's bound. The scan reads strings as
 /// `Utf8View` while the manifest stores them as `LargeUtf8`, so strings compare by their bytes
-/// whatever their string type; other types compare only within one type.
+/// whatever their string type; other types compare as SQL does, within one type.
 fn bound_order(stored: &ScalarValue, bound: &ScalarValue) -> Option<Ordering> {
     match (scalar_str(stored), scalar_str(bound)) {
         (Some(stored), Some(bound)) => Some(stored.cmp(bound)),
-        _ => stored.partial_cmp(bound),
+        _ => compare_as_sql(stored, bound),
     }
 }
 
@@ -3506,10 +3515,8 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)] // `supports_rewrite` is the targeted method.
-    fn rule_opts_into_rewrite_and_reports_name() {
+    fn rule_reports_name() {
         let rule = CoveredAggregateRewrite::default();
-        assert!(rule.supports_rewrite(), "rule must use the rewrite path");
         assert_eq!(rule.name(), "covered_aggregate_rewrite");
     }
 

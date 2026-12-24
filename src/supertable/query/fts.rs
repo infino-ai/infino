@@ -130,6 +130,7 @@ use crate::{
             bm25::Bm25Params,
             fuzzy_term::FuzzyTerm,
             json_path::listed_in_term_index,
+            list_terms::is_string_list,
             reader::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
@@ -2547,9 +2548,10 @@ impl SupertableReader {
         // superfiles — reading a level per term and layer can cost more
         // than the opens it saves, and only the measured walls say which.
         // The policy is asked only when neither the window nor the gate
-        // decides, and only then are the kept entries walked for `opens_free`.
+        // decides, and walks the kept entries for `opens_free` only while
+        // the class is still measuring both ways.
         let merge_now = tiers_serve
-            && (forced || !learned || self.tier_policy().merge(policy_class, opens_free(&kept)));
+            && (forced || !learned || self.tier_policy().merge(policy_class, || opens_free(&kept)));
         // A term index with level heads for every term the query scores
         // serves a merge from them. A query whose scope admits only some
         // rows keeps the ceilings' path, as it does without heads: the k-th
@@ -5528,6 +5530,16 @@ impl SupertableReader {
                 &manifest.fts_configs(),
             )));
         };
+        if manifest
+            .table_schema()
+            .field_named(column)
+            .is_some_and(|field| is_string_list(&field.data_type))
+        {
+            return Err(QueryError::InvalidQuery(format!(
+                "exact_match compares a whole string, and column `{column}` is a list of \
+                 strings: use token_match, or array_has in SQL"
+            )));
+        }
         let term_strings: Vec<String> = tokenizer.tokenize(value).collect();
         // Tokens prune superfiles via the term bloom (AND); a token-less
         // value (e.g. punctuation only) can't prune, so keep all.

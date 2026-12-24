@@ -122,6 +122,7 @@ use crate::{
             bm25,
             builder::{FrozenLanes, FtsBuilder, LaneView, TermHeadSink},
             json_path::JsonPathTokenizer,
+            list_terms::{each_list_element, is_string_list, list_index_refusal},
             reader::{ColumnLengthStats, ColumnMeta, FtsReader},
             reorder::{
                 BisectParams, ForwardIndex, as_atomic, bisect_order_reported, orient_shorter_first,
@@ -2328,8 +2329,9 @@ impl SuperfileBuilder {
             ));
         }
 
-        // 2. Each FTS column present in the schema must be LargeUtf8. A
-        //    stored column must be present (its text both feeds the index
+        // 2. Each FTS column present in the schema must be LargeUtf8, or a
+        //    list of strings under the `keyword` analyzer without
+        //    positions. A stored column must be present (its text both feeds the index
         //    and ships in Parquet). An unstored column may be absent —
         //    that's the merge-source shape, where the stored schema never
         //    had it and its postings are carried across prebuilt; when it
@@ -2346,7 +2348,14 @@ impl SuperfileBuilder {
                 Err(_) => return Err(BuildError::FtsColumnMissing(fc.column.clone())),
             };
             let f = opts.schema.field(idx);
-            if f.data_type() != &DataType::LargeUtf8 {
+            if is_string_list(f.data_type()) {
+                if let Some(reason) = list_index_refusal(fc.analyzer, fc.positions) {
+                    return Err(BuildError::FtsListColumn {
+                        column: fc.column.clone(),
+                        reason,
+                    });
+                }
+            } else if f.data_type() != &DataType::LargeUtf8 {
                 return Err(BuildError::FtsColumnMustBeLargeUtf8 {
                     column: fc.column.clone(),
                     actual: format!("{:?}", f.data_type()),
@@ -5882,7 +5891,8 @@ fn fts_builder_for(opts: &BuilderOptions) -> Result<Option<FtsBuilder>, BuildErr
 /// document ids from `first_doc` on. `fts_col_idxs` is where each FTS
 /// column sits in the batch's schema; an unstored column absent from the
 /// schema (the merge-source shape) has no text here, and its postings
-/// arrive prebuilt.
+/// arrive prebuilt. A list column is indexed element by element (see
+/// [`index_list_rows`]).
 pub(crate) fn index_fts_rows(
     fb: &mut FtsBuilder,
     fts_col_idxs: &[Option<usize>],
@@ -5898,6 +5908,10 @@ pub(crate) fn index_fts_rows(
             continue;
         };
         let arr = batch.column(schema_idx);
+        if is_string_list(arr.data_type()) {
+            index_list_rows(fb, col_id as u32, arr.as_ref(), first_doc)?;
+            continue;
+        }
         let strs = arr
             .as_any()
             .downcast_ref::<LargeStringArray>()
@@ -5911,6 +5925,42 @@ pub(crate) fn index_fts_rows(
             }
         }
     }
+    Ok(())
+}
+
+/// Index `list`, a `keyword` list column's rows, into `fb` as its column
+/// `column`, the rows taking document ids from `first_doc` on. Each
+/// distinct element of a row is one term of the row's document, whole, so
+/// a lookup of any element finds the row; the row's length is its count of
+/// distinct elements, and a null or empty list is an empty document. A
+/// row's postings go in as prebuilt ones, as the flag index's do: the
+/// elements are already the terms.
+fn index_list_rows(
+    fb: &mut FtsBuilder,
+    column: u32,
+    list: &dyn Array,
+    first_doc: u32,
+) -> Result<(), BuildError> {
+    let mut elements: Vec<(usize, &str)> = Vec::new();
+    each_list_element(list, |row, element| elements.push((row, element)));
+    // By row, so each term's documents go in ascending, as the postings
+    // must; a repeated element of a row is one term of it.
+    elements.sort_unstable();
+    elements.dedup();
+    let mut lengths = vec![0u32; list.len()];
+    for (row, element) in elements {
+        let doc = u32::try_from(row)
+            .ok()
+            .and_then(|row| first_doc.checked_add(row))
+            .ok_or_else(|| {
+                BuildError::Io(Error::other(format!(
+                    "list row {row} from document {first_doc} is past u32"
+                )))
+            })?;
+        fb.add_prebuilt_term_posting(column, element, FtsDocId::new(doc), 1, &[])?;
+        lengths[row] += 1;
+    }
+    fb.append_prebuilt_doc_lengths(column, &lengths);
     Ok(())
 }
 
@@ -7304,7 +7354,6 @@ mod tests {
     use parquet::{
         file::{
             metadata::{ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData},
-            page_index::column_index::ColumnIndexMetaData,
             statistics::Statistics,
         },
         schema::{parser::parse_message_type, types::SchemaDescriptor},
@@ -10203,8 +10252,7 @@ mod tests {
     /// Per row group and column chunk of `metadata`: whether the chunk has
     /// a dictionary page, a column index entry and an offset index entry.
     fn page_index_shape(metadata: &ParquetMetaData) -> Vec<Vec<(bool, bool, bool)>> {
-        let columns = metadata.column_index();
-        let offsets = metadata.offset_index();
+        let index = metadata.page_index();
         metadata
             .row_groups()
             .iter()
@@ -10214,10 +10262,12 @@ mod tests {
                     .map(|c| {
                         (
                             group.column(c).dictionary_page_offset().is_some(),
-                            columns.is_some_and(|index| {
-                                !matches!(index[g][c], ColumnIndexMetaData::NONE)
+                            index.is_some_and(|index| index.column_index(g, c).is_some()),
+                            index.is_some_and(|index| {
+                                index
+                                    .page_locations(g, c)
+                                    .is_some_and(|pages| !pages.is_empty())
                             }),
-                            offsets.is_some_and(|index| !index[g][c].page_locations().is_empty()),
                         )
                     })
                     .collect()
@@ -10308,11 +10358,17 @@ mod tests {
         );
         let merge = reader.arrow_metadata(true).expect("merge metadata");
         assert!(
-            merge.metadata().offset_index().is_some(),
+            merge
+                .metadata()
+                .page_index()
+                .is_some_and(|i| i.has_offset_indexes()),
             "the merge skips by it"
         );
         assert!(
-            merge.metadata().column_index().is_none(),
+            !merge
+                .metadata()
+                .page_index()
+                .is_some_and(|i| i.has_column_indexes()),
             "the merge reads no column index"
         );
         assert!(
@@ -10323,8 +10379,11 @@ mod tests {
             .parquet_metadata_with_page_index()
             .await
             .expect("query page index");
-        assert!(query.column_index().is_some(), "a query still prunes by it");
-        assert!(query.offset_index().is_some());
+        assert!(
+            query.page_index().is_some_and(|i| i.has_column_indexes()),
+            "a query still prunes by it"
+        );
+        assert!(query.page_index().is_some_and(|i| i.has_offset_indexes()));
         assert!(
             page_index_shape(&query)
                 .iter()
@@ -10600,7 +10659,10 @@ mod tests {
         assert!(reader.parquet_metadata().num_row_groups() > 1);
         let metadata = reader.arrow_metadata(true).expect("indexed metadata");
         assert!(
-            metadata.metadata().offset_index().is_some(),
+            metadata
+                .metadata()
+                .page_index()
+                .is_some_and(|i| i.has_offset_indexes()),
             "the page index is loaded"
         );
         for case in 0..CASES {
@@ -12741,7 +12803,7 @@ mod tests {
             .await
             .expect("load the page index");
         assert!(
-            loaded.offset_index().is_some(),
+            loaded.page_index().is_some_and(|i| i.has_offset_indexes()),
             "the fixture must carry a page index, or nothing here is tested"
         );
 

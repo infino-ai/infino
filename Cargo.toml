@@ -1,6 +1,6 @@
 [package]
 name = "infino"
-version = "1.3.2"
+version = "1.4.0"
 edition = "2024"
 # Pinned to the toolchain in rust-toolchain.toml. The vector SIMD path
 # uses AVX-512 intrinsics stabilized in 1.89 and std APIs from 1.87, so
@@ -120,15 +120,15 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)", "cfg(k
 
 [dependencies]
 # Format / parquet
-arrow = "58"
+arrow = "60.2"
 # `chrono-tz` resolves a named time zone (`America/New_York`) to its
 # offsets. The JSON row mapper needs it to read a naive timestamp string
 # as the wall clock of its column's zone; without it such a string would
 # silently land hours away. Already in the graph through datafusion, named
 # here so a change there cannot take it away.
-arrow-array = { version = "58", features = ["chrono-tz"] }
-arrow-schema = "58"
-parquet = { version = "58", features = ["async", "object_store"] }
+arrow-array = { version = "60.2", features = ["chrono-tz"] }
+arrow-schema = "60.2"
+parquet = { version = "60.2", features = ["async", "object_store"] }
 
 # SIMD primitives
 bitpacking = "0.9"
@@ -235,19 +235,14 @@ tracing = "0.1"
 # here: it drives DataFusion's I/O state machine, not CPU-bound work
 # (CPU work for skip + fan-out lives on the rayon reader pool).
 #
-# On bumping to 55: drop `spans_full_domain` in
-# `src/supertable/query/provider.rs`. It works around a cardinality
-# overflow that 54.x still carries; 55 has the upstream fix
-# (https://github.com/apache/datafusion/pull/22309), so the guard becomes
-# dead weight that only costs us statistics.
-datafusion = "54"
+datafusion = "56"
 # JSON accessors over text columns (`json_get_str`, `->`, `->>`, ...).
 # Its minor tracks DataFusion's major, so bump the two together.
-datafusion-functions-json = "0.54"
+datafusion-functions-json = "0.56"
 # The `json_path` analyzer parses with the parser the JSON functions above
 # read with, so a value is indexed as exactly what `json_get_str` returns.
 # Already built through `datafusion-functions-json`; bump the two together.
-jiter = "0.15"
+jiter = "0.17"
 # `macros` enables `#[tokio::test]` for the async DataFusion
 # integration tests; runtime weight on a release build is just the
 # proc-macro, so we keep it in [dependencies] rather than re-listing
@@ -257,12 +252,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs"] 
 # DataFusion, so naming it adds no crate to the build.
 tokio-util = "0.7"
 
-# Object-store backend. `object_store` is already
-# transitive via DataFusion 53 (0.12.5) and parquet 58 (0.13.2);
-# we pin our direct usage to 0.13 to match parquet — which is the
-# version with the conditional-put surface we need for the
-# manifest pointer's OCC + atomic-create semantics.
-object_store = { version = "0.13", features = ["aws", "azure", "gcp"] }
+# Object-store backend. `object_store` is already transitive via
+# DataFusion and parquet (0.14); we pin our direct usage to 0.14 to
+# match parquet. The conditional-put surface it carries is what the
+# manifest pointer's OCC + atomic-create semantics need.
+object_store = { version = "0.14", features = ["aws", "azure", "gcp"] }
 # Async-trait erasure for `StorageProvider` and the
 # `LazyByteSource` trait. Both need to be
 # usable through `Arc<dyn ...>` for cross-layer sharing, which
@@ -372,7 +366,7 @@ infino-bench-utils = { path = "benches/utils" }
 # tests/hydrate.rs reads a Parquet fixture to Arrow batches. `parquet` is already
 # a direct dependency; this only adds the `arrow` feature, dev-only (the engine
 # doesn't need it). Keep the version in sync with the [dependencies] entry.
-parquet = { version = "58", features = ["arrow"] }
+parquet = { version = "60.2", features = ["arrow"] }
 
 # `test-util` adds tokio's paused-clock test surface
 # (`start_paused`), which lets concurrency regression tests drive
@@ -400,9 +394,9 @@ wiremock = "0.6"
 # JSON request-matchers, and DataFusion `Expr` predicates for update/delete.
 # Same versions as the normal deps (no new surface); listed here so the separate
 # integration-test crate can name them directly.
-arrow = "58"
+arrow = "60.2"
 serde_json = "1"
-datafusion = "54"
+datafusion = "56"
 
 # Comparator for the supertable's FTS bloom — bench-only.
 fastbloom = "0.17"

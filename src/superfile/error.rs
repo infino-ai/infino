@@ -37,6 +37,11 @@ pub enum BuildError {
     #[error("FTS column {column:?} has invalid type {actual:?}")]
     FtsColumnTypeInvalid { column: String, actual: String },
 
+    /// A full-text index over a list of strings declared with what only a
+    /// string column takes: another analyzer than `keyword`, or positions.
+    #[error("FTS column {column:?}: {reason}")]
+    FtsListColumn { column: String, reason: String },
+
     #[error("fts schema mismatch {0:?}")]
     FTSSchemaMismatch(String),
 

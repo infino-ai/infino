@@ -23,12 +23,13 @@ use std::{fmt, sync::Arc};
 
 use arrow_array::RecordBatch;
 use datafusion::{
-    common::{Statistics, runtime::SpawnedTask},
+    common::{Statistics, runtime::SpawnedTask, tree_node::TreeNodeRecursion},
     error::{DataFusionError, Result as DfResult},
     execution::TaskContext,
+    physical_expr::PhysicalExpr,
     physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
-        SendableRecordBatchStream,
+        ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+        LimitBehavior, PlanProperties, SendableRecordBatchStream, StatisticsArgs,
         coalesce_partitions::CoalescePartitionsExec,
         limit::LimitStream,
         metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet},
@@ -77,6 +78,13 @@ impl ExecutionPlan for OrderedCoalesceExec {
     fn name(&self) -> &'static str {
         "OrderedCoalesceExec"
     }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         self.gather.properties()
@@ -105,16 +113,27 @@ impl ExecutionPlan for OrderedCoalesceExec {
         vec![false]
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> DfResult<Arc<Statistics>> {
-        self.gather.partition_statistics(partition)
+    /// The statistics of the plain gather this one replaces.
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        self.gather.child_stats_requests(partition)
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> DfResult<Arc<Statistics>> {
+        self.gather.statistics_from_inputs(input_stats, args)
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]
     }
 
-    fn supports_limit_pushdown(&self) -> bool {
-        true
+    /// A limit above may be copied below as an early stop, and stays above:
+    /// the gather can't tell how its fetch and the limit combine.
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::CopyToChildren
     }
 
     fn fetch(&self) -> Option<usize> {

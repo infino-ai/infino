@@ -10,6 +10,7 @@ pub mod builder;
 pub(crate) mod fuzzy_term;
 pub(crate) mod fuzzy_word;
 pub mod json_path;
+pub(crate) mod list_terms;
 pub(crate) mod positions;
 pub mod posting;
 pub mod reader;
