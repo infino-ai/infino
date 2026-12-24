@@ -800,15 +800,16 @@ pub struct ManifestPartEntry {
     /// ([`super::rollups`]).
     pub rollups: RollupsAt,
     /// Per-FTS-column aggregate bloom-union + range-union.
-    /// Empty → always-keep.
-    pub fts_summary_agg: BTreeMap<FieldId, FtsSummaryAgg>,
+    /// Empty → always-keep. Shared like `scalar_stats_agg`, and replaced
+    /// whole, never edited.
+    pub fts_summary_agg: Arc<BTreeMap<FieldId, FtsSummaryAgg>>,
     /// Per-FTS-column length totals, summed exactly over every superfile in
     /// this part, so table-wide scoring statistics fold from the list
     /// without loading a part. A column no superfile here carries is
     /// absent. `None` on an entry written without them; the first FTS
     /// query or commit derives them from the part, and that commit
-    /// persists them.
-    pub fts_length_totals: Option<BTreeMap<FieldId, ColumnLengthStats>>,
+    /// persists them. Shared like `scalar_stats_agg`.
+    pub fts_length_totals: Option<Arc<BTreeMap<FieldId, ColumnLengthStats>>>,
     /// The summaries section holding every superfile's per-column scalar
     /// statistics, when the part was written with one (see
     /// [`crate::supertable::manifest::summaries`]). `None` on parts from
@@ -2832,7 +2833,7 @@ fn entry_from_dto(
             (lo, hi)
         },
         scalar_stats_agg: Arc::new(scalar_stats_agg),
-        fts_summary_agg,
+        fts_summary_agg: Arc::new(fts_summary_agg),
         fts_length_totals: d.fts_length_totals.map(|totals| {
             totals
                 .into_iter()
@@ -2845,7 +2846,8 @@ fn entry_from_dto(
                         },
                     ))
                 })
-                .collect()
+                .collect::<BTreeMap<_, _>>()
+                .into()
         }),
     })
 }
@@ -4858,7 +4860,7 @@ mod tests {
             }),
             id_range: (0, 245_678_901),
             scalar_stats_agg: Arc::new(scalar),
-            fts_summary_agg: fts,
+            fts_summary_agg: Arc::new(fts),
             fts_length_totals: None,
             summaries: Some(SummariesRef {
                 uri: format!("manifest-summaries/summ-{seed:02x}.bin"),
