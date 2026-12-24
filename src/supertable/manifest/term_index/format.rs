@@ -1001,7 +1001,7 @@ fn decode_tiered_run(bytes: &[u8], with_head: bool) -> Result<Run, TermIndexErro
             }
         }
     };
-    let mut postings = Vec::with_capacity(n);
+    let mut postings = Vec::with_capacity(run_capacity(n, bytes, at));
     for _ in 0..n {
         postings.push(read_posting(bytes, &mut at)?);
     }
@@ -1061,13 +1061,19 @@ pub(crate) fn push_checked_run(postings: &mut Vec<u8>, run: &[u8]) -> usize {
     run.len() + CRC_LEN
 }
 
+/// Postings to reserve for a run that says it holds `n`, read from `bytes` at `at`: every posting
+/// takes at least a byte, so the bytes left bound a corrupt count.
+fn run_capacity(n: usize, bytes: &[u8], at: usize) -> usize {
+    n.min(bytes.len().saturating_sub(at))
+}
+
 /// Decode a run of the layout before tiers: a count, then postings of a
 /// superfile ordinal, a document frequency, a bound (a BM25 score at the
 /// superfile's own idf) and a location; no tail, no tier.
 fn decode_legacy_run(bytes: &[u8]) -> Result<Run, TermIndexError> {
     let mut at = 0usize;
     let n = read_varint(bytes, &mut at).ok_or_else(|| malformed("run count"))? as usize;
-    let mut postings = Vec::with_capacity(n);
+    let mut postings = Vec::with_capacity(run_capacity(n, bytes, at));
     for _ in 0..n {
         let superfile =
             read_varint(bytes, &mut at).ok_or_else(|| malformed("posting superfile"))?;
@@ -2136,6 +2142,41 @@ mod tests {
         assert!(
             matches!(decode_run(&bad), Err(TermIndexError::Malformed(m)) if m.contains("unknown location tag"))
         );
+    }
+
+    /// A run never reserves more postings than it has bytes left, whatever its
+    /// count says.
+    #[test]
+    fn a_run_reserves_no_more_postings_than_it_has_bytes_left() {
+        let bytes = [0u8; 8];
+        assert_eq!(run_capacity(u32::MAX as usize, &bytes, 5), 3);
+        assert_eq!(run_capacity(2, &bytes, 5), 2);
+        assert_eq!(run_capacity(2, &bytes, 9), 0);
+    }
+
+    /// A run whose count claims billions of postings over a few bytes is
+    /// refused as malformed, in every layout that reads it unchecked. Before
+    /// the bound, this failed only where the allocator refused the reservation
+    /// (an address-space limit or strict overcommit), by aborting.
+    #[test]
+    fn a_corrupt_run_count_is_refused_before_it_sizes_a_buffer() {
+        // A LEB128 u32::MAX count, the layout's absent tier and head, then
+        // one byte of what would be postings.
+        const COUNT: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        for (version, tags) in [
+            (LEGACY_SLICE_FORMAT_VERSION, &[][..]),
+            (TIERED_SLICE_FORMAT_VERSION, &[TIER_ABSENT][..]),
+            (HEADS_SLICE_FORMAT_VERSION, &[TIER_ABSENT, HEAD_ABSENT][..]),
+        ] {
+            let run = [&COUNT[..], tags, &[0]].concat();
+            assert!(
+                matches!(
+                    decode_run_of(version, &run),
+                    Err(TermIndexError::Malformed(_))
+                ),
+                "slice version {version}"
+            );
+        }
     }
 
     #[test]
