@@ -672,6 +672,22 @@ fn reorder_plan(
     })
 }
 
+/// What a reordering run charged and held while it built its forward index, for tests.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct ForwardIndexCharge {
+    /// The run's part of its charge.
+    charged: usize,
+    /// What the run held: slots, picks, the docs table, the forward index and its renumbering.
+    held: usize,
+    /// The slots and picks part of `held`.
+    slots_and_picks: usize,
+    /// Docs in the run.
+    run: usize,
+    /// Slots each doc keeps.
+    terms_per_doc: usize,
+}
+
 /// What the term picking knows about one output row: how many of its
 /// slots hold a term, which of them holds the most common one, and that
 /// term's document count. Kept beside each other so the test a posting
@@ -4064,7 +4080,35 @@ impl SuperfileBuilder {
                         by_depth = tracing::field::Empty,
                     )
                     .entered();
-                    let fwd = ForwardIndex::from_docs(&docs).renumbered();
+                    // The forward index copies the run's terms while its slots and picks are
+                    // still held, and renumbering it takes a table as wide as its term ids.
+                    let slots_and_picks = slots.capacity() * size_of::<u32>()
+                        + picks.capacity() * size_of::<RowPick>();
+                    let docs_bytes = docs.capacity() * size_of::<&[u32]>();
+                    let postings = docs.iter().map(|d| d.len()).sum::<usize>();
+                    held.to(held_throughout
+                        + slots_and_picks
+                        + docs_bytes
+                        + (postings + run + 1) * size_of::<u32>());
+                    let fwd = ForwardIndex::from_docs(&docs);
+                    let fwd_held = slots_and_picks + docs_bytes + fwd.bytes_with_renumbering();
+                    held.at_least(held_throughout + fwd_held);
+                    #[cfg(test)]
+                    if let Some(budget) = budget {
+                        tests::record_forward_index_charge(
+                            budget,
+                            ForwardIndexCharge {
+                                charged: held.size().saturating_sub(held_throughout),
+                                held: fwd_held,
+                                slots_and_picks,
+                                run,
+                                terms_per_doc,
+                            },
+                        );
+                    }
+                    let fwd = fwd.renumbered();
+                    // Held at peak through the bisection, over by the docs list and renumbering
+                    // table (at most 16 MiB); the next run's `held.to` resets it.
                     drop(docs);
                     let (mut run_order, report) =
                         bisect_order_reported(&fwd, BisectParams::default());
@@ -7395,6 +7439,34 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((Arc::as_ptr(budget) as usize, order, maps));
+    }
+
+    /// What each reordering run charged while it built its forward index, keyed by its budget's
+    /// address.
+    static FORWARD_INDEX_CHARGES: Mutex<Vec<(usize, ForwardIndexCharge)>> = Mutex::new(Vec::new());
+
+    /// Note what a run charging `budget` charged and held to build its forward index.
+    pub(super) fn record_forward_index_charge(
+        budget: &Arc<ConnectionMemoryBudget>,
+        charge: ForwardIndexCharge,
+    ) {
+        FORWARD_INDEX_CHARGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((Arc::as_ptr(budget) as usize, charge));
+    }
+
+    /// Each run's forward-index charge, for the reordering merges that charged `budget`, which
+    /// is alive, so a stale entry at its address is older; the last merge's runs come last.
+    fn forward_index_charges_of(budget: &Arc<ConnectionMemoryBudget>) -> Vec<ForwardIndexCharge> {
+        let at = Arc::as_ptr(budget) as usize;
+        FORWARD_INDEX_CHARGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(key, _)| *key == at)
+            .map(|&(_, charge)| charge)
+            .collect()
     }
 
     /// The order and map charges of the last reordering merge that charged
@@ -10877,6 +10949,56 @@ mod tests {
         );
         drop(bytes);
         assert_eq!(budget.used(), 0, "all of it is given back at the end");
+    }
+
+    /// How far over what a run's forward index holds its charge may be.
+    const FORWARD_INDEX_CHARGE_MARGIN: usize = 2;
+    /// Terms each doc of [`full_slot_docs`] carries, more than a doc keeps.
+    const FULL_SLOT_TERMS: u32 = 24;
+    /// Words [`full_slot_docs`] draws from, so each is in a few hundred docs.
+    const FULL_SLOT_VOCABULARY: u32 = 300;
+
+    /// Docs that each carry more selective terms than a doc keeps, so every one fills its slots.
+    fn full_slot_docs(_input: u32, first_id: u32, docs: u32) -> Vec<(String, String)> {
+        (first_id..first_id + docs)
+            .map(|id| {
+                let words: Vec<String> = (0..FULL_SLOT_TERMS)
+                    .map(|k| format!("w{}", (id * 7 + k * 13) % FULL_SLOT_VOCABULARY))
+                    .collect();
+                (words.join(" "), format!("z{id}"))
+            })
+            .collect()
+    }
+
+    /// A reordering merge charges each run's forward index, within 1x to 2x of what it holds,
+    /// and gives it back.
+    #[test]
+    fn a_reordering_merge_charges_its_forward_index() {
+        let sizes = [2_600, 2_600];
+        let docs: usize = sizes.iter().map(|&n| n as usize).sum();
+        assert!(docs > REORDER_MIN_DOCS, "premise: the merge reorders");
+        let inputs = same_shape_inputs(&merge_inputs_of_sizes(&sizes, false, &[], full_slot_docs));
+        let budget = ConnectionMemoryBudget::measured();
+        let opts = BuilderOptions::new_from_reader(&inputs[0].reader)
+            .with_merge_budget(Arc::clone(&budget));
+        let mut merged = Vec::new();
+        SuperfileBuilder::fts_merge_to(&inputs, opts, &mut merged, PostingMerge::TermByTerm, None)
+            .expect("merge");
+        let runs = forward_index_charges_of(&budget);
+        assert!(!runs.is_empty(), "the merge built a forward index");
+        for run in runs {
+            let (charged, held) = (run.charged, run.held);
+            assert!(
+                (held..=FORWARD_INDEX_CHARGE_MARGIN * held).contains(&charged),
+                "forward index charged {charged} for {held} held"
+            );
+            assert_eq!(
+                run.slots_and_picks,
+                run.run * (run.terms_per_doc * size_of::<u32>() + size_of::<RowPick>()),
+                "one slot array and the picks: the second array is gone once picking ends"
+            );
+        }
+        assert_eq!(budget.used(), 0, "and given back");
     }
 
     /// A merge large enough to choose its own doc order charges the order,
