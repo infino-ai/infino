@@ -3455,6 +3455,7 @@ mod tests {
         Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
         Float64Array, Int64Array, LargeStringArray, RecordBatchIterator, StringArray,
         StringViewArray, TimestampNanosecondArray,
+        builder::{ListBuilder, StringBuilder},
         cast::AsArray,
         types::{Decimal128Type, Float32Type, Int64Type},
     };
@@ -4329,6 +4330,241 @@ mod tests {
             3,
             "nothing of the batch was written"
         );
+    }
+
+    /// The rows of the table [`tagged_table`] writes, by name, and the tags
+    /// each holds: repeated, absent, empty, with a null element, and with
+    /// words and case a `keyword` term keeps.
+    const TAGGED_ROWS: [(&str, Option<&[Option<&str>]>); 5] = [
+        ("a", Some(&[Some("New York"), Some("us"), Some("us")])),
+        ("b", Some(&[Some("us")])),
+        ("c", None),
+        ("d", Some(&[])),
+        ("e", Some(&[None, Some("UK")])),
+    ];
+
+    /// The type of [`tagged_table`]'s `tags` column: a list of strings.
+    fn tags_type() -> DataType {
+        DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
+    }
+
+    /// A table of [`TAGGED_ROWS`] whose `tags` list is indexed by `keyword`,
+    /// written as two files of the same rows.
+    fn tagged_table(conn: &Connection, name: &str) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::LargeUtf8, false),
+            Field::new("tags", tags_type(), true),
+        ]));
+        let table = conn
+            .create_table(
+                name,
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("tags").analyzer("keyword")),
+            )
+            .expect("create table");
+        for _ in 0..2 {
+            let mut tags = ListBuilder::new(StringBuilder::new());
+            for (_, row) in TAGGED_ROWS {
+                match row {
+                    Some(elements) => {
+                        for element in elements {
+                            tags.values().append_option(*element);
+                        }
+                        tags.append(true);
+                    }
+                    None => tags.append(false),
+                }
+            }
+            let names: ArrayRef = Arc::new(LargeStringArray::from(
+                TAGGED_ROWS
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>(),
+            ));
+            table
+                .append(
+                    &RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![names, Arc::new(tags.finish())],
+                    )
+                    .expect("batch"),
+                    None,
+                )
+                .expect("append");
+        }
+    }
+
+    /// The `name` values of `batches`, sorted.
+    fn names_of(batches: &[RecordBatch]) -> Vec<String> {
+        let mut out: Vec<String> = batches
+            .iter()
+            .flat_map(|b| {
+                let names = b
+                    .column_by_name("name")
+                    .expect("name projected")
+                    .as_string::<i64>();
+                (0..b.num_rows())
+                    .map(|i| names.value(i).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// An element matches the rows holding it, whole and case kept, in both
+    /// files, through SQL's `array_has` and through `token_match`; a word of
+    /// an element, or another case, matches none.
+    fn assert_tag_answers(conn: &Connection, name: &str) {
+        let table = conn.open_table(name).expect("open");
+        let twice = |names: &[&str]| -> Vec<String> {
+            let mut out: Vec<String> = names
+                .iter()
+                .flat_map(|name| [name.to_string(), name.to_string()])
+                .collect();
+            out.sort();
+            out
+        };
+        for (tag, holders) in [
+            ("New York", &["a"][..]),
+            ("us", &["a", "b"][..]),
+            ("UK", &["e"][..]),
+            ("New", &[][..]),
+            ("uk", &[][..]),
+        ] {
+            let sql = format!("SELECT name FROM {name} WHERE array_has(tags, '{tag}')");
+            let rows = conn.query_sql(&sql).expect("sql");
+            assert_eq!(names_of(&rows), twice(holders), "{sql}");
+            let hits = table
+                .token_match("tags", tag, BoolMode::Or, Some(&["name"][..]))
+                .expect("token_match");
+            assert_eq!(names_of(&hits), twice(holders), "token_match {tag:?}");
+        }
+        // Counted by whole lists, never by the elements the index holds.
+        let sql = format!("SELECT DISTINCT tags FROM {name} WHERE tags IS NOT NULL");
+        assert_eq!(n_rows(&conn.query_sql(&sql).expect("sql")), 4, "{sql}");
+        let sql = format!("SELECT tags, COUNT(*) FROM {name} GROUP BY tags");
+        assert_eq!(n_rows(&conn.query_sql(&sql).expect("sql")), 5, "{sql}");
+        // Refused whether or not a row holds the element.
+        for tag in ["us", "nowhere"] {
+            let err = table
+                .exact_match("tags", tag, Some(&["name"][..]))
+                .expect_err("a list has no one value to compare");
+            assert!(err.to_string().contains("array_has"), "{tag:?}: {err}");
+        }
+    }
+
+    /// A list changed to a string reads as the text of the whole list, which
+    /// the terms of its elements must not answer for.
+    #[test]
+    fn a_list_changed_to_a_string_is_compared_as_its_text() {
+        let (conn, _dir) = storage_conn();
+        tagged_table(&conn, "tagged");
+        conn.apply_schema(
+            "tagged",
+            &SchemaPatch::new(vec![
+                FieldPatch::named("tags").with_type(DataType::LargeUtf8),
+            ]),
+            None,
+        )
+        .expect("retype");
+        for (value, holders) in [("us", &[][..]), ("[us]", &["b", "b"][..])] {
+            let sql = format!("SELECT name FROM tagged WHERE tags = '{value}'");
+            let rows = conn.query_sql(&sql).expect("sql");
+            assert_eq!(names_of(&rows), holders, "{sql}");
+        }
+    }
+
+    /// A list of strings indexed by `keyword` holds each element as one
+    /// term, through reopen and compaction.
+    #[test]
+    fn a_keyword_list_column_matches_whole_elements_through_reopen_and_compaction() {
+        let (conn, dir) = storage_conn();
+        tagged_table(&conn, "tagged");
+        assert_tag_answers(&conn, "tagged");
+
+        let reopened = connect(dir.path().to_str().expect("utf8 path")).expect("reconnect");
+        assert_tag_answers(&reopened, "tagged");
+        reopened
+            .open_table("tagged")
+            .expect("open")
+            .optimize(&OptimizeOptions::compact(CompactionSettings {
+                min_superfiles_for_merge: MERGE_AT_SUPERFILES,
+                ..CompactionSettings::default()
+            }))
+            .expect("optimize");
+        let files = reopened
+            .open_table("tagged")
+            .expect("open")
+            .local_handle()
+            .reader()
+            .expect("reader")
+            .n_superfiles();
+        assert_eq!(files, 1, "the compaction merged both files");
+        assert_tag_answers(&reopened, "tagged");
+    }
+
+    /// A list takes a full-text index only under `keyword` and without
+    /// positions; anything else is refused when the table is created.
+    #[test]
+    fn a_list_column_takes_only_keyword_without_positions() {
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new("tags", tags_type(), true)]));
+        for (i, field) in [
+            FtsField::new("tags"),
+            FtsField::new("tags").analyzer("pattern"),
+            FtsField::new("tags").analyzer("keyword").positions(true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = conn
+                .create_table(
+                    &format!("refused_{i}"),
+                    Arc::clone(&schema),
+                    IndexSpec::new().fts(field),
+                )
+                .expect_err("refused");
+            assert!(err.to_string().contains("list of strings"), "{err}");
+        }
+    }
+
+    /// An element past the keyword term cap refuses its batch, as a
+    /// `keyword` value does, and no row is written.
+    #[test]
+    fn a_list_element_past_the_term_cap_refuses_its_batch() {
+        const KEYWORD_TERM_MAX: usize = 32_766;
+        let (conn, _dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![Field::new("tags", tags_type(), true)]));
+        let table = conn
+            .create_table(
+                "capped_tags",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("tags").analyzer("keyword")),
+            )
+            .expect("create");
+        let batch = |element: &str| {
+            let mut tags = ListBuilder::new(StringBuilder::new());
+            tags.values().append_value("short");
+            tags.values().append_value(element);
+            tags.append(true);
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(tags.finish())]).expect("batch")
+        };
+        table
+            .append(&batch(&"x".repeat(KEYWORD_TERM_MAX)), None)
+            .expect("an element at the cap is stored");
+        let err = table
+            .append(&batch(&"x".repeat(KEYWORD_TERM_MAX + 1)), None)
+            .expect_err("one byte past is refused");
+        assert!(
+            matches!(
+                &err,
+                InfinoError::Schema(SchemaError::KeywordTooLong { column, len, .. })
+                    if column == "tags" && *len == KEYWORD_TERM_MAX + 1
+            ),
+            "{err:?}"
+        );
+        assert_eq!(count_rows(&conn, "capped_tags"), 1, "only the first batch");
     }
 
     /// Host names for a `pattern` column. The third has no `example`, and

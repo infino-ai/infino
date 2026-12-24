@@ -22,7 +22,14 @@ use super::{
     error::SchemaError,
     types::{data_type_from_keys, type_keys},
 };
-use crate::superfile::{builder::FLAGS_COLUMN, fts::analysis::check_chain, range::KeyKind};
+use crate::superfile::{
+    builder::FLAGS_COLUMN,
+    fts::{
+        analysis::check_chain,
+        list_terms::{is_string_list, list_index_refusal},
+    },
+    range::KeyKind,
+};
 
 /// One change to the schema. Not public API: the write is the patch.
 #[derive(Debug, Clone, PartialEq)]
@@ -585,8 +592,8 @@ impl TableSchema {
                 let name = self.field_mut(*id)?.name.clone();
                 check_type_buildable(&name, to)?;
                 let field = self.field_mut(*id)?;
+                field.index = index_after_retype(field.index.take(), &field.data_type, to);
                 field.data_type = to.clone();
-                field.index = index_after_retype(field.index.take(), to);
             }
             SchemaChange::RewriteColumn { id, to } => {
                 let name = self.field_mut(*id)?.name.clone();
@@ -597,10 +604,10 @@ impl TableSchema {
                         column: field.name.clone(),
                     });
                 }
+                field.index = index_after_retype(field.index.take(), &field.data_type, to);
                 field.converting_from = Some(field.data_type.clone());
                 field.data_type = to.clone();
                 field.nullable = true;
-                field.index = index_after_retype(field.index.take(), to);
             }
             SchemaChange::SetNonNullable { id } => self.field_mut(*id)?.nullable = false,
             SchemaChange::SetNullable { id } => self.field_mut(*id)?.nullable = true,
@@ -665,7 +672,8 @@ fn check_cap(setting: &str, value: u32, cap: u32) -> Result<u32, SchemaError> {
 }
 
 /// Whether `index` can be built on a new column of type `data_type`: a
-/// full-text index needs a string column, and a vector index is declared
+/// full-text index needs a string column, or a list of strings under the
+/// `keyword` analyzer without positions, and a vector index is declared
 /// when the table is created, because the index's storage is laid out
 /// with the table.
 /// Refuse a type the engine cannot build an array from. Arrow sizes a
@@ -714,6 +722,24 @@ fn check_index_fits(
     data_type: &DataType,
 ) -> Result<(), SchemaError> {
     match index {
+        ColumnIndex::Fts {
+            analyzer,
+            stopwords,
+            stemmer,
+            positions,
+            ..
+        } if is_string_list(data_type) => match list_index_refusal(*analyzer, *positions) {
+            Some(reason) => Err(SchemaError::InvalidIndex {
+                column: column.to_owned(),
+                reason,
+            }),
+            None => check_chain(*analyzer, *stopwords, *stemmer).map_err(|reason| {
+                SchemaError::InvalidIndex {
+                    column: column.to_owned(),
+                    reason,
+                }
+            }),
+        },
         ColumnIndex::Fts { .. }
             if !matches!(
                 data_type,
@@ -722,7 +748,10 @@ fn check_index_fits(
         {
             Err(SchemaError::InvalidIndex {
                 column: column.to_owned(),
-                reason: format!("a full-text index needs a string column, not `{data_type}`"),
+                reason: format!(
+                    "a full-text index needs a string column or a list of strings, not \
+                     `{data_type}`"
+                ),
             })
         }
         ColumnIndex::Fts {
@@ -750,22 +779,34 @@ fn check_index_fits(
     }
 }
 
-/// The index a column keeps after its type changes to `to`: a full-text
-/// index survives a string-to-string change, a range index a change to
-/// another type it keys, nothing else does. A superfile written under the
+/// The index a column keeps after its type changes from `from` to `to`: a
+/// full-text index survives a string-to-string change, or a change to a list
+/// of strings it can index, a range index a change to another type it keys,
+/// nothing else does. A list changed to a string loses its index, whose terms
+/// are the list's elements and not its text. A superfile written under the
 /// old type keeps the region it was built with; a range over it is served
 /// from that region only where the region keys values the way the new type
 /// does, and scans otherwise.
-fn index_after_retype(index: Option<ColumnIndex>, to: &DataType) -> Option<ColumnIndex> {
+fn index_after_retype(
+    index: Option<ColumnIndex>,
+    from: &DataType,
+    to: &DataType,
+) -> Option<ColumnIndex> {
     match index {
         Some(ColumnIndex::Fts { .. })
-            if matches!(
-                to,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            ) =>
+            if !is_string_list(from)
+                && matches!(
+                    to,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) =>
         {
             index
         }
+        Some(ColumnIndex::Fts {
+            analyzer,
+            positions,
+            ..
+        }) if is_string_list(to) && list_index_refusal(analyzer, positions).is_none() => index,
         Some(ColumnIndex::Range) if KeyKind::of(to).is_some() => index,
         _ => None,
     }

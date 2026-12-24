@@ -344,6 +344,10 @@ matched whole: host names, paths, status codes, user ids, tags. On a
   all return the rows whose value equals the query exactly. Each such row
   holds the term once, so BM25 gives them all the same score.
 - **Prefix search keeps case.** `Fo` finds `Foo` and not `foo`.
+- **A list of strings is indexed by element.** Each distinct element of a
+  row is one term, without positions. `token_match` and SQL's
+  `array_has(col, 'x')` find the rows holding the element. `exact_match` is
+  refused, and `value_counts` and groupings do not read the element terms.
 - **`value_counts` and SQL groupings read the term index.** Each term is
   one whole value, so `Table::value_counts`, and in SQL
   `SELECT col, COUNT(*) ... GROUP BY col`, `COUNT(DISTINCT col)` and
