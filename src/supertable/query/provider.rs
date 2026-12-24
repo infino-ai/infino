@@ -6578,17 +6578,6 @@ impl ScanFooter {
     }
 }
 
-/// Extract a UTF-8 string literal from a scalar value, if it is one.
-/// Used to tokenize an equality literal for FTS-bloom pruning.
-fn scalar_as_str(v: &ScalarValue) -> Option<&str> {
-    match v {
-        ScalarValue::Utf8(Some(s))
-        | ScalarValue::LargeUtf8(Some(s))
-        | ScalarValue::Utf8View(Some(s)) => Some(s.as_str()),
-        _ => None,
-    }
-}
-
 #[async_trait]
 impl TableProvider for SupertableProvider {
     fn schema(&self) -> SchemaRef {
@@ -8376,7 +8365,7 @@ fn scalar_predicates_to_prune_leaves(
     for pred in predicates {
         if pred.op == ScalarOp::Eq
             && fts_cols.contains(pred.column.as_str())
-            && let Some(literal) = scalar_as_str(&pred.value)
+            && let Some(literal) = scalar_str(&pred.value)
         {
             // Per-column analyzer: prune with the tokenizer this column
             // was indexed with, not a single table-wide default.
@@ -8703,7 +8692,7 @@ fn emit_value_set_leaves(
         && let Some(texts) = values
             .iter()
             .filter(|value| !value.is_null())
-            .map(scalar_as_str)
+            .map(scalar_str)
             .collect::<Option<Vec<_>>>()
         && let Some(leaf) = value_set_term_leaf(&column, tok.as_ref(), texts)
     {
