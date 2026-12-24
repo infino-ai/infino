@@ -106,6 +106,15 @@ use crate::{
     },
 };
 
+/// What a table's superfiles hold, deleted rows included: the most a
+/// statement reads from it.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TableSize {
+    pub(crate) rows: u64,
+    /// Bytes on storage, without the full-text and vector indexes a scan skips.
+    pub(crate) scan_bytes: u64,
+}
+
 /// Top-level handle. Cheap to clone (one `Arc::clone`); all clones
 /// share the same `SupertableInner`. Hand a clone to each thread
 /// that wants to read or to acquire the writer.
@@ -1276,10 +1285,23 @@ impl Supertable {
         self.inner.refresh().await
     }
 
-    /// Rows in the superfiles the current manifest lists, deleted rows
-    /// included: the most a statement planned now reads from this table.
-    pub(crate) fn committed_rows(&self) -> u64 {
-        self.inner.manifest.load().n_docs_total()
+    /// What the current manifest's superfiles hold. `None` when it is not
+    /// known from memory: a lazily loaded manifest lists only some of them,
+    /// and an older entry does not record its size.
+    pub(crate) fn committed_size(&self) -> Option<TableSize> {
+        let manifest = self.inner.manifest.load();
+        let mut size = TableSize::default();
+        for superfile in manifest.complete_flat_superfiles()? {
+            let offsets = superfile.subsection_offsets.as_ref()?;
+            let indexes = [offsets.vec, offsets.fts]
+                .into_iter()
+                .flatten()
+                .map(|(_, len)| len)
+                .sum::<u64>();
+            size.rows += superfile.n_docs;
+            size.scan_bytes += offsets.total_size.saturating_sub(indexes);
+        }
+        Some(size)
     }
 
     /// Current manifest's id, without pinning a reader. Useful for

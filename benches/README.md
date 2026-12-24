@@ -879,7 +879,7 @@ The splits below a block took 2–4% of the compaction's time and left the index
 | 1,000,000 | 8 |
 | 4,000,000 | 16 |
 
-On the 100,000-row table, sixteen partitions took 2.0–3.1 ms and one took 1.6–2.2 ms.
+On the 100,000-row table, sixteen partitions took 2.0–3.1 ms and one took 1.6–2.2 ms. Joins and scans of 10 MiB or more were not measured and keep the session's partitions.
 
 <!-- BEGIN: bench/fts/superfile/quality-coverage -->
 ### Superfile FTS — posting form of every quality-battery term (1M docs, realistic corpus)

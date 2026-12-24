@@ -52,7 +52,7 @@ use datafusion::{
     },
     error::DataFusionError,
     execution::{context::SQLOptions, session_state::SessionState},
-    logical_expr::{BinaryExpr, Operator},
+    logical_expr::{BinaryExpr, LogicalPlan, Operator},
     prelude::{Expr, SessionContext},
     sql::{
         parser::{DFParserBuilder, Statement as DFStatement},
@@ -141,7 +141,7 @@ use crate::{
     InfinoError,
     config::{self, Config, DEFAULT_CONNECTION_BUDGET_BYTES},
     error::{datafusion_error, datafusion_planning_error},
-    memory::{ConnectionMemoryBudget, SqlSpill},
+    memory::{ConnectionMemoryBudget, SqlSpill, datafusion_pool::REPARTITION_FILE_MIN_BYTES},
     runtime_bridge::{bridge_on_runtime, bridge_sync_to_async, carry_span, shared_io_runtime},
     runtime_metrics::{
         io::{UsageMeter, UsageSnapshot},
@@ -163,6 +163,7 @@ use crate::{
     supertable::{
         Supertable as SupertableHandle,
         gc::RECLAIM_CONCURRENCY,
+        handle::TableSize,
         manifest::{
             ManifestLoadError, ManifestSnapshot, commit::POINTER_PATH,
             disk_cache::MetadataDiskCache,
@@ -1789,23 +1790,13 @@ impl Connection {
             }
         }
 
-        // A statement over small tables plans on fewer partitions (see
-        // [`partitions_for_rows`]), counted from the tables registered above.
-        // Only when those are all it reads: a search or graph function finds
-        // its table when it is called, and an introspection statement reads
-        // no table rows.
-        if !calls_functions && !tables.declared_types && !handles.is_empty() {
-            let rows: u64 = handles.iter().map(SupertableHandle::committed_rows).sum();
-            let state = ctx.state_ref();
-            let mut session = state.write();
-            let config = session.config();
-            let partitions = partitions_for_rows(rows, config.target_partitions());
-            session
-                .config_mut()
-                .options_mut()
-                .execution
-                .target_partitions = partitions;
-        }
+        // What the one table a statement reads holds, for `fit_partitions`. A
+        // search or graph function finds its table when it is called, and an
+        // introspection statement reads no table rows.
+        let table_size = match handles.as_slice() {
+            [table] if !calls_functions && !tables.declared_types => table.committed_size(),
+            _ => None,
+        };
 
         // Search TVFs resolve their leading table-name argument through
         // the catalog at call time (so a table named only inside a TVF —
@@ -1975,6 +1966,10 @@ impl Connection {
                 prepare_aggregate_inputs(&plan, &planner_ctx.state())
                     .await
                     .map_err(InfinoError::from)?;
+
+                if let Some(size) = table_size {
+                    fit_partitions(&planner_ctx, &plan, size);
+                }
 
                 let df = planner_ctx
                     .execute_logical_plan(plan)
@@ -2767,7 +2762,62 @@ const INFORMATION_SCHEMA: &str = "information_schema";
 /// see `benches/README.md`.
 const ROWS_PER_PARTITION: u64 = 131_072;
 
-/// The partitions a statement whose tables hold `rows` rows is planned on:
+/// Plans `plan` on the partitions its table's rows call for (see
+/// [`partitions_for_rows`]). A statement keeps the session's count when its
+/// work is not in proportion to one table's rows (see
+/// [`work_follows_rows`]), or it scans enough bytes for DataFusion to split
+/// them.
+fn fit_partitions(ctx: &SessionContext, plan: &LogicalPlan, size: TableSize) {
+    if size.scan_bytes >= REPARTITION_FILE_MIN_BYTES as u64 || !work_follows_rows(plan) {
+        return;
+    }
+    let state = ctx.state_ref();
+    let mut session = state.write();
+    let partitions = partitions_for_rows(size.rows, session.config().target_partitions());
+    session
+        .config_mut()
+        .options_mut()
+        .execution
+        .target_partitions = partitions;
+}
+
+/// Whether `plan` works on every row of one scan of one table: no join, no
+/// rows the statement makes itself, and no `MIN` or `MAX` over the whole
+/// table. DataFusion hands a scan the best value so far, which skips row
+/// groups, only when it splits that aggregate across partitions.
+fn work_follows_rows(plan: &LogicalPlan) -> bool {
+    let mut scans = 0;
+    let walked = plan.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::TableScan(_) => scans += 1,
+            LogicalPlan::Join(_)
+            | LogicalPlan::Unnest(_)
+            | LogicalPlan::Values(_)
+            | LogicalPlan::RecursiveQuery(_)
+            | LogicalPlan::Extension(_) => return Ok(TreeNodeRecursion::Stop),
+            LogicalPlan::Aggregate(aggregate)
+                if aggregate.group_expr.is_empty()
+                    && aggregate.aggr_expr.iter().any(is_min_or_max) =>
+            {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    scans == 1 && walked.is_ok_and(|end| end != TreeNodeRecursion::Stop)
+}
+
+/// Whether `expr` is a `MIN` or `MAX` call, aliased or not.
+fn is_min_or_max(expr: &Expr) -> bool {
+    match expr {
+        Expr::Alias(alias) => is_min_or_max(&alias.expr),
+        Expr::AggregateFunction(call) => matches!(call.func.name(), "min" | "max"),
+        _ => false,
+    }
+}
+
+/// The partitions a statement whose table holds `rows` rows is planned on:
 /// one per [`ROWS_PER_PARTITION`] rows, at least one, and never more than
 /// the session's `configured` count.
 fn partitions_for_rows(rows: u64, configured: usize) -> usize {
@@ -3495,7 +3545,6 @@ mod tests {
     use chrono::{Duration as ChronoDuration, Utc};
     use datafusion::{
         error::DataFusionError,
-        logical_expr::LogicalPlan,
         prelude::{SessionContext, col, lit},
     };
     use figment::{
@@ -16552,28 +16601,17 @@ mod tests {
                 .expect("append");
         }
 
-        // Read by name, the two small tables are planned on one partition.
-        let plain = "SELECT small.title FROM small JOIN docs ON docs.title = small.title";
-        let plan = physical_plan(&conn, plain);
-        assert!(
-            !plan.contains("RepartitionExec"),
-            "two {SMALL_TABLE_ROWS}-row tables read by name are split:\n{plan}"
-        );
-
-        // A search function finds its table when it is called, so the small
-        // table beside it does not bound the statement's partitions. Without
-        // the `!calls_functions` guard this join is planned on one partition
-        // too, as the plain join above is.
-        let configured = connection_target_partitions(&conn);
-        let searched = "SELECT hits.title \
-                        FROM bm25_search('docs', 'title', 'title 1', 10) AS hits \
-                        JOIN small ON small.title = hits.title";
+        // A search function finds its table when it is called. The one table
+        // named here is never read, so its rows say nothing of the search's.
+        let searched = "WITH unread AS (SELECT title FROM small) \
+                        SELECT title, COUNT(DISTINCT title) AS n \
+                        FROM bm25_search('docs', 'title', 'title 1', 10) GROUP BY title";
         let plan = physical_plan(&conn, searched);
-        if configured > 1 {
+        if connection_target_partitions(&conn) > 1 {
             assert!(
                 plan.contains("RepartitionExec"),
-                "a search beside a {SMALL_TABLE_ROWS}-row table is planned on \
-                 that table's partitions:\n{plan}"
+                "a search is planned on the partitions of a table it does not \
+                 read:\n{plan}"
             );
         }
     }
