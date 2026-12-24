@@ -28,6 +28,7 @@ use futures::executor::block_on;
 use infino::{
     Bm25SearchOptions, BoolMode, CompactionSettings, ConnectOptions, Connection, FtsField,
     IndexSpec, JsonPaths, OptimizeOptions, connect, connect_with,
+    runtime_metrics::op_stats::with_op_stats,
     superfile::{
         SuperfileReader,
         format::{footer::read_kv_metadata, kv},
@@ -370,10 +371,11 @@ fn diff_rows(file: u64) -> RecordBatch {
 }
 
 /// The differential tables: `plain` stores no typed paths, `few` types three
-/// paths per superfile and parses the rest, `all` types every path. The
+/// paths per superfile and overflows the rest, `all` types every path, and
+/// `one` types one and lists fewer paths than its superfiles hold. The
 /// `indexed` ones also index the column with `json_path`, which looks up the
 /// rows holding a path: `indexed` types no path, `indexed_few` types three.
-const DIFF_TABLES: [&str; 5] = ["plain", "few", "all", "indexed", "indexed_few"];
+const DIFF_TABLES: [&str; 6] = ["plain", "few", "all", "one", "indexed", "indexed_few"];
 
 fn create_diff(db: &Connection) {
     for (table, spec) in [
@@ -383,6 +385,10 @@ fn create_diff(db: &Connection) {
             IndexSpec::new().json_paths(JsonPaths::new("doc").cap(3)),
         ),
         ("all", IndexSpec::new().json_paths("doc")),
+        (
+            "one",
+            IndexSpec::new().json_paths(JsonPaths::new("doc").cap(1)),
+        ),
         ("indexed", IndexSpec::new().fts(json_path_index())),
         (
             "indexed_few",
@@ -504,17 +510,41 @@ fn assert_diff_answers(db: &Connection, when: &str) {
     }
 }
 
+/// Whether each of `table`'s superfiles lists fewer of its JSON column's
+/// paths than it holds: the column's `listing partial` flag in the typed
+/// paths region's directory.
+fn listings_partial(root: &Path, table: &str) -> Vec<bool> {
+    superfiles(root, table)
+        .iter()
+        .map(|path| {
+            let bytes = fs::read(path).expect("read superfile");
+            let kv_map = read_kv_metadata(&bytes).expect("kv");
+            let offset: usize = kv_map[kv::PATHS_OFFSET].parse().expect("an offset");
+            let dir = &bytes[offset..];
+            let u32_at =
+                |at: usize| u32::from_le_bytes(dir[at..at + 4].try_into().expect("4 bytes"));
+            assert_eq!(u32_at(8), 3, "the region's version");
+            assert_eq!(u32_at(16), 1, "one JSON column");
+            // A column's flags follow its id, typed count, path count, rows
+            // and irregular rows, after the 64-byte header.
+            u32_at(64 + 32) & 1 == 1
+        })
+        .collect()
+}
+
 /// Every JSON function on every path, as projection, filter, aggregate and
 /// group key, answers on tables that type some or all paths exactly as on a
 /// table that types none: over superfiles that type the same path as
-/// different types, with rows that repeat a key or stop parsing, through a
-/// delete, compaction and a reopen.
+/// different types, that list only some of their paths, with rows that
+/// repeat a key or stop parsing, through a delete, compaction and a reopen.
 #[test]
 fn every_json_function_answers_as_parsing_does_on_typed_tables() {
     let dir = TempDir::new().expect("tempdir");
     let path = dir.path().to_str().expect("utf-8 path");
     let db = connect(path).expect("connect");
     create_diff(&db);
+    assert!(listings_partial(dir.path(), "one").iter().all(|p| *p));
+    assert!(listings_partial(dir.path(), "all").iter().all(|p| !*p));
     assert_diff_answers(&db, "after load");
     for table in DIFF_TABLES {
         let t = db.open_table(table).expect("open");
@@ -700,6 +730,49 @@ fn a_value_at_a_rare_path_reads_only_the_rows_holding_it() {
          FROM {t} GROUP BY n",
     ] {
         assert_eq!(scan_rows(&db, query, "indexed"), rows, "{query}");
+    }
+}
+
+/// A value at a path a superfile lists but does not type, past its cap, is
+/// read from the superfile's overflow column, not from the documents: the
+/// scan's page reads, the overflow column's included, are a small part of
+/// those of a scan that parses, with no `json_path` index to narrow it, and
+/// it answers the same.
+#[test]
+fn a_value_at_an_overflowed_path_reads_no_documents() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    for (table, spec) in [
+        ("plain", IndexSpec::new()),
+        (
+            "overflowed",
+            IndexSpec::new().json_paths(JsonPaths::new("doc").cap(1)),
+        ),
+    ] {
+        let t = db.create_table(table, schema(), spec).expect("create");
+        for file in 0..PADDED_FILES {
+            t.append(&padded_rows(file), None).expect("append");
+        }
+    }
+    for query in [
+        "SELECT count(*) AS c FROM {t} WHERE json_get_int(doc, 'r') > 0",
+        "SELECT avg(json_get_int(doc, 'r')) AS a, max(json_get_int(doc, 'r')) AS m FROM {t}",
+        "SELECT json_get_int(doc, 'n') AS n, count(json_get_str(doc, 'r')) AS c \
+         FROM {t} GROUP BY n ORDER BY n",
+        "SELECT seq, json_get_float(doc, 'r') AS r FROM {t} \
+         WHERE json_get_float(doc, 'r') BETWEEN -10 AND 10 ORDER BY seq",
+    ] {
+        assert_eq!(
+            cells(&db, query, "overflowed"),
+            cells(&db, query, "plain"),
+            "{query}"
+        );
+        let page_bytes = |table| with_op_stats(|| cells(&db, query, table)).1.sql_page_bytes;
+        let (parsed, read) = (page_bytes("plain"), page_bytes("overflowed"));
+        assert!(
+            read > 0 && read * 20 < parsed,
+            "{query}: read {read} bytes, parsing reads {parsed}"
+        );
     }
 }
 

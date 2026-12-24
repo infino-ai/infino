@@ -220,6 +220,11 @@ impl fmt::Debug for ScanReadAhead {
 }
 
 impl ScanReadAhead {
+    /// The scan's store, which counts its page reads.
+    pub(crate) fn store(&self) -> &Arc<SuperfileObjectStore> {
+        &self.store
+    }
+
     /// Read-ahead for a scan over `schema`, on until the budget takes its
     /// memory back.
     pub(crate) fn new(

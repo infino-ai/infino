@@ -129,6 +129,51 @@ impl TypedFields {
     }
 }
 
+/// A JSON function call a typed path can answer: on a column, every step
+/// a literal key that does not spell an array position.
+pub(crate) struct JsonKeyCall<'a> {
+    pub(crate) expr: &'a ScalarFunctionExpr,
+    /// The JSON column's name.
+    pub(crate) column: &'a str,
+    /// The encoded path.
+    pub(crate) path: String,
+    /// The function's place in a route's answers.
+    pub(crate) function: usize,
+}
+
+/// `expr` as a [`JsonKeyCall`]; `None` for any other expression.
+pub(crate) fn json_key_call(expr: &Arc<dyn PhysicalExpr>) -> Option<JsonKeyCall<'_>> {
+    let call = expr.downcast_ref::<ScalarFunctionExpr>()?;
+    let function = JSON_FUNCTIONS.iter().position(|f| *f == call.name())?;
+    let [document, keys @ ..] = call.args() else {
+        return None;
+    };
+    if keys.is_empty() {
+        return None;
+    }
+    let column = document.downcast_ref::<Column>()?;
+    let keys = keys
+        .iter()
+        .map(|key| match key.downcast_ref::<Literal>()?.value() {
+            ScalarValue::Utf8(Some(k))
+            | ScalarValue::LargeUtf8(Some(k))
+            | ScalarValue::Utf8View(Some(k))
+                if !spells_position(k) =>
+            {
+                Some(k.as_str())
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<&str>>>()?;
+    let steps: Vec<PathStep<'_>> = keys.into_iter().map(PathStep::Key).collect();
+    Some(JsonKeyCall {
+        expr: call,
+        column: column.name(),
+        path: encode_path(&steps),
+        function,
+    })
+}
+
 /// The JSON functions a typed path answers, in the order of a route's
 /// answers.
 const JSON_FUNCTIONS: [&str; 4] = [
@@ -182,45 +227,17 @@ impl TableExprAdapter {
         if self.typed.0.is_empty() {
             return Ok(None);
         }
-        let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() else {
+        let Some(call) = json_key_call(expr) else {
             return Ok(None);
         };
-        let Some(function) = JSON_FUNCTIONS.iter().position(|f| *f == call.name()) else {
+        let Some(field) = self.table.field_named(call.column) else {
             return Ok(None);
         };
-        let [document, keys @ ..] = call.args() else {
+        let Some(&(index, answers)) = self.typed.0.get(&(field.id.0, call.path)) else {
             return Ok(None);
         };
-        if keys.is_empty() {
-            return Ok(None);
-        }
-        let Some(column) = document.downcast_ref::<Column>() else {
-            return Ok(None);
-        };
-        let Some(field) = self.table.field_named(column.name()) else {
-            return Ok(None);
-        };
-        let Some(keys) = keys
-            .iter()
-            .map(|key| match key.downcast_ref::<Literal>()?.value() {
-                ScalarValue::Utf8(Some(k))
-                | ScalarValue::LargeUtf8(Some(k))
-                | ScalarValue::Utf8View(Some(k))
-                    if !spells_position(k) =>
-                {
-                    Some(k.as_str())
-                }
-                _ => None,
-            })
-            .collect::<Option<Vec<&str>>>()
-        else {
-            return Ok(None);
-        };
-        let steps: Vec<PathStep<'_>> = keys.into_iter().map(PathStep::Key).collect();
-        let Some(&(index, answers)) = self.typed.0.get(&(field.id.0, encode_path(&steps))) else {
-            return Ok(None);
-        };
-        let return_type = call.return_type();
+        let function = call.function;
+        let return_type = call.expr.return_type();
         let leaf = self.physical.field(index);
         let read: Arc<dyn PhysicalExpr> = Arc::new(Column::new(leaf.name(), index));
         Ok(match answers[function] {

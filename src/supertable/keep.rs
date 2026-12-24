@@ -603,6 +603,26 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         "range_directory",
         Metadata("the range index's directory"),
     ),
+    c(
+        "SuperfileReader",
+        "paths_directory",
+        Metadata("the typed JSON paths region's directory: its totals and block index"),
+    ),
+    c(
+        "SuperfileReader",
+        "overflow_footer",
+        Metadata("the footer of the typed JSON paths region's overflow column"),
+    ),
+    c(
+        "SuperfileReader",
+        "overflow_typed",
+        Dropped("typed files built from overflowed paths' values; not carried over"),
+    ),
+    c(
+        "SuperfileReader",
+        "typed_subset_footers",
+        Dropped("scan footers narrowed to some typed JSON paths; not carried over"),
+    ),
     c("SuperfileReader", "resident_hole", NotACache),
     c("SuperfileReader", "loads", NotACache),
     c(

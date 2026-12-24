@@ -13,6 +13,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     io::Read,
+    ops::Range,
     sync::Arc,
 };
 
@@ -270,13 +271,16 @@ fn read_typed(bytes: &[u8]) -> (Vec<ArrayRef>, Vec<usize>) {
     (columns, groups)
 }
 
-/// A region, decoded: the directory, the entries and the typed columns,
-/// whole, by leaf.
+/// A region, decoded: the directory, the entries, the typed columns,
+/// whole, by leaf, and the overflow column's columns, whole.
 struct Built {
     directory: PathsDirectory,
     entries: Vec<PathEntry>,
     typed: Vec<ArrayRef>,
     typed_row_groups: Vec<usize>,
+    overflow: Vec<ArrayRef>,
+    bytes: Vec<u8>,
+    directory_length: usize,
 }
 
 impl Built {
@@ -287,12 +291,42 @@ impl Built {
             None => (Vec::new(), Vec::new()),
             Some(range) => read_typed(&bytes[range.start as usize..range.end as usize]),
         };
+        let overflow = match &directory.overflow {
+            None => Vec::new(),
+            Some(range) => read_typed(&bytes[range.start as usize..range.end as usize]).0,
+        };
         Self {
             directory,
             entries,
             typed,
             typed_row_groups,
+            overflow,
+            bytes: bytes.to_vec(),
+            directory_length,
         }
+    }
+
+    /// The entries of `slice` of the overflow column: rows, and the values
+    /// of type `kind`.
+    fn overflow_slice(&self, kind: Kind, slice: &Range<u64>) -> (Vec<u32>, ArrayRef) {
+        let at = slice.start as usize;
+        let n = (slice.end - slice.start) as usize;
+        let rows = self.overflow[0]
+            .slice(at, n)
+            .as_primitive::<arrow_array::types::UInt32Type>()
+            .values()
+            .to_vec();
+        let values = self.overflow[1 + kind.index()].slice(at, n);
+        // Every entry holds its type's value and no other.
+        for (i, column) in self.overflow[1..].iter().enumerate() {
+            let held = column.slice(at, n);
+            if i == kind.index() {
+                assert_eq!(held.null_count(), 0, "an overflow entry without its value");
+            } else {
+                assert_eq!(held.null_count(), n, "an overflow entry of two types");
+            }
+        }
+        (rows, values)
     }
 
     fn entry(&self, path: &str) -> &PathEntry {
@@ -309,6 +343,16 @@ const FIELD_ID: u32 = 7;
 /// `row_groups`, so the region's row groups follow the body's and not the
 /// batches'. `None` when there is none.
 fn build(docs: &[Option<String>], row_groups: &[usize], cap: usize) -> Option<Built> {
+    build_listing(docs, row_groups, cap, cap * LISTED_PER_TYPED)
+}
+
+/// [`build`], listing at most `listed` paths.
+fn build_listing(
+    docs: &[Option<String>],
+    row_groups: &[usize],
+    cap: usize,
+    listed: usize,
+) -> Option<Built> {
     let array = doc_array(docs);
     let schema = Arc::new(Schema::new(vec![Field::new("doc", DataType::Utf8, true)]));
     let batches: Vec<RecordBatch> = (0..array.len())
@@ -319,9 +363,8 @@ fn build(docs: &[Option<String>], row_groups: &[usize], cap: usize) -> Option<Bu
         })
         .collect();
     let columns = [JsonPathsColumn {
-        name: "doc".into(),
-        field_id: FIELD_ID,
-        cap,
+        listed,
+        ..JsonPathsColumn::new("doc".into(), FIELD_ID, cap)
     }];
     let scratch = tempfile::tempdir().expect("scratch");
     let mut region = build_region(
@@ -350,10 +393,74 @@ fn same_floats(a: &[Option<f64>], b: &[Option<f64>]) -> bool {
 }
 
 /// Check one entry against the functions. `whole` says whether the
-/// statistics of a path that is not typed must be exact too: they are,
-/// unless the walk could not read part of some row.
-fn check_entry(entry: &PathEntry, expected: &Expected, typed: &[ArrayRef], whole: bool) {
+/// statistics of a path that is neither typed nor overflowed must be exact
+/// too: they are, unless the walk could not read part of some row.
+fn check_entry(entry: &PathEntry, expected: &Expected, built: &Built, whole: bool) {
     let path = &entry.path;
+    let typed = &built.typed;
+    if let Some((kind, slice)) = &entry.overflow {
+        assert!(entry.typed.is_none(), "{path}: typed and overflowed");
+        let (rows, values) = built.overflow_slice(*kind, slice);
+        let want_rows: Vec<u32> = (0..expected.int.len() as u32)
+            .filter(|&row| match kind {
+                Kind::Int => expected.int[row as usize].is_some(),
+                Kind::Float => expected.float[row as usize].is_some(),
+                Kind::Bool => expected.bool[row as usize].is_some(),
+                Kind::Str => expected.str[row as usize].is_some(),
+            })
+            .collect();
+        assert_eq!(rows, want_rows, "{path}: overflow rows");
+        let at = |i: usize| want_rows[i] as usize;
+        match kind {
+            Kind::Int => assert_eq!(
+                values.as_primitive::<Int64Type>().values().to_vec(),
+                (0..rows.len())
+                    .map(|i| expected.int[at(i)].expect("held"))
+                    .collect::<Vec<_>>(),
+                "{path}: overflow ints"
+            ),
+            Kind::Float => assert!(
+                same_floats(
+                    &values
+                        .as_primitive::<Float64Type>()
+                        .iter()
+                        .collect::<Vec<_>>(),
+                    &(0..rows.len())
+                        .map(|i| expected.float[at(i)])
+                        .collect::<Vec<_>>()
+                ),
+                "{path}: overflow floats"
+            ),
+            Kind::Bool => assert_eq!(
+                values.as_boolean().iter().collect::<Vec<_>>(),
+                (0..rows.len())
+                    .map(|i| expected.bool[at(i)])
+                    .collect::<Vec<_>>(),
+                "{path}: overflow bools"
+            ),
+            Kind::Str => assert_eq!(
+                values
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|s| s.map(str::to_owned))
+                    .collect::<Vec<_>>(),
+                (0..rows.len())
+                    .map(|i| expected.str[at(i)].clone())
+                    .collect::<Vec<_>>(),
+                "{path}: overflow strings"
+            ),
+        }
+        let best = Kind::ALL
+            .into_iter()
+            .max_by(|a, b| {
+                expected
+                    .nonnull(*a)
+                    .cmp(&expected.nonnull(*b))
+                    .then(b.cmp(a))
+            })
+            .expect("four kinds");
+        assert_eq!(*kind, best, "{path}: overflow type");
+    }
     if let Some((kind, leaf)) = entry.typed {
         let column = &typed[leaf as usize];
         assert_eq!(column.data_type(), &kind.data_type(), "{path}: leaf type");
@@ -403,7 +510,24 @@ fn check_entry(entry: &PathEntry, expected: &Expected, typed: &[ArrayRef], whole
             .expect("four kinds");
         assert_eq!(kind, best, "{path}: type");
     }
-    if entry.typed.is_none() && !whole {
+    if entry.typed.is_none() && entry.overflow.is_none() && !whole {
+        return;
+    }
+    // A path whose statistics may miss rows answers every function by
+    // parsing and claims no value: never wrong, whatever the rows hold.
+    let parses_all = Kind::ALL
+        .into_iter()
+        .all(|kind| entry.answer(kind) == Answer::Parse && entry.nonnull(kind) == 0);
+    if entry.typed.is_none() && entry.overflow.is_none() && parses_all {
+        assert!(
+            Kind::ALL.into_iter().all(|kind| match kind {
+                Kind::Int => entry.int.bounds.is_none(),
+                Kind::Float => entry.float.bounds.is_none(),
+                Kind::Bool => entry.bool.bounds.is_none(),
+                Kind::Str => entry.str.bounds.is_none(),
+            }),
+            "{path}: bounds on a path that parses"
+        );
         return;
     }
     let int_as_float: Vec<Option<f64>> = expected.int.iter().map(|v| v.map(|v| v as f64)).collect();
@@ -411,9 +535,13 @@ fn check_entry(entry: &PathEntry, expected: &Expected, typed: &[ArrayRef], whole
         let nonnull = expected.nonnull(kind);
         assert_eq!(entry.nonnull(kind), nonnull, "{path}: {kind:?} nonnull");
         let cast = same_floats(&int_as_float, &expected.float);
-        let want = match entry.typed {
-            Some((t, _)) if t == kind => Answer::Column,
-            Some((Kind::Int, _)) if kind == Kind::Float && cast => Answer::Cast,
+        let stored = entry
+            .typed
+            .map(|(t, _)| t)
+            .or(entry.overflow.as_ref().map(|(t, _)| *t));
+        let want = match stored {
+            Some(t) if t == kind => Answer::Column,
+            Some(Kind::Int) if kind == Kind::Float && cast => Answer::Cast,
             _ if nonnull == 0 => Answer::Null,
             _ => Answer::Parse,
         };
@@ -503,17 +631,30 @@ fn check_built(built: &Built, docs: &[Option<String>], whole: bool) {
     let functions = functions();
     let array = doc_array(docs);
     let listed: BTreeSet<String> = built.entries.iter().map(|e| e.path.clone()).collect();
-    if whole {
+    let totals = built.directory.column(FIELD_ID).expect("column totals");
+    if totals.listing_partial {
+        assert!(listed.is_subset(&walked_paths(docs)), "listed paths");
+    } else if whole {
         assert_eq!(listed, walked_paths(docs), "listed paths");
     }
     assert!(built.entries.iter().all(|e| e.field_id == FIELD_ID));
-    let totals = built.directory.column(FIELD_ID).expect("column totals");
+    // The overflowed paths' slices tile the overflow column in key order.
+    let mut next = 0u64;
+    for (_, slice) in built.entries.iter().filter_map(|e| e.overflow.as_ref()) {
+        assert_eq!(slice.start, next, "overflow slices out of order");
+        next = slice.end;
+    }
+    let overflow_entries = built.overflow.first().map_or(0, |c| c.len() as u64);
+    assert_eq!(
+        next, overflow_entries,
+        "overflow entries outside every slice"
+    );
     assert_eq!(totals.rows, docs.len() as u64);
     assert_eq!(totals.paths, built.entries.len() as u64);
     let mut leaves = HashSet::new();
     for entry in &built.entries {
         let expected = Expected::of(&functions, &array, &entry.path);
-        check_entry(entry, &expected, &built.typed, whole);
+        check_entry(entry, &expected, built, whole);
         if let Some((_, leaf)) = entry.typed {
             assert!(leaves.insert(leaf), "{}: leaf shared", entry.path);
         }
@@ -675,11 +816,7 @@ fn a_damaged_directory_or_block_is_refused() {
         .collect();
     let schema = Arc::new(Schema::new(vec![Field::new("doc", DataType::Utf8, true)]));
     let batch = RecordBatch::try_new(schema, vec![doc_array(&docs)]).expect("batch");
-    let columns = [JsonPathsColumn {
-        name: "doc".into(),
-        field_id: FIELD_ID,
-        cap: 4,
-    }];
+    let columns = [JsonPathsColumn::new("doc".into(), FIELD_ID, 4)];
     let scratch = tempfile::tempdir().expect("scratch");
     let mut region = build_region(
         || Ok([Ok(batch.clone())]),
@@ -742,16 +879,14 @@ fn the_value_readers_are_the_functions() {
     }
 }
 
-/// A superfile built with typed paths carries the region, in the body's
-/// row groups, and reads its rows back as one built without it does.
-#[test]
-fn a_superfile_carries_the_region_beside_its_body() {
+/// A superfile of `docs` in a `doc` column, in row groups of 1,500 rows,
+/// typing at most `cap` of their paths when there is one; with the `doc`
+/// column's table id.
+fn superfile_of(docs: &[Option<String>], cap: Option<usize>) -> (u32, Bytes) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("_id", DataType::Decimal128(38, 0), false),
         Field::new("doc", DataType::LargeUtf8, true),
     ]));
-    let mut rng = StdRng::seed_from_u64(0x7375_7066);
-    let docs: Vec<Option<String>> = (0..5_000).map(|_| document(&mut rng, false)).collect();
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
@@ -766,24 +901,30 @@ fn a_superfile_carries_the_region_beside_its_body() {
         ],
     )
     .expect("batch");
-    let finish = |typed: bool| {
-        let mut opts = BuilderOptions::new(
-            Arc::clone(&schema),
-            "_id",
-            vec![FtsConfig::new("doc")],
-            vec![],
-        );
-        opts.row_group_size = 1_500;
-        if typed {
-            opts = opts.with_json_paths(vec![("doc".into(), 64)]);
-        }
-        let field_id = opts.field_id_of_column("doc").expect("field id").0;
-        let mut builder = SuperfileBuilder::new(opts).expect("builder");
-        builder.add_batch(&batch, &[]).expect("rows");
-        (field_id, Bytes::from(builder.finish().expect("finish")))
-    };
-    let (_, plain) = finish(false);
-    let (field_id, typed) = finish(true);
+    let mut opts = BuilderOptions::new(
+        Arc::clone(&schema),
+        "_id",
+        vec![FtsConfig::new("doc")],
+        vec![],
+    );
+    opts.row_group_size = 1_500;
+    if let Some(cap) = cap {
+        opts = opts.with_json_paths(vec![("doc".into(), cap)]);
+    }
+    let field_id = opts.field_id_of_column("doc").expect("field id").0;
+    let mut builder = SuperfileBuilder::new(opts).expect("builder");
+    builder.add_batch(&batch, &[]).expect("rows");
+    (field_id, Bytes::from(builder.finish().expect("finish")))
+}
+
+/// A superfile built with typed paths carries the region, in the body's
+/// row groups, and reads its rows back as one built without it does.
+#[test]
+fn a_superfile_carries_the_region_beside_its_body() {
+    let mut rng = StdRng::seed_from_u64(0x7375_7066);
+    let docs: Vec<Option<String>> = (0..5_000).map(|_| document(&mut rng, false)).collect();
+    let (_, plain) = superfile_of(&docs, None);
+    let (field_id, typed) = superfile_of(&docs, Some(64));
     let plain_kv = read_kv_metadata(&plain).expect("kv");
     assert!(kv::PATHS_KEYS.iter().all(|k| !plain_kv.contains_key(*k)));
     let kv_map = read_kv_metadata(&typed).expect("kv");
@@ -815,7 +956,7 @@ fn a_superfile_carries_the_region_beside_its_body() {
         check_entry(
             entry,
             &Expected::of(&functions, &array, &entry.path),
-            &built.typed,
+            &built,
             true,
         );
         *by_kind.entry(entry.typed.expect("typed").0).or_default() += 1;
@@ -888,6 +1029,35 @@ fn a_superfile_reports_its_field_words_or_why_it_has_none() {
 
     let (field_id, plain) = finish(false);
     assert_eq!(words(plain, field_id, ".a"), FieldWords::NoDictionary);
+}
+
+/// A superfile listing only its most present paths counts each listed
+/// one's words over every row, and says it does not count an unlisted one
+/// rather than count it as holding none.
+#[tokio::test]
+async fn a_partial_listing_says_it_does_not_count_an_unlisted_field() {
+    let docs: Vec<Option<String>> = (0..400)
+        .map(|i| Some(format!(r#"{{"id{i}":"rare word","note":"two words"}}"#)))
+        .collect();
+    let (field_id, bytes) = superfile_of(&docs, Some(1));
+    let reader = SuperfileReader::open(bytes).expect("open");
+    assert_eq!(
+        reader
+            .json_field_words(field_id, ".note")
+            .await
+            .expect("words"),
+        FieldWords::Counted(TextCounts {
+            rows: 400,
+            words: 800
+        })
+    );
+    assert_eq!(
+        reader
+            .json_field_words(field_id, ".id7")
+            .await
+            .expect("words"),
+        FieldWords::Unlisted
+    );
 }
 
 #[test]
@@ -980,4 +1150,321 @@ fn a_path_counts_its_rows_by_the_type_of_their_value() {
             arrays: 1,
         }
     );
+}
+
+/// A reader builds a typed file for the paths a superfile overflows, and a
+/// reader keeping only metadata leaves it behind: it holds rows' values.
+#[tokio::test]
+async fn a_reader_keeping_only_metadata_drops_the_typed_files_it_built() {
+    let docs: Vec<Option<String>> = (0..2_000)
+        .map(|i| Some(format!(r#"{{"a":{i},"b":{}}}"#, i * 2)))
+        .collect();
+    let (field_id, bytes) = superfile_of(&docs, Some(1));
+    let reader = SuperfileReader::open(bytes).expect("open");
+    assert_eq!(reader.query_data_bytes(), 0);
+    let built = reader
+        .overflow_typed_paths(&[(field_id, ".b".into())])
+        .await
+        .expect("the overflowed path is built");
+    assert!(built.typed.routes(field_id, ".b"));
+    assert!(reader.query_data_bytes() >= built.memory_size());
+    let stripped = reader.without_query_data();
+    assert_eq!(stripped.query_data_bytes(), 0);
+    // The next query builds the same file again.
+    let again = stripped
+        .overflow_typed_paths(&[(field_id, ".b".into())])
+        .await
+        .expect("built again");
+    assert_eq!(again.bytes, built.bytes);
+}
+
+#[tokio::test]
+async fn a_scan_footer_narrowed_to_some_paths_is_kept_and_counted() {
+    let docs: Vec<Option<String>> = (0..2_000)
+        .map(|i| Some(format!(r#"{{"a":{i},"b":{},"c":"x{i}"}}"#, i * 2)))
+        .collect();
+    let (field_id, bytes) = superfile_of(&docs, Some(1_024));
+    let reader = SuperfileReader::open(bytes).expect("open");
+    let body = reader
+        .parquet_metadata_with_page_index()
+        .await
+        .expect("footer");
+    // Loads the typed file, as a scan's open does.
+    assert!(reader.typed_path_stats(field_id, ".a", 0).await.is_some());
+    let typed_columns = |footer: &parquet::file::metadata::ParquetMetaData| {
+        footer.file_metadata().schema_descr().num_columns()
+            - body.file_metadata().schema_descr().num_columns()
+    };
+    let (held, query) = (reader.held_bytes(), reader.query_data_bytes());
+
+    // Narrowed straight from the scan footer, with no splice of every typed column made first.
+    let paths = [(field_id, ".b".to_string())];
+    let narrowed = reader
+        .with_typed_paths_only(&body, &paths)
+        .expect("narrowed");
+    assert_eq!(typed_columns(&narrowed), 1);
+    // Held, and counted both as the reader's memory and as query data.
+    assert!(reader.held_bytes() >= held + narrowed.memory_size());
+    assert!(reader.query_data_bytes() >= query + narrowed.memory_size());
+    // The same paths read the same footer again.
+    let again = reader
+        .with_typed_paths_only(&body, &paths)
+        .expect("narrowed again");
+    assert!(Arc::ptr_eq(&again, &narrowed));
+    // Another scan footer of the file is narrowed on its own, not served the first one's.
+    let other = Arc::new((*body).clone());
+    let from_other = reader
+        .with_typed_paths_only(&other, &paths)
+        .expect("narrowed from another footer");
+    assert!(!Arc::ptr_eq(&from_other, &narrowed));
+    assert_eq!(typed_columns(&from_other), 1);
+    // A scan whose paths are not known reads every typed column.
+    let every = reader.with_typed_paths(Arc::clone(&body));
+    assert_eq!(typed_columns(&every), 3);
+    // The typed file's page index, decoded for the one column picked, is the one decoded for
+    // every column: the same pages at the same places, and the same bounds.
+    let narrowed_name = narrowed
+        .file_metadata()
+        .schema_descr()
+        .column(body.file_metadata().schema_descr().num_columns())
+        .name()
+        .to_string();
+    let of_b = |footer: &parquet::file::metadata::ParquetMetaData| {
+        let leaves = footer.file_metadata().schema_descr();
+        let at = (0..leaves.num_columns())
+            .find(|&i| leaves.column(i).name() == narrowed_name)
+            .expect("the column of .b");
+        let index = footer.page_index().expect("a page index");
+        let groups = 0..footer.num_row_groups();
+        let offsets: Vec<_> = groups
+            .clone()
+            .map(|g| {
+                index
+                    .offset_index(g, at)
+                    .expect("an offset index")
+                    .page_locations()
+                    .to_vec()
+            })
+            .collect();
+        let bounds: Vec<_> = groups
+            .map(|g| format!("{:?}", index.column_index(g, at).expect("a column index")))
+            .collect();
+        (offsets, bounds)
+    };
+    let (offsets, bounds) = of_b(&narrowed);
+    assert!(offsets.iter().all(|pages| !pages.is_empty()));
+    assert_eq!((offsets, bounds), of_b(&every));
+    // A reader keeping only metadata lets them go.
+    assert_eq!(reader.without_query_data().query_data_bytes(), 0);
+}
+
+#[test]
+fn overflowed_paths_hold_the_functions_values() {
+    let mut rng = StdRng::seed_from_u64(0x6f76_6572);
+    let docs: Vec<Option<String>> = (0..5_000).map(|_| document(&mut rng, false)).collect();
+    let built = build_listing(&docs, &[1, 4_100, 899], 2, 10_000).expect("a region");
+    check_built(&built, &docs, true);
+    assert_eq!(built.typed.len(), 2);
+    let overflowed = built
+        .entries
+        .iter()
+        .filter(|e| e.overflow.is_some())
+        .count();
+    assert!(overflowed >= 3, "{overflowed} paths overflowed");
+    let totals = built.directory.column(FIELD_ID).expect("totals");
+    assert!(!totals.listing_partial);
+}
+
+#[test]
+fn overflowed_paths_stay_exact_on_rows_that_stop_parsing() {
+    let mut rng = StdRng::seed_from_u64(0x6f62_726b);
+    let docs: Vec<Option<String>> = (0..4_000).map(|_| document(&mut rng, true)).collect();
+    // `check` holds an overflowed path's slice and statistics to the
+    // functions' on every row, broken ones included.
+    let built = check(&docs, &[4_000], 1, false);
+    assert!(built.entries.iter().any(|e| e.overflow.is_some()));
+}
+
+/// Documents with a few keys on every row and a map keyed by one of
+/// `ids` ids.
+fn keyed_docs(rows: usize, ids: usize) -> Vec<Option<String>> {
+    (0..rows)
+        .map(|i| {
+            Some(format!(
+                r#"{{"n":{i},"tag":"t{}","by_id":{{"id{}":{}}}}}"#,
+                i % 3,
+                i % ids,
+                i % 7
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn a_listing_past_its_bound_keeps_the_most_present_paths_and_says_so() {
+    let docs = keyed_docs(3_000, 500);
+    let built = build_listing(&docs, &[3_000], 2, 6).expect("a region");
+    let totals = built.directory.column(FIELD_ID).expect("totals");
+    assert!(totals.listing_partial);
+    assert!(!totals.absence_is_exact());
+    assert_eq!(built.entries.len(), 6);
+    for path in [".n", ".tag", ".by_id"] {
+        built.entry(path);
+    }
+    check_built(&built, &docs, true);
+    // Under the bound, the same documents list every path.
+    let built = build_listing(&docs, &[3_000], 2, 1_000).expect("a region");
+    let totals = built.directory.column(FIELD_ID).expect("totals");
+    assert!(!totals.listing_partial);
+    assert!(totals.absence_is_exact());
+    assert_eq!(built.entries.len(), 503);
+    check_built(&built, &docs, true);
+}
+
+#[test]
+fn a_path_common_once_it_appears_is_typed_after_many_rare_keys() {
+    // The first rows each hold a key no other row holds, far more than the
+    // listing keeps; the common path only appears after them.
+    const RARE: usize = 2_000;
+    const COMMON: usize = 1_000;
+    let docs: Vec<Option<String>> = (0..RARE)
+        .map(|i| Some(format!(r#"{{"by_id":{{"id{i}":{i}}}}}"#)))
+        .chain((0..COMMON).map(|i| Some(format!(r#"{{"late":{i},"by_id":{{"id{i}":1}}}}"#))))
+        .collect();
+    let built = build_listing(&docs, &[RARE + COMMON], 2, 32).expect("a region");
+    let totals = built.directory.column(FIELD_ID).expect("totals");
+    assert!(totals.listing_partial);
+    let late = built.entry(".late");
+    assert_eq!(late.typed.map(|(kind, _)| kind), Some(Kind::Int));
+    // Counted again over every row, though pass 1 met it after letting
+    // paths go.
+    assert_eq!(late.rows_present, COMMON as u64);
+    assert_eq!(late.types.integers, COMMON as u64);
+    assert_eq!(
+        late.text,
+        TextCounts {
+            rows: COMMON as u64,
+            words: COMMON as u64
+        }
+    );
+    check_built(&built, &docs, true);
+}
+
+#[test]
+fn a_region_lists_no_more_than_its_bound_whatever_the_keys() {
+    let docs = keyed_docs(20_000, 20_000);
+    let built = build_listing(&docs, &[20_000], 4, 64).expect("a region");
+    assert_eq!(built.entries.len(), 64);
+    assert!(
+        built
+            .directory
+            .column(FIELD_ID)
+            .expect("totals")
+            .listing_partial
+    );
+    check_built(&built, &docs, true);
+}
+
+/// `bytes`, a region of this version with no overflow column and a
+/// directory of `directory_length` bytes, as version 2 wrote it, and the
+/// length of that directory.
+fn as_version_2(bytes: &[u8], directory_length: usize) -> (Vec<u8>, usize) {
+    let u32_at = |at: usize| u32_le_at(bytes, at).expect("in the header");
+    let u64_at = |at: usize| u64_le_at(bytes, at).expect("in the header");
+    assert_eq!(u64_at(56), 0, "an overflow column");
+    let n_columns = u32_at(16) as usize;
+    let n_blocks = u32_at(20) as usize;
+    let shrink =
+        (HEADER_BYTES - HEADER_BYTES_V1 + n_columns * (COLUMN_BYTES - COLUMN_BYTES_V1)) as u64;
+    let mut dir = Vec::new();
+    dir.extend_from_slice(&bytes[..8]);
+    dir.extend_from_slice(&VERSION_2.to_le_bytes());
+    dir.extend_from_slice(&bytes[12..24]);
+    let typed_offset = u64_at(24);
+    dir.extend_from_slice(&typed_offset.saturating_sub(shrink).to_le_bytes());
+    dir.extend_from_slice(&bytes[32..48]);
+    for c in 0..n_columns {
+        let at = HEADER_BYTES + c * COLUMN_BYTES;
+        dir.extend_from_slice(&bytes[at..at + COLUMN_BYTES_V1]);
+    }
+    let blocks_at = HEADER_BYTES + n_columns * COLUMN_BYTES;
+    for b in 0..n_blocks {
+        let at = blocks_at + b * BLOCK_BYTES;
+        dir.extend_from_slice(&(u64_at(at) - shrink).to_le_bytes());
+        dir.extend_from_slice(&bytes[at + 8..at + BLOCK_BYTES]);
+    }
+    dir.extend_from_slice(&bytes[blocks_at + n_blocks * BLOCK_BYTES..directory_length - CRC_BYTES]);
+    let crc = crc32c(&dir);
+    dir.extend_from_slice(&crc.to_le_bytes());
+    let length = dir.len();
+    dir.extend_from_slice(&bytes[directory_length..]);
+    (dir, length)
+}
+
+/// Version 1 entries end at the functions' statistics: they count neither
+/// a path's words nor its value types, and read with both empty.
+#[test]
+fn a_version_1_entry_reads_without_word_or_type_counts() {
+    let mut rng = StdRng::seed_from_u64(0x7631_0001);
+    let docs: Vec<Option<String>> = (0..500).map(|_| document(&mut rng, false)).collect();
+    let built = check(&docs, &[500], 1_024, true);
+    let mut block = Vec::new();
+    let mut previous = Vec::new();
+    for entry in &built.entries {
+        let mut bytes = Vec::new();
+        push_entry(&mut bytes, &previous, entry);
+        let mut counts = Vec::new();
+        for n in [
+            entry.text.rows,
+            entry.text.words,
+            entry.types.integers,
+            entry.types.floats,
+            entry.types.bools,
+            entry.types.strings,
+            entry.types.arrays,
+        ] {
+            push_u64_varint(&mut counts, n);
+        }
+        assert!(bytes.ends_with(&counts));
+        bytes.truncate(bytes.len() - counts.len());
+        block.extend_from_slice(&bytes);
+        previous = key(entry.field_id, &entry.path);
+    }
+    let old = decode_block(&block, built.entries.len() as u32, VERSION_1).expect("decodes");
+    let without_counts: Vec<PathEntry> = built
+        .entries
+        .iter()
+        .cloned()
+        .map(|entry| PathEntry {
+            text: TextCounts::default(),
+            types: ValueTypes::default(),
+            ..entry
+        })
+        .collect();
+    assert_eq!(old, without_counts);
+    assert!(built.entries.iter().any(|e| e.text.words > 0));
+    // A version-1 or version-2 entry never names an overflow slice.
+    let overflowed = PathEntry {
+        typed: None,
+        overflow: Some((Kind::Int, 0..1)),
+        ..built.entries[0].clone()
+    };
+    let mut bytes = Vec::new();
+    push_entry(&mut bytes, &[], &overflowed);
+    assert!(decode_block(&bytes, 1, VERSION_2).is_err());
+}
+
+#[test]
+fn a_version_2_region_reads_as_it_was_written() {
+    let mut rng = StdRng::seed_from_u64(0x7631_7631);
+    let docs: Vec<Option<String>> = (0..2_000).map(|_| document(&mut rng, false)).collect();
+    let built = check(&docs, &[700, 1_300], 1_024, true);
+    assert!(built.directory.overflow.is_none());
+    let (v2, v2_length) = as_version_2(&built.bytes, built.directory_length);
+    let old = Built::decode(&v2, v2_length);
+    assert_eq!(old.entries, built.entries);
+    assert_eq!(old.typed.len(), built.typed.len());
+    let totals = old.directory.column(FIELD_ID).expect("totals");
+    assert!(!totals.listing_partial);
+    check_built(&old, &docs, true);
 }

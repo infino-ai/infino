@@ -154,7 +154,8 @@ use crate::{
             word_pattern::WordPattern,
         },
         id_space::Admitted,
-        json_paths_scan::PathStats,
+        json_paths_overflow::{VIRTUAL_BASE, VirtualPaths},
+        json_paths_scan::{self, PathStats},
         range::KeyKind,
         reader::ScanShape,
     },
@@ -197,6 +198,7 @@ use crate::{
             },
             group_counts::GroupCounts,
             json_index::{json_prune_leaves, reads_path_value, spells_position},
+            json_paths_scan::ScanJsonCalls,
             nan_bounds::{float_columns, without_nan_blind_bounds},
             prune::{PruneLeaf, select_superfiles_with},
             range_counts::{RangeBucket, RangeCounts},
@@ -379,10 +381,13 @@ fn register_scan_file(
     scan_store.insert_source(prepared.path.clone(), prepared.reader.byte_source());
     scan_footers.insert(
         prepared.path.clone(),
-        Arc::new(ScanFooter::new(
-            Arc::clone(&prepared.footer),
-            Arc::clone(&prepared.shape.leaf_bytes),
-        )),
+        Arc::new(
+            ScanFooter::new(
+                Arc::clone(&prepared.footer),
+                Arc::clone(&prepared.shape.leaf_bytes),
+            )
+            .with_paths(&prepared.reader),
+        ),
     );
 }
 
@@ -520,8 +525,30 @@ fn scan_footer_of(
         )?
     };
     // The typed JSON paths' columns, which the scan reads in place of the
-    // JSON functions where the file answers them from one.
-    Ok(reader.with_typed_paths(footer))
+    // JSON functions where the file answers them from one, are spliced in by
+    // each file's reader in the scan, for the paths the scan calls functions
+    // on ([`scan_footer_for`]).
+    Ok(footer)
+}
+
+/// The footer a file's reader in a scan reads by: `body`, the file's scan
+/// footer, with the typed columns of the JSON paths the scan calls functions
+/// on spliced in where `reader` types paths
+/// ([`SuperfileReader::with_typed_paths_only`]), or with every typed column
+/// when the scan's paths are not known; `body` itself where `reader` types
+/// none.
+fn scan_footer_for(
+    body: Arc<ParquetMetaData>,
+    reader: Option<&SuperfileReader>,
+    calls: Option<&OverflowCalls>,
+) -> Arc<ParquetMetaData> {
+    match (reader, calls) {
+        (Some(reader), Some(calls)) => reader
+            .with_typed_paths_only(&body, &calls.paths)
+            .unwrap_or_else(|| reader.with_typed_paths(body)),
+        (Some(reader), None) => reader.with_typed_paths(body),
+        (None, _) => body,
+    }
 }
 
 /// The column statistics one scan's footer derives copy out of the groups they decode, for the
@@ -6507,11 +6534,25 @@ pub(crate) struct ScanFooter {
     /// Bytes per column before compression. Added up once per file and kept on
     /// its reader, so planning a query doesn't have to.
     leaf_bytes: Arc<[u64]>,
+    /// The file's reader, when the file carries a typed JSON paths region: a
+    /// scan reads the paths it overflows through it.
+    paths: Option<Arc<SuperfileReader>>,
 }
 
 impl ScanFooter {
     fn new(meta: Arc<ParquetMetaData>, leaf_bytes: Arc<[u64]>) -> Self {
-        Self { meta, leaf_bytes }
+        Self {
+            meta,
+            leaf_bytes,
+            paths: None,
+        }
+    }
+
+    /// This footer, reading overflowed paths through `reader` when its file
+    /// carries a typed JSON paths region.
+    fn with_paths(mut self, reader: &Arc<SuperfileReader>) -> Self {
+        self.paths = reader.has_typed_paths().then(|| Arc::clone(reader));
+        self
     }
 
     /// `(column name, bytes)` for each column in the file. A list or struct
@@ -7612,10 +7653,24 @@ impl TableProvider for SupertableProvider {
         // first file, so the provider's prepared files are never empty when some are deferred.
         let deferred =
             (!deferred_files.is_empty()).then(|| Arc::new(self.deferred_opens(deferred_files)));
+        // The JSON paths the scan calls functions on, once the plan is final:
+        // each file's reader reads those it overflows from its overflow
+        // column.
+        let table_schema = self.manifest.table_schema();
+        let json_calls = Arc::new(ScanJsonCalls::new(
+            table_schema
+                .json_paths_columns()
+                .into_iter()
+                .filter_map(|(column, _)| {
+                    let id = table_schema.field_named(&column)?.id.0;
+                    Some((column, id))
+                }),
+        ));
         source = source.with_parquet_file_reader_factory(Arc::new(ScanReaderFactory {
             read_ahead: Arc::clone(&read_ahead),
             footers: Arc::clone(&self.scan_footers),
             deferred,
+            json_calls: Some(Arc::clone(&json_calls)),
         }));
 
         // ManifestSnapshot-derived statistics for the scan node. Exact only
@@ -7741,7 +7796,8 @@ impl TableProvider for SupertableProvider {
             meter(scan)
                 .with_footers(Arc::clone(&self.scan_footers))
                 .with_read_ahead(read_ahead)
-                .with_typed_json(typed_json),
+                .with_typed_json(typed_json)
+                .with_json_calls(json_calls),
         );
 
         // With decoded columns kept across statements, the scan reads them
@@ -7910,6 +7966,9 @@ struct ScanReaderFactory {
     footers: Arc<ScanFooters>,
     /// The files this scan opens when it reaches them, if planning left it any.
     deferred: Option<Arc<DeferredOpens>>,
+    /// The JSON paths the scan calls functions on, for the files that
+    /// overflow them.
+    json_calls: Option<Arc<ScanJsonCalls>>,
 }
 
 impl fmt::Debug for ScanReaderFactory {
@@ -7931,21 +7990,40 @@ impl ParquetFileReaderFactory for ScanReaderFactory {
         _metrics: &ExecutionPlanMetricsSet,
     ) -> DfResult<Box<dyn AsyncFileReader + Send>> {
         let location = &partitioned_file.object_meta.location;
+        let calls = self.json_calls.as_ref().and_then(|calls| {
+            let paths = calls.paths();
+            (!paths.is_empty()).then(|| OverflowCalls {
+                calls: Arc::clone(calls),
+                paths,
+                file: location.to_string(),
+            })
+        });
         if let Some(deferred) = self.deferred.as_ref().filter(|d| d.knows(location)) {
             let open = Arc::clone(deferred).open(location.clone()).boxed();
             return Ok(Box::new(DeferredFileReader {
                 read_ahead: Arc::clone(&self.read_ahead),
                 pending: Some((partitioned_file, open)),
+                calls,
                 reader: None,
                 held: None,
             }));
         }
+        // Taken out of the map first: narrowing the footer may splice one,
+        // and that must not hold the map's shard.
         let footer = self
             .footers
             .get(location)
-            .map(|footer| Arc::clone(&footer.meta));
+            .map(|footer| (Arc::clone(&footer.meta), footer.paths.clone()));
+        let footer = footer.map(|(meta, paths)| {
+            let meta = scan_footer_for(meta, paths.as_deref(), calls.as_ref());
+            (meta, paths)
+        });
         Ok(match footer {
-            Some(meta) => Box::new(self.read_ahead.reader(partitioned_file, meta)),
+            Some((meta, paths)) => Box::new(OverflowPathsReader::new(
+                self.read_ahead.reader(partitioned_file, meta),
+                Arc::clone(self.read_ahead.store()),
+                paths.zip(calls),
+            )),
             // No footer from open: read it like DataFusion's own reader does.
             // Without it there's no plan, so no read-ahead.
             None => Box::new(
@@ -8057,20 +8135,36 @@ struct DeferredFile {
 struct DeferredFileReader {
     read_ahead: Arc<ScanReadAhead>,
     pending: Option<(PartitionedFile, BoxFuture<'static, DfResult<DeferredFile>>)>,
+    /// The JSON paths the scan calls functions on, if any.
+    calls: Option<OverflowCalls>,
     // Declared before `held`: read-ahead goes before the hold on the file it reads.
-    reader: Option<ReadAhead>,
+    reader: Option<OverflowPathsReader<ReadAhead>>,
     held: Option<DeferredFile>,
 }
 
 impl DeferredFileReader {
-    async fn ready(&mut self) -> ParquetResult<&mut ReadAhead> {
+    async fn ready(&mut self) -> ParquetResult<&mut OverflowPathsReader<ReadAhead>> {
         // The open stays pending until it resolves, so a caller that drops this future while it
         // waits finds the same open on its next call.
         if let Some((_, open)) = self.pending.as_mut() {
             let opened = open.await;
             if let Some((file, _)) = self.pending.take() {
                 let held = opened.map_err(|error| ParquetError::External(Box::new(error)))?;
-                self.reader = Some(self.read_ahead.reader(file, Arc::clone(&held.footer)));
+                let typed = held
+                    ._reader
+                    .has_typed_paths()
+                    .then(|| Arc::clone(&held._reader));
+                let footer = scan_footer_for(
+                    Arc::clone(&held.footer),
+                    typed.as_deref(),
+                    self.calls.as_ref(),
+                );
+                let paths = typed.zip(self.calls.take());
+                self.reader = Some(OverflowPathsReader::new(
+                    self.read_ahead.reader(file, footer),
+                    Arc::clone(self.read_ahead.store()),
+                    paths,
+                ));
                 self.held = Some(held);
             }
         }
@@ -8097,6 +8191,164 @@ impl AsyncFileReader for DeferredFileReader {
         options: Option<&'a ArrowReaderOptions>,
     ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
         async move { self.ready().await?.get_metadata(options).await }.boxed()
+    }
+}
+
+/// A file's reader in one scan partition that reads the JSON paths the scan
+/// calls functions on from the file's overflow column, where the file
+/// overflows them: its footer is the file's with the typed file built for
+/// those paths spliced in ([`SuperfileReader::overflow_typed_paths`]), and
+/// the built file's bytes, at [`VIRTUAL_BASE`] and past, are served from
+/// memory. Every other read goes to `inner`. Without paths, or for a file
+/// that overflows none of them, it is `inner`.
+///
+/// A reader can be asked for bytes without having been asked for the
+/// footer: DataFusion decodes through a fresh reader after reading bloom
+/// filters, with the footer the first one gave it. The built file is the
+/// superfile's for these paths, so either reader finds the same one.
+struct OverflowPathsReader<R> {
+    inner: R,
+    /// The scan's store, which counts the overflow column's reads as the
+    /// scan's page reads.
+    store: Arc<SuperfileObjectStore>,
+    /// The file's reader and the scan's calls.
+    paths: Option<(Arc<SuperfileReader>, OverflowCalls)>,
+    /// The built file, once looked up.
+    built: Option<Option<Arc<VirtualPaths>>>,
+    /// The footer handed out, once built.
+    footer: Option<Arc<ParquetMetaData>>,
+}
+
+impl<R> OverflowPathsReader<R> {
+    fn new(
+        inner: R,
+        store: Arc<SuperfileObjectStore>,
+        paths: Option<(Arc<SuperfileReader>, OverflowCalls)>,
+    ) -> Self {
+        Self {
+            inner,
+            store,
+            paths,
+            built: None,
+            footer: None,
+        }
+    }
+
+    /// The typed file built for the scan's paths, if the file overflows any:
+    /// the one an earlier reader of the file in this scan took, so every
+    /// reader serves the bytes the footer names.
+    async fn built(&mut self) -> Option<Arc<VirtualPaths>> {
+        if self.built.is_none() {
+            let built = match &self.paths {
+                Some((reader, calls)) => match calls.calls.built(&calls.file) {
+                    Some(built) => built,
+                    None => {
+                        let built = reader.overflow_typed_paths(&calls.paths).await;
+                        calls.calls.keep(&calls.file, built)
+                    }
+                },
+                None => None,
+            };
+            self.built = Some(built);
+        }
+        self.built.clone().flatten()
+    }
+}
+
+/// What a file's reader in a scan reads the overflowed JSON paths with.
+#[derive(Clone)]
+struct OverflowCalls {
+    /// The scan's recorded calls, which keep the typed file built for each
+    /// file.
+    calls: Arc<ScanJsonCalls>,
+    /// The paths the scan calls functions on.
+    paths: Arc<[(u32, String)]>,
+    /// The file's location in the scan.
+    file: String,
+}
+
+/// The error for a read at [`VIRTUAL_BASE`] or past that the built file does
+/// not hold.
+fn past_the_built_file() -> ParquetError {
+    ParquetError::General("typed paths: a read past the file".into())
+}
+
+impl<R: AsyncFileReader> AsyncFileReader for OverflowPathsReader<R> {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, ParquetResult<Bytes>> {
+        if range.start < VIRTUAL_BASE {
+            return self.inner.get_bytes(range);
+        }
+        async move {
+            self.built()
+                .await
+                .and_then(|built| built.range(&range))
+                .ok_or_else(past_the_built_file)
+        }
+        .boxed()
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, ParquetResult<Vec<Bytes>>> {
+        if ranges.iter().all(|r| r.start < VIRTUAL_BASE) {
+            return self.inner.get_byte_ranges(ranges);
+        }
+        let (real, at): (Vec<Range<u64>>, Vec<usize>) = ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.start < VIRTUAL_BASE)
+            .map(|(i, r)| (r.clone(), i))
+            .unzip();
+        async move {
+            let built = self.built().await;
+            let mut out: Vec<Option<Bytes>> = vec![None; ranges.len()];
+            if !real.is_empty() {
+                for (i, bytes) in at.into_iter().zip(self.inner.get_byte_ranges(real).await?) {
+                    out[i] = Some(bytes);
+                }
+            }
+            for (slot, range) in out.iter_mut().zip(&ranges) {
+                if slot.is_none() {
+                    *slot = built.as_ref().and_then(|built| built.range(range));
+                }
+            }
+            out.into_iter()
+                .map(|bytes| bytes.ok_or_else(past_the_built_file))
+                .collect()
+        }
+        .boxed()
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
+        async move {
+            if let Some(footer) = &self.footer {
+                return Ok(Arc::clone(footer));
+            }
+            let footer = self.inner.get_metadata(options).await?;
+            let spliced = match self.built().await {
+                None => footer,
+                Some(built) => match json_paths_scan::splice(&footer, &built.typed) {
+                    Ok(spliced) => {
+                        // Counted once a scan of the file, the footer's
+                        // reader, however warm the built file is.
+                        self.store.count_page_reads(&built.read);
+                        Arc::new(spliced)
+                    }
+                    Err(error) => {
+                        warn!(%error, "ignoring the overflowed JSON paths of a superfile");
+                        self.built = Some(None);
+                        footer
+                    }
+                },
+            };
+            self.footer = Some(Arc::clone(&spliced));
+            Ok(spliced)
+        }
+        .boxed()
     }
 }
 
@@ -11755,6 +12007,7 @@ pub(crate) mod tests {
             read_ahead: Arc::clone(&read_ahead_state),
             footers,
             deferred: None,
+            json_calls: None,
         };
         let mut parquet = ParquetSource::new(Arc::clone(&schema))
             .with_parquet_file_reader_factory(Arc::new(factory));
@@ -12413,6 +12666,7 @@ pub(crate) mod tests {
             )),
             footers: Arc::new(DashMap::new()),
             deferred: None,
+            json_calls: None,
         };
         let file = PartitionedFile::new("t/missing.parquet", FOOTERLESS_FILE_BYTES);
         assert!(
@@ -12435,6 +12689,7 @@ pub(crate) mod tests {
             )),
             footers: Arc::new(DashMap::new()),
             deferred: None,
+            json_calls: None,
         };
         let dbg = format!("{factory:?}");
         assert!(

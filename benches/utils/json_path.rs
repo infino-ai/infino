@@ -14,6 +14,9 @@
 //! - `standard_positions`, `json_path_positions`: the same two indexes with
 //!   positions kept, measured for write and size only; the difference in
 //!   their positions is what positions on the path terms cost.
+//! - `json_typed`, `json_path_typed`: the JSON column with typed paths
+//!   ([`JsonPaths`]: each superfile stores its rows' paths as typed columns
+//!   with per-path statistics), alone and beside a `json_path` index.
 //! - `promoted`, `promoted_text`: the JSON column under `standard`, and the
 //!   documents flattened by the engine's own mapper (`rows_to_batch`), each
 //!   path a column of the type its values take, the table's schema growing
@@ -53,10 +56,17 @@
 //! most documents and most paths are rare, with string, integer and boolean
 //! leaves and an array of objects.
 //!
+//! With `INFINO_BENCH_JSON_KEYED_IDS` set to a count, each document also
+//! holds a map keyed by one of that many ids (`"by_id":{"id7":3}`), so a
+//! superfile's paths grow with its rows.
+//!
 //! Invoked as `cargo bench -- json-path`. `INFINO_BENCH_JSON_DOCS` sets the
 //! document count, `INFINO_DIAG_QUERY_ITERS` the warm runs and
 //! `INFINO_DIAG_COLD_ITERS` the cold ones; `INFINO_BENCH_JSON_SIZE_ONLY=1`
 //! builds and measures the tables without timing the queries.
+//! `INFINO_BENCH_JSON_TARGET_MB` sets optimize's target superfile size in
+//! MiB (merging inputs up to twice that), so tables of different sizes can
+//! be compared at the same superfile count.
 
 use std::{
     collections::BTreeMap,
@@ -77,10 +87,14 @@ use arrow_array::{Array, Float64Array, Int64Array, LargeStringArray, RecordBatch
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use infino::{
-    Connection, FtsField, IndexSpec, OptimizeOptions, SchemaError, SchemaPatch, TableSchema,
-    connect, rows_to_batch,
+    CompactionSettings, Connection, FtsField, IndexSpec, JsonPaths, OptimizeOptions, SchemaError,
+    SchemaPatch, TableSchema, connect, rows_to_batch,
     runtime_metrics::op_stats::with_op_stats,
-    superfile::{fts::reader::TERM_KIND_LABELS, reader::SuperfileReader},
+    superfile::{
+        format::{footer::read_kv_metadata, kv},
+        fts::reader::TERM_KIND_LABELS,
+        reader::SuperfileReader,
+    },
     supertable::{
         schema::{INDEX_META_KEY, MAX_MAX_FIELDS},
         stats::process_rss_bytes,
@@ -98,6 +112,7 @@ use crate::{
 
 /// Documents indexed; override with `INFINO_BENCH_JSON_DOCS`.
 const DEFAULT_DOCS: usize = 1_000_000;
+
 /// Warm runs per query, after one untimed run; override with
 /// `INFINO_DIAG_QUERY_ITERS`.
 const DEFAULT_QUERY_ITERS: usize = 11;
@@ -171,7 +186,7 @@ struct Query {
 }
 
 /// The timed queries; `{t}` is the table.
-const QUERIES: [Query; 13] = [
+const QUERIES: [Query; 17] = [
     Query {
         label: "presence, common path",
         json: "SELECT count(*) FROM {t} WHERE json_contains({c}, 's0', 'f1')",
@@ -241,6 +256,28 @@ const QUERIES: [Query; 13] = [
         json: "SELECT avg(json_get_int({c}, 's150', 'f30')) FROM {t}",
         promoted: r#"SELECT avg("s150.f30") FROM {t}"#,
     },
+    Query {
+        label: "boolean =, common path",
+        json: "SELECT count(*) FROM {t} WHERE json_get_bool({c}, 's0', 'f4') = true",
+        promoted: r#"SELECT count(*) FROM {t} WHERE "s0.f4" = true"#,
+    },
+    Query {
+        label: "maximum, common path",
+        json: "SELECT max(json_get_int({c}, 's0', 'f0')) FROM {t}",
+        promoted: r#"SELECT max("s0.f0") FROM {t}"#,
+    },
+    Query {
+        label: "integer range filter, then sum",
+        json: "SELECT sum(json_get_int({c}, 's0', 'f0')) FROM {t} \
+               WHERE json_get_int({c}, 's1', 'f0') BETWEEN 100 AND 199",
+        promoted: r#"SELECT sum("s0.f0") FROM {t} WHERE "s1.f0" BETWEEN 100 AND 199"#,
+    },
+    Query {
+        label: "group-by a string path, average",
+        json: "SELECT count(*), sum(a) FROM (SELECT json_get_str({c}, 's0', 'f1') AS g, \
+               round(avg(json_get_int({c}, 's0', 'f0')), 6) AS a FROM {t} GROUP BY 1) AS q",
+        promoted: r#"SELECT count(*), sum(a) FROM (SELECT "s0.f1" AS g, round(avg("s0.f0"), 6) AS a FROM {t} GROUP BY 1) AS q"#,
+    },
 ];
 
 /// How one table holds the documents.
@@ -251,17 +288,21 @@ enum Arm {
     StandardPositions,
     JsonPath,
     JsonPathPositions,
+    JsonTyped,
+    JsonPathTyped,
     Promoted,
     PromotedText,
 }
 
 /// Every arm, in the order they are built and reported.
-const ARMS: [Arm; 7] = [
+const ARMS: [Arm; 9] = [
     Arm::None,
     Arm::Standard,
     Arm::StandardPositions,
     Arm::JsonPath,
     Arm::JsonPathPositions,
+    Arm::JsonTyped,
+    Arm::JsonPathTyped,
     Arm::Promoted,
     Arm::PromotedText,
 ];
@@ -274,6 +315,8 @@ impl Arm {
             Arm::StandardPositions => "standard_positions",
             Arm::JsonPath => "json_path",
             Arm::JsonPathPositions => "json_path_positions",
+            Arm::JsonTyped => "json_typed",
+            Arm::JsonPathTyped => "json_path_typed",
             Arm::Promoted => "promoted",
             Arm::PromotedText => "promoted_text",
         }
@@ -293,6 +336,10 @@ impl Arm {
             Arm::JsonPathPositions => {
                 IndexSpec::new().fts(FtsField::new(COLUMN).analyzer("json_path").positions(true))
             }
+            Arm::JsonTyped => IndexSpec::new().json_paths(JsonPaths::new(COLUMN)),
+            Arm::JsonPathTyped => IndexSpec::new()
+                .fts(FtsField::new(COLUMN).analyzer("json_path"))
+                .json_paths(JsonPaths::new(COLUMN)),
             Arm::StandardPositions => IndexSpec::new().fts(FtsField::new(COLUMN).positions(true)),
             Arm::Standard | Arm::Promoted | Arm::PromotedText => IndexSpec::new().fts(COLUMN),
         };
@@ -304,7 +351,7 @@ impl Arm {
     fn sql(self, query: &Query) -> Option<String> {
         let template = match self {
             Arm::Standard | Arm::StandardPositions | Arm::JsonPathPositions => return None,
-            Arm::None | Arm::JsonPath => query.json,
+            Arm::None | Arm::JsonPath | Arm::JsonTyped | Arm::JsonPathTyped => query.json,
             Arm::Promoted | Arm::PromotedText => query.promoted,
         };
         Some(template.replace("{t}", TABLE).replace("{c}", COLUMN))
@@ -322,15 +369,27 @@ fn selected_arms() -> Vec<Arm> {
         .collect()
 }
 
-/// A small xorshift generator: deterministic, no dependency.
-struct Docs(u64);
+/// A small xorshift generator: deterministic, no dependency. It writes the
+/// documents, each with a map keyed by one of `ids` ids when `ids` is not
+/// zero.
+struct Docs {
+    state: u64,
+    ids: u64,
+}
 
 impl Docs {
+    fn new() -> Self {
+        Self {
+            state: SEED,
+            ids: env_usize("INFINO_BENCH_JSON_KEYED_IDS", 0) as u64,
+        }
+    }
+
     fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
     }
 
     /// A number below `bound`.
@@ -418,6 +477,10 @@ impl Docs {
             }
             out.push(']');
         }
+        if self.ids > 0 {
+            let id = self.below(self.ids);
+            let _ = write!(out, ",\"by_id\":{{\"id{id}\":{}}}", self.below(INT_BOUND));
+        }
         out.push('}');
         out
     }
@@ -452,6 +515,8 @@ struct Sections {
     positions: u64,
     fts_other: u64,
     superfile_other: u64,
+    /// The typed JSON paths region ([`JsonPaths`]).
+    paths: u64,
     term_index: u64,
     other: u64,
     /// The full-text bytes by kind of term ([`TERM_KIND_LABELS`]).
@@ -477,6 +542,7 @@ impl Sections {
             + self.positions
             + self.fts_other
             + self.superfile_other
+            + self.paths
             + self.term_index
             + self.other
     }
@@ -497,6 +563,19 @@ fn files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Optimize's options: the defaults, or a compaction to the target size in
+/// `INFINO_BENCH_JSON_TARGET_MB`.
+fn optimize_options() -> OptimizeOptions {
+    match env_usize("INFINO_BENCH_JSON_TARGET_MB", 0) as u64 {
+        0 => OptimizeOptions::default(),
+        mb => OptimizeOptions::compact(CompactionSettings {
+            target_superfile_size_mb: mb,
+            max_merge_input_mb: 2 * mb,
+            ..CompactionSettings::default()
+        }),
+    }
+}
+
 /// `dir`'s bytes by section: each superfile through its size report, the
 /// term index by its directory, and the rest as other.
 fn sections(dir: &Path) -> Sections {
@@ -515,13 +594,19 @@ fn sections(dir: &Path) -> Sections {
         let name = path.to_string_lossy();
         if name.ends_with(SUPERFILE_SUFFIX) {
             let bytes = Bytes::from(fs::read(&path).expect("read superfile"));
+            let paths = read_kv_metadata(&bytes)
+                .expect("superfile metadata")
+                .get(kv::PATHS_LENGTH)
+                .map_or(0, |len| len.parse::<u64>().expect("a length"));
             let report = SuperfileReader::open(bytes)
                 .expect("open superfile")
                 .size_breakdown()
                 .expect("size report")
                 .expect("a resident superfile");
             out.data_pages += report.row_group_bytes;
-            out.superfile_other += report.total_bytes - report.row_group_bytes - report.fts_bytes;
+            out.paths += paths;
+            out.superfile_other +=
+                report.total_bytes - report.row_group_bytes - report.fts_bytes - paths;
             if let Some(fts) = &report.fts {
                 out.dictionary += fts.dict_bytes;
                 out.postings += fts.postings_region_bytes;
@@ -712,7 +797,7 @@ fn build(arm: Arm, n_docs: usize) -> Built {
     let table = conn
         .create_table(TABLE, Arc::clone(&schema), spec)
         .expect("create table");
-    let mut docs = Docs(SEED);
+    let mut docs = Docs::new();
     let mut append = Duration::ZERO;
     let mut flatten = Duration::ZERO;
     let mut cap_note = None;
@@ -738,9 +823,7 @@ fn build(arm: Arm, n_docs: usize) -> Built {
         append += appending.elapsed();
     }
     let optimizing = Instant::now();
-    table
-        .optimize(&OptimizeOptions::default())
-        .expect("optimize");
+    table.optimize(&optimize_options()).expect("optimize");
     let optimize = optimizing.elapsed();
     let peak_memory = sampler.stop();
     let added_memory = peak_memory.saturating_sub(base_memory);
@@ -835,7 +918,7 @@ pub fn run() {
     let warm_iters = env_usize("INFINO_DIAG_QUERY_ITERS", DEFAULT_QUERY_ITERS).max(1);
     let cold_iters = env_usize("INFINO_DIAG_COLD_ITERS", DEFAULT_COLD_ITERS).max(1);
     let arms = selected_arms();
-    let mut sample = Docs(SEED);
+    let mut sample = Docs::new();
     let sampled: Vec<String> = (0..APPEND_DOCS.min(n_docs)).map(|_| sample.doc()).collect();
     let avg_bytes = sampled.iter().map(String::len).sum::<usize>() / sampled.len();
     eprintln!(
@@ -856,8 +939,8 @@ pub fn run() {
             "[json-path] {}: {} columns, append {}, optimize {}, {docs_per_s:.0} docs/s, \
              mapping {}, peak write memory {:.0} MiB ({:.0} MiB above the start), \
              {:.1} MiB on disk, {:.1} MiB collected: \
-             data pages {:.1}, superfile metadata {:.1}, dictionary {:.1}, postings {:.1}, \
-             positions {:.1}, other full-text {:.1}, term index {:.1}, rest {:.1}",
+             data pages {:.1}, superfile metadata {:.1}, typed paths {:.1}, dictionary {:.1}, \
+             postings {:.1}, positions {:.1}, other full-text {:.1}, term index {:.1}, rest {:.1}",
             arm.label(),
             table.columns,
             fmt_time(table.append.as_secs_f64() * NS_PER_SEC),
@@ -869,6 +952,7 @@ pub fn run() {
             s.total() as f64 / BYTES_PER_MIB,
             s.data_pages as f64 / BYTES_PER_MIB,
             s.superfile_other as f64 / BYTES_PER_MIB,
+            s.paths as f64 / BYTES_PER_MIB,
             s.dictionary as f64 / BYTES_PER_MIB,
             s.postings as f64 / BYTES_PER_MIB,
             s.positions as f64 / BYTES_PER_MIB,
@@ -901,6 +985,7 @@ pub fn run() {
             mib_cell(s.total()),
             mib_cell(s.data_pages),
             mib_cell(s.superfile_other),
+            mib_cell(s.paths),
             mib_cell(s.dictionary),
             mib_cell(s.postings),
             mib_cell(s.positions),
@@ -1018,6 +1103,7 @@ pub fn run() {
                     "Collected".into(),
                     "Data pages".into(),
                     "Superfile metadata".into(),
+                    "Typed paths".into(),
                     "Dictionary".into(),
                     "Postings".into(),
                     "Positions".into(),

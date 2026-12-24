@@ -1018,6 +1018,12 @@ impl SupertableReader {
                     json_paths::VERSION,
                     entry.uri,
                 ))),
+                Some(FieldWords::Unlisted) => Err(QueryError::Unsupported(format!(
+                    "a search on the JSON field '{}{}' ranks by the words each superfile's \
+                     path dictionary counts, and superfile {:?} lists only the column's paths \
+                     held by the most rows, not this one",
+                    field.column, field.path, entry.uri,
+                ))),
                 None => Err(QueryError::Internal(format!(
                     "no path dictionary read for superfile {:?}",
                     entry.uri

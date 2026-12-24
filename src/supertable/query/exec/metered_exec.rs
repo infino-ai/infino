@@ -70,7 +70,8 @@ use crate::{
     memory::StatementMemory,
     runtime_metrics::op_stats::{OpStatsCollector, timed_poll},
     supertable::query::{
-        provider::ScanFooters, read_ahead::ScanReadAhead, scan_order::can_read_in_file_order,
+        json_paths_scan::ScanJsonCalls, provider::ScanFooters, read_ahead::ScanReadAhead,
+        scan_order::can_read_in_file_order,
     },
 };
 
@@ -109,6 +110,9 @@ pub(crate) struct MeteredExec {
     /// `JsonPathsIntoScan` moves a JSON function call on one of them into
     /// the scan, where each file reads it from its typed column.
     typed_json: Option<Arc<[String]>>,
+    /// The JSON paths the wrapped scan calls functions on, recorded by
+    /// `RecordJsonCalls` for the scan's file readers.
+    json_calls: Option<Arc<ScanJsonCalls>>,
 }
 
 impl MeteredExec {
@@ -128,6 +132,7 @@ impl MeteredExec {
             limits: Limits::Pass,
             note: None,
             typed_json: None,
+            json_calls: None,
         }
     }
 
@@ -155,6 +160,7 @@ impl MeteredExec {
             limits: Limits::Refuse,
             note: None,
             typed_json: None,
+            json_calls: None,
         }
     }
 
@@ -175,6 +181,19 @@ impl MeteredExec {
     pub(crate) fn with_typed_json(mut self, columns: Arc<[String]>) -> Self {
         self.typed_json = (!columns.is_empty()).then_some(columns);
         self
+    }
+
+    /// This meter, over a scan whose file readers read the JSON paths
+    /// `calls` records.
+    pub(crate) fn with_json_calls(mut self, calls: Arc<ScanJsonCalls>) -> Self {
+        self.json_calls = Some(calls);
+        self
+    }
+
+    /// Where the wrapped scan's JSON function calls are recorded, if its
+    /// table stores some column's paths typed.
+    pub(crate) fn json_calls(&self) -> Option<&Arc<ScanJsonCalls>> {
+        self.json_calls.as_ref()
     }
 
     /// The columns of the scanned table that store their JSON paths typed,
@@ -258,6 +277,7 @@ impl MeteredExec {
             limits: self.limits,
             note: self.note.clone(),
             typed_json: self.typed_json.clone(),
+            json_calls: self.json_calls.clone(),
         }
     }
 }

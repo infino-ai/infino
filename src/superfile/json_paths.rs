@@ -21,9 +21,26 @@
 //! function's value on every row, null included. So on that file the
 //! function *is* the column. At most `cap` paths of a column are typed,
 //! ranked by how many rows their type holds; the rest are **overflowed**:
-//! listed with their statistics, read by parsing. A string path whose
-//! values average more than [`TEXT_BYTES`] is text, not a value, and is not
-//! typed.
+//! listed with their statistics, and their values stored in the region's
+//! **overflow column**, one `(row, value)` entry per row on which the path's
+//! type returns a value, sorted by path and then row. Each overflowed
+//! path's entries are a slice of it whose place its dictionary entry
+//! gives, so reading one path reads that slice and not the documents. A
+//! string path whose values average more than [`TEXT_BYTES`] is text, not
+//! a value, and is neither typed nor overflowed: it is read by parsing.
+//!
+//! ## What is listed
+//!
+//! A column lists at most `listed` paths per superfile, the paths present
+//! in the most rows. Its statistics are kept for at most twice that many
+//! paths while the rows are read: a new path found with that many kept lets
+//! go of the half present in the fewest rows so far, so a path common
+//! anywhere in the file is kept whenever it first appears. A path kept
+//! after some path was let go may have been let go itself, so its
+//! statistics may miss rows: unless the file stores its values, its entry
+//! answers every function by parsing. A column that left a path out says
+//! its **listing is partial**, and then a path's absence from the
+//! dictionary is no proof that no row holds it.
 //!
 //! For every function on every path the dictionary says how the file
 //! answers it ([`Answer`]): from the column, from the column cast to
@@ -46,10 +63,14 @@
 //! by the same lookup the functions make ([`find`](crate::superfile::json_values::find)). For the
 //! typed paths this is done for every path the walk reported in the row, or
 //! for every typed path when the text broke, so a typed column and its
-//! statistics are exact on every row. A path the walk never reported in an
-//! irregular row may still hold a value there, so a reader may take a
-//! path's **absence** from the dictionary, and an overflowed path's
-//! statistics, as exact only when the column has no irregular rows.
+//! statistics are exact on every row. The overflowed paths are looked up
+//! for every path the walk reported, broken or not: the lookup reads the
+//! same bytes with the same parser, in order, so in a text that stops
+//! parsing it reaches no path the walk did not report before the break. A
+//! path the walk never reported in an irregular row may still hold a value
+//! there (a node past the depth bound), so a reader may take a path's
+//! **absence** from the dictionary as exact only when the column has no
+//! irregular rows and its listing is whole.
 //!
 //! ## The region
 //!
@@ -57,9 +78,11 @@
 //!   directory
 //!     header   8 B magic | u32 version | u32 revision | u32 n_columns |
 //!              u32 n_blocks | u64 typed_offset | u64 typed_length |
-//!              u32 keys_length | u32 reserved
-//!     column   n_columns × 32 B: u32 field_id | u32 n_typed | u64 n_paths |
-//!              u64 rows | u64 irregular_rows
+//!              u32 keys_length | u32 reserved | u64 overflow_offset |
+//!              u64 overflow_length
+//!     column   n_columns × 40 B: u32 field_id | u32 n_typed | u64 n_paths |
+//!              u64 rows | u64 irregular_rows | u32 flags (bit 0: the
+//!              listing is partial) | u32 reserved
 //!     block    n_blocks × 24 B: u64 offset (from the region's start) |
 //!              u32 length | u32 n_entries | u32 first_key_at | u32 crc32c
 //!     keys     each block's first key, laid end to end (keys_length bytes)
@@ -67,7 +90,15 @@
 //!   blocks     entries, sorted by key, front-coded within a block
 //!   typed      a Parquet file: the typed columns, `inf.p.<leaf>`, in row
 //!              groups of exactly the body's rows (typed_length 0: none)
+//!   overflow   a Parquet file of the overflowed paths' entries, sorted by
+//!              path and then row ([`OVERFLOW_ROW`], one value column per
+//!              type, the entry's type's alone not null; overflow_length
+//!              0: none)
 //! ```
+//!
+//! Version 1 had a 48-byte header ending at `reserved`, 32-byte columns
+//! ending at `irregular_rows`, no overflow column and no partial listings;
+//! it is read as such.
 //!
 //! A key is the column's field id (`u32`, big-endian, so keys sort by
 //! column) followed by the encoded path. A block's first key is in the
@@ -75,13 +106,16 @@
 //! decodes that block alone. Every fixed-width field is little-endian.
 //!
 //! An entry is: `varint shared | varint suffix_length | suffix |
-//! varint rows_present | u8 type (0: not typed, else a [`Kind`]) |
-//! [varint leaf] |` then the four functions' statistics, int, float, bool,
-//! str, each `u8 answer | varint nonnull |` and, when `nonnull > 0`, the
-//! bounds below; then `varint text_rows | varint text_words`, the path's
-//! words as a field ([`TextCounts`]); and last `varint integers | varint
-//! floats | varint bools | varint strings | varint arrays`, the rows holding
-//! the path by the type of their value there ([`ValueTypes`]):
+//! varint rows_present | u8 store |` then, by `store`: 0, the path is
+//! neither typed nor overflowed; a [`Kind`], it is typed, `varint leaf`;
+//! [`OVERFLOWED`] plus a [`Kind`], it is overflowed, `varint first |
+//! varint entries`, its slice of the overflow column. Then the four
+//! functions' statistics, int, float, bool, str, each `u8 answer | varint
+//! nonnull |` and, when `nonnull > 0`, the bounds below; then `varint
+//! text_rows | varint text_words`, the path's words as a field
+//! ([`TextCounts`]); and last `varint integers | varint floats | varint
+//! bools | varint strings | varint arrays`, the rows holding the path by
+//! the type of their value there ([`ValueTypes`]):
 //!
 //! | function | bounds |
 //! | --- | --- |
@@ -101,22 +135,26 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io::{self, Cursor, Read, Seek, SeekFrom},
+    fs::File,
+    io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     ops::Range,
     path::Path,
     sync::Arc,
 };
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
-    cast::AsArray, new_null_array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
+    builder::{BooleanBuilder, Float64Builder, Int64Builder, StringBuilder},
+    cast::AsArray,
+    new_null_array,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use parquet::{
     arrow::ArrowWriter,
-    basic::Compression,
+    basic::{Compression, Encoding},
     errors::ParquetError,
     file::{metadata::KeyValue, properties::WriterProperties},
+    schema::types::ColumnPath,
 };
 
 use crate::{
@@ -139,8 +177,17 @@ use crate::{
 /// is the `u32` after it.
 pub(crate) const MAGIC: &[u8; 8] = b"INFPTH01";
 
-/// The region version this engine writes and reads.
-pub(crate) const VERSION: u32 = 2;
+/// The region version this engine writes. It reads this one,
+/// [`VERSION_2`] and [`VERSION_1`].
+pub(crate) const VERSION: u32 = 3;
+
+/// The second region version: entries count a path's words and value
+/// types, with no overflow column and no partial listings.
+pub(crate) const VERSION_2: u32 = 2;
+
+/// The first region version: entries count neither a path's words nor its
+/// value types, with no overflow column and no partial listings.
+pub(crate) const VERSION_1: u32 = 1;
 
 /// The semantics of the stored values: what each function returns for each
 /// value ([`json_values`](crate::superfile::json_values)). Bumped whenever a function changes what it
@@ -149,6 +196,42 @@ pub(crate) const REVISION: u32 = 1;
 
 /// Typed paths per column per superfile, unless the table sets its own.
 pub(crate) const DEFAULT_CAP: usize = 1024;
+
+/// Paths listed per column per superfile, per path the column types: the
+/// listing is bounded by the cap, not by the keys the documents hold.
+pub(crate) const LISTED_PER_TYPED: usize = 16;
+
+/// The store tag of an overflowed path's entry, plus its [`Kind`].
+pub(crate) const OVERFLOWED: u8 = 0x10;
+
+/// A column flag: the column's listing left some path out.
+const LISTING_PARTIAL: u32 = 1;
+
+/// The overflow column's row column: the entry's row in the superfile.
+pub(crate) const OVERFLOW_ROW: &str = "row";
+
+/// The overflow column's value columns, one per [`Kind`], in
+/// [`Kind::ALL`]'s order.
+pub(crate) const OVERFLOW_VALUES: [&str; 4] = ["int", "float", "bool", "str"];
+
+/// Entries per row group of the overflow column.
+const OVERFLOW_GROUP_ROWS: usize = 1 << 20;
+
+/// Entries per data page of the overflow column: a path's slice reads the
+/// pages it falls in, so a rare path reads a page or two per column.
+const OVERFLOW_PAGE_ROWS: usize = 4096;
+
+/// Entries written to the overflow column at once.
+const OVERFLOW_BATCH: usize = 8192;
+
+/// Bytes of overflowed values held decoded at once while their entries are
+/// sorted by path: the values are spilled to buckets of whole paths, each
+/// about this size, and sorted a bucket at a time.
+const OVERFLOW_BUCKET_BYTES: u64 = 64 << 20;
+
+/// Most overflow buckets, each an open scratch file while the rows are
+/// read: past this, the buckets grow instead.
+const OVERFLOW_MAX_BUCKETS: u64 = 32;
 
 /// A string path whose values average more than this many bytes is text,
 /// which the full-text index serves, and is not typed.
@@ -168,8 +251,10 @@ const SLICE_ROWS: usize = 4096;
 /// Prefix of a typed column's name in the region's Parquet file.
 pub(crate) const LEAF_PREFIX: &str = "inf.p.";
 
-const HEADER_BYTES: usize = 48;
-const COLUMN_BYTES: usize = 32;
+const HEADER_BYTES: usize = 64;
+const HEADER_BYTES_V1: usize = 48;
+const COLUMN_BYTES: usize = 40;
+const COLUMN_BYTES_V1: usize = 32;
 const BLOCK_BYTES: usize = 24;
 const CRC_BYTES: usize = 4;
 
@@ -182,6 +267,22 @@ pub(crate) struct JsonPathsColumn {
     pub(crate) field_id: u32,
     /// At most this many of its paths are typed per superfile.
     pub(crate) cap: usize,
+    /// At most this many of its paths are listed per superfile; at least
+    /// `cap`.
+    pub(crate) listed: usize,
+}
+
+impl JsonPathsColumn {
+    /// The column `name` with table id `field_id`, typing at most `cap`
+    /// paths and listing [`LISTED_PER_TYPED`] times as many.
+    pub(crate) fn new(name: String, field_id: u32, cap: usize) -> Self {
+        Self {
+            name,
+            field_id,
+            cap,
+            listed: cap.saturating_mul(LISTED_PER_TYPED),
+        }
+    }
 }
 
 /// The type of a typed path: the function whose value its column holds.
@@ -197,7 +298,7 @@ impl Kind {
     /// In the order a tie between two functions is broken.
     pub(crate) const ALL: [Kind; 4] = [Kind::Int, Kind::Float, Kind::Bool, Kind::Str];
 
-    fn from_tag(tag: u8) -> Option<Self> {
+    pub(crate) fn from_tag(tag: u8) -> Option<Self> {
         Some(match tag {
             1 => Kind::Int,
             2 => Kind::Float,
@@ -205,6 +306,12 @@ impl Kind {
             4 => Kind::Str,
             _ => return None,
         })
+    }
+
+    /// Its place among the functions: in [`Kind::ALL`], a route's answers
+    /// and the overflow column's value columns.
+    pub(crate) fn index(self) -> usize {
+        self as usize - 1
     }
 
     /// The Arrow type of a column of this kind, the function's return type.
@@ -371,6 +478,9 @@ pub(crate) struct PathEntry {
     /// The path's type and its column's index in the typed Parquet file;
     /// `None` for a path that is not typed.
     pub(crate) typed: Option<(Kind, u32)>,
+    /// The path's type and its slice of the overflow column, as entries;
+    /// `None` for a path that is not overflowed.
+    pub(crate) overflow: Option<(Kind, Range<u64>)>,
     pub(crate) int: Stats<IntBounds>,
     pub(crate) float: Stats<FloatBounds>,
     pub(crate) bool: Stats<BoolBounds>,
@@ -413,6 +523,17 @@ pub(crate) struct ColumnTotals {
     /// Rows the walk reads differently from the functions (see the module
     /// docs).
     pub(crate) irregular_rows: u64,
+    /// Whether the listing left some path out (see the module docs).
+    pub(crate) listing_partial: bool,
+}
+
+impl ColumnTotals {
+    /// Whether a path missing from the column's listing is held by no row:
+    /// the listing is whole and the walk read every row as the functions
+    /// do.
+    pub(crate) fn absence_is_exact(&self) -> bool {
+        !self.listing_partial && self.irregular_rows == 0
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -608,12 +729,18 @@ impl PathStats {
         (kind != Kind::Str || self.str_bytes <= TEXT_BYTES * n).then_some(kind)
     }
 
-    /// The dictionary entry these statistics make, for a path typed as
-    /// `typed` or not typed.
-    fn entry(&self, field_id: u32, path: String, typed: Option<(Kind, u32)>) -> PathEntry {
-        let answer = |kind: Kind| match typed {
-            Some((t, _)) if t == kind => Answer::Column,
-            Some((Kind::Int, _)) if kind == Kind::Float && self.float_not_int == 0 => Answer::Cast,
+    /// The dictionary entry these statistics make, for a path stored as
+    /// `store`.
+    fn entry(&self, field_id: u32, path: String, store: Store) -> PathEntry {
+        let (typed, overflow) = match store {
+            Store::None => (None, None),
+            Store::Typed(kind, leaf) => (Some((kind, leaf)), None),
+            Store::Overflow(kind, slice) => (None, Some((kind, slice))),
+        };
+        let stored = typed.map(|(k, _)| k).or(overflow.as_ref().map(|(k, _)| *k));
+        let answer = |kind: Kind| match stored {
+            Some(t) if t == kind => Answer::Column,
+            Some(Kind::Int) if kind == Kind::Float && self.float_not_int == 0 => Answer::Cast,
             _ if self.nonnull(kind) == 0 => Answer::Null,
             _ => Answer::Parse,
         };
@@ -629,6 +756,7 @@ impl PathStats {
             text: self.text,
             types: self.types,
             typed,
+            overflow,
             int: Stats {
                 answer: int_answer,
                 nonnull: int_nonnull,
@@ -664,12 +792,22 @@ impl PathStats {
     }
 }
 
+/// Where a listed path's values are stored.
+enum Store {
+    /// Nowhere: the file parses the path.
+    None,
+    /// In the typed column of this leaf.
+    Typed(Kind, u32),
+    /// In this slice of the overflow column.
+    Overflow(Kind, Range<u64>),
+}
+
 // ---------------------------------------------------------------------------
 // One row's walk
 // ---------------------------------------------------------------------------
 
 /// Whether an encoded path steps through keys alone: no unescaped `[`.
-fn is_key_path(path: &str) -> bool {
+pub(crate) fn is_key_path(path: &str) -> bool {
     let mut bytes = path.bytes();
     while let Some(b) = bytes.next() {
         match b {
@@ -914,19 +1052,53 @@ impl PathsRegion {
     }
 }
 
-/// One column's pass-1 state: every key path's statistics.
-#[derive(Default)]
+/// One column's pass-1 state: the statistics of the key paths it keeps.
 struct ColumnPass {
     paths: HashMap<Box<str>, PathStats>,
     irregular_rows: u64,
+    /// Paths kept at most. A new path found with this many kept lets go of
+    /// the half present in the fewest rows so far, so the paths kept are
+    /// the most present whenever they first appear.
+    keep: usize,
+    /// Whether some path was let go.
+    dropped: bool,
 }
 
 impl ColumnPass {
+    fn new(column: &JsonPathsColumn) -> Self {
+        Self {
+            paths: HashMap::new(),
+            irregular_rows: 0,
+            keep: column.listed.max(column.cap).saturating_mul(2),
+            dropped: false,
+        }
+    }
+
+    /// The statistics of `path`, kept from now on if it is new.
     fn stats(&mut self, path: &str) -> &mut PathStats {
         if !self.paths.contains_key(path) {
+            if self.paths.len() >= self.keep.max(1) {
+                self.let_go();
+            }
             self.paths.insert(path.into(), PathStats::default());
         }
-        self.paths.get_mut(path).expect("inserted above")
+        self.paths.get_mut(path).expect("kept above")
+    }
+
+    /// Let go of the half of the kept paths present in the fewest rows
+    /// (ties by path). A path kept from then on may be one let go, so its
+    /// statistics may miss rows: they rank it, and pass 2 counts it again.
+    fn let_go(&mut self) {
+        let mut ranked: Vec<(u64, Box<str>)> = self
+            .paths
+            .iter()
+            .map(|(path, stats)| (stats.rows_present, path.clone()))
+            .collect();
+        ranked.sort_unstable();
+        for (_, path) in ranked.into_iter().take(self.paths.len().div_ceil(2)) {
+            self.paths.remove(&path);
+        }
+        self.dropped = true;
     }
 
     /// Add one row, its text `text` and its walk `row`.
@@ -937,7 +1109,6 @@ impl ColumnPass {
                 let stats = self.stats(row.path(node));
                 stats.rows_present += 1;
                 stats.add(&values);
-                stats.types.add(Some(node.value_type));
             }
         } else {
             self.irregular_rows += 1;
@@ -947,40 +1118,67 @@ impl ColumnPass {
                 let stats = self.stats(path);
                 stats.rows_present += 1;
                 stats.add(&values);
-                stats.types.add(find_type(text, path));
             }
         }
-        self.add_words(text, row);
     }
 
-    /// Count the words of each field of `text` ([`field_texts`]) at a path
-    /// the walk reported in `row`, so every path counted is one the
-    /// dictionary lists.
-    fn add_words(&mut self, text: Option<&str>, row: &Row) {
-        let Some(text) = text else {
-            return;
-        };
-        if row.nodes.is_empty() {
-            return;
+    /// The column's listing: at most `listed` of the kept paths, those
+    /// present in the most rows (ties by path).
+    fn listing(self, listed: usize) -> Listing {
+        let ColumnPass {
+            paths,
+            irregular_rows,
+            dropped,
+            ..
+        } = self;
+        let mut paths: Vec<(Box<str>, PathStats)> = paths.into_iter().collect();
+        let mut partial = dropped;
+        if paths.len() > listed {
+            paths.sort_by(|a, b| {
+                b.1.rows_present
+                    .cmp(&a.1.rows_present)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            paths.truncate(listed);
+            partial = true;
         }
-        let Some(fields) = field_texts(text) else {
-            return;
-        };
-        let reported: HashSet<&str> = row.distinct_paths().into_iter().collect();
-        for (keys, field) in fields {
-            let words = word_count(&field);
-            if words == 0 {
-                continue;
-            }
-            let path = key_path(keys.as_slice());
-            if !reported.contains(path.as_str()) {
-                continue;
-            }
-            let counts = &mut self.stats(&path).text;
-            counts.rows += 1;
-            counts.words += words;
+        Listing {
+            paths,
+            irregular_rows,
+            partial,
         }
     }
+}
+
+/// Call `count` with each field of `text` ([`field_texts`]) that has words,
+/// at a path the walk reported in `row`, and its words: so every path
+/// counted is one the dictionary can list.
+fn field_words(text: &str, row: &Row, mut count: impl FnMut(&str, u64)) {
+    if row.nodes.is_empty() {
+        return;
+    }
+    let Some(fields) = field_texts(text) else {
+        return;
+    };
+    let reported: HashSet<&str> = row.distinct_paths().into_iter().collect();
+    for (keys, field) in fields {
+        let words = word_count(&field);
+        if words == 0 {
+            continue;
+        }
+        let path = key_path(keys.as_slice());
+        if reported.contains(path.as_str()) {
+            count(&path, words);
+        }
+    }
+}
+
+/// One column's listed paths, with their pass-1 statistics.
+struct Listing {
+    paths: Vec<(Box<str>, PathStats)>,
+    irregular_rows: u64,
+    /// Whether some path the rows hold is not listed.
+    partial: bool,
 }
 
 /// A typed column's values in the current slice, by row within it.
@@ -1054,22 +1252,426 @@ impl Slice {
     }
 }
 
-/// One column's typed paths in pass 2.
-struct ColumnTyped {
-    /// The typed paths, by encoded path: the leaf each is stored at, its
-    /// type, and its statistics recomputed from the stored values.
-    leaves: HashMap<Box<str>, usize>,
+/// The typed Parquet file as pass 2 writes it: a slice of rows at a time,
+/// in the body's row groups.
+struct TypedWriter {
+    writer: ArrowWriter<File>,
+    schema: SchemaRef,
+    kinds: Vec<Kind>,
+    slices: Vec<Slice>,
+    /// The body's row groups not begun yet.
+    groups: std::vec::IntoIter<usize>,
+    /// Rows left in the current row group.
+    group_left: usize,
+    /// Rows in the current slice.
+    slice_rows: usize,
+}
+
+impl TypedWriter {
+    fn new(
+        kinds: Vec<Kind>,
+        row_groups: &[usize],
+        compression: Compression,
+        scratch: &Path,
+    ) -> Result<Self, RegionError> {
+        let schema: SchemaRef = Arc::new(Schema::new(
+            kinds
+                .iter()
+                .enumerate()
+                .map(|(leaf, kind)| {
+                    Field::new(format!("{LEAF_PREFIX}{leaf}"), kind.data_type(), true)
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let props = WriterProperties::builder()
+            .set_compression(compression)
+            .set_max_row_group_row_count(None)
+            .build();
+        let file = tempfile::tempfile_in(scratch)?;
+        let writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
+        let mut groups: std::vec::IntoIter<usize> = row_groups
+            .iter()
+            .copied()
+            .filter(|&n| n > 0)
+            .collect::<Vec<_>>()
+            .into_iter();
+        let group_left = groups.next().unwrap_or(0);
+        Ok(Self {
+            writer,
+            schema,
+            slices: kinds.iter().map(|kind| Slice::new(*kind)).collect(),
+            kinds,
+            groups,
+            group_left,
+            slice_rows: 0,
+        })
+    }
+
+    /// Put `values` in `leaf`'s column on the current row.
+    fn put(&mut self, leaf: usize, values: &Values<&str>) {
+        self.slices[leaf].push(self.slice_rows as u32, values);
+    }
+
+    /// End the current row: write the slice when it is full or ends the row
+    /// group, and end the row group when it is full.
+    fn row_done(&mut self) -> Result<(), RegionError> {
+        if self.group_left == 0 {
+            return Err(RegionError::Io(io::Error::other(
+                "typed paths: more rows than the body's row groups hold",
+            )));
+        }
+        self.slice_rows += 1;
+        self.group_left -= 1;
+        if self.slice_rows == SLICE_ROWS || self.group_left == 0 {
+            let rows = self.slice_rows;
+            let arrays: Vec<ArrayRef> = self
+                .slices
+                .iter_mut()
+                .zip(&self.kinds)
+                .map(|(slice, kind)| slice.take(*kind, rows))
+                .collect();
+            self.writer
+                .write(&RecordBatch::try_new(Arc::clone(&self.schema), arrays)?)?;
+            self.slice_rows = 0;
+        }
+        if self.group_left == 0 {
+            self.writer.flush()?;
+            self.group_left = self.groups.next().unwrap_or(0);
+        }
+        Ok(())
+    }
+
+    /// The file, with `routes` in its footer, and its length.
+    fn finish(mut self, routes: &[Route]) -> Result<(File, u64), RegionError> {
+        self.writer.append_key_value_metadata(KeyValue::new(
+            ROUTES_KEY.to_string(),
+            encode_routes(routes),
+        ));
+        let mut file = self.writer.into_inner()?;
+        let length = file.seek(SeekFrom::End(0))?;
+        file.seek(SeekFrom::Start(0))?;
+        Ok((file, length))
+    }
+}
+
+/// The overflow column's schema: [`OVERFLOW_ROW`], then one value column per
+/// [`Kind`].
+pub(crate) fn overflow_schema() -> SchemaRef {
+    let mut fields = vec![Field::new(OVERFLOW_ROW, DataType::UInt32, false)];
+    fields.extend(
+        Kind::ALL
+            .iter()
+            .zip(OVERFLOW_VALUES)
+            .map(|(kind, name)| Field::new(name, kind.data_type(), true)),
+    );
+    Arc::new(Schema::new(fields))
+}
+
+/// Overflow entries gathered for one write.
+#[derive(Default)]
+struct OverflowBatch {
+    rows: Vec<u32>,
+    int: Int64Builder,
+    float: Float64Builder,
+    bool: BooleanBuilder,
+    str: StringBuilder,
+}
+
+impl OverflowBatch {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Add an entry of `kind`: `row`, and the value a spill record holds at
+    /// `bytes[at..]`.
+    fn push(&mut self, kind: Kind, row: u32, bytes: &[u8], at: usize) -> Result<(), RegionError> {
+        let bad = || RegionError::Io(io::Error::other("typed paths: overflow spill cut short"));
+        let mut at = at;
+        self.rows.push(row);
+        match kind {
+            Kind::Int => self
+                .int
+                .append_value(unzigzag(read_u64_varint(bytes, &mut at).ok_or_else(bad)?)),
+            Kind::Float => {
+                let raw = bytes.get(at..at + 8).ok_or_else(bad)?;
+                self.float
+                    .append_value(f64::from_le_bytes(raw.try_into().expect("eight bytes")));
+            }
+            Kind::Bool => self.bool.append_value(*bytes.get(at).ok_or_else(bad)? != 0),
+            Kind::Str => {
+                let len = read_u64_varint(bytes, &mut at).ok_or_else(bad)? as usize;
+                let raw = at
+                    .checked_add(len)
+                    .and_then(|end| bytes.get(at..end))
+                    .ok_or_else(bad)?;
+                self.str
+                    .append_value(std::str::from_utf8(raw).map_err(|_| bad())?);
+            }
+        }
+        if kind != Kind::Int {
+            self.int.append_null();
+        }
+        if kind != Kind::Float {
+            self.float.append_null();
+        }
+        if kind != Kind::Bool {
+            self.bool.append_null();
+        }
+        if kind != Kind::Str {
+            self.str.append_null();
+        }
+        Ok(())
+    }
+
+    /// The entries gathered as a batch of `schema`, and the batch emptied.
+    fn take(&mut self, schema: &SchemaRef) -> Result<RecordBatch, ArrowError> {
+        let rows = UInt32Array::from(std::mem::take(&mut self.rows));
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(rows),
+                Arc::new(self.int.finish()),
+                Arc::new(self.float.finish()),
+                Arc::new(self.bool.finish()),
+                Arc::new(self.str.finish()),
+            ],
+        )
+    }
+}
+
+/// The overflowed paths' values as pass 2 reads them, in row order,
+/// spilled to buckets of whole paths, which are sorted by path one at a
+/// time when the column is written.
+///
+/// A spill record is `varint path | varint row |` and the value: a zigzag
+/// varint, 8 bytes of float, a byte of bool, or `varint length |` bytes.
+struct OverflowSpill {
+    /// Per overflowed path, in key order: its type and its bucket.
+    kinds: Vec<Kind>,
+    bucket_of: Vec<usize>,
+    /// Per overflowed path: the statistics of the values stored.
+    stats: Vec<PathStats>,
+    buckets: Vec<BufWriter<File>>,
+    record: Vec<u8>,
+}
+
+impl OverflowSpill {
+    /// Buckets for `paths`, in key order: each path's type and its pass-1
+    /// statistics, which say how many values it will hold.
+    fn new(paths: &[(Kind, &PathStats)], scratch: &Path) -> io::Result<Self> {
+        // A record's path, row and value, roughly.
+        let bytes = |kind: Kind, stats: &PathStats| {
+            let strings = if kind == Kind::Str {
+                stats.str_bytes
+            } else {
+                0
+            };
+            stats.nonnull(kind) * 12 + strings
+        };
+        let total: u64 = paths.iter().map(|(k, s)| bytes(*k, s)).sum();
+        let budget = OVERFLOW_BUCKET_BYTES.max(total.div_ceil(OVERFLOW_MAX_BUCKETS));
+        let mut bucket_of = Vec::with_capacity(paths.len());
+        let (mut bucket, mut filled) = (0usize, 0u64);
+        for (kind, stats) in paths {
+            let b = bytes(*kind, stats);
+            if filled > 0 && filled + b > budget {
+                bucket += 1;
+                filled = 0;
+            }
+            filled += b;
+            bucket_of.push(bucket);
+        }
+        let n_buckets = if paths.is_empty() { 0 } else { bucket + 1 };
+        let buckets = (0..n_buckets)
+            .map(|_| Ok(BufWriter::new(tempfile::tempfile_in(scratch)?)))
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            kinds: paths.iter().map(|(kind, _)| *kind).collect(),
+            bucket_of,
+            stats: vec![PathStats::default(); paths.len()],
+            buckets,
+            record: Vec::new(),
+        })
+    }
+
+    /// Add overflowed path `path`'s values on row `row`.
+    fn push(&mut self, path: usize, row: u32, values: &Values<&str>) -> io::Result<()> {
+        self.stats[path].add(values);
+        let record = &mut self.record;
+        record.clear();
+        push_u64_varint(record, path as u64);
+        push_u64_varint(record, u64::from(row));
+        match self.kinds[path] {
+            Kind::Int => match values.int {
+                Some(v) => push_u64_varint(record, zigzag(v)),
+                None => return Ok(()),
+            },
+            Kind::Float => match values.float {
+                Some(v) => record.extend_from_slice(&v.to_le_bytes()),
+                None => return Ok(()),
+            },
+            Kind::Bool => match values.bool {
+                Some(v) => record.push(u8::from(v)),
+                None => return Ok(()),
+            },
+            Kind::Str => match values.str {
+                Some(v) => {
+                    push_u64_varint(record, v.len() as u64);
+                    record.extend_from_slice(v.as_bytes());
+                }
+                None => return Ok(()),
+            },
+        }
+        self.buckets[self.bucket_of[path]].write_all(record)
+    }
+
+    /// The overflow column, in a scratch file, and its length; each path's
+    /// slice of it; and each path's statistics.
+    fn finish(self, compression: Compression, scratch: &Path) -> Result<Overflowed, RegionError> {
+        let bad = || RegionError::Io(io::Error::other("typed paths: overflow spill cut short"));
+        let OverflowSpill {
+            kinds,
+            bucket_of,
+            stats,
+            buckets,
+            ..
+        } = self;
+        let schema = overflow_schema();
+        // Each path's rows ascend, so the row column delta-encodes to a
+        // few bits an entry where a dictionary or plain u32s take four bytes.
+        let row = ColumnPath::from(OVERFLOW_ROW);
+        let props = WriterProperties::builder()
+            .set_compression(compression)
+            .set_max_row_group_row_count(Some(OVERFLOW_GROUP_ROWS))
+            .set_data_page_row_count_limit(OVERFLOW_PAGE_ROWS)
+            .set_write_batch_size(OVERFLOW_PAGE_ROWS)
+            .set_column_dictionary_enabled(row.clone(), false)
+            .set_column_encoding(row, Encoding::DELTA_BINARY_PACKED)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            tempfile::tempfile_in(scratch)?,
+            Arc::clone(&schema),
+            Some(props),
+        )?;
+        let mut batch = OverflowBatch::default();
+        let mut slices = vec![0..0; kinds.len()];
+        let mut written = 0u64;
+        let mut first = 0usize;
+        for (b, bucket) in buckets.into_iter().enumerate() {
+            let mut file = bucket.into_inner().map_err(|e| e.into_error())?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            drop(file);
+            // (path, row, where its value starts), in row order per path.
+            let mut records: Vec<(u32, u32, usize)> = Vec::new();
+            let mut at = 0usize;
+            while at < bytes.len() {
+                let path = read_u64_varint(&bytes, &mut at).ok_or_else(bad)?;
+                let row = read_u64_varint(&bytes, &mut at).ok_or_else(bad)?;
+                let path = u32::try_from(path).map_err(|_| bad())?;
+                let row = u32::try_from(row).map_err(|_| bad())?;
+                let value_at = at;
+                match kinds.get(path as usize).ok_or_else(bad)? {
+                    Kind::Int => {
+                        read_u64_varint(&bytes, &mut at).ok_or_else(bad)?;
+                    }
+                    Kind::Float => at += 8,
+                    Kind::Bool => at += 1,
+                    Kind::Str => {
+                        let len = read_u64_varint(&bytes, &mut at).ok_or_else(bad)?;
+                        at = at.checked_add(len as usize).ok_or_else(bad)?;
+                    }
+                }
+                records.push((path, row, value_at));
+            }
+            // Stable: each path's rows stay in row order.
+            records.sort_by_key(|r| r.0);
+            let end = first + bucket_of[first..].iter().take_while(|&&x| x == b).count();
+            let mut next = records.iter().peekable();
+            for path in first..end {
+                let start = written;
+                while let Some(&&(p, row, value_at)) = next.peek() {
+                    if p as usize != path {
+                        break;
+                    }
+                    next.next();
+                    batch.push(kinds[path], row, &bytes, value_at)?;
+                    written += 1;
+                    if batch.len() == OVERFLOW_BATCH {
+                        writer.write(&batch.take(&schema)?)?;
+                    }
+                }
+                slices[path] = start..written;
+            }
+            if next.peek().is_some() {
+                return Err(bad());
+            }
+            first = end;
+        }
+        if batch.len() > 0 {
+            writer.write(&batch.take(&schema)?)?;
+        }
+        let mut file = writer.into_inner()?;
+        let length = file.seek(SeekFrom::End(0))?;
+        file.seek(SeekFrom::Start(0))?;
+        Ok(Overflowed {
+            file,
+            length,
+            slices,
+            stats,
+        })
+    }
+}
+
+/// The overflow column as written: its file and length, and per overflowed
+/// path its slice and the statistics of its stored values.
+struct Overflowed {
+    file: File,
+    length: u64,
+    slices: Vec<Range<u64>>,
+    stats: Vec<PathStats>,
+}
+
+/// Where pass 2 puts a listed path's values.
+#[derive(Debug, Clone, Copy)]
+enum Target {
+    /// In this leaf's typed column.
+    Leaf(usize),
+    /// In the overflow column, as this overflowed path.
+    Overflow(usize),
+}
+
+/// One column's listed paths in pass 2.
+struct ColumnStored {
+    /// The typed and overflowed paths, by encoded path.
+    targets: HashMap<Box<str>, Target>,
     /// Indices of this column's leaves.
     own: Vec<usize>,
+    /// Each listed path's place in the column's listing.
+    listed: HashMap<Box<str>, usize>,
+    /// Each listed path's statistics over every row, in listing order.
+    counts: Vec<PathStats>,
+}
+
+/// `values` borrowed.
+fn borrowed(values: &Values<String>) -> Values<&str> {
+    Values {
+        int: values.int,
+        float: values.float,
+        bool: values.bool,
+        str: values.str.as_deref(),
+    }
 }
 
 /// The region over `columns` of the superfile's rows.
 ///
 /// `batches` gives the rows in file order, fresh on each call: the rows are
-/// read twice, once for every path's statistics and once for the typed
-/// paths' values. `row_groups` is the row count of each of the body's row
-/// groups, which the typed file's row groups repeat. The typed file is
-/// written to a temporary file under `scratch`.
+/// read twice, once for every path's statistics and once for the typed and
+/// overflowed paths' values. `row_groups` is the row count of each of the
+/// body's row groups, which the typed file's row groups repeat. The typed
+/// file, the overflow column and its spill are written to temporary files
+/// under `scratch`.
 pub(crate) fn build_region<F, I>(
     batches: F,
     row_groups: &[usize],
@@ -1086,8 +1688,8 @@ where
         return Ok(PathsRegion::none());
     }
 
-    // Pass 1: every key path's statistics, per column.
-    let mut passes: Vec<ColumnPass> = columns.iter().map(|_| ColumnPass::default()).collect();
+    // Pass 1: the kept key paths' statistics, per column.
+    let mut passes: Vec<ColumnPass> = columns.iter().map(ColumnPass::new).collect();
     let mut row = Row::default();
     for_each_row(batches()?, columns, |texts| {
         for (pass, text) in passes.iter_mut().zip(texts) {
@@ -1099,85 +1701,150 @@ where
     if passes.iter().all(|p| p.paths.is_empty()) {
         return Ok(PathsRegion::none());
     }
+    let listings: Vec<Listing> = passes
+        .into_iter()
+        .zip(columns)
+        .map(|(pass, column)| pass.listing(column.listed.max(column.cap)))
+        .collect();
 
-    // The typed paths: per column, the `cap` paths whose type holds the
-    // most rows, then numbered as leaves in (column, path) order.
+    // The typed paths: per column, the `cap` listed paths whose type holds
+    // the most rows, then numbered as leaves in (column, path) order. The
+    // other listed paths with a type are overflowed, numbered in key order.
+    // An overflow entry names its row as a `u32`.
+    let overflows = u32::try_from(total_rows).is_ok();
     let mut leaves: Vec<(usize, Box<str>, Kind)> = Vec::new();
-    for (c, (column, pass)) in columns.iter().zip(&passes).enumerate() {
-        let mut ranked: Vec<(&Box<str>, Kind, u64)> = pass
+    let mut overflowed: Vec<(usize, Box<str>, Kind, &PathStats)> = Vec::new();
+    for (c, (column, listing)) in columns.iter().zip(&listings).enumerate() {
+        let mut ranked: Vec<(&Box<str>, Kind, u64, &PathStats)> = listing
             .paths
             .iter()
             .filter_map(|(path, stats)| {
                 let kind = stats.kind()?;
-                Some((path, kind, stats.nonnull(kind)))
+                Some((path, kind, stats.nonnull(kind), stats))
             })
             .collect();
         ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
-        ranked.truncate(column.cap);
+        let rest = ranked.split_off(column.cap.min(ranked.len()));
         ranked.sort_by(|a, b| a.0.cmp(b.0));
         leaves.extend(
             ranked
                 .into_iter()
-                .map(|(path, kind, _)| (c, path.clone(), kind)),
+                .map(|(path, kind, ..)| (c, path.clone(), kind)),
         );
+        if overflows {
+            overflowed.extend(
+                rest.into_iter()
+                    .map(|(path, kind, _, stats)| (c, path.clone(), kind, stats)),
+            );
+        }
     }
+    overflowed.sort_by_cached_key(|(c, path, ..)| key(columns[*c].field_id, path));
 
-    let mut typed: Vec<ColumnTyped> = columns
+    let mut stored: Vec<ColumnStored> = listings
         .iter()
-        .map(|_| ColumnTyped {
-            leaves: HashMap::new(),
+        .map(|listing| ColumnStored {
+            targets: HashMap::new(),
             own: Vec::new(),
+            listed: listing
+                .paths
+                .iter()
+                .enumerate()
+                .map(|(at, (path, _))| (path.clone(), at))
+                .collect(),
+            counts: vec![PathStats::default(); listing.paths.len()],
         })
         .collect();
     for (leaf, (c, path, _)) in leaves.iter().enumerate() {
-        typed[*c].leaves.insert(path.clone(), leaf);
-        typed[*c].own.push(leaf);
+        stored[*c].targets.insert(path.clone(), Target::Leaf(leaf));
+        stored[*c].own.push(leaf);
+    }
+    for (o, (c, path, ..)) in overflowed.iter().enumerate() {
+        stored[*c].targets.insert(path.clone(), Target::Overflow(o));
     }
 
-    // Pass 2: the typed paths' values, written a slice at a time in the
-    // body's row groups, and their statistics recomputed from them.
+    // Pass 2: every listed path counted again over every row, since pass 1
+    // may have let it go for a while; the typed paths' values, written a
+    // slice at a time in the body's row groups, and the overflowed paths'
+    // values, spilled, with the statistics of both taken from the values
+    // stored.
     let mut leaf_stats: Vec<PathStats> = leaves.iter().map(|_| PathStats::default()).collect();
-    let mut row_of_column: Vec<Row> = columns.iter().map(|_| Row::default()).collect();
-    let typed_file = if leaves.is_empty() {
+    let mut typed_writer = if leaves.is_empty() {
         None
     } else {
-        let schema: SchemaRef = Arc::new(Schema::new(
-            leaves
-                .iter()
-                .enumerate()
-                .map(|(leaf, (_, _, kind))| {
-                    Field::new(format!("{LEAF_PREFIX}{leaf}"), kind.data_type(), true)
-                })
-                .collect::<Vec<_>>(),
-        ));
-        let props = WriterProperties::builder()
-            .set_compression(compression)
-            .set_max_row_group_row_count(None)
-            .build();
-        let file = tempfile::tempfile_in(scratch)?;
-        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
-        let mut slices: Vec<Slice> = leaves
+        Some(TypedWriter::new(
+            leaves.iter().map(|(.., kind)| *kind).collect(),
+            row_groups,
+            compression,
+            scratch,
+        )?)
+    };
+    let mut spill = if overflowed.is_empty() {
+        None
+    } else {
+        let paths: Vec<(Kind, &PathStats)> = overflowed
             .iter()
-            .map(|(_, _, kind)| Slice::new(*kind))
+            .map(|(_, _, kind, stats)| (*kind, *stats))
             .collect();
-        let mut groups = row_groups.iter().copied().filter(|&n| n > 0);
-        let mut group_left = groups.next().unwrap_or(0);
-        let mut slice_rows = 0usize;
-        let mut rows_written = 0usize;
+        Some(OverflowSpill::new(&paths, scratch)?)
+    };
+    {
+        let mut row_of_column: Vec<Row> = columns.iter().map(|_| Row::default()).collect();
+        let mut rows_read = 0usize;
         for_each_row(batches()?, columns, |texts| {
-            for ((column, text), row) in typed.iter().zip(texts).zip(&mut row_of_column) {
-                if column.own.is_empty() {
+            if rows_read == total_rows {
+                return Err(RegionError::Io(io::Error::other(
+                    "typed paths: more rows than the body's row groups hold",
+                )));
+            }
+            // Below `u32::MAX` wherever there is a spill.
+            let at = rows_read as u32;
+            for ((column, text), row) in stored.iter_mut().zip(texts).zip(&mut row_of_column) {
+                let ColumnStored {
+                    targets,
+                    own,
+                    listed,
+                    counts,
+                } = column;
+                if listed.is_empty() {
                     continue;
                 }
                 row.read(*text);
-                let mut put = |leaf: usize, values: &Values<&str>| {
-                    leaf_stats[leaf].add(values);
-                    slices[leaf].push(slice_rows as u32, values);
+                let mut put = |target: Target, values: &Values<&str>| -> io::Result<()> {
+                    match target {
+                        Target::Leaf(leaf) => {
+                            leaf_stats[leaf].add(values);
+                            if let Some(writer) = typed_writer.as_mut() {
+                                writer.put(leaf, values);
+                            }
+                            Ok(())
+                        }
+                        Target::Overflow(o) => match spill.as_mut() {
+                            Some(spill) => spill.push(o, at, values),
+                            None => Ok(()),
+                        },
+                    }
                 };
+                if let Some(text) = text {
+                    field_words(text, row, |path, words| {
+                        if let Some(&at) = listed.get(path) {
+                            counts[at].text.rows += 1;
+                            counts[at].text.words += words;
+                        }
+                    });
+                }
                 if !row.irregular {
                     for node in &row.nodes {
-                        if let Some(&leaf) = column.leaves.get(row.path(node)) {
-                            put(leaf, &row.values(node));
+                        let path = row.path(node);
+                        let Some(&at) = listed.get(path) else {
+                            continue;
+                        };
+                        let values = row.values(node);
+                        let count = &mut counts[at];
+                        count.rows_present += 1;
+                        count.add(&values);
+                        count.types.add(Some(node.value_type));
+                        if let Some(&target) = targets.get(path) {
+                            put(target, &values)?;
                         }
                     }
                     continue;
@@ -1189,131 +1856,137 @@ where
                 // the same, so a value it reads past the break is never
                 // missed: broken rows are rare, and this keeps the column
                 // the function's without relying on the two parses agreeing.
-                let paths: Vec<&str> = if row.broken {
-                    column.own.iter().map(|&leaf| &*leaves[leaf].1).collect()
-                } else {
-                    row.distinct_paths()
-                };
-                for path in paths {
-                    if let Some(&leaf) = column.leaves.get(path) {
-                        let found = find_values(text, path);
-                        put(
-                            leaf,
-                            &Values {
-                                int: found.int,
-                                float: found.float,
-                                bool: found.bool,
-                                str: found.str.as_deref(),
-                            },
-                        );
+                // The overflowed paths, which can be many, are looked up
+                // where the walk reported them (see the module docs).
+                if row.broken {
+                    for &leaf in own.iter() {
+                        let found = find_values(text, &leaves[leaf].1);
+                        put(Target::Leaf(leaf), &borrowed(&found))?;
+                    }
+                }
+                for path in row.distinct_paths() {
+                    let Some(&at) = listed.get(path) else {
+                        continue;
+                    };
+                    let found = find_values(text, path);
+                    let count = &mut counts[at];
+                    count.rows_present += 1;
+                    count.add(&found);
+                    count.types.add(find_type(text, path));
+                    match targets.get(path) {
+                        Some(Target::Leaf(_)) if row.broken => {}
+                        Some(&target) => put(target, &borrowed(&found))?,
+                        None => {}
                     }
                 }
             }
-            if group_left == 0 {
-                return Err(RegionError::Io(io::Error::other(
-                    "typed paths: more rows than the body's row groups hold",
-                )));
-            }
-            slice_rows += 1;
-            group_left -= 1;
-            rows_written += 1;
-            if slice_rows == SLICE_ROWS || group_left == 0 {
-                let arrays: Vec<ArrayRef> = slices
-                    .iter_mut()
-                    .zip(&leaves)
-                    .map(|(slice, (_, _, kind))| slice.take(*kind, slice_rows))
-                    .collect();
-                writer.write(&RecordBatch::try_new(Arc::clone(&schema), arrays)?)?;
-                slice_rows = 0;
-            }
-            if group_left == 0 {
-                writer.flush()?;
-                group_left = groups.next().unwrap_or(0);
+            rows_read += 1;
+            if let Some(writer) = typed_writer.as_mut() {
+                writer.row_done()?;
             }
             Ok(())
         })?;
-        if rows_written != total_rows {
+        if rows_read != total_rows {
             return Err(RegionError::Io(io::Error::other(format!(
-                "typed paths: {rows_written} rows read, the body's row groups hold {total_rows}"
+                "typed paths: {rows_read} rows read, the body's row groups hold {total_rows}"
             ))));
         }
-        let routes: Vec<Route> = leaves
-            .iter()
-            .enumerate()
-            .map(|(leaf, (c, path, kind))| {
-                let field_id = columns[*c].field_id;
-                let entry =
-                    leaf_stats[leaf].entry(field_id, path.to_string(), Some((*kind, leaf as u32)));
-                Route {
-                    field_id,
-                    path: path.to_string(),
-                    answers: [
-                        entry.int.answer,
-                        entry.float.answer,
-                        entry.bool.answer,
-                        entry.str.answer,
-                    ],
-                }
-            })
-            .collect();
-        writer.append_key_value_metadata(KeyValue::new(
-            ROUTES_KEY.to_string(),
-            encode_routes(&routes),
-        ));
-        let mut file = writer.into_inner()?;
-        let length = file.seek(SeekFrom::End(0))?;
-        file.seek(SeekFrom::Start(0))?;
-        Some((file, length))
+    }
+    let typed_file = match typed_writer {
+        None => None,
+        Some(writer) => {
+            let routes: Vec<Route> = leaves
+                .iter()
+                .enumerate()
+                .map(|(leaf, (c, path, kind))| {
+                    let field_id = columns[*c].field_id;
+                    let entry = leaf_stats[leaf].entry(
+                        field_id,
+                        path.to_string(),
+                        Store::Typed(*kind, leaf as u32),
+                    );
+                    Route {
+                        field_id,
+                        path: path.to_string(),
+                        answers: [
+                            entry.int.answer,
+                            entry.float.answer,
+                            entry.bool.answer,
+                            entry.str.answer,
+                        ],
+                    }
+                })
+                .collect();
+            Some(writer.finish(&routes)?)
+        }
     };
+    let overflow = spill
+        .map(|spill| spill.finish(compression, scratch))
+        .transpose()?;
 
-    // The dictionary: every path of every column, typed ones with the
-    // statistics of their stored values.
+    // The dictionary: every listed path of every column, the stored ones
+    // with the statistics of their stored values.
     let mut entries: Vec<PathEntry> = Vec::new();
     let mut totals: Vec<ColumnTotals> = Vec::new();
-    for (c, (column, pass)) in columns.iter().zip(passes).enumerate() {
-        let ColumnPass {
-            paths,
-            irregular_rows,
-        } = pass;
-        let column_typed = &typed[c];
+    for (c, (column, listing)) in columns.iter().zip(&listings).enumerate() {
+        let column_stored = &stored[c];
         let start = entries.len();
-        for (path, stats) in paths {
-            let entry = match column_typed.leaves.get(&path) {
-                Some(&leaf) => {
-                    let mut exact = leaf_stats[leaf].clone();
-                    exact.rows_present = stats.rows_present;
-                    exact.text = stats.text;
-                    exact.types = stats.types;
+        for ((path, _), count) in listing.paths.iter().zip(&column_stored.counts) {
+            // A stored path's function statistics are its stored values';
+            // the rest, every listed path's, are counted over every row.
+            let with_counts = |mut exact: PathStats| {
+                exact.rows_present = count.rows_present;
+                exact.text = count.text;
+                exact.types = count.types;
+                exact
+            };
+            let entry = match column_stored.targets.get(path) {
+                Some(&Target::Leaf(leaf)) => {
+                    let exact = with_counts(leaf_stats[leaf].clone());
                     exact.entry(
                         column.field_id,
-                        path.into(),
-                        Some((leaves[leaf].2, leaf as u32)),
+                        path.to_string(),
+                        Store::Typed(leaves[leaf].2, leaf as u32),
                     )
                 }
-                None => stats.entry(column.field_id, path.into(), None),
+                Some(&Target::Overflow(o)) => {
+                    let overflow = overflow.as_ref().expect("an overflowed path's column");
+                    let exact = with_counts(overflow.stats[o].clone());
+                    exact.entry(
+                        column.field_id,
+                        path.to_string(),
+                        Store::Overflow(overflowed[o].2, overflow.slices[o].clone()),
+                    )
+                }
+                None => count.entry(column.field_id, path.to_string(), Store::None),
             };
             entries.push(entry);
         }
         totals.push(ColumnTotals {
             field_id: column.field_id,
             paths: (entries.len() - start) as u64,
-            typed: column_typed.own.len() as u32,
+            typed: column_stored.own.len() as u32,
             rows: total_rows as u64,
-            irregular_rows,
+            irregular_rows: listing.irregular_rows,
+            listing_partial: listing.partial,
         });
     }
-    entries.sort_by_key(|a| key(a.field_id, &a.path));
+    entries.sort_by_cached_key(|a| key(a.field_id, &a.path));
     totals.sort_by_key(|t| t.field_id);
 
     let typed_length = typed_file.as_ref().map_or(0, |(_, length)| *length);
-    let (directory, blocks) = encode(&totals, &entries, typed_length);
+    let overflow_length = overflow.as_ref().map_or(0, |o| o.length);
+    let (directory, blocks) = encode(&totals, &entries, typed_length, overflow_length);
     let directory_length = directory.len() as u64;
     let head = Cursor::new([directory, blocks].concat());
-    let length = head.get_ref().len() as u64 + typed_length;
-    let region: Box<dyn Read + Send> = match typed_file {
-        Some((file, _)) => Box::new(head.chain(file)),
-        None => Box::new(head),
-    };
+    let length = head.get_ref().len() as u64 + typed_length + overflow_length;
+    let mut region: Box<dyn Read + Send> = Box::new(head);
+    if let Some((file, _)) = typed_file {
+        region = Box::new(region.chain(file));
+    }
+    if let Some(overflow) = overflow {
+        region = Box::new(region.chain(overflow.file));
+    }
     Ok(PathsRegion {
         region,
         length,
@@ -1352,12 +2025,17 @@ fn push_entry(out: &mut Vec<u8>, previous: &[u8], entry: &PathEntry) {
     push_u64_varint(out, (key.len() - shared) as u64);
     out.extend_from_slice(&key[shared..]);
     push_u64_varint(out, entry.rows_present);
-    match entry.typed {
-        Some((kind, leaf)) => {
-            out.push(kind as u8);
-            push_u64_varint(out, u64::from(leaf));
+    match (&entry.typed, &entry.overflow) {
+        (Some((kind, leaf)), _) => {
+            out.push(*kind as u8);
+            push_u64_varint(out, u64::from(*leaf));
         }
-        None => out.push(0),
+        (None, Some((kind, slice))) => {
+            out.push(OVERFLOWED | *kind as u8);
+            push_u64_varint(out, slice.start);
+            push_u64_varint(out, slice.end - slice.start);
+        }
+        (None, None) => out.push(0),
     }
     let head = |out: &mut Vec<u8>, answer: Answer, nonnull: u64| {
         out.push(answer as u8);
@@ -1404,8 +2082,14 @@ fn push_entry(out: &mut Vec<u8>, previous: &[u8], entry: &PathEntry) {
     }
 }
 
-/// The directory and the blocks for `entries`, sorted by key.
-fn encode(totals: &[ColumnTotals], entries: &[PathEntry], typed_length: u64) -> (Vec<u8>, Vec<u8>) {
+/// The directory and the blocks for `entries`, sorted by key, with the
+/// typed file and the overflow column of these lengths after the blocks.
+fn encode(
+    totals: &[ColumnTotals],
+    entries: &[PathEntry],
+    typed_length: u64,
+    overflow_length: u64,
+) -> (Vec<u8>, Vec<u8>) {
     let mut blocks = Vec::new();
     // (offset in `blocks`, length, entries, first key)
     let mut block_list: Vec<(u64, u32, u32, Vec<u8>)> = Vec::new();
@@ -1431,8 +2115,10 @@ fn encode(totals: &[ColumnTotals], entries: &[PathEntry], typed_length: u64) -> 
         + keys_length
         + CRC_BYTES;
     let blocks_at = directory_length as u64;
-    let typed_offset = if typed_length > 0 {
-        blocks_at + blocks.len() as u64
+    let blocks_end = blocks_at + blocks.len() as u64;
+    let typed_offset = if typed_length > 0 { blocks_end } else { 0 };
+    let overflow_offset = if overflow_length > 0 {
+        blocks_end + typed_length
     } else {
         0
     };
@@ -1447,12 +2133,21 @@ fn encode(totals: &[ColumnTotals], entries: &[PathEntry], typed_length: u64) -> 
     dir.extend_from_slice(&typed_length.to_le_bytes());
     dir.extend_from_slice(&(keys_length as u32).to_le_bytes());
     dir.extend_from_slice(&0u32.to_le_bytes());
+    dir.extend_from_slice(&overflow_offset.to_le_bytes());
+    dir.extend_from_slice(&overflow_length.to_le_bytes());
     for t in totals {
         dir.extend_from_slice(&t.field_id.to_le_bytes());
         dir.extend_from_slice(&t.typed.to_le_bytes());
         dir.extend_from_slice(&t.paths.to_le_bytes());
         dir.extend_from_slice(&t.rows.to_le_bytes());
         dir.extend_from_slice(&t.irregular_rows.to_le_bytes());
+        let flags = if t.listing_partial {
+            LISTING_PARTIAL
+        } else {
+            0
+        };
+        dir.extend_from_slice(&flags.to_le_bytes());
+        dir.extend_from_slice(&0u32.to_le_bytes());
     }
     let mut key_at = 0u32;
     for (offset, length, n, first) in &block_list {
@@ -1500,11 +2195,16 @@ struct BlockRef {
 /// A region's directory, decoded: enough to find any path's block.
 #[derive(Debug, Clone)]
 pub(crate) struct PathsDirectory {
+    /// The region version: what its column entries and path entries hold.
+    pub(crate) version: u32,
     pub(crate) revision: u32,
     pub(crate) columns: Vec<ColumnTotals>,
     /// The typed Parquet file's place in the region; `None` when no path is
     /// typed.
     pub(crate) typed: Option<Range<u64>>,
+    /// The overflow column's place in the region; `None` when no path is
+    /// overflowed.
+    pub(crate) overflow: Option<Range<u64>>,
     blocks: Vec<BlockRef>,
 }
 
@@ -1518,18 +2218,36 @@ impl PathsDirectory {
         u32_le_at(bytes, MAGIC.len())
     }
 
+    /// Heap bytes this directory holds.
+    pub(crate) fn memory_size(&self) -> usize {
+        size_of::<Self>()
+            + self.columns.capacity() * size_of::<ColumnTotals>()
+            + self.blocks.capacity() * size_of::<BlockRef>()
+            + self
+                .blocks
+                .iter()
+                .map(|b| b.first_key.capacity())
+                .sum::<usize>()
+    }
+
     /// Decode the directory at the head of a region.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, Malformed> {
         let short = Malformed("directory is cut short");
-        if bytes.len() < HEADER_BYTES + CRC_BYTES || &bytes[..8] != MAGIC {
+        if bytes.len() < HEADER_BYTES_V1 + CRC_BYTES || &bytes[..8] != MAGIC {
             return Err(Malformed::NO_MAGIC);
         }
         // Every read below is inside the length checked against `bytes`
         // before it is made.
         let u32_at = |at: usize| u32_le_at(bytes, at).expect("inside the checked length");
         let u64_at = |at: usize| u64_le_at(bytes, at).expect("inside the checked length");
-        if u32_at(8) != VERSION {
-            return Err(Malformed("unknown region version"));
+        let version = u32_at(8);
+        let (header_bytes, column_bytes) = match version {
+            VERSION => (HEADER_BYTES, COLUMN_BYTES),
+            VERSION_1 | VERSION_2 => (HEADER_BYTES_V1, COLUMN_BYTES_V1),
+            _ => return Err(Malformed("unknown region version")),
+        };
+        if bytes.len() < header_bytes + CRC_BYTES {
+            return Err(short);
         }
         let revision = u32_at(12);
         let n_columns = u32_at(16) as usize;
@@ -1537,8 +2255,13 @@ impl PathsDirectory {
         let typed_offset = u64_at(24);
         let typed_length = u64_at(32);
         let keys_length = u32_at(40) as usize;
-        let length = HEADER_BYTES
-            .checked_add(n_columns.checked_mul(COLUMN_BYTES).ok_or(short.clone())?)
+        let (overflow_offset, overflow_length) = if version == VERSION {
+            (u64_at(48), u64_at(56))
+        } else {
+            (0, 0)
+        };
+        let length = header_bytes
+            .checked_add(n_columns.checked_mul(column_bytes).ok_or(short.clone())?)
             .and_then(|n| n.checked_add(n_blocks.checked_mul(BLOCK_BYTES)?))
             .and_then(|n| n.checked_add(keys_length))
             .and_then(|n| n.checked_add(CRC_BYTES))
@@ -1551,17 +2274,23 @@ impl PathsDirectory {
         }
         let columns = (0..n_columns)
             .map(|i| {
-                let at = HEADER_BYTES + i * COLUMN_BYTES;
+                let at = header_bytes + i * column_bytes;
+                let flags = if version == VERSION {
+                    u32_at(at + 32)
+                } else {
+                    0
+                };
                 ColumnTotals {
                     field_id: u32_at(at),
                     typed: u32_at(at + 4),
                     paths: u64_at(at + 8),
                     rows: u64_at(at + 16),
                     irregular_rows: u64_at(at + 24),
+                    listing_partial: flags & LISTING_PARTIAL != 0,
                 }
             })
             .collect();
-        let blocks_at = HEADER_BYTES + n_columns * COLUMN_BYTES;
+        let blocks_at = header_bytes + n_columns * column_bytes;
         let keys_at = blocks_at + n_blocks * BLOCK_BYTES;
         let key_starts: Vec<usize> = (0..n_blocks)
             .map(|i| u32_at(blocks_at + i * BLOCK_BYTES + 16) as usize)
@@ -1583,10 +2312,22 @@ impl PathsDirectory {
                 })
             })
             .collect::<Result<_, _>>()?;
+        let range = |offset: u64, length: u64| {
+            (length > 0)
+                .then(|| {
+                    offset
+                        .checked_add(length)
+                        .map(|end| offset..end)
+                        .ok_or(Malformed("a file past the region"))
+                })
+                .transpose()
+        };
         Ok(Self {
+            version,
             revision,
             columns,
-            typed: (typed_length > 0).then(|| typed_offset..typed_offset + typed_length),
+            typed: range(typed_offset, typed_length)?,
+            overflow: range(overflow_offset, overflow_length)?,
             blocks,
         })
     }
@@ -1620,7 +2361,7 @@ impl PathsDirectory {
         let Some(b) = self.block_by_bytes(block, &key)? else {
             return Ok(None);
         };
-        Ok(decode_block(block, b.entries)?
+        Ok(decode_block(block, b.entries, self.version)?
             .into_iter()
             .find(|e| e.field_id == field_id && e.path == path))
     }
@@ -1654,14 +2395,14 @@ impl PathsDirectory {
             if crc32c(bytes) != b.crc {
                 return Err(Malformed("block checksum mismatch"));
             }
-            out.extend(decode_block(bytes, b.entries)?);
+            out.extend(decode_block(bytes, b.entries, self.version)?);
         }
         Ok(out)
     }
 }
 
 /// Decode the `n` entries of one block.
-fn decode_block(bytes: &[u8], n: u32) -> Result<Vec<PathEntry>, Malformed> {
+fn decode_block(bytes: &[u8], n: u32, version: u32) -> Result<Vec<PathEntry>, Malformed> {
     let bad = Malformed("block entry cut short");
     let mut at = 0usize;
     let varint = |at: &mut usize| read_u64_varint(bytes, at).ok_or(bad.clone());
@@ -1706,13 +2447,22 @@ fn decode_block(bytes: &[u8], n: u32) -> Result<Vec<PathEntry>, Malformed> {
         let path =
             String::from_utf8(key[4..].to_vec()).map_err(|_| Malformed("path is not UTF-8"))?;
         let rows_present = varint(&mut at)?;
-        let typed = match byte(&mut at)? {
-            0 => None,
+        let (typed, overflow) = match byte(&mut at)? {
+            0 => (None, None),
+            tag if tag & OVERFLOWED != 0 && version == VERSION => {
+                let kind = Kind::from_tag(tag & !OVERFLOWED).ok_or(Malformed("unknown type"))?;
+                let first = varint(&mut at)?;
+                let n = varint(&mut at)?;
+                let end = first
+                    .checked_add(n)
+                    .ok_or(Malformed("overflow slice past u64"))?;
+                (None, Some((kind, first..end)))
+            }
             tag => {
                 let kind = Kind::from_tag(tag).ok_or(Malformed("unknown type"))?;
                 let leaf =
                     u32::try_from(varint(&mut at)?).map_err(|_| Malformed("leaf past u32"))?;
-                Some((kind, leaf))
+                (Some((kind, leaf)), None)
             }
         };
         let int_answer = answer(&mut at)?;
@@ -1762,16 +2512,22 @@ fn decode_block(bytes: &[u8], n: u32) -> Result<Vec<PathEntry>, Malformed> {
         } else {
             None
         };
-        let text = TextCounts {
-            rows: varint(&mut at)?,
-            words: varint(&mut at)?,
-        };
-        let types = ValueTypes {
-            integers: varint(&mut at)?,
-            floats: varint(&mut at)?,
-            bools: varint(&mut at)?,
-            strings: varint(&mut at)?,
-            arrays: varint(&mut at)?,
+        // Version 1 counts neither a path's words nor its value types.
+        let (text, types) = if version == VERSION_1 {
+            (TextCounts::default(), ValueTypes::default())
+        } else {
+            let text = TextCounts {
+                rows: varint(&mut at)?,
+                words: varint(&mut at)?,
+            };
+            let types = ValueTypes {
+                integers: varint(&mut at)?,
+                floats: varint(&mut at)?,
+                bools: varint(&mut at)?,
+                strings: varint(&mut at)?,
+                arrays: varint(&mut at)?,
+            };
+            (text, types)
         };
         out.push(PathEntry {
             field_id,
@@ -1780,6 +2536,7 @@ fn decode_block(bytes: &[u8], n: u32) -> Result<Vec<PathEntry>, Malformed> {
             text,
             types,
             typed,
+            overflow,
             int: Stats {
                 answer: int_answer,
                 nonnull: int_nonnull,
