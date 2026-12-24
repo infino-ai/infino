@@ -222,7 +222,8 @@ pub struct ConnectionMemoryBudget {
     // look at the room left beside them (see [`Self::fits_share`] and [`Self::try_grow`]).
     charged: AtomicUsize,
     // Held across each change to a charge, which moves `used` and `charged` in two steps, and
-    // across [`Self::fits_beside_charges`]' reads, so they never see one half-done.
+    // across the reads that leave charges out ([`Self::fits_beside_charges`],
+    // [`Self::grow_beside_charges`]), so they never see one half-done.
     charge_change: Mutex<()>,
     // Sent on every release while a cold read is waiting, to all of them.
     released: Notify,
@@ -407,7 +408,7 @@ impl ConnectionMemoryBudget {
     }
 
     /// Run one change to what merges are charged, which moves `used` and `charged` in two steps,
-    /// under the lock [`Self::fits_beside_charges`] reads them under.
+    /// under the lock the reads that leave charges out take.
     fn change_charge(&self, change: impl FnOnce()) {
         let _changing = self
             .charge_change
@@ -416,11 +417,16 @@ impl ConnectionMemoryBudget {
         change();
     }
 
-    /// [`Self::grow_within_limit`] with what merges are charged left out.
+    /// [`Self::grow_within_limit`] less merge charges, read under the charge lock so a half-done
+    /// charge never inflates the foreground.
     fn grow_beside_charges(&self, n: usize) -> Result<(), OverBudget> {
         let Some(limit) = self.limit else {
             return self.grow_within_limit(n);
         };
+        let _settled = self
+            .charge_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 let next = used.checked_add(n)?;
@@ -1041,7 +1047,7 @@ impl Drop for ColdReadPermit {
 mod tests {
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::Arc,
+        sync::{Arc, Barrier},
         thread,
     };
 
@@ -1461,6 +1467,43 @@ mod tests {
         assert_eq!(holder.asked(), 1, "giving back made room, so it was asked");
     }
 
+    /// How long a read that doesn't wait is given to finish against a half-done charge.
+    const HALF_DONE_READ_POLLS: usize = 40;
+    const HALF_DONE_READ_POLL: Duration = Duration::from_millis(5);
+    /// What the half-done change adds to a merge's charge.
+    const HALF_DONE_GROWTH: usize = 50;
+
+    /// Run `read` on another thread while a merge's growth is stopped after `used` and
+    /// before `charged`, then finish the change and return what `read` saw.
+    fn read_during_a_half_done_charge(
+        budget: &Arc<ConnectionMemoryBudget>,
+        read: impl FnOnce(&Arc<ConnectionMemoryBudget>) -> bool + Send + 'static,
+    ) -> bool {
+        let changing = budget.charge_change.lock().expect("lock");
+        budget.used.fetch_add(HALF_DONE_GROWTH, Ordering::Relaxed);
+        let started = Arc::new(Barrier::new(2));
+        let reader = {
+            let (budget, started) = (Arc::clone(budget), Arc::clone(&started));
+            thread::spawn(move || {
+                started.wait();
+                read(&budget)
+            })
+        };
+        // The read has started before the change can finish.
+        started.wait();
+        for _ in 0..HALF_DONE_READ_POLLS {
+            if reader.is_finished() {
+                break;
+            }
+            thread::sleep(HALF_DONE_READ_POLL);
+        }
+        budget
+            .charged
+            .fetch_add(HALF_DONE_GROWTH, Ordering::Relaxed);
+        drop(changing);
+        reader.join().expect("reader")
+    }
+
     /// A charge caught between its two updates would make the foreground look bigger than it
     /// is: the read waits for the change to finish and stays exact.
     #[test]
@@ -1475,27 +1518,32 @@ mod tests {
             "one byte more does not fit"
         );
 
-        // A merge growing by 50, stopped after `used` and before `charged`.
-        let changing = budget.charge_change.lock().expect("lock");
-        budget.used.fetch_add(50, Ordering::Relaxed);
-        let reader = {
-            let budget = Arc::clone(&budget);
-            thread::spawn(move || budget.fits_beside_charges(100))
-        };
-        // Give a read that doesn't wait time to finish against the half-done change.
-        for _ in 0..40 {
-            if reader.is_finished() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        budget.charged.fetch_add(50, Ordering::Relaxed);
-        drop(changing);
         assert!(
-            reader.join().expect("reader"),
+            read_during_a_half_done_charge(&budget, |budget| budget.fits_beside_charges(100)),
             "read after the change: exact, a fit"
         );
         assert!(!budget.fits_beside_charges(101));
+        drop(merge);
+    }
+
+    /// A reservation that leaves charges out, made while a charge is between its two updates,
+    /// waits for the change to finish: it is granted, and nobody is asked to give memory back.
+    #[test]
+    fn a_reservation_beside_charges_waits_out_a_half_done_charge() {
+        let budget = ConnectionMemoryBudget::with_limit(RECLAIM_BUDGET);
+        let limit = budget.limit.expect("bounded");
+        let holder = Holder::holding(&budget, HELD);
+        let _foreground = budget.try_reserve(limit - HELD - 100).expect("fits");
+        let merge = budget.charge(1000);
+
+        assert!(
+            read_during_a_half_done_charge(&budget, |budget| {
+                budget.try_reserve_beside_charges(100).is_ok()
+            }),
+            "granted once the change is done"
+        );
+        assert_eq!(holder.asked(), 0, "nobody was asked to give memory back");
+        assert_eq!(budget.denials(), 0, "and no denial was counted");
         drop(merge);
     }
 
