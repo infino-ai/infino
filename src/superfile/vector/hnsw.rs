@@ -37,16 +37,17 @@
 //! so the module allows dead code rather than sprinkling per-item guards.
 #![allow(dead_code)]
 
+use std::{
+    array::from_fn,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet},
+    sync::{Mutex, RwLock},
+};
 #[cfg(feature = "graph-index")]
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
     mem::swap,
-};
-use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashSet},
-    sync::{Mutex, RwLock},
 };
 
 use bytes::Bytes;
@@ -507,6 +508,244 @@ impl NodeScorer for Fp32Scorer {
     fn score(&self, q: &Box<[f32]>, node: u32) -> f32 {
         distance(self.metric, q, self.row(node))
     }
+}
+
+/// Fixed rotation seed for the 1-bit centroid graph. Build-side and
+/// query-side encoding share it so sign codes land in the same rotated
+/// space; a constant (not the per-table admit seed) keeps a rebuilt
+/// router over the same centroids byte-identical.
+const CENTROID_BIT_ROT_SEED: u64 = 0x_1B17_CE27_0A9D_51CE;
+
+/// Bit planes a query is quantized to when scored against 1-bit centroid
+/// codes: the query keeps 4 bits per coordinate, the centroid 1.
+const BIT_QUERY_PLANES: usize = 4;
+
+/// Largest quantized query coordinate, `2^BIT_QUERY_PLANES - 1`.
+const BIT_QUERY_LEVELS: f32 = ((1 << BIT_QUERY_PLANES) - 1) as f32;
+
+/// 1-bit centroid node scorer: each centroid is rotated then sign-packed
+/// to one bit per dimension, and node distance is estimated from the
+/// Hamming distance between sign codes via a `cos(π·h/dim)` LUT scaled by
+/// the stored norms — the same RaBitQ estimator the flat admit scan uses
+/// ([`estimate_admit_scores_into`]), here driving the centroid-graph walk
+/// so the resident centroid set shrinks ~32x versus fp32 (the 1T lever).
+///
+/// [`estimate_admit_scores_into`]: crate::supertable::manifest
+pub(crate) struct BitScorer {
+    rotation: std::sync::Arc<crate::superfile::vector::rotation::RandomRotation>,
+    quant: crate::superfile::vector::quant::BitQuantizer,
+    /// `cos(π·h/dim)` for h in `0..=dim`.
+    cos_table: Vec<f32>,
+    /// `len × words_per_code` packed sign words, node-major.
+    codes: Vec<u64>,
+    /// Per-node `‖centroid‖` (post metric-prep), for the estimator's norm
+    /// scaling. Cosine centroids are unit-normalized upstream, so ~1.
+    norms: Vec<f32>,
+    /// Per-node factor turning a query's dot with the node's sign code into
+    /// an estimate of its dot with the node: `‖c'‖² / Σ|c'ᵢ|` over the rotated
+    /// centroid `c'`, scaled by `padded_dim / dim` because the rotation keeps
+    /// `dim` of its `padded_dim` coordinates.
+    code_scale: Vec<f32>,
+    words_per_code: usize,
+    dim: usize,
+    len: usize,
+    metric: Metric,
+}
+
+/// A query folded for [`BitScorer`]: its own packed sign code plus norms,
+/// and, for a real query, its rotated coordinates quantized to
+/// [`BIT_QUERY_PLANES`] bit planes.
+pub(crate) struct BitQuery {
+    words: Vec<u64>,
+    norm: f32,
+    l2sq: f32,
+    planes: Option<QueryPlanes>,
+}
+
+/// A rotated query quantized as `lo + step · u` with `u` in
+/// `0..=BIT_QUERY_LEVELS`, stored as bit planes of `u` (plane `j` holds bit
+/// `j` of every coordinate), so its dot with a 0/1 sign code is a few
+/// AND + popcounts per word.
+struct QueryPlanes {
+    planes: [Vec<u64>; BIT_QUERY_PLANES],
+    lo: f32,
+    step: f32,
+    /// Sum of the rotated query's coordinates.
+    sum: f32,
+}
+
+impl QueryPlanes {
+    fn new(rotated: &[f32], words_per_code: usize) -> Self {
+        let lo = rotated.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = rotated.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let step = match hi > lo {
+            true => (hi - lo) / BIT_QUERY_LEVELS,
+            false => 1.0,
+        };
+        let mut planes: [Vec<u64>; BIT_QUERY_PLANES] = from_fn(|_| vec![0u64; words_per_code]);
+        for (i, &x) in rotated.iter().enumerate() {
+            let u = ((x - lo) / step).round().clamp(0.0, BIT_QUERY_LEVELS) as u32;
+            for (j, plane) in planes.iter_mut().enumerate() {
+                if (u >> j) & 1 == 1 {
+                    plane[i / 64] |= 1 << (i % 64);
+                }
+            }
+        }
+        Self {
+            planes,
+            lo,
+            step,
+            sum: rotated.iter().sum(),
+        }
+    }
+
+    /// Estimated dot of the query with the centroid whose sign code is
+    /// `code`, before the node's [`BitScorer::code_scale`]: `2·⟨q', b⟩ − Σq'`,
+    /// i.e. the query's dot with the code read as `±1`.
+    #[inline]
+    fn signed_dot(&self, code: &[u64]) -> f32 {
+        let mut weighted = 0u32;
+        let mut ones = 0u32;
+        for (w, &c) in code.iter().enumerate() {
+            ones += c.count_ones();
+            for (j, plane) in self.planes.iter().enumerate() {
+                weighted += (plane[w] & c).count_ones() << j;
+            }
+        }
+        let dot_bits = self.lo * ones as f32 + self.step * weighted as f32;
+        2.0 * dot_bits - self.sum
+    }
+}
+
+impl BitScorer {
+    pub(crate) fn from_vectors(vectors: &[Vec<f32>], dim: usize, metric: Metric) -> Self {
+        use crate::superfile::vector::quant::BitQuantizer;
+        let rotation = std::sync::Arc::new(RandomRotation::new(dim, CENTROID_BIT_ROT_SEED));
+        let quant = BitQuantizer::new(dim);
+        let code_bytes = quant.code_bytes();
+        let words_per_code = code_bytes.div_ceil(8);
+        let cos_table: Vec<f32> = (0..=dim)
+            .map(|h| (std::f32::consts::PI * h as f32 / dim as f32).cos())
+            .collect();
+        let mut codes = Vec::with_capacity(vectors.len() * words_per_code);
+        let mut norms = Vec::with_capacity(vectors.len());
+        let mut code_scale = Vec::with_capacity(vectors.len());
+        let mut rotated = vec![0.0f32; dim];
+        let mut code = vec![0u8; code_bytes];
+        let kept_share = rotation.padded_dim() as f32 / dim as f32;
+        for v in vectors {
+            debug_assert_eq!(v.len(), dim);
+            norms.push(v.iter().map(|x| x * x).sum::<f32>().sqrt());
+            rotation.apply(v, &mut rotated);
+            let abs_sum: f32 = rotated.iter().map(|x| x.abs()).sum();
+            let sq_sum: f32 = rotated.iter().map(|x| x * x).sum();
+            code_scale.push(match abs_sum > 0.0 {
+                true => sq_sum / abs_sum * kept_share,
+                false => 0.0,
+            });
+            quant.encode_rotated_into(&rotated, &mut code);
+            pack_code_bytes_into_words(&code, words_per_code, &mut codes);
+        }
+        Self {
+            rotation,
+            quant,
+            cos_table,
+            codes,
+            norms,
+            code_scale,
+            words_per_code,
+            dim,
+            len: vectors.len(),
+            metric,
+        }
+    }
+
+    #[inline]
+    fn node_code(&self, node: u32) -> &[u64] {
+        let start = node as usize * self.words_per_code;
+        &self.codes[start..start + self.words_per_code]
+    }
+}
+
+impl NodeScorer for BitScorer {
+    type Prepared = BitQuery;
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn prepare(&self, query: &[f32]) -> BitQuery {
+        let mut rotated = vec![0.0f32; self.dim];
+        self.rotation.apply(query, &mut rotated);
+        let mut code = vec![0u8; self.quant.code_bytes()];
+        self.quant.encode_rotated_into(&rotated, &mut code);
+        let mut words = Vec::with_capacity(self.words_per_code);
+        pack_code_bytes_into_words(&code, self.words_per_code, &mut words);
+        let l2sq: f32 = query.iter().map(|x| x * x).sum();
+        BitQuery {
+            words,
+            norm: l2sq.sqrt(),
+            l2sq,
+            planes: Some(QueryPlanes::new(&rotated, self.words_per_code)),
+        }
+    }
+
+    fn prepare_node(&self, node: u32) -> BitQuery {
+        let norm = self.norms[node as usize];
+        BitQuery {
+            words: self.node_code(node).to_vec(),
+            norm,
+            l2sq: norm * norm,
+            planes: None,
+        }
+    }
+
+    #[inline]
+    fn score(&self, q: &BitQuery, node: u32) -> f32 {
+        let code = self.node_code(node);
+        let node_norm = self.norms[node as usize];
+        // A query keeps its multi-bit planes and is scored asymmetrically; a
+        // node standing in for a query (graph build) has only its sign code.
+        let est_dot = match &q.planes {
+            Some(planes) => planes.signed_dot(code) * self.code_scale[node as usize],
+            None => self.cos_table[hamming_words(&q.words, code) as usize] * q.norm * node_norm,
+        };
+        use crate::superfile::vector::distance::{COSINE_DISTANCE_BASE, L2_CROSS_TERM_COEFF};
+        match self.metric {
+            Metric::Cosine => COSINE_DISTANCE_BASE - est_dot,
+            Metric::NegDot => -est_dot,
+            Metric::L2Sq => q.l2sq + node_norm * node_norm - L2_CROSS_TERM_COEFF * est_dot,
+        }
+    }
+}
+
+/// Pack `code` bytes (little-endian) into exactly `words_per_code` u64s,
+/// appending to `out`. The last word is zero-padded past the code bytes;
+/// `encode_rotated_into` already zeroes bits past `dim`, so padding never
+/// contributes to a Hamming count.
+#[inline]
+fn pack_code_bytes_into_words(code: &[u8], words_per_code: usize, out: &mut Vec<u64>) {
+    for w in 0..words_per_code {
+        let mut word = 0u64;
+        for b in 0..8 {
+            let idx = w * 8 + b;
+            if idx < code.len() {
+                word |= (code[idx] as u64) << (b * 8);
+            }
+        }
+        out.push(word);
+    }
+}
+
+/// Hamming distance between two equal-length packed sign codes.
+#[inline]
+fn hamming_words(a: &[u64], b: &[u64]) -> u32 {
+    debug_assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
 }
 
 /// Sq4 node scorer: one 4-bit code per ROTATED coordinate on a fitted
@@ -4596,6 +4835,88 @@ mod tests {
                 v
             })
             .collect()
+    }
+
+    /// Nodes in the 1-bit estimator tests.
+    const BIT_EST_NODES: usize = 2000;
+    /// Queries in the 1-bit estimator tests.
+    const BIT_EST_QUERIES: usize = 50;
+    /// Cluster centres the 1-bit estimator test data is drawn around.
+    const BIT_EST_CENTRES: usize = 40;
+    /// Neighbours whose recall the 1-bit estimator tests measure.
+    const BIT_EST_K: usize = 10;
+    /// Candidates a 1-bit estimate proposes for the exact top `BIT_EST_K`.
+    const BIT_EST_CANDIDATES: usize = 40;
+
+    /// Per-coordinate noise around a centre in the 1-bit estimator data.
+    const BIT_EST_NOISE: f32 = 0.1;
+
+    /// `BIT_EST_NODES` nodes and `BIT_EST_QUERIES` held-out queries drawn
+    /// around the same `BIT_EST_CENTRES` centres.
+    fn bit_est_data(dim: usize, seed: u64) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        let mut all = clustered_unit_vectors(
+            BIT_EST_NODES + BIT_EST_QUERIES,
+            BIT_EST_CENTRES,
+            dim,
+            BIT_EST_NOISE,
+            seed,
+        );
+        let queries = all.split_off(BIT_EST_NODES);
+        (all, queries)
+    }
+
+    /// Recall@`BIT_EST_K` of the top `BIT_EST_CANDIDATES` by 1-bit estimate,
+    /// against exact fp32, with the query scored asymmetrically (multi-bit
+    /// planes) or symmetrically (its own sign code only).
+    fn bit_candidate_recall(dim: usize, asymmetric: bool) -> f64 {
+        let (nodes, queries) = bit_est_data(dim, 7);
+        let bit = BitScorer::from_vectors(&nodes, dim, Metric::Cosine);
+        let exact = Fp32Scorer::from_vectors(&nodes, dim, Metric::Cosine);
+        let mut hit = 0usize;
+        for q in &queries {
+            let truth = brute_force(&exact, q, BIT_EST_K);
+            let mut prepared = bit.prepare(q);
+            if !asymmetric {
+                prepared.planes = None;
+            }
+            let mut scored: Vec<(u32, f32)> = (0..BIT_EST_NODES as u32)
+                .map(|n| (n, bit.score(&prepared, n)))
+                .collect();
+            scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let cands: HashSet<u32> = scored[..BIT_EST_CANDIDATES].iter().map(|c| c.0).collect();
+            hit += truth.iter().filter(|n| cands.contains(n)).count();
+        }
+        hit as f64 / (BIT_EST_QUERIES * BIT_EST_K) as f64
+    }
+
+    #[test]
+    fn multi_bit_query_ranks_one_bit_codes_better_than_hamming() {
+        // 256 keeps every rotated coordinate; 200 keeps 200 of 256.
+        for dim in [256, 200] {
+            let asym = bit_candidate_recall(dim, true);
+            let sym = bit_candidate_recall(dim, false);
+            eprintln!("dim {dim}: multi-bit query {asym:.3}, hamming {sym:.3}");
+            assert!(asym > sym, "dim {dim}: {asym} <= {sym}");
+        }
+    }
+
+    #[test]
+    fn multi_bit_query_estimates_the_dot() {
+        let dim = 200;
+        let (nodes, queries) = bit_est_data(dim, 11);
+        let q = &queries[0];
+        let bit = BitScorer::from_vectors(&nodes, dim, Metric::NegDot);
+        let prepared = bit.prepare(q);
+        let err: f32 = nodes
+            .iter()
+            .enumerate()
+            .map(|(n, v)| {
+                let dot: f32 = q.iter().zip(v).map(|(a, b)| a * b).sum();
+                (-bit.score(&prepared, n as u32) - dot).abs()
+            })
+            .sum::<f32>()
+            / BIT_EST_NODES as f32;
+        assert!(err < 0.1, "mean dot error {err}");
     }
 
     /// Exhaustive nearest-`k` node ids under a scorer, for recall truth.
