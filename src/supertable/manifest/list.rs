@@ -2066,10 +2066,9 @@ impl FtsSummaryAgg {
     /// bloom-less superfiles. The term range keeps the identity rule: an
     /// absent range means an empty column, which widens nothing.
     ///
-    /// Folding `merge` over a part's superfiles yields the same bloom-union and
-    /// range-union as [`crate::supertable::manifest::aggregates`]'s rollup; the
-    /// `n_terms_distinct` hint differs (here the larger side, vs. the rollup's
-    /// current placeholder `0`).
+    /// The rollup in [`crate::supertable::manifest::aggregates`] folds a
+    /// part's superfiles through this, so `n_terms_distinct` there is the
+    /// largest side's too.
     pub fn merge_with(&mut self, other: &FtsSummaryAgg) {
         self.term_bloom = match (self.term_bloom.take(), other.term_bloom.as_ref()) {
             (Some(a), Some(b)) => union_blooms(&a, b),
@@ -2097,26 +2096,19 @@ impl FtsSummaryAgg {
     ///
     /// Column **union**: a column present only in `other` is inserted; a
     /// column present in both is merged per-column via
-    /// [`FtsSummaryAgg::merge`]. Folding this over a set of per-part
-    /// tables yields the table-level aggregate.
+    /// [`FtsSummaryAgg::merge_with`], so a part folded over several commits
+    /// carries the summary one commit of all its superfiles would.
     ///
-    /// If a shared column's bloom shapes are incompatible (merge yields `None`),
-    /// the column is **dropped** from `into` rather than kept with a `None`
-    /// bloom — an absent column is "no info" to the pruner (always keep), which
-    /// is conservative and equivalent.
+    /// A merged column without a bloom is kept: its term range still bounds
+    /// every term, and the pruner reads the absent bloom as "keep".
     pub fn merge(
         into: &mut BTreeMap<FieldId, FtsSummaryAgg>,
         other: &BTreeMap<FieldId, FtsSummaryAgg>,
     ) {
         for (col, other_agg) in other {
-            if let Some(existing) = into.get_mut(col) {
-                existing.merge_with(other_agg);
-                if existing.term_bloom.is_none() {
-                    into.remove(col);
-                }
-            } else {
-                into.insert(*col, other_agg.clone());
-            }
+            into.entry(*col)
+                .and_modify(|agg| agg.merge_with(other_agg))
+                .or_insert_with(|| other_agg.clone());
         }
     }
 
@@ -6685,29 +6677,60 @@ mod tests {
         assert!(into.contains_key(&fid("col2")));
     }
 
+    /// Superfiles written to storage carry no bloom. Merging two of their
+    /// summaries keeps the column, with the range, distinct-term count and
+    /// length stats folded as one commit of both would fold them.
     #[test]
-    fn fts_merge_with_none_blooms() {
-        let mut into = BTreeMap::new();
-        let mut other = BTreeMap::new();
-        let summary1 = FtsSummaryAgg {
+    fn fts_merge_keeps_a_column_without_blooms() {
+        let summary = |range: (&[u8], &[u8]), n_terms_distinct, total_tokens| FtsSummaryAgg {
             term_bloom: None,
-            n_terms_distinct: 0,
-            term_range: None,
-            length_stats: None,
+            n_terms_distinct,
+            term_range: Some((range.0.to_vec(), range.1.to_vec())),
+            length_stats: Some(ColumnLengthStats {
+                total_tokens,
+                n_scored_docs: 1,
+            }),
             baked_avgdl: None,
         };
-        let summary2 = FtsSummaryAgg {
-            term_bloom: None,
-            n_terms_distinct: 0,
-            term_range: None,
-            length_stats: None,
-            baked_avgdl: None,
-        };
-        into.insert(fid("col"), summary1);
-        other.insert(fid("col"), summary2);
+        let mut into = BTreeMap::from([(fid("col"), summary((b"echo", b"golf"), 3, 4))]);
+        let other = BTreeMap::from([(fid("col"), summary((b"alpha", b"delta"), 5, 6))]);
         FtsSummaryAgg::merge(&mut into, &other);
-        // Both had None blooms, result should be None (dropped)
-        assert!(into.is_empty());
+
+        let merged = into.get(&fid("col")).expect("column kept");
+        assert_eq!(
+            merged.term_range,
+            Some((b"alpha".to_vec(), b"golf".to_vec()))
+        );
+        assert_eq!(merged.n_terms_distinct, 5);
+        assert_eq!(
+            merged.length_stats,
+            Some(ColumnLengthStats {
+                total_tokens: 10,
+                n_scored_docs: 2,
+            })
+        );
+    }
+
+    /// A part holding a superfile with a bloom and one without keeps the
+    /// column with no bloom, in either order: the known bloom alone would
+    /// skip the part for the other superfile's terms.
+    #[test]
+    fn fts_merge_of_a_bloom_with_none_keeps_the_column_without_one() {
+        let known = fts_agg(&[b"alpha"], 16, Some((b"alpha", b"alpha")));
+        let unknown = FtsSummaryAgg {
+            term_range: Some((b"zulu".to_vec(), b"zulu".to_vec())),
+            ..FtsSummaryAgg::default()
+        };
+        for (left, right) in [(&known, &unknown), (&unknown, &known)] {
+            let mut into = BTreeMap::from([(fid("col"), left.clone())]);
+            FtsSummaryAgg::merge(&mut into, &BTreeMap::from([(fid("col"), right.clone())]));
+            let merged = into.get(&fid("col")).expect("column kept");
+            assert!(merged.term_bloom.is_none(), "no bloom covers both sides");
+            assert_eq!(
+                merged.term_range,
+                Some((b"alpha".to_vec(), b"zulu".to_vec()))
+            );
+        }
     }
 
     /// The same columns counted two ways: on the native type, and with one

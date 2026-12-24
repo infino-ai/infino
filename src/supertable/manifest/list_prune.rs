@@ -103,12 +103,12 @@ fn part_overlaps_prefix(
 /// term (mode = Or) or all of them (mode = And) — i.e. the
 /// list-level analogue of superfile-level `fts_bloom_skip`.
 ///
-/// Parts without a bloom union entry for this column (e.g.,
-/// pre-aggregate manifests or aggregates that fell back
-/// to "no info" due to a shape mismatch) survive — same
-/// always-keep treatment as the rest of `list_prune`. An
-/// empty `query_terms` slice yields an empty mask; callers
-/// should special-case that upstream.
+/// Parts with no bloom for this column (a table with
+/// storage writes none; older manifests carry no
+/// aggregates) survive, the same always-keep treatment as
+/// the rest of `list_prune`. An empty `query_terms` slice
+/// yields an empty mask; callers should special-case that
+/// upstream.
 ///
 /// Used by `bm25_search` (exact-term) to prune entire parts
 /// before lazy-loading. Complements

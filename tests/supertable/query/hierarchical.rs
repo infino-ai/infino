@@ -268,6 +268,61 @@ fn bm25_prefix_with_narrow_prefix_loads_one_part() {
     );
 }
 
+/// On a table with storage a part that takes two commits keeps its term
+/// range, so a prefix filter skips the parts it can't match while the term
+/// index is incomplete. Here the index starts after the first part was
+/// written, and lists only the later commits until an optimize. Each prefix
+/// is a term of one commit of the middle part, so the part's range must span
+/// both.
+#[test]
+fn sql_prefix_skips_parts_written_over_two_commits() {
+    let dir = TempDir::new().expect("tempdir");
+    let storage: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let options = |term_index| {
+        default_supertable_options()
+            .with_storage(Arc::clone(&storage))
+            .with_target_superfiles_per_part(2)
+            .with_term_index(term_index)
+    };
+    let commit = |table: &Supertable, titles: [&str; 2]| {
+        let mut w = table.writer().expect("writer");
+        w.append(&build_title_batch(&titles[..])).expect("append");
+        w.commit().expect("commit");
+    };
+    let unindexed = Supertable::create(options(false)).expect("create");
+    for titles in [["alpha", "bravo"], ["charlie", "delta"]] {
+        commit(&unindexed, titles);
+    }
+    drop(unindexed);
+    let indexed = Supertable::open(options(true)).expect("open");
+    for titles in [
+        ["echo", "foxtrot"],
+        ["golf", "hotel"],
+        ["india", "juliet"],
+        ["kilo", "lima"],
+    ] {
+        commit(&indexed, titles);
+    }
+    drop(indexed);
+
+    let cache_dir = TempDir::new().expect("cache");
+    let consumer = open_lazy_consumer(dir.path(), cache_dir.path());
+    let reader = consumer.reader().expect("reader");
+    for prefix in ["ech", "hot"] {
+        let rows: usize = reader
+            .query_sql(&format!(
+                "SELECT _id FROM supertable WHERE title LIKE '{prefix}%'"
+            ))
+            .expect("query")
+            .iter()
+            .map(|b| b.num_rows())
+            .sum();
+        assert_eq!(rows, 1, "one row starts with {prefix}");
+    }
+    assert_eq!(parts_loaded(&consumer), (1, 3));
+}
+
 #[test]
 fn sql_loads_all_parts_returns_correct_count() {
     // SQL list-prune is deferred (DataFusion pushdown

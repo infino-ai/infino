@@ -114,6 +114,11 @@ pub fn compute(
             scalar_stats_agg.remove(column);
         }
         FtsSummaryAgg::merge(&mut fts_summary_agg, &base_part.fts_summary_agg);
+        // A column the base part holds no summary for has terms in its
+        // superfiles that no summary saw (an older list dropped it, or the
+        // column was indexed later), so it stays out: the new superfiles'
+        // range alone would let a prefix skip the part.
+        fts_summary_agg.retain(|column, _| base_part.fts_summary_agg.contains_key(column));
     }
 
     AggregateSet {
@@ -219,11 +224,10 @@ fn scalar_stats_agg(superfiles: &[Arc<SuperfileEntry>]) -> ScalarRollup {
 // ---------------------------------------------------------
 
 fn fts_summary_agg(superfiles: &[Arc<SuperfileEntry>]) -> BTreeMap<FieldId, FtsSummaryAgg> {
-    // Fold each superfile's per-column summary together via
-    // `FtsSummaryAgg::merge` — bloom bit-OR union (exact for the "any
-    // superfile contained this term" semantic, since the block-and-mask
-    // scheme is positional) + term-range union — sharing one code path with
-    // the per-column merge instead of a hand-rolled fold.
+    // Fold each superfile's per-column summary with
+    // `FtsSummaryAgg::merge_with`, the rule `FtsSummaryAgg::merge` applies
+    // across commits: blooms union, or none if a side has none, and ranges
+    // widen.
     let mut out: BTreeMap<FieldId, FtsSummaryAgg> = BTreeMap::new();
     for seg in superfiles {
         for (col, summary) in &seg.fts_summary {
@@ -622,6 +626,71 @@ mod tests {
         assert!(agg.sum.is_none(), "sum unknowable when a segment lacks it");
         assert!(agg.null_count.is_none());
         assert!(agg.hll.is_none());
+    }
+
+    /// A part's second commit folds the new superfiles' full-text summaries
+    /// into the part's, and must come out as one commit of all of them would.
+    /// Superfiles written to storage carry no bloom.
+    #[test]
+    fn a_part_folded_over_two_commits_keeps_the_summary_of_one() {
+        let superfile = |min: &str, max: &str| {
+            let mut entry = (*seg_with_i64("n", vec![1])).clone();
+            entry.fts_summary = HashMap::from([(
+                fid("title"),
+                FtsSummaryAgg {
+                    term_bloom: None,
+                    n_terms_distinct: 2,
+                    term_range: Some((min.into(), max.into())),
+                    length_stats: Some(ColumnLengthStats {
+                        total_tokens: 2,
+                        n_scored_docs: 1,
+                    }),
+                    baked_avgdl: None,
+                },
+            )]);
+            Arc::new(entry)
+        };
+        let (first, second) = (superfile("echo", "golf"), superfile("alpha", "delta"));
+        let one_commit = compute(&[Arc::clone(&first), Arc::clone(&second)], None);
+
+        let first_commit = compute(&[first], None);
+        let mut base = base_entry(first_commit.id_range, HashMap::new());
+        base.fts_summary_agg = first_commit.fts_summary_agg;
+        let two_commits = compute(&[second], Some(&base));
+
+        assert_eq!(
+            one_commit.fts_summary_agg[&fid("title")].term_range,
+            Some(("alpha".into(), "golf".into()))
+        );
+        assert_eq!(two_commits.fts_summary_agg, one_commit.fts_summary_agg);
+    }
+
+    /// A part with no summary for a column (an older list dropped it, or the
+    /// column was indexed after the part was written) keeps none after a
+    /// commit adds superfiles that carry one: their range would bound only
+    /// their own terms, not those of the superfiles already in the part.
+    #[test]
+    fn a_commit_to_a_part_without_a_column_summary_keeps_none() {
+        let mut entry = (*seg_with_i64("n", vec![1])).clone();
+        entry.fts_summary = HashMap::from([(
+            fid("title"),
+            FtsSummaryAgg {
+                term_range: Some(("echo".into(), "golf".into())),
+                ..FtsSummaryAgg::default()
+            },
+        )]);
+        let base = base_entry((0, 0), HashMap::new());
+        assert!(
+            !base.fts_summary_agg.contains_key(&fid("title")),
+            "guard: the part holds no summary for the column"
+        );
+
+        let folded = compute(&[Arc::new(entry)], Some(&base));
+
+        assert!(
+            !folded.fts_summary_agg.contains_key(&fid("title")),
+            "the new superfiles' range alone would skip the part's older terms"
+        );
     }
 
     #[test]
