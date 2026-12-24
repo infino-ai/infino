@@ -39,9 +39,15 @@ const PURGE_DELAY_OPTION: i32 = 15;
 const ROWS: i64 = 1 << 20;
 /// Compares every pair of rows, about 5 * 10^11, holding little: it runs until cancelled.
 const SLOW_QUERY: &str = "SELECT count(*) FROM numbers a JOIN numbers b ON a.n < b.n";
-/// The share of the limit, in percent, past which the sampler sends freed memory back at once: it
-/// reads where the process sits while the statement runs, not the statement's peak.
+/// The share of the limit, in percent, past which the sampler sends freed memory back at once. It
+/// reads where the process sits at each sample while a statement runs, not the statement's peak.
 const SWITCH_PERCENT: u64 = 75;
+/// Near the limit, the process's memory at rest is this share of the limit, in percent: just past
+/// [`SWITCH_PERCENT`], so the sampler's first reading once the statement starts switches it
+/// whatever the statement does later, with the most room over rest that allows for the
+/// statement's peak. The statement settles well under its peak and under rest, so a limit set
+/// from where it settles leaves no room for the peak.
+const REST_PERCENT: u64 = SWITCH_PERCENT + 1;
 /// Far from the limit, over the process's memory at rest, in percent: nowhere near it.
 const FAR_LIMIT_PERCENT: u64 = 10_000;
 /// Longest the sampler may take to switch, either way: many samples.
@@ -49,7 +55,7 @@ const SWITCHES_WITHIN: Duration = Duration::from_secs(10);
 /// Shortest the statement runs far from the limit: many samples.
 const RUNS_FAR_FOR: Duration = Duration::from_millis(300);
 /// The statement runs far from the limit until its memory has made no new high for this long, so
-/// a slow build (coverage) reaches its peak before the near limit is set from it.
+/// a slow build (coverage) reaches its peak before it is checked against the near limit.
 const PEAK_HOLDS_FOR: Duration = Duration::from_millis(200);
 /// Longest the statement runs far from the limit, whether or not its memory has stopped rising.
 const RUNS_FAR_AT_MOST: Duration = Duration::from_secs(10);
@@ -70,23 +76,22 @@ fn freed_memory_goes_back_at_once_only_while_a_statement_runs_near_the_limit() {
         "far from the limit the delay stays {usual}: {delays:?}"
     );
 
-    // Near it, the statement's freed memory goes back at once. The limit sits above the
-    // statement's peak, so it is not refused, and low enough that where the statement settles is
-    // past the switch, so the sampler switches; both measured far from the limit, in this build.
+    // Near it, the statement's freed memory goes back at once. The process at rest sits just past
+    // the switch, and the limit must still hold the statement's peak, measured far from the limit
+    // in this build, or the statement is refused rather than switched.
     let peak = readings
         .iter()
         .map(|reading| reading.rss)
         .max()
         .unwrap_or(0);
-    let settled = settled_bytes(&readings);
-    let switches_under = settled / SWITCH_PERCENT * PERCENT;
+    let resting = resting_bytes();
+    let near = resting / REST_PERCENT * PERCENT;
     assert!(
-        switches_under > peak,
-        "no limit both holds the statement's peak of {peak} B and puts where it settles, \
-         {settled} B, past {SWITCH_PERCENT}% of the limit: that needs a limit under \
-         {switches_under} B"
+        peak < near,
+        "the statement peaks at {peak} B, over the near limit of {near} B that puts the process \
+         at rest, {resting} B, past {SWITCH_PERCENT}% of it"
     );
-    set_process_memory_limit(Some(peak + (switches_under - peak) / 2));
+    set_process_memory_limit(Some(near));
     let (delays, _) = run_until(&db, |started, _| {
         purge_delay() == 0 || started.elapsed() >= SWITCHES_WITHIN
     });
@@ -129,20 +134,6 @@ fn peak_held(started: Instant, readings: &[Reading]) -> bool {
         .find(|reading| Some(reading.rss) == peak)
         .map(|reading| reading.at);
     elapsed >= RUNS_FAR_FOR && peaked_at.is_some_and(|at| elapsed - at >= PEAK_HOLDS_FOR)
-}
-
-/// Where the statement settles: the least memory the process held over the second half of the
-/// run.
-fn settled_bytes(readings: &[Reading]) -> u64 {
-    let half = readings
-        .last()
-        .map_or(Duration::ZERO, |reading| reading.at / 2);
-    readings
-        .iter()
-        .filter(|reading| reading.at >= half)
-        .map(|reading| reading.rss)
-        .min()
-        .unwrap_or(0)
 }
 
 /// Runs [`SLOW_QUERY`] until `done`, polled with the time it started and the readings so far, and
