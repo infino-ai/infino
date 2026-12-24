@@ -305,7 +305,11 @@ mod tests {
         let shares: Vec<_> = (0..EVEN_WRITERS)
             .map(|writer| writer_seeds(ARM_COMMITS, EVEN_WRITERS, writer))
             .collect();
-        assert!(shares.iter().all(|share| share.len() == 100));
+        assert!(
+            shares
+                .iter()
+                .all(|share| share.len() == ARM_COMMITS / EVEN_WRITERS)
+        );
 
         let seeds: Vec<usize> = shares.into_iter().flatten().collect();
         assert_eq!(seeds, (0..ARM_COMMITS).collect::<Vec<_>>());
