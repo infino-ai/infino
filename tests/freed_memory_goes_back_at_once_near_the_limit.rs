@@ -8,7 +8,7 @@
 //! Its own test binary, and one test, because the limit and the allocator's options belong to the
 //! whole process.
 
-#![cfg(all(target_os = "linux", feature = "mimalloc"))]
+#![cfg(feature = "mimalloc")]
 #![deny(clippy::unwrap_used)]
 
 use std::{
@@ -39,17 +39,20 @@ const PURGE_DELAY_OPTION: i32 = 15;
 const ROWS: i64 = 1 << 20;
 /// Compares every pair of rows, about 5 * 10^11, holding little: it runs until cancelled.
 const SLOW_QUERY: &str = "SELECT count(*) FROM numbers a JOIN numbers b ON a.n < b.n";
-/// Near the limit: the statement's peak, measured far from the limit, is this share of the limit
-/// in percent. Past three quarters, so freed memory goes back at once, and a quarter of headroom
-/// over the peak, so the statement is not refused. A fixed share over the memory at rest left too
-/// little room in a coverage build, whose counters grow the statement past it.
-const NEAR_LIMIT_PEAK_PERCENT: u64 = 80;
+/// The share of the limit, in percent, past which the sampler sends freed memory back at once: it
+/// reads where the process sits while the statement runs, not the statement's peak.
+const SWITCH_PERCENT: u64 = 75;
 /// Far from the limit, over the process's memory at rest, in percent: nowhere near it.
 const FAR_LIMIT_PERCENT: u64 = 10_000;
 /// Longest the sampler may take to switch, either way: many samples.
 const SWITCHES_WITHIN: Duration = Duration::from_secs(10);
-/// How long the statement runs far from the limit: many samples.
+/// Shortest the statement runs far from the limit: many samples.
 const RUNS_FAR_FOR: Duration = Duration::from_millis(300);
+/// The statement runs far from the limit until its memory has made no new high for this long, so
+/// a slow build (coverage) reaches its peak before the near limit is set from it.
+const PEAK_HOLDS_FOR: Duration = Duration::from_millis(200);
+/// Longest the statement runs far from the limit, whether or not its memory has stopped rising.
+const RUNS_FAR_AT_MOST: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(1);
 
 #[test]
@@ -61,15 +64,30 @@ fn freed_memory_goes_back_at_once_only_while_a_statement_runs_near_the_limit() {
 
     // Far from the limit, the statement's freed memory waits as usual.
     set_process_memory_limit(Some(resting_bytes() / PERCENT * FAR_LIMIT_PERCENT));
-    let (delays, peak) = run_until(&db, |started| started.elapsed() >= RUNS_FAR_FOR);
+    let (delays, readings) = run_until(&db, |started, readings| peak_held(started, readings));
     assert!(
         delays.iter().all(|&delay| delay == usual),
         "far from the limit the delay stays {usual}: {delays:?}"
     );
 
-    // Near it, the statement's freed memory goes back at once.
-    set_process_memory_limit(Some(peak / NEAR_LIMIT_PEAK_PERCENT * PERCENT));
-    let (delays, _) = run_until(&db, |started| {
+    // Near it, the statement's freed memory goes back at once. The limit sits above the
+    // statement's peak, so it is not refused, and low enough that where the statement settles is
+    // past the switch, so the sampler switches; both measured far from the limit, in this build.
+    let peak = readings
+        .iter()
+        .map(|reading| reading.rss)
+        .max()
+        .unwrap_or(0);
+    let settled = settled_bytes(&readings);
+    let switches_under = settled / SWITCH_PERCENT * PERCENT;
+    assert!(
+        switches_under > peak,
+        "no limit both holds the statement's peak of {peak} B and puts where it settles, \
+         {settled} B, past {SWITCH_PERCENT}% of the limit: that needs a limit under \
+         {switches_under} B"
+    );
+    set_process_memory_limit(Some(peak + (switches_under - peak) / 2));
+    let (delays, _) = run_until(&db, |started, _| {
         purge_delay() == 0 || started.elapsed() >= SWITCHES_WITHIN
     });
     assert!(
@@ -91,23 +109,65 @@ fn freed_memory_goes_back_at_once_only_while_a_statement_runs_near_the_limit() {
     set_process_memory_limit(None);
 }
 
-/// Runs [`SLOW_QUERY`] until `done`, polled with the time it started, and returns the purge delays
-/// read meanwhile, one per poll, and the most anonymous resident memory the process held then.
-fn run_until(db: &Connection, done: impl Fn(Instant) -> bool + Send + 'static) -> (Vec<i64>, u64) {
+/// One poll of the watcher: how long after the statement started, and the process's anonymous
+/// resident memory then.
+struct Reading {
+    at: Duration,
+    rss: u64,
+}
+
+/// Whether the statement has run far from the limit long enough: past [`RUNS_FAR_FOR`] with no
+/// new high in its memory for [`PEAK_HOLDS_FOR`], or past [`RUNS_FAR_AT_MOST`] regardless.
+fn peak_held(started: Instant, readings: &[Reading]) -> bool {
+    let elapsed = started.elapsed();
+    if elapsed >= RUNS_FAR_AT_MOST {
+        return true;
+    }
+    let peak = readings.iter().map(|reading| reading.rss).max();
+    let peaked_at = readings
+        .iter()
+        .find(|reading| Some(reading.rss) == peak)
+        .map(|reading| reading.at);
+    elapsed >= RUNS_FAR_FOR && peaked_at.is_some_and(|at| elapsed - at >= PEAK_HOLDS_FOR)
+}
+
+/// Where the statement settles: the least memory the process held over the second half of the
+/// run.
+fn settled_bytes(readings: &[Reading]) -> u64 {
+    let half = readings
+        .last()
+        .map_or(Duration::ZERO, |reading| reading.at / 2);
+    readings
+        .iter()
+        .filter(|reading| reading.at >= half)
+        .map(|reading| reading.rss)
+        .min()
+        .unwrap_or(0)
+}
+
+/// Runs [`SLOW_QUERY`] until `done`, polled with the time it started and the readings so far, and
+/// returns the purge delays read meanwhile, one per poll, with the process's memory at each poll.
+fn run_until(
+    db: &Connection,
+    done: impl Fn(Instant, &[Reading]) -> bool + Send + 'static,
+) -> (Vec<i64>, Vec<Reading>) {
     let cancel = QueryCancel::new();
     let watcher = thread::spawn({
         let cancel = cancel.clone();
         move || {
             let started = Instant::now();
             let mut delays = Vec::new();
-            let mut peak = rss_anon_bytes();
-            while !done(started) {
+            let mut readings = Vec::new();
+            while !done(started, &readings) {
                 thread::sleep(POLL);
                 delays.push(purge_delay());
-                peak = peak.max(rss_anon_bytes());
+                readings.push(Reading {
+                    at: started.elapsed(),
+                    rss: rss_anon_bytes(),
+                });
             }
             cancel.cancel();
-            (delays, peak)
+            (delays, readings)
         }
     });
     let err = db
