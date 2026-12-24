@@ -120,6 +120,23 @@ fn writer_seeds(commits: usize, writers: usize, writer: usize) -> Range<usize> {
     first..first + per_writer + usize::from(writer < extra)
 }
 
+/// Runs a cleanup closure on drop, including while unwinding.
+struct CleanupOnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> CleanupOnDrop<F> {
+    fn new(cleanup: F) -> Self {
+        Self(Some(cleanup))
+    }
+}
+
+impl<F: FnOnce()> Drop for CleanupOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
+}
+
 fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: usize) {
     let (storage, cleanup, _dir): (Arc<dyn StorageProvider>, _, _) =
         if env::var_os("INFINO_BENCH_STORE").is_some() {
@@ -133,6 +150,16 @@ fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: u
                 Arc::new(LocalFsStorageProvider::new(&root).expect("provider"));
             (storage, None, Some(dir))
         };
+    // Keep the remote prefix cleanup alive for the whole arm: a commit that
+    // panics unwinds past the normal end-of-arm path, and the guard's `Drop`
+    // runs in either case.
+    let _cleanup = cleanup.map(|fixture| {
+        CleanupOnDrop::new(move || {
+            if let Some(prefix) = fixture.cleanup.as_ref() {
+                cleanup_prefix(prefix);
+            }
+        })
+    });
     let schema = schema(columns);
     let options = || {
         SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
@@ -217,11 +244,6 @@ fn run_arm(writers: usize, columns: usize, rows: usize, commits: usize, block: u
         );
     }
     drop(handles);
-    if let Some(fixture) = cleanup {
-        if let Some(prefix) = fixture.cleanup.as_ref() {
-            cleanup_prefix(prefix);
-        }
-    }
 }
 
 pub fn run() {
@@ -236,7 +258,13 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::writer_seeds;
+    use std::{
+        cell::Cell,
+        panic::{self, AssertUnwindSafe},
+        rc::Rc,
+    };
+
+    use super::{CleanupOnDrop, writer_seeds};
 
     /// Commits in an arm for the uneven-split case.
     const ARM_COMMITS: usize = 800;
@@ -244,6 +272,21 @@ mod tests {
     const UNEVEN_WRITERS: usize = 3;
     /// Writer count that divides it.
     const EVEN_WRITERS: usize = 8;
+
+    #[test]
+    fn cleanup_runs_when_the_arm_unwinds() {
+        let cleaned = Rc::new(Cell::new(false));
+        let guard = CleanupOnDrop::new({
+            let cleaned = Rc::clone(&cleaned);
+            move || cleaned.set(true)
+        });
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            let _guard = guard;
+            panic!("test panic");
+        }));
+        assert!(result.is_err());
+        assert!(cleaned.get());
+    }
 
     #[test]
     fn an_uneven_writer_count_still_makes_every_commit_once() {
