@@ -911,7 +911,7 @@ pub(crate) mod test_support {
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
         superfile::{
             BytesLazyByteSource, LazyByteSource, SuperfileReader,
-            builder::{BuilderOptions, SuperfileBuilder},
+            builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
         },
         supertable::{
             manifest::SuperfileUri,
@@ -1374,6 +1374,34 @@ pub(crate) mod test_support {
         let batch = RecordBatch::try_new(schema, vec![Arc::new(decimal128_ids(vec![10u64, 11]))])
             .expect("batch");
         // Two rows on distinct axes so IVF clustering has something to place.
+        let mut embeddings = vec![0.0f32; 2 * 16];
+        embeddings[0] = 1.0;
+        embeddings[16 + 1] = 1.0;
+        b.add_batch(&batch, &[embeddings.as_slice()])
+            .expect("add_batch");
+        Bytes::from(b.finish().expect("finish"))
+    }
+
+    /// Like [`tiny_vector_superfile_bytes`] with a full-text index on a title column too, so a copy
+    /// missing its vector blob still holds a section with CRCs of its own.
+    pub(crate) fn tiny_text_vector_superfile_bytes() -> Bytes {
+        let schema = Arc::new(Schema::new(vec![
+            decimal128_id_field("doc_id"),
+            Field::new("title", DataType::LargeUtf8, false),
+        ]));
+        let opts = BuilderOptions::new(
+            schema.clone(),
+            "doc_id",
+            vec![FtsConfig::new("title")],
+            vec![default_vector_config("emb", 7)],
+        );
+        let mut b = SuperfileBuilder::new(opts).expect("builder");
+        let titles = LargeStringArray::from(vec!["alpha beta", "beta gamma"]);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(decimal128_ids(vec![10u64, 11])), Arc::new(titles)],
+        )
+        .expect("batch");
         let mut embeddings = vec![0.0f32; 2 * 16];
         embeddings[0] = 1.0;
         embeddings[16 + 1] = 1.0;
