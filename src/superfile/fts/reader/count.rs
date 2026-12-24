@@ -12,17 +12,15 @@ use bytes::Bytes;
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 
-#[cfg(any(test, feature = "test-helpers"))]
-use super::cursor::TermMeta;
 use super::{
     core::*,
-    cursor::{CursorUse, TermCursor},
+    cursor::{CursorUse, TermCursor, TermMeta},
     filter::AtomExcludeFilter,
-    metadata::NormTable,
+    metadata::{ColumnMeta, NormTable},
     options::BoolMode,
     phrase::{AnyCursor, approx_align, batch_phrase_with_terms},
     scorers::{count_and_planned, count_excluding},
-    search::FetchedTermMemo,
+    search::{FetchedTermMemo, TermLookup},
     sink::{TopKEntry, finish_head},
     work::{MatchWork, atom_cursor_bytes, atom_planned_ranges},
 };
@@ -74,6 +72,10 @@ pub(crate) struct TermIndexFact {
     pub(crate) entry: DictEntry,
     /// The term's best documents here, to the depth the caller asked for.
     pub(crate) head: TermHead,
+    /// Where a long-form term of a positional column keeps its positions here: their offset
+    /// within the positions region and their length, as its header records them. `None`
+    /// otherwise.
+    pub(crate) positions: Option<(u64, u32)>,
 }
 
 /// What one term contributes to the term index's tier from this
@@ -90,6 +92,74 @@ pub(crate) struct TermHead {
     /// The largest term frequency per length bucket over every document of
     /// the term here, ascending by bucket.
     pub(crate) buckets: Vec<(u8, u32)>,
+}
+
+/// What a term's head reads per document: its norm and its length bucket.
+///
+/// A column no document contributes a word to keeps no per-document table:
+/// every document there has length zero. That happens to a `json_path`
+/// column whose documents in a file hold only path terms (`{}` in every
+/// row), since a document's length counts only its bare words. Its path
+/// terms still have documents, so their heads read the norm and bucket of
+/// a zero-length document, as the builder computed them.
+#[derive(Clone, Copy)]
+enum HeadNorms<'a> {
+    /// The column's per-document table.
+    Table(&'a NormTable),
+    /// The norm every document has in a column whose documents all have
+    /// length zero.
+    ZeroLength(f32),
+}
+
+impl<'a> HeadNorms<'a> {
+    /// The head norms of `col`, whose length array has been read (see
+    /// `FtsReader::ensure_norms`): a column with no scored document has
+    /// only zero-length documents.
+    fn of(col: &'a ColumnMeta) -> Self {
+        if col.length_stats().n_scored_docs == 0 {
+            Self::ZeroLength(col.zero_length_norm())
+        } else {
+            Self::Table(col.dl_norm_k1())
+        }
+    }
+
+    /// The cursors a head is read from: scored over a per-document table.
+    /// A column whose documents all have length zero has no table to score
+    /// against, so its cursors only match, and still decode their tfs.
+    fn cursor_use(self) -> CursorUse {
+        match self {
+            Self::Table(_) => CursorUse::Score,
+            Self::ZeroLength(_) => CursorUse::Match,
+        }
+    }
+
+    /// What a head ranks a document by: its score over the table. Over
+    /// zero-length documents, its key: every document there shares one
+    /// norm and the file's own idf is positive (see `bm25::file_idf`), so
+    /// the key ranks as the score does.
+    #[inline]
+    fn rank(self, idf_weight: f32, tf: u32, doc: u32) -> f32 {
+        match self {
+            Self::Table(table) => bm25::score_with_dl_norm_k1(idf_weight, tf, table.get(doc)),
+            Self::ZeroLength(norm) => bm25::tf_factor(tf, norm),
+        }
+    }
+
+    #[inline]
+    fn norm(self, doc: u32) -> f32 {
+        match self {
+            Self::Table(table) => table.get(doc),
+            Self::ZeroLength(norm) => norm,
+        }
+    }
+
+    #[inline]
+    fn bucket(self, doc: u32) -> u8 {
+        match self {
+            Self::Table(table) => table.buckets()[doc as usize],
+            Self::ZeroLength(_) => bm25::quantize_len(0),
+        }
+    }
 }
 
 /// The share of a blob's documents, one in this many, from which
@@ -529,56 +599,91 @@ impl FtsReader {
                 }
                 self.collect_and_intersect(cursors)
             }
-            BoolMode::Or => or_merge_unranked(cursors)
-                .into_iter()
-                .map(FtsDocId::new)
-                .collect(),
+            BoolMode::Or => or_blob_ids(cursors),
         });
         work.kernel_cpu_ns = walk_ns;
         Ok((docs, work))
     }
 
-    /// The documents holding `term` in `column`, in blob ids, as a bitmap. A term holding at
-    /// least one document in [`DENSE_TERM_SHARE`] has its postings ORed straight into a bitset of
-    /// the blob's documents, which becomes the bitmap whole: no list of its documents is made. A
-    /// keyword value is often such a term, a sizeable share of a merged file's millions of
-    /// documents. A rarer term is listed and appended.
+    /// The documents holding `term` in `column`, in blob ids, as a bitmap ([`term_bitmap`]).
+    /// Its postings are decoded on `pool` when they are many ([`on_pool_if_heavy`]).
     pub(crate) async fn term_blob_id_bitmap(
         &self,
         column: &str,
         term: &str,
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
+        pool: Option<&ThreadPool>,
     ) -> Result<(RoaringBitmap, MatchWork), FtsError> {
         let (cursors, mut work) = self
             .term_cursors_prefetched(column, &[term], prefetched, dict)
             .await?;
         let n_docs = self.n_docs;
-        let (docs, walk_ns) = timed_section(|| match cursors.as_slice() {
-            [cursor] if cursor.df.saturating_mul(DENSE_TERM_SHARE) >= u64::from(n_docs) => {
-                // The bitset spans this blob's documents; a list reaching past them is a
-                // damaged blob, refused before it can index out of the bitset.
-                let last = match cursor.predecoded {
-                    true => cursor.block_doc_ids[..cursor.block_n].iter().max().copied(),
-                    false => cursor.blocks.last().map(|block| block.last_doc_id),
-                };
-                if last.is_some_and(|doc| doc >= n_docs) {
-                    return Err(FtsError::Read(ReadError::Malformed(
-                        "fts posting names a document past the blob's end".into(),
-                    )));
-                }
-                let mut bits = vec![0u64; n_docs as usize / u64::BITS as usize + 1];
-                or_cursors_into_bitset(&mut bits, &cursors);
-                Ok(bitset_bitmap(&bits))
-            }
-            _ => {
-                let docs = or_merge_unranked(cursors);
-                Ok(RoaringBitmap::from_sorted_iter(docs.iter().copied())
-                    .unwrap_or_else(|_| docs.into_iter().collect()))
-            }
-        });
+        let mass = cursors.iter().map(|cursor| cursor.df).sum();
+        let (docs, walk_ns) = on_pool_if_heavy(pool, mass, "term bitmap", move || {
+            timed_section(|| term_bitmap(cursors, n_docs))
+        })
+        .await?;
         work.kernel_cpu_ns = walk_ns;
         Ok((docs?, work))
+    }
+
+    /// The documents holding `term` in `column`, in blob ids, ascending. Its postings are decoded
+    /// on `pool` when they are many ([`on_pool_if_heavy`]).
+    pub(super) async fn term_blob_ids(
+        &self,
+        column: &str,
+        term: &str,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+        pool: Option<&ThreadPool>,
+    ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
+        let (cursors, mut work) = self
+            .term_cursors_prefetched(column, &[term], prefetched, dict)
+            .await?;
+        let mass = cursors.iter().map(|cursor| cursor.df).sum();
+        let (docs, walk_ns) = on_pool_if_heavy(pool, mass, "term ids", move || {
+            timed_section(|| or_blob_ids(cursors))
+        })
+        .await?;
+        work.kernel_cpu_ns = walk_ns;
+        Ok((docs, work))
+    }
+
+    /// Where the cursors of `tokens` find the dictionary entries `prefetched` lacks, and how many
+    /// ranges finding them read: none when the memo holds every token; the whole dictionary,
+    /// through `dict`, when a step reads it whole (see [`Self::reads_dict_whole`]); and otherwise
+    /// only the blocks those tokens fall in, so a few lookups in a large dictionary read a few
+    /// blocks rather than all of it.
+    async fn cursor_entries(
+        &self,
+        column_id: u32,
+        tokens: &[&str],
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(CursorEntries, u64), FtsError> {
+        if prefetched.is_some_and(|m| m.covers(tokens)) {
+            return Ok((CursorEntries::Memo, 0));
+        }
+        if self.reads_dict_whole(dict) {
+            let (bytes, fetched) = self.query_dict(dict).await?;
+            return Ok((CursorEntries::Whole(bytes), u64::from(fetched)));
+        }
+        let name = &self.columns[column_id as usize].name;
+        let lacking: Vec<usize> = (0..tokens.len())
+            .filter(|&at| !prefetched.is_some_and(|m| m.contains(tokens[at])))
+            .collect();
+        let keys: Vec<Vec<u8>> = lacking
+            .iter()
+            .map(|&at| make_key(name, tokens[at]))
+            .collect();
+        let mut work = MatchWork::default();
+        let found = self.block_entries(&keys, &mut work).await?;
+        let mut entries = vec![None; tokens.len()];
+        for (at, entry) in lacking.into_iter().zip(found) {
+            entries[at] = entry;
+        }
+        Ok((CursorEntries::Entries(entries), work.planned_ranges))
     }
 
     /// The cursors of `tokens` in `column` that this blob holds, each looked up in `prefetched`
@@ -592,14 +697,10 @@ impl FtsReader {
         dict: &QueryDict,
     ) -> Result<(Vec<TermCursor>, MatchWork), FtsError> {
         let column_id = self.resolve_column_id(column)?;
-        // The dictionary only for tokens the memo lacks, read through `dict`.
-        let (dict_bytes, fetched) = match prefetched.is_some_and(|m| m.covers(tokens)) {
-            true => (None, false),
-            false => {
-                let (bytes, fetched) = self.query_dict(dict).await?;
-                (Some(bytes), fetched)
-            }
-        };
+        // The entries only of tokens the memo lacks, read through `dict`.
+        let (entries, lookup_ranges) = self
+            .cursor_entries(column_id, tokens, prefetched, dict)
+            .await?;
         let cursors: Vec<TermCursor> = self
             .build_term_cursors_opt(
                 column_id,
@@ -608,7 +709,8 @@ impl FtsReader {
                 CursorUse::Count,
                 None,
                 prefetched,
-                dict_bytes.as_ref().map(Bytes::as_ref),
+                entries.lookup(),
+                false,
             )
             .await?
             .into_iter()
@@ -616,12 +718,11 @@ impl FtsReader {
             .collect();
         // The cursors are built, so a dictionary `dict` did not keep is let go before the walk and
         // any doc-id map read after it.
-        drop(dict_bytes);
+        drop(entries);
         // The cursors that DID build cost their bytes even when a missing
-        // AND token empties the result. +1 for the dictionary fetch, when
-        // this call made it.
+        // AND token empties the result, plus the dictionary reads this call made.
         let mut work = MatchWork::for_cursors(&cursors);
-        work.planned_ranges += u64::from(fetched);
+        work.planned_ranges += lookup_ranges;
         Ok((cursors, work))
     }
 
@@ -641,13 +742,9 @@ impl FtsReader {
         if tokens.is_empty() {
             return Ok((Vec::new(), MatchWork::default()));
         }
-        let (dict_bytes, fetched) = match prefetched.is_some_and(|m| m.covers(tokens)) {
-            true => (None, false),
-            false => {
-                let (bytes, fetched) = self.query_dict(dict).await?;
-                (Some(bytes), fetched)
-            }
-        };
+        let (entries, lookup_ranges) = self
+            .cursor_entries(column_id, tokens, prefetched, dict)
+            .await?;
         let cursors: Vec<TermCursor> = self
             .build_term_cursors_opt(
                 column_id,
@@ -656,15 +753,16 @@ impl FtsReader {
                 CursorUse::Count,
                 None,
                 prefetched,
-                dict_bytes.as_ref().map(Bytes::as_ref),
+                entries.lookup(),
+                false,
             )
             .await?
             .into_iter()
             .flatten()
             .collect();
-        drop(dict_bytes);
+        drop(entries);
         let mut work = MatchWork::for_cursors(&cursors);
-        work.planned_ranges += u64::from(fetched);
+        work.planned_ranges += lookup_ranges;
         if cursors.len() != tokens.len() {
             return Ok((Vec::new(), work));
         }
@@ -844,37 +942,48 @@ impl FtsReader {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
+        // Read the length array now, so a read that fails is returned here
+        // rather than standing in as a column with no documents.
+        self.ensure_norms(column_id).await?;
         let dict = Self::open_dict(dict_bytes)?;
         let col_meta = &self.columns[column_id as usize];
         let entries: Vec<Option<DictEntry>> = tokens
             .iter()
             .map(|token| dict.lookup(&make_key(&col_meta.name, token)))
             .collect();
+        let norms = HeadNorms::of(col_meta);
         let cursors = self
             .build_term_cursors_opt(
                 column_id,
                 tokens,
                 QueryIdf::ThisFile,
-                CursorUse::Score,
+                norms.cursor_use(),
                 None,
                 None,
-                Some(dict_bytes),
+                TermLookup::Whole(dict_bytes),
+                false,
             )
             .await?;
-        let norms = col_meta.dl_norm_k1();
         Ok(entries
             .into_iter()
             .zip(cursors)
             .map(|(entry, cursor)| {
                 let mut cursor = cursor?;
+                let entry = entry?;
+                let long = matches!(entry, DictEntry::Pfor { short: false, .. });
+                let positions = (long && col_meta.positions)
+                    .then(|| TermMeta::parse_head(&cursor.bytes, 0, true).ok())
+                    .flatten()
+                    .map(|(meta, _)| (meta.positions_offset, meta.positions_length));
                 // A depth of zero is read as one: an empty head would read
                 // as a term no document carries.
                 let (head, bound) = self.head_of(&mut cursor, norms, head_depth.max(1));
                 Some(TermIndexFact {
                     df: cursor.df,
                     bound,
-                    entry: entry?,
+                    entry,
                     head,
+                    positions,
                 })
             })
             .collect())
@@ -885,7 +994,12 @@ impl FtsReader {
     /// the term's bound here. Blocks whose maximum cannot beat the running
     /// `depth`-th impact are skipped undecoded, as the single-term search
     /// skips them; the cursor is consumed.
-    fn head_of(&self, cursor: &mut TermCursor, norms: &NormTable, depth: usize) -> (TermHead, f32) {
+    fn head_of(
+        &self,
+        cursor: &mut TermCursor,
+        norms: HeadNorms<'_>,
+        depth: usize,
+    ) -> (TermHead, f32) {
         // A common term keeps its proportional share, as a build's head
         // does, so a table rebuilt from its superfiles gets the heads a
         // fresh build would.
@@ -894,16 +1008,15 @@ impl FtsReader {
         // term has, up to the depth and the tail.
         let mut heap: BinaryHeap<TopKEntry<(FtsDocId, u32)>> =
             BinaryHeap::with_capacity((depth + 1).min(cursor.df as usize + 1));
-        let buckets = norms.buckets();
         // The largest tf per length bucket over every document: no block
         // is skipped, since a skipped one could hold a bucket's largest.
         let mut bucket_max = [0u32; LEN_BUCKETS];
         while !cursor.is_exhausted() {
             let doc = cursor.current_doc_id();
             let tf = cursor.current_tf();
-            let slot = &mut bucket_max[usize::from(buckets[doc as usize])];
+            let slot = &mut bucket_max[usize::from(norms.bucket(doc))];
             *slot = (*slot).max(tf);
-            let score = bm25::score_with_dl_norm_k1(cursor.idf_weight, tf, norms.get(doc));
+            let score = norms.rank(cursor.idf_weight, tf, doc);
             if heap.len() <= depth {
                 heap.push(TopKEntry(score, (FtsDocId::new(doc), tf)));
             } else if let Some(mut worst) = heap.peek_mut()
@@ -915,12 +1028,12 @@ impl FtsReader {
         }
         // The key of a document, as the term index orders its tiers, at
         // the average length and parameters this file scores at.
-        let key = |(id, tf): (FtsDocId, u32)| bm25::tf_factor(tf, norms.get(id.get()));
+        let key = |(id, tf): (FtsDocId, u32)| bm25::tf_factor(tf, norms.norm(id.get()));
         let mut hits = Vec::new();
         let (bound, tail) = finish_head(&mut heap, depth, &mut hits, key);
         let docs = hits
             .into_iter()
-            .map(|((id, tf), _)| (id.get(), tf, buckets[id.get() as usize]))
+            .map(|((id, tf), _)| (id.get(), tf, norms.bucket(id.get())))
             .collect();
         let buckets = bucket_max
             .iter()
@@ -967,6 +1080,7 @@ impl FtsReader {
         entries.truncate(limit);
         self.ensure_norms(column_id).await?;
         let col_meta = &self.columns[column_id as usize];
+        let norms = HeadNorms::of(col_meta);
         let mut out = Vec::with_capacity(entries.len());
         let mut with_postings: Vec<usize> = Vec::new();
         for (term, entry) in entries {
@@ -976,8 +1090,8 @@ impl FtsReader {
                     // bound, the head is that document, and nothing is left
                     // out.
                     let tf = col_meta.inline_tf(tf);
-                    let bound = bm25::tf_factor(tf, col_meta.dl_norm_k1().get(doc_id));
-                    let bucket = col_meta.dl_norm_k1().buckets()[doc_id as usize];
+                    let bound = bm25::tf_factor(tf, norms.norm(doc_id));
+                    let bucket = norms.bucket(doc_id);
                     let head = TermHead {
                         docs: vec![(doc_id, tf, bucket)],
                         tail: 0.0,
@@ -988,6 +1102,7 @@ impl FtsReader {
                         bound,
                         entry,
                         head,
+                        positions: None,
                     })
                 }
                 DictEntry::Pfor { .. } => {
@@ -1032,35 +1147,70 @@ impl FtsReader {
         column: &str,
         tokens: &[&str],
     ) -> Result<(Vec<u64>, MatchWork), FtsError> {
-        self.term_dfs_with_dict(column, tokens, &QueryDict::default())
-            .await
+        let keys = self.term_keys(column, tokens)?;
+        if keys.is_empty() {
+            return Ok((Vec::new(), MatchWork::default()));
+        }
+        let (dict_bytes, fetched) = self.query_dict(&QueryDict::default()).await?;
+        let dict = Self::open_dict(&dict_bytes)?;
+        let entries = keys.iter().map(|key| dict.lookup(key)).collect();
+        let work = MatchWork {
+            planned_ranges: u64::from(fetched),
+            ..MatchWork::default()
+        };
+        self.dfs_of_entries(entries, work).await
     }
 
-    /// [`Self::term_dfs`] with the dictionary read through `dict`, which may already hold it.
+    /// [`Self::term_dfs`] for an estimate: from the whole dictionary when a
+    /// step reads it whole (see [`Self::reads_dict_whole`]), and otherwise
+    /// from the dictionary blocks the tokens fall in. The estimate decides whether the index is
+    /// read at all, so when it says no, the scan has downloaded a few blocks
+    /// rather than a dictionary it never uses.
     pub(crate) async fn term_dfs_with_dict(
         &self,
         column: &str,
         tokens: &[&str],
         dict: &QueryDict,
     ) -> Result<(Vec<u64>, MatchWork), FtsError> {
-        let column_id = self.resolve_column_id(column)?;
-        if tokens.is_empty() {
+        let keys = self.term_keys(column, tokens)?;
+        if keys.is_empty() {
             return Ok((Vec::new(), MatchWork::default()));
         }
-        let (dict_bytes, fetched) = self.query_dict(dict).await?;
-        let dict = Self::open_dict(&dict_bytes)?;
-        let col_meta = &self.columns[column_id as usize];
+        let mut work = MatchWork::default();
+        let entries = if self.reads_dict_whole(dict) {
+            // The dictionary read counts once, when this call made it.
+            let (dict_bytes, fetched) = self.query_dict(dict).await?;
+            work.planned_ranges += u64::from(fetched);
+            let dict = Self::open_dict(&dict_bytes)?;
+            keys.iter().map(|key| dict.lookup(key)).collect()
+        } else {
+            self.block_entries(&keys, &mut work).await?
+        };
+        self.dfs_of_entries(entries, work).await
+    }
 
-        // First pass — pure in-memory dictionary lookups. Absent and inline
-        // tokens get their df here; each PFOR token's header range is
-        // collected for the single batched fetch below, remembering
-        // which token slot it fills so results scatter back in order.
-        let mut dfs = vec![0u64; tokens.len()];
+    /// The dictionary key of each of `tokens` in `column`.
+    fn term_keys(&self, column: &str, tokens: &[&str]) -> Result<Vec<Vec<u8>>, FtsError> {
+        let column_id = self.resolve_column_id(column)?;
+        let name = &self.columns[column_id as usize].name;
+        Ok(tokens.iter().map(|token| make_key(name, token)).collect())
+    }
+
+    /// The document frequency of each dictionary entry (`None` for a term
+    /// the dictionary lacks), adding the header reads to `work`.
+    async fn dfs_of_entries(
+        &self,
+        entries: Vec<Option<DictEntry>>,
+        mut work: MatchWork,
+    ) -> Result<(Vec<u64>, MatchWork), FtsError> {
+        // Absent and inline terms get their df here; each PFOR term's
+        // header range is collected for the single batched fetch below,
+        // remembering which slot it fills so results scatter back in order.
+        let mut dfs = vec![0u64; entries.len()];
         let mut header_ranges: Vec<(usize, usize)> = Vec::new();
         let mut pfor_slots: Vec<(usize, bool)> = Vec::new();
-        for (i, token) in tokens.iter().enumerate() {
-            let key = make_key(&col_meta.name, token);
-            match dict.lookup(&key) {
+        for (i, entry) in entries.into_iter().enumerate() {
+            match entry {
                 None => {}
                 Some(packed) => match packed {
                     DictEntry::Inline { .. } => dfs[i] = 1,
@@ -1085,13 +1235,7 @@ impl FtsReader {
 
         // One coalesced fetch for every PFOR header; `df` is its first 4
         // bytes. Each header is one planned range (pre-coalesce), and its
-        // bytes count as indexed work — the walk read them. The dictionary read counts once, when this
-        // call made it.
-        let mut work = MatchWork {
-            postings_bytes: 0,
-            planned_ranges: u64::from(fetched),
-            kernel_cpu_ns: 0,
-        };
+        // bytes count as indexed work — the walk read them.
         if !header_ranges.is_empty() {
             let fetched = self.fetch_term_postings(&header_ranges).await?;
             work.planned_ranges += header_ranges.len() as u64;
@@ -1215,6 +1359,52 @@ impl FtsReader {
     }
 }
 
+/// The documents `cursors` (one term's, or none) hold in a blob of `n_docs` documents, as a
+/// bitmap. A term holding at least one document in [`DENSE_TERM_SHARE`] has its postings ORed
+/// straight into a bitset of the blob's documents, which becomes the bitmap whole: no list of its
+/// documents is made. A keyword value is often such a term, a sizeable share of a merged file's
+/// millions of documents. A rarer term is listed and appended.
+fn term_bitmap(cursors: Vec<TermCursor>, n_docs: u32) -> Result<RoaringBitmap, FtsError> {
+    match cursors.as_slice() {
+        [cursor] if cursor.df.saturating_mul(DENSE_TERM_SHARE) >= u64::from(n_docs) => {
+            // The bitset spans this blob's documents; a list reaching past them is a
+            // damaged blob, refused before it can index out of the bitset.
+            let last = match cursor.predecoded {
+                true => cursor.block_doc_ids[..cursor.block_n].iter().max().copied(),
+                false => cursor.blocks.last().map(|block| block.last_doc_id),
+            };
+            if last.is_some_and(|doc| doc >= n_docs) {
+                return Err(FtsError::Read(ReadError::Malformed(
+                    "fts posting names a document past the blob's end".into(),
+                )));
+            }
+            let mut bits = vec![0u64; n_docs as usize / u64::BITS as usize + 1];
+            or_cursors_into_bitset(&mut bits, &cursors);
+            Ok(bitset_bitmap(&bits))
+        }
+        _ => {
+            let docs = or_merge_unranked(cursors);
+            // The ids stand for rows where the blob is in row order: one past the blob's
+            // end is a damaged blob, refused before it names a row the file does not hold.
+            if docs.last().is_some_and(|&doc| doc >= n_docs) {
+                return Err(FtsError::Read(ReadError::Malformed(
+                    "fts posting names a document past the blob's end".into(),
+                )));
+            }
+            Ok(RoaringBitmap::from_sorted_iter(docs.iter().copied())
+                .unwrap_or_else(|_| docs.into_iter().collect()))
+        }
+    }
+}
+
+/// The documents any of `cursors` holds, in blob ids, ascending.
+fn or_blob_ids(cursors: Vec<TermCursor>) -> Vec<FtsDocId> {
+    or_merge_unranked(cursors)
+        .into_iter()
+        .map(FtsDocId::new)
+        .collect()
+}
+
 /// The posting form one term takes in one file — see
 /// [`FtsReader::term_layout`].
 #[cfg(any(test, feature = "test-helpers"))]
@@ -1236,6 +1426,28 @@ pub struct TermLayout {
     pub bitset_blocks: usize,
     /// Blocks of consecutive doc ids, stored with no doc payload.
     pub run_blocks: usize,
+}
+
+/// The dictionary entries [`FtsReader::cursor_entries`] found for a cursor build.
+enum CursorEntries {
+    /// The memo holds every token.
+    Memo,
+    /// The whole dictionary.
+    Whole(Bytes),
+    /// Each token's entry, in the tokens' order: `None` for one the memo holds or the dictionary
+    /// lacks.
+    Entries(Vec<Option<DictEntry>>),
+}
+
+impl CursorEntries {
+    fn lookup(&self) -> TermLookup<'_> {
+        match self {
+            // Every token is the memo's: the build reads no dictionary.
+            Self::Memo => TermLookup::Read,
+            Self::Whole(bytes) => TermLookup::Whole(bytes),
+            Self::Entries(entries) => TermLookup::Entries(entries),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2108,6 +2320,66 @@ mod tests {
     /// computing an idf for it.
     ///
     /// Sparse columns miss whole superfiles — a compaction or a repair
+    /// A `json_path` column whose documents in a file hold no bare word
+    /// (`{}` in every row) has only zero-length documents, and keeps no
+    /// per-document table; its path terms still have documents. The
+    /// term-index walk gives each of them a head at the zero-length norm,
+    /// for a term with postings and for an inline one alike.
+    #[tokio::test]
+    async fn term_heads_of_a_json_column_with_no_words() {
+        const N_DOCS: u32 = 40;
+        let mut b = FtsBuilder::new();
+        b.register_column_with_tokenizer(
+            "body".into(),
+            false,
+            Arc::new(crate::superfile::fts::json_path::JsonPathTokenizer::default()),
+            bm25::Bm25Params::STANDARD,
+        )
+        .expect("register");
+        // No document has a word: an empty key over an empty object in
+        // every row but the last, and nested empty arrays in that one.
+        for row in 0..N_DOCS {
+            b.add_doc(0, row, r#"{"":{}}"#).expect("add");
+        }
+        b.add_doc(0, N_DOCS, "[[]]").expect("add");
+        let blob = Bytes::from(b.finish().expect("finish"));
+        let json = r#"[{"name":"body","tokenizer":"json_path","k1":1.2,"b":0.75}]"#;
+        let r = FtsReader::open(blob, json).expect("open");
+        let dict_bytes = r.dict_bytes_async().await.expect("dict");
+        let facts = r
+            .term_index_facts_after(&dict_bytes, "body", None, 64, 4)
+            .await
+            .expect("facts");
+        assert!(
+            r.columns[0].length_stats().n_scored_docs == 0,
+            "no document has a word"
+        );
+        let params = r.column_params("body").expect("params");
+        let avgdl = r.column_baked_avgdl("body").expect("avgdl");
+        let zero = params.dl_norm_k1(bm25::dequantize_len(bm25::quantize_len(0)), avgdl);
+        let mut kinds = (false, false);
+        for (term, fact) in facts {
+            let term = String::from_utf8_lossy(&term).into_owned();
+            let fact = fact.unwrap_or_else(|| panic!("{term:?} has a fact"));
+            match fact.entry {
+                DictEntry::Inline { .. } => kinds.0 = true,
+                DictEntry::Pfor { .. } => kinds.1 = true,
+            }
+            assert!(!fact.head.docs.is_empty(), "{term:?} has a head");
+            for &(row, _, bucket) in &fact.head.docs {
+                assert_eq!(bucket, bm25::quantize_len(0), "{term:?} row {row}");
+            }
+            let best = fact
+                .head
+                .docs
+                .iter()
+                .map(|&(_, tf, _)| bm25::tf_factor(tf, zero))
+                .fold(0.0f32, f32::max);
+            assert_eq!(fact.bound, best, "{term:?}: the bound is the best key");
+        }
+        assert_eq!(kinds, (true, true), "an inline term and one with postings");
+    }
+
     /// The head the term-index walk reports for a term is the engine's own
     /// top-m for that term, with the first document left out as the tail:
     /// the same documents, scores and order the ranked search gives.
@@ -2429,7 +2701,7 @@ mod tests {
                     .expect("listed");
                 let listed: RoaringBitmap = listed.iter().map(|id| id.get()).collect();
                 let (bitmap, _) = r
-                    .term_blob_id_bitmap("body", term, None, &QueryDict::default())
+                    .term_blob_id_bitmap("body", term, None, &QueryDict::default(), None)
                     .await
                     .expect("bitmap");
                 assert_eq!(bitmap, listed, "{term}, reordered: {}", order.is_some());
@@ -2442,22 +2714,32 @@ mod tests {
     const DAMAGED_CLAIMED_DOCS: u32 = 1_000;
 
     #[tokio::test]
-    async fn a_dense_term_whose_postings_pass_the_blob_is_refused() {
-        // A blob of DAMAGED_DOCS documents, each holding `all`, read as though it held only
-        // DAMAGED_CLAIMED_DOCS, so the term's postings name documents past its end:
-        // - the term, dense enough for the bitset, is refused as malformed;
-        // - it is not ORed into a bitset too short for it.
-        // This test pins the check before the bitset is filled.
-        let docs: Vec<&str> = (0..DAMAGED_DOCS).map(|_| "all").collect();
+    async fn a_term_whose_postings_pass_the_blob_is_refused() {
+        // A blob of DAMAGED_DOCS documents, each holding `all` and the last also `rare`, read as
+        // though it held only DAMAGED_CLAIMED_DOCS, so both terms' postings name documents past
+        // its end:
+        // - `all`, dense enough for the bitset, is refused as malformed, not ORed into a bitset
+        //   too short for it;
+        // - `rare`, listed, is refused as malformed, not returned naming a row the file does not
+        //   hold.
+        // This test pins the check on each way the bitmap is built.
+        let docs: Vec<&str> = (0..DAMAGED_DOCS)
+            .map(|n| match n + 1 == DAMAGED_DOCS {
+                true => "all rare",
+                false => "all",
+            })
+            .collect();
         let (blob, json) = build_standard_blob_with(&docs, None);
         let mut r = FtsReader::open(blob, &json).expect("open");
         r.n_docs = DAMAGED_CLAIMED_DOCS;
-        let refused = r
-            .term_blob_id_bitmap("body", "all", None, &QueryDict::default())
-            .await;
-        assert!(
-            matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),
-            "{refused:?}"
-        );
+        for term in ["all", "rare"] {
+            let refused = r
+                .term_blob_id_bitmap("body", term, None, &QueryDict::default(), None)
+                .await;
+            assert!(
+                matches!(refused, Err(FtsError::Read(ReadError::Malformed(_)))),
+                "{term}: {refused:?}"
+            );
+        }
     }
 }

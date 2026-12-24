@@ -127,7 +127,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-mod datafusion_pool;
+pub(crate) mod datafusion_pool;
 mod kept;
 mod resident;
 mod statement;
@@ -138,12 +138,14 @@ pub(crate) use kept::{KeptMemory, kept_covers, register_kept, release_could_cove
 #[cfg(test)]
 pub(crate) use resident::HandBack;
 pub(crate) use resident::{
-    LONGEST_REST, ROOM_WAIT, hand_back_freed, over_process_limit, process_limit,
-    process_limit_exceeded, process_over_limit, process_over_limit_after_hand_back,
-    recent_anon_rss_bytes, recent_anon_rss_reading, stopped_lately, tolerance,
+    LONGEST_REST, ROOM_WAIT, hand_back_freed, hand_back_freed_everywhere, handed_back_since,
+    over_process_limit, over_process_limit_while_draining, process_limit, process_limit_exceeded,
+    process_over_limit, process_over_limit_after_hand_back, recent_anon_rss_bytes,
+    recent_anon_rss_reading, stopped_lately, tolerance,
 };
 pub(crate) use statement::{
     StatementMemory, a_running_statement_accounts_for, collect_unless_stopped, metered,
+    stopped_statements_hold,
 };
 
 test_visible! {

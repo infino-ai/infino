@@ -49,12 +49,19 @@ use datafusion::{
     datasource::provider_as_source,
     error::{DataFusionError, Result as DfResult},
     execution::{TaskContext, context::ExecutionProps},
-    logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType},
+    logical_expr::{
+        Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType,
+        physical_planning_context::PhysicalPlanningContext,
+    },
     physical_expr::{PhysicalExpr, create_physical_expr},
     physical_plan::{ExecutionPlan, execute_stream},
     scalar::ScalarValue,
 };
-use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
+use futures::{
+    FutureExt, StreamExt, TryStreamExt,
+    future::{BoxFuture, try_join},
+    stream,
+};
 use object_store::{ObjectStore, path::Path as ObjPath};
 use parquet::{
     arrow::{
@@ -63,7 +70,7 @@ use parquet::{
             ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
             RowSelectionPolicy, statistics::StatisticsConverter,
         },
-        async_reader::{AsyncFileReader, ParquetObjectReader, ParquetRecordBatchStreamBuilder},
+        async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder},
     },
     errors::{ParquetError, Result as ParquetResult},
     file::{
@@ -74,22 +81,27 @@ use parquet::{
 };
 use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
-use tokio::{sync::Semaphore, task::JoinError, time::sleep};
+use tokio::{
+    sync::Semaphore,
+    task::JoinError,
+    time::{self, sleep},
+};
 use tracing::{Instrument, Span, warn};
 
 use crate::{
     error::{capped_column_list, closest_name},
     memory::{
         ConnectionMemoryBudget, LONGEST_REST, ROOM_WAIT, StatementMemory,
-        a_running_statement_accounts_for, collect_unless_stopped, hand_back_freed, kept_covers,
-        metered, over_process_limit, process_limit, process_limit_exceeded, process_over_limit,
-        process_over_limit_after_hand_back, release_could_cover, release_kept,
+        a_running_statement_accounts_for, collect_unless_stopped, hand_back_freed,
+        hand_back_freed_everywhere, handed_back_since, kept_covers, metered, over_process_limit,
+        over_process_limit_while_draining, process_limit, process_limit_exceeded,
+        process_over_limit, process_over_limit_after_hand_back, release_could_cover, release_kept,
         stop::{current as current_stop, stopping},
-        stopped_lately, tolerance,
+        stopped_lately, stopped_statements_hold, tolerance,
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
-        op_stats::{OpStatsCollector, attached_to_future, timed_section},
+        op_stats::{self, OpStatsCollector, attached_to_future, timed_future, timed_section},
         rss::{status_anon_rss_bytes, total_memory_bytes},
     },
     superfile::{
@@ -113,7 +125,11 @@ use crate::{
                 fields_exec::Bm25FieldsTable, fts_exec::Bm25Table, hybrid_exec::HybridSearchTable,
                 match_exec::MatchTable, metered_exec::MeteredExec, vector_exec::VectorSearchTable,
             },
+            json_field::JsonField,
+            json_functions::field_texts_of,
+            provider::dictionary_walk_pays,
             read_ahead::BUDGET_SHARE_PERCENT,
+            store_reader::StoreReader,
             superfile_reader::superfile_reader,
             vector::row_id_from_manifest_entry,
             widening::{OVER_FETCH_GROWTH_NONE_PASSED, next_want},
@@ -341,7 +357,7 @@ impl TableProvider for CallScopedTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -393,6 +409,16 @@ const ROOM_DIVISOR: u64 = 10;
 /// since.
 const FUTILE_ROOM_BACKOFF: Duration = Duration::from_millis(100);
 
+/// How long it waits at most while statements stopped earlier still hold more than the process is
+/// over by. Their work ends only where each task next waits, so the more partitions and the busier
+/// the runtime, the longer that takes: a union of 50 aggregates on 16 cores takes most of a second.
+const DRAIN_WAIT: Duration = Duration::from_secs(10);
+
+/// How long that wait goes on without what the stopped statements hold falling: their work ends
+/// task by task, so a drain that stops falling has a task stuck in a long poll, and a statement
+/// waiting longer would only hold what it holds (an update or delete holds its table's writer).
+const DRAIN_STALL: Duration = ROOM_WAIT;
+
 /// While memory is given back for a running statement, the process may grow by [`tolerance`] over
 /// this before the statement is refused. Counted from where the process is, not from the limit: a
 /// statement just stopped can leave it well past the limit without anything growing.
@@ -430,12 +456,19 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
     let limit = process_limit();
     if let Some(limit) = limit
         && process_over_limit(limit).is_some()
-        && let Some(anon) = still_over_after_waiting(|kept, longest_rest| {
-            still_over_after_making_room(limit, kept, longest_rest)
-        })
+        && let Some(anon) = still_over_after_waiting(
+            limit,
+            stopped_statements_hold,
+            handed_back_since,
+            |kept, longest_rest| still_over_after_making_room(limit, kept, longest_rest),
+        )
         .await
     {
-        return Err(over_process_limit(anon, limit));
+        return Err(over_process_limit_while_draining(
+            anon,
+            limit,
+            stopped_statements_hold(),
+        ));
     }
     let running = NoteIfStopped(StatementMemory::start());
     let unfinished = running.0.stop().clone().drop_guard();
@@ -449,7 +482,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                 (anon, limit) = passing(limit) => {
                     let excess = anon - limit;
                     let tolerance = tolerance(limit);
-                    if running.0.is_outweighed(excess) {
+                    if running.0.is_outweighed(excess, tolerance) {
                         if excess < tolerance {
                             continue;
                         }
@@ -469,7 +502,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     };
                     // A larger statement may have grown meanwhile, and be the one to stop.
                     if let Some(anon) = over
-                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit))
+                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit, tolerance))
                     {
                         return Err(over_process_limit(anon, limit));
                     }
@@ -499,6 +532,38 @@ pub(crate) fn spawn_for_statement<T: Send + 'static>(
     SpawnedTask::spawn(stopping(current_stop(), attached_to_future(op_stats, work)))
 }
 
+/// Run `futures` each on a task of its own, at most `limit` at a time, and return their outputs
+/// in input order (see [`try_join_bounded`]).
+///
+/// Joined in one task, the futures share its thread: whatever each decodes once its reads are in
+/// runs one after another on a single core, however many files are read at once. On tasks of their
+/// own, the runtime's threads decode them side by side. Each task carries the statement's stop, its
+/// collector, whose CPU it bills (the task runs outside the polls that bill a statement), and the
+/// current span; a task dropped unfinished, on the first error or a cancel, is aborted.
+pub(crate) async fn try_join_tasks<I, F, T>(futures: I, limit: usize) -> DfResult<Vec<T>>
+where
+    I: IntoIterator<Item = F>,
+    F: Future<Output = DfResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let (stop, collector) = (current_stop(), op_stats::current());
+    try_join_bounded(
+        futures.into_iter().map(|work| {
+            let work = timed_future(collector.clone(), work.in_current_span());
+            let task = SpawnedTask::spawn(stopping(
+                stop.clone(),
+                attached_to_future(collector.clone(), work),
+            ));
+            async move {
+                task.await
+                    .map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))?
+            }
+        }),
+        limit,
+    )
+    .await
+}
+
 /// The result of a statement whose task ended.
 fn finished<T>(statement: &StatementMemory, joined: Result<T, JoinError>) -> DfResult<T> {
     statement.finish();
@@ -523,22 +588,45 @@ impl Drop for NoteIfStopped {
     }
 }
 
-/// `make_room`'s reading of the process, tried again for up to [`ROOM_WAIT`]. Only for a statement
-/// not yet started, which holds no memory while it waits. Only the first try may let go of what is
-/// kept: the later ones wait for stopped statements to let theirs go. The last one takes no more
-/// rest after a slow hand-back, so the statement is not refused for memory freed since that one.
+/// `make_room`'s reading of the process, tried again for up to [`ROOM_WAIT`], or for up to
+/// [`DRAIN_WAIT`] while what stopped statements still hold (`draining`) covers how far the process
+/// is over `limit` and has fallen in the last [`DRAIN_STALL`]. Only for a statement not yet
+/// started, which holds no memory while it waits, so it never waits on itself. Only the first try
+/// may let go of what is kept: the later ones wait for stopped statements to let theirs go.
+///
+/// Whether a try is the last is known before it runs, from the reading before it. The last takes
+/// no more rest after a slow hand-back, so the statement is not refused for memory freed since
+/// that one, unless a hand-back started (`handed_back_since`) after this statement's first try
+/// ended: that one, its own or another statement's, gave back what was freed while it waited.
+/// Statements waiting together so share one more hand-back, not one each. The tries before it
+/// rest, however long the drain lasts.
 async fn still_over_after_waiting<F: Future<Output = Option<u64>>>(
+    limit: u64,
+    draining: impl Fn() -> u64,
+    handed_back_since: impl Fn(Instant) -> bool,
     mut try_room: impl FnMut(Kept, Duration) -> F,
 ) -> Option<u64> {
-    let give_up = Instant::now() + ROOM_WAIT;
-    let mut kept = Kept::MayGoUnlessHeld;
+    let started = time::Instant::now();
+    let (mut lowest, mut fell) = (draining(), started);
+    let (mut kept, mut waiting_since, mut over) = (Kept::MayGoUnlessHeld, None, None);
     loop {
-        let last = Instant::now() >= give_up;
-        let longest_rest = if last { Duration::ZERO } else { LONGEST_REST };
-        let over = try_room(mem::replace(&mut kept, Kept::Stays), longest_rest).await?;
-        if last {
-            return Some(over);
+        let now = draining();
+        if now < lowest {
+            (lowest, fell) = (now, time::Instant::now());
         }
+        let waited = started.elapsed();
+        let drains = waited < DRAIN_WAIT
+            && fell.elapsed() < DRAIN_STALL
+            && over.is_some_and(|anon: u64| now >= anon.saturating_sub(limit));
+        let last = waited >= ROOM_WAIT && !drains;
+        let rests = !last || waiting_since.is_some_and(&handed_back_since);
+        let longest_rest = if rests { LONGEST_REST } else { Duration::ZERO };
+        let anon = try_room(mem::replace(&mut kept, Kept::Stays), longest_rest).await?;
+        if last {
+            return Some(anon);
+        }
+        waiting_since.get_or_insert_with(Instant::now);
+        over = Some(anon);
         sleep(FUTILE_ROOM_BACKOFF).await;
     }
 }
@@ -587,7 +675,7 @@ impl Kept {
 /// the process's memory if it is still over, and how long its purges took. Letting kept memory go takes
 /// a second purge, to see how far the process shrank: on glibc each can take 200 ms on a heap of 5 GB.
 fn make_room(limit: u64, kept: Kept) -> (Option<u64>, Duration) {
-    let mut purging = hand_back_freed();
+    let mut purging = hand_back_freed_everywhere();
     let Some(anon) = process_over_limit(limit) else {
         return (None, purging);
     };
@@ -648,9 +736,11 @@ pub(crate) fn harvest_datafusion_metrics(
 }
 
 /// Resolve `hits` to one `RecordBatch`, with `projection` naming the
-/// output columns (any of `_id`, the visible scalar columns, or the
-/// trailing `score`); `None` returns the engine-native `_id` + `score`
-/// pair. Names are resolved to output-schema indices and forwarded to
+/// output columns (any of `_id`, the visible scalar columns, the
+/// trailing `score`, or a field of a JSON column by the name the search
+/// functions take for it); `None` returns the engine-native `_id` + `score`
+/// pair. A field is read from its column's documents as `json_field_text`
+/// reads it. Names are resolved to output-schema indices and forwarded to
 /// [`resolve_hits`], which decodes only the projected columns. Shared
 /// by every public row-returning search method (`bm25_search`,
 /// `vector_search`, `token_match`, `exact_match`); `what` labels error
@@ -670,6 +760,12 @@ pub(crate) async fn resolve_hits_named(
     // bare call never touches user-column data pages — projecting
     // those is an explicit opt-in by name.
     let id_column = reader.options().id_column.clone();
+    let bare: [&str; 2] = [id_column.as_str(), SCORE_COLUMN];
+    let names: &[&str] = projection.unwrap_or(&bare);
+    // A field of a JSON column is read from that column, so the column is
+    // what the hits are resolved for.
+    let (columns, fields) = field_projection(reader.manifest(), names, &output_schema)?;
+    let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
     // Resolving a projected name to a column is caller-input validation, not
     // query execution: the single-table search methods run their own kernels
     // (no SQL engine involved), so an unknown column must read as a bad request
@@ -677,12 +773,88 @@ pub(crate) async fn resolve_hits_named(
     // failure. The same check runs early (before any search I/O) at the search
     // entry points via [`validate_projection`]; this call is the one source of
     // truth so the two never drift.
-    let indices = validate_projection(projection, id_column.as_str(), &output_schema)?;
+    let indices = validate_projection(Some(&columns), id_column.as_str(), &output_schema)?;
     // Past name resolution, a failure is ours reading the projected columns;
     // keep it typed so a storage fault or budget refusal keeps its class.
-    resolve_hits(reader, hits, &scalar_schema, &output_schema, Some(&indices))
+    let batch = resolve_hits(reader, hits, &scalar_schema, &output_schema, Some(&indices))
         .await
-        .map_err(QueryError::DataFusion)
+        .map_err(QueryError::DataFusion)?;
+    with_fields(batch, names, &fields)
+}
+
+/// `names`, a search's projection, with each field of a JSON column among
+/// them asked as that column, and beside each name the field it names
+/// (`None` for a column). A name the search output carries is a column;
+/// any other is a field when [`JsonField::resolve`] reads it as one, as the
+/// search functions do, and is otherwise left for [`validate_projection`]
+/// to refuse as an unknown column.
+fn field_projection(
+    manifest: &ManifestSnapshot,
+    names: &[&str],
+    output_schema: &SchemaRef,
+) -> Result<(Vec<String>, Vec<Option<JsonField>>), QueryError> {
+    let mut columns = Vec::with_capacity(names.len());
+    let mut fields = Vec::with_capacity(names.len());
+    for &name in names {
+        let field = match output_schema.index_of(name) {
+            Ok(_) => None,
+            Err(_) => JsonField::resolve(manifest, name)?,
+        };
+        if let Some(field) = &field
+            && output_schema.index_of(&field.column).is_err()
+        {
+            return Err(QueryError::InvalidQuery(format!(
+                "'{name}': the JSON column '{}' holds no stored text to read the field from",
+                field.column
+            )));
+        }
+        columns.push(
+            field
+                .as_ref()
+                .map_or(name, |f| f.column.as_str())
+                .to_owned(),
+        );
+        fields.push(field);
+    }
+    Ok((columns, fields))
+}
+
+/// `batch`, the hits' columns for `names` with each field's JSON column in
+/// its place ([`field_projection`]), with each field read from that
+/// column's documents under its own name, as `json_field_text` reads it.
+fn with_fields(
+    batch: RecordBatch,
+    names: &[&str],
+    fields: &[Option<JsonField>],
+) -> Result<RecordBatch, QueryError> {
+    if fields.iter().all(Option::is_none) {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    let mut out_fields = Vec::with_capacity(names.len());
+    let mut columns = Vec::with_capacity(names.len());
+    for (at, (name, field)) in names.iter().zip(fields).enumerate() {
+        match field {
+            None => {
+                out_fields.push(schema.field(at).as_ref().clone());
+                columns.push(Arc::clone(batch.column(at)));
+            }
+            Some(field) => {
+                let keys: Vec<&str> = field.keys.iter().map(String::as_str).collect();
+                columns.push(
+                    field_texts_of(batch.column(at), Some(&keys))
+                        .map_err(QueryError::DataFusion)?,
+                );
+                out_fields.push(Field::new(*name, DataType::LargeUtf8, true));
+            }
+        }
+    }
+    RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(out_fields)),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(QueryError::internal)
 }
 
 /// Resolve each projected column name to its index in the search output
@@ -750,12 +922,75 @@ impl SupertableReader {
     /// so the two share one source of truth and the error message is identical.
     pub(crate) fn check_projection(&self, projection: Option<&[&str]>) -> Result<(), QueryError> {
         let output_schema = self.manifest().scored_schema();
-        validate_projection(
-            projection,
-            self.options().id_column.as_str(),
-            &output_schema,
-        )?;
+        let id_column = self.options().id_column.as_str();
+        let bare: [&str; 2] = [id_column, SCORE_COLUMN];
+        let names: &[&str] = projection.unwrap_or(&bare);
+        let (columns, _) = field_projection(self.manifest(), names, &output_schema)?;
+        let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+        validate_projection(Some(&columns), id_column, &output_schema)?;
         Ok(())
+    }
+}
+
+/// The most hits a search checks against a `LIKE` before it may walk dictionaries instead. A word
+/// one hit in a hundred holds fills a `k` of 10 within it. It is under 16 times the second round of
+/// 160, so a search with no match by then stops there.
+const BEFORE_WALK_MAX_HITS: usize = 2_500;
+
+/// What a ranked text search narrows by. A `LIKE` that takes a walk of whole dictionaries is left
+/// out of `first`: checking the text of the search's own rows is cheaper when a common word fills
+/// `k` early, or when the search matches few rows.
+pub(crate) struct SearchPlans {
+    pub(crate) first: CandidatePlan,
+    /// The plan with those walks, for a search that comes back short. `None` when there are none.
+    walked: Option<CandidatePlan>,
+}
+
+impl SearchPlans {
+    /// `defers` is whether the caller checks the predicate on the rows themselves when the search
+    /// comes back short; without that the index alone bounds the search, so every walk is taken.
+    pub(crate) fn new(manifest: &ManifestSnapshot, filters: &[Expr], defers: bool) -> Self {
+        let plan = candidate_plan_for_filters(manifest, filters);
+        if !defers {
+            return Self {
+                first: plan,
+                walked: None,
+            };
+        }
+        let first = plan.without_dictionary_walks(&|_| true);
+        Self {
+            walked: (plan != first).then_some(plan),
+            first,
+        }
+    }
+
+    /// The most hits a round of the first search asks for. A walk left to take ends it sooner.
+    pub(crate) fn ceiling(&self, reader: &SupertableReader, k: usize) -> usize {
+        let ceiling = fill_ceiling(reader, k);
+        match self.walked {
+            Some(_) => ceiling.min(BEFORE_WALK_MAX_HITS.max(k)),
+            None => ceiling,
+        }
+    }
+
+    /// Whether a walk was left out of `first`.
+    pub(crate) fn defers_walk(&self) -> bool {
+        self.walked.is_some()
+    }
+
+    /// The plan to narrow by once the search came back short, its terms matching `matched`: the
+    /// walks that cost less than reading the text of those rows. `None` when no walk does.
+    pub(crate) fn walk_for(
+        &self,
+        manifest: &ManifestSnapshot,
+        matched: &CandidateScope,
+    ) -> Option<CandidatePlan> {
+        let rows = matched.n_rows();
+        let plan = self
+            .walked
+            .as_ref()?
+            .without_dictionary_walks(&|column| !dictionary_walk_pays(manifest, column, rows));
+        (plan != self.first).then_some(plan)
     }
 }
 
@@ -763,9 +998,9 @@ impl SupertableReader {
 /// candidate plan its kernel ranks within: a token-match superset over
 /// the FTS-indexed columns and a range superset over the range-indexed
 /// ones, [`Unbounded`](CandidatePlan::Unbounded) when no filter is
-/// index-resolvable. One lowering for all three search functions, so a
-/// predicate bounds `vector_search`, `bm25_search` and `hybrid_search`
-/// identically.
+/// index-resolvable. One lowering for all three search functions; each
+/// then leaves out the dictionary walks that do not pay for it where it can
+/// check its own rows instead.
 pub(crate) fn candidate_plan_for_filters(
     manifest: &ManifestSnapshot,
     filters: &[Expr],
@@ -784,6 +1019,24 @@ pub(crate) fn candidate_plan_for_filters(
         &|col| manifest.try_fts_tokenizer_for(col),
         &|col| manifest.field_id(col),
     )
+}
+
+/// [`candidate_plan_for_filters`], without the walks of a whole dictionary that cost more than
+/// reading the column's text when the search `checks_rows` of its `WHERE` itself ([`RowCheck`]):
+/// those conjuncts are then checked on its own rows. A `WHERE` it cannot check, as one on `score`,
+/// keeps every walk, so the plan alone bounds the rows it ranks.
+pub(crate) fn candidate_plan_where_walks_pay(
+    manifest: &ManifestSnapshot,
+    filters: &[Expr],
+    checks_rows: bool,
+) -> CandidatePlan {
+    let plan = candidate_plan_for_filters(manifest, filters);
+    match checks_rows {
+        true => {
+            plan.without_dictionary_walks(&|column| !dictionary_walk_pays(manifest, column, None))
+        }
+        false => plan,
+    }
 }
 
 /// The exact `WHERE` a search table function was handed, ready to run
@@ -837,8 +1090,13 @@ impl PushedPredicate {
     /// that carries every column in `self.columns`.
     pub(crate) fn bind(&self, schema: &SchemaRef) -> DfResult<BoundPredicate> {
         let df_schema = DFSchema::try_from(Arc::clone(schema))?;
-        create_physical_expr(&self.conjunction, &df_schema, &ExecutionProps::new())
-            .map(BoundPredicate)
+        create_physical_expr(
+            &self.conjunction,
+            &df_schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )
+        .map(BoundPredicate)
     }
 }
 
@@ -1405,14 +1663,25 @@ pub(crate) async fn resolve_hits(
             .copied()
             .filter(|name| *name != id_column)
             .collect();
-        let other_batch = resolve_columns(reader, hits, &other).await?;
-        let id_batch = resolve_ids_arithmetic(reader, hits).ok_or_else(|| {
-            QueryError::Internal(
-                "resolve_hits: hit set missing stable _id and span arithmetic \
-                 (cell-packed hits must carry stable_id from the search wave)"
-                    .into(),
-            )
-        })??;
+        // A hit whose `_id` neither the search stamped nor span arithmetic gives (a file whose
+        // ids are stored) has it read beside the other columns, not before them.
+        let (other_batch, id_batch) = match resolve_ids_arithmetic(reader, hits) {
+            Some(ids) => (resolve_columns(reader, hits, &other).await?, ids?),
+            None => {
+                let mut stamped = hits.to_vec();
+                let (other_batch, ()) = try_join(
+                    resolve_columns(reader, hits, &other),
+                    stamp_stable_ids(reader, &mut stamped),
+                )
+                .await?;
+                let ids = resolve_ids_arithmetic(reader, &stamped).ok_or_else(|| {
+                    QueryError::Internal(
+                        "resolve_hits: a hit is missing its stable _id after stamping".into(),
+                    )
+                })??;
+                (other_batch, ids)
+            }
+        };
         let mut fields = vec![id_batch.schema().field(0).as_ref().clone()];
         fields.extend(
             other_batch
@@ -1843,7 +2112,10 @@ async fn resolve_columns(
 /// The map from a file's own column names to the table's, when the file
 /// was written under different ones (before a rename); `None` when the
 /// file's columns are the table's and reads need no translation.
-fn file_adapter(manifest: &ManifestSnapshot, rd: &SuperfileReader) -> Option<FileSchemaMap> {
+pub(crate) fn file_adapter(
+    manifest: &ManifestSnapshot,
+    rd: &SuperfileReader,
+) -> Option<FileSchemaMap> {
     let map = FileSchemaMap::new(
         &manifest.table_schema(),
         &manifest.options.id_column,
@@ -2018,6 +2290,7 @@ async fn read_row_group_byte_source(
     names: &[&str],
     views: &[&str],
 ) -> DfResult<RecordBatch> {
+    reader.decoding_rows();
     let input = ByteSourceAsyncReader {
         source: Source::Lazy(reader.byte_source()),
         metadata: reader.parquet_metadata(),
@@ -2250,10 +2523,8 @@ fn hit_pages(
 ) -> bool {
     let (offset, len) = metadata.row_group(index).column(c).byte_range();
     let pages = metadata
-        .offset_index()
-        .and_then(|oi| oi.get(index))
-        .and_then(|cols| cols.get(c))
-        .map(|oi| oi.page_locations())
+        .page_index()
+        .and_then(|pages| pages.page_locations(index, c))
         .filter(|pages| !pages.is_empty());
     let Some(pages) = pages else {
         spans.push(offset..offset + len);
@@ -2385,6 +2656,7 @@ pub(crate) async fn take_rows_byte_source(
             }
         }
     }
+    reader.decoding_rows();
     let metadata = reader
         .parquet_metadata_with_page_index()
         .await
@@ -2823,7 +3095,7 @@ pub(crate) async fn take_rows_object_store(
     local_doc_ids: &[u32],
     names: &[&str],
 ) -> DfResult<RecordBatch> {
-    let mut object_reader = ParquetObjectReader::new(store, path).with_preload_offset_index(true);
+    let mut object_reader = StoreReader::new(store, path).with_preload_offset_index(true);
     if let Some(size) = file_size.filter(|&s| s > 0) {
         // Skip the size-discovery HEAD when the manifest already knows it.
         object_reader = object_reader.with_file_size(size);
@@ -3167,7 +3439,7 @@ mod tests {
         execution::memory_pool::MemoryConsumer,
         prelude::{col, lit},
     };
-    use futures::future::{pending, ready};
+    use futures::future::{join_all, pending, ready};
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload, memory, path::Path as ObjPath};
     use parquet::{
         arrow::{ArrowSchemaConverter, ArrowWriter},
@@ -3183,6 +3455,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    use crate::runtime_bridge::{asking_for_collects_alone, collects_asked};
     use crate::{
         memory::HandBack,
         runtime_bridge::shared_io_runtime,
@@ -3433,8 +3707,12 @@ mod tests {
             .with_page_index_policy(PageIndexPolicy::Required)
             .parse_and_finish(&Bytes::from(bytes))
             .expect("metadata");
-        let pages =
-            |rg: usize| metadata.offset_index().expect("page index")[rg][0].page_locations();
+        let pages = |rg: usize| {
+            metadata
+                .page_index()
+                .and_then(|i| i.page_locations(rg, 0))
+                .expect("page index")
+        };
         assert_eq!(pages(0).len(), 10, "ten pages a row group");
 
         let rows = [5u32, 37, 150];
@@ -5661,10 +5939,15 @@ mod tests {
     #[tokio::test]
     async fn a_wait_for_room_lets_kept_memory_go_on_its_first_try_only() {
         let tries = Mutex::new(Vec::new());
-        let over = still_over_after_waiting(|kept, _| {
-            tries.lock().expect("tries").push(kept);
-            ready(Some(OVER))
-        })
+        let over = still_over_after_waiting(
+            0,
+            || 0,
+            |_| false,
+            |kept, _| {
+                tries.lock().expect("tries").push(kept);
+                ready(Some(OVER))
+            },
+        )
         .await;
         assert_eq!(over, Some(OVER), "still over once the wait is up");
         let tries = tries.into_inner().expect("tries");
@@ -5677,23 +5960,201 @@ mod tests {
     }
 
     /// However slow the first hand-back was, a waiting statement gets another before it is refused:
-    /// memory may have been freed since.
+    /// memory may have been freed since. Unless a hand-back started after its first try: that one
+    /// gave it back.
     #[tokio::test]
     async fn a_wait_for_room_ends_with_a_hand_back_however_slow_the_last() {
+        for (handed_back, want) in [(false, 2), (true, 1)] {
+            let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
+            let purges = Arc::new(AtomicUsize::new(0));
+            let over = still_over_after_waiting(
+                0,
+                || 0,
+                |_| handed_back,
+                |_, longest_rest| {
+                    let purges = Arc::clone(&purges);
+                    let purge = move || {
+                        purges.fetch_add(1, Ordering::Relaxed);
+                        sleep(SLOW_PURGE);
+                        (Some(OVER), SLOW_PURGE)
+                    };
+                    hand_back.over_after(|| Some(OVER), longest_rest, |_| false, purge)
+                },
+            )
+            .await;
+            assert_eq!(over, Some(OVER));
+            assert_eq!(
+                purges.load(Ordering::Relaxed),
+                want,
+                "handed back since its first try: {handed_back}"
+            );
+        }
+    }
+
+    /// While stopped statements drain past [`ROOM_WAIT`], a waiting statement's tries keep the rest
+    /// after a slow hand-back that did not help: the allocator is purged about once a rest, not on
+    /// every try. The drain ending lets memory go, which ends the rest in the hand-back itself.
+    #[tokio::test]
+    async fn a_wait_on_a_drain_keeps_the_rest_between_hand_backs() {
+        /// What each purge reports it took, so the rest after one is [`LONGEST_REST`].
+        const PURGE_TOOK: Duration = Duration::from_millis(200);
+        let drain_for = ROOM_WAIT * 2;
         let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
-        let purges = Arc::new(AtomicUsize::new(0));
-        let over = still_over_after_waiting(|_, longest_rest| {
-            let purges = Arc::clone(&purges);
-            let purge = move || {
-                purges.fetch_add(1, Ordering::Relaxed);
-                sleep(SLOW_PURGE);
-                (Some(OVER), SLOW_PURGE)
+        let purged = Arc::new(Mutex::new(Vec::new()));
+        let started = Instant::now();
+        // Covers the excess and falls on every try while the drain lasts, then is gone.
+        let draining = || match drain_for.saturating_sub(started.elapsed()) {
+            Duration::ZERO => 0,
+            left => OVER.saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX)),
+        };
+        let handed_back_since = |then| {
+            purged
+                .lock()
+                .expect("purged")
+                .last()
+                .is_some_and(|&at| at > then)
+        };
+        let over =
+            still_over_after_waiting(OVER, draining, handed_back_since, |_, longest_rest| {
+                let purged = Arc::clone(&purged);
+                let purge = move || {
+                    purged.lock().expect("purged").push(Instant::now());
+                    (Some(OVER * 2), PURGE_TOOK)
+                };
+                hand_back.over_after(|| Some(OVER * 2), longest_rest, |_| false, purge)
+            })
+            .await;
+        assert_eq!(over, Some(OVER * 2), "refused once the drain is gone");
+        let purged = purged.lock().expect("purged").clone();
+        let waited = started.elapsed();
+        let most = waited.as_millis() / LONGEST_REST.as_millis() + 2;
+        assert!(
+            purged.len() as u128 <= most,
+            "{} purges in {waited:?}, at most {most}: {purged:?}",
+            purged.len()
+        );
+    }
+
+    /// Statements that wait for room together share the hand-back before each is refused: one that
+    /// started after a statement's first try counts for it, so their last tries do not purge one
+    /// after another.
+    #[tokio::test]
+    async fn statements_waiting_together_keep_the_rest_between_hand_backs() {
+        /// A purge of a heap of several gigabytes on glibc.
+        const PURGE: Duration = Duration::from_millis(200);
+        /// Waiting statements, and how far apart they start: far enough that each one's last try
+        /// comes after the previous one's purge and the hand-back's own wait after it, so only
+        /// the rest can hold it off.
+        const STATEMENTS: u32 = 12;
+        const APART: Duration = PURGE
+            .saturating_add(FUTILE_ROOM_BACKOFF)
+            .saturating_add(Duration::from_millis(50));
+        /// How long after the first purge ends the purges are counted.
+        const WINDOW: Duration = Duration::from_secs(3);
+        let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
+        let purged = Arc::new(Mutex::new(Vec::new()));
+        let handed_back_since = |then| {
+            purged
+                .lock()
+                .expect("purged")
+                .iter()
+                .any(|&(at, _): &(Instant, Instant)| at > then)
+        };
+        let waits = (0..STATEMENTS).map(|nth| {
+            let (hand_back, handed_back_since, purged) = (&hand_back, &handed_back_since, &purged);
+            async move {
+                time::sleep(APART * nth).await;
+                still_over_after_waiting(
+                    0,
+                    || 0,
+                    handed_back_since,
+                    |_, longest_rest| {
+                        let purged = Arc::clone(purged);
+                        let purge = move || {
+                            let started = Instant::now();
+                            sleep(PURGE);
+                            purged
+                                .lock()
+                                .expect("purged")
+                                .push((started, Instant::now()));
+                            (Some(OVER), PURGE)
+                        };
+                        hand_back.over_after(|| Some(OVER), longest_rest, |_| false, purge)
+                    },
+                )
+                .await
+            }
+        });
+        let refused = join_all(waits).await;
+        assert!(
+            refused.iter().all(|over| *over == Some(OVER)),
+            "{refused:?}"
+        );
+        let purged = purged.lock().expect("purged").clone();
+        let (_, first_ended) = purged[0];
+        let in_window = purged
+            .iter()
+            .filter(|&&(started, _)| started > first_ended && started <= first_ended + WINDOW)
+            .count() as u128;
+        // Each purge holds off the next for the rest after it.
+        let most = WINDOW.as_millis() / (LONGEST_REST + PURGE).as_millis() + 1;
+        assert!(
+            in_window <= most,
+            "{in_window} purges in the {WINDOW:?} after the first, at most {most}"
+        );
+    }
+
+    /// A statement that finds the process over its limit waits past [`ROOM_WAIT`] while what
+    /// statements stopped earlier still hold covers the excess and keeps falling, is served once
+    /// they let it go, and is refused at [`DRAIN_WAIT`] if they never do. With less on its way back,
+    /// or a drain that stops falling, it waits [`ROOM_WAIT`] only.
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_waits_while_stopped_statements_still_hold_the_excess() {
+        const LIMIT: u64 = 1 << 30;
+        let gone_after = ROOM_WAIT * 3;
+        // What stopped statements hold: `excess` plus a byte per millisecond left of `falls_for`,
+        // so it falls on every try while that lasts.
+        let wait = |excess: u64, falls_for: Duration, gone_after: Duration| async move {
+            let started = time::Instant::now();
+            let draining = || {
+                let left = falls_for.saturating_sub(started.elapsed());
+                excess.saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
             };
-            hand_back.over_after(|| Some(OVER), longest_rest, |_| false, purge)
-        })
-        .await;
-        assert_eq!(over, Some(OVER));
-        assert_eq!(purges.load(Ordering::Relaxed), 2);
+            let over = still_over_after_waiting(
+                LIMIT,
+                draining,
+                |_| false,
+                |_, _| ready((started.elapsed() < gone_after).then_some(LIMIT + OVER)),
+            )
+            .await;
+            (over, started.elapsed())
+        };
+
+        let (over, waited) = wait(OVER, DRAIN_WAIT, gone_after).await;
+        assert_eq!(over, None, "served once the stopped statements let go");
+        assert!(waited >= gone_after, "waited for them: {waited:?}");
+
+        let (over, waited) = wait(OVER - 1, Duration::ZERO, gone_after).await;
+        assert_eq!(
+            over,
+            Some(LIMIT + OVER),
+            "less than the excess on its way back"
+        );
+        assert!(waited < ROOM_WAIT + FUTILE_ROOM_BACKOFF * 2, "{waited:?}");
+
+        let (over, waited) = wait(OVER, Duration::ZERO, gone_after).await;
+        assert_eq!(over, Some(LIMIT + OVER), "the drain does not fall");
+        assert!(
+            waited < DRAIN_STALL + FUTILE_ROOM_BACKOFF * 2,
+            "gave up on a drain that stopped: {waited:?}"
+        );
+
+        let (over, waited) = wait(OVER, DRAIN_WAIT * 2, Duration::MAX).await;
+        assert_eq!(over, Some(LIMIT + OVER), "they never let go");
+        assert!(
+            waited >= DRAIN_WAIT && waited < DRAIN_WAIT + FUTILE_ROOM_BACKOFF * 2,
+            "{waited:?}"
+        );
     }
 
     /// A cache keeping more than any process can be over by, counting what it is asked to let go.
@@ -5725,13 +6186,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn kept_memory_stays_while_a_running_statement_holds_the_excess() {
+        #[cfg(all(not(miri), feature = "mimalloc"))]
+        let _asking = asking_for_collects_alone();
         let cache = Arc::new(CountedRelease {
             kept: AtomicUsize::new(usize::MAX / 2),
             releases: AtomicUsize::new(0),
         });
         crate::memory::register_kept(&cache);
-        let anon = status_anon_rss_bytes().expect("the process reads its memory");
-        let limit = anon / 2;
+        // The process stays over this whatever the tests beside this one free.
+        let limit = 1;
         let statement = StatementMemory::start();
         let task_ctx = shared_io_runtime().block_on(
             Arc::clone(&statement).scope(async { metered(Arc::new(TaskContext::default())) }),
@@ -5755,6 +6218,21 @@ mod tests {
             cache.releases.load(Ordering::Relaxed),
             1,
             "a running statement makes room for itself"
+        );
+    }
+
+    /// Making room asks every query worker to collect, not just the calling thread: the allocator
+    /// keeps what a worker freed on that worker's own heap until the worker collects.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    #[test]
+    fn making_room_asks_the_query_workers_to_collect() {
+        let _asking = asking_for_collects_alone();
+        shared_io_runtime();
+        let asked = collects_asked();
+        make_room(u64::MAX, Kept::Stays);
+        assert!(
+            collects_asked() > asked,
+            "making room asked the query workers to collect"
         );
     }
 }

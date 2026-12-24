@@ -709,6 +709,7 @@ mod tests {
             query::{
                 covered_agg::{
                     TERM_COUNTS_MIN_ROWS_PER_TERM, TERM_COUNTS_TABLE, grouping_from_terms,
+                    reads_a_table,
                 },
                 provider::SupertableProvider,
                 sql::value_count_schema,
@@ -911,7 +912,7 @@ mod tests {
         t.delete(FIRST_RUN);
         let reader = t.reader();
         assert_matches_scan(&reader, GROUPED, GROUPED_SCAN);
-        assert!(!explain(&reader, GROUPED).contains("TableScan"));
+        assert!(!reads_a_table(&explain(&reader, GROUPED)));
         let superfile = superfile_ids(&reader)[0];
         let cache = reader.deleted_stats();
         let first: RoaringBitmap = FIRST_RUN.map(|k| k as u32).collect();
@@ -923,7 +924,7 @@ mod tests {
         t.delete(SECOND_RUN);
         let reader = t.reader();
         assert_matches_scan(&reader, GROUPED, GROUPED_SCAN);
-        assert!(!explain(&reader, GROUPED).contains("TableScan"));
+        assert!(!reads_a_table(&explain(&reader, GROUPED)));
         let both: RoaringBitmap = FIRST_RUN.chain(SECOND_RUN).map(|k| k as u32).collect();
         assert_eq!(
             cache.rows_of(superfile, v_id(&reader)).as_deref(),

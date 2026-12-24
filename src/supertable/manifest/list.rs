@@ -7,11 +7,9 @@
 //! table-level metadata (schema, column configs, partition strategy), and
 //! surfaces per-part aggregate skip summaries that drive list-level pruning.
 //!
-//! Format: JSON, **pretty-printed and deterministically
-//! ordered** so byte-equal logical content produces byte-equal
-//! files — the property the content-addressing optimization
-//! rides on (a list whose contents match a prior version's
-//! gets the same URI and isn't re-PUT).
+//! Format: compact JSON in a fixed field order, so equal content encodes
+//! to equal bytes. Every commit rewrites the list whole, so it carries no
+//! whitespace.
 //!
 //! [`ManifestPart`]: super::part::ManifestPart
 
@@ -32,7 +30,7 @@ use arrow_array::{
         UInt32Type, UInt64Type,
     },
 };
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use datafusion::scalar::ScalarValue;
 use rayon::prelude::*;
@@ -67,6 +65,7 @@ use crate::{
         opann::RERANK_LAW_POOL_CELLS,
         schema::{FieldId, LegacyNames, TableSchema, field_id_of, parse_wire_key, wire_key},
     },
+    utils::names::{Positions, positions_by_name},
 };
 
 /// Wire format version for the manifest list.
@@ -790,8 +789,12 @@ pub struct ManifestPartEntry {
     pub id_range: (i128, i128),
     /// Per-scalar-column aggregate min/max across all
     /// superfiles in this part. An empty map is interpreted as
-    /// "always-keep" by the list-level pruner.
-    pub scalar_stats_agg: HashMap<FieldId, ScalarStatsAgg>,
+    /// "always-keep" by the list-level pruner. Shared, not copied: a part's
+    /// rollups never change, and every commit carries each untouched part's
+    /// entry forward into the next list, which on a wide table would copy
+    /// one min/max per column per part. Replace the map, never edit it:
+    /// `Arc::make_mut` on a shared map copies it, and brings that copy back.
+    pub scalar_stats_agg: Arc<HashMap<FieldId, ScalarStatsAgg>>,
     /// Where those rollups live: inline in the list, or in an object of
     /// their own that the loader reads into `scalar_stats_agg`
     /// ([`super::rollups`]).
@@ -1469,6 +1472,55 @@ impl PartialEq for ScalarStatsAgg {
     }
 }
 
+/// Each of a schema's columns in each of several batches, found by name once per batch shape:
+/// a batch in another column order, or one that does not carry a column, never has one
+/// column's values counted as another's.
+struct BatchColumns<'a> {
+    batches: &'a [&'a RecordBatch],
+    /// Where each of the schema's columns sits, once per run of batches of one schema: a
+    /// commit's batches share their stored schema, so this holds one entry, not one per append.
+    shapes: Vec<Positions>,
+    /// Per batch, its entry in `shapes`.
+    shape_of: Vec<usize>,
+}
+
+impl<'a> BatchColumns<'a> {
+    fn new(schema: &Schema, batches: &'a [&'a RecordBatch]) -> Self {
+        let mut shapes = Vec::new();
+        let mut shape_of = Vec::with_capacity(batches.len());
+        let mut last: Option<&SchemaRef> = None;
+        for batch in batches {
+            let shape = batch.schema_ref();
+            if last.is_none_or(|l| !Arc::ptr_eq(l, shape) && l != shape) {
+                shapes.push(positions_by_name(
+                    schema.fields().iter().map(|f| f.name().as_str()),
+                    shape.fields().iter().map(|f| f.name().as_str()),
+                ));
+                last = Some(shape);
+            }
+            shape_of.push(shapes.len() - 1);
+        }
+        Self {
+            batches,
+            shapes,
+            shape_of,
+        }
+    }
+
+    /// The schema's column `at` in every batch, `None` if a batch lacks it.
+    fn of(&self, at: usize) -> Option<Vec<ArrayRef>> {
+        self.batches
+            .iter()
+            .zip(&self.shape_of)
+            .map(|(batch, &shape)| {
+                self.shapes[shape]
+                    .get(at)
+                    .map(|i| Arc::clone(batch.column(i)))
+            })
+            .collect()
+    }
+}
+
 impl ScalarStatsAgg {
     /// These statistics with each bound and sum in a buffer of its own (see
     /// [`detach_bound`]), so a copy kept past a summaries section's residency
@@ -1647,12 +1699,13 @@ impl ScalarStatsAgg {
         // been given.
         let mut stats = HashMap::new();
         let mut budget = ValueTableBudget::default();
-        for field in scalar_schema.fields() {
+        let columns = BatchColumns::new(scalar_schema, batches);
+        for (at, field) in scalar_schema.fields().iter().enumerate() {
             let Some(id) = field_id_of(field) else {
                 continue;
             };
             let limit = budget.keepable_bytes(id);
-            let Some((id, agg)) = ScalarStatsAgg::for_field(field, batches, limit) else {
+            let Some((id, agg)) = ScalarStatsAgg::for_field(field, columns.of(at), limit) else {
                 continue;
             };
             let bytes = agg.value_table_bytes();
@@ -1681,11 +1734,15 @@ impl ScalarStatsAgg {
         if batches.is_empty() {
             return HashMap::new();
         }
+        let columns = BatchColumns::new(scalar_schema, batches);
         scalar_schema
             .fields()
             .iter()
-            .filter_map(|field| {
-                ScalarStatsAgg::for_field(field, batches, VALUE_TABLES_BUDGET_BYTES)
+            .enumerate()
+            // A field without an id gets no stats, so its arrays are not gathered.
+            .filter(|(_, field)| field_id_of(field).is_some())
+            .filter_map(|(at, field)| {
+                ScalarStatsAgg::for_field(field, columns.of(at), VALUE_TABLES_BUDGET_BYTES)
             })
             .collect()
     }
@@ -1702,11 +1759,15 @@ impl ScalarStatsAgg {
         if batches.is_empty() {
             return HashMap::new();
         }
+        let columns = BatchColumns::new(scalar_schema, batches);
         let mut stats = scalar_schema
             .fields()
             .par_iter()
-            .filter_map(|field| {
-                ScalarStatsAgg::for_field(field, batches, VALUE_TABLES_BUDGET_BYTES)
+            .enumerate()
+            // A field without an id gets no stats, so its arrays are not gathered.
+            .filter(|(_, field)| field_id_of(field).is_some())
+            .filter_map(|(at, field)| {
+                ScalarStatsAgg::for_field(field, columns.of(at), VALUE_TABLES_BUDGET_BYTES)
             })
             .collect();
         Self::fit_value_tables(&mut stats);
@@ -1748,27 +1809,20 @@ impl ScalarStatsAgg {
         }
     }
 
-    /// One column's stats across `batches`, keyed by its field id, with no
-    /// value table past `limit` bytes. `None` when the field has no id, a
+    /// One column's stats across its `pieces`, one per batch ([`BatchColumns::of`]), keyed by
+    /// its field id, with no value table past `limit` bytes. `None` when the field has no id, a
     /// batch doesn't have the column, or the column's type has no stats.
     fn for_field(
         field: &Field,
-        batches: &[&RecordBatch],
+        pieces: Option<Vec<ArrayRef>>,
         limit: usize,
     ) -> Option<(FieldId, ScalarStatsAgg)> {
         // Stats are keyed by the field id stamped on the stored schema;
         // a field without one is not a column the table tracks.
         let id = field_id_of(field)?;
-        // Columns are looked up by name, so a batch in another column
-        // order, or one that does not carry this column at all, can never
-        // attribute one column's values to another. A column absent from
-        // any batch gets no stats, which the prune planner treats as
-        // "can't prune".
-        let pieces = batches
-            .iter()
-            .map(|b| b.column_by_name(field.name()).cloned())
-            .collect::<Option<Vec<ArrayRef>>>()?;
-        Some((id, ScalarStatsAgg::from_pieces_within(&pieces, limit)?))
+        // A column absent from any batch gets no stats, which the prune
+        // planner treats as "can't prune".
+        Some((id, ScalarStatsAgg::from_pieces_within(&pieces?, limit)?))
     }
 
     /// Merge `other` into `self` for the same column.
@@ -2190,9 +2244,8 @@ pub enum ListEncodeError {
 
 /// JSON wire shape — DTO that owns the base64 transformations.
 ///
-/// Field ordering here is the JSON-output order; serde_json's
-/// `to_writer_pretty` preserves declaration order, so output
-/// is deterministic for content-addressing.
+/// Field ordering here is the JSON-output order: serde_json keeps
+/// declaration order, so the output is deterministic.
 #[derive(Serialize, Deserialize)]
 struct ManifestDto {
     format_version: String,
@@ -2778,7 +2831,7 @@ fn entry_from_dto(
                 })?;
             (lo, hi)
         },
-        scalar_stats_agg,
+        scalar_stats_agg: Arc::new(scalar_stats_agg),
         fts_summary_agg,
         fts_length_totals: d.fts_length_totals.map(|totals| {
             totals
@@ -3133,13 +3186,12 @@ fn list_from_dto(d: ManifestDto, legacy: &LegacyNames) -> Result<Manifest, ListP
 
 // ---------- Encode / decode ----------
 
-/// JSON-encode a manifest list. Pretty-printed; field order
-/// is the declaration order in `ManifestDto` and child
-/// types, so byte-output is deterministic for content-equal
-/// inputs.
+/// JSON-encode a manifest list, compact. Field order is the declaration
+/// order in `ManifestDto` and child types, so equal content encodes to
+/// equal bytes.
 pub fn encode(list: &Manifest) -> Result<Vec<u8>, ListEncodeError> {
     let dto = list_to_dto(list)?;
-    Ok(serde_json::to_vec_pretty(&dto)?)
+    Ok(serde_json::to_vec(&dto)?)
 }
 
 /// JSON-decode a manifest list. Verifies major-version
@@ -3211,8 +3263,7 @@ mod tests {
     //! survive round-trip including the `term_range_union:
     //! None` "field absent in JSON" shape; schema bytes
     //! round-trip via base64 (binary-safe); same logical
-    //! content → byte-equal JSON (the property
-    //! content-addressing rides on); format_version
+    //! content → byte-equal JSON; format_version
     //! major/minor compat; part reuse across versions
     //! decodes to bit-equal entries; top-level JSON keys are
     //! jq-friendly.
@@ -3226,10 +3277,10 @@ mod tests {
 
     use arrow_array::{
         BinaryArray, BooleanArray, Decimal128Array, Float64Array, Int8Array, Int16Array,
-        Int32Array, Int64Array, LargeStringArray, StringArray, TimestampMicrosecondArray,
-        UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        Int32Array, Int64Array, LargeStringArray, StringArray, StructArray,
+        TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     };
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::{DataType, Field, Fields};
     use uuid::Uuid;
 
     use super::{
@@ -3414,7 +3465,7 @@ mod tests {
         let entry = rich_entry(2);
         let mut dto = entry_to_dto(&entry).expect("encode");
         dto.scalar_stats_agg_ipc = None;
-        for (id, agg) in &entry.scalar_stats_agg {
+        for (id, agg) in entry.scalar_stats_agg.iter() {
             let key = wire_key(*id);
             let bound = |array: &ArrayRef| {
                 encode_b64(&encode_length1_array(&key, array).expect("a length-one array"))
@@ -3456,11 +3507,11 @@ mod tests {
                 value_counts: None,
             },
         );
-        entry.scalar_stats_agg = stats;
+        entry.scalar_stats_agg = Arc::new(stats);
         assert_eq!(entry.birth_version_range(), Some((10, 20)));
 
         let mut bare = rich_entry(2);
-        bare.scalar_stats_agg = HashMap::new();
+        bare.scalar_stats_agg = Default::default();
         assert_eq!(bare.birth_version_range(), None);
     }
 
@@ -4471,6 +4522,60 @@ mod tests {
         );
     }
 
+    /// Columns are found by name: batches in another column order, a struct column among them,
+    /// give the same stats as the same batches in the table's order, on every build path.
+    #[test]
+    fn scalar_agg_from_batches_finds_columns_by_name_in_any_order() {
+        let inner = Fields::from(vec![Field::new("a", DataType::Int64, true)]);
+        let fields = vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("y", DataType::Utf8, true),
+            Field::new("n", DataType::Struct(inner.clone()), true),
+            Field::new("z", DataType::Float64, true),
+        ];
+        let schema = {
+            let user = Schema::new(fields.clone());
+            (*TableSchema::from_user_schema(&user).stamp_field_ids(&user, "_id")).clone()
+        };
+        let columns = |base: i64| -> Vec<ArrayRef> {
+            let a: ArrayRef = Arc::new(Int64Array::from(vec![base, base + 1]));
+            vec![
+                Arc::new(Int64Array::from(vec![base, base * 3])),
+                Arc::new(StringArray::from(vec![format!("s{base}"), "t".to_owned()])),
+                Arc::new(StructArray::new(inner.clone(), vec![a], None)),
+                Arc::new(Float64Array::from(vec![base as f64 / 2.0, 0.5])),
+            ]
+        };
+        let in_order = |base| {
+            RecordBatch::try_new(Arc::new(Schema::new(fields.clone())), columns(base))
+                .expect("in order")
+        };
+        let reversed = |base| {
+            let (mut f, mut c) = (fields.clone(), columns(base));
+            f.reverse();
+            c.reverse();
+            RecordBatch::try_new(Arc::new(Schema::new(f)), c).expect("reversed")
+        };
+        let (b1, b2, r2) = (in_order(1), in_order(10), reversed(10));
+        let expected = ScalarStatsAgg::from_batches(&schema, &[&b1, &b2]);
+        assert!(expected.len() >= 3, "x, y and z have stats: {expected:?}");
+        assert_eq!(ScalarStatsAgg::from_batches(&schema, &[&b1, &r2]), expected);
+        assert_eq!(
+            ScalarStatsAgg::from_batches_unbudgeted(&schema, &[&b1, &r2]),
+            ScalarStatsAgg::from_batches_unbudgeted(&schema, &[&b1, &b2])
+        );
+        assert_eq!(
+            ScalarStatsAgg::from_batches_par(&schema, &[&b1, &r2]),
+            expected
+        );
+        // A run of batches of one schema shares one map, as a commit of many appends hands
+        // them over: what the build holds does not grow with the appends.
+        let many: Vec<RecordBatch> = (0..100).map(in_order).collect();
+        let many: Vec<&RecordBatch> = many.iter().collect();
+        assert_eq!(BatchColumns::new(&schema, &many).shapes.len(), 1);
+        assert_eq!(BatchColumns::new(&schema, &[&b1, &r2, &b2]).shapes.len(), 3);
+    }
+
     // ---- merge: per-field branch coverage ----
 
     #[test]
@@ -4610,8 +4715,7 @@ mod tests {
         let mut list = empty_list();
         let mut entry = rich_entry(1);
         let bad: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
-        entry
-            .scalar_stats_agg
+        Arc::make_mut(&mut entry.scalar_stats_agg)
             .get_mut(&fid("ts"))
             .expect("ts present")
             .min = bad;
@@ -4753,7 +4857,7 @@ mod tests {
                 content_hash: ContentHash([seed ^ 0xff; 32]),
             }),
             id_range: (0, 245_678_901),
-            scalar_stats_agg: scalar,
+            scalar_stats_agg: Arc::new(scalar),
             fts_summary_agg: fts,
             fts_length_totals: None,
             summaries: Some(SummariesRef {
@@ -4979,7 +5083,7 @@ mod tests {
         );
         // A JSON body without the field still lands on the default.
         let s = from_utf8(&bytes).expect("utf8");
-        let stripped = s.replace("\"slack\": 0.0,", "");
+        let stripped = s.replace("\"slack\":0.0,", "");
         assert_ne!(stripped, s, "fixture must actually strip the field");
         let legacy =
             decode(stripped.as_bytes(), &LegacyNames::none()).expect("decode without slack");
@@ -5019,9 +5123,8 @@ mod tests {
         assert_eq!(routing.rerank_for_k, [2, 20, 200, 2000]);
         assert_eq!(routing.fanout_for_k, [1, 6, 180, 432]);
 
-        // Strip the whole `"width_for_k": [...]` member (the encoder
-        // pretty-prints, so cut structurally: from the comma preceding the
-        // key through the closing bracket).
+        // Strip the whole `"width_for_k": [...]` member, structurally: from
+        // the comma preceding the key through the closing bracket.
         let mut stripped = from_utf8(&bytes).expect("utf8").to_string();
         for field in [
             "\"width_for_k\"",
@@ -5105,7 +5208,7 @@ mod tests {
             .find("\"last_recal_rows\"")
             .expect("field present in encoding");
         let comma = stripped[..key].rfind(',').expect("preceding member comma");
-        let end = key + stripped[key..].find('\n').expect("member end");
+        let end = key + stripped[key..].find([',', '}']).expect("member end");
         stripped = format!("{}{}", &stripped[..comma], &stripped[end..]);
         let legacy =
             decode(stripped.as_bytes(), &LegacyNames::none()).expect("decode without the field");
@@ -5579,8 +5682,7 @@ mod tests {
     fn term_range_union_none_is_absent_from_json() {
         // term_range_union is #[serde(skip_serializing_if =
         // "Option::is_none")], so None must produce field
-        // absence, not `"term_range_union": null`. This is the
-        // property cross-version content-addressing rides on.
+        // absence, not `"term_range_union": null`.
         let list = rich_list(1);
         let bytes = encode(&list).expect("encode");
         let s = from_utf8(&bytes).expect("utf8");
@@ -5792,8 +5894,7 @@ mod tests {
     #[test]
     fn same_logical_content_produces_byte_equal_json() {
         // Two lists built from identical inputs must produce
-        // bit-identical JSON output — the property cross-
-        // version content-addressing rides on.
+        // bit-identical JSON output.
         let list_a = rich_list(3);
         let list_b = rich_list(3);
         let bytes_a = encode(&list_a).expect("encode a");
@@ -5805,12 +5906,13 @@ mod tests {
     /// stamps the current version, so a test that needs another one patches
     /// the wire bytes rather than the struct.
     fn restamped(list: &Manifest, version: &str) -> Vec<u8> {
-        let bytes = encode(list).expect("encode");
-        let text = String::from_utf8(bytes).expect("utf8");
-        let from = format!("\"format_version\": \"{FORMAT_VERSION}\"");
-        let to = format!("\"format_version\": \"{version}\"");
-        assert!(text.contains(&from), "encode stamps {FORMAT_VERSION}");
-        text.replacen(&from, &to, 1).into_bytes()
+        let mut json: Value = serde_json::from_slice(&encode(list).expect("encode")).expect("json");
+        assert_eq!(
+            json["format_version"], FORMAT_VERSION,
+            "encode stamps {FORMAT_VERSION}"
+        );
+        json["format_version"] = Value::from(version);
+        serde_json::to_vec(&json).expect("re-encode")
     }
 
     #[test]
@@ -6277,16 +6379,29 @@ mod tests {
         );
     }
 
+    /// The list is written compact, and a list an older engine wrote
+    /// pretty-printed still reads, as the same list.
+    #[test]
+    fn a_pretty_list_reads_as_the_compact_one() {
+        let compact = encode(&rich_list(1)).expect("encode");
+        assert!(!compact.contains(&b'\n'), "the list is written compact");
+        let value: Value = serde_json::from_slice(&compact).expect("json");
+        let pretty = serde_json::to_vec_pretty(&value).expect("pretty");
+        assert_ne!(pretty, compact);
+        let read = decode(&pretty, &LegacyNames::none()).expect("decode pretty");
+        assert_eq!(encode(&read).expect("encode"), compact);
+    }
+
     #[test]
     fn malformed_base64_surfaces_typed_error() {
         let list = rich_list(1);
         let bytes = encode(&list).expect("encode");
         let s = from_utf8(&bytes).expect("utf8");
         assert!(
-            s.contains("\"min\": \""),
+            s.contains("\"min\":\""),
             "the fixture carries a base64 field"
         );
-        let tampered = s.replacen("\"min\": \"", "\"min\": \"!!!!", 1);
+        let tampered = s.replacen("\"min\":\"", "\"min\":\"!!!!", 1);
         let err = decode(tampered.as_bytes(), &LegacyNames::none()).expect_err("must fail");
         assert!(
             matches!(err, ListParseError::Base64 { .. }),
@@ -6327,8 +6442,8 @@ mod tests {
         // for base64 of 3 bytes ("abc") — non-empty, but not a valid
         // `n_blocks × BLOCK_BYTES` bloom layout.
         let tampered = s.replacen(
-            "\"term_bloom_union\": \"\"",
-            "\"term_bloom_union\": \"YWJj\"",
+            "\"term_bloom_union\":\"\"",
+            "\"term_bloom_union\":\"YWJj\"",
             1,
         );
         assert_ne!(

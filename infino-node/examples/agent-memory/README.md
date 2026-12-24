@@ -31,10 +31,10 @@ npm install
 node index.mjs
 ```
 
-`npm install` brings in `infino` and a small local embedder,
+`npm install` brings in `@infino-ai/infino` and a small local embedder,
 [`all-MiniLM-L6-v2`](https://huggingface.co/Xenova/all-MiniLM-L6-v2) — no API key.
 On first run it downloads the embedding model (~90 MB) and the conversation
-(~3 MB), then caches the model. (Within this repo the `infino` dependency points
+(~3 MB), then caches the model. (Within this repo the `@infino-ai/infino` dependency points
 at the workspace build.)
 
 The script ends with a few `assert` checks, so it doubles as an end-to-end smoke

@@ -23,6 +23,8 @@ use super::{
     search::FetchedTermMemo,
     work::MatchWork,
 };
+#[cfg(any(test, feature = "test-helpers"))]
+use crate::superfile::fts::json_path::{ColumnPaths, dictionary_paths};
 use crate::{
     memory::{ConnectionMemoryBudget, OverBudget, Reservation},
     runtime_bridge::run_on_pool,
@@ -34,13 +36,14 @@ use crate::{
         fts::{
             fuzzy_term::{FuzzyTerm, FuzzyWalker},
             fuzzy_word::FuzzyWord,
+            json_path::{UNINDEXED_TERM, exists_term},
             posting::BLOCK_LEN,
             tokenize::{Phrase, SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER, is_cut_length},
             word_pattern::WordPattern,
         },
         id_space::{FtsDocId, SetSpace, bitset_bitmap, blob_id_bitmap, row_bitmap},
     },
-    utils::terms::{BlockIndex, TermBlocks, make_key, value::DictEntry},
+    utils::terms::{BlockIndex, TermBlocks, lookup_in_block, make_key, value::DictEntry},
 };
 
 /// Long s (U+017F). Simple case folding puts it in `s`'s class;
@@ -142,6 +145,11 @@ impl TermPattern<'_> {
             // A word pattern has no literal text: it is matched in the full walk.
             TermPattern::Words(_) | TermPattern::Fuzzy(_) | TermPattern::Similar(_) => "",
         }
+    }
+
+    /// Whether resolving this pattern visits every term of the column.
+    pub(crate) fn walks_every_term(&self, fold: bool) -> bool {
+        self.walk(fold) == Walk::Full
     }
 
     /// Which walk resolves this pattern. Under `fold` (`ILIKE`) an exact
@@ -528,7 +536,18 @@ impl FtsReader {
         let needs_dict = walks
             .iter()
             .any(|w| *w == Walk::Subtree || (*w == Walk::Full && allow_full_walk));
-        let collected = if needs_dict {
+        // Prefixes alone are walked over the blocks they fall in, unless a
+        // step reads the whole dictionary (see `reads_dict_whole`).
+        let by_blocks = !fold
+            && walks
+                .iter()
+                .all(|w| matches!(w, Walk::None | Walk::Subtree))
+            && self.dict_keys_at < self.dict_range.end
+            && !self.reads_dict_whole(dict);
+        let collected = if needs_dict && by_blocks {
+            self.prefixes_by_blocks(column, patterns, &walks, max_terms, pool, &mut work)
+                .await?
+        } else if needs_dict {
             let (dict_bytes, fetched) = self.query_dict(dict).await?;
             work.planned_ranges += u64::from(fetched);
             let column = column.to_owned();
@@ -564,6 +583,68 @@ impl FtsReader {
         Ok((out, work))
     }
 
+    /// [`Self::expand_terms`] for patterns that are exact terms or prefixes: each prefix's terms
+    /// from the dictionary blocks its keys fall in, read together after the dictionary's index,
+    /// rather than from the whole dictionary. The walk runs on `pool`.
+    async fn prefixes_by_blocks(
+        &self,
+        column: &str,
+        patterns: &[TermPattern<'_>],
+        walks: &[Walk],
+        max_terms: usize,
+        pool: Option<&ThreadPool>,
+        work: &mut MatchWork,
+    ) -> Result<Vec<Collected>, FtsError> {
+        let keys_at = self.dict_keys_at;
+        let index = self.dict_index_bytes(keys_at, work).await?;
+        let prefixes: Vec<String> = patterns.iter().map(|p| p.text().to_owned()).collect();
+        let spans = self
+            .prefix_block_spans(column, &prefixes, &index, index.len())?
+            .into_iter()
+            .zip(walks)
+            .map(|(span, walk)| span.filter(|_| *walk == Walk::Subtree))
+            .collect::<Vec<_>>();
+        work.planned_ranges += spans.iter().flatten().count() as u64;
+        let read = self.read_block_spans(spans).await?;
+        let blocks_end = keys_at - self.dict_range.start;
+        let column = column.to_owned();
+        run_on_pool(pool, "like expansion", move || {
+            let block_index = BlockIndex::open(&index, blocks_end).map_err(|e| {
+                FtsError::Read(ReadError::Malformed(format!("fts dictionary: {e}")))
+            })?;
+            read.iter()
+                .zip(&prefixes)
+                .map(|(span, prefix)| {
+                    let mut slot = Collected::new();
+                    let Some((first, bytes)) = span else {
+                        return Ok(slot);
+                    };
+                    let key_prefix = make_key(&column, prefix);
+                    let column_len = key_prefix.len() - prefix.len();
+                    let mut damaged = false;
+                    block_index.for_each_prefix_in_span(
+                        bytes,
+                        *first,
+                        &key_prefix,
+                        |key, value| match str::from_utf8(&key[column_len..]) {
+                            Ok(term) => slot.admit(term, value, false, Keep::Terms, max_terms),
+                            Err(_) => {
+                                damaged = true;
+                                false
+                            }
+                        },
+                    );
+                    if damaged {
+                        return Err(non_utf8_key());
+                    }
+                    Ok(slot)
+                })
+                .collect()
+        })
+        .await
+        .map_err(|_| FtsError::TaskDropped("like expansion"))?
+    }
+
     /// Every indexed term of `column` that begins with `term_prefix` (the
     /// prefix as it appears in the term dictionary — the caller lowercases it
     /// for the column's analyzer), in lex order, without the column key prefix.
@@ -588,6 +669,42 @@ impl FtsReader {
         })
         .await
         .map_err(|_| FtsError::TaskDropped("prefix expansion"))?
+    }
+
+    test_visible! {
+        /// The paths a `json_path` column holds in this superfile, each with
+        /// the rows holding it, complete (see [`ColumnPaths`]). One walk of
+        /// the term dictionary that reads a term per path and seeks past the
+        /// rest, then one batched read of each presence term's document
+        /// frequency; no posting is decoded. The dictionary fetch stays on the
+        /// calling runtime and the walk runs on `pool`, as in
+        /// [`Self::expand_terms`]. Empty when `column` is not FTS-indexed here.
+        #[cfg(any(test, feature = "test-helpers"))]
+        async fn json_paths(
+            &self,
+            column: &str,
+            pool: Option<&ThreadPool>,
+        ) -> Result<ColumnPaths, FtsError> {
+            if !self.has_column(column) {
+                return Ok(ColumnPaths::default());
+            }
+            let dict_bytes = self.dict_bytes_async().await?;
+            let owned = column.to_owned();
+            let paths = run_on_pool(pool, "json path listing", move || {
+                FtsReader::open_dict(&dict_bytes).map(|dict| dictionary_paths(&dict, &owned))
+            })
+            .await
+            .map_err(|_| FtsError::TaskDropped("json path listing"))??;
+            let mut terms: Vec<String> = paths.iter().map(|path| exists_term(path)).collect();
+            terms.push(UNINDEXED_TERM.to_owned());
+            let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+            let (mut rows, _) = self.term_dfs(column, &terms).await?;
+            let unindexed_rows = rows.pop().unwrap_or(0);
+            Ok(ColumnPaths {
+                paths: paths.into_iter().zip(rows).collect(),
+                unindexed_rows,
+            })
+        }
     }
 
     /// Every indexed term of `column` within `fuzzy`'s edits of its target,
@@ -641,6 +758,9 @@ impl FtsReader {
     /// fetches are I/O on this runtime; the walk and the unions are CPU on
     /// `pool`, like [`Self::expand_terms`].
     ///
+    /// With `fold` the rows are those of `column ILIKE '%needle%'`; without it,
+    /// those of `lower(column) LIKE '%needle%'`.
+    ///
     /// The covered terms' values, each union's document bitset and each
     /// fetch wave's postings are charged to `budget` while they are held
     /// (no charge when `None`); a refusal fails the call with
@@ -655,6 +775,7 @@ impl FtsReader {
         &self,
         column: &str,
         needles: &[&str],
+        fold: bool,
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
         space: SetSpace,
@@ -662,18 +783,34 @@ impl FtsReader {
         let column_id = self.resolve_column_id(column)?;
         let col = &self.columns[column_id as usize];
         let analyzer = col.tokenizer.name();
-        if !contains_answered_under(analyzer, needles) {
+        // Only a `standard` term is its word as `lower()` spells it.
+        let answered = match fold {
+            true => contains_answered_under(analyzer, needles),
+            false => analyzer == STANDARD_TOKENIZER,
+        };
+        if !answered {
             return Err(FtsError::ExactNeedsAnalyzer {
                 column: column.to_owned(),
                 analyzer: analyzer.to_owned(),
                 expected: STANDARD_TOKENIZER,
             });
         }
+        // Unfolded, a match stays inside one term only for what `exact_contains` lets through: a
+        // needle that is one lowercase ASCII token.
+        debug_assert!(
+            fold || needles.iter().all(|needle| {
+                let mut tokens = col.tokenizer.tokenize(needle);
+                needle.is_ascii()
+                    && tokens.next().is_some_and(|token| token == *needle)
+                    && tokens.next().is_none()
+            }),
+            "an unfolded contains needs one lowercase ASCII token"
+        );
         let patterns = needles
             .iter()
             .map(|needle| OwnedPattern::Contains((*needle).to_owned()))
             .collect();
-        self.walked_rows(column_id, patterns, pool, budget, space)
+        self.walked_rows(column_id, patterns, fold, pool, budget, space)
             .await
     }
 
@@ -701,7 +838,7 @@ impl FtsReader {
             .iter()
             .map(|pattern| OwnedPattern::Words((*pattern).clone()))
             .collect();
-        self.walked_rows(column_id, patterns, pool, budget, space)
+        self.walked_rows(column_id, patterns, false, pool, budget, space)
             .await
     }
 
@@ -725,7 +862,7 @@ impl FtsReader {
             .iter()
             .map(|fuzzy| OwnedPattern::Fuzzy((*fuzzy).clone()))
             .collect();
-        self.walked_rows(column_id, patterns, pool, budget, space)
+        self.walked_rows(column_id, patterns, false, pool, budget, space)
             .await
     }
 
@@ -738,6 +875,7 @@ impl FtsReader {
         &self,
         column_id: u32,
         patterns: Vec<OwnedPattern>,
+        fold: bool,
         pool: Option<&ThreadPool>,
         budget: Option<&Arc<ConnectionMemoryBudget>>,
         space: SetSpace,
@@ -787,9 +925,8 @@ impl FtsReader {
                             &owned_column,
                             &patterns,
                             &walks,
-                            // A word pattern reads each term as its lowercase, and the long s
-                            // lowercases to itself, not to the `s` an `ILIKE` folds it into.
-                            !words,
+                            // Only an `ILIKE` folds the long s into `s`; it lowercases to itself.
+                            fold,
                             // No cap: an exact answer needs every covered term.
                             usize::MAX,
                             true,
@@ -838,8 +975,11 @@ impl FtsReader {
     }
 
     /// The reads [`walk_word_prefixes`] walks for `prefixes` of `column`: the term dictionary's
-    /// index with the side dictionary, read once per reader, then each prefix's blocks, read
-    /// together.
+    /// index with the side dictionary, read once per reader, and each prefix's blocks, read
+    /// together. A reader that holds the index (as one kept between queries does, with the side
+    /// dictionary dropped as data) finds the blocks from it at once and reads them beside the side
+    /// dictionary; one that holds neither reads the two together first, as the blocks' places
+    /// are in the index.
     async fn word_prefix_reads(
         &self,
         column: &str,
@@ -854,18 +994,60 @@ impl FtsReader {
         let keys_at = self.dict_keys_at;
         let tail_len = self.dict_range.end - keys_at;
         let blocks_end = keys_at - self.dict_range.start;
-        let (index, side_bytes) = self.dict_index_and_side(keys_at, side, work).await?;
-        let block_spans: Vec<Option<(usize, Range<usize>)>> = {
-            let block_index = BlockIndex::open(&index[..tail_len], blocks_end).map_err(|e| {
-                FtsError::Read(ReadError::Malformed(format!("fts dictionary: {e}")))
-            })?;
-            prefixes
-                .iter()
-                .map(|prefix| block_index.prefix_span(&make_key(column, prefix)))
-                .collect()
+        let (index, side_bytes, spans) = match self.dict_index.get() {
+            Some(index) => {
+                let index = index.clone();
+                let block_spans = self.prefix_block_spans(column, prefixes, &index, tail_len)?;
+                let ((side_bytes, side_reads), spans) = try_join!(
+                    self.side_dict_body(side),
+                    self.read_block_spans(block_spans)
+                )?;
+                work.planned_ranges += side_reads;
+                (index, side_bytes, spans)
+            }
+            None => {
+                let (index, side_bytes) = self.dict_index_and_side(keys_at, side, work).await?;
+                let block_spans = self.prefix_block_spans(column, prefixes, &index, tail_len)?;
+                let spans = self.read_block_spans(block_spans).await?;
+                (index, side_bytes, spans)
+            }
         };
+        work.planned_ranges += spans.iter().flatten().count() as u64;
+        Ok(WordPrefixReads {
+            index,
+            tail_len,
+            blocks_end,
+            side: side_bytes,
+            spans,
+        })
+    }
+
+    /// Each of `prefixes`' first block and the span of the term dictionary its blocks cover, from
+    /// `index` (its first `tail_len` bytes are the dictionary's index); `None` for a prefix no
+    /// block holds.
+    fn prefix_block_spans(
+        &self,
+        column: &str,
+        prefixes: &[String],
+        index: &Bytes,
+        tail_len: usize,
+    ) -> Result<Vec<Option<(usize, Range<usize>)>>, FtsError> {
+        let blocks_end = self.dict_keys_at - self.dict_range.start;
+        let block_index = BlockIndex::open(&index[..tail_len], blocks_end)
+            .map_err(|e| FtsError::Read(ReadError::Malformed(format!("fts dictionary: {e}"))))?;
+        Ok(prefixes
+            .iter()
+            .map(|prefix| block_index.prefix_span(&make_key(column, prefix)))
+            .collect())
+    }
+
+    /// The term dictionary's bytes over each of `spans`, read together.
+    async fn read_block_spans(
+        &self,
+        spans: Vec<Option<(usize, Range<usize>)>>,
+    ) -> Result<Vec<Option<(usize, Bytes)>>, FtsError> {
         let dict_start = self.dict_range.start;
-        let spans = try_join_all(block_spans.into_iter().map(|span| async move {
+        try_join_all(spans.into_iter().map(|span| async move {
             let Some((first, range)) = span else {
                 return Ok(None);
             };
@@ -879,15 +1061,79 @@ impl FtsReader {
                 })?;
             Ok::<_, FtsError>(Some((first, bytes)))
         }))
-        .await?;
-        work.planned_ranges += spans.iter().flatten().count() as u64;
-        Ok(WordPrefixReads {
-            index,
-            tail_len,
-            blocks_end,
-            side: side_bytes,
-            spans,
-        })
+        .await
+    }
+
+    /// The dictionary entry of each of `keys` (`None` for a key it lacks), read from the blocks
+    /// the keys fall in, together, after the dictionary's index (read once per reader). A
+    /// dictionary with no index apart from its blocks is read whole.
+    pub(super) async fn block_entries(
+        &self,
+        keys: &[Vec<u8>],
+        work: &mut MatchWork,
+    ) -> Result<Vec<Option<DictEntry>>, FtsError> {
+        let keys_at = self.dict_keys_at;
+        if keys_at >= self.dict_range.end {
+            let dict_bytes = self.dict_bytes_async().await?;
+            work.planned_ranges += 1;
+            let dict = Self::open_dict(&dict_bytes)?;
+            return Ok(keys.iter().map(|key| dict.lookup(key)).collect());
+        }
+        let index = self.dict_index_bytes(keys_at, work).await?;
+        let blocks_end = keys_at - self.dict_range.start;
+        let block_index = BlockIndex::open(&index, blocks_end)
+            .map_err(|e| FtsError::Read(ReadError::Malformed(format!("fts dictionary: {e}"))))?;
+        let of_key: Vec<Option<usize>> =
+            keys.iter().map(|key| block_index.block_for(key)).collect();
+        let mut blocks: Vec<usize> = of_key.iter().flatten().copied().collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        let spans = blocks
+            .iter()
+            .map(|&b| {
+                let range = block_index.block_range(b).ok_or_else(|| {
+                    FtsError::Read(ReadError::Malformed(
+                        "fts dictionary: a block's range".into(),
+                    ))
+                })?;
+                Ok(Some((b, range)))
+            })
+            .collect::<Result<Vec<_>, FtsError>>()?;
+        work.planned_ranges += spans.len() as u64;
+        let read = self.read_block_spans(spans).await?;
+        Ok(of_key
+            .iter()
+            .zip(keys)
+            .map(|(block, key)| {
+                let at = blocks.binary_search(&(*block)?).ok()?;
+                let (_, bytes) = read.get(at)?.as_ref()?;
+                lookup_in_block(bytes, key)
+            })
+            .collect())
+    }
+
+    /// The term dictionary's index (key area, table and footer, from `keys_at`), read once per
+    /// reader.
+    async fn dict_index_bytes(
+        &self,
+        keys_at: usize,
+        work: &mut MatchWork,
+    ) -> Result<Bytes, FtsError> {
+        let index_end = self.dict_range.end;
+        Ok(self
+            .dict_index
+            .get_or_try_init(|| async {
+                work.planned_ranges += 1;
+                self.source
+                    .range_async(keys_at..index_end)
+                    .await
+                    .map_err(|e| FtsError::RangeFetch {
+                        what: "fts/dict index",
+                        source: e,
+                    })
+            })
+            .await?
+            .clone())
     }
 
     /// The term dictionary's index (key area, table and footer, from `keys_at`) and the side
@@ -902,16 +1148,6 @@ impl FtsReader {
         work: &mut MatchWork,
     ) -> Result<(Bytes, Bytes), FtsError> {
         let index_end = self.dict_range.end;
-        let check_side = |side_with_crc: &Bytes| -> Result<Bytes, FtsError> {
-            let body = side_with_crc.slice(..side.len());
-            if self.verify_crc && read_u32_le(&side_with_crc[side.len()..]) != crc32c(&body) {
-                return Err(FtsError::Read(ReadError::ChecksumMismatch {
-                    section: "fts/side dict",
-                    column: String::new(),
-                }));
-            }
-            Ok(body)
-        };
         if let (Some(index), Some(side_body)) = (self.dict_index.get(), self.side_dict.get()) {
             return Ok((index.clone(), side_body.clone()));
         }
@@ -928,28 +1164,25 @@ impl FtsReader {
                     what: "fts/word index",
                     source: e,
                 })?;
-            let side_body = check_side(&with_crc.slice(side.start - keys_at..))?;
+            let side_body =
+                self.checked_side_body(&with_crc.slice(side.start - keys_at..), &side)?;
             let _ = self.dict_index.set(with_crc.slice(..index_end - keys_at));
             let _ = self.side_dict.set(side_body);
         }
-        let index = self
-            .dict_index
-            .get_or_try_init(|| async {
-                work.planned_ranges += 1;
-                self.source
-                    .range_async(keys_at..index_end)
-                    .await
-                    .map_err(|e| FtsError::RangeFetch {
-                        what: "fts/dict index",
-                        source: e,
-                    })
-            })
-            .await?
-            .clone();
-        let side_body = self
+        let index = self.dict_index_bytes(keys_at, work).await?;
+        let (side_body, side_reads) = self.side_dict_body(side).await?;
+        work.planned_ranges += side_reads;
+        Ok((index, side_body))
+    }
+
+    /// The side dictionary's body (`side`, CRC checked for a reader that checks), read once per
+    /// reader, with the reads it took: 1 when this call read it, 0 when it was held.
+    async fn side_dict_body(&self, side: Range<usize>) -> Result<(Bytes, u64), FtsError> {
+        let mut reads = 0;
+        let body = self
             .side_dict
             .get_or_try_init(|| async {
-                work.planned_ranges += 1;
+                reads = 1;
                 let with_crc = self
                     .source
                     .range_async(side.start..side.end + format::CRC_BYTES)
@@ -958,11 +1191,28 @@ impl FtsReader {
                         what: "fts/side dict",
                         source: e,
                     })?;
-                check_side(&with_crc)
+                self.checked_side_body(&with_crc, &side)
             })
             .await?
             .clone();
-        Ok((index, side_body))
+        Ok((body, reads))
+    }
+
+    /// The side dictionary's body from `side_with_crc`, its bytes over `side` followed by their
+    /// CRC, which a reader that checks compares.
+    fn checked_side_body(
+        &self,
+        side_with_crc: &Bytes,
+        side: &Range<usize>,
+    ) -> Result<Bytes, FtsError> {
+        let body = side_with_crc.slice(..side.len());
+        if self.verify_crc && read_u32_le(&side_with_crc[side.len()..]) != crc32c(&body) {
+            return Err(FtsError::Read(ReadError::ChecksumMismatch {
+                section: "fts/side dict",
+                column: String::new(),
+            }));
+        }
+        Ok(body)
     }
 
     /// For each of `terms`, the Parquet rows of `column` that hold the term
@@ -975,11 +1225,13 @@ impl FtsReader {
     /// for a `text_match`, the whole value under `keyword` for an equality),
     /// so each term is looked up as that analyzer wrote it. One result per
     /// term, in order; a term the column never indexed has no rows. The
-    /// dictionary, for terms the memo lacks, is read through `dict`.
+    /// dictionary, for terms the memo lacks, is read through `dict`; a term's
+    /// many postings are decoded on `pool`.
     ///
     /// Errors as [`Self::contains_rows`] does: `FtsError::UnknownColumn`
     /// when `column` is not FTS-indexed here, `FtsError::ExactNeedsAnalyzer`
     /// when this superfile indexed it with another analyzer than `analyzer`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn term_rows(
         &self,
         column: &str,
@@ -988,25 +1240,26 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
         space: SetSpace,
+        pool: Option<&ThreadPool>,
     ) -> Result<(Vec<ContainsRows>, MatchWork), FtsError> {
         self.ensure_analyzer(column, analyzer)?;
         let mut work = MatchWork::default();
         let mut out = Vec::with_capacity(terms.len());
         for term in terms {
             let (proven, term_work) = match space {
+                // A blob in row order stores each row under its own number: its ids are its rows,
+                // and the term's bitmap of them is the rows' bitmap, with no list between.
                 SetSpace::BlobIds => {
-                    self.term_blob_id_bitmap(column, term, prefetched, dict)
+                    self.term_blob_id_bitmap(column, term, prefetched, dict, pool)
+                        .await?
+                }
+                SetSpace::Rows if !self.has_doc_map() => {
+                    self.term_blob_id_bitmap(column, term, prefetched, dict, pool)
                         .await?
                 }
                 SetSpace::Rows => {
                     let (ids, term_work) = self
-                        .token_match_prefetched_in_blob_ids(
-                            column,
-                            &[term],
-                            BoolMode::Or,
-                            prefetched,
-                            dict,
-                        )
+                        .term_blob_ids(column, term, prefetched, dict, pool)
                         .await?;
                     (row_bitmap(&self.ids_to_rows_async(ids).await?), term_work)
                 }
@@ -1470,6 +1723,7 @@ mod tests {
             fts::{
                 bm25::Bm25Params,
                 builder::{FtsBuilder, SIDE_DICTIONARY_MAX_BYTES},
+                json_path::{JsonPathTokenizer, MAX_TERM_BYTES, PathStep, encode_path},
                 tokenize::{MAX_TOKEN_CHARS, SplitByNonAlphaTokenizer},
             },
             lazy_source::{LazyByteSource, LazyByteSourceError},
@@ -1480,6 +1734,9 @@ mod tests {
     /// How long each read of an [`OverlapSource`] takes, long enough that
     /// reads started together are in flight together.
     const OVERLAP_READ_DELAY: Duration = Duration::from_millis(20);
+    /// Dependent rounds of a word-prefix walk on a reader that kept the dictionary's index: the
+    /// side dictionary with the prefix's blocks, then the postings.
+    const KEPT_PREFIX_WALK_ROUNDS: usize = 2;
 
     /// [`AsyncOnlySource`] whose every read takes [`OVERLAP_READ_DELAY`],
     /// counting the most reads ever in flight at once.
@@ -1491,6 +1748,9 @@ mod tests {
         bytes: AtomicUsize,
         /// Reads made.
         reads: AtomicUsize,
+        /// Reads that started with no other read in flight: the dependent rounds a sequence of
+        /// reads took.
+        waves: AtomicUsize,
     }
 
     impl OverlapSource {
@@ -1501,6 +1761,7 @@ mod tests {
                 most: AtomicUsize::new(0),
                 bytes: AtomicUsize::new(0),
                 reads: AtomicUsize::new(0),
+                waves: AtomicUsize::new(0),
             }
         }
     }
@@ -1515,6 +1776,9 @@ mod tests {
             self.bytes.fetch_add(len as usize, Ordering::SeqCst);
             self.reads.fetch_add(1, Ordering::SeqCst);
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            if now == 1 {
+                self.waves.fetch_add(1, Ordering::SeqCst);
+            }
             self.most.fetch_max(now, Ordering::SeqCst);
             sleep(OVERLAP_READ_DELAY).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -1585,6 +1849,47 @@ mod tests {
 
     fn owned(terms: &[&str]) -> Option<Vec<String>> {
         Some(terms.iter().map(|t| (*t).to_owned()).collect())
+    }
+
+    #[test]
+    fn a_json_column_lists_its_paths_with_their_rows() {
+        let long_key = "k".repeat(MAX_TERM_BYTES);
+        let docs = [
+            r#"{"user":{"name":"ann"},"tags":["a","b"]}"#.to_owned(),
+            r#"{"user":{"name":"bob","age":3}}"#.to_owned(),
+            r#"{"tags":[]}"#.to_owned(),
+            format!(r#"{{"{long_key}":1,"user":null}}"#),
+        ];
+        let mut b = FtsBuilder::new();
+        b.register_column_with_tokenizer(
+            "body".into(),
+            false,
+            Arc::new(JsonPathTokenizer::default()),
+            Bm25Params::STANDARD,
+        )
+        .expect("register column");
+        for (row, doc) in docs.iter().enumerate() {
+            b.add_doc(0, row as u32, doc).expect("add doc");
+        }
+        let blob = Bytes::from(b.finish().expect("finish"));
+        let json = r#"[{"name":"body","tokenizer":"json_path","k1":1.2,"b":0.75}]"#;
+        let r = FtsReader::open(blob, json).expect("open");
+        let rt = Runtime::new().expect("runtime");
+        let listed = rt.block_on(r.json_paths("body", None)).expect("paths");
+        let key = PathStep::Key;
+        let mut want = vec![
+            (encode_path(&[key("tags")]), 2),
+            (encode_path(&[key("tags"), PathStep::At(0)]), 1),
+            (encode_path(&[key("user")]), 3),
+            (encode_path(&[key("user"), key("age")]), 1),
+            (encode_path(&[key("user"), key("name")]), 2),
+        ];
+        want.sort();
+        assert_eq!(listed.paths, want);
+        // The over-long key is the one path the index could not hold.
+        assert_eq!(listed.unindexed_rows, 1);
+        let missing = rt.block_on(r.json_paths("nope", None)).expect("paths");
+        assert_eq!(missing, ColumnPaths::default());
     }
 
     #[test]
@@ -1890,7 +2195,7 @@ mod tests {
 
     fn contains_all(r: &FtsReader, needles: &[&str]) -> (Vec<ContainsRows>, MatchWork) {
         let rt = Runtime::new().expect("runtime");
-        rt.block_on(r.contains_rows("body", needles, None, None, SetSpace::Rows))
+        rt.block_on(r.contains_rows("body", needles, true, None, None, SetSpace::Rows))
             .expect("contains_rows")
     }
 
@@ -2162,6 +2467,38 @@ mod tests {
         );
     }
 
+    /// A reader keeping only metadata holds the dictionary's index and not the side dictionary;
+    /// its next word-prefix walk reads the side dictionary beside the prefix's blocks.
+    #[tokio::test]
+    async fn a_kept_index_reads_the_side_dictionary_beside_the_prefix_blocks() {
+        // A lazily read blob with a side dictionary, walked once for `charg` and then kept with
+        // metadata only; the kept reader walks `charg` again.
+        //  - the second walk reads the side dictionary and the blocks in one round, then the
+        //    postings: two rounds, where reading the side dictionary first took three;
+        //  - its rows equal the first walk's.
+        // This test pins that a kept index sends the side dictionary and the blocks together.
+        let docs = word_prefix_docs(PREFIX_TEST_WORDS);
+        let (source, r) = side_dict_reader(&docs).await;
+        let pattern = WordPattern::parse("(^|[^a-z0-9])charg").expect("a word pattern");
+        let (first, _) = r
+            .word_rows("body", &[&pattern], None, None, SetSpace::Rows)
+            .await
+            .expect("word_rows");
+        let kept = r.without_query_data();
+        assert!(kept.dict_index.get().is_some() && kept.side_dict.get().is_none());
+        source.waves.store(0, Ordering::SeqCst);
+        let (again, _) = kept
+            .word_rows("body", &[&pattern], None, None, SetSpace::Rows)
+            .await
+            .expect("word_rows");
+        assert_eq!(again, first, "the kept reader's rows");
+        assert_eq!(
+            source.waves.load(Ordering::SeqCst),
+            KEPT_PREFIX_WALK_ROUNDS,
+            "side dictionary and blocks in one round, then the postings"
+        );
+    }
+
     /// A blob whose side terms pass the builder's cap is written without a side dictionary, and
     /// answers a word pattern by walking every term.
     #[tokio::test]
@@ -2295,7 +2632,7 @@ mod tests {
         assert!(r.has_doc_map(), "the fixture must reorder to mean anything");
         source.most.store(0, Ordering::SeqCst);
         let (mut rows, _) = r
-            .contains_rows("body", &["common"], None, None, SetSpace::Rows)
+            .contains_rows("body", &["common"], true, None, None, SetSpace::Rows)
             .await
             .expect("contains_rows");
         assert_eq!(rows.remove(0).proven, arrow_ilike(&docs, "common"));
@@ -2362,11 +2699,11 @@ mod tests {
         let r = FtsReader::open(blob, STEMMED_BODY_JSON).expect("open");
         let rt = Runtime::new().expect("runtime");
         let err = rt
-            .block_on(r.contains_rows("body", &["rust"], None, None, SetSpace::Rows))
+            .block_on(r.contains_rows("body", &["rust"], true, None, None, SetSpace::Rows))
             .expect_err("stemmed column");
         assert!(matches!(err, FtsError::ExactNeedsAnalyzer { .. }), "{err}");
         let err = rt
-            .block_on(r.contains_rows("nope", &["rust"], None, None, SetSpace::Rows))
+            .block_on(r.contains_rows("nope", &["rust"], true, None, None, SetSpace::Rows))
             .expect_err("unknown column");
         assert!(matches!(err, FtsError::UnknownColumn(_)));
     }
@@ -2498,8 +2835,15 @@ mod tests {
         let rt = Runtime::new().expect("runtime");
         // Measured: charged while held, all of it released on return.
         let measured = ConnectionMemoryBudget::measured();
-        rt.block_on(r.contains_rows("body", &["common"], None, Some(&measured), SetSpace::Rows))
-            .expect("a measured budget never refuses");
+        rt.block_on(r.contains_rows(
+            "body",
+            &["common"],
+            true,
+            None,
+            Some(&measured),
+            SetSpace::Rows,
+        ))
+        .expect("a measured budget never refuses");
         let bitset = (docs.len() / u64::BITS as usize + 1) * size_of::<u64>();
         assert!(
             measured.peak() >= bitset,
@@ -2510,7 +2854,14 @@ mod tests {
         // Bounded below one bitset: refused, as a budget refusal.
         let bounded = ConnectionMemoryBudget::with_limit(TOO_SMALL_FOR_A_BITSET);
         let err = rt
-            .block_on(r.contains_rows("body", &["common"], None, Some(&bounded), SetSpace::Rows))
+            .block_on(r.contains_rows(
+                "body",
+                &["common"],
+                true,
+                None,
+                Some(&bounded),
+                SetSpace::Rows,
+            ))
             .expect_err("over the budget");
         assert!(matches!(err, FtsError::OverBudget(_)), "{err}");
         assert!(

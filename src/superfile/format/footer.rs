@@ -24,7 +24,7 @@
 //! rebuilding the `ParquetMetaData` around it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write},
     mem,
@@ -64,7 +64,8 @@ use tempfile::NamedTempFile;
 use crate::{
     config::scratch_root,
     runtime_metrics::ingest::offset_window,
-    superfile::{LazyByteSource, LazyByteSourceError, format::kv},
+    superfile::{LazyByteSource, LazyByteSourceError, format::kv, json_paths::PathsRegion},
+    utils::names::positions_by_name,
 };
 
 /// Length of Parquet's trailing `PAR1` magic, in bytes.
@@ -136,6 +137,10 @@ pub struct ParquetLayout {
     pub ids_length: u64,
     pub range_offset: u64,
     pub range_length: u64,
+    /// Absolute byte offset of the typed JSON paths region (0 if absent).
+    pub paths_offset: u64,
+    /// Byte length of the typed JSON paths region (0 if absent).
+    pub paths_length: u64,
 }
 
 /// The range index region a splice writes after the id sidecar: its bytes
@@ -218,6 +223,15 @@ pub struct EncodedBody {
 }
 
 impl EncodedBody {
+    /// The rows of each of the body's row groups, in file order.
+    pub(crate) fn row_group_rows(&self) -> Vec<usize> {
+        self.metadata
+            .row_groups()
+            .iter()
+            .map(|rg| rg.num_rows() as usize)
+            .collect()
+    }
+
     /// The body's row groups to read back, before the splice: a fresh
     /// handle on the scratch file, which holds every column chunk at the
     /// offset the metadata records, and that metadata.
@@ -635,7 +649,7 @@ impl FieldWriters {
             .build()?;
         let file = SerializedFileWriter::new(io::sink(), Arc::new(root), Arc::clone(&self.props))?;
         let arrow = Arc::new(Schema::new(vec![Arc::clone(&self.arrow[field])]));
-        Ok(ArrowRowGroupWriterFactory::new(&file, arrow).create_column_writers(row_group)?)
+        Ok(ArrowRowGroupWriterFactory::try_new(&file, arrow)?.create_column_writers(row_group)?)
     }
 
     /// `columns`, the values of field `field` in order, written by fresh
@@ -986,12 +1000,15 @@ impl BodyPlan {
         sample: &[RecordBatch],
     ) -> Result<(ColumnSizes, ColumnSizes), FooterError> {
         let slices = write_slices(sample);
-        let candidates: Vec<(usize, Vec<ArrayRef>)> = self
-            .dictionary_candidates
-            .iter()
-            .filter_map(|name| schema.index_of(name).ok())
-            .map(|field| (field, sample_columns(&slices, field)))
-            .collect();
+        // Every flat column is a candidate, so the names are matched once, not one by one.
+        let candidates: Vec<(usize, Vec<ArrayRef>)> = positions_by_name(
+            self.dictionary_candidates.iter().map(String::as_str),
+            schema.fields().iter().map(|f| f.name().as_str()),
+        )
+        .iter()
+        .flatten()
+        .map(|field| (field, sample_columns(&slices, field)))
+        .collect();
         let (with, without) = self.field_writers(schema)?;
         self.measure_columns(schema, &with, &without, &candidates)
     }
@@ -1307,6 +1324,11 @@ impl PassBodyEncoder {
             &[],
         );
         let (body_file, writer, _) = scratch_body(schema, props, &plan.scratch)?;
+        let candidates: HashSet<&str> = plan
+            .dictionary_candidates
+            .iter()
+            .map(String::as_str)
+            .collect();
         Ok(Self {
             body_file,
             writer,
@@ -1316,7 +1338,7 @@ impl PassBodyEncoder {
             plain_fields: schema
                 .fields()
                 .iter()
-                .map(|field| (!plan.dictionary_candidates.contains(field.name())).then_some(false))
+                .map(|field| (!candidates.contains(field.name().as_str())).then_some(false))
                 .collect(),
             plan,
             dictionary,
@@ -1446,24 +1468,21 @@ impl PassWriter<'_> {
     fn open_writers(&mut self) -> Result<(), FooterError> {
         if self.plain_fields.iter().any(Option::is_none) {
             let slices = write_slices(&self.held);
+            // A field still to choose is a candidate: every other field was settled with a
+            // dictionary when the encoder was made.
             let candidates: Vec<(usize, Vec<ArrayRef>)> = self
                 .fields
                 .clone()
-                .filter(|&field| {
-                    self.plan
-                        .dictionary_candidates
-                        .contains(self.schema.field(field).name())
-                })
-                .map(|field| {
-                    let at = field - self.fields.start;
-                    (field, sample_columns(&slices, at))
-                })
+                .enumerate()
+                .filter(|&(at, _)| self.plain_fields[at].is_none())
+                .map(|(at, field)| (field, sample_columns(&slices, at)))
                 .collect();
             let plain =
                 self.plan
                     .plain_among(self.schema, self.dictionary, self.plain, &candidates)?;
+            let plain: HashSet<&str> = plain.iter().map(String::as_str).collect();
             for (at, field) in self.fields.clone().enumerate() {
-                let written_plain = plain.contains(self.schema.field(field).name());
+                let written_plain = plain.contains(self.schema.field(field).name().as_str());
                 self.plain_fields[at].get_or_insert(written_plain);
             }
         }
@@ -1594,6 +1613,7 @@ pub fn splice_index_blobs(
         Cursor::new(ids_blob),
         ids_blob.len() as u64,
         RangeStream::none(),
+        PathsRegion::none(),
         extra_kv,
         &mut bytes,
     )?;
@@ -1621,6 +1641,7 @@ pub(crate) fn splice_index_streams_to<W, F, V, I, R>(
     ids_blob: I,
     ids_length: u64,
     range: RangeStream<R>,
+    paths: PathsRegion,
     extra_kv: &[(String, String)],
     output: W,
 ) -> Result<ParquetLayout, FooterError>
@@ -1647,6 +1668,7 @@ where
         ids_blob,
         ids_length,
         range,
+        paths,
         extra_kv,
         output,
     )
@@ -1675,6 +1697,7 @@ pub(crate) fn splice_carried_body_to<W, B, F, V, I, R>(
     mut ids_blob: I,
     ids_length: u64,
     mut range: RangeStream<R>,
+    mut paths: PathsRegion,
     extra_kv: &[(String, String)],
     mut output: W,
 ) -> Result<ParquetLayout, FooterError>
@@ -1730,6 +1753,16 @@ where
         let copied = io::copy(&mut range.region, &mut output)?;
         if copied != range.length {
             return Err(FooterError::Malformed("range index stream length mismatch"));
+        }
+        offset
+    } else {
+        0
+    };
+    let paths_offset = if paths.length > 0 {
+        let offset = output.written;
+        let copied = io::copy(&mut paths.region, &mut output)?;
+        if copied != paths.length {
+            return Err(FooterError::Malformed("typed paths stream length mismatch"));
         }
         offset
     } else {
@@ -1796,6 +1829,15 @@ where
             kvs.push(KeyValue::new(key.to_string(), Some(value.to_string())));
         }
     }
+    if paths.length > 0 {
+        for (key, value) in [
+            (kv::PATHS_OFFSET, paths_offset),
+            (kv::PATHS_LENGTH, paths.length),
+            (kv::PATHS_DIRECTORY_LENGTH, paths.directory_length),
+        ] {
+            kvs.push(KeyValue::new(key.to_string(), Some(value.to_string())));
+        }
+    }
     let new_fm = FileMetaData::new(
         old_fm.version(),
         old_fm.num_rows(),
@@ -1824,6 +1866,8 @@ where
         ids_length,
         range_offset,
         range_length: range.length,
+        paths_offset,
+        paths_length: paths.length,
     })
 }
 
@@ -1951,12 +1995,13 @@ pub(crate) struct BlobRegions {
     pub(crate) vec: Option<BlobRegion>,
     pub(crate) ids: Option<BlobRegion>,
     pub(crate) range: Option<BlobRegion>,
+    pub(crate) paths: Option<BlobRegion>,
 }
 
 impl BlobRegions {
     /// Whether every region ends inside a `file_len`-byte file.
     pub(crate) fn fit_within(&self, file_len: u64) -> bool {
-        [self.fts, self.vec, self.ids, self.range]
+        [self.fts, self.vec, self.ids, self.range, self.paths]
             .into_iter()
             .flatten()
             .all(|(at, len)| at.checked_add(len).is_some_and(|end| end <= file_len))
@@ -2000,6 +2045,7 @@ pub(crate) fn resolved_regions(metadata: &ParquetMetaData) -> Option<BlobRegions
         vec: region(kv::VEC_OFFSET, kv::VEC_LENGTH)?,
         ids: region(kv::IDS_OFFSET, kv::IDS_LENGTH)?,
         range: region(kv::RANGE_OFFSET, kv::RANGE_LENGTH)?,
+        paths: region(kv::PATHS_OFFSET, kv::PATHS_LENGTH)?,
     })
 }
 
@@ -2220,6 +2266,7 @@ mod tests {
             Cursor::new(&[][..]),
             0,
             RangeStream::none(),
+            PathsRegion::none(),
             &[(kv::N_DOCS.to_string(), "3".to_string())],
             &mut out,
         )
@@ -2790,12 +2837,13 @@ mod tests {
             .with_page_index_policy(PageIndexPolicy::Required)
             .parse_and_finish(&Bytes::from(parts.bytes))
             .expect("metadata with page index");
-        let offsets = metadata.offset_index().expect("offset index");
+        let offsets = metadata.page_index().expect("offset index");
         let mut chunks = Vec::new();
-        for (group, columns) in metadata.row_groups().iter().zip(offsets) {
-            for column in columns {
-                let firsts: Vec<i64> = column
-                    .page_locations()
+        for (g, group) in metadata.row_groups().iter().enumerate() {
+            for c in 0..group.num_columns() {
+                let firsts: Vec<i64> = offsets
+                    .page_locations(g, c)
+                    .expect("offset index")
                     .iter()
                     .map(|page| page.first_row_index)
                     .chain([group.num_rows()])
@@ -3547,21 +3595,73 @@ mod tests {
 
     /// A body written in passes chooses each column's dictionary as one
     /// written by rows chooses it, from the first row group, so the two
-    /// bodies are the same bytes whatever the pass width.
+    /// bodies are the same bytes whatever the pass width: with every field a
+    /// candidate, and with some fields none, as a builder plans a body that
+    /// has nested columns, so a pass holds both kinds.
     #[test]
     fn a_body_written_in_passes_chooses_the_dictionaries_rows_choose() {
         let (schema, batch) = mixed(3 * TEST_GROUP_ROWS + 123);
-        let mut rows = PlannedBodyEncoder::new(&schema, plan(&schema));
-        for start in (0..batch.num_rows()).step_by(MIXED_WRITE_ROWS) {
-            let len = MIXED_WRITE_ROWS.min(batch.num_rows() - start);
-            rows.write_batch(&batch.slice(start, len)).expect("write");
-        }
-        let rows = rows.finish().expect("finish");
-        let want = fs::read(rows.body_file.path()).expect("read body");
-        for width in 1..=schema.fields().len() {
-            let body = write_in_passes(&schema, &batch, plan(&schema), width);
-            let got = fs::read(body.body_file.path()).expect("read body");
-            assert!(got == want, "{width} fields at a time");
+        let mut some: Vec<String> = schema
+            .fields()
+            .iter()
+            .filter(|f| !f.data_type().is_nested())
+            .map(|f| f.name().clone())
+            .collect();
+        let left_out = some.pop().expect("a flat field");
+        assert!(!some.is_empty() && some.len() + 2 <= schema.fields().len());
+        let some = BodyPlan {
+            dictionary_candidates: some,
+            ..plan(&schema)
+        };
+        // Per column chunk of a body, its path and whether it has a dictionary page.
+        let dictionaries = |body: &EncodedBody| -> Vec<(String, bool)> {
+            body.metadata
+                .row_groups()
+                .iter()
+                .flat_map(|rg| rg.columns())
+                .map(|c| {
+                    (
+                        c.column_path().string(),
+                        c.dictionary_page_offset().is_some(),
+                    )
+                })
+                .collect()
+        };
+        for (plan, subset) in [(plan(&schema), false), (some, true)] {
+            let mut rows = PlannedBodyEncoder::new(&schema, plan.clone());
+            for start in (0..batch.num_rows()).step_by(MIXED_WRITE_ROWS) {
+                let len = MIXED_WRITE_ROWS.min(batch.num_rows() - start);
+                rows.write_batch(&batch.slice(start, len)).expect("write");
+            }
+            let rows = rows.finish().expect("finish");
+            // Some candidate goes plain, so equal bytes cannot come from every chunk keeping its
+            // dictionary; the subset's left-out field is never measured and keeps its own.
+            let chunks = dictionaries(&rows);
+            assert!(
+                chunks.iter().any(|(path, dictionary)| {
+                    !*dictionary && plan.dictionary_candidates.contains(path)
+                }),
+                "a candidate goes plain: {chunks:?}"
+            );
+            if subset {
+                assert!(
+                    chunks
+                        .iter()
+                        .filter(|(path, _)| *path == left_out)
+                        .all(|(_, dictionary)| *dictionary),
+                    "{left_out} is not a candidate"
+                );
+            }
+            let want = fs::read(rows.body_file.path()).expect("read body");
+            for width in 1..=schema.fields().len() {
+                let body = write_in_passes(&schema, &batch, plan.clone(), width);
+                let got = fs::read(body.body_file.path()).expect("read body");
+                let candidates = plan.dictionary_candidates.len();
+                assert!(
+                    got == want,
+                    "{width} fields at a time, {candidates} candidates"
+                );
+            }
         }
     }
 

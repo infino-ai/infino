@@ -588,7 +588,7 @@ impl SupertableReader {
                     .iter()
                     .map(|(uri, entry)| (*uri, entry.id_min))
                     .collect();
-                let hits = select_top_k_stable(self, vec![scored], k, &id_mins).await?;
+                let hits = select_top_k_stable(self, vec![scored], k, &id_mins, true).await?;
                 return Ok((hits, work));
             }
             want = want.saturating_mul(OVER_FETCH_GROWTH).min(total.max(k));

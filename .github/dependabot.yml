@@ -1,0 +1,50 @@
+# Keep the engine's own dependencies current without filling the PR queue.
+#
+# Routine minor and patch updates ride in one grouped PR per ecosystem, so
+# they take a single slot however many are pending. Major updates are left
+# out of the groups and arrive one PR each, since they need a deliberate look.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /infino-node
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      # The per-platform addon packages are versioned by the release train
+      # together with this package, never on their own.
+      - dependency-name: "infx-*"
+    groups:
+      dependencies:
+        patterns:
+          - "*"
+        # apache-arrow is part of the public API surface (Tables in and out),
+        # and @napi-rs/cli drives the native build, so each gets its own PR.
+        exclude-patterns:
+          - "apache-arrow"
+          - "@napi-rs/cli"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - "*"

@@ -44,7 +44,7 @@
 //! without yet committing to a specific early-termination
 //! algorithm.
 
-use std::{cmp::Ordering, slice, sync::Arc};
+use std::{cmp::Ordering, collections::HashSet, slice, sync::Arc};
 
 use arrow_schema::DataType;
 use datafusion::scalar::ScalarValue;
@@ -323,6 +323,39 @@ pub fn scalar_value_set_skip(
         .collect()
 }
 
+/// Drop from `mask` each superfile whose exact value table for `column` holds no value that
+/// lowercases to one of `values`. A superfile without a table stays.
+pub(crate) fn lowercased_value_set_skip(
+    manifest: &ManifestSnapshot,
+    superfiles: &[Arc<SuperfileEntry>],
+    column: FieldId,
+    values: &HashSet<String>,
+    mask: &mut [bool],
+) {
+    let guard = ColumnTypeGuard::new(manifest, column);
+    let mut lowercased = String::new();
+    for (entry, keep) in superfiles.iter().zip(mask).filter(|(_, keep)| **keep) {
+        if guard.absent_from(entry) {
+            *keep = false;
+        } else if !guard.stats_are_stale(entry)
+            && let Some(stats) = entry.scalar_stats.column(column)
+        {
+            let held = stats.any_text_value(|text| {
+                lowercased.clear();
+                match text.is_ascii() {
+                    true => {
+                        lowercased.push_str(text);
+                        lowercased.make_ascii_lowercase();
+                    }
+                    false => lowercased = text.to_lowercase(),
+                }
+                values.contains(&lowercased)
+            });
+            *keep = held != Some(false);
+        }
+    }
+}
+
 /// Keep each superfile whose `column` stats could still satisfy
 /// `IS [NOT] NULL`. A missing stat keeps the superfile.
 pub fn null_check_skip(
@@ -547,8 +580,8 @@ pub(crate) fn scalar_value_may_match(
         return true;
     };
     let (min, max) = (&min, &max);
-    let cmp_v_min = v.partial_cmp(min);
-    let cmp_v_max = v.partial_cmp(max);
+    let cmp_v_min = compare_as_sql(&v, min);
+    let cmp_v_max = compare_as_sql(&v, max);
     match op {
         // keep iff min <= v <= max
         ScalarOp::Eq => match (cmp_v_min, cmp_v_max) {
@@ -557,7 +590,7 @@ pub(crate) fn scalar_value_may_match(
         },
         // prune only when the superfile is a single constant == v
         ScalarOp::NotEq => {
-            let constant = min.partial_cmp(max) == Some(Ordering::Equal);
+            let constant = compare_as_sql(min, max) == Some(Ordering::Equal);
             let equals_v = cmp_v_min == Some(Ordering::Equal);
             !(constant && equals_v)
         }
@@ -582,6 +615,35 @@ pub(crate) fn scalar_value_may_match(
 /// lexicographic bounds of a string column against a number, say — says
 /// nothing about the column's range in the literal's type, so it is never
 /// compared.
+/// How SQL compares `a` with `b`: as [`ScalarValue`] orders them, except
+/// that a float `-0.0` and `0.0` are equal, as IEEE 754 and DataFusion's
+/// comparison kernels have them. `ScalarValue` orders floats totally, with
+/// `-0.0` below `0.0`.
+///
+/// Comparing a column's bounds this way stays sound: its rows lie between
+/// them in the total order, which only splits values IEEE 754 holds equal,
+/// so a value IEEE 754 puts below the lowest bound is below every row.
+pub(crate) fn compare_as_sql(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
+    match (a, b) {
+        (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b)))
+            if *a == 0.0 && *b == 0.0 =>
+        {
+            Some(Ordering::Equal)
+        }
+        (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b)))
+            if *a == 0.0 && *b == 0.0 =>
+        {
+            Some(Ordering::Equal)
+        }
+        (ScalarValue::Float16(Some(a)), ScalarValue::Float16(Some(b)))
+            if f32::from(*a) == 0.0 && f32::from(*b) == 0.0 =>
+        {
+            Some(Ordering::Equal)
+        }
+        _ => a.partial_cmp(b),
+    }
+}
+
 fn comparable(
     value: &ScalarValue,
     min: &ScalarValue,
@@ -1742,6 +1804,33 @@ mod tests {
                 scalar_value_set_skip(&m, &booleans, id(&m, "b"), &[flag(true)]),
                 vec![true]
             );
+        }
+
+        #[test]
+        fn a_lowercased_list_keeps_the_files_whose_values_it_spells() {
+            // Three files hold "Web", "ÉTÉ" and "api"; a fourth has no value table.
+            // This test pins that stored values are compared lowercased, the list as written.
+            let m = manifest();
+            let text = |v: &str| ScalarValue::LargeUtf8(Some(v.to_owned()));
+            let bound = |v: &str| -> ArrayRef { Arc::new(LargeStringArray::from(vec![v])) };
+            let held = |v: &str| file(&m, "s", vec![text(v)], bound(v), bound(v));
+            let files = vec![
+                held("Web"),
+                held("ÉTÉ"),
+                held("api"),
+                file(&m, "s", vec![], bound("a"), bound("z")),
+            ];
+            for (list, want) in [
+                (vec!["web", "api"], [true, false, true, true]),
+                (vec!["été"], [false, true, false, true]),
+                (vec!["Web"], [false, false, false, true]),
+                (vec![], [false, false, false, true]),
+            ] {
+                let list: HashSet<String> = list.into_iter().map(str::to_owned).collect();
+                let mut mask = vec![true; files.len()];
+                lowercased_value_set_skip(&m, &files, id(&m, "s"), &list, &mut mask);
+                assert_eq!(mask, want, "{list:?}");
+            }
         }
 
         #[test]

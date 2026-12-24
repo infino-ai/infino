@@ -200,7 +200,7 @@ pub(in crate::supertable) async fn stamp_adjacency(
     let Some(storage) = inner.options.storage.clone() else {
         return Ok(());
     };
-    stamp_with_retries(inner, &storage, "adjacency", |old| {
+    stamp_with_retries(inner, &storage, "adjacency", |old, _| {
         let storage = Arc::clone(&storage);
         async move {
             let stamped = old.resident_vector_index_blob().cloned();

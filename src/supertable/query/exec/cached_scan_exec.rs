@@ -97,7 +97,7 @@ use datafusion::{
     },
     common::{
         Column as StatsColumn, ScalarValue, Statistics, config::ConfigOptions,
-        pruning::PruningStatistics,
+        pruning::PruningStatistics, tree_node::TreeNodeRecursion,
     },
     datasource::physical_plan::parquet::ParquetAccessPlan,
     error::{DataFusionError, Result as DfResult},
@@ -112,10 +112,10 @@ use datafusion::{
         physical_expr::{snapshot_generation, snapshot_physical_expr},
         utils::scatter,
     },
-    physical_optimizer::pruning::PruningPredicate,
+    physical_optimizer::pruning::{PruningPredicate, PruningPredicateBuilder},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
-        SendableRecordBatchStream,
+        SendableRecordBatchStream, apply_expression_roots,
         execution_plan::{Boundedness, EmissionType},
         filter_pushdown::{
             ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
@@ -232,7 +232,12 @@ impl RowGroupFilter {
     /// when the `WHERE` doesn't map onto the file, and every row group is
     /// read.
     fn plan(&self, file: &CachedFile) -> Option<ParquetAccessPlan> {
-        let pruning = file_pruning(&self.predicate, &self.adapter, &self.table, &file.footer)?;
+        let pruning = file_pruning(
+            &self.predicate,
+            &self.adapter,
+            &self.table,
+            file.reader.schema(),
+        )?;
         let all = ParquetAccessPlan::new_all(file.row_counts.len());
         Some(statistics_pruned(
             all,
@@ -805,7 +810,12 @@ impl IdGate {
                     *generation = Some(now);
                     *pruning = snapshot_physical_expr(Arc::clone(filter))
                         .ok()
-                        .and_then(|expr| PruningPredicate::try_new(expr, Arc::clone(schema)).ok())
+                        .and_then(|expr| {
+                            PruningPredicateBuilder::new()
+                                .with_file_schema(Arc::clone(schema))
+                                .try_build(expr)
+                                .ok()
+                        })
                         .filter(|pruning| !pruning.always_true());
                 }
                 pruning
@@ -865,9 +875,8 @@ impl LiveFilters {
 /// What [`RowGroupGate`] holds for one file: its schema, read once, and for
 /// each filter the generation its pruning was built at and the pruning.
 struct FileGate {
-    /// The file's schema its statistics are read by ([`file_schema`]); `None`
-    /// when it doesn't parse, and nothing on the file is pruned.
-    schema: Option<SchemaRef>,
+    /// The file's schema its statistics are read by ([`file_schema`]).
+    schema: SchemaRef,
     /// Each filter's generation when its pruning was built, and the pruning:
     /// `None` for a filter that rules nothing out yet (a top-k's before its
     /// first `k` rows) or doesn't map onto the file.
@@ -905,13 +914,10 @@ impl RowGroupGate {
         let table: &SchemaRef = table;
         let file = &unit.file;
         let gate = built.entry(file.uri).or_insert_with(|| FileGate {
-            schema: file_schema(table, &file.footer),
+            schema: file_schema(table, file.reader.schema()),
             filters: live.filters.iter().map(|_| (None, None)).collect(),
         });
-        let Some(schema) = &gate.schema else {
-            // The file's schema didn't parse; nothing on it is pruned.
-            return false;
-        };
+        let schema = &gate.schema;
         live.filters
             .iter()
             .zip(gate.filters.iter_mut())
@@ -2051,6 +2057,16 @@ impl ExecutionPlan for CachedScanExec {
     fn name(&self) -> &'static str {
         "CachedScanExec"
     }
+    /// The scan's `WHERE` and the live filters a parent pushed down: both are
+    /// evaluated here, and a join or aggregate that pushed a dynamic filter
+    /// looks for it this way to learn that the filter is still in use.
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        let live = self.live.iter().flat_map(|live| live.filters.iter());
+        apply_expression_roots(self.context.predicate.iter().chain(live), f)
+    }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
@@ -2399,7 +2415,7 @@ impl ExecutionPlan for CachedScanExec {
 /// The scan schema's projection by `indices`, every column when `None`.
 pub(crate) fn projected_schema(
     schema: &SchemaRef,
-    indices: Option<&Vec<usize>>,
+    indices: Option<&[usize]>,
 ) -> DfResult<SchemaRef> {
     Ok(match indices {
         Some(indices) => Arc::new(schema.project(indices).map_err(QueryError::internal)?),
@@ -2427,7 +2443,7 @@ mod tests {
     use datafusion::{
         common::DFSchema,
         execution::context::ExecutionProps,
-        logical_expr::{Expr, cast as cast_to},
+        logical_expr::{Expr, cast as cast_to, physical_planning_context::PhysicalPlanningContext},
         physical_expr::create_physical_expr,
         prelude::{col, lit},
     };
@@ -2471,6 +2487,9 @@ mod tests {
         "SELECT region, msg FROM supertable WHERE region = 'eu' ORDER BY seq LIMIT 5",
         "SELECT count(*) AS n FROM supertable WHERE region IN ('af', 'us') AND seq > 1000",
         "SELECT region, min(seq) AS lo, max(seq) AS hi FROM supertable GROUP BY region ORDER BY region DESC",
+        // Reads `msg` in every file, so the `msg kept` check at the end holds: the top-k
+        // statement above does not reliably read it.
+        "SELECT count(*) AS n FROM supertable WHERE msg LIKE '%7'",
     ];
 
     /// A condition that fails on a deleted row's `code`, which holds no
@@ -2780,8 +2799,13 @@ mod tests {
         let every_row = BooleanArray::new(BooleanBuffer::new_set(KERNEL_ROWS), None);
         let some_rows = BooleanArray::from(KERNEL_PASSING.to_vec());
         for conjunct in &conjuncts {
-            let expr =
-                create_physical_expr(conjunct, &df_schema, &ExecutionProps::new()).expect("expr");
+            let expr = create_physical_expr(
+                conjunct,
+                &df_schema,
+                &ExecutionProps::new(),
+                &PhysicalPlanningContext::default(),
+            )
+            .expect("expr");
             let used: Vec<usize> = collect_columns(&expr)
                 .iter()
                 .map(|column| column.index())
@@ -2897,9 +2921,9 @@ mod tests {
 
     /// Rows in each superfile of the narrowed table, one row group each.
     const NARROWED_ROWS: i64 = 5_000;
-    /// Rows of the first superfile holding `x`: few enough for the index to
-    /// select them, and far fewer than half the row group.
-    const SPARSE: i64 = 100;
+    /// Rows of the first superfile holding `x`: under 1% of it, few enough for
+    /// the index to select them.
+    const SPARSE: i64 = 40;
     /// Rows of the second superfile holding `x`: more than half of it, so
     /// the index does not select them and the superfile is read whole.
     const DENSE: i64 = 3_000;

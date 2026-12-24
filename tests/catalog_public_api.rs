@@ -571,13 +571,13 @@ fn a_companion_is_hidden_reopened_and_purged_with_its_table() {
 const EVENT_MS: [i64; 3] = [1_000, 2_000, 7_000];
 const EVENT_HOST: &str = "app-01";
 
-/// A window ordered by a time difference is a query DataFusion does not
-/// support - it refuses it from its type coercion, worded as an internal
-/// error - so it reaches the caller as `Unsupported`, the caller's to
-/// rewrite (in seconds, say), not as `Backend`, an engine fault: a service
-/// answers the first with a client error and the second with a server error.
+/// A window ordered by a time difference ranks its rows by it: the gap
+/// between consecutive events, widest first. DataFusion before 56 refused
+/// such an order from its type coercion; the engine still reports that
+/// refusal, for a type DataFusion cannot order by, as `Unsupported` (see the
+/// error mapping's own tests).
 #[test]
-fn a_window_ordered_by_a_time_difference_is_unsupported_not_a_fault() {
+fn a_window_ordered_by_a_time_difference_ranks_its_rows() {
     let dir = TempDir::new().expect("tempdir");
     let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
     let schema: SchemaRef = Arc::new(Schema::new(vec![
@@ -596,17 +596,33 @@ fn a_window_ordered_by_a_time_difference_is_unsupported_not_a_fault() {
     )
     .expect("events batch");
     events.append(&batch, None).expect("append");
-    let err = db
+    let batches = db
         .query_sql(
             "WITH e AS (SELECT h, t, LAG(t) OVER (PARTITION BY h ORDER BY t) prev FROM events) \
-             SELECT h, ROW_NUMBER() OVER (PARTITION BY h ORDER BY t - prev DESC) rn \
-             FROM e WHERE prev IS NOT NULL",
+             SELECT t, ROW_NUMBER() OVER (PARTITION BY h ORDER BY t - prev DESC) rn \
+             FROM e WHERE prev IS NOT NULL ORDER BY rn",
         )
-        .expect_err("DataFusion does not order a window by a duration");
-    assert!(
-        matches!(err, InfinoError::Unsupported(_)),
-        "expected Unsupported, got {err:?}"
-    );
+        .expect("a window ordered by a duration");
+    let ranked: Vec<(i64, u64)> = batches
+        .iter()
+        .flat_map(|batch| {
+            let t = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .expect("t");
+            let rn = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .expect("rn");
+            (0..batch.num_rows())
+                .map(|i| (t.value(i), rn.value(i)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    // The 5 s gap before the last event ranks first, the 1 s gap second.
+    assert_eq!(ranked, vec![(EVENT_MS[2], 1), (EVENT_MS[1], 2)]);
 }
 
 /// A table created without companions has none, finds none under its

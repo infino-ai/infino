@@ -20,6 +20,31 @@ retries = 2
 process-memory = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(process_memory_limit) | binary(process_memory_pressure) | binary(memory_given_back_before_refusal) | binary(freed_memory_given_back_before_refusal)'
+filter = 'binary(process_memory_limit) | binary(process_memory_pressure) | binary(memory_given_back_before_refusal) | binary(freed_memory_given_back_before_refusal) | binary(freed_memory_goes_back_at_once_near_the_limit)'
 test-group = 'process-memory'
+retries = 0
+
+# The longest tests start first. A run partitioned with `--partition slice:`
+# takes as long as its slowest slice, and nextest otherwise starts tests in
+# list order, so a test of several minutes listed late in its slice finishes
+# minutes after the rest of the slice. Starting these first lets the shorter
+# tests fill the other threads around them. Priority orders execution only:
+# which slice a test lands in, its retries and its test group are unchanged.
+[[profile.default.overrides]]
+filter = '''
+    test(=supertable::opann::tests::plan_sq8_split_kway_kmeans_balances_many_equal_blobs)
+  | test(=query::stats_with_deletes::aggregates_from_statistics_match_the_scan_under_random_deletes)
+  | test(=superfile::builder::tests::a_reordered_sorted_merge_matches_accumulator)
+  | test(=superfile::builder::tests::a_merge_in_a_narrow_window_writes_what_a_wide_one_writes)
+  | test(=supertable::query::range_top_k::tests::a_filtered_top_k_answers_as_the_sort_without_the_walk)
+  | test(=query::brute_force_oracle::oracle_tier_merge_with_cut_heads_matches_the_ceiling_path_and_brute_force)
+  | test(=supertable::writer::tests::an_ipc_decoded_append_commits_as_many_superfiles_as_the_batch_itself)
+  | test(=commit::vector_geometry::a_vector_commit_splits_by_its_bytes_capped_by_the_pool)
+'''
+priority = 50
+
+# A stack overflow is deterministic for a given build, so a retry would only
+# repeat the abort.
+[[profile.default.overrides]]
+filter = 'binary(sync_calls_on_a_worker_stack)'
 retries = 0
