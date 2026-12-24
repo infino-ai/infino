@@ -56,6 +56,7 @@ use crate::{
     },
     supertable::{
         manifest::{ManifestSnapshot, ScalarStatsAgg, SuperfileEntry, summaries::ExactLiterals},
+        query::candidate::scalar_str,
         schema::{FieldId, map::Resolution},
     },
 };
@@ -576,12 +577,26 @@ pub(crate) fn scalar_value_may_match(
     if min.is_null() || max.is_null() {
         return true;
     }
+    // Strings compare by their bytes whatever their string type; otherwise a viewed literal
+    // against stored bounds is cast three times for every file.
+    if let (Some(v), Some(lo), Some(hi)) = (scalar_str(value), scalar_str(min), scalar_str(max)) {
+        return ordered_may_match(op, Some(v.cmp(lo)), Some(v.cmp(hi)), lo == hi);
+    }
     let Some((v, min, max)) = comparable(value, min, max) else {
         return true;
     };
-    let (min, max) = (&min, &max);
-    let cmp_v_min = v.partial_cmp(min);
-    let cmp_v_max = v.partial_cmp(max);
+    let constant = min.partial_cmp(&max) == Some(Ordering::Equal);
+    ordered_may_match(op, v.partial_cmp(&min), v.partial_cmp(&max), constant)
+}
+
+/// [`scalar_value_may_match`] from how the literal orders against the bounds, and whether the
+/// bounds are one constant: keeps on an unknown order.
+fn ordered_may_match(
+    op: ScalarOp,
+    cmp_v_min: Option<Ordering>,
+    cmp_v_max: Option<Ordering>,
+    constant: bool,
+) -> bool {
     match op {
         // keep iff min <= v <= max
         ScalarOp::Eq => match (cmp_v_min, cmp_v_max) {
@@ -589,11 +604,7 @@ pub(crate) fn scalar_value_may_match(
             _ => true,
         },
         // prune only when the superfile is a single constant == v
-        ScalarOp::NotEq => {
-            let constant = min.partial_cmp(max) == Some(Ordering::Equal);
-            let equals_v = cmp_v_min == Some(Ordering::Equal);
-            !(constant && equals_v)
-        }
+        ScalarOp::NotEq => !(constant && cmp_v_min == Some(Ordering::Equal)),
         // keep iff some row could be < v, i.e. min < v
         ScalarOp::Lt => matches!(cmp_v_min, Some(Ordering::Greater) | None),
         // keep iff min <= v
@@ -1387,6 +1398,46 @@ mod tests {
         let lit = ScalarValue::Float64(Some(1.0));
         assert!(scalar_value_may_match(&min, &max, ScalarOp::Eq, &lit));
         assert!(scalar_value_may_match(&min, &max, ScalarOp::Lt, &lit));
+    }
+
+    /// Strings across every pair of a few, ASCII and not, ordered by their bytes.
+    const ORDERED_STRINGS: &[&str] = &["", "a", "ab", "b", "z", "\u{e9}"];
+
+    /// A viewed literal against stored bounds prunes as the textbook rule says for every
+    /// operator, whatever the two string types.
+    #[test]
+    fn a_viewed_literal_against_stored_string_bounds_prunes_by_byte_order() {
+        let ops = [
+            ScalarOp::Eq,
+            ScalarOp::NotEq,
+            ScalarOp::Lt,
+            ScalarOp::LtEq,
+            ScalarOp::Gt,
+            ScalarOp::GtEq,
+        ];
+        for &lo in ORDERED_STRINGS {
+            for &hi in ORDERED_STRINGS.iter().filter(|&&hi| hi >= lo) {
+                for &v in ORDERED_STRINGS {
+                    for op in ops {
+                        let expected = match op {
+                            ScalarOp::Eq => lo <= v && v <= hi,
+                            ScalarOp::NotEq => !(lo == hi && v == lo),
+                            ScalarOp::Lt => lo < v,
+                            ScalarOp::LtEq => lo <= v,
+                            ScalarOp::Gt => v < hi,
+                            ScalarOp::GtEq => v <= hi,
+                        };
+                        let got = scalar_value_may_match(
+                            &ScalarValue::LargeUtf8(Some(lo.to_owned())),
+                            &ScalarValue::LargeUtf8(Some(hi.to_owned())),
+                            op,
+                            &ScalarValue::Utf8View(Some(v.to_owned())),
+                        );
+                        assert_eq!(got, expected, "{v:?} {op:?} over [{lo:?}, {hi:?}]");
+                    }
+                }
+            }
+        }
     }
 
     /// Bounds of another type family say nothing about the literal's range:
