@@ -54,10 +54,10 @@ const SELECT_X: &str = "SELECT seq FROM t WHERE k = 'x' ORDER BY seq";
 /// first run.
 const SELECT_K: &str = "SELECT k FROM t WHERE k = 'x'";
 
-/// Where an analyzed plan names the filter, and how it counts the rows it
-/// kept out of those it was handed: `selectivity=60.78% (2.79 K/4.59 K)`.
+/// How a plan shows a filter, which a scan that answers the `WHERE` whole
+/// leaves out, and how it shows that scan checking it.
 const FILTER_OPERATOR: &str = "FilterExec";
-const SELECTIVITY: &str = "selectivity=";
+const SCAN_CHECKS_THE_WHERE: &str = "predicate=k@1 = x";
 
 /// How a plan shows the row groups the scan of kept decoded columns reads:
 /// each superfile is one row group, and both hold live `x` rows.
@@ -74,10 +74,6 @@ const ROW_GROUPS_DECODED: &str = "row_groups_decoded=";
 /// How an analyzed plan counts the row groups whose selected rows the scan
 /// read from their pages, keeping nothing.
 const ROW_GROUPS_READ_IN_PART: &str = "row_groups_read_in_part=";
-
-/// Rows a count DataFusion prints with a `K` suffix may be off by: it keeps
-/// two decimals of thousands.
-const PRINTED_THOUSANDS_ROUNDING: f64 = 10.0;
 
 /// The `seq` of row `i` of superfile `file`, and its `k`.
 fn row(file: i64, i: i64) -> (i64, String) {
@@ -96,36 +92,6 @@ fn expected() -> Vec<i64> {
         .filter(|(seq, k)| k == "x" && seq % DELETED_EVERY != DELETED_REMAINDER)
         .map(|(seq, _)| seq)
         .collect()
-}
-
-/// Every live row the scan should hand the filter: the first superfile's
-/// `x` rows, which the index selects, and every row of the second, which
-/// it reads whole.
-fn expected_scanned() -> usize {
-    (0..2)
-        .flat_map(|file| (0..ROWS).map(move |i| (file, row(file, i))))
-        .filter(|(file, (seq, k))| {
-            (*file == 1 || k == "x") && seq % DELETED_EVERY != DELETED_REMAINDER
-        })
-        .count()
-}
-
-/// The rows the filter of an analyzed plan was handed (the denominator of
-/// its selectivity, which DataFusion prints as `24` or `4.59 K`).
-fn filter_input_rows(plan: &str) -> f64 {
-    let filter = &plan[plan.find(FILTER_OPERATOR).expect("the plan has a filter")..];
-    let selectivity = &filter[filter
-        .find(SELECTIVITY)
-        .expect("the filter counts its rows")
-        + SELECTIVITY.len()..];
-    let input = &selectivity[selectivity.find('/').expect("kept / handed") + 1..];
-    let input = &input[..input.find(')').expect("the count ends")];
-    let (number, scale) = match input.split_once(' ') {
-        Some((number, "K")) => (number, 1e3),
-        Some((number, "M")) => (number, 1e6),
-        _ => (input, 1.0),
-    };
-    number.parse::<f64>().expect("a row count") * scale
 }
 
 /// The row groups an analyzed plan's scan counts under `metric`.
@@ -236,18 +202,19 @@ fn a_scan_the_index_narrows_in_some_superfiles_reads_kept_decoded_columns() {
     let cold = explain(&conn, "EXPLAIN ANALYZE", SELECT_K);
     assert_eq!(row_groups(&cold, ROW_GROUPS_DECODED), 1, "{cold}");
     assert_eq!(row_groups(&cold, ROW_GROUPS_READ_IN_PART), 1, "{cold}");
-    // Every row the scan hands the filter is metered as materialized, on
-    // the run that decodes `seq` and on the ones that read it kept.
+    // The scan checks the `WHERE` itself and hands on the matching live rows
+    // alone, each metered as materialized, on the run that decodes `seq` and
+    // on the ones that read it kept.
     for run in ["decoding", "from kept columns", "from kept columns again"] {
         let (batches, stats) = with_op_stats(|| conn.query_sql(SELECT_X));
         let batches = batches.unwrap_or_else(|error| panic!("{run}: {error}"));
         assert_eq!(seqs(&batches), expected(), "{run}");
-        assert_eq!(stats.rows_materialized, expected_scanned() as u64, "{run}");
+        assert_eq!(stats.rows_materialized, expected().len() as u64, "{run}");
     }
-    // Only the selected rows of the narrowed superfile reach the filter;
-    // reading it whole too would hand over every live row of both. The
-    // narrowed row group was decoded and kept on its second read, so every
-    // column is kept by now and neither row group is read again.
+    // The narrowed row group was decoded and kept on its second read, so
+    // every column is kept by now and neither row group is read again. The
+    // scan answers the `WHERE` whole from the kept matches: no filter is
+    // left above it.
     let analyzed = explain(&conn, "EXPLAIN ANALYZE", SELECT_X);
     assert_eq!(row_groups(&analyzed, ROW_GROUPS_DECODED), 0, "{analyzed}");
     assert_eq!(
@@ -255,11 +222,9 @@ fn a_scan_the_index_narrows_in_some_superfiles_reads_kept_decoded_columns() {
         0,
         "{analyzed}"
     );
-    let handed = filter_input_rows(&analyzed);
     assert!(
-        (handed - expected_scanned() as f64).abs() <= PRINTED_THOUSANDS_ROUNDING,
-        "the filter was handed {handed} rows, not {}: {analyzed}",
-        expected_scanned()
+        analyzed.contains(SCAN_CHECKS_THE_WHERE) && !analyzed.contains(FILTER_OPERATOR),
+        "{analyzed}"
     );
 
     // Delete the rest of the first superfile's `x` rows: the index still
