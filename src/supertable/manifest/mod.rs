@@ -272,7 +272,7 @@ pub(crate) fn listed_once<T>(
 }
 
 /// One part's per-FTS-column length totals; `None` when unknown.
-type PartLengthTotals = Option<BTreeMap<FieldId, ColumnLengthStats>>;
+type PartLengthTotals = Option<Arc<BTreeMap<FieldId, ColumnLengthStats>>>;
 
 /// The sum of `summaries`' length totals; `None` when any is unknown.
 fn fold_length_stats<'a>(
@@ -925,8 +925,10 @@ impl ManifestSnapshot {
             })
             .collect();
         for (id, part) in missing.iter().zip(load_parts_bounded(loads).await) {
-            self.derived_length_totals
-                .insert(*id, aggregates::fts_length_totals(&part?.superfiles));
+            self.derived_length_totals.insert(
+                *id,
+                aggregates::fts_length_totals(&part?.superfiles).map(Arc::new),
+            );
         }
         Ok(())
     }
@@ -943,7 +945,7 @@ impl ManifestSnapshot {
     fn with_part_length_totals<R>(
         &self,
         entry: &ManifestPartEntry,
-        f: impl FnOnce(Option<&BTreeMap<FieldId, ColumnLengthStats>>) -> R,
+        f: impl FnOnce(Option<&Arc<BTreeMap<FieldId, ColumnLengthStats>>>) -> R,
     ) -> R {
         match &entry.fts_length_totals {
             Some(totals) => f(Some(totals)),
@@ -4235,7 +4237,7 @@ fn rebuild_part_and_entry(
         scalar_stats_agg: aggregates.scalar_stats_agg,
         rollups,
         fts_summary_agg: aggregates.fts_summary_agg,
-        fts_length_totals: aggregates::fts_length_totals(&part.superfiles),
+        fts_length_totals: aggregates::fts_length_totals(&part.superfiles).map(Arc::new),
         summaries: summaries.as_ref().map(|(bytes, hash)| SummariesRef {
             uri: summaries_uri(hash),
             content_hash: *hash,
@@ -16202,15 +16204,18 @@ mod tests {
     #[test]
     fn part_column_length_matches_part_length_totals() {
         let mut list = list_with_parts(4);
-        list.parts[0].fts_length_totals = Some(BTreeMap::from([
+        list.parts[0].fts_length_totals = Some(Arc::new(BTreeMap::from([
             (LENGTH_COLUMN, length_stats(10, 2)),
             (SPARSE_COLUMN, length_stats(4, 1)),
-        ]));
+        ])));
         let m = manifest_with_list(list);
         let entries = m.get_all_list_entries();
         m.derived_length_totals.insert(
             entries[1].part_id,
-            Some(BTreeMap::from([(LENGTH_COLUMN, length_stats(6, 3))])),
+            Some(Arc::new(BTreeMap::from([(
+                LENGTH_COLUMN,
+                length_stats(6, 3),
+            )]))),
         );
         m.derived_length_totals.insert(entries[2].part_id, None);
 
@@ -16401,11 +16406,12 @@ mod tests {
     }
 
     /// A commit carries each part it leaves alone into the next list by
-    /// sharing that part's rollups, not copying them, gives the part it
-    /// writes rollups of its own that cover the new superfile, and the list it
-    /// then holds encodes to the same bytes as the one a fresh open reads back.
+    /// sharing that part's rollups and full-text summaries and length totals,
+    /// not copying them, gives the part it writes its own that cover the new
+    /// superfile, and the list it then holds encodes to the same bytes as the
+    /// one a fresh open reads back.
     #[test]
-    fn a_commit_shares_untouched_parts_rollups_and_encodes_the_list_it_stored() {
+    fn a_commit_shares_untouched_parts_aggregates_and_encodes_the_list_it_stored() {
         let (dir, st) = multi_part_table();
         let before = st.inner().manifest.load_full();
         commit_titles(&st, &["one more title"]);
@@ -16428,6 +16434,24 @@ mod tests {
                 .iter()
                 .any(|old| Arc::ptr_eq(&old.scalar_stats_agg, &written.scalar_stats_agg)),
             "the written part's rollups are its own"
+        );
+        assert!(
+            !before
+                .get_all_list_entries()
+                .iter()
+                .any(|old| Arc::ptr_eq(&old.fts_summary_agg, &written.fts_summary_agg)),
+            "the written part's full-text summaries are its own"
+        );
+        let totals = written
+            .fts_length_totals
+            .as_ref()
+            .expect("written with totals");
+        assert!(
+            !before.get_all_list_entries().iter().any(|old| old
+                .fts_length_totals
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, totals))),
+            "the written part's length totals are its own"
         );
         assert_eq!(
             written.birth_version_range().map(|(_, newest)| newest),
@@ -16453,6 +16477,21 @@ mod tests {
                 "part {:?}: rollups shared, not copied",
                 old.part_id
             );
+            assert!(
+                Arc::ptr_eq(&old.fts_summary_agg, &new.fts_summary_agg),
+                "part {:?}: full-text summaries shared, not copied",
+                old.part_id
+            );
+            let (Some(old_totals), Some(new_totals)) =
+                (&old.fts_length_totals, &new.fts_length_totals)
+            else {
+                panic!("part {:?}: length totals recorded", old.part_id);
+            };
+            assert!(
+                Arc::ptr_eq(old_totals, new_totals),
+                "part {:?}: length totals shared, not copied",
+                old.part_id
+            );
         }
 
         let storage: Arc<dyn StorageProvider> =
@@ -16475,6 +16514,113 @@ mod tests {
         )
         .expect("encode");
         assert_eq!(held, stored, "the held list encodes as the stored one");
+    }
+
+    /// A commit shares the full-text summaries of each part it leaves alone.
+    /// A part per commit, so each part holds summaries to share.
+    #[test]
+    fn a_commit_shares_untouched_parts_full_text_summaries() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = Supertable::create(part_per_commit(&dir)).expect("create");
+        for i in 0..COMMITS {
+            commit_titles(&st, &[&format!("title {i}")]);
+        }
+        let before = st.inner().manifest.load_full();
+        commit_titles(&st, &["one more title"]);
+        let after = st.inner().manifest.load_full();
+        for old in before.get_all_list_entries() {
+            let new = after
+                .get_all_list_entries()
+                .iter()
+                .find(|new| new.part_id == old.part_id)
+                .expect("a part per commit leaves every older part alone");
+            assert!(
+                !old.fts_summary_agg.is_empty(),
+                "part {:?}: records full-text summaries",
+                old.part_id
+            );
+            assert!(
+                Arc::ptr_eq(&old.fts_summary_agg, &new.fts_summary_agg),
+                "part {:?}: full-text summaries shared, not copied",
+                old.part_id
+            );
+        }
+    }
+
+    /// A list written without length totals gets them derived on the next
+    /// commit, which persists each untouched part's derived totals by sharing
+    /// them, and the commit after that shares them again.
+    #[test]
+    fn a_commit_persists_derived_length_totals_by_sharing_them() {
+        let (dir, st) = multi_part_table();
+        drop(st);
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let runtime = test_runtime();
+        let (pointer, _) = runtime
+            .block_on(read_pointer(storage.as_ref()))
+            .expect("read pointer")
+            .expect("pointer");
+        let (bytes, _) = runtime
+            .block_on(storage.get(&pointer.manifest_uri))
+            .expect("list");
+        let mut stripped = list::decode(&bytes, &LegacyNames::none()).expect("decode");
+        for part in &mut stripped.parts {
+            part.fts_length_totals = None;
+        }
+        let encoded = list::encode(&stripped).expect("encode");
+        runtime
+            .block_on(storage.put_overwrite(&pointer.manifest_uri, Bytes::from(encoded)))
+            .expect("rewrite list");
+
+        let st = Supertable::open(
+            default_supertable_options()
+                .with_target_superfiles_per_part(SUPERFILES_PER_PART)
+                .with_storage(storage),
+        )
+        .expect("open");
+        let before = st.inner().manifest.load_full();
+        commit_titles(&st, &["one more title"]);
+        let first = st.inner().manifest.load_full();
+        commit_titles(&st, &["and one more"]);
+        let second = st.inner().manifest.load_full();
+
+        let mut kept = 0;
+        for old in before.get_all_list_entries() {
+            let (Some(a), Some(b)) = (
+                first
+                    .get_all_list_entries()
+                    .iter()
+                    .find(|e| e.part_id == old.part_id),
+                second
+                    .get_all_list_entries()
+                    .iter()
+                    .find(|e| e.part_id == old.part_id),
+            ) else {
+                continue;
+            };
+            kept += 1;
+            let derived = first
+                .derived_length_totals
+                .get(&old.part_id)
+                .and_then(|d| d.value().clone())
+                .expect("totals derived for the stripped part");
+            let persisted = a.fts_length_totals.as_ref().expect("persisted");
+            assert!(
+                Arc::ptr_eq(&derived, persisted),
+                "part {:?}: the commit persists the derived totals, not a copy",
+                old.part_id
+            );
+            assert!(
+                Arc::ptr_eq(
+                    persisted,
+                    b.fts_length_totals.as_ref().expect("still recorded")
+                ),
+                "part {:?}: the next commit shares them again",
+                old.part_id
+            );
+        }
+        assert!(kept > 1, "both commits leave older parts alone");
     }
 
     /// Options for a table at `dir` whose every commit writes its own part.

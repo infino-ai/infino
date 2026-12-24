@@ -188,6 +188,8 @@ pub(crate) const TIERED_SLICE_FORMAT_VERSION: u32 = 2;
 /// superfile, a document frequency, a bound that is a BM25 score at the
 /// superfile's own idf, and a location.
 pub(crate) const LEGACY_SLICE_FORMAT_VERSION: u32 = 1;
+/// Why a run is refused whose count says it holds more postings than it has bytes left.
+const RUN_COUNT_PAST_ITS_BYTES: &str = "run count past its bytes";
 /// Run tag after the tier reference: the term has no level head.
 const HEAD_ABSENT: u8 = 0;
 /// Run tag after the tier reference: a level head follows.
@@ -1001,7 +1003,7 @@ fn decode_tiered_run(bytes: &[u8], with_head: bool) -> Result<Run, TermIndexErro
             }
         }
     };
-    let mut postings = Vec::with_capacity(n);
+    let mut postings = postings_for(n, bytes, at)?;
     for _ in 0..n {
         postings.push(read_posting(bytes, &mut at)?);
     }
@@ -1061,13 +1063,23 @@ pub(crate) fn push_checked_run(postings: &mut Vec<u8>, run: &[u8]) -> usize {
     run.len() + CRC_LEN
 }
 
+/// The buffer for a run that says it holds `n` postings, read from `bytes` from `at`. Every
+/// posting takes at least a byte, so a count the bytes left cannot hold is corrupt, and is refused
+/// before it sizes the buffer.
+fn postings_for(n: usize, bytes: &[u8], at: usize) -> Result<Vec<Posting>, TermIndexError> {
+    if n > bytes.len().saturating_sub(at) {
+        return Err(malformed(RUN_COUNT_PAST_ITS_BYTES));
+    }
+    Ok(Vec::with_capacity(n))
+}
+
 /// Decode a run of the layout before tiers: a count, then postings of a
 /// superfile ordinal, a document frequency, a bound (a BM25 score at the
 /// superfile's own idf) and a location; no tail, no tier.
 fn decode_legacy_run(bytes: &[u8]) -> Result<Run, TermIndexError> {
     let mut at = 0usize;
     let n = read_varint(bytes, &mut at).ok_or_else(|| malformed("run count"))? as usize;
-    let mut postings = Vec::with_capacity(n);
+    let mut postings = postings_for(n, bytes, at)?;
     for _ in 0..n {
         let superfile =
             read_varint(bytes, &mut at).ok_or_else(|| malformed("posting superfile"))?;
@@ -2136,6 +2148,31 @@ mod tests {
         assert!(
             matches!(decode_run(&bad), Err(TermIndexError::Malformed(m)) if m.contains("unknown location tag"))
         );
+    }
+
+    /// A run whose count claims billions of postings over a few bytes is
+    /// refused for its count, before the count sizes a buffer, in every layout
+    /// that reads it unchecked. Sized by the count, the buffer took 275 GB,
+    /// which aborted the process wherever the allocator refused it.
+    #[test]
+    fn a_corrupt_run_count_is_refused_before_it_sizes_a_buffer() {
+        // A LEB128 u32::MAX count, the layout's absent tier and head, then
+        // one byte of what would be postings.
+        const COUNT: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        for (version, tags) in [
+            (LEGACY_SLICE_FORMAT_VERSION, &[][..]),
+            (TIERED_SLICE_FORMAT_VERSION, &[TIER_ABSENT][..]),
+            (HEADS_SLICE_FORMAT_VERSION, &[TIER_ABSENT, HEAD_ABSENT][..]),
+        ] {
+            let run = [&COUNT[..], tags, &[0]].concat();
+            assert!(
+                matches!(
+                    decode_run_of(version, &run),
+                    Err(TermIndexError::Malformed(what)) if what == RUN_COUNT_PAST_ITS_BYTES
+                ),
+                "slice version {version}"
+            );
+        }
     }
 
     #[test]
