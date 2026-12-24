@@ -373,8 +373,11 @@ pub enum Consistency {
     /// Re-check the manifest pointer on every query (turbopuffer's
     /// default). One cheap pointer read per query; strongest freshness.
     Strong,
-    /// Re-check the pointer at most once per interval, serving the
-    /// pinned snapshot in between. Trades a bounded staleness window
+    /// Serve the pinned snapshot for up to this interval after the
+    /// pointer was read. Halfway through, a query starts the next read
+    /// in the background, so a table in steady use reads its pointer up
+    /// to twice per interval and its queries do not wait for it, while
+    /// an idle one reads nothing. Trades a bounded staleness window
     /// for not paying the pointer read on every (sub-millisecond) hot
     /// query — the speed-per-dollar default.
     BoundedStaleness(Duration),
