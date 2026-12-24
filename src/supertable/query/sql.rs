@@ -1527,6 +1527,33 @@ impl SupertableReader {
             .with_deleted_stats(self.deleted_stats())
     }
 
+    /// Register this snapshot into `ctx` as `name`; see
+    /// [`Supertable::register_into`].
+    pub(crate) fn register_into(
+        &self,
+        ctx: &SessionContext,
+        name: &str,
+        declared_types: bool,
+        columns: Option<&NamedColumns>,
+    ) -> Result<(), QueryError> {
+        let provider = match declared_types {
+            true => self.declared_sql_provider(),
+            // Provider scans the cached string-viewed schema.
+            false => self.sql_provider(),
+        };
+        // A statement that can name only some columns plans over those.
+        let provider = match columns {
+            Some(columns) => provider.narrowed(columns),
+            None => provider,
+        };
+        // Registering the table we just built is ours to get right.
+        // By its exact name, the one the statement resolved: `"Docs"` reads
+        // `Docs`. A `&str` is parsed as SQL, which would fold it to `docs`.
+        ctx.register_table(TableReference::bare(name), Arc::new(provider))
+            .map_err(QueryError::internal)?;
+        Ok(())
+    }
+
     /// Build (or reuse the cached) [`SessionContext`] for the
     /// current pinned manifest snapshot: the pushdown-aware
     /// [`SupertableProvider`] registered as `supertable`, plus the
@@ -1754,21 +1781,7 @@ impl Supertable {
         // under Strong, fails rather than serving a stale snapshot), so no
         // separate `ensure_fresh` call is needed here.
         let reader = Arc::new(self.reader().map_err(QueryError::ManifestLoad)?);
-        let provider = match declared_types {
-            true => reader.declared_sql_provider(),
-            // Provider scans the cached string-viewed schema.
-            false => reader.sql_provider(),
-        };
-        // A statement that can name only some columns plans over those.
-        let provider = match columns {
-            Some(columns) => provider.narrowed(columns),
-            None => provider,
-        };
-        // Registering the table we just built is ours to get right.
-        // By its exact name, the one the statement resolved: `"Docs"` reads
-        // `Docs`. A `&str` is parsed as SQL, which would fold it to `docs`.
-        ctx.register_table(TableReference::bare(name), Arc::new(provider))
-            .map_err(QueryError::internal)?;
+        reader.register_into(ctx, name, declared_types, columns)?;
         Ok(reader)
     }
 
