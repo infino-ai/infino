@@ -887,6 +887,8 @@ pub struct IndexSpec {
     fts: Vec<FtsDecl>,
     /// `(column, dim, metric)`.
     vectors: Vec<(String, u32, String)>,
+    /// `(column, cap)`, the cap `None` when not given.
+    json_paths: Vec<(String, Option<u32>)>,
 }
 
 /// One declared FTS column: the column name plus the options given for
@@ -994,6 +996,25 @@ impl IndexSpec {
         next.vectors.push((column, dim, metric));
         next
     }
+
+    /// Store the paths of `column`, a text column of JSON documents, as
+    /// typed columns in every superfile, so that SQL ranges and aggregates
+    /// over `json_get_*` read typed values instead of parsing each
+    /// document. It composes with a `json_path` full-text index on the
+    /// same column, which finds rows by path and value; with both, a field
+    /// of the column is searchable by name (`doc.answer.comment`) in
+    /// `bm25Search` and the other searches that take a column.
+    ///
+    /// `cap` is the most paths each superfile types, those the most of its
+    /// rows hold; every other path is still read by parsing. It defaults
+    /// to 1,024, and `createTable` refuses 0 and anything over 16,384. The
+    /// column's text must be stored, and it may carry no vector index.
+    #[napi]
+    pub fn json_paths(&self, column: String, cap: Option<u32>) -> Self {
+        let mut next = self.clone();
+        next.json_paths.push((column, cap));
+        next
+    }
 }
 
 impl IndexSpec {
@@ -1037,6 +1058,13 @@ impl IndexSpec {
         }
         for (column, dim, metric) in &self.vectors {
             spec = spec.vector(column.clone(), *dim as usize, metric_from_str(metric)?);
+        }
+        for (column, cap) in &self.json_paths {
+            let mut paths = infino::JsonPaths::new(column.clone());
+            if let Some(cap) = cap {
+                paths = paths.cap(*cap as usize);
+            }
+            spec = spec.json_paths(paths);
         }
         Ok(spec)
     }

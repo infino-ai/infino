@@ -121,6 +121,29 @@ def test_fts_split_by_non_alpha_analyzer_splits_log_words():
         )
 
 
+def test_json_paths_types_a_json_columns_paths_for_sql_ranges():
+    db = infino.connect("memory://")
+    schema = pa.schema([pa.field("doc", pa.large_utf8(), nullable=False)])
+
+    def spec() -> infino.IndexSpec:
+        return infino.IndexSpec().fts("doc", analyzer="json_path")
+
+    events = db.create_table("events", schema, spec().json_paths("doc"))
+    slow = '{"a": 2, "answer": {"comment": "slow reply"}}'
+    docs = ['{"a": 1, "answer": {"comment": "fast reply"}}', slow, '{"a": 3}']
+    events.append(pa.record_batch([pa.array(docs, type=pa.large_utf8())], schema=schema))
+    n = db.query_sql("SELECT COUNT(*) AS n FROM events WHERE json_get_int(doc, 'a') > 1")
+    assert n.column("n").to_pylist() == [2]
+
+    # A field of the column is searchable by name once its paths are typed.
+    hits = db.query_sql("SELECT doc FROM bm25_search('events', 'doc.answer.comment', 'slow', 5)")
+    assert hits.column("doc").to_pylist() == [slow]
+
+    db.create_table("capped", schema, spec().json_paths("doc", cap=8))
+    with pytest.raises(ValueError, match="cap"):
+        db.create_table("zero", schema, spec().json_paths("doc", cap=0))
+
+
 def test_bm25_params_declared_and_overridden():
     # `k1` / `b` declared on the column, and the same pair reached by
     # overriding a default table at query time, must rank identically —
