@@ -1642,7 +1642,11 @@ impl Supertable {
                 contributions: term_contributions.len(),
                 layer: reserved_layer.take(),
             }];
-            let attempt_outcome = try_commit_attempt(
+            // Boxed: a commit attempt's future is hundreds of KB, and held
+            // inline it makes every enclosing compaction future that size
+            // too, which a debug build copies onto the stack at each poll
+            // frame up the chain - past a 2 MiB blocking thread's stack.
+            let attempt_outcome = Box::pin(try_commit_attempt(
                 storage.clone(),
                 Arc::clone(&opts),
                 Arc::clone(&current),
@@ -1657,7 +1661,9 @@ impl Supertable {
                 Some(&mut rebuilt_parts),
                 Some(&mut fence),
                 Some((&ticket, &current)),
-            )
+                &inner.commit_contention,
+                None,
+            ))
             .instrument(detail_span!(
                 "compaction_commit_attempt",
                 attempt = attempt,

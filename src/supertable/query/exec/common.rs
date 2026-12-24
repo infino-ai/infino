@@ -49,7 +49,10 @@ use datafusion::{
     datasource::provider_as_source,
     error::{DataFusionError, Result as DfResult},
     execution::{TaskContext, context::ExecutionProps},
-    logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType},
+    logical_expr::{
+        Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, TableType,
+        physical_planning_context::PhysicalPlanningContext,
+    },
     physical_expr::{PhysicalExpr, create_physical_expr},
     physical_plan::{ExecutionPlan, execute_stream},
     scalar::ScalarValue,
@@ -67,7 +70,7 @@ use parquet::{
             ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
             RowSelectionPolicy, statistics::StatisticsConverter,
         },
-        async_reader::{AsyncFileReader, ParquetObjectReader, ParquetRecordBatchStreamBuilder},
+        async_reader::{AsyncFileReader, ParquetRecordBatchStreamBuilder},
     },
     errors::{ParquetError, Result as ParquetResult},
     file::{
@@ -98,7 +101,7 @@ use crate::{
     },
     runtime_bridge::{run_on_pool, run_on_pool_unless_blocking},
     runtime_metrics::{
-        op_stats::{OpStatsCollector, attached_to_future, timed_section},
+        op_stats::{self, OpStatsCollector, attached_to_future, timed_future, timed_section},
         rss::{status_anon_rss_bytes, total_memory_bytes},
     },
     superfile::{
@@ -122,7 +125,11 @@ use crate::{
                 fields_exec::Bm25FieldsTable, fts_exec::Bm25Table, hybrid_exec::HybridSearchTable,
                 match_exec::MatchTable, metered_exec::MeteredExec, vector_exec::VectorSearchTable,
             },
+            json_field::JsonField,
+            json_functions::field_texts_of,
+            provider::dictionary_walk_pays,
             read_ahead::BUDGET_SHARE_PERCENT,
+            store_reader::StoreReader,
             superfile_reader::superfile_reader,
             vector::row_id_from_manifest_entry,
             widening::{OVER_FETCH_GROWTH_NONE_PASSED, next_want},
@@ -350,7 +357,7 @@ impl TableProvider for CallScopedTable {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -475,7 +482,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                 (anon, limit) = passing(limit) => {
                     let excess = anon - limit;
                     let tolerance = tolerance(limit);
-                    if running.0.is_outweighed(excess) {
+                    if running.0.is_outweighed(excess, tolerance) {
                         if excess < tolerance {
                             continue;
                         }
@@ -495,7 +502,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     };
                     // A larger statement may have grown meanwhile, and be the one to stop.
                     if let Some(anon) = over
-                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit))
+                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit, tolerance))
                     {
                         return Err(over_process_limit(anon, limit));
                     }
@@ -523,6 +530,38 @@ pub(crate) fn spawn_for_statement<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> SpawnedTask<T> {
     SpawnedTask::spawn(stopping(current_stop(), attached_to_future(op_stats, work)))
+}
+
+/// Run `futures` each on a task of its own, at most `limit` at a time, and return their outputs
+/// in input order (see [`try_join_bounded`]).
+///
+/// Joined in one task, the futures share its thread: whatever each decodes once its reads are in
+/// runs one after another on a single core, however many files are read at once. On tasks of their
+/// own, the runtime's threads decode them side by side. Each task carries the statement's stop, its
+/// collector, whose CPU it bills (the task runs outside the polls that bill a statement), and the
+/// current span; a task dropped unfinished, on the first error or a cancel, is aborted.
+pub(crate) async fn try_join_tasks<I, F, T>(futures: I, limit: usize) -> DfResult<Vec<T>>
+where
+    I: IntoIterator<Item = F>,
+    F: Future<Output = DfResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let (stop, collector) = (current_stop(), op_stats::current());
+    try_join_bounded(
+        futures.into_iter().map(|work| {
+            let work = timed_future(collector.clone(), work.in_current_span());
+            let task = SpawnedTask::spawn(stopping(
+                stop.clone(),
+                attached_to_future(collector.clone(), work),
+            ));
+            async move {
+                task.await
+                    .map_err(|join| DataFusionError::ExecutionJoin(Box::new(join)))?
+            }
+        }),
+        limit,
+    )
+    .await
 }
 
 /// The result of a statement whose task ended.
@@ -697,9 +736,11 @@ pub(crate) fn harvest_datafusion_metrics(
 }
 
 /// Resolve `hits` to one `RecordBatch`, with `projection` naming the
-/// output columns (any of `_id`, the visible scalar columns, or the
-/// trailing `score`); `None` returns the engine-native `_id` + `score`
-/// pair. Names are resolved to output-schema indices and forwarded to
+/// output columns (any of `_id`, the visible scalar columns, the
+/// trailing `score`, or a field of a JSON column by the name the search
+/// functions take for it); `None` returns the engine-native `_id` + `score`
+/// pair. A field is read from its column's documents as `json_field_text`
+/// reads it. Names are resolved to output-schema indices and forwarded to
 /// [`resolve_hits`], which decodes only the projected columns. Shared
 /// by every public row-returning search method (`bm25_search`,
 /// `vector_search`, `token_match`, `exact_match`); `what` labels error
@@ -719,6 +760,12 @@ pub(crate) async fn resolve_hits_named(
     // bare call never touches user-column data pages — projecting
     // those is an explicit opt-in by name.
     let id_column = reader.options().id_column.clone();
+    let bare: [&str; 2] = [id_column.as_str(), SCORE_COLUMN];
+    let names: &[&str] = projection.unwrap_or(&bare);
+    // A field of a JSON column is read from that column, so the column is
+    // what the hits are resolved for.
+    let (columns, fields) = field_projection(reader.manifest(), names, &output_schema)?;
+    let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
     // Resolving a projected name to a column is caller-input validation, not
     // query execution: the single-table search methods run their own kernels
     // (no SQL engine involved), so an unknown column must read as a bad request
@@ -726,12 +773,88 @@ pub(crate) async fn resolve_hits_named(
     // failure. The same check runs early (before any search I/O) at the search
     // entry points via [`validate_projection`]; this call is the one source of
     // truth so the two never drift.
-    let indices = validate_projection(projection, id_column.as_str(), &output_schema)?;
+    let indices = validate_projection(Some(&columns), id_column.as_str(), &output_schema)?;
     // Past name resolution, a failure is ours reading the projected columns;
     // keep it typed so a storage fault or budget refusal keeps its class.
-    resolve_hits(reader, hits, &scalar_schema, &output_schema, Some(&indices))
+    let batch = resolve_hits(reader, hits, &scalar_schema, &output_schema, Some(&indices))
         .await
-        .map_err(QueryError::DataFusion)
+        .map_err(QueryError::DataFusion)?;
+    with_fields(batch, names, &fields)
+}
+
+/// `names`, a search's projection, with each field of a JSON column among
+/// them asked as that column, and beside each name the field it names
+/// (`None` for a column). A name the search output carries is a column;
+/// any other is a field when [`JsonField::resolve`] reads it as one, as the
+/// search functions do, and is otherwise left for [`validate_projection`]
+/// to refuse as an unknown column.
+fn field_projection(
+    manifest: &ManifestSnapshot,
+    names: &[&str],
+    output_schema: &SchemaRef,
+) -> Result<(Vec<String>, Vec<Option<JsonField>>), QueryError> {
+    let mut columns = Vec::with_capacity(names.len());
+    let mut fields = Vec::with_capacity(names.len());
+    for &name in names {
+        let field = match output_schema.index_of(name) {
+            Ok(_) => None,
+            Err(_) => JsonField::resolve(manifest, name)?,
+        };
+        if let Some(field) = &field
+            && output_schema.index_of(&field.column).is_err()
+        {
+            return Err(QueryError::InvalidQuery(format!(
+                "'{name}': the JSON column '{}' holds no stored text to read the field from",
+                field.column
+            )));
+        }
+        columns.push(
+            field
+                .as_ref()
+                .map_or(name, |f| f.column.as_str())
+                .to_owned(),
+        );
+        fields.push(field);
+    }
+    Ok((columns, fields))
+}
+
+/// `batch`, the hits' columns for `names` with each field's JSON column in
+/// its place ([`field_projection`]), with each field read from that
+/// column's documents under its own name, as `json_field_text` reads it.
+fn with_fields(
+    batch: RecordBatch,
+    names: &[&str],
+    fields: &[Option<JsonField>],
+) -> Result<RecordBatch, QueryError> {
+    if fields.iter().all(Option::is_none) {
+        return Ok(batch);
+    }
+    let schema = batch.schema();
+    let mut out_fields = Vec::with_capacity(names.len());
+    let mut columns = Vec::with_capacity(names.len());
+    for (at, (name, field)) in names.iter().zip(fields).enumerate() {
+        match field {
+            None => {
+                out_fields.push(schema.field(at).as_ref().clone());
+                columns.push(Arc::clone(batch.column(at)));
+            }
+            Some(field) => {
+                let keys: Vec<&str> = field.keys.iter().map(String::as_str).collect();
+                columns.push(
+                    field_texts_of(batch.column(at), Some(&keys))
+                        .map_err(QueryError::DataFusion)?,
+                );
+                out_fields.push(Field::new(*name, DataType::LargeUtf8, true));
+            }
+        }
+    }
+    RecordBatch::try_new_with_options(
+        Arc::new(Schema::new(out_fields)),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(QueryError::internal)
 }
 
 /// Resolve each projected column name to its index in the search output
@@ -799,12 +922,75 @@ impl SupertableReader {
     /// so the two share one source of truth and the error message is identical.
     pub(crate) fn check_projection(&self, projection: Option<&[&str]>) -> Result<(), QueryError> {
         let output_schema = self.manifest().scored_schema();
-        validate_projection(
-            projection,
-            self.options().id_column.as_str(),
-            &output_schema,
-        )?;
+        let id_column = self.options().id_column.as_str();
+        let bare: [&str; 2] = [id_column, SCORE_COLUMN];
+        let names: &[&str] = projection.unwrap_or(&bare);
+        let (columns, _) = field_projection(self.manifest(), names, &output_schema)?;
+        let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+        validate_projection(Some(&columns), id_column, &output_schema)?;
         Ok(())
+    }
+}
+
+/// The most hits a search checks against a `LIKE` before it may walk dictionaries instead. A word
+/// one hit in a hundred holds fills a `k` of 10 within it. It is under 16 times the second round of
+/// 160, so a search with no match by then stops there.
+const BEFORE_WALK_MAX_HITS: usize = 2_500;
+
+/// What a ranked text search narrows by. A `LIKE` that takes a walk of whole dictionaries is left
+/// out of `first`: checking the text of the search's own rows is cheaper when a common word fills
+/// `k` early, or when the search matches few rows.
+pub(crate) struct SearchPlans {
+    pub(crate) first: CandidatePlan,
+    /// The plan with those walks, for a search that comes back short. `None` when there are none.
+    walked: Option<CandidatePlan>,
+}
+
+impl SearchPlans {
+    /// `defers` is whether the caller checks the predicate on the rows themselves when the search
+    /// comes back short; without that the index alone bounds the search, so every walk is taken.
+    pub(crate) fn new(manifest: &ManifestSnapshot, filters: &[Expr], defers: bool) -> Self {
+        let plan = candidate_plan_for_filters(manifest, filters);
+        if !defers {
+            return Self {
+                first: plan,
+                walked: None,
+            };
+        }
+        let first = plan.without_dictionary_walks(&|_| true);
+        Self {
+            walked: (plan != first).then_some(plan),
+            first,
+        }
+    }
+
+    /// The most hits a round of the first search asks for. A walk left to take ends it sooner.
+    pub(crate) fn ceiling(&self, reader: &SupertableReader, k: usize) -> usize {
+        let ceiling = fill_ceiling(reader, k);
+        match self.walked {
+            Some(_) => ceiling.min(BEFORE_WALK_MAX_HITS.max(k)),
+            None => ceiling,
+        }
+    }
+
+    /// Whether a walk was left out of `first`.
+    pub(crate) fn defers_walk(&self) -> bool {
+        self.walked.is_some()
+    }
+
+    /// The plan to narrow by once the search came back short, its terms matching `matched`: the
+    /// walks that cost less than reading the text of those rows. `None` when no walk does.
+    pub(crate) fn walk_for(
+        &self,
+        manifest: &ManifestSnapshot,
+        matched: &CandidateScope,
+    ) -> Option<CandidatePlan> {
+        let rows = matched.n_rows();
+        let plan = self
+            .walked
+            .as_ref()?
+            .without_dictionary_walks(&|column| !dictionary_walk_pays(manifest, column, rows));
+        (plan != self.first).then_some(plan)
     }
 }
 
@@ -812,9 +998,9 @@ impl SupertableReader {
 /// candidate plan its kernel ranks within: a token-match superset over
 /// the FTS-indexed columns and a range superset over the range-indexed
 /// ones, [`Unbounded`](CandidatePlan::Unbounded) when no filter is
-/// index-resolvable. One lowering for all three search functions, so a
-/// predicate bounds `vector_search`, `bm25_search` and `hybrid_search`
-/// identically.
+/// index-resolvable. One lowering for all three search functions; each
+/// then leaves out the dictionary walks that do not pay for it where it can
+/// check its own rows instead.
 pub(crate) fn candidate_plan_for_filters(
     manifest: &ManifestSnapshot,
     filters: &[Expr],
@@ -833,6 +1019,24 @@ pub(crate) fn candidate_plan_for_filters(
         &|col| manifest.try_fts_tokenizer_for(col),
         &|col| manifest.field_id(col),
     )
+}
+
+/// [`candidate_plan_for_filters`], without the walks of a whole dictionary that cost more than
+/// reading the column's text when the search `checks_rows` of its `WHERE` itself ([`RowCheck`]):
+/// those conjuncts are then checked on its own rows. A `WHERE` it cannot check, as one on `score`,
+/// keeps every walk, so the plan alone bounds the rows it ranks.
+pub(crate) fn candidate_plan_where_walks_pay(
+    manifest: &ManifestSnapshot,
+    filters: &[Expr],
+    checks_rows: bool,
+) -> CandidatePlan {
+    let plan = candidate_plan_for_filters(manifest, filters);
+    match checks_rows {
+        true => {
+            plan.without_dictionary_walks(&|column| !dictionary_walk_pays(manifest, column, None))
+        }
+        false => plan,
+    }
 }
 
 /// The exact `WHERE` a search table function was handed, ready to run
@@ -886,8 +1090,13 @@ impl PushedPredicate {
     /// that carries every column in `self.columns`.
     pub(crate) fn bind(&self, schema: &SchemaRef) -> DfResult<BoundPredicate> {
         let df_schema = DFSchema::try_from(Arc::clone(schema))?;
-        create_physical_expr(&self.conjunction, &df_schema, &ExecutionProps::new())
-            .map(BoundPredicate)
+        create_physical_expr(
+            &self.conjunction,
+            &df_schema,
+            &ExecutionProps::new(),
+            &PhysicalPlanningContext::default(),
+        )
+        .map(BoundPredicate)
     }
 }
 
@@ -1903,7 +2112,10 @@ async fn resolve_columns(
 /// The map from a file's own column names to the table's, when the file
 /// was written under different ones (before a rename); `None` when the
 /// file's columns are the table's and reads need no translation.
-fn file_adapter(manifest: &ManifestSnapshot, rd: &SuperfileReader) -> Option<FileSchemaMap> {
+pub(crate) fn file_adapter(
+    manifest: &ManifestSnapshot,
+    rd: &SuperfileReader,
+) -> Option<FileSchemaMap> {
     let map = FileSchemaMap::new(
         &manifest.table_schema(),
         &manifest.options.id_column,
@@ -2078,6 +2290,7 @@ async fn read_row_group_byte_source(
     names: &[&str],
     views: &[&str],
 ) -> DfResult<RecordBatch> {
+    reader.decoding_rows();
     let input = ByteSourceAsyncReader {
         source: Source::Lazy(reader.byte_source()),
         metadata: reader.parquet_metadata(),
@@ -2310,10 +2523,8 @@ fn hit_pages(
 ) -> bool {
     let (offset, len) = metadata.row_group(index).column(c).byte_range();
     let pages = metadata
-        .offset_index()
-        .and_then(|oi| oi.get(index))
-        .and_then(|cols| cols.get(c))
-        .map(|oi| oi.page_locations())
+        .page_index()
+        .and_then(|pages| pages.page_locations(index, c))
         .filter(|pages| !pages.is_empty());
     let Some(pages) = pages else {
         spans.push(offset..offset + len);
@@ -2445,6 +2656,7 @@ pub(crate) async fn take_rows_byte_source(
             }
         }
     }
+    reader.decoding_rows();
     let metadata = reader
         .parquet_metadata_with_page_index()
         .await
@@ -2883,7 +3095,7 @@ pub(crate) async fn take_rows_object_store(
     local_doc_ids: &[u32],
     names: &[&str],
 ) -> DfResult<RecordBatch> {
-    let mut object_reader = ParquetObjectReader::new(store, path).with_preload_offset_index(true);
+    let mut object_reader = StoreReader::new(store, path).with_preload_offset_index(true);
     if let Some(size) = file_size.filter(|&s| s > 0) {
         // Skip the size-discovery HEAD when the manifest already knows it.
         object_reader = object_reader.with_file_size(size);
@@ -3495,8 +3707,12 @@ mod tests {
             .with_page_index_policy(PageIndexPolicy::Required)
             .parse_and_finish(&Bytes::from(bytes))
             .expect("metadata");
-        let pages =
-            |rg: usize| metadata.offset_index().expect("page index")[rg][0].page_locations();
+        let pages = |rg: usize| {
+            metadata
+                .page_index()
+                .and_then(|i| i.page_locations(rg, 0))
+                .expect("page index")
+        };
         assert_eq!(pages(0).len(), 10, "ten pages a row group");
 
         let rows = [5u32, 37, 150];
@@ -5977,8 +6193,8 @@ mod tests {
             releases: AtomicUsize::new(0),
         });
         crate::memory::register_kept(&cache);
-        let anon = status_anon_rss_bytes().expect("the process reads its memory");
-        let limit = anon / 2;
+        // The process stays over this whatever the tests beside this one free.
+        let limit = 1;
         let statement = StatementMemory::start();
         let task_ctx = shared_io_runtime().block_on(
             Arc::clone(&statement).scope(async { metered(Arc::new(TaskContext::default())) }),

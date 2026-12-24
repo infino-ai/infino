@@ -159,12 +159,17 @@ impl KeptRanges {
         budget.register_reclaim(holder);
     }
 
-    /// The bytes kept for `range` of `file`, marked used.
-    fn get(&self, key: &RangeKey) -> Option<Bytes> {
+    /// The bytes kept for each of `keys`, in order, each found marked used: one lock for them
+    /// all, so a read of many ranges costs one acquisition, not one per range.
+    fn get_all(&self, keys: impl IntoIterator<Item = RangeKey>) -> Vec<Option<Bytes>> {
         let mut state = self.state();
-        let bytes = state.ranges.get(key)?.bytes.clone();
-        state.touch(key);
-        Some(bytes)
+        keys.into_iter()
+            .map(|key| {
+                let bytes = state.ranges.get(&key)?.bytes.clone();
+                state.touch(&key);
+                Some(bytes)
+            })
+            .collect()
     }
 
     /// Whether a range of `len` bytes is one these ranges would keep: not empty, not too long,
@@ -173,54 +178,75 @@ impl KeptRanges {
         len > 0 && len <= self.max_range_bytes && RangeKey::weight(len) <= self.max_bytes
     }
 
-    /// Keep a copy of `bytes`, fetched for `key`, unless it is empty, too long, or the budget
-    /// refuses it. A copy, so a kept range never holds on to the larger read it was cut from. The
-    /// budget is asked first, so a refused range is never copied, and the copy is made and the
-    /// evicted ranges freed outside the lock, so neither stalls another query's lookup.
-    fn insert(&self, key: RangeKey, bytes: &[u8]) {
-        let len = bytes.len();
-        if !self.would_keep(len) {
+    /// Keep a copy of each of `fetched`'s bytes, fetched for its key, unless it is empty, too
+    /// long, or the budget refuses it. A copy, so a kept range never holds on to the larger read
+    /// it was cut from. The budget is asked first, so a refused range is never copied, and the
+    /// copies are made and the evicted ranges freed outside the lock, so neither stalls another
+    /// query's lookup. The lock is taken twice for the whole batch, not per range: a file's
+    /// read of many terms' postings would otherwise queue on it against every other file's.
+    fn insert_all<'a>(&self, fetched: impl IntoIterator<Item = (RangeKey, &'a [u8])>) {
+        let wanted: Vec<(RangeKey, &[u8])> = fetched
+            .into_iter()
+            .filter(|(_, bytes)| self.would_keep(bytes.len()))
+            .collect();
+        if wanted.is_empty() {
             return;
         }
-        let weight = RangeKey::weight(len);
-        let budget = {
+        let (wanted, budget) = {
             let mut state = self.state();
-            if state.ranges.contains_key(&key) {
-                state.touch(&key);
-                return;
-            }
-            state.budget.clone()
+            let wanted: Vec<(RangeKey, &[u8])> = wanted
+                .into_iter()
+                .filter(|(key, _)| match state.ranges.contains_key(key) {
+                    true => {
+                        state.touch(key);
+                        false
+                    }
+                    false => true,
+                })
+                .collect();
+            (wanted, state.budget.clone())
         };
-        let charge = match budget {
-            Some(budget) => {
-                match budget.try_reserve_within_share(weight, KEPT_RANGES_SHARE_PERCENT) {
-                    Some(charge) => Some(charge),
-                    None => return,
+        let mut copies = Vec::with_capacity(wanted.len());
+        for (key, bytes) in wanted {
+            let weight = RangeKey::weight(bytes.len());
+            let charge = match &budget {
+                Some(budget) => {
+                    match budget.try_reserve_within_share(weight, KEPT_RANGES_SHARE_PERCENT) {
+                        Some(charge) => Some(charge),
+                        None => continue,
+                    }
                 }
-            }
-            None => None,
-        };
-        let copy = Bytes::copy_from_slice(bytes);
-        let evicted = {
+                None => None,
+            };
+            copies.push((key, weight, Bytes::copy_from_slice(bytes), charge));
+        }
+        if copies.is_empty() {
+            return;
+        }
+        let (evicted, raced) = {
             let mut state = self.state();
-            if state.ranges.contains_key(&key) {
-                state.touch(&key);
-                return;
+            let mut raced = Vec::new();
+            for (key, weight, copy, charge) in copies {
+                if state.ranges.contains_key(&key) {
+                    state.touch(&key);
+                    raced.push((copy, charge));
+                    continue;
+                }
+                let used = state.tick();
+                state.recency.insert(used, key);
+                state.ranges.insert(
+                    key,
+                    Kept {
+                        bytes: copy,
+                        used,
+                        charge,
+                    },
+                );
+                state.bytes += weight;
             }
-            let used = state.tick();
-            state.recency.insert(used, key);
-            state.ranges.insert(
-                key,
-                Kept {
-                    bytes: copy,
-                    used,
-                    charge,
-                },
-            );
-            state.bytes += weight;
-            state.drop_oldest_to(self.max_bytes)
+            (state.drop_oldest_to(self.max_bytes), raced)
         };
-        drop(evicted);
+        drop((evicted, raced));
     }
 
     /// Stop keeping every range of `file`: one run of the map. A query still
@@ -372,14 +398,34 @@ impl KeptRangesHandle {
         }
     }
 
+    /// The bytes kept for each of `ranges` of this file, in order.
+    pub(crate) fn get_all(&self, ranges: &[Range<usize>]) -> Vec<Option<Bytes>> {
+        self.ranges
+            .get_all(ranges.iter().map(|range| self.key(range)))
+    }
+
+    /// Keep each of `fetched`'s bytes, fetched for its range of this file.
+    pub(crate) fn insert_all<'a>(
+        &self,
+        fetched: impl IntoIterator<Item = (&'a Range<usize>, &'a [u8])>,
+    ) {
+        self.ranges.insert_all(
+            fetched
+                .into_iter()
+                .map(|(range, bytes)| (self.key(range), bytes)),
+        );
+    }
+
     /// The bytes kept for `range` of this file.
+    #[cfg(test)]
     pub(crate) fn get(&self, range: &Range<usize>) -> Option<Bytes> {
-        self.ranges.get(&self.key(range))
+        self.get_all(std::slice::from_ref(range)).pop().flatten()
     }
 
     /// Keep `bytes`, fetched for `range` of this file.
+    #[cfg(test)]
     pub(crate) fn insert(&self, range: &Range<usize>, bytes: &[u8]) {
-        self.ranges.insert(self.key(range), bytes);
+        self.insert_all([(range, bytes)]);
     }
 }
 
@@ -627,6 +673,31 @@ mod tests {
         assert!(
             !small_handle.would_keep(2 * RANGE_BYTES),
             "a range heavier than the whole bound"
+        );
+    }
+
+    /// One batch keeps what the same ranges kept one at a time would: a range already kept is
+    /// served unchanged, each new one is kept, and past the bound the least recently used go,
+    /// the batch's own earliest included.
+    #[test]
+    fn a_batch_keeps_what_one_at_a_time_would() {
+        let kept = Arc::new(KeptRanges::new(ROOM_FOR_THREE));
+        let handle = KeptRangesHandle::new(Arc::clone(&kept), file(1));
+        handle.insert(&range(0), &bytes_for(0));
+        let fresh: Vec<(Range<usize>, Vec<u8>)> = [(0, 9), (1, 1), (2, 2), (3, 3)]
+            .into_iter()
+            .map(|(at, fill)| (range(at), bytes_for(fill)))
+            .collect();
+        handle.insert_all(fresh.iter().map(|(range, bytes)| (range, &bytes[..])));
+        let held = handle.get_all(&[range(0), range(1), range(2), range(3)]);
+        assert!(held[0].is_none(), "the oldest went");
+        assert!(held[1].is_some() && held[2].is_some() && held[3].is_some());
+        assert_eq!(kept.bytes(), ROOM_FOR_THREE);
+        handle.insert_all([(&range(3), &bytes_for(7)[..])]);
+        assert_eq!(
+            handle.get(&range(3)).as_deref(),
+            Some(&bytes_for(3)[..]),
+            "a kept range is served as first kept"
         );
     }
 

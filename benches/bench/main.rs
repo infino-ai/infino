@@ -88,6 +88,7 @@ enum Diagnostic {
     StatsDeletes,
     FtsFields,
     Analyzers,
+    JsonPath,
 }
 
 impl Diagnostic {
@@ -112,6 +113,7 @@ impl Diagnostic {
             Diagnostic::StatsDeletes => "stats-deletes",
             Diagnostic::FtsFields => "fts-fields",
             Diagnostic::Analyzers => "analyzers",
+            Diagnostic::JsonPath => "json-path",
         }
     }
 
@@ -144,6 +146,7 @@ impl Diagnostic {
             Diagnostic::StatsDeletes => infino_bench_utils::stats_deletes::run(),
             Diagnostic::FtsFields => infino_bench_utils::fts_fields::run(),
             Diagnostic::Analyzers => infino_bench_utils::analyzers::run(),
+            Diagnostic::JsonPath => infino_bench_utils::json_path::run(),
         }
     }
 }
@@ -496,6 +499,7 @@ fn parse_args() -> Selection {
             "stats-deletes" | "stats_deletes" => diagnostics.push(Diagnostic::StatsDeletes),
             "fts-fields" | "fts_fields" => diagnostics.push(Diagnostic::FtsFields),
             "analyzers" => diagnostics.push(Diagnostic::Analyzers),
+            "json-path" | "json_path" => diagnostics.push(Diagnostic::JsonPath),
             "diagnostic" | "diagnostics" => want_diagnostics = true,
             other => match other.split_once('=') {
                 Some(("corpus", spec)) => corpus_spec = Some(spec.to_string()),

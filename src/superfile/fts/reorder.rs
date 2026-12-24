@@ -162,7 +162,8 @@ pub(crate) struct BisectParams {
     pub(crate) max_rounds: usize,
     /// Whether a partition may renumber its terms into a dense range once
     /// that shrinks its tables. Renumbering changes how fast the order is
-    /// found, never the order; it is a parameter so that can be checked.
+    /// found; where it moves when a large partition renumbers, a near tie
+    /// may settle the other way. It is a parameter so that can be checked.
     pub(crate) renumber: bool,
 }
 
@@ -623,6 +624,29 @@ impl ForwardIndex {
         }
     }
 
+    /// The same documents with their terms renumbered into a dense range, keeping the ids'
+    /// order, so the bisection's tables are as wide as the terms present rather than the largest
+    /// id. The order is kept because a large partition sums its gains over terms in id order,
+    /// and a float sum taken in another order can differ. Degrees and gains are unchanged; what
+    /// can move is where the recursion renumbers again, and with it that summing order, so a
+    /// near tie may settle the other way.
+    pub(crate) fn renumbered(mut self) -> Self {
+        let mut dense = vec![ABSENT_TERM; self.n_terms];
+        for &term in &self.terms {
+            dense[term as usize] = 0;
+        }
+        let mut next = 0u32;
+        for slot in dense.iter_mut().filter(|slot| **slot == 0) {
+            *slot = next;
+            next += 1;
+        }
+        for term in &mut self.terms {
+            *term = dense[*term as usize];
+        }
+        self.n_terms = next as usize;
+        self
+    }
+
     /// Documents in the index.
     pub(crate) fn len(&self) -> usize {
         self.starts.len().saturating_sub(1)
@@ -635,6 +659,9 @@ impl ForwardIndex {
         &self.terms[lo..hi]
     }
 }
+
+/// Marks a term id [`ForwardIndex::renumbered`] has not seen.
+const ABSENT_TERM: u32 = u32::MAX;
 
 /// The order to store documents in: `order[new_id]` is the index of the
 /// document that should take `new_id`.
@@ -1911,7 +1938,7 @@ fn flat_at(t: u32, side: usize) -> usize {
 
 /// A table of 32-bit words viewed as atomics, so threads that each update
 /// their own entries, or add to shared counts, can share it.
-fn as_atomic<T: Word32>(table: &mut [T]) -> &[AtomicU32] {
+pub(crate) fn as_atomic<T: Word32>(table: &mut [T]) -> &[AtomicU32] {
     const { assert!(size_of::<T>() == 4 && align_of::<T>() == align_of::<AtomicU32>()) };
     // SAFETY: `T` is a plain 32-bit word with `AtomicU32`'s size and alignment,
     // and the exclusive borrow keeps every other access out while the view
@@ -1920,7 +1947,7 @@ fn as_atomic<T: Word32>(table: &mut [T]) -> &[AtomicU32] {
 }
 
 /// The word types [`as_atomic`] views.
-trait Word32: Copy {}
+pub(crate) trait Word32: Copy {}
 impl Word32 for u32 {}
 impl Word32 for f32 {}
 
@@ -2000,6 +2027,7 @@ pub(crate) fn order_cost(fwd: &ForwardIndex, order: &[u32], window: usize) -> f6
 mod tests {
     use std::collections::HashSet;
 
+    use proptest::{collection::vec as vec_of, prelude::*};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rayon::ThreadPoolBuilder;
 
@@ -2708,6 +2736,45 @@ mod tests {
              the path it exists for"
         );
         assert_eq!(order, reference_order(&fwd));
+    }
+
+    /// Distinct terms in the renumbering property's corpora, and the gap between their ids, which
+    /// spreads them over most of a merge's 22-bit term buckets.
+    const SPARSE_VOCABULARY: u32 = 60;
+    const SPARSE_ID_GAP: u32 = 65_537;
+    /// Enough documents to split a few levels down.
+    const SPARSE_MAX_DOCS: usize = 8 * MIN_PARTITION;
+    const SPARSE_MAX_TERMS_PER_DOC: usize = 12;
+
+    proptest! {
+        /// Renumbering a corpus's terms into a dense range bisects it to the same order while its
+        /// partitions are small enough to be refined serially.
+        #[test]
+        fn renumbering_the_terms_keeps_the_order(
+            docs in vec_of(
+                vec_of(0..SPARSE_VOCABULARY, 0..SPARSE_MAX_TERMS_PER_DOC),
+                0..SPARSE_MAX_DOCS,
+            )
+        ) {
+            let sparse: Vec<Vec<u32>> = docs
+                .iter()
+                .map(|doc| doc.iter().map(|&t| t * SPARSE_ID_GAP).collect())
+                .collect();
+            let fwd = ForwardIndex::from_docs(&sparse);
+            let dense = ForwardIndex::from_docs(&sparse).renumbered();
+            let mut renamed: Vec<(u32, u32)> =
+                fwd.terms.iter().copied().zip(dense.terms.iter().copied()).collect();
+            renamed.sort_unstable();
+            renamed.dedup();
+            prop_assert_eq!(dense.n_terms, renamed.len(), "one id per distinct term");
+            for pair in renamed.windows(2) {
+                prop_assert!(pair[0].1 < pair[1].1, "ids keep their order: {:?}", pair);
+            }
+            prop_assert_eq!(
+                bisect_order(&fwd, BisectParams::default()),
+                bisect_order(&dense, BisectParams::default())
+            );
+        }
     }
 
     /// A dense vocabulary renumbers too, once the recursion has cut a

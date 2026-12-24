@@ -20,6 +20,7 @@ use datafusion::error::DataFusionError;
 use thiserror::Error;
 
 use crate::{
+    memory::datafusion_pool::is_spill_limit_refusal,
     storage::{StorageError, error_chain, permission_denied_in_chain},
     superfile::error::{
         BuildError as SuperfileBuildError, FtsError, ReadError, VectorError,
@@ -32,6 +33,10 @@ use crate::{
         schema::error::SchemaError,
     },
 };
+
+/// The over-budget message for a query the spill folder's limit refused: the
+/// I/O error DataFusion raises for it is not a message of the budget's own.
+const SPILL_LIMIT_REFUSAL: &str = "the query needs more spill room than its connection allows";
 
 /// Errors raised when constructing or operating against a
 /// `SupertableOptions` / `SupertableWriter`.
@@ -713,8 +718,9 @@ pub enum ReindexError {
     Assess(String),
     /// A superfile is in a format this engine does not read, so it can
     /// neither assess nor rewrite it: a full-text index older than the oldest
-    /// version it reads, or one under a removed analyzer. The message says how
-    /// to bring it forward; retrying cannot help.
+    /// version it reads, or one under a removed analyzer. Also a handle that
+    /// loads manifest parts on demand, which does not hold every superfile to
+    /// assess. The message says how to proceed; retrying cannot help.
     #[error("unsupported: {0}")]
     Unsupported(String),
     /// Rewriting one superfile failed. The migration stops here; the
@@ -778,8 +784,9 @@ pub enum OptimizeError {
     Build(String),
     /// A superfile to compact is in a format this engine does not read: a
     /// full-text index older than the oldest version it reads, or one under a
-    /// removed analyzer. The message says how to bring it forward; retrying
-    /// cannot help.
+    /// removed analyzer; or the handle loads manifest parts on demand, and
+    /// compaction plans from every part. The message says which and what to
+    /// do; retrying cannot help.
     #[error("unsupported: {0}")]
     Unsupported(String),
     /// Committing the compaction to the manifest failed.
@@ -913,7 +920,9 @@ pub(crate) enum CompactionError {
     Build(String),
 
     /// An input superfile is in a format this engine does not read (see
-    /// [`QueryError::Unsupported`]); the message says how to fix it.
+    /// [`QueryError::Unsupported`]), or the handle loads manifest parts on
+    /// demand and so cannot plan from every superfile; the message says how
+    /// to fix it.
     #[error("{0}")]
     Unsupported(String),
 
@@ -1138,6 +1147,8 @@ impl QueryError {
                 .and_then(QueryError::over_budget)
                 .or(match e.find_root() {
                     DataFusionError::ResourcesExhausted(m) => Some(m.as_str()),
+                    // Refused by the spill folder's limit, raised as I/O.
+                    _ if is_spill_limit_refusal(e) => Some(SPILL_LIMIT_REFUSAL),
                     _ => None,
                 }),
             _ => None,

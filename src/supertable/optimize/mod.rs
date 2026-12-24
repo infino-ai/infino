@@ -26,6 +26,38 @@ use crate::{
     },
 };
 
+/// Why compaction refuses a handle that loads manifest parts on demand.
+const COMPACTION_NEEDS_EVERY_PART: &str = "compaction plans from every superfile the table lists, \
+     and this handle loads manifest parts on demand; compact from a connection that loads the \
+     whole manifest (the default), or turn the compact step off (`OptimizeSteps::compact`)";
+
+/// Why the adjacency step is refused on a handle that loads manifest parts on
+/// demand: it builds from every superfile the table lists, and would drop or
+/// half-build the index from the ones the handle holds.
+#[cfg(feature = "graph-index")]
+const ADJACENCY_NEEDS_EVERY_PART: &str = "the adjacency index builds from every superfile the \
+     table lists, and this handle loads manifest parts on demand; refresh it from a connection \
+     that loads the whole manifest (the default), or turn the adjacency step off \
+     (`OptimizeSteps::refresh_adjacency_spec`)";
+
+/// The reason `opts` cannot run on a handle that loads manifest parts on
+/// demand, if one of its steps plans from every superfile the table lists.
+/// A compaction pass plans its merges, retries a lost swap and settles type
+/// conversions from the handle's resident superfiles, which on such a handle
+/// are only the ones its own commits listed, and every refresh within the pass
+/// resets them: it would merge nothing, or commit state decided from part of
+/// the table.
+fn step_planning_from_every_part(opts: &OptimizeOptions) -> Option<&'static str> {
+    if opts.steps.compact {
+        return Some(COMPACTION_NEEDS_EVERY_PART);
+    }
+    #[cfg(feature = "graph-index")]
+    if opts.adjacency.is_some() && opts.steps.refresh_adjacency_spec {
+        return Some(ADJACENCY_NEEDS_EVERY_PART);
+    }
+    None
+}
+
 impl Supertable {
     /// Merge small or underfilled superfiles into larger ones, then run a
     /// best-effort gc sweep (orphaned superfiles/manifests + dead tombstone
@@ -44,6 +76,12 @@ impl Supertable {
         )
     )]
     pub fn optimize(&self, opts: &OptimizeOptions) -> Result<(), OptimizeError> {
+        // Refused before any step, so nothing runs half way.
+        if self.inner().options.loads_parts_on_demand()
+            && let Some(reason) = step_planning_from_every_part(opts)
+        {
+            return Err(OptimizeError::Unsupported(reason.to_string()));
+        }
         // The edge columns are checked against the schema first: a wrong
         // spec is the caller's error, and it fails here with nothing
         // committed rather than after the compaction below.
