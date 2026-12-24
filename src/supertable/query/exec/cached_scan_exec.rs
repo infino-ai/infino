@@ -1890,9 +1890,20 @@ impl ScanContext {
             && let Some(selected) = &unit.file.selected
         {
             read_in_part.add(1);
-            return self
+            let chosen = self
                 .read_chosen_rows(unit, selected, columns, missing)
-                .await;
+                .await?;
+            // The index chose candidates, a superset of the matches: a scan
+            // answering its `WHERE` with no filter above checks them here.
+            return match (&self.answers, &self.predicate) {
+                (Some(_), Some(predicate)) => {
+                    let rows = chosen.num_rows();
+                    let matched =
+                        matching_rows(predicate, &self.schema, chosen.columns(), all_rows(rows))?;
+                    Ok(filter_record_batch(&chosen, &matched)?)
+                }
+                _ => Ok(chosen),
+            };
         }
         // A scan that keeps no columns reads just the live rows its `WHERE`
         // matched before from the pages, when they are few.
@@ -1966,7 +1977,7 @@ impl ScanContext {
             // checked here, deleted rows included so the matches are kept,
             // or on the live rows alone when it fails on a deleted one.
             (Some(predicate), None, key) if answers => {
-                match every_matching_row(predicate, &self.schema, &columns, n) {
+                match matching_rows(predicate, &self.schema, &columns, all_rows(n)).ok() {
                     Some(matched) => {
                         let matched = Matches::from_mask(&matched);
                         let keep = matched.kept(live, n);
@@ -1975,12 +1986,11 @@ impl ScanContext {
                         }
                         keep
                     }
-                    None => Some(every_live_matching_row(
+                    None => Some(matching_rows(
                         predicate,
                         &self.schema,
                         &columns,
-                        live,
-                        n,
+                        live.unwrap_or_else(|| all_rows(n)),
                     )?),
                 }
             }
@@ -1992,7 +2002,7 @@ impl ScanContext {
             // Checked on every row, deleted ones included, so the rows it
             // matches hold after a delete, and kept.
             (Some(predicate), None, Some(key)) => {
-                match every_matching_row(predicate, &self.schema, &columns, n) {
+                match matching_rows(predicate, &self.schema, &columns, all_rows(n)).ok() {
                     Some(matched) => {
                         let matched = Matches::from_mask(&matched);
                         let keep = match matched.selects() {
@@ -2261,7 +2271,7 @@ fn passing_rows(
         return live;
     }
     let last = conjuncts.len() - 1;
-    let mut passing = live.unwrap_or_else(|| BooleanArray::new(BooleanBuffer::new_set(rows), None));
+    let mut passing = live.unwrap_or_else(|| all_rows(rows));
     for (at, (conjunct, used, on_dictionary)) in conjuncts.iter().enumerate() {
         if at == last && !on_dictionary {
             break;
@@ -2277,45 +2287,21 @@ fn passing_rows(
     Some(passing)
 }
 
-/// The rows of a row group's `rows` rows, deleted ones included, that pass
-/// every conjunct of `predicate`, over `columns` as kept: each conjunct is
-/// checked, in order, only on the rows that passed the ones before it, as
-/// `AND` would, a conjunct on one kept dictionary once per value. `None`
-/// when a conjunct fails to evaluate on the rows (a guard such as
-/// `x <> 0 AND 10 / x > 1` may, on a deleted row the statement never
-/// reads): the caller then checks the live rows alone, as without a kept
-/// match.
-fn every_matching_row(
+/// The rows `start` keeps that pass every conjunct of `predicate`, over
+/// `columns` as kept: each conjunct is checked, in order, only on the rows
+/// that passed the ones before it, as `AND` would, a conjunct on one kept
+/// dictionary once per value. Fails when a conjunct fails to evaluate on
+/// those rows (a guard such as `x <> 0 AND 10 / x > 1` may): over a row
+/// group's every row, deleted ones included, the caller then checks the
+/// live rows alone, as without a kept match; over live rows, the read fails,
+/// as the filter would.
+fn matching_rows(
     predicate: &Arc<dyn PhysicalExpr>,
     schema: &SchemaRef,
     columns: &[ArrayRef],
-    rows: usize,
-) -> Option<BooleanArray> {
-    let mut passing = BooleanArray::new(BooleanBuffer::new_set(rows), None);
-    for conjunct in split_conjunction(predicate) {
-        if passing.true_count() == 0 {
-            break;
-        }
-        let used = used_columns(conjunct);
-        passing = check_conjunct(conjunct, &used, schema, columns, &passing).ok()?;
-    }
-    Some(passing)
-}
-
-/// The rows of a row group's `rows` rows that `live` keeps (every row
-/// without it) and that pass every conjunct of `predicate`, checked in order
-/// on the rows that passed the ones before, as `AND` would: for a scan that
-/// answers its `WHERE` with no filter above, when the `WHERE` fails on a
-/// deleted row. A conjunct that fails on a live row fails the read, as it
-/// would fail the filter.
-fn every_live_matching_row(
-    predicate: &Arc<dyn PhysicalExpr>,
-    schema: &SchemaRef,
-    columns: &[ArrayRef],
-    live: Option<BooleanArray>,
-    rows: usize,
+    start: BooleanArray,
 ) -> DfResult<BooleanArray> {
-    let mut passing = live.unwrap_or_else(|| BooleanArray::new(BooleanBuffer::new_set(rows), None));
+    let mut passing = start;
     for conjunct in split_conjunction(predicate) {
         if passing.true_count() == 0 {
             break;
@@ -2324,6 +2310,11 @@ fn every_live_matching_row(
         passing = check_conjunct(conjunct, &used, schema, columns, &passing)?;
     }
     Ok(passing)
+}
+
+/// A mask keeping every one of `rows` rows.
+fn all_rows(rows: usize) -> BooleanArray {
+    BooleanArray::new(BooleanBuffer::new_set(rows), None)
 }
 
 /// `rows` rows of `data_type` that nothing reads: zeros, with no nulls, so a
@@ -3193,7 +3184,15 @@ mod tests {
         }
         st.delete(col("seq").lt(lit(DELETED_BELOW)))
             .expect("delete");
-        // Set on the session the table's readers share, which lasts until its next commit.
+        in_partitions(&st, PARTITIONS);
+        st
+    }
+
+    /// Runs `st`'s statements on `partitions`: set on the session its readers
+    /// share, which lasts until its next commit. No more partitions than row
+    /// groups, or a repartition spreads the scan and leaves the `WHERE` to
+    /// the filter above it.
+    fn in_partitions(st: &Supertable, partitions: usize) {
         let ctx = st
             .reader()
             .expect("reader")
@@ -3204,8 +3203,7 @@ mod tests {
             .config_mut()
             .options_mut()
             .execution
-            .target_partitions = PARTITIONS;
-        st
+            .target_partitions = partitions;
     }
 
     fn answer(st: &Supertable, sql: &str) -> String {
@@ -3538,12 +3536,18 @@ mod tests {
 
     /// Rows in each superfile of the narrowed table, one row group each.
     const NARROWED_ROWS: i64 = 5_000;
+    /// Superfiles of the narrowed table, one row group each.
+    const NARROWED_FILES: usize = 2;
     /// Rows of the first superfile holding `x`: under 1% of it, few enough for
     /// the index to select them.
     const SPARSE: i64 = 40;
     /// Rows of the second superfile holding `x`: more than half of it, so
     /// the index does not select them and the superfile is read whole.
     const DENSE: i64 = 3_000;
+    /// Rows of the first superfile, after its `x` rows, whose `k` holds the
+    /// word `x` without being `x`: the index hands them on as candidates of
+    /// `k = 'x'`, and only the `WHERE` tells them apart.
+    const DECOYS: i64 = 5;
     /// Rows deleted: those whose `seq` leaves [`DELETED_REMAINDER`] divided
     /// by this, some of each superfile's `x` rows among them.
     const DELETED_EVERY: i64 = 10;
@@ -3575,12 +3579,18 @@ mod tests {
             0 => i < SPARSE,
             _ => i < DENSE,
         };
-        (seq, if x { "x".to_owned() } else { format!("v{seq}") })
+        let decoy = file == 0 && (SPARSE..SPARSE + DECOYS).contains(&i);
+        let k = match (x, decoy) {
+            (true, _) => "x".to_owned(),
+            (false, true) => format!("v{seq} x"),
+            (false, false) => format!("v{seq}"),
+        };
+        (seq, k)
     }
 
     /// Every live `x` row's `seq`, ascending.
     fn live_x() -> Vec<i64> {
-        (0..2)
+        (0..NARROWED_FILES as i64)
             .flat_map(|file| (0..NARROWED_ROWS).map(move |i| narrowed_row(file, i)))
             .filter(|(seq, k)| k == "x" && seq % DELETED_EVERY != DELETED_REMAINDER)
             .map(|(seq, _)| seq)
@@ -3600,7 +3610,7 @@ mod tests {
         options.decoded_columns = kept;
         options.row_group_size = Some(NARROWED_ROWS as usize);
         let st = Supertable::create(options).expect("create");
-        for file in 0..2 {
+        for file in 0..NARROWED_FILES as i64 {
             let (seqs, ks): (Vec<i64>, Vec<String>) =
                 (0..NARROWED_ROWS).map(|i| narrowed_row(file, i)).unzip();
             let pads: Vec<String> = seqs.iter().map(|s| format!("{s:0>48}")).collect();
@@ -3619,6 +3629,9 @@ mod tests {
         }
         st.delete((col("seq") % lit(DELETED_EVERY)).eq(lit(DELETED_REMAINDER)))
             .expect("delete");
+        // One partition per superfile, so the scan feeds the filter directly
+        // and can answer the `WHERE` whole.
+        in_partitions(&st, NARROWED_FILES);
         st
     }
 
