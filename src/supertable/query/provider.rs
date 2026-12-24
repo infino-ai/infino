@@ -7598,7 +7598,15 @@ impl TableProvider for SupertableProvider {
         // No predicate is attached to the source. DataFusion hands it the
         // `FilterExec` predicate for statistics pruning, and as a row filter
         // only under a `LIMIT` (see `RowFilterUnderTopK`).
-        let mut source = ParquetSource::new(Arc::clone(&self.schema));
+        // A row group's bloom filters are read, a range of their own, only where
+        // they can rule out row groups the manifest can't: a file of one row
+        // group that survived its pruning holds a value the filter would only
+        // confirm.
+        let bloom_filters = superfiles
+            .iter()
+            .any(|seg| seg.prepared.shape.row_counts.len() > 1);
+        let mut source =
+            ParquetSource::new(Arc::clone(&self.schema)).with_bloom_filter_on_read(bloom_filters);
         // Serve DataFusion's opener the index-complete footers the
         // readers already parsed — without this the opener re-reads +
         // re-parses every superfile's footer on every query (~half the

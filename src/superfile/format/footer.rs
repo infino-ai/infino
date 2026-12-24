@@ -791,6 +791,22 @@ fn write_slices(batches: &[RecordBatch]) -> Vec<RecordBatch> {
 /// a row group that holds no match.
 const BLOOM_FILTER_FPP: f64 = 0.01;
 
+/// The columns of `plain_columns` a body writes bloom filters for: all but
+/// floating-point ones, whose filters hash each value's bits, so `0.0`
+/// would rule out a row group holding only `-0.0`, which SQL equality
+/// matches.
+fn bloom_columns(schema: &Schema, plain_columns: &[String]) -> Vec<String> {
+    plain_columns
+        .iter()
+        .filter(|name| {
+            schema
+                .field_with_name(name)
+                .is_ok_and(|field| !field.data_type().is_floating())
+        })
+        .cloned()
+        .collect()
+}
+
 /// Writer properties for a body: `compression` everywhere, cut every
 /// `row_group_size` rows, pages of at most [`DATA_PAGE_ROW_LIMIT`] rows
 /// within the given per-column page limits, no dictionary for
@@ -1049,13 +1065,15 @@ impl BodyPlan {
         schema: &Arc<Schema>,
     ) -> Result<(FieldWriters, FieldWriters), FooterError> {
         let limits = self.page_size_limits();
+        // The writers without a dictionary write a bloom filter for their
+        // column, as a body whose dictionaries a sample chose does.
         let props = |plain: &[String]| {
             Arc::new(writer_properties(
                 self.compression,
                 self.row_group_size,
                 &limits,
                 plain,
-                &[],
+                &bloom_columns(schema, plain),
                 &self.column_compression,
             ))
         };
@@ -1242,7 +1260,7 @@ impl PlannedBodyEncoder {
             self.plan.row_group_size,
             &self.plan.page_size_limits(),
             &plain_columns,
-            &plain_columns,
+            &bloom_columns(&self.schema, &plain_columns),
             &self.plan.column_compression,
             self.plan.encode_groups_together,
             &self.plan.scratch,
@@ -2778,6 +2796,17 @@ mod tests {
     }
 
     /// Whether each column chunk of each row group carries a dictionary page.
+    /// Bytes of every column chunk of `body`, compressed: its pages and
+    /// dictionaries, not the bloom filters it writes beside them.
+    fn chunk_bytes(body: &EncodedBody) -> i64 {
+        body.metadata
+            .row_groups()
+            .iter()
+            .flat_map(|rg| rg.columns())
+            .map(|c| c.compressed_size())
+            .sum()
+    }
+
     fn dictionaries(body: &EncodedBody) -> Vec<Vec<(String, bool)>> {
         body.metadata
             .row_groups()
@@ -2810,7 +2839,8 @@ mod tests {
     }
 
     /// The unique column drops its dictionary in every row group, the
-    /// strings keep theirs, and the body is smaller for it.
+    /// strings keep theirs, and the columns are smaller for it (the bloom
+    /// filter the planned body writes for the unique column aside).
     #[test]
     fn a_unique_column_drops_its_dictionary_and_four_strings_keep_theirs() {
         let (schema, batch) = unique_and_status(2 * TEST_GROUP_ROWS);
@@ -2834,10 +2864,10 @@ mod tests {
         let group = vec![("unique".to_string(), false), ("status".to_string(), true)];
         assert_eq!(dictionaries(&planned), vec![group.clone(), group]);
         assert!(
-            planned.body_len < default.body_len,
+            chunk_bytes(&planned) < chunk_bytes(&default),
             "planned {} >= default {}",
-            planned.body_len,
-            default.body_len
+            chunk_bytes(&planned),
+            chunk_bytes(&default)
         );
     }
 

@@ -3529,6 +3529,18 @@ fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
         *slot = Some(Bound { value, inclusive });
     }
     let range = range?;
+    // Value counts keep `0.0` and `-0.0` apart, as two values, where SQL's
+    // `=` takes them as one: a rejected or listed float would count one zero
+    // and not the other. The scan answers those.
+    let float = |value: &ScalarValue| {
+        matches!(
+            value,
+            ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_)
+        )
+    };
+    if range.excluded.iter().any(float) || range.listed.iter().flatten().any(float) {
+        return None;
+    }
     (range.lo.is_some()
         || range.hi.is_some()
         || !range.excluded.is_empty()
@@ -4036,6 +4048,10 @@ mod tests {
         ] {
             assert!(extract_range(&declined).is_none(), "{declined}");
         }
+        // A rejected or listed float is left to the scan: value counts keep
+        // the two zeros apart.
+        assert!(extract_range(&col("price").not_eq(lit(0.0f64))).is_none());
+        assert!(extract_range(&col("price").in_list(vec![lit(0.0f64)], false)).is_none());
     }
 
     /// A value passes a filter only outside its rejected values and, when it
