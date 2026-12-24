@@ -64,7 +64,7 @@ fn freed_memory_goes_back_at_once_only_while_a_statement_runs_near_the_limit() {
 
     // Far from the limit, the statement's freed memory waits as usual.
     set_process_memory_limit(Some(resting_bytes() / PERCENT * FAR_LIMIT_PERCENT));
-    let (delays, readings) = run_until(&db, |started, readings| peak_held(started, readings));
+    let (delays, readings) = run_until(&db, peak_held);
     assert!(
         delays.iter().all(|&delay| delay == usual),
         "far from the limit the delay stays {usual}: {delays:?}"
