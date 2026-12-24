@@ -403,9 +403,8 @@ impl DiskCacheStore {
     /// Evict never-opened files (whole-file copies, then retained block files), then the copies
     /// the metadata budget let go, least recently used first, to bring `current_bytes` back under
     /// budget. Live cached entries are left to the async reservation path. Runs on paths that add
-    /// already-on-disk bytes without a reservation (restart scan, block adoption) and once a
-    /// metadata load has applied the room it keeps whole, so a read-only reopen still
-    /// self-corrects to budget.
+    /// already-on-disk bytes without a reservation (restart scan, block adoption), so a read-only
+    /// reopen still self-corrects to budget.
     pub(crate) fn trim_cold_to_budget(&self) {
         let budget = self.disk_budget_bytes();
         let cur = self.current_bytes.load(Ordering::Acquire);
@@ -672,13 +671,13 @@ impl DiskCacheStore {
     }
 
     /// Charge `bytes` of metadata already on disk when the table opens. They take the disk
-    /// either way, like the cache files found at startup, so they are counted at once. The
-    /// cold-file trim waits for the metadata cache to apply the room of what it keeps whole
-    /// (`keep_whole`): those bytes are held beside this budget, so trimming now would evict
-    /// cache files for bytes the first load then takes out of the charge.
+    /// either way, like the cache files found at startup, so they are counted at once; cache
+    /// files no read has opened go now, and the next reservation evicts the rest back under
+    /// the budget.
     pub(crate) fn adopt_metadata(&self, bytes: u64) {
         self.current_bytes.fetch_add(bytes, Ordering::Release);
         self.metadata_bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.trim_cold_to_budget();
     }
 
     /// Give back `bytes` charged for metadata that left the disk.
@@ -1330,11 +1329,7 @@ mod tests {
     use crate::{
         superfile::LazyByteSource,
         supertable::{
-            manifest::{
-                SuperfileUri,
-                disk_cache::{KeptWhole, MetadataDiskCache},
-                part::ContentHash,
-            },
+            manifest::{SuperfileUri, disk_cache::MetadataDiskCache, part::ContentHash},
             reader_cache::{
                 block_source::CACHE_BLOCK_BYTES,
                 config::ColdFetchMode,
@@ -2166,112 +2161,6 @@ mod tests {
         metadata.remove(&hash);
         assert_eq!(store.stats().metadata_bytes, 0);
         store.assert_budget_consistent();
-    }
-
-    /// What a metadata cache keeps whole (the table's manifest) is held beside the disk budget:
-    /// a manifest larger than the whole budget is cached without evicting a cache file, and only
-    /// what the cache holds past the manifest's room is charged.
-    #[tokio::test]
-    async fn a_manifest_kept_whole_is_held_beside_the_disk_budget() {
-        let file = tiny_superfile_bytes().len() as u64;
-        let budget = SCRATCH_TEST_BUDGET_FILES * file;
-        let (dir, store) = test_store_with(|cfg| cfg.disk_budget_bytes = budget);
-        let uris = cache_tiny_superfiles(&store, SCRATCH_TEST_BUDGET_FILES as usize).await;
-        let metadata = MetadataDiskCache::new(
-            dir.path().join("metadata"),
-            METADATA_TEST_BUDGET_BYTES,
-            Some(Arc::clone(&store)),
-        )
-        .expect("metadata cache");
-
-        // A manifest of two parts, each as large as the whole disk budget.
-        let part = |tag: u8| Bytes::from(vec![tag; budget as usize]);
-        metadata.keep_whole(KeptWhole::Manifest, 2 * budget);
-        let room = metadata.budget_bytes() - METADATA_TEST_BUDGET_BYTES;
-        for tag in [1, 2] {
-            assert!(metadata.put(ContentHash::of(&part(tag)), part(tag)).await);
-        }
-        assert_eq!(
-            store.stats().metadata_bytes,
-            0,
-            "the manifest is not charged"
-        );
-        assert!(
-            uris.iter().all(|uri| store.is_cached(uri)),
-            "no cache file made room for it"
-        );
-        store.assert_budget_consistent();
-
-        // An object that fills the manifest's headroom and takes one file past it is charged
-        // that file, which evicts a cache file.
-        let past_room = room - 2 * budget + file;
-        let extra = Bytes::from(vec![3u8; past_room as usize]);
-        assert!(metadata.put(ContentHash::of(&extra), extra.clone()).await);
-        assert_eq!(store.stats().metadata_bytes, file);
-        assert_eq!(uris.iter().filter(|uri| !store.is_cached(uri)).count(), 1);
-        store.assert_budget_consistent();
-
-        // A larger kept-whole room gives back the charge for what it now holds.
-        metadata.keep_whole(KeptWhole::Manifest, 3 * budget);
-        assert_eq!(
-            store.stats().metadata_bytes,
-            0,
-            "the larger room releases the charge"
-        );
-        store.assert_budget_consistent();
-
-        // When it leaves, the charge goes with it; dropping the cache gives back the rest.
-        metadata.remove(&ContentHash::of(&extra));
-        assert_eq!(store.stats().metadata_bytes, 0);
-        drop(metadata);
-        assert_eq!(store.stats().metadata_bytes, 0);
-        store.assert_budget_consistent();
-    }
-
-    /// A restart trims the disk budget only once a load has applied the room of the manifest
-    /// it keeps whole: the cold cache files do not make room for bytes the room then holds
-    /// beside the budget.
-    #[tokio::test]
-    async fn a_reopened_metadata_cache_trims_after_its_kept_whole_room() {
-        let file = tiny_superfile_bytes().len() as u64;
-        let budget = SCRATCH_TEST_BUDGET_FILES * file;
-        let (dir, store) = test_store_with(|cfg| cfg.disk_budget_bytes = budget);
-        let uris = cache_tiny_superfiles(&store, SCRATCH_TEST_BUDGET_FILES as usize).await;
-        let metadata_root = dir.path().join("metadata");
-        // A manifest larger than the whole disk budget, kept whole beside it.
-        let manifest_bytes = 2 * budget;
-        let manifest = Bytes::from(vec![7u8; manifest_bytes as usize]);
-        {
-            let metadata = MetadataDiskCache::new(
-                metadata_root.clone(),
-                METADATA_TEST_BUDGET_BYTES,
-                Some(Arc::clone(&store)),
-            )
-            .expect("metadata cache");
-            metadata.keep_whole(KeptWhole::Manifest, manifest_bytes);
-            assert!(metadata.put(ContentHash::of(&manifest), manifest).await);
-            assert_eq!(store.stats().metadata_bytes, 0);
-        }
-
-        // A restart: the cache files are cold, and the whole on-disk manifest is charged
-        // before any load has said how much of it is kept whole.
-        let restarted = reopen_store(&store, |cfg| cfg.disk_budget_bytes = budget);
-        let metadata = MetadataDiskCache::new(
-            metadata_root,
-            METADATA_TEST_BUDGET_BYTES,
-            Some(Arc::clone(&restarted)),
-        )
-        .expect("metadata cache");
-        assert_eq!(restarted.stats().metadata_bytes, manifest_bytes);
-        metadata.keep_whole(KeptWhole::Manifest, manifest_bytes);
-
-        assert_eq!(restarted.stats().metadata_bytes, 0);
-        assert_eq!(restarted.stats().n_evictions, 0);
-        assert!(
-            uris.iter().all(|uri| restarted.cache_path(uri).exists()),
-            "no cache file made room for the manifest"
-        );
-        restarted.assert_budget_consistent();
     }
 
     /// A metadata cache that is full swaps an old object for the new one within its own
