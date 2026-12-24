@@ -110,6 +110,13 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableInner", "sql_session_template", NotACache),
     c(
         "SupertableInner",
+        "may_match_answers",
+        Metadata(
+            "yes or no per predicate over the latest snapshot, at most 256, worked out from its statistics and term index; no rows",
+        ),
+    ),
+    c(
+        "SupertableInner",
         "sql_logical_plan_cache",
         Dropped("its plans hold the provider the session cache does; emptied"),
     ),
@@ -160,6 +167,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("the manifest's superfiles, as a set"),
     ),
     c("SupertableInner", "pointer_vanished", NotACache),
+    c("SupertableInner", "commit_contention", NotACache),
     c("SupertableInner", "unowned_hits_warned", NotACache),
     c("SupertableInner", "unfinished_wals", NotACache),
     c(
@@ -255,6 +263,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c("SupertableOptions", "writes_without_flag_index", NotACache),
     c(
         "SupertableOptions",
+        "writes_json_path_without_positions",
+        NotACache,
+    ),
+    c(
+        "SupertableOptions",
         "user_centroid_cache",
         Metadata("the table's fine centroids, from its manifest parts: routing"),
     ),
@@ -329,6 +342,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("parts' full-text length totals"),
     ),
     c("ManifestSnapshot", "inline_rollups_fit", NotACache),
+    c(
+        "ManifestSnapshot",
+        "let_go_members",
+        Metadata("the superfile ids of each part a commit let go"),
+    ),
     c("ManifestPartLoader", "storage", NotACache),
     c("ManifestPartLoader", "parts_index", NotACache),
     c(
@@ -472,6 +490,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c("TermIndex", "fetch_budget_bytes", NotACache),
     c("TermIndex", "requests_at_once", NotACache),
+    c("TermIndex", "lookup_pool", NotACache),
     c("TermIndex", "missing", NotACache),
     c(
         "TierChunks",
@@ -566,6 +585,19 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("the id sidecar's directory"),
     ),
     c("SuperfileReader", "range_region", NotACache),
+    c("SuperfileReader", "paths_region", NotACache),
+    c(
+        "SuperfileReader",
+        "typed_paths",
+        Metadata("the typed JSON paths' footer and the routes it names"),
+    ),
+    c(
+        "SuperfileReader",
+        "typed_scan_footer",
+        Metadata(
+            "the scan footer spliced with the typed JSON paths' footer, derived from the two alone",
+        ),
+    ),
     c(
         "SuperfileReader",
         "range_directory",

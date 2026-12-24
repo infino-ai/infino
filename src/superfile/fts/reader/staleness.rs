@@ -98,6 +98,15 @@ impl FtsStaleness {
 }
 
 impl FtsReader {
+    /// The analysis revision `column`'s terms record: the oldest when it
+    /// records none, or the index has no such column.
+    pub(crate) fn analysis_revision(&self, column: &str) -> u32 {
+        self.fts_columns_config()
+            .find(|c| c.name == column)
+            .and_then(|c| c.analysis_revision)
+            .unwrap_or(UNKNOWN_ANALYSIS_REVISION)
+    }
+
     /// What this index is behind on, if anything.
     ///
     /// A column recording no revision is stale: nothing in the file says
@@ -142,6 +151,10 @@ mod tests {
         superfile::{
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
             format::kv,
+            fts::{
+                analysis::Analyzer,
+                json_path::{POSITIONS_REVISION, exists_term},
+            },
             reader::SuperfileReader,
         },
         test_helpers::{decimal128_id_field, decimal128_ids},
@@ -175,6 +188,56 @@ mod tests {
         .expect("batch matches schema");
         b.add_batch(&batch, &[]).expect("add");
         b.finish().expect("finish")
+    }
+
+    /// A one-row superfile whose `title` holds `doc` under `json_path`,
+    /// optionally carrying an older analysis revision.
+    fn json_reader(carried: Option<u32>, doc: &str) -> SuperfileReader {
+        let schema = Arc::new(Schema::new(vec![
+            decimal128_id_field("doc_id"),
+            Field::new("title", DataType::LargeUtf8, false),
+        ]));
+        let mut col = FtsConfig::new("title").analyzer(Analyzer::JsonPath);
+        if let Some(revision) = carried {
+            col = col.carried_analysis_revision(revision);
+        }
+        let opts = BuilderOptions::new(schema.clone(), "doc_id", vec![col], vec![]);
+        let mut b = SuperfileBuilder::new(opts).expect("new builder");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(decimal128_ids(vec![1u64])),
+                Arc::new(LargeStringArray::from(vec![doc])),
+            ],
+        )
+        .expect("batch matches schema");
+        b.add_batch(&batch, &[]).expect("add");
+        SuperfileReader::open(Bytes::from(b.finish().expect("finish"))).expect("open")
+    }
+
+    /// A build carrying a `json_path` analysis from before positioned paths
+    /// writes that analysis's terms, as the older engine wrote the file, and
+    /// stays stale; a fresh build writes the positioned paths and is current.
+    #[test]
+    fn a_json_path_column_carried_from_before_positions_holds_none() {
+        let positioned = exists_term(".items[0].sku");
+        let any = exists_term(".items[].sku");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        for (carried, held) in [(None, 1), (Some(POSITIONS_REVISION - 1), 0)] {
+            let r = json_reader(carried, r#"{"items":[{"sku":"a"}]}"#);
+            let fts = r.fts().expect("fts");
+            let (dfs, _) = rt
+                .block_on(fts.term_dfs("title", &[positioned.as_str(), any.as_str()]))
+                .expect("dfs");
+            assert_eq!(dfs, vec![held, 1], "{carried:?}");
+            assert_eq!(
+                fts.analysis_revision("title") >= POSITIONS_REVISION,
+                carried.is_none()
+            );
+            assert_eq!(fts.staleness().is_current(), carried.is_none());
+        }
     }
 
     /// Reopen the same index with the recorded revision stripped from its

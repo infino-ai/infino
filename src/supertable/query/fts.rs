@@ -112,7 +112,7 @@ use uuid::Uuid;
 const RANGED_KERNEL_POOL_MIN_TERMS: usize = OR_WINDOW_MIN_TERMS;
 
 /// The error a match's column take fails with once its consumer has gone.
-const MATCH_COLUMNS_CLOSED: &str = "token_match columns: the consumer stopped reading";
+pub(crate) const MATCH_COLUMNS_CLOSED: &str = "token_match columns: the consumer stopped reading";
 
 pub use crate::superfile::fts::reader::BoolMode;
 #[cfg(feature = "detailed-tracing")]
@@ -129,6 +129,8 @@ use crate::{
             bm25,
             bm25::Bm25Params,
             fuzzy_term::FuzzyTerm,
+            json_path::listed_in_term_index,
+            list_terms::is_string_list,
             reader::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
@@ -150,13 +152,14 @@ use crate::{
         options::KeepBetweenQueries,
         query::{
             SuperfileHit,
-            candidate::{CandidatePlan, CandidateScope, RankScope, TermMemos},
+            candidate::{BranchesByWord, CandidatePlan, CandidateScope, RankScope, TermMemos},
             dispatch,
             exec::common::{
                 RowCheck, candidate_plan_for_filters, hit_output_schema, resolve_hits_named,
                 take_file_columns, take_rows_byte_source,
             },
             heads,
+            json_field::{FieldMatch, JsonField},
             match_order::MatchOrder,
             provider::{holds_no_postings, prune_leaves_for_filters},
             prune::{PruneLeaf, select_superfiles},
@@ -549,6 +552,7 @@ struct RowFilter {
     plan: Arc<CandidatePlan>,
     /// The index's locations for the plan's terms in the kept superfiles.
     locations: PlanLocations,
+    branches: BranchesByWord,
     pool: Arc<ThreadPool>,
     /// Bounds how many filter walks this query puts on `pool` at once.
     slots: Semaphore,
@@ -577,6 +581,7 @@ impl RowFilter {
         let locations = plan_locations_for(manifest, &plan, kept).await?;
         let pool = Arc::clone(&manifest.options.reader_pool);
         Ok(Some(Self {
+            branches: BranchesByWord::new(&plan, &locations),
             plan: Arc::new(plan),
             locations,
             slots: Semaphore::new(pool.current_num_threads()),
@@ -621,9 +626,19 @@ impl RowFilter {
             locations: &self.locations,
             superfile: suid,
         };
-        let estimated = self
-            .plan
-            .estimate(r, Some(&self.pool), Some(located), &QueryDict::default())
+        let enough = hits / ROW_FILTER_MIN_HITS_RATIO + 1;
+        let plan = self.plan.for_superfile(&self.branches, located, enough);
+        if matches!(*plan, CandidatePlan::Unbounded) {
+            return Ok(None);
+        }
+        let estimated = plan
+            .estimate(
+                r,
+                Some(&self.pool),
+                Some(located),
+                &QueryDict::default(),
+                enough,
+            )
             .await;
         let (estimate, work) = match estimated {
             Ok(estimated) => estimated,
@@ -637,8 +652,8 @@ impl RowFilter {
             return Ok(None);
         }
         // The walk is CPU work: on the pool, not on a runtime worker.
-        let memos = memos_from_plan_locations(r, &self.locations, suid).await;
-        let (rows, work) = Arc::clone(&self.plan)
+        let memos = memos_for_plan(r, &plan, &self.locations, suid).await;
+        let (rows, work) = plan
             .evaluate_on_pool(
                 Arc::clone(r),
                 suid,
@@ -707,7 +722,8 @@ impl UnrankedNegatives {
 /// Rejection message for a query with negated terms but no positive
 /// anchor (e.g. `-foo`). Shared by the scored and unranked FTS paths so
 /// both reject the case identically.
-const NEGATION_ONLY_QUERY_MSG: &str = "only negated terms; at least one positive term is required";
+pub(crate) const NEGATION_ONLY_QUERY_MSG: &str =
+    "only negated terms; at least one positive term is required";
 
 /// Message for a ranked query with a required fuzzy term (`+word~N`, or
 /// `word~N` under `'and'`) beside another required or optional clause, which
@@ -997,6 +1013,18 @@ impl LocatedTerms {
             held: self.by_superfile.get(&superfile)?,
         })
     }
+
+    /// How many superfiles hold each asked term, by term. `None` when the index covers none.
+    pub(crate) fn holders(&self) -> Option<HashMap<&str, usize>> {
+        if self.by_superfile.is_empty() {
+            return None;
+        }
+        let mut holders: HashMap<&str, usize> = HashMap::new();
+        for (term, _, _) in self.by_superfile.values().flat_map(|held| held.iter()) {
+            *holders.entry(term).or_default() += 1;
+        }
+        Some(holders)
+    }
 }
 
 /// The asked terms, and those of them one listed superfile holds. An asked
@@ -1007,6 +1035,11 @@ pub(crate) struct HeldTerms<'a> {
 }
 
 impl<'a> HeldTerms<'a> {
+    /// The asked terms the superfile holds.
+    pub(crate) fn terms(&self) -> impl Iterator<Item = &'a str> {
+        self.held.iter().map(|(term, _, _)| term.as_str())
+    }
+
     /// The index's entry for `term`, when the superfile holds it.
     fn entry(&self, term: &str) -> Option<&'a (String, u64, term_index::Location)> {
         let held = self.held;
@@ -1120,7 +1153,14 @@ pub(crate) async fn index_locations_for(
             positions_for: Vec::new(),
         }));
     }
-    let mut owned: Vec<String> = terms.iter().map(|t| (*t).to_owned()).collect();
+    // A term the index may not list is not asked: it stays unknown, so
+    // each superfile's dictionary answers for it (see
+    // `listed_in_term_index`).
+    let mut owned: Vec<String> = terms
+        .iter()
+        .filter(|t| listed_in_term_index(t.as_bytes()))
+        .map(|t| (*t).to_owned())
+        .collect();
     owned.sort_unstable();
     owned.dedup();
     let sorted: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -1183,6 +1223,33 @@ pub(crate) async fn memos_from_plan_locations(
     superfile: Uuid,
 ) -> TermMemos {
     memos_from_plan_locations_except(r, locations, superfile, &|_, _| false).await
+}
+
+/// [`memos_from_plan_locations`] for the terms of `plan` alone, which may name fewer than
+/// `locations` was asked about.
+pub(crate) async fn memos_for_plan(
+    r: &SuperfileReader,
+    plan: &CandidatePlan,
+    locations: &PlanLocations,
+    superfile: Uuid,
+) -> TermMemos {
+    let mut by_column: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    plan.each_terms(&mut |column, terms| {
+        by_column
+            .entry(column)
+            .or_default()
+            .extend(terms.iter().map(String::as_str));
+    });
+    let columns = join_all(by_column.into_iter().map(|(column, terms)| async move {
+        let located = locations.get(column)?.held(superfile)?;
+        let held = terms.iter().filter_map(|term| located.entry(term));
+        let absent = terms.iter().copied().filter(|t| located.df(t) == Some(0));
+        memo_of(r, held, absent, Vec::new())
+            .await
+            .map(|memo| (column.to_owned(), memo))
+    }))
+    .await;
+    columns.into_iter().flatten().collect()
 }
 
 /// [`memos_from_plan_locations`] without the terms `skip` names (by column and term): their
@@ -1327,13 +1394,27 @@ async fn memo_from_locations_except(
     skip: &(dyn Fn(&str) -> bool + Sync),
 ) -> Option<Arc<FetchedTermMemo>> {
     let located = locations.held(superfile)?;
-    let pairs: Vec<(&str, u64, DictEntry)> = located
-        .held
+    let held = located.held.iter().filter(|(t, _, _)| !skip(t));
+    let absent = located
+        .asked
         .iter()
-        .filter(|(t, _, _)| !skip(t))
+        .map(String::as_str)
+        .filter(|t| !skip(t) && located.entry(t).is_none());
+    let positions = positions_to_read_ahead(&located, &locations.positions_for, skip);
+    memo_of(r, held, absent, positions).await
+}
+
+/// The memo of the postings of `held`, with the terms `absent` recorded as resolved misses, while
+/// the positions runs `positions` are read ahead.
+async fn memo_of<'a>(
+    r: &SuperfileReader,
+    held: impl Iterator<Item = &'a (String, u64, term_index::Location)>,
+    absent: impl Iterator<Item = &'a str>,
+    positions: Vec<(u64, u32)>,
+) -> Option<Arc<FetchedTermMemo>> {
+    let pairs: Vec<(&str, u64, DictEntry)> = held
         .filter_map(|(t, df, loc)| loc.to_dict_value().map(|v| (t.as_str(), *df, v)))
         .collect();
-    let positions = positions_to_read_ahead(&located, &locations.positions_for, skip);
     let read_positions = async {
         if let Some(fts) = r.fts()
             && !positions.is_empty()
@@ -1343,11 +1424,7 @@ async fn memo_from_locations_except(
     };
     let (memo, ()) = join(r.term_memo_from_dict_values(&pairs), read_positions).await;
     let mut memo = memo.ok()?;
-    for term in located.asked {
-        if !skip(term) && located.entry(term).is_none() {
-            memo.note_absent(term);
-        }
-    }
+    absent.for_each(|term| memo.note_absent(term));
     Some(Arc::new(memo))
 }
 
@@ -1924,6 +2001,22 @@ impl SupertableReader {
             Self::validate_bm25_params(p)?;
         }
         let manifest = self.manifest();
+        // A name that is a JSON column followed by a path of keys ranks that
+        // field of the column as a column of its own.
+        if let Some(field) = JsonField::resolve(manifest, column)? {
+            return self
+                .bm25_field_search(
+                    field,
+                    query,
+                    k,
+                    mode,
+                    bm25_params,
+                    scope,
+                    check,
+                    exact_count,
+                )
+                .await;
+        }
         let column_owned = column.to_owned();
 
         // Resolve the query tokenizer, which doubles as the column's
@@ -2200,7 +2293,7 @@ impl SupertableReader {
     /// still probes every superfile the terms may live in, so idf stays
     /// table-wide and a scoped query ranks on the same scale as an
     /// unscoped one.
-    async fn select_scored(
+    pub(crate) async fn select_scored(
         &self,
         column: &str,
         leaf: &PruneLeaf,
@@ -2455,9 +2548,10 @@ impl SupertableReader {
         // superfiles — reading a level per term and layer can cost more
         // than the opens it saves, and only the measured walls say which.
         // The policy is asked only when neither the window nor the gate
-        // decides, and only then are the kept entries walked for `opens_free`.
+        // decides, and walks the kept entries for `opens_free` only while
+        // the class is still measuring both ways.
         let merge_now = tiers_serve
-            && (forced || !learned || self.tier_policy().merge(policy_class, opens_free(&kept)));
+            && (forced || !learned || self.tier_policy().merge(policy_class, || opens_free(&kept)));
         // A term index with level heads for every term the query scores
         // serves a merge from them. A query whose scope admits only some
         // rows keeps the ceilings' path, as it does without heads: the k-th
@@ -4228,6 +4322,9 @@ impl SupertableReader {
             return Ok(Vec::new());
         }
         let manifest = self.manifest();
+        if let Some(field) = JsonField::resolve(manifest, column)? {
+            return self.bm25_field_prefix(field, prefix, k).await;
+        }
         // As in `bm25_search_async`: a prefix query over a column with no
         // full-text index would otherwise fail deep in the scan with an opaque
         // missing-metadata error. Reject up front, naming the searchable set.
@@ -4274,7 +4371,7 @@ impl SupertableReader {
     /// the superfiles in `kept`, deduplicated and in byte order: from the
     /// term index for the superfiles it covers, from the dictionaries of
     /// the rest.
-    async fn expand_prefix(
+    pub(crate) async fn expand_prefix(
         &self,
         column: &str,
         prefix_leaf: &PruneLeaf,
@@ -4738,6 +4835,16 @@ impl SupertableReader {
         filters: &[Expr],
         order: Option<&Arc<MatchOrder>>,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
+        // A JSON field matches through its column's path index and its rows'
+        // text; `filters` and `order` only narrow the walk, and the
+        // statement applies both above the match.
+        if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            let query = FieldMatch::Tokens {
+                query: query.to_owned(),
+                mode,
+            };
+            return self.field_match_hits(field, query, stamp_stable_ids).await;
+        }
         let Some((units, kernel)) = self.match_kernel(column, query, mode, filters).await? else {
             return Ok(Vec::new());
         };
@@ -4804,6 +4911,13 @@ impl SupertableReader {
         filters: &[Expr],
         out: Sender<DfResult<RecordBatch>>,
     ) -> Result<usize, QueryError> {
+        if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            let query = FieldMatch::Tokens {
+                query: query.to_owned(),
+                mode,
+            };
+            return self.field_match_columns(field, query, names, out).await;
+        }
         let Some((units, kernel)) = self.match_kernel(column, query, mode, filters).await? else {
             return Ok(0);
         };
@@ -4972,6 +5086,9 @@ impl SupertableReader {
         mode: BoolMode,
         scope: &RankScope,
     ) -> Result<CandidateScope, QueryError> {
+        if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            return self.field_match_scope(field, query, mode, scope).await;
+        }
         let Some((units, kernel)) = self.match_kernel(column, query, mode, &[]).await? else {
             return Ok(CandidateScope::empty());
         };
@@ -5185,6 +5302,13 @@ impl SupertableReader {
         query: &str,
         mode: BoolMode,
     ) -> Result<u64, QueryError> {
+        if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            let query = FieldMatch::Tokens {
+                query: query.to_owned(),
+                mode,
+            };
+            return self.field_match_count(field, query).await;
+        }
         let (match_set, negatives, kept) = self.parse_and_prune(column, query, mode, &[]).await?;
         if kept.is_empty() {
             return Ok(0);
@@ -5390,6 +5514,14 @@ impl SupertableReader {
         order: Option<&Arc<MatchOrder>>,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
         let manifest = self.manifest();
+        // A JSON field's value is its text at the path, read from the rows
+        // its column's path index names.
+        if let Some(field) = JsonField::resolve(manifest, column)? {
+            let value = FieldMatch::Exact {
+                value: value.to_owned(),
+            };
+            return self.field_match_hits(field, value, true).await;
+        }
         // `exact_match` prunes through the column's own term dictionary, so
         // a column with no full-text index has nothing to prune with.
         let Some(tokenizer) = manifest.try_fts_tokenizer_for(column) else {
@@ -5398,6 +5530,16 @@ impl SupertableReader {
                 &manifest.fts_configs(),
             )));
         };
+        if manifest
+            .table_schema()
+            .field_named(column)
+            .is_some_and(|field| is_string_list(&field.data_type))
+        {
+            return Err(QueryError::InvalidQuery(format!(
+                "exact_match compares a whole string, and column `{column}` is a list of \
+                 strings: use token_match, or array_has in SQL"
+            )));
+        }
         let term_strings: Vec<String> = tokenizer.tokenize(value).collect();
         // Tokens prune superfiles via the term bloom (AND); a token-less
         // value (e.g. punctuation only) can't prune, so keep all.

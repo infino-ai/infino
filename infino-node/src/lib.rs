@@ -908,7 +908,12 @@ pub struct FtsOptions {
     /// Lucene's pattern tokenizer with its default `\W+` does; or
     /// `"split_by_non_alpha"`, for log text, which splits at every ASCII
     /// character outside `[A-Za-z0-9]`, underscore included, and lowercases
-    /// ASCII letters, as ClickHouse's `splitByNonAlpha` does.
+    /// ASCII letters, as ClickHouse's `splitByNonAlpha` does; or
+    /// `"json_path"`, for a column of JSON documents, which indexes every
+    /// node under its path so that `json_contains`, `json_get_str(...) = / IN
+    /// / LIKE 'prefix%'` and `text_match(json_get_str(...), ...)` read only
+    /// the rows it names, and also holds the `standard` words of the whole
+    /// text.
     pub analyzer: Option<String>,
     /// Remove this column's stopwords — the very common words whose
     /// presence says almost nothing about what a document is about.
@@ -966,7 +971,8 @@ impl IndexSpec {
         Self::default()
     }
 
-    /// Mark `column` (a UTF-8 string column) as full-text indexed, with
+    /// Mark `column` (a UTF-8 string column, or a list of strings under the
+    /// `keyword` analyzer) as full-text indexed, with
     /// optional per-column `options` (stopwords, stemmer, positions,
     /// stored, k1/b).
     #[napi]

@@ -65,11 +65,11 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider},
-    common::Statistics,
+    common::{Statistics, tree_node::TreeNodeRecursion},
     error::{DataFusionError, Result as DfResult},
     execution::{TaskContext, context::SessionContext},
     logical_expr::{Expr, TableProviderFilterPushDown, TableType},
-    physical_expr::EquivalenceProperties,
+    physical_expr::{EquivalenceProperties, PhysicalExpr},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         SendableRecordBatchStream,
@@ -101,8 +101,8 @@ use crate::{
             dispatch::attach_stable_ids_to_hits,
             exec::{
                 common::{
-                    Arity, PushedPredicate, arg_to_string, arg_to_usize,
-                    candidate_plan_for_filters, exact_scope, fill_ceiling, fill_top_k_within,
+                    Arity, PushedPredicate, RowCheck, arg_to_string, arg_to_usize,
+                    candidate_plan_where_walks_pay, exact_scope, fill_ceiling, fill_top_k_within,
                     live_reader, output_schema_with_score, resolve_hits_named, scope_to_call,
                     top_k_statistics, traced_tvf, widening_ended_short,
                 },
@@ -514,7 +514,7 @@ impl TableProvider for HybridSearchTable {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -529,7 +529,7 @@ impl TableProvider for HybridSearchTable {
             self.k,
             Arc::clone(&self.scalar_schema),
             Arc::clone(&self.output_schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
             filters.to_vec(),
         )?;
         Ok(Arc::new(exec))
@@ -662,6 +662,13 @@ impl ExecutionPlan for HybridSearchExec {
     fn name(&self) -> &'static str {
         "HybridSearchExec"
     }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
@@ -745,7 +752,14 @@ impl ExecutionPlan for HybridSearchExec {
             let scope = match filters.is_empty() {
                 true => None,
                 false => {
-                    let plan = candidate_plan_for_filters(reader.manifest(), &filters);
+                    let checks_rows = match &predicate {
+                        Some(predicate) => {
+                            RowCheck::new(&reader, predicate, &output_schema)?.is_some()
+                        }
+                        None => false,
+                    };
+                    let plan =
+                        candidate_plan_where_walks_pay(reader.manifest(), &filters, checks_rows);
                     Some(reader.candidate_scope(&filters, &plan).await?)
                 }
             };
@@ -951,7 +965,10 @@ mod tests {
         supertable::{
             Supertable, SupertableOptions,
             manifest::SuperfileUri,
-            query::exec::common::{OVER_FETCH_MIN_CEILING, test_support::sql_row_count},
+            query::{
+                exec::common::{OVER_FETCH_MIN_CEILING, test_support::sql_row_count},
+                provider::dictionary_walk_pays,
+            },
         },
     };
 
@@ -2371,6 +2388,43 @@ mod tests {
     fn hybrid_search_where_reaches_rows_past_the_fill_ceiling() {
         let st = supertable_of(options_title_emb(PAST_THE_CEILING_DIM), &common_then_rare());
         assert_hybrid_ranks_the_rare_rows(&st);
+    }
+
+    /// Words only one row holds, per row: enough over the table that walking its dictionary
+    /// costs more than reading its text.
+    const OWN_WORDS: usize = 7;
+
+    /// `score` is not stored, so a predicate on it cannot be checked before ranking: the `LIKE`
+    /// beside it must bound both legs, even where walking the dictionary costs more than the text.
+    #[test]
+    fn hybrid_search_where_like_and_score_reaches_rows_past_the_fill_ceiling() {
+        let mut rows = common_then_rare();
+        for (row, (title, _)) in rows.iter_mut().enumerate() {
+            title.extend((0..OWN_WORDS).map(|w| format!(" w{row}x{w}")));
+        }
+        let st = supertable_of(options_title_emb(PAST_THE_CEILING_DIM), &rows);
+        let reader = st.reader().expect("reader");
+        assert!(!dictionary_walk_pays(reader.manifest(), "title", None));
+        let q = csv_one_hot(PAST_THE_CEILING_DIM, 0);
+        // Without `score` the walk is skipped and the search checks its own rows instead.
+        for (title, rest) in [
+            ("title", " AND score >= 0"),
+            ("lower(title)", " AND score >= 0"),
+            ("title", ""),
+            ("lower(title)", ""),
+        ] {
+            let found = reader
+                .query_sql(&format!(
+                    "SELECT title FROM hybrid_search('title', 'common', 'emb', '{q}', \
+                     {K_PAST_EVERY_MATCH}) WHERE {title} LIKE '%rare%'{rest}"
+                ))
+                .expect("query_sql");
+            assert_eq!(
+                strings_of(&found, "title").len(),
+                N_FAR_PAST_THE_CEILING,
+                "{title}{rest}"
+            );
+        }
     }
 
     /// The same search on a table whose rows have been moved into the hidden

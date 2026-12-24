@@ -11,8 +11,8 @@ name: Publish Python package
 # target.
 #
 # Two facts shape the whole pipeline:
-#   - abi3 (pyo3 `abi3-py39`) → a single wheel per platform/arch covers all
-#     CPython >= 3.9, so the matrix is platform × arch only, never × Python.
+#   - abi3 (pyo3 `abi3-py310`) → a single wheel per platform/arch covers all
+#     CPython >= 3.10, so the matrix is platform × arch only, never × Python.
 #   - The bindings depend on the core crate by path (`infino = { path = ".." }`),
 #     so an sdist can't build outside this repo. Distribution is wheels-only,
 #     and the matrix is kept wide enough that pip never falls back to source.

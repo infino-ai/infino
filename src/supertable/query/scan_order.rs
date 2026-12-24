@@ -77,7 +77,10 @@ use std::sync::Arc;
 use datafusion::{
     common::tree_node::{Transformed, TreeNode},
     config::ConfigOptions,
-    datasource::{physical_plan::FileScanConfig, source::DataSourceExec},
+    datasource::{
+        physical_plan::{FileScanConfig, FileScanConfigBuilder},
+        source::DataSourceExec,
+    },
     error::Result as DfResult,
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
@@ -86,6 +89,7 @@ use datafusion::{
         filter::FilterExec,
         limit::{GlobalLimitExec, LocalLimitExec},
         projection::ProjectionExec,
+        replace_children_if_necessary,
     },
 };
 
@@ -116,7 +120,7 @@ impl PhysicalOptimizerRule for ScanOrderUnderLimit {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let max_fetch = ORDERED_FETCH_BATCHES.saturating_mul(config.execution.batch_size);
+        let max_fetch = ORDERED_FETCH_BATCHES.saturating_mul(config.execution.batch_size.get());
         let plan = plan.transform_down(|node| {
             let Some(fetch) = node
                 .downcast_ref::<CoalescePartitionsExec>()
@@ -187,7 +191,7 @@ fn in_file_order(plan: &Arc<dyn ExecutionPlan>) -> DfResult<Option<Arc<dyn Execu
         return Ok(None);
     };
     in_file_order(child)?
-        .map(|child| Arc::clone(plan).with_new_children(vec![child]))
+        .map(|child| replace_children_if_necessary(Arc::clone(plan), vec![child]))
         .transpose()
 }
 
@@ -197,14 +201,12 @@ fn scan_in_file_order(scan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Execution
     if let Some(cached) = scan.downcast_ref::<CachedScanExec>() {
         return cached.in_file_order();
     }
-    scan.downcast_ref::<DataSourceExec>()
-        .filter(|source| {
-            source
-                .data_source()
-                .downcast_ref::<FileScanConfig>()
-                .is_some()
-        })
-        .and_then(|source| source.with_preserve_order(true))
+    let source = scan.downcast_ref::<DataSourceExec>()?;
+    let config = source.data_source().downcast_ref::<FileScanConfig>()?;
+    let ordered = FileScanConfigBuilder::from(config.clone())
+        .with_preserve_order(true)
+        .build();
+    Some(Arc::new(source.clone().with_data_source(Arc::new(ordered))))
 }
 
 /// Whether `plan`, a table scan below its meter, filters, projections and
@@ -226,8 +228,7 @@ fn over_file_order(plan: &Arc<dyn ExecutionPlan>) -> bool {
     if let Some(meter) = plan.downcast_ref::<MeteredExec>()
         && meter.passes_limits_to_row_filter()
     {
-        return meter.supports_limit_pushdown()
-            && plan.output_partitioning().partition_count() == 1;
+        return meter.passes_limits() && plan.output_partitioning().partition_count() == 1;
     }
     match plan.children()[..] {
         [child] if plan.maintains_input_order() == [true] => over_file_order(child),

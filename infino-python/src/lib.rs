@@ -407,7 +407,8 @@ impl IndexSpec {
         Self::default()
     }
 
-    /// Mark `column` (a UTF-8 string column) as full-text indexed,
+    /// Mark `column` (a UTF-8 string column, or a list of strings under the
+    /// `keyword` analyzer) as full-text indexed,
     /// tokenized by `analyzer`: `"standard"` (the default), the
     /// Unicode-aware UAX #29 word tokenizer; `"keyword"`, which keeps
     /// each value as one whole term; `"pattern"`, which splits at every
@@ -416,8 +417,13 @@ impl IndexSpec {
     /// `"split_by_non_alpha"`, for log text, which splits at every ASCII
     /// character outside `[A-Za-z0-9]`, underscore included, and lowercases
     /// ASCII letters, as ClickHouse's `splitByNonAlpha` does, so
-    /// `send_email` holds `email`. `keyword`, `pattern` and
-    /// `split_by_non_alpha` take no stopwords or stemmer.
+    /// `send_email` holds `email`; or `"json_path"`, for a column of JSON
+    /// documents, which indexes every node under its path so that
+    /// `json_contains`, `json_get_str(...) = / IN / LIKE 'prefix%'` and
+    /// `text_match(json_get_str(...), ...)` read only the rows it names, and
+    /// also holds the `standard` words of the whole text. `keyword`,
+    /// `pattern`, `split_by_non_alpha` and `json_path` take no stopwords or
+    /// stemmer.
     /// `stored=False` makes the column index-only: searchable, but the
     /// raw text is never kept in the table, so it cannot be selected,
     /// projected, or filtered on (append/update batches still carry it).
@@ -628,9 +634,10 @@ impl Connection {
 
     /// Drop a table. By default (`purge=True`) this also deletes the table's
     /// storage subtree after the catalog commit, reclaiming the bytes. Pass
-    /// `purge=False` to only unregister the table from the catalog and leave
-    /// its storage in place (e.g. so readers pinned to a pre-drop snapshot
-    /// keep working).
+    /// `purge=False` to unregister the table from the catalog and delete only
+    /// its pointer, leaving the rest of its storage in place. Either way, a
+    /// handle opened before the drop stops working at its next freshness
+    /// check, unless it reads under snapshot consistency.
     #[pyo3(signature = (name, purge=true))]
     fn drop_table(&self, py: Python<'_>, name: &str, purge: bool) -> PyResult<()> {
         py.detach(|| self.inner.drop_table(name, purge))

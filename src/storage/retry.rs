@@ -19,8 +19,8 @@ use bytes::{Bytes, BytesMut};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::{
     Attribute, Attributes, BackoffConfig, Error as ObjError, GetOptions, GetResult,
-    ObjectMeta as StoreMeta, ObjectStore, PutMode, PutOptions, PutPayload, RetryConfig,
-    path::Path as ObjPath,
+    ObjectMeta as StoreMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload,
+    RetryConfig, path::Path as ObjPath,
 };
 use tokio::{sync::Semaphore, time};
 use tracing::warn;
@@ -29,7 +29,7 @@ use uuid::Uuid;
 use super::StorageError;
 use crate::{runtime_metrics::io::UsageMeter, storage::ContentPut, utils::trace::record};
 
-/// The user-metadata key a create-only PUT stamps with its [`CreateId`]
+/// The user-metadata key a create-only PUT or a multipart upload stamps with its [`CreateId`]
 /// (`x-amz-meta-`, `x-goog-meta-` or `x-ms-meta-` on the wire). Lowercase
 /// letters only: Azure takes only identifier-shaped metadata names (no
 /// `-`), and some proxies drop header names that carry `_`.
@@ -219,53 +219,94 @@ where
     }
 }
 
-/// The id one create-only PUT stamps on its object, the same on every issue
-/// of it, so a later HEAD can tell that call's own landed write from
-/// anyone else's object at the key.
+/// The id one create-only PUT or one multipart upload stamps on its object, the same on every
+/// issue of it, so a later HEAD can tell that call's own landed write from anyone else's object at
+/// the key.
 pub(crate) struct CreateId(String);
 
 impl CreateId {
-    /// A fresh id for one `put_atomic` call.
+    /// A fresh id for one `put_atomic` call or one multipart upload.
     pub(crate) fn new() -> Self {
         Self(Uuid::new_v4().to_string())
     }
 
-    /// Options for one issue of the create: create-only, with this id in the
-    /// object's user metadata.
-    pub(crate) fn put_options(&self) -> PutOptions {
+    /// The object's user metadata, carrying this id.
+    fn attributes(&self) -> Attributes {
         let mut attributes = Attributes::new();
         attributes.insert(
             Attribute::Metadata(CREATE_ID_KEY.into()),
             self.0.clone().into(),
         );
+        attributes
+    }
+
+    /// Options for one issue of the create: create-only, with this id in the
+    /// object's user metadata.
+    pub(crate) fn put_options(&self) -> PutOptions {
         PutOptions {
             mode: PutMode::Create,
-            attributes,
+            attributes: self.attributes(),
+            ..Default::default()
+        }
+    }
+
+    /// Options for one multipart upload: this id in the object's user metadata.
+    pub(crate) fn multipart_options(&self) -> PutMultipartOptions {
+        PutMultipartOptions {
+            attributes: self.attributes(),
             ..Default::default()
         }
     }
 
     /// Whether an object's `attributes` (a HEAD's) carry this id.
-    fn stamped_on(&self, attributes: &Attributes) -> bool {
+    pub(crate) fn stamped_on(&self, attributes: &Attributes) -> bool {
         attributes
             .get(&Attribute::Metadata(CREATE_ID_KEY.into()))
             .is_some_and(|id| id.as_ref() == self.0)
     }
 
-    /// Who holds the key, from one HEAD of it.
-    fn settle(&self, head: Result<(Attributes, Option<String>), StorageError>) -> Holder {
+    /// Who holds the key, from one HEAD of it. `M` is what the caller reads off the object it
+    /// finds: its CAS token, or its metadata.
+    fn settle<M>(&self, head: Result<(Attributes, M), StorageError>) -> Holder<M> {
         match head {
-            Ok((attributes, token)) if self.stamped_on(&attributes) => Holder::Ours(token),
+            Ok((attributes, found)) if self.stamped_on(&attributes) => Holder::Ours(found),
             Ok(_) => Holder::Other,
             Err(e) => Holder::Unknown(e),
         }
     }
+
+    /// Who holds the key, from one HEAD of it that is abandoned after [`SETTLE_HEAD_TIMEOUT`].
+    /// The settle step of every stamped write goes through here, so they bound and read the HEAD
+    /// alike.
+    pub(crate) async fn settle_head<M, H>(&self, uri: &str, head: H) -> Holder<M>
+    where
+        H: Future<Output = Result<(Attributes, M), StorageError>>,
+    {
+        self.settle(bounded_head(uri, head).await)
+    }
+}
+
+/// A HEAD's answer, or a transient failure when it runs past [`SETTLE_HEAD_TIMEOUT`]. A HEAD is a
+/// safe request, so the store client retries its timeouts for the whole [`RETRY_TIMEOUT`]; a
+/// stalled store would hold a settle step that long without this bound.
+async fn bounded_head<A>(
+    uri: &str,
+    head: impl Future<Output = Result<A, StorageError>>,
+) -> Result<A, StorageError> {
+    time::timeout(SETTLE_HEAD_TIMEOUT, head)
+        .await
+        .unwrap_or_else(|elapsed| {
+            Err(StorageError::TransientExhausted {
+                uri: uri.into(),
+                source: Box::new(elapsed),
+            })
+        })
 }
 
 /// Who holds a create's key, as a HEAD of it answers.
-enum Holder {
-    /// The object is this call's own write, with its CAS token.
-    Ours(Option<String>),
+pub(crate) enum Holder<M> {
+    /// The object is this call's own write, with what the caller reads off it.
+    Ours(M),
     /// Another writer's object holds the key: a lost race.
     Other,
     /// The HEAD failed, so the holder is unknown.

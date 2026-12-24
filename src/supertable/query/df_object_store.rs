@@ -39,10 +39,10 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use object_store::{
-    Attributes, CopyOptions, Error as OsError, GetOptions, GetRange, GetResult, GetResultPayload,
-    ListResult, MultipartUpload, OBJECT_STORE_COALESCE_DEFAULT, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OsResult, coalesce_ranges,
-    path::Path as ObjPath,
+    Attributes, CopyOptions, Error as OsError, Extensions, GetOptions, GetRange, GetResult,
+    GetResultPayload, ListResult, MultipartUpload, OBJECT_STORE_COALESCE_DEFAULT, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OsResult,
+    coalesce_ranges, path::Path as ObjPath,
 };
 
 use crate::{
@@ -424,6 +424,7 @@ impl ObjectStore for SuperfileObjectStore {
                 meta,
                 range: 0..0,
                 attributes: Attributes::default(),
+                extensions: Extensions::default(),
             });
         }
 
@@ -436,6 +437,7 @@ impl ObjectStore for SuperfileObjectStore {
             meta,
             range,
             attributes: Attributes::default(),
+            extensions: Extensions::default(),
         })
     }
 
@@ -479,6 +481,7 @@ impl ObjectStore for SuperfileObjectStore {
         Ok(ListResult {
             common_prefixes: Vec::new(),
             objects: Vec::new(),
+            extensions: Extensions::default(),
         })
     }
 
