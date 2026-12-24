@@ -190,6 +190,17 @@ pub use config::{
     CompactionSettings, CompactionSteps, GcSettings, OptimizeOptions, OptimizeSteps,
     RecalibratePolicy, ReindexMode, ReindexOptions, ReindexTarget, SuperfileIndex,
 };
+/// DataFusion's expression builders, for the predicates `update` and
+/// `delete` take. Importing them from here keeps them on the same
+/// DataFusion version as the engine, so an engine upgrade cannot leave
+/// a second, mismatched `datafusion-expr` in your dependency graph.
+///
+/// ```
+/// use infino::datafusion_expr::{col, lit};
+/// let predicate = col("doc_id").eq(lit("1"));
+/// # let _ = predicate;
+/// ```
+pub use datafusion::logical_expr as datafusion_expr;
 /// Rows as JSON documents, mapped to one Arrow batch under a table's schema
 /// — what [`Supertable::append_rows`] does before it appends. For a server
 /// that accounts for a batch before writing it.

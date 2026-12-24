@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-use datafusion::prelude::{col, lit};
+use infino::datafusion_expr::{col, lit};
 use infino::{
     BoolMode, Connection, FieldPatch, IdempotencyToken, IndexSpec, InfinoError, Metric,
     OptimizeOptions, SchemaPatch, Supertable, TokenStatus,
