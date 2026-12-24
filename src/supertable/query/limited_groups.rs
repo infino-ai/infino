@@ -25,9 +25,17 @@
 //! match with null equal to null, as `GROUP BY` groups them.
 //!
 //! The input is read twice, so it must give the same rows both times: the
-//! rule fires only on an input of scans, filters, projections and aliases,
-//! none of them holding a volatile expression, and no scan stopping early.
-//! The keys must be columns of the input.
+//! rule fires only on an input of one table's scan, filters, projections and
+//! aliases, none of them holding a volatile expression, and the scan not
+//! stopping early. The keys must be columns of the table.
+//!
+//! Reading the input twice pays only when the groups are many: with fewer
+//! groups than `k` the first keys never stop the input, and over a few
+//! thousand groups the plain aggregate's hash table is cheap anyway. So the
+//! rule fires only when the manifest's statistics estimate at least
+//! [`MANY_GROUPS`] groups (the product of the keys' distinct counts), and
+//! more than the limit allows; with no estimate it leaves the statement as
+//! written.
 
 use std::sync::Arc;
 
@@ -44,12 +52,19 @@ use datafusion::{
     optimizer::{OptimizerConfig, OptimizerRule, optimizer::ApplyOrder},
 };
 
+use super::covered_agg::supertable_provider;
+
 /// Rule name, as DataFusion lists it in `EXPLAIN VERBOSE`.
 const RULE_NAME: &str = "limited_groups_by_keys";
 
 /// The alias the first keys are read under, so the join names each side's
 /// columns apart.
 const KEYS_ALIAS: &str = "__limited_group_keys";
+
+/// The fewest groups the keys must be estimated to form for the rule to
+/// fire: below this, a hash table of every group costs less than reading the
+/// input a second time.
+const MANY_GROUPS: usize = 1 << 16;
 
 /// Plans a `GROUP BY ... LIMIT k` with no `ORDER BY` as the aggregate of the
 /// first `k` groups' rows; see the module docs.
@@ -102,12 +117,17 @@ fn limited_groups(limit: &Limit) -> DfResult<Option<LogicalPlan>> {
     if !reads_the_same_rows_twice(&aggregate.input)? {
         return Ok(None);
     }
+    let answers = skip.saturating_add(fetch);
+    match estimated_groups(&aggregate.input, &keys) {
+        Some(groups) if groups >= MANY_GROUPS && groups > answers => {}
+        _ => return Ok(None),
+    }
     let first_keys = LogicalPlanBuilder::from(aggregate.input.as_ref().clone())
         .aggregate(
             keys.iter().cloned().map(Expr::Column).collect::<Vec<_>>(),
             Vec::<Expr>::new(),
         )?
-        .limit(0, Some(skip + fetch))?
+        .limit(0, Some(answers))?
         .alias(KEYS_ALIAS)?
         .build()?;
     let first_key_columns: Vec<Column> = keys
@@ -158,6 +178,29 @@ fn key_columns(aggregate: &Aggregate) -> Option<Vec<Column>> {
             _ => None,
         })
         .collect()
+}
+
+/// How many groups `keys` form over `input`, estimated as the product of
+/// each key's distinct count in the one table `input` scans; `None` when
+/// `input` scans anything but one of our tables, or a key has no estimate
+/// (one a projection renamed, say).
+fn estimated_groups(input: &LogicalPlan, keys: &[Column]) -> Option<usize> {
+    let mut scans = Vec::new();
+    input
+        .apply(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                scans.push(scan);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .ok()?;
+    let [scan] = scans.as_slice() else {
+        return None;
+    };
+    let provider = supertable_provider(&scan.source)?;
+    keys.iter().try_fold(1usize, |groups, key| {
+        Some(groups.saturating_mul(provider.distinct_estimate(&key.name)?))
+    })
 }
 
 /// Whether `plan` gives the same rows each time it runs: built only of

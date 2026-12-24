@@ -59,10 +59,10 @@ use crate::{
         query::{
             cached_scan_budget::CachedScansWithinBudget, filter_in_scan::FilterIntoCachedScan,
             join_build_size::RightSizeJoinBuild, json_paths_scan::JsonPathsIntoScan,
-            limit_stage::StageLimitGathers, limited_groups::LimitedGroupsByKeys,
-            read_ahead_rule::ReadAheadUnderLimit, read_order::ReadOrderUnderTopK,
-            scan_order::ScanOrderUnderLimit, sorted_root::KeepSortedRoot,
-            topk_row_filter::RowFilterUnderTopK, values_subquery::ValuesSubqueryRewrite,
+            limit_stage::StageLimitGathers, read_ahead_rule::ReadAheadUnderLimit,
+            read_order::ReadOrderUnderTopK, scan_order::ScanOrderUnderLimit,
+            sorted_root::KeepSortedRoot, topk_row_filter::RowFilterUnderTopK,
+            values_subquery::ValuesSubqueryRewrite,
         },
         reader_cache::RunScratch,
     },
@@ -363,10 +363,7 @@ pub(crate) fn budgeted_session_context(
         // A scalar subquery in a `VALUES` cell would be evaluated while the
         // list is planned, before the subquery has run; this plans such a
         // list as one-row projections instead (see the rule's module).
-        .with_optimizer_rule(Arc::new(ValuesSubqueryRewrite))
-        // A `GROUP BY ... LIMIT` with no `ORDER BY` aggregates only the rows
-        // of the first groups it finds (see the rule's module).
-        .with_optimizer_rule(Arc::new(LimitedGroupsByKeys));
+        .with_optimizer_rule(Arc::new(ValuesSubqueryRewrite));
     *builder.physical_optimizers() = Some(PhysicalOptimizer::with_rules(rules));
     Ok(SessionContext::new_with_state(builder.build()))
 }

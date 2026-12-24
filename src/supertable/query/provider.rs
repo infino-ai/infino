@@ -5291,6 +5291,22 @@ impl SupertableProvider {
     /// `recorded` holds what this call's footer derives copied of some files' statistics. Those
     /// are folded from the copies, at each file's turn, so the fold reads the same values in the
     /// same order as a walk would; the other columns are walked.
+    /// An estimate of how many distinct values `column` holds across the
+    /// table, from the statistics the manifest keeps of each superfile;
+    /// `None` when the manifest is only partly loaded, the table has no such
+    /// column, or its statistics give no estimate.
+    pub(crate) fn distinct_estimate(&self, column: &str) -> Option<usize> {
+        let entries = self.manifest.complete_flat_superfiles()?;
+        let at = self.schema.index_of(column).ok()?;
+        let statistics = self.statistics_for(entries, &|name| name == column, None);
+        statistics
+            .column_statistics
+            .get(at)?
+            .distinct_count
+            .get_value()
+            .copied()
+    }
+
     fn statistics_for(
         &self,
         entries: &[Arc<SuperfileEntry>],
