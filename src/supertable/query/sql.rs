@@ -52,7 +52,8 @@
 //! grouping keeps its keys in blocks), but that view is coerced back to
 //! `LargeUtf8` at the plan output and never reaches a caller: a `SELECT`,
 //! `GROUP BY` key, or `MIN`/`MAX` over a string column always comes back
-//! `LargeUtf8`.
+//! `LargeUtf8`. The coercion covers top-level columns only: a string nested in
+//! a list or struct, as from `array_agg(body)`, comes back as `Utf8View`.
 
 use std::{
     collections::{HashMap, HashSet},
