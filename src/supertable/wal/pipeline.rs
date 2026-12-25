@@ -2213,9 +2213,6 @@ async fn tombstone_rounds(
             }
         }
 
-        if sealed.is_empty() && abandoned.is_empty() {
-            break;
-        }
         // A handle that is behind may have resolved a target to a superfile that
         // a merge in another process has replaced, and whose deferred reclaim has
         // since deleted it and its sidecar. The write above then found no
@@ -2261,6 +2258,11 @@ async fn tombstone_rounds(
                 }
                 landed_any = landed_now.len() > moved.len();
             }
+        }
+        // Nothing left to wait for or to settle again: the bits are down on
+        // superfiles the manifest still lists.
+        if sealed.is_empty() && abandoned.is_empty() {
+            break;
         }
         if landed_any {
             abandoned_rounds = 0;
