@@ -53,12 +53,31 @@
 //! DataFusion 55's fix below; an input like these feeding one of them can
 //! still overrun the budget.
 //!
-//! TODO: revisit on the move to DataFusion 55. Its hash join counts a buffer
-//! shared by several build batches once
-//! (<https://github.com/apache/datafusion/pull/22862>), so aggregate slices
-//! no longer need the copy; a batch that owns a part-filled buffer, like a
-//! coalesced string batch, is still charged for all of it, so the rule then
-//! has to earn its copy on that case alone.
+//! [`RightSizeSortInput`] puts the same node under a sort. DataFusion's
+//! external sort counts a buffer its buffered batches share once, except when
+//! a column is, or nests, a string or binary view, a dictionary or a list
+//! view: a sorted copy of one keeps its data buffers, so the sort charges
+//! every batch for them in full.
+//!
+//! Of those, the node can copy only views into buffers of their own: a
+//! dictionary keeps its values, and the rest come back as they are. Views
+//! are also the only ones that reach a sort from the engine. The scan hands
+//! strings to SQL as views into whole Parquet pages, even where its cache
+//! keeps a dictionary, and a filter's coalescer packs them into part-filled
+//! blocks, so a sort carrying strings was charged many times their size and
+//! refused at budgets well above the data.
+//!
+//! Only a sort that buffers its whole input is wrapped: a top-k (a sort
+//! with a `LIMIT`) keeps just its k rows. A sort key that is a view is still
+//! over-charged while the sorted runs merge, inside DataFusion
+//! (<https://github.com/apache/datafusion/issues/25271>).
+//!
+//! TODO: DataFusion 55 and later count a buffer shared by several build
+//! batches once (<https://github.com/apache/datafusion/pull/22862>), so
+//! aggregate slices no longer need the copy, which they still get. A batch
+//! that owns a part-filled buffer, like a coalesced string batch, is still
+//! charged for all of it: narrow the rule to that case, or drop it if that
+//! case alone doesn't earn the copy.
 
 use std::{fmt, sync::Arc};
 
@@ -76,16 +95,20 @@ use datafusion::{
     common::{
         Statistics,
         config::ConfigOptions,
-        tree_node::{Transformed, TransformedResult, TreeNode},
+        tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
     },
     error::{DataFusionError, Result as DfResult},
     execution::TaskContext,
+    physical_expr::PhysicalExpr,
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
+        ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+        SendableRecordBatchStream, StatisticsArgs,
         execution_plan::CardinalityEffect,
         joins::HashJoinExec,
         metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet},
+        replace_children_if_necessary,
+        sorts::sort::SortExec,
         stream::RecordBatchStreamAdapter,
     },
 };
@@ -95,6 +118,9 @@ use crate::runtime_metrics::ingest::{offset_window, visible_array_bytes};
 
 /// Rule name, as DataFusion lists it in `EXPLAIN VERBOSE`.
 const RULE_NAME: &str = "RightSizeJoinBuild";
+
+/// [`RightSizeSortInput`]'s name, as DataFusion lists it in `EXPLAIN VERBOSE`.
+const SORT_RULE_NAME: &str = "RightSizeSortInput";
 
 /// Metric counting the batches that had at least one column copied, as
 /// `EXPLAIN ANALYZE` lists it.
@@ -132,9 +158,10 @@ impl PhysicalOptimizerRule for RightSizeJoinBuild {
             let build: Arc<dyn ExecutionPlan> =
                 Arc::new(RightSizeBuildExec::new(Arc::clone(join.left())));
             let probe = Arc::clone(join.right());
-            Ok(Transformed::yes(
-                Arc::clone(&node).with_new_children(vec![build, probe])?,
-            ))
+            Ok(Transformed::yes(replace_children_if_necessary(
+                Arc::clone(&node),
+                vec![build, probe],
+            )?))
         })
         .data()
     }
@@ -145,6 +172,77 @@ impl PhysicalOptimizerRule for RightSizeJoinBuild {
 
     fn schema_check(&self) -> bool {
         true
+    }
+}
+
+/// Puts a [`RightSizeBuildExec`] under every sort that buffers its whole input
+/// and carries a column it charges in full ([`sort_keeps_buffers`]); see the
+/// module docs. It wraps for exactly DataFusion's predicate, even where the
+/// node can only copy views.
+#[derive(Debug, Default)]
+pub(crate) struct RightSizeSortInput;
+
+impl PhysicalOptimizerRule for RightSizeSortInput {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(|node| {
+            let Some(sort) = node.downcast_ref::<SortExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            let keeps_buffers = sort
+                .input()
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| sort_keeps_buffers(field.data_type()));
+            if sort.fetch().is_some() || !keeps_buffers {
+                return Ok(Transformed::no(node));
+            }
+            let input: Arc<dyn ExecutionPlan> =
+                Arc::new(RightSizeBuildExec::new(Arc::clone(sort.input())));
+            Ok(Transformed::yes(replace_children_if_necessary(
+                Arc::clone(&node),
+                vec![input],
+            )?))
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str {
+        SORT_RULE_NAME
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// Whether DataFusion's external sort charges every batch of a
+/// `data_type` column for its shared buffers in full: the same predicate as
+/// its `sorted_copy_keeps_buffers`, since a sorted copy of such a column
+/// keeps them.
+fn sort_keeps_buffers(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8View
+        | DataType::BinaryView
+        | DataType::Dictionary(..)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_) => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => sort_keeps_buffers(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| sort_keeps_buffers(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| sort_keeps_buffers(field.data_type())),
+        DataType::RunEndEncoded(_, values) => sort_keeps_buffers(values.data_type()),
+        _ => false,
     }
 }
 
@@ -178,6 +276,13 @@ impl ExecutionPlan for RightSizeBuildExec {
     fn name(&self) -> &'static str {
         "RightSizeBuildExec"
     }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
 
     fn properties(&self) -> &Arc<PlanProperties> {
         self.input.properties()
@@ -204,8 +309,17 @@ impl ExecutionPlan for RightSizeBuildExec {
         vec![true]
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> DfResult<Arc<Statistics>> {
-        self.input.partition_statistics(partition)
+    /// Passes its input's statistics through: the rows are the input's.
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DfResult<Arc<Statistics>> {
+        Ok(Arc::clone(&input_stats[0]))
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
@@ -357,7 +471,7 @@ fn copy_column(column: &ArrayRef) -> DfResult<ArrayRef> {
             let data = column.to_data();
             let mut copy =
                 MutableArrayData::with_capacities(vec![&data], false, flat_capacities(column));
-            copy.extend(0, 0, data.len());
+            copy.try_extend(0, 0, data.len())?;
             let copy = make_array(copy.freeze());
             match copy.data_type() {
                 DataType::Utf8View => Arc::new(copy.as_string_view().gc()),
@@ -441,10 +555,68 @@ mod tests {
         StructArray, UInt32Array,
         types::{Int8Type, Int32Type, Int64Type},
     };
-    use arrow_schema::{Field, Schema};
+    use arrow_schema::{Field, Fields, Schema, UnionFields, UnionMode};
     use datafusion::common::utils::memory::get_record_batch_memory_size;
 
     use super::*;
+
+    /// A sort is wrapped exactly when DataFusion's external sort charges a
+    /// column's shared buffers to every batch: a view, dictionary or list
+    /// view, at the top level or inside a list, map, struct, union or
+    /// run-end encoded column.
+    #[test]
+    fn a_sort_is_wrapped_for_the_types_it_charges_in_full() {
+        let item = |data_type: DataType| Arc::new(Field::new("item", data_type, true));
+        let fields = |data_type: DataType| Fields::from(vec![Field::new("f", data_type, true)]);
+        let map = |value: DataType| {
+            let entries = Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", value, true),
+            ]);
+            DataType::Map(
+                Arc::new(Field::new("entries", DataType::Struct(entries), false)),
+                false,
+            )
+        };
+        let union = |data_type: DataType| {
+            DataType::Union(
+                UnionFields::from_fields(vec![Field::new("u", data_type, true)]),
+                UnionMode::Dense,
+            )
+        };
+        let run_ends = |data_type: DataType| {
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", data_type, true)),
+            )
+        };
+        let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let cases = [
+            (DataType::Utf8View, true),
+            (DataType::BinaryView, true),
+            (dictionary.clone(), true),
+            (DataType::ListView(item(DataType::Int64)), true),
+            (DataType::LargeListView(item(DataType::Int64)), true),
+            (DataType::List(item(DataType::Utf8View)), true),
+            (DataType::LargeList(item(DataType::Utf8View)), true),
+            (DataType::FixedSizeList(item(DataType::BinaryView), 2), true),
+            (map(DataType::Utf8View), true),
+            (DataType::Struct(fields(DataType::Utf8View)), true),
+            (union(dictionary), true),
+            (run_ends(DataType::Utf8View), true),
+            (DataType::Utf8, false),
+            (DataType::LargeUtf8, false),
+            (DataType::Int64, false),
+            (DataType::List(item(DataType::Utf8)), false),
+            (map(DataType::Utf8), false),
+            (DataType::Struct(fields(DataType::Int64)), false),
+            (union(DataType::Binary), false),
+            (run_ends(DataType::Utf8), false),
+        ];
+        for (data_type, wrapped) in cases {
+            assert_eq!(sort_keeps_buffers(&data_type), wrapped, "{data_type}");
+        }
+    }
 
     /// Rows in the "aggregate result" the tests slice.
     const BIG_ROWS: usize = 1 << 16;

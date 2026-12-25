@@ -649,7 +649,7 @@ impl FieldWriters {
             .build()?;
         let file = SerializedFileWriter::new(io::sink(), Arc::new(root), Arc::clone(&self.props))?;
         let arrow = Arc::new(Schema::new(vec![Arc::clone(&self.arrow[field])]));
-        Ok(ArrowRowGroupWriterFactory::new(&file, arrow).create_column_writers(row_group)?)
+        Ok(ArrowRowGroupWriterFactory::try_new(&file, arrow)?.create_column_writers(row_group)?)
     }
 
     /// `columns`, the values of field `field` in order, written by fresh
@@ -2837,12 +2837,13 @@ mod tests {
             .with_page_index_policy(PageIndexPolicy::Required)
             .parse_and_finish(&Bytes::from(parts.bytes))
             .expect("metadata with page index");
-        let offsets = metadata.offset_index().expect("offset index");
+        let offsets = metadata.page_index().expect("offset index");
         let mut chunks = Vec::new();
-        for (group, columns) in metadata.row_groups().iter().zip(offsets) {
-            for column in columns {
-                let firsts: Vec<i64> = column
-                    .page_locations()
+        for (g, group) in metadata.row_groups().iter().enumerate() {
+            for c in 0..group.num_columns() {
+                let firsts: Vec<i64> = offsets
+                    .page_locations(g, c)
+                    .expect("offset index")
                     .iter()
                     .map(|page| page.first_row_index)
                     .chain([group.num_rows()])

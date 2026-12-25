@@ -108,7 +108,7 @@ use crate::{
     storage::{StorageProvider, io_counters},
     superfile::{
         SuperfileReader,
-        error::ReadError,
+        error::{ReadError, VectorError},
         fts::reader::{BoolMode, QueryDict},
         id_space::{Admitted, row_bitmap},
         vector::{
@@ -1529,7 +1529,7 @@ fn resolve_ivf_router(
 ///
 /// This must be the SAME quantity the fanout was calibrated against, i.e.
 /// `router.live_nodes`, not the nominal `n_cent` sum. The router's node walk
-/// ([`VectorReader::global_fine_cluster_vectors`]) skips cells with no indexed
+/// ([`CentroidSection::fine_cluster_vectors`]) skips cells with no indexed
 /// docs (`n_docs == 0 || n_cent == 0`), so a cell that summarizes to a nominal
 /// `n_cent` while holding no live rows contributes zero router nodes. Summing
 /// the nominal `n_cent` over those empty cells inflates the denominator and
@@ -1666,18 +1666,16 @@ fn gfc_prepare_for_metric(metric: Metric, v: &mut [f32]) {
 }
 
 /// Walk the resident centroid section, pulling each superfile's fp32 fine
-/// centroids (unit-normalized) in the deterministic `readers × flat` order the
+/// centroids (unit-normalized) in the deterministic `superfiles × flat` order the
 /// router's graph nodes follow. Returns `(vecs, node_map)` where `vecs[i]` is
 /// the fp32 centroid for graph node `i` and `node_map[i] = (superfile index,
 /// flat cluster id)`. Both the in-memory build and the persisted-section load
 /// share this walk, so their node order is identical by construction (the
-/// invariant the persisted section relies on). `readers[si]` corresponds to
-/// `superfiles[si]`; centroids are pulled via `global_fine_cluster_vectors` so
-/// the flat ids match the scan path exactly.
+/// invariant the persisted section relies on). The section lists each
+/// superfile's cells as the file does, so the flat ids match the scan path and
+/// no superfile is opened.
 fn centroid_router_walk(
     superfiles: &[Arc<SuperfileEntry>],
-    readers: &[Arc<SuperfileReader>],
-    column: &str,
     column_id: FieldId,
     section: &crate::supertable::slow_vector_state::CentroidSection,
     metric: Metric,
@@ -1685,19 +1683,14 @@ fn centroid_router_walk(
 ) -> Result<(Vec<Vec<f32>>, Vec<(usize, u32)>), QueryError> {
     let mut vecs: Vec<Vec<f32>> = Vec::new();
     let mut node_map: Vec<(usize, u32)> = Vec::new();
-    for (si, reader) in readers.iter().enumerate() {
-        let Some(vr) = reader.vec() else { continue };
-        // Checked access: a concurrent optimize can shift the reader/superfile
-        // set while the router builds; skip a missing entry rather than panic.
-        let Some(sf) = superfiles.get(si) else {
-            continue;
-        };
+    for (si, sf) in superfiles.iter().enumerate() {
         let sfid = sf.superfile_id;
         // Exclude this superfile's split-superseded cells, matching the scan
         // path — their fine centroids are dead and must not seed graph nodes.
         let cell_superseded = superseded.and_then(|m| m.get(&sfid));
-        for (flat, mut vec) in
-            vr.global_fine_cluster_vectors(column, column_id, section, sfid, cell_superseded)?
+        for (flat, mut vec) in section
+            .fine_cluster_vectors(sfid, column_id, cell_superseded)
+            .map_err(|error| VectorError::Read(ReadError::Io(error)))?
         {
             gfc_prepare_for_metric(metric, &mut vec);
             vecs.push(vec);
@@ -1719,7 +1712,6 @@ fn centroid_router_walk(
 /// [`SupertableReader::build_global_fine_assign_router`].
 fn build_centroid_router(
     superfiles: &[Arc<SuperfileEntry>],
-    readers: &[Arc<SuperfileReader>],
     column: &str,
     column_id: FieldId,
     section: &crate::supertable::slow_vector_state::CentroidSection,
@@ -1728,9 +1720,8 @@ fn build_centroid_router(
     serial: bool,
     superseded: Option<&BTreeMap<Uuid, BTreeSet<u32>>>,
 ) -> Result<CentroidRouterGraph, QueryError> {
-    let (vecs, walk_map) = centroid_router_walk(
-        superfiles, readers, column, column_id, section, metric, superseded,
-    )?;
+    let (vecs, walk_map) =
+        centroid_router_walk(superfiles, column_id, section, metric, superseded)?;
     // Key each node by (superfile id, flat cluster) so the previous build of
     // this table's graph can be updated rather than rebuilt.
     let mut keyed: Vec<(FineNodeKey, usize)> = walk_map
@@ -1831,8 +1822,6 @@ fn encode_centroid_router_section(
 fn decode_centroid_router_section(
     bytes: &[u8],
     superfiles: &[Arc<SuperfileEntry>],
-    readers: &[Arc<SuperfileReader>],
-    column: &str,
     column_id: FieldId,
     section: &crate::supertable::slow_vector_state::CentroidSection,
     dim: usize,
@@ -1871,8 +1860,6 @@ fn decode_centroid_router_section(
         Arc::new(graph),
         &nodes,
         superfiles,
-        readers,
-        column,
         column_id,
         section,
         dim,
@@ -1902,8 +1889,6 @@ fn assemble_centroid_router(
     graph: Arc<Hnsw>,
     nodes: &[Option<(Uuid, u32)>],
     superfiles: &[Arc<SuperfileEntry>],
-    readers: &[Arc<SuperfileReader>],
-    column: &str,
     column_id: FieldId,
     section: &crate::supertable::slow_vector_state::CentroidSection,
     dim: usize,
@@ -1935,18 +1920,10 @@ fn assemble_centroid_router(
     // No superseded filter here: only the stored nodes are looked up, and the
     // settle composed those with superseded cells already excluded.
     let mut cluster_vecs: HashMap<(Uuid, u32), Vec<f32>> = HashMap::new();
-    for (reader, sf) in readers.iter().zip(superfiles) {
-        let Some(vr) = reader.vec() else { continue };
-        let sfid = sf.superfile_id;
-        if !to_read.contains(&sfid) {
-            continue;
-        }
+    for &sfid in &to_read {
         // A failed read only rejects the stored router: the caller rebuilds it
         // through `centroid_router_walk`, which fails on that read instead.
-        for (flat, mut vec) in vr
-            .global_fine_cluster_vectors(column, column_id, section, sfid, None)
-            .ok()?
-        {
+        for (flat, mut vec) in section.fine_cluster_vectors(sfid, column_id, None).ok()? {
             gfc_prepare_for_metric(metric, &mut vec);
             cluster_vecs.insert((sfid, flat), vec);
         }
@@ -1992,8 +1969,6 @@ async fn centroid_router_from_stored(
     bytes: &[u8],
     storage: &dyn StorageProvider,
     superfiles: &[Arc<SuperfileEntry>],
-    readers: &[Arc<SuperfileReader>],
-    column: &str,
     column_id: FieldId,
     section: &crate::supertable::slow_vector_state::CentroidSection,
     dim: usize,
@@ -2001,9 +1976,7 @@ async fn centroid_router_from_stored(
     previous: Option<&CentroidRouterGraph>,
 ) -> Option<CentroidRouterGraph> {
     let Some(head) = GraphHead::from_bytes(bytes) else {
-        return decode_centroid_router_section(
-            bytes, superfiles, readers, column, column_id, section, dim, metric,
-        );
+        return decode_centroid_router_section(bytes, superfiles, column_id, section, dim, metric);
     };
     if head.role != GraphRole::Router || head.column != column_id || head.dim as usize != dim {
         return None;
@@ -2015,8 +1988,6 @@ async fn centroid_router_from_stored(
         Arc::clone(&loaded.graph.graph),
         &nodes,
         superfiles,
-        readers,
-        column,
         column_id,
         section,
         dim,
@@ -2045,15 +2016,7 @@ pub(crate) async fn publish_centroid_router_section(
     if entries.is_empty() {
         return None;
     }
-    let options = &manifest.options;
     let metric = column_metric(&manifest.vector_configs(), column)?;
-    let readers = match open_readers_from_options(options, entries).await {
-        Ok(readers) => readers,
-        Err(error) => {
-            tracing::warn!(%error, "centroid-router publish: reader open failed");
-            return None;
-        }
-    };
     // Built once and persisted; every later load decodes the SAME topology, so
     // the parallel build's non-determinism does not reach placement (which loads
     // these fixed bytes). Parallel keeps the one-time publish cheap.
@@ -2061,7 +2024,6 @@ pub(crate) async fn publish_centroid_router_section(
     let superfile_ids = || entries.iter().map(|entry| &entry.superfile_id);
     let router = match build_centroid_router(
         entries,
-        &readers,
         column,
         column_id,
         section,
@@ -2242,27 +2204,19 @@ pub(crate) fn build_router_fanout_selection(
     )
 }
 
-/// Open a [`SuperfileReader`] per entry through a table's store + caches,
-/// index-aligned to `entries`. Shared by the reader-side and settle-side
-/// centroid-router build paths.
-async fn open_readers_from_options(
+/// Open one entry's [`SuperfileReader`] through a table's store + caches.
+async fn open_reader_from_options(
     options: &SupertableOptions,
-    entries: &[Arc<SuperfileEntry>],
-) -> Result<Vec<Arc<SuperfileReader>>, QueryError> {
-    let mut readers = Vec::with_capacity(entries.len());
-    for entry in entries.iter() {
-        readers.push(
-            dispatch::open_reader(
-                &options.store,
-                options.disk_cache.as_ref(),
-                options.storage.as_ref(),
-                entry,
-                ReadIntent::Stream,
-            )
-            .await?,
-        );
-    }
-    Ok(readers)
+    entry: &SuperfileEntry,
+) -> Result<Arc<SuperfileReader>, QueryError> {
+    dispatch::open_reader(
+        &options.store,
+        options.disk_cache.as_ref(),
+        options.storage.as_ref(),
+        entry,
+        ReadIntent::Stream,
+    )
+    .await
 }
 
 /// Widen a grid cell cutoff so the probed cells' indexed row counts cover at
@@ -5318,10 +5272,6 @@ impl SupertableReader {
         // Phase 1: build the global candidate pool. Scores are comparable
         // across cells/superfiles (one metric + one query), so a single
         // top-`fc` cut over the pool is a valid global selection.
-        // Open every eligible superfile reader (phase 2 needs them regardless
-        // of how the top-`fanout` clusters are selected).
-        let readers = self.open_superfile_readers(superfiles).await?;
-
         // Cluster selection: the centroid-router HNSW walks a graph over the
         // resident fp32 fine centroids to pick the top-`fanout` clusters; phase
         // 2 then reads only those clusters. The graph is cached stamped with
@@ -5341,7 +5291,6 @@ impl SupertableReader {
                     query.len(),
                     metric,
                     superfiles,
-                    &readers,
                     section.as_ref(),
                     // Query-side selection: the parallel build is fine (the
                     // router only ranks clusters, never places rows).
@@ -5362,29 +5311,9 @@ impl SupertableReader {
             }
             .max(fc);
             let hits = router.graph.search(&router.scorer, &q, fc, ef);
-            // A selected fine cluster whose owning cell has been SUPERSEDED by an
-            // in-place split points at dead on-disk blocks the whole-cell scan
-            // paths filter out (see `postings_by_cell_from_summaries`); the graph
-            // walk has no such filter, so apply it here — otherwise the scan
-            // fetches and scores a superseded parent's clusters. The split's
-            // successor cells (live) are selected on their own nodes.
-            let empty_superseded = BTreeMap::new();
-            let superseded = manifest.get_superseded_cells().unwrap_or(&empty_superseded);
             let mut m: HashMap<usize, Vec<u32>> = HashMap::new();
             for (node, _) in hits {
                 if let Some(&(si, flat)) = router.node_map.get(node as usize) {
-                    let dead = readers
-                        .get(si)
-                        .and_then(|r| r.vec())
-                        .and_then(|vr| vr.global_cell_of_flat(flat))
-                        .is_some_and(|cell| {
-                            superseded
-                                .get(&superfiles[si].superfile_id)
-                                .is_some_and(|s| s.contains(&cell))
-                        });
-                    if dead {
-                        continue;
-                    }
                     m.entry(si).or_default().push(flat);
                 }
             }
@@ -5411,6 +5340,7 @@ impl SupertableReader {
         // (the same cap every other fan-out here uses). `coalesce` expands each
         // touched cell's selection to its [min..max] contiguous span.
         let coalesce = config::global().vector.global_fine_coalesce;
+        let superseded = manifest.get_superseded_cells();
         let scan_width = manifest.options.reader_pool.current_num_threads().max(1);
         // Share the connection memory budget and reader pool across the
         // concurrent scans, matching the stamped fan-out: cold fetches then
@@ -5423,18 +5353,35 @@ impl SupertableReader {
         // borrows) rather than a lifetime-generic `.map()` closure, then run
         // them concurrently bounded to the pool width.
         let mut scan_futs = Vec::new();
-        for (si, flats) in by_sf {
-            let Some(vr) = readers[si].as_ref().vec() else {
-                continue;
-            };
-            let Some(file_column) = readers[si].as_ref().vector_label(column_field_id, column)
-            else {
-                continue;
-            };
-            let file_column = file_column.to_owned();
+        for (si, mut flats) in by_sf {
+            let entry = &superfiles[si];
+            let options = &manifest.options;
+            let superseded = superseded.and_then(|cells| cells.get(&entry.superfile_id));
             let pool = Arc::clone(&scan_pool);
             let budget = Arc::clone(&scan_budget);
             scan_futs.push(async move {
+                // Only the superfiles holding a selected cluster are opened.
+                let reader = open_reader_from_options(options, entry).await?;
+                let Some(vr) = reader.vec() else {
+                    return Ok(None);
+                };
+                let Some(file_column) = reader.vector_label(column_field_id, column) else {
+                    return Ok(None);
+                };
+                // A selected fine cluster whose owning cell has been SUPERSEDED by
+                // an in-place split points at dead on-disk blocks the whole-cell
+                // scan paths filter out (see `postings_by_cell_from_summaries`);
+                // the graph walk has no such filter, so apply it here. The split's
+                // successor cells (live) are selected on their own nodes.
+                if let Some(superseded) = superseded {
+                    flats.retain(|&flat| {
+                        vr.global_cell_of_flat(flat)
+                            .is_none_or(|cell| !superseded.contains(&cell))
+                    });
+                    if flats.is_empty() {
+                        return Ok(None);
+                    }
+                }
                 // Coalesce widens each cell's selected clusters to their
                 // contiguous `[min..max]` id span so the gap clusters between
                 // them ride one larger read. That span is an I/O plan only:
@@ -5447,7 +5394,7 @@ impl SupertableReader {
                 };
                 let scan = vr
                     .search_clusters_scan_async(
-                        &file_column,
+                        file_column,
                         query,
                         k,
                         &fetch,
@@ -5461,19 +5408,20 @@ impl SupertableReader {
                         Some(budget),
                     )
                     .await?;
-                Ok::<_, QueryError>((si, scan))
+                Ok::<_, QueryError>(Some((si, Arc::clone(&reader), scan)))
             });
         }
-        let scans: Vec<(usize, ScanOutcome)> = stream::iter(scan_futs)
-            .buffer_unordered(scan_width)
-            .try_collect()
-            .await?;
+        let scans: Vec<Option<(usize, Arc<SuperfileReader>, ScanOutcome)>> =
+            stream::iter(scan_futs)
+                .buffer_unordered(scan_width)
+                .try_collect()
+                .await?;
         // Tag + stable-id attach + pool the survivors (cheap, post-I/O).
         let mut per_superfile: Vec<Vec<SuperfileHit>> = Vec::new();
         let mut pooled: Vec<(usize, ScanCandidate)> = Vec::new();
-        for (si, scan) in scans {
+        let mut readers: HashMap<usize, Arc<SuperfileReader>> = HashMap::new();
+        for (si, reader, scan) in scans.into_iter().flatten() {
             let entry = &superfiles[si];
-            let reader = readers[si].as_ref();
             // The scan wave above already ran; fold each superfile's work
             // in here, on the calling thread, now that the concurrent block
             // has been collected. Note this whole path sits behind
@@ -5483,13 +5431,14 @@ impl SupertableReader {
             // Cold cells rerank in-scan; take their exact hits directly.
             if !scan.hits.is_empty() {
                 let mut tagged = dispatch::tag_hits(entry, scan.hits);
-                dispatch::attach_stable_ids(reader, entry, &mut tagged, false, &self.op_stats)
+                dispatch::attach_stable_ids(&reader, entry, &mut tagged, false, &self.op_stats)
                     .await?;
                 per_superfile.push(tagged);
             }
             for c in scan.candidates {
                 pooled.push((si, c));
             }
+            readers.insert(si, reader);
         }
         // Phase C: single global exact rerank of the pooled warm survivors —
         // one cross-cell shortlist cut, reranked where the winners live.
@@ -5532,7 +5481,7 @@ impl SupertableReader {
             }
             for (si, selected) in by_seg {
                 let entry = &superfiles[si];
-                let reader = readers[si].as_ref();
+                let reader = readers[&si].as_ref();
                 let file_column = reader.vector_column(column_field_id, column)?;
                 let (hits, rerank_ns) = reader
                     .vector_rerank_selected(
@@ -5556,17 +5505,6 @@ impl SupertableReader {
         Ok(top_k_ascending(per_superfile, k))
     }
 
-    /// Open a [`SuperfileReader`] for each entry, index-aligned to `entries`
-    /// (`readers[i]` reads `entries[i]`), through this table's store and
-    /// caches. Shared by the centroid-router build sites so their reader-open
-    /// stays identical.
-    async fn open_superfile_readers(
-        &self,
-        entries: &[Arc<SuperfileEntry>],
-    ) -> Result<Vec<Arc<SuperfileReader>>, QueryError> {
-        open_readers_from_options(&self.manifest().options, entries).await
-    }
-
     /// Load — or single-flight build — the centroid-router graph for
     /// `(generation, column)`. The one place that resolves the router: both the
     /// lazy query path ([`Self::global_fine_fanout`]) and the eager warm
@@ -5578,7 +5516,6 @@ impl SupertableReader {
     /// centroid-graph section — the path every node and a restarted process
     /// share, no build; (2) failing that (older tables, router-off-at-drain, or
     /// a decode/drift rejection), builds in memory as the legacy fallback.
-    /// `readers[i]` must read `superfiles[i]`.
     async fn resident_centroid_router(
         &self,
         column: &str,
@@ -5586,7 +5523,6 @@ impl SupertableReader {
         dim: usize,
         metric: Metric,
         superfiles: &[Arc<SuperfileEntry>],
-        readers: &[Arc<SuperfileReader>],
         section: &CentroidSection,
         serial_build: bool,
     ) -> Result<Arc<StampedCentroidRouter>, QueryError> {
@@ -5607,7 +5543,7 @@ impl SupertableReader {
             return Ok(entry);
         }
         let graph = match self
-            .load_persisted_centroid_router(column, dim, metric, superfiles, readers, section)
+            .load_persisted_centroid_router(column, dim, metric, superfiles, section)
             .await
         {
             Some(graph) => graph,
@@ -5617,7 +5553,6 @@ impl SupertableReader {
                 })?;
                 build_centroid_router(
                     superfiles,
-                    readers,
                     column,
                     column_id,
                     section,
@@ -5652,7 +5587,6 @@ impl SupertableReader {
         dim: usize,
         metric: Metric,
         superfiles: &[Arc<SuperfileEntry>],
-        readers: &[Arc<SuperfileReader>],
         section: &CentroidSection,
     ) -> Option<CentroidRouterGraph> {
         let manifest = self.manifest();
@@ -5669,8 +5603,6 @@ impl SupertableReader {
             bytes.as_ref(),
             storage.as_ref(),
             superfiles,
-            readers,
-            column,
             manifest.field_id(column)?,
             section,
             dim,
@@ -5718,14 +5650,12 @@ impl SupertableReader {
         if entries.is_empty() {
             return Ok(());
         }
-        let readers = self.open_superfile_readers(&entries).await?;
         self.resident_centroid_router(
             column,
             generation,
             dim,
             metric,
             &entries,
-            &readers,
             section.as_ref(),
             // Eager serving-side warm: parallel build (selection only).
             false,
@@ -9436,9 +9366,9 @@ mod tests {
         id_values_from_batch, indexed_rows_outside, is_hidden_vector_manifest,
         law_floor_serve_selection, law_read_rows, lookup_user_placements_by_id,
         lookup_user_placements_in, matching_cell_clusters, matching_rows_by_cell, next_check_want,
-        postings_by_cell_from_summaries, read_ids_for_locals, rerank_mult_from_law,
-        score_fine_candidates, select_global_shortlist, spread_row_hits, take_rows_byte_source,
-        union_cell_selection, wave_read_rows,
+        open_reader_from_options, postings_by_cell_from_summaries, read_ids_for_locals,
+        rerank_mult_from_law, score_fine_candidates, select_global_shortlist, spread_row_hits,
+        take_rows_byte_source, union_cell_selection, wave_read_rows,
     };
     use crate::{
         BoolMode, InfinoError,
@@ -12643,7 +12573,6 @@ mod tests {
                 .get_all_superfiles_loaded()
                 .await
                 .expect("entries");
-            let readers = hr.open_superfile_readers(&entries).await.expect("readers");
 
             let route = |router: &CentroidRouterGraph, q: &[f32]| -> Vec<(usize, u32)> {
                 let fanout = 3usize;
@@ -12665,7 +12594,6 @@ mod tests {
                 let emb = hr.manifest().field_id("emb").expect("emb id");
                 let built = build_centroid_router(
                     &entries,
-                    &readers,
                     "emb",
                     emb,
                     section.as_ref(),
@@ -12695,8 +12623,6 @@ mod tests {
                 let loaded = decode_centroid_router_section(
                     fetched.as_ref(),
                     &entries,
-                    &readers,
-                    "emb",
                     emb,
                     section.as_ref(),
                     dim,
@@ -12722,6 +12648,39 @@ mod tests {
         });
     }
 
+    /// The section numbers each superfile's fine clusters as the superfile
+    /// itself does, with the same centroids.
+    #[test]
+    fn section_cluster_ids_match_the_superfiles() {
+        let (_dir, st, _q, _k) = drained_three_direction_fixture();
+        block_on_mt(async {
+            let outer = st.reader().expect("reader");
+            let hidden = outer.vector_index_table().expect("hidden index").clone();
+            let hr = hidden.reader().expect("hidden reader");
+            let section = hr.centroid_section().await.expect("centroid section");
+            let manifest = hr.manifest();
+            let entries = manifest.get_all_superfiles_loaded().await.expect("entries");
+            let column_id = manifest.field_id("emb").expect("emb id");
+            let mut most_cells = 0;
+            for entry in entries.iter() {
+                let reader = open_reader_from_options(&manifest.options, entry)
+                    .await
+                    .expect("reader");
+                let vectors = reader.vec().expect("vector index");
+                most_cells = most_cells.max(vectors.packed_cell_ids().len());
+                assert_eq!(
+                    section
+                        .fine_cluster_vectors(entry.superfile_id, column_id, None)
+                        .expect("section read"),
+                    vectors
+                        .resident_fine_cluster_vectors("emb")
+                        .expect("resident centroids"),
+                );
+            }
+            assert!(most_cells > 1, "a superfile must hold several cells");
+        });
+    }
+
     /// A split supersedes the coarse parent cell but leaves its superfile in
     /// place until a later merge. The centroid-router graph is built over fine
     /// centroids, so it MUST exclude a superseded cell's fine centroids — the
@@ -12743,7 +12702,6 @@ mod tests {
             let section = hr.centroid_section().await.expect("centroid section");
             let manifest = hr.manifest();
             let entries = manifest.get_all_superfiles_loaded().await.expect("entries");
-            let readers = hr.open_superfile_readers(&entries).await.expect("readers");
             let column_id = manifest.field_id("emb").expect("emb id");
             let dim = FIXTURE_DIM;
 
@@ -12760,7 +12718,6 @@ mod tests {
             let node_count = |ss: Option<&BTreeMap<Uuid, BTreeSet<u32>>>| {
                 build_centroid_router(
                     &entries,
-                    &readers,
                     "emb",
                     column_id,
                     section.as_ref(),
@@ -12812,7 +12769,6 @@ mod tests {
     /// The centroids of one drain of the stored-graph test table.
     struct StoredGraphFixture {
         entries: Vec<Arc<SuperfileEntry>>,
-        readers: Vec<Arc<SuperfileReader>>,
         section: Arc<CentroidSection>,
         emb: FieldId,
         centroids: HashMap<FineNodeKey, Vec<f32>>,
@@ -12830,18 +12786,10 @@ mod tests {
                 .get_all_superfiles_loaded()
                 .await
                 .expect("entries");
-            let readers = hr.open_superfile_readers(&entries).await.expect("readers");
             let emb = hr.manifest().field_id("emb").expect("emb id");
-            let (vecs, walk) = centroid_router_walk(
-                &entries,
-                &readers,
-                "emb",
-                emb,
-                section.as_ref(),
-                Metric::Cosine,
-                None,
-            )
-            .expect("walk");
+            let (vecs, walk) =
+                centroid_router_walk(&entries, emb, section.as_ref(), Metric::Cosine, None)
+                    .expect("walk");
             let centroids = walk
                 .iter()
                 .zip(vecs)
@@ -12849,7 +12797,6 @@ mod tests {
                 .collect();
             Self {
                 entries,
-                readers,
                 section,
                 emb,
                 centroids,
@@ -12898,8 +12845,6 @@ mod tests {
                 bytes,
                 storage,
                 &self.entries,
-                &self.readers,
-                "emb",
                 self.emb,
                 self.section.as_ref(),
                 STORED_GRAPH_DIM,
@@ -12971,7 +12916,6 @@ mod tests {
             let built = |fixture: &StoredGraphFixture| {
                 let router = build_centroid_router(
                     &fixture.entries,
-                    &fixture.readers,
                     "emb",
                     fixture.emb,
                     fixture.section.as_ref(),
@@ -13128,7 +13072,6 @@ mod tests {
             // The old single-section form.
             let built = build_centroid_router(
                 &second.entries,
-                &second.readers,
                 "emb",
                 second.emb,
                 second.section.as_ref(),
@@ -13179,12 +13122,10 @@ mod tests {
                 .get_all_superfiles_loaded()
                 .await
                 .expect("entries");
-            let readers = hr.open_superfile_readers(&entries).await.expect("readers");
 
             let emb = hr.manifest().field_id("emb").expect("emb id");
             let built = build_centroid_router(
                 &entries,
-                &readers,
                 "emb",
                 emb,
                 section.as_ref(),
@@ -13196,17 +13137,13 @@ mod tests {
             .expect("build_centroid_router");
             let bytes = encode_centroid_router_section(&built, &entries, dim);
 
-            // Decode against the REVERSED superfile + reader arrays (lockstep),
+            // Decode against the REVERSED superfile array,
             // simulating a query path that enumerates superfiles differently.
             let mut entries_rev = entries.clone();
             entries_rev.reverse();
-            let mut readers_rev = readers.clone();
-            readers_rev.reverse();
             let loaded = decode_centroid_router_section(
                 &bytes,
                 &entries_rev,
-                &readers_rev,
-                "emb",
                 emb,
                 section.as_ref(),
                 dim,
@@ -13280,7 +13217,6 @@ mod tests {
                 .get_all_superfiles_loaded()
                 .await
                 .expect("entries");
-            let readers = hr.open_superfile_readers(&entries).await.expect("readers");
 
             // Router off at drain (default), so no section was stamped.
             assert!(
@@ -13295,7 +13231,6 @@ mod tests {
                     dim,
                     Metric::Cosine,
                     &entries,
-                    &readers,
                     section.as_ref()
                 )
                 .await
@@ -13311,7 +13246,6 @@ mod tests {
                     dim,
                     Metric::Cosine,
                     &entries,
-                    &readers,
                     section.as_ref(),
                     false,
                 )
@@ -13322,6 +13256,83 @@ mod tests {
                 !entry.graph.node_map.is_empty(),
                 "the in-memory fallback must build a non-empty router"
             );
+        });
+    }
+
+    /// A query opens only the superfiles that hold a selected fine cluster,
+    /// whether it loads the router or finds it cached.
+    #[test]
+    fn global_fine_fanout_opens_only_selected_superfiles() {
+        const DIM: usize = 16;
+        const DRAINS: u64 = 4;
+        const ROWS_PER_DRAIN: usize = 32;
+        const K: usize = 2;
+        const ONE_CLUSTER: usize = 1;
+        let schema = schema_with_vector(DIM);
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        let st = Supertable::create(options_one_superfile_per_commit(DIM).with_storage(storage))
+            .expect("create");
+        for drain in 0..DRAINS {
+            let mut w = st.writer().expect("writer");
+            w.append(&build_vector_batch(
+                drain * ROWS_PER_DRAIN as u64,
+                ROWS_PER_DRAIN,
+                DIM,
+                schema.clone(),
+            ))
+            .expect("append");
+            w.commit().expect("commit");
+            st.drain_vectors_to_cells_sync().expect("drain");
+        }
+
+        block_on_mt(async {
+            let outer = st.reader().expect("reader");
+            let hidden = outer.vector_index_table().expect("hidden index").clone();
+            let hr = hidden.reader().expect("hidden reader");
+            let entries = hr
+                .manifest()
+                .get_all_superfiles_loaded()
+                .await
+                .expect("entries");
+            assert!(entries.len() > 1, "each drain writes its own superfile");
+            let mut query = vec![0.0f32; DIM];
+            query[0] = 1.0;
+            let options = VectorSearchOptions::default();
+            let search = || {
+                hr.global_fine_fanout(
+                    &entries,
+                    "emb",
+                    Metric::Cosine,
+                    &query,
+                    K,
+                    &options,
+                    ONE_CLUSTER,
+                )
+            };
+            // The table's store keeps every reader a query opens.
+            let store = &hr.manifest().options.store;
+            for entry in entries.iter() {
+                store.remove(&entry.uri);
+            }
+            hr.manifest().options.centroid_router_cache.store(None);
+            let opened = || -> Vec<SuperfileUri> {
+                entries
+                    .iter()
+                    .map(|entry| entry.uri)
+                    .filter(|uri| store.lazy(uri).is_some() || store.reader(uri).is_ok())
+                    .collect()
+            };
+            assert!(opened().is_empty(), "no reader is open before the query");
+
+            let loading = search().await.expect("search that loads the router");
+            assert!(!loading.is_empty(), "the selected cluster holds rows");
+            assert_eq!(opened(), vec![loading[0].superfile]);
+
+            let cached = search().await.expect("search with the router cached");
+            assert_eq!(cached[0].superfile, loading[0].superfile);
+            assert_eq!(opened(), vec![loading[0].superfile]);
         });
     }
 

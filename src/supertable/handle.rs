@@ -106,6 +106,15 @@ use crate::{
     },
 };
 
+/// What a table's superfiles hold, deleted rows included: the most a
+/// statement reads from it.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct TableSize {
+    pub(crate) rows: u64,
+    /// Bytes on storage, without the full-text and vector indexes a scan skips.
+    pub(crate) scan_bytes: u64,
+}
+
 /// Top-level handle. Cheap to clone (one `Arc::clone`); all clones
 /// share the same `SupertableInner`. Hand a clone to each thread
 /// that wants to read or to acquire the writer.
@@ -1276,6 +1285,25 @@ impl Supertable {
         self.inner.refresh().await
     }
 
+    /// What the current manifest's superfiles hold. `None` when it is not
+    /// known from memory: a lazily loaded manifest lists only some of them,
+    /// and an older entry does not record its size.
+    pub(crate) fn committed_size(&self) -> Option<TableSize> {
+        let manifest = self.inner.manifest.load();
+        let mut size = TableSize::default();
+        for superfile in manifest.complete_flat_superfiles()? {
+            let offsets = superfile.subsection_offsets.as_ref()?;
+            let indexes = [offsets.vec, offsets.fts]
+                .into_iter()
+                .flatten()
+                .map(|(_, len)| len)
+                .sum::<u64>();
+            size.rows += superfile.n_docs;
+            size.scan_bytes += offsets.total_size.saturating_sub(indexes);
+        }
+        Some(size)
+    }
+
     /// Current manifest's id, without pinning a reader. Useful for
     /// observability + tests that want to assert "a commit
     /// happened" without holding a snapshot.
@@ -1651,6 +1679,20 @@ impl Supertable {
     /// per call.
     pub(crate) fn block_on_query<F: Future>(&self, fut: F) -> F::Output {
         bridge_on_runtime(fut, &self.query_runtime())
+    }
+
+    /// Drive `fut`, built from this table's async reads (a superfile reader,
+    /// its path summaries, its index readers), to its end from synchronous
+    /// code, on the runtime those reads are bound to: the one whose disk cache
+    /// and object-store reads wake them. Driven on any other runtime, the
+    /// caller's own included, the future awaits them across runtimes, which
+    /// can lose a wakeup and leave the caller waiting for good.
+    ///
+    /// On a thread of a multi-thread runtime it runs within
+    /// `block_in_place`, so that runtime's other tasks move to its other
+    /// workers; it panics on a current-thread runtime.
+    pub fn block_on<F: Future>(&self, fut: F) -> F::Output {
+        self.block_on_query(fut)
     }
 
     /// Whether this handle's current manifest carries the per-column statistics.
@@ -3997,6 +4039,48 @@ mod tests {
         // calls and independent handles never build extra tokio workers.
         assert!(Arc::ptr_eq(&st1.query_runtime(), &st1.query_runtime()));
         assert!(Arc::ptr_eq(&st1.query_runtime(), &st2.query_runtime()));
+    }
+
+    /// A caller on a runtime of its own still has its future driven on the
+    /// table's: that runtime is the one the table's reads wake.
+    #[test]
+    fn block_on_drives_on_the_table_runtime_whatever_the_caller_runs_on() {
+        let st = Supertable::create(opts()).expect("create");
+        let table_runtime = format!("{:?}", st.query_runtime().handle().id());
+        let seen = st.block_on(async { format!("{:?}", tokio::runtime::Handle::current().id()) });
+        assert_eq!(seen, table_runtime, "no runtime of the caller's");
+
+        let caller = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .expect("caller runtime");
+        let caller_runtime = format!("{:?}", caller.handle().id());
+        let on_worker = caller.block_on({
+            let st = st.clone();
+            async move {
+                tokio::spawn(async move {
+                    st.block_on(async { format!("{:?}", tokio::runtime::Handle::current().id()) })
+                })
+                .await
+                .expect("task")
+            }
+        });
+        assert_eq!(on_worker, table_runtime, "a worker of the caller's runtime");
+        let on_blocking = caller.block_on({
+            let st = st.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    st.block_on(async { format!("{:?}", tokio::runtime::Handle::current().id()) })
+                })
+                .await
+                .expect("blocking task")
+            }
+        });
+        assert_eq!(
+            on_blocking, table_runtime,
+            "a blocking thread of the caller's runtime"
+        );
+        assert_ne!(table_runtime, caller_runtime);
     }
 
     #[test]

@@ -54,4 +54,5 @@ pub mod supertable_update;
 pub mod tombstone_overhead;
 pub mod unified_object_store;
 pub mod wide_sparse;
+pub mod wide_statements;
 pub mod write_diag;

@@ -59,11 +59,11 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider},
-    common::Statistics,
+    common::{Statistics, tree_node::TreeNodeRecursion},
     error::{DataFusionError, Result as DfResult},
     execution::{TaskContext, context::SessionContext},
     logical_expr::{Expr, TableProviderFilterPushDown, TableType},
-    physical_expr::EquivalenceProperties,
+    physical_expr::{EquivalenceProperties, PhysicalExpr},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         SendableRecordBatchStream,
@@ -265,7 +265,7 @@ impl TableProvider for Bm25Table {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         _limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -276,7 +276,7 @@ impl TableProvider for Bm25Table {
             self.k,
             Arc::clone(&self.scalar_schema),
             Arc::clone(&self.output_schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
             filters.to_vec(),
         )?;
         Ok(Arc::new(exec))
@@ -390,6 +390,13 @@ impl DisplayAs for Bm25Exec {
 impl ExecutionPlan for Bm25Exec {
     fn name(&self) -> &'static str {
         "Bm25Exec"
+    }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {

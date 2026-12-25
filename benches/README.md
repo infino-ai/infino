@@ -33,6 +33,7 @@ INFINO_BENCH_SUPERFILE_DOCS=100000 \
 cargo bench -- diagnostic                # optional diagnostics
 cargo bench -- tombstone
 cargo bench -- wide-sparse               # compaction of a wide, sparse table (by name only)
+cargo bench -- wide-statements           # small statements by table width (by name only)
 cargo bench -- hybrid-optimize           # optimize after a small hybrid build (by name only)
 cargo bench -- commit-contention         # commit time, one writer vs several on one table (by name only)
 cargo bench -- commit-latency            # commit time on a wide table, with and without a metadata cache (by name only)
@@ -870,6 +871,18 @@ The splits below a block took 2–4% of the compaction's time and left the index
 | count_star | 961.16 ms | 122.19 ms |
 | group_by_category | 1.04 s | 876.90 ms |
 <!-- END: bench/sql/supertable/cold -->
+
+### SQL partition sizing
+
+`ROWS_PER_PARTITION` in `src/catalog/mod.rs` comes from aggregate queries over tables of five columns, measured on a 16-core host with aggregates over all rows and over a time range:
+
+| Rows | Fastest partitions |
+| ---: | ---: |
+| 100,000 | 1 |
+| 1,000,000 | 8 |
+| 4,000,000 | 16 |
+
+On the 100,000-row table, sixteen partitions took 2.0–3.1 ms and one took 1.6–2.2 ms. Joins and scans of 10 MiB or more were not measured and keep the session's partitions.
 
 <!-- BEGIN: bench/fts/superfile/quality-coverage -->
 ### Superfile FTS — posting form of every quality-battery term (1M docs, realistic corpus)

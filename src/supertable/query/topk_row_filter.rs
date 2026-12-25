@@ -91,6 +91,7 @@ use datafusion::{
         filter::FilterExec,
         limit::{GlobalLimitExec, LocalLimitExec},
         projection::ProjectionExec,
+        replace_children_if_necessary,
         sorts::sort::SortExec,
     },
 };
@@ -138,9 +139,10 @@ impl PhysicalOptimizerRule for RowFilterUnderTopK {
             let Some(input) = row_filtered(input, bound, Vec::new())? else {
                 return Ok(Transformed::no(node));
             };
-            Ok(Transformed::yes(
-                Arc::clone(&node).with_new_children(vec![input])?,
-            ))
+            Ok(Transformed::yes(replace_children_if_necessary(
+                Arc::clone(&node),
+                vec![input],
+            )?))
         })
         .map(|t| t.data)
     }
@@ -197,7 +199,7 @@ fn row_filtered(
             return Ok(None);
         };
         return Ok(Some(match bound {
-            Bound::TopK(_) => Arc::clone(plan).with_new_children(vec![scan])?,
+            Bound::TopK(_) => replace_children_if_necessary(Arc::clone(plan), vec![scan])?,
             // The scan now runs the whole `WHERE` before it counts rows, so
             // the `LIMIT` may reach it.
             Bound::Limit => meter.passing_limits(scan),
@@ -235,7 +237,7 @@ fn row_filtered(
     };
     // Rebuild this node over the marked scan below it.
     row_filtered(child, bound, filters)?
-        .map(|child| Arc::clone(plan).with_new_children(vec![child]))
+        .map(|child| replace_children_if_necessary(Arc::clone(plan), vec![child]))
         .transpose()
 }
 

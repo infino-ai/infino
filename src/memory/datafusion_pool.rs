@@ -33,7 +33,8 @@
 //!
 
 use std::{
-    fmt,
+    error::Error,
+    fmt, io,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -53,16 +54,17 @@ use tracing::warn;
 
 use crate::{
     memory::ConnectionMemoryBudget,
+    storage::error_chain,
     supertable::{
         query::{
             filter_in_scan::FilterIntoCachedScan,
             id_order::IdOrderUnderTopK,
-            join_build_size::RightSizeJoinBuild,
+            join_build_size::{RightSizeJoinBuild, RightSizeSortInput},
             json_paths_scan::JsonPathsIntoScan,
             limit_stage::StageLimitGathers,
             read_ahead_rule::ReadAheadUnderLimit,
             scan_order::ScanOrderUnderLimit,
-            sorted_root::{KeepSortedRoot, OrderUnderScalarSubquery},
+            sorted_root::KeepSortedRoot,
             topk_row_filter::RowFilterUnderTopK,
             values_subquery::ValuesSubqueryRewrite,
         },
@@ -91,6 +93,13 @@ const POOL_NAME: &str = "ConnectionBudgetPool";
 /// cardinality groupings, which still dedup below this fraction, keep it.
 const PARTIAL_AGG_SKIP_PROBE_RATIO: f64 = 0.5;
 
+/// The smallest file DataFusion splits across partitions by byte range:
+/// 10 MiB, DataFusion's default until its release 56 lowered it to 1 MiB. A
+/// split file is opened once per partition, so a scan of many small
+/// superfiles would open each several times; kept here until a benchmark
+/// shows the lower one pays.
+pub(crate) const REPARTITION_FILE_MIN_BYTES: usize = 10 * 1024 * 1024;
+
 /// Folder, under a connection's disk cache folder, that its SQL spills into.
 /// A table name cannot start with `_`, so it never names a table's cache.
 const SQL_SPILL_SUBDIR: &str = "_sql-spill";
@@ -99,6 +108,22 @@ const SQL_SPILL_SUBDIR: &str = "_sql-spill";
 /// spill to, in divisor form (`total / this`). The spill is never allowed
 /// more than DataFusion's own default.
 const SQL_SPILL_DISK_SHARE_DIVISOR: u64 = 10;
+
+/// How DataFusion's spill files begin the error they fail a write with once
+/// the spill folder's limit is reached. DataFusion raises it as an I/O error
+/// from inside the file's writer, with no variant of its own, so this is how
+/// a refusal is told apart from a write that failed.
+const SPILL_LIMIT_MESSAGE: &str =
+    "The used disk space during the spilling process has exceeded the allowable limit";
+
+/// Whether `e` is a refusal by the spill folder's limit: a query that needs
+/// more spill room than its connection allows, not a failed write.
+pub(crate) fn is_spill_limit_refusal(e: &(dyn Error + 'static)) -> bool {
+    error_chain(e).any(|link| {
+        link.downcast_ref::<io::Error>()
+            .is_some_and(|io| io.to_string().starts_with(SPILL_LIMIT_MESSAGE))
+    })
+}
 
 /// Where a connection's SQL spills when it has a disk cache folder: a folder
 /// of this process's own under it, removed when the connection closes and,
@@ -275,6 +300,11 @@ pub(crate) fn budgeted_session_context(
     // Pinned off here because the scan's own flag is ORed with this option.
     config.options_mut().execution.parquet.pushdown_filters = false;
 
+    // The smallest file DataFusion splits across partitions by byte range,
+    // held where it was before DataFusion 56 lowered its default (see
+    // REPARTITION_FILE_MIN_BYTES).
+    config.options_mut().optimizer.repartition_file_min_size = REPARTITION_FILE_MIN_BYTES;
+
     // Expose the `information_schema` virtual tables (`tables`, `columns`, …)
     // so schema-introspection queries plan and run: `SHOW TABLES`,
     // `SHOW COLUMNS`, and `SELECT ... FROM information_schema.columns`. The
@@ -288,9 +318,6 @@ pub(crate) fn budgeted_session_context(
     //  - `IdOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
     //    scans of kept columns, so the filter pushdown that hands a top-k's
     //    bound to the scan finds it already reading in id order.
-    //  - `OrderUnderScalarSubquery` before DataFusion's `OutputRequirements`,
-    //    which on DataFusion 54 loses the `ORDER BY` of a query under a
-    //    `ScalarSubqueryExec` root.
     //  - `RightSizeJoinBuild` after DataFusion's, for two reasons: its node
     //    passes no filter or projection down, so it must not be in the plan
     //    while DataFusion pushes those into a join's build side, and
@@ -298,6 +325,10 @@ pub(crate) fn budgeted_session_context(
     //    earlier onto the probe side. It copies build columns whose buffers
     //    are much larger than their rows, so the join is charged for the rows
     //    it keeps.
+    //  - `RightSizeSortInput` after DataFusion's too, since its node also
+    //    stops pushdown. Under a sort that buffers view columns, it copies
+    //    those whose buffers are much larger than their rows, so the sort is
+    //    charged for the rows it holds.
     //  - `JsonPathsIntoScan` after DataFusion's rules, once its projection
     //    pushdown has left a filter's JSON function calls above the scan, to
     //    compute them in the scan, where a file reads a typed path's column.
@@ -320,8 +351,8 @@ pub(crate) fn budgeted_session_context(
     let mut rules = PhysicalOptimizer::new().rules;
     rules.insert(0, Arc::new(RowFilterUnderTopK));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
-    rules.insert(2, Arc::new(OrderUnderScalarSubquery));
     rules.push(Arc::new(RightSizeJoinBuild));
+    rules.push(Arc::new(RightSizeSortInput));
     rules.push(Arc::new(JsonPathsIntoScan));
     rules.push(Arc::new(FilterIntoCachedScan));
     rules.push(Arc::new(KeepSortedRoot));
@@ -342,9 +373,12 @@ pub(crate) fn budgeted_session_context(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use datafusion::{
         arrow::{
-            array::{AsArray, Int64Array, StringArray, StringViewArray},
+            array::{Array, AsArray, Int64Array, StringArray, StringViewArray, UInt32Array},
+            compute::take,
             datatypes::{DataType, Field, Int64Type, Schema},
             record_batch::RecordBatch,
             util::display::array_value_to_string,
@@ -605,10 +639,7 @@ mod tests {
                 Some(&spill),
             ))
             .expect_err("a sort that spills past the limit");
-        assert!(
-            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        );
+        assert!(is_spill_limit_refusal(&error), "{error}");
         let (rows, sorted, spills) = runtime
             .block_on(sort_through(
                 &schema,
@@ -647,17 +678,19 @@ mod tests {
 
         // What another query of the connection holds on disk mid-sort.
         let disk_manager = spill.disk_manager().expect("spill folder");
-        let mut held = disk_manager
+        let held = disk_manager
             .create_tmp_file("another query's spill")
             .expect("spill file");
-        std::fs::write(held.path(), vec![0u8; SPILL_LIMIT_BYTES as usize]).expect("fill");
-        held.update_disk_usage().expect("count the spill");
+        // Bytes written through the spill file's writer count against the limit.
+        let mut writer = held.open_writer().expect("spill writer");
+        writer
+            .write_all(&vec![0u8; SPILL_LIMIT_BYTES as usize])
+            .expect("fill");
+        writer.finish().expect("count the spill");
+        drop(writer);
 
         let error = sort().expect_err("the limit is already spilled");
-        assert!(
-            matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        );
+        assert!(is_spill_limit_refusal(&error), "{error}");
         drop(held);
         let (rows, sorted, spills) = sort().expect("room once the other spill is gone");
         assert_eq!((rows, sorted), (ROWS, true));
@@ -845,15 +878,11 @@ mod tests {
 
     /// Grouped queries over a string key with an uncorrelated scalar subquery,
     /// in `WHERE`, in the `SELECT` list, in `ORDER BY` and under a top-k,
-    /// return their groups in `ORDER BY` order from one partition. Both rules
-    /// that walk through the `ScalarSubqueryExec` root are needed: without
-    /// `OrderUnderScalarSubquery` DataFusion 54 plans the sort away, and
-    /// without `KeepSortedRoot`'s step into the root's first child the
-    /// round-robin repartition above the output cast splits the sorted result.
-    /// A top-k's result fits one batch and comes back sorted even when split,
-    /// so the partition count is what catches it there. This is the check to
-    /// run before deleting `OrderUnderScalarSubquery` on the move to
-    /// DataFusion 55.
+    /// return their groups in `ORDER BY` order from one partition. Without
+    /// `KeepSortedRoot`'s step into the `ScalarSubqueryExec` root's first
+    /// child, the round-robin repartition above the output cast splits the
+    /// sorted result. A top-k's result fits one batch and comes back sorted
+    /// even when split, so the partition count is what catches it there.
     #[test]
     fn order_by_survives_an_uncorrelated_scalar_subquery() {
         let queries = [
@@ -927,6 +956,181 @@ mod tests {
         });
     }
 
+    /// Names of the nodes directly under each sort in `plan`, a top-k
+    /// included.
+    fn sort_inputs(plan: &dyn ExecutionPlan) -> Vec<String> {
+        let mut names: Vec<String> = plan
+            .children()
+            .iter()
+            .flat_map(|child| sort_inputs(child.as_ref()))
+            .collect();
+        // A top-k is named `SortExec(TopK)`.
+        if plan.name().starts_with("SortExec") {
+            names.extend(plan.children().iter().map(|c| c.name().to_owned()));
+        }
+        names
+    }
+
+    /// `RightSizeSortInput` wraps the input of a sort that buffers view
+    /// columns, and leaves a top-k and a sort of plain columns as they are.
+    #[test]
+    fn only_a_full_sort_of_view_columns_gets_its_input_right_sized() {
+        const RIGHT_SIZE_NODE: &str = "RightSizeBuildExec";
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8View, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 1])),
+                Arc::new(StringViewArray::from(vec!["b", "a"])),
+            ],
+        )
+        .expect("batch");
+        let table = MemTable::try_new(schema, vec![vec![batch]]).expect("memtable");
+        let runtime = Runtime::new().expect("tokio runtime");
+        runtime.block_on(async {
+            let ctx = budgeted_session_context(&ConnectionMemoryBudget::measured(), None)
+                .expect("session");
+            ctx.register_table("t", Arc::new(table)).expect("register");
+            for (sql, wrapped) in [
+                ("SELECT k, v FROM t ORDER BY k", true),
+                ("SELECT k, v FROM t ORDER BY k LIMIT 1", false),
+                ("SELECT k FROM t ORDER BY k", false),
+            ] {
+                let plan = ctx
+                    .sql(sql)
+                    .await
+                    .expect("plan")
+                    .create_physical_plan()
+                    .await
+                    .expect("physical plan");
+                let inputs = sort_inputs(plan.as_ref());
+                assert!(!inputs.is_empty(), "{sql}: no sort in the plan");
+                assert_eq!(
+                    inputs.iter().all(|name| name == RIGHT_SIZE_NODE),
+                    wrapped,
+                    "{sql}: {inputs:?}"
+                );
+            }
+        });
+    }
+
+    /// A sort of view slices that all point into one large buffer, as a
+    /// scan's or a filter's string batches do, fits a 32 MiB budget once
+    /// `RightSizeSortInput` copies them, with the rows in order. Plain
+    /// DataFusion charges every slice for the whole buffer and refuses the
+    /// first one:
+    ///
+    ///   source       512 Ki 64-byte strings, ~32 MiB of buffers
+    ///   kept         every 16th row (a `take` keeps the buffers): 32 Ki rows
+    ///   each slice   8,192 rows, ~0.7 MB of rows, charged ~32 MiB
+    ///   gate         28.8 MiB (90% of 32 MiB), less the merge's reservation
+    #[test]
+    fn a_sort_of_view_slices_of_one_large_buffer_fits_once_they_are_copied() {
+        /// Rows of the source array the kept rows are taken from.
+        const SOURCE_ROWS: usize = 512 * 1024;
+        /// One source row in this many is kept.
+        const KEEP_EVERY: usize = 16;
+        /// Filler after each value's 16-digit row number: 64-byte strings,
+        /// long enough to live in the buffers, not inline in the view.
+        const FILLER_BYTES: usize = 48;
+        const CONFIGURED: u64 = 32 * 1024 * 1024;
+        const SQL: &str = "SELECT k, v FROM t ORDER BY k";
+        let filler = "x".repeat(FILLER_BYTES);
+        let value_of = |i: usize| format!("{i:016}{filler}");
+
+        let source = StringViewArray::from_iter_values((0..SOURCE_ROWS).map(value_of));
+        let kept_rows: Vec<usize> = (0..SOURCE_ROWS).step_by(KEEP_EVERY).collect();
+        let indices = UInt32Array::from_iter_values(kept_rows.iter().map(|&i| i as u32));
+        let values = take(&source, &indices, None).expect("take");
+        // Keys count down, so the sort reverses every row.
+        let keys = Int64Array::from_iter_values(kept_rows.iter().map(|&i| -(i as i64)));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8View, false),
+        ]));
+        let batches: Vec<RecordBatch> = (0..kept_rows.len())
+            .step_by(BATCH_ROWS)
+            .map(|start| {
+                let len = BATCH_ROWS.min(kept_rows.len() - start);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(keys.slice(start, len)), values.slice(start, len)],
+                )
+                .expect("batch")
+            })
+            .collect();
+        assert!(batches.len() > 1, "the sort buffers several slices");
+        let table = || -> Arc<dyn TableProvider> {
+            Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![batches.clone()]).expect("memtable"),
+            )
+        };
+
+        let runtime = Runtime::new().expect("tokio runtime");
+        runtime.block_on(async {
+            let one_partition = "SET datafusion.execution.target_partitions = 1";
+            let budget = ConnectionMemoryBudget::with_limit(CONFIGURED);
+            let ctx = budgeted_session_context(&budget, None).expect("session");
+            ctx.sql(one_partition).await.expect("set");
+            ctx.register_table("t", table()).expect("register");
+            let plan = ctx
+                .sql(SQL)
+                .await
+                .expect("plan")
+                .create_physical_plan()
+                .await
+                .expect("physical plan");
+            let out = collect(Arc::clone(&plan), ctx.task_ctx())
+                .await
+                .expect("the copied slices fit the budget");
+            let mut expected = kept_rows.clone();
+            expected.reverse();
+            let got: Vec<(i64, String)> = out
+                .iter()
+                .flat_map(|batch| {
+                    let keys = batch.column(0).as_primitive::<Int64Type>();
+                    (0..batch.num_rows())
+                        .map(|row| {
+                            let value = array_value_to_string(batch.column(1), row).expect("value");
+                            (keys.value(row), value)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let want: Vec<(i64, String)> = expected
+                .iter()
+                .map(|&i| (-(i as i64), value_of(i)))
+                .collect();
+            assert_eq!(got, want, "every row, in key order");
+            let right_sized = total_metric(plan.as_ref(), &|m| {
+                m.sum_by_name(RIGHT_SIZED_BATCHES).map(|v| v.as_usize())
+            });
+            assert!(right_sized > 0, "the slices were copied");
+
+            let plain = SessionContext::new_with_config_rt(
+                SessionConfig::new(),
+                budgeted_runtime(&ConnectionMemoryBudget::with_limit(CONFIGURED), None)
+                    .expect("runtime"),
+            );
+            plain.sql(one_partition).await.expect("set");
+            plain.register_table("t", table()).expect("register");
+            let err = plain
+                .sql(SQL)
+                .await
+                .expect("plan")
+                .collect()
+                .await
+                .expect_err("without the copy each slice is charged the whole buffer");
+            assert!(
+                matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+                "{err}"
+            );
+        });
+    }
+
     /// Runs `sql` over tables `a` (`small`) and `b` (`large`) with its hash
     /// join in `mode`: one partition for `CollectLeft`, or `JOIN_PARTITIONS`
     /// partitions with every build too big to collect for `Partitioned`.
@@ -972,9 +1176,10 @@ mod tests {
     }
 
     /// An aggregate's result feeding a hash join's build side fits a 64 MiB
-    /// budget only with `RightSizeJoinBuild`, with the join collecting one
-    /// build and with it partitioned: without the rule every 8,192-row slice
-    /// of the aggregate's result is charged for the whole buffers behind it.
+    /// budget with `RightSizeJoinBuild`, with the join collecting one build
+    /// and with it partitioned. Before DataFusion 55, without the rule every
+    /// 8,192-row slice of the aggregate's result was charged for the whole
+    /// buffers behind it:
     /// The outer query reads both `g.k` and `g.s`, so the build holds both
     /// columns:
     ///
@@ -984,14 +1189,12 @@ mod tests {
     ///   gate              57.6 MiB (90% of 64 MiB configured)
     ///
     /// The second session is plain DataFusion, with none of our rules or
-    /// settings, on a budget that only measures: its build charges more than
-    /// the gate, so the budget is too small for the uncopied build. It measures
-    /// rather than refuses because a refusal makes the aggregates give memory
-    /// back, and then whether the partitioned build crosses the gate, by about
-    /// a megabyte, turns on what else is held at that instant. On DataFusion
-    /// 55, which counts a buffer shared by several batches once, the charge
-    /// falls under the gate and this half fails; revisit the rule then (see
-    /// its module docs).
+    /// settings, on a budget that only measures. DataFusion 55 and later count
+    /// a buffer shared by several build batches once, so its build now fits
+    /// the gate too: aggregate slices no longer need the rule's copy (see its
+    /// module docs). It measures rather than refuses because a refusal makes
+    /// the aggregates give memory back, and then what the build is charged
+    /// turns on what else is held at that instant.
     #[test]
     fn an_aggregate_feeding_a_join_build_fits_once_its_slices_are_copied() {
         const GROUPS: usize = 300_000;
@@ -1058,8 +1261,8 @@ mod tests {
                     .await
                     .unwrap_or_else(|e| panic!("{mode}: a measured budget refuses nothing: {e}"));
                 assert!(
-                    charged > gate,
-                    "{mode}: without the rule the build charges {charged} B, over the {gate} B gate"
+                    charged <= gate,
+                    "{mode}: without the rule the build was expected to fit the {gate} B gate, but charges {charged} B"
                 );
             }
         });

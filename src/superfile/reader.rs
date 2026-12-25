@@ -41,6 +41,7 @@ use arrow_array::{
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
+use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, RowGroupAccess};
 use futures::{
     FutureExt,
     future::{BoxFuture, try_join_all},
@@ -57,7 +58,7 @@ use parquet::{
     },
     errors::{ParquetError, Result as ParquetResult},
     file::{
-        metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader},
+        metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData},
         statistics::Statistics,
     },
 };
@@ -828,6 +829,41 @@ fn row_count(rows: u64) -> usize {
     usize::try_from(rows).unwrap_or(usize::MAX)
 }
 
+/// `plan` as one selection over the row groups it reads, in their order, for
+/// a reader limited to those groups; `None` when it reads each of them whole.
+/// A group's own selection must cover each of its rows.
+pub(crate) fn overall_selection(
+    plan: ParquetAccessPlan,
+    groups: &[RowGroupMetaData],
+) -> Result<Option<RowSelection>, ReadError> {
+    let accesses = plan.into_inner();
+    if !accesses
+        .iter()
+        .any(|access| matches!(access, RowGroupAccess::Selection(_)))
+    {
+        return Ok(None);
+    }
+    let mut selectors = Vec::new();
+    for (index, (access, group)) in accesses.into_iter().zip(groups).enumerate() {
+        let rows = row_count(u64::try_from(group.num_rows()).unwrap_or(0));
+        match access {
+            RowGroupAccess::Skip => {}
+            RowGroupAccess::Scan => selectors.push(RowSelector::select(rows)),
+            RowGroupAccess::Selection(selection) => {
+                let selection: Vec<RowSelector> = selection.into();
+                let selected: usize = selection.iter().map(|s| s.row_count).sum();
+                if selected != rows {
+                    return Err(ReadError::Columnar(format!(
+                        "row group {index} has {rows} rows but its selection covers {selected}"
+                    )));
+                }
+                selectors.extend(selection);
+            }
+        }
+    }
+    Ok(Some(RowSelection::from(selectors)))
+}
+
 /// `parquet` with its Arrow schema resolved as the eager open resolves it
 /// (default options), so a rebuilt [`Footer::Resident`] decodes the file
 /// exactly as the one it replaces did.
@@ -1559,7 +1595,12 @@ impl SuperfileReader {
         // The typed paths load with the page index: until they have, the
         // load is still to do.
         let typed = self.paths_region.is_none() || self.typed_paths.initialized();
-        ((loaded || parquet.offset_index().is_some()) && typed).then(|| Arc::clone(parquet))
+        ((loaded
+            || parquet
+                .page_index()
+                .is_some_and(|index| index.has_offset_indexes()))
+            && typed)
+            .then(|| Arc::clone(parquet))
     }
 
     /// Parquet metadata with the page indexes (column + offset) loaded
@@ -2223,9 +2264,7 @@ impl SuperfileReader {
         }
         if let Some(plan) = plan {
             let row_groups = plan.row_group_indexes();
-            let selection = plan
-                .into_overall_row_selection(builder.metadata().row_groups())
-                .map_err(|e| ReadError::Columnar(e.to_string()))?;
+            let selection = overall_selection(plan, builder.metadata().row_groups())?;
 
             builder = builder.with_row_groups(row_groups);
             if let Some(selection) = selection {
@@ -6036,7 +6075,9 @@ mod tests {
         let r = SuperfileReader::open_with(bytes, OpenOptions { verify_crc: false })
             .expect("open eager");
         assert!(
-            r.parquet_metadata().offset_index().is_none(),
+            !r.parquet_metadata()
+                .page_index()
+                .is_some_and(|i| i.has_offset_indexes()),
             "an eager open must not parse the page index"
         );
         let indexed = r
@@ -6529,7 +6570,10 @@ mod tests {
         let source: Arc<dyn LazyByteSource> = Arc::new(BytesLazyByteSource::new(bytes));
         let reader = SuperfileReader::open_lazy(source).await.expect("lazy open");
         assert!(
-            reader.parquet_metadata().offset_index().is_none(),
+            !reader
+                .parquet_metadata()
+                .page_index()
+                .is_some_and(|i| i.has_offset_indexes()),
             "footer-only lazy open should not preload page indexes"
         );
 
@@ -6538,7 +6582,7 @@ mod tests {
             .await
             .expect("load offset index");
         assert!(
-            first.offset_index().is_some(),
+            first.page_index().is_some_and(|i| i.has_offset_indexes()),
             "targeted row reads require the Parquet offset index"
         );
         let second = reader
@@ -6557,7 +6601,7 @@ mod tests {
         plain: &Arc<ParquetMetaData>,
     ) {
         assert!(
-            indexed.offset_index().is_some(),
+            indexed.page_index().is_some_and(|i| i.has_offset_indexes()),
             "the fixture must carry a page index, or nothing here is tested"
         );
         assert!(
