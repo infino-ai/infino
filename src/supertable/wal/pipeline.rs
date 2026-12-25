@@ -2097,9 +2097,16 @@ async fn tombstone_rounds(
     // can refund the budget below. Taken at the first sealed attempt rather
     // than up front, as that attempt finds the budget unspent.
     let mut seen_at_last_attempt: Option<Arc<ManifestSnapshot>> = None;
-    // The superfiles whose seal the last round found stale, and which this
-    // round may take over if the manifest read since still lists them.
-    let mut abandoned_seals: HashSet<Uuid> = HashSet::new();
+    // The stale seals the last round met, by superfile, as the sidecar's etag
+    // read with each. This round may take one over if the manifest read since
+    // still lists the superfile and the sidecar is still the one seen: a merge
+    // that committed meanwhile and re-stamped the seal changes the etag, so a
+    // seal that went stale again is not mistaken for the one the manifest
+    // read vouched for.
+    let mut abandoned_seals: HashMap<Uuid, Etag> = HashMap::new();
+    // The rounds spent on stale seals alone, which wait for nothing. Bounded
+    // by the same budget, and spent again after a round lands a bit.
+    let mut abandoned_rounds = 0u32;
     while !pending.is_empty() {
         if wal_cur.op_kind == OpKind::Delete {
             refuse_fenced_delete(supertable, wal_store, wal_cur).await?;
@@ -2155,7 +2162,7 @@ async fn tombstone_rounds(
                 &doc_ids,
                 stale_seal_timeout,
                 unstamped,
-                may_take_over.contains(&superfile_id),
+                may_take_over.get(&superfile_id),
             )
             .await?
             {
@@ -2167,13 +2174,13 @@ async fn tombstone_rounds(
                         wal_cur.tombstone_progress[idx].outcome = TombstoneOutcome::Tombstoned;
                     }
                 }
-                waits @ (SidecarCasOutcome::Sealed | SidecarCasOutcome::Abandoned) => {
+                waits @ (SidecarCasOutcome::Sealed | SidecarCasOutcome::Abandoned(_)) => {
                     if let Some(cache) = unpublished {
                         cache.not_landed(wal_cur.wal_id.0, superfile_id);
                     }
                     let again = match waits {
-                        SidecarCasOutcome::Abandoned => {
-                            abandoned_seals.insert(superfile_id);
+                        SidecarCasOutcome::Abandoned(seen) => {
+                            abandoned_seals.insert(superfile_id, seen);
                             &mut abandoned
                         }
                         _ => &mut sealed,
@@ -2200,14 +2207,27 @@ async fn tombstone_rounds(
         if sealed.is_empty() && abandoned.is_empty() {
             break;
         }
-        if sealed.is_empty() {
-            // Nothing to wait for: the seals met are stale, and the next
-            // round takes over the ones still on a listed superfile.
-            supertable
-                .refresh()
-                .await
-                .map_err(TombstonePhaseError::ManifestLoad)?;
+        if landed_any {
+            abandoned_rounds = 0;
+        }
+        if !abandoned.is_empty() {
+            // The stale seals go first, with nothing to wait for: the next
+            // round takes over the ones still on a listed superfile, and
+            // what lands there refunds the budget for the fresh seals
+            // beside them, as a round without stale seals would.
+            abandoned_rounds += 1;
+            if abandoned_rounds > max_sealed_retries {
+                return Err(TombstonePhaseError::SealedSidecarRetryExhausted {
+                    targets: pending_batch_label(&abandoned),
+                });
+            }
+            if !refresh_for_round(supertable).await? {
+                // The manifest was not read, so no seal is vouched for.
+                abandoned_seals.clear();
+                sleep(Duration::from_millis(SEALED_RETRY_BASE_MS)).await;
+            }
             pending = abandoned;
+            pending.append(&mut sealed);
             continue;
         }
         // Forward progress refunds the budget: a batch spanning several
@@ -2254,16 +2274,32 @@ async fn tombstone_rounds(
             .saturating_mul(1u64 << (sealed_attempts - 1).min(SEALED_RETRY_MAX_SHIFT))
             .min(SEALED_RETRY_CAP_MS);
         sleep(Duration::from_millis(ms)).await;
-        // Loop back and re-resolve against a fresh manifest.
-        supertable
-            .refresh()
-            .await
-            .map_err(TombstonePhaseError::ManifestLoad)?;
+        // Loop back and re-resolve against a fresh manifest. A read that
+        // failed for a moment costs this attempt, which is already spent,
+        // and leaves no seal vouched for: no stale seal is met in this
+        // branch, so nothing is taken over from the manifest this handle
+        // holds.
+        refresh_for_round(supertable).await?;
         pending = sealed;
-        pending.append(&mut abandoned);
     }
 
     Ok(())
+}
+
+/// Reads the manifest from storage for the next round of a tombstone phase.
+/// `Ok(false)` is a read that failed for a moment (storage hiccup): the
+/// handle keeps the manifest it had, and the caller must take no seal over
+/// on its word. A vanished pointer, a corrupt manifest or refused
+/// credentials are not retried and fail the phase.
+async fn refresh_for_round(supertable: &Supertable) -> Result<bool, TombstonePhaseError> {
+    match supertable.refresh().await {
+        Ok(_) => Ok(true),
+        Err(ManifestLoadError::Storage(e)) if !e.is_permission_denied() => {
+            tracing::warn!("manifest refresh failed, retrying within the sealed budget: {e}");
+            Ok(false)
+        }
+        Err(e) => Err(TombstonePhaseError::ManifestLoad(e)),
+    }
 }
 
 /// The steps that finish a tombstone phase once its rows are retired,
@@ -2505,7 +2541,7 @@ async fn resolve_targets_in_manifest(
 }
 
 /// Outcome of one sidecar CAS-PUT attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SidecarCasOutcome {
     /// The new doc-id bit is now durable in the sidecar.
     Landed,
@@ -2514,12 +2550,14 @@ enum SidecarCasOutcome {
     /// superfile. The caller must re-read the manifest and re-resolve.
     Sealed,
     /// The current sidecar carries a stale seal, and the caller did not say
-    /// it may be taken over. Its compactor died before unsealing, or it
-    /// committed: a merged superfile's sidecar keeps the seal it was
-    /// replaced under. Only a manifest read after the seal was seen tells
-    /// the two apart, so the caller reads one, re-resolves, and takes the
-    /// seal over if the superfile is still listed.
-    Abandoned,
+    /// it may be taken over (or the sidecar is no longer the one it said so
+    /// for). Its compactor died before unsealing, or it committed: a merged
+    /// superfile's sidecar keeps the seal it was replaced under. Only a
+    /// manifest read after the seal was seen tells the two apart, so the
+    /// caller reads one, re-resolves, and takes the seal over if the
+    /// superfile is still listed and the sidecar's etag, held here, is
+    /// unchanged.
+    Abandoned(Etag),
 }
 
 /// GET → union-the-bits → PUT with bounded CAS-loss retries: one
@@ -2527,13 +2565,14 @@ enum SidecarCasOutcome {
 /// superfile, rather than one round trip per bit.
 ///
 /// Detects sealed sidecars and surfaces them via the typed outcome so the
-/// caller's outer loop can re-resolve. With `take_over`, which the caller
-/// gives for a superfile a manifest read since still lists, a stale seal
-/// (its compactor crashed before unsealing) is treated as no seal at all:
-/// we proceed to land the bits and clear it, same as
-/// `tombstones_admin::seal`'s own steal-if-stale behavior. A compactor that
-/// commits after that manifest was read re-stamps its seals first, which
-/// this write's etag, or the fresh seal it reads, refuses.
+/// caller's outer loop can re-resolve. With `take_over`, the etag of the stale
+/// sidecar the caller saw, which it gives for a superfile a manifest read
+/// since still lists, a stale seal (its compactor crashed before unsealing)
+/// is treated as no seal at all: we proceed to land the bits and clear it,
+/// same as `tombstones_admin::seal`'s own steal-if-stale behavior. Only the
+/// sidecar the manifest read vouched for is taken over: a compactor that
+/// commits after that read re-stamps its seals first, which changes the
+/// etag, so a seal that went stale again is `Abandoned` once more.
 ///
 /// `unstamped` says the manifest has never stamped tombstones for the
 /// superfile, which then usually has no sidecar yet: the first attempt
@@ -2546,7 +2585,7 @@ async fn cas_tombstone_bits(
     doc_ids: &[u32],
     stale_seal_timeout: Duration,
     unstamped: bool,
-    take_over: bool,
+    take_over: Option<&Etag>,
 ) -> Result<SidecarCasOutcome, TombstonePhaseError> {
     for attempt in 0..MAX_CAS_RETRIES {
         // Read the current sidecar (None ↔ no tombstones yet).
@@ -2569,8 +2608,10 @@ async fn cas_tombstone_bits(
             if !tombstones_admin::is_seal_stale(seal.sealed_at, Utc::now(), stale_seal_timeout) {
                 return Ok(SidecarCasOutcome::Sealed);
             }
-            if !take_over {
-                return Ok(SidecarCasOutcome::Abandoned);
+            if take_over.is_none() || take_over != etag_opt.as_ref() {
+                return Ok(SidecarCasOutcome::Abandoned(
+                    etag_opt.clone().unwrap_or_default(),
+                ));
             }
         }
 
@@ -4818,7 +4859,7 @@ mod tests {
             &[3],
             tombstones_admin::writer_steal_timeout(),
             true,
-            false,
+            None,
         )
         .await
         .expect("a write that reads nothing meets no fault");
@@ -4847,7 +4888,7 @@ mod tests {
             &[1],
             tombstones_admin::writer_steal_timeout(),
             false,
-            false,
+            None,
         )
         .await
         .expect("earlier bits");
@@ -4857,7 +4898,7 @@ mod tests {
             &[2],
             tombstones_admin::writer_steal_timeout(),
             true,
-            false,
+            None,
         )
         .await
         .expect("bits on a sidecar that is there");
@@ -5041,7 +5082,7 @@ mod tests {
             &[first_doc_id],
             tombstones_admin::writer_steal_timeout(),
             false,
-            false,
+            None,
         )
         .await
         .expect("sidecar write");
@@ -5138,7 +5179,7 @@ mod tests {
             &[first_doc_id],
             tombstones_admin::writer_steal_timeout(),
             false,
-            false,
+            None,
         )
         .await
         .expect("sidecar write");
@@ -5940,6 +5981,123 @@ mod tests {
             visible_titles(&opened_after),
             ["kept one", "kept three", "kept two"]
         );
+    }
+
+    /// A sidecar sealed `age_secs` ago, with no bits.
+    fn sidecar_sealed_ago(age_secs: i64) -> TombstonesSidecar {
+        TombstonesSidecar {
+            seal: Some(SealRecord {
+                compaction_id: Uuid::from_u128(0xFEED_C0DE),
+                sealed_at: Utc::now() - ChronoDuration::seconds(age_secs),
+            }),
+            bitmap: RoaringBitmap::new(),
+        }
+    }
+
+    /// A stale seal is taken over only for the sidecar the manifest read
+    /// vouched for. A merge that commits after that read re-stamps the seal,
+    /// which changes the sidecar's etag; if that seal went stale again before
+    /// the write reached it, the bit would land on a replaced superfile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stale_seal_is_taken_over_only_under_the_etag_it_was_seen_with() {
+        let (_dir, _st, ws, sf_id, _id_min, _id_max) =
+            published_superfile_fixture(&["seal"], 60_000).await;
+        let timeout_for_stale = tombstones_admin::writer_steal_timeout();
+        let seen = ws
+            .put_tombstones(sf_id, None, &sidecar_sealed_ago(3600))
+            .await
+            .expect("seed a stale seal");
+
+        let outcome = cas_tombstone_bits(&ws, sf_id, &[0], timeout_for_stale, false, None)
+            .await
+            .expect("cas");
+        assert_eq!(outcome, SidecarCasOutcome::Abandoned(seen.clone()));
+
+        // A merge re-stamps the seal, and it goes stale again.
+        let restamped = ws
+            .put_tombstones(sf_id, Some(&seen), &sidecar_sealed_ago(3600))
+            .await
+            .expect("re-stamp");
+        assert_ne!(restamped, seen, "a re-stamp changes the etag");
+        let outcome = cas_tombstone_bits(&ws, sf_id, &[0], timeout_for_stale, false, Some(&seen))
+            .await
+            .expect("cas");
+        assert_eq!(outcome, SidecarCasOutcome::Abandoned(restamped.clone()));
+        assert!(
+            read_sidecar_bitmap(&ws, sf_id).await.is_empty(),
+            "nothing landed under the etag of a seal that was replaced"
+        );
+
+        let outcome = cas_tombstone_bits(
+            &ws,
+            sf_id,
+            &[0],
+            timeout_for_stale,
+            false,
+            Some(&restamped),
+        )
+        .await
+        .expect("cas");
+        assert_eq!(outcome, SidecarCasOutcome::Landed);
+        assert!(read_sidecar_bitmap(&ws, sf_id).await.contains(0u32));
+    }
+
+    /// A delete that meets a fresh seal on one superfile and a stale one on
+    /// another settles the stale one in the round after, not after the fresh
+    /// seal's backoff: what lands there refunds the budget the fresh seal
+    /// spends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stale_seal_lands_beside_a_fresh_one() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+            .expect("create");
+        for titles in [["one", "two"], ["three", "four"]] {
+            let mut writer = st.writer().expect("writer");
+            writer.append(&build_title_batch(&titles)).expect("append");
+            writer.commit().expect("commit");
+        }
+        let superfiles: Vec<(Uuid, i128)> = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .iter()
+            .map(|entry| (entry.superfile_id, entry.id_min))
+            .collect();
+        assert_eq!(superfiles.len(), 2);
+        let ws = WalStore::new(Arc::clone(&storage));
+        let (fresh, stale) = (superfiles[0], superfiles[1]);
+        ws.put_tombstones(fresh.0, None, &sidecar_sealed_ago(0))
+            .await
+            .expect("fresh seal");
+        ws.put_tombstones(stale.0, None, &sidecar_sealed_ago(3600))
+            .await
+            .expect("stale seal");
+
+        let (wal, etag) = create_delete_wal(&ws, 209, &[fresh.1, stale.1]).await;
+        // The fresh seal never clears, so the phase is still waiting on it
+        // when the timeout ends it; what settled before is persisted.
+        let result = timeout(
+            Duration::from_millis(SEALED_RETRY_BASE_MS * 3),
+            run_tombstone_phase(&st, &ws, &wal, &etag),
+        )
+        .await;
+        assert!(result.is_err(), "still waiting on the fresh seal: {result:?}");
+        let (after, _) = ws.read(wal.wal_id).await.expect("read back");
+        let outcome_of = |target: i128| {
+            after
+                .tombstone_progress
+                .iter()
+                .find(|entry| entry.target_id == RowId(target))
+                .expect("target")
+                .outcome
+        };
+        assert_eq!(outcome_of(stale.1), TombstoneOutcome::Tombstoned);
+        assert_eq!(outcome_of(fresh.1), TombstoneOutcome::Pending);
+        assert_eq!(read_sidecar_bitmap(&ws, stale.0).await.len(), 1);
+        assert!(read_sidecar_bitmap(&ws, fresh.0).await.is_empty());
     }
 
     /// The `_id` of the row of `st` titled `title`.
