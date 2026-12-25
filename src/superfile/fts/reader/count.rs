@@ -581,14 +581,59 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
     ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
+        self.token_match_counted_in_blob_ids(column, tokens, mode, None, prefetched, dict)
+            .await
+    }
+
+    /// The rows holding at least [`WordCount`]'s count of `tokens`, each
+    /// token standing for its words in the count; otherwise as
+    /// [`Self::token_match_prefetched`] in [`BoolMode::Or`].
+    pub(crate) async fn token_match_at_least_prefetched(
+        &self,
+        column: &str,
+        tokens: &[&str],
+        count: &WordCount,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(Vec<RowId>, MatchWork), FtsError> {
+        let (docs, work) = self
+            .token_match_counted_in_blob_ids(
+                column,
+                tokens,
+                BoolMode::Or,
+                Some(count),
+                prefetched,
+                dict,
+            )
+            .await?;
+        Ok((self.ids_to_rows_async(docs).await?, work))
+    }
+
+    /// [`Self::token_match_prefetched_in_blob_ids`], an `Or` narrowed to
+    /// the documents holding `at_least`'s count of words when it is given.
+    async fn token_match_counted_in_blob_ids(
+        &self,
+        column: &str,
+        tokens: &[&str],
+        mode: BoolMode,
+        at_least: Option<&WordCount>,
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(Vec<FtsDocId>, MatchWork), FtsError> {
         // An unknown column is an error even with no tokens to look up.
         self.resolve_column_id(column)?;
         if tokens.is_empty() {
             return Ok((Vec::new(), MatchWork::default()));
         }
-        let (cursors, mut work) = self
-            .term_cursors_prefetched(column, tokens, prefetched, dict)
+        let (slots, lookup_ranges) = self
+            .term_slots_prefetched(column, tokens, prefetched, dict)
             .await?;
+        let gate = match at_least {
+            Some(count) => count.over_held(slots.iter().map(Option::is_some)),
+            None => WordGate::AnyWord,
+        };
+        let cursors: Vec<TermCursor> = slots.into_iter().flatten().collect();
+        let mut work = cursors_work(&cursors, lookup_ranges);
         let (docs, walk_ns) = timed_section(|| match mode {
             BoolMode::And => {
                 // AND needs every token present; a missing token ⇒ empty
@@ -599,7 +644,14 @@ impl FtsReader {
                 }
                 self.collect_and_intersect(cursors)
             }
-            BoolMode::Or => or_blob_ids(cursors),
+            BoolMode::Or => match gate {
+                WordGate::Nothing => Vec::new(),
+                WordGate::AnyWord => or_blob_ids(cursors),
+                WordGate::Count(count) => or_merge_at_least(cursors, &count)
+                    .into_iter()
+                    .map(FtsDocId::new)
+                    .collect(),
+            },
         });
         work.kernel_cpu_ns = walk_ns;
         Ok((docs, work))
@@ -696,12 +748,29 @@ impl FtsReader {
         prefetched: Option<&FetchedTermMemo>,
         dict: &QueryDict,
     ) -> Result<(Vec<TermCursor>, MatchWork), FtsError> {
+        let (slots, lookup_ranges) = self
+            .term_slots_prefetched(column, tokens, prefetched, dict)
+            .await?;
+        let cursors: Vec<TermCursor> = slots.into_iter().flatten().collect();
+        let work = cursors_work(&cursors, lookup_ranges);
+        Ok((cursors, work))
+    }
+
+    /// A cursor slot per token, `None` where the file lacks it, and the dictionary ranges read
+    /// to build them ([`Self::term_cursors_prefetched`]).
+    async fn term_slots_prefetched(
+        &self,
+        column: &str,
+        tokens: &[&str],
+        prefetched: Option<&FetchedTermMemo>,
+        dict: &QueryDict,
+    ) -> Result<(Vec<Option<TermCursor>>, u64), FtsError> {
         let column_id = self.resolve_column_id(column)?;
         // The entries only of tokens the memo lacks, read through `dict`.
         let (entries, lookup_ranges) = self
             .cursor_entries(column_id, tokens, prefetched, dict)
             .await?;
-        let cursors: Vec<TermCursor> = self
+        let slots = self
             .build_term_cursors_opt(
                 column_id,
                 tokens,
@@ -712,18 +781,11 @@ impl FtsReader {
                 entries.lookup(),
                 false,
             )
-            .await?
-            .into_iter()
-            .flatten()
-            .collect();
+            .await?;
         // The cursors are built, so a dictionary `dict` did not keep is let go before the walk and
         // any doc-id map read after it.
         drop(entries);
-        // The cursors that DID build cost their bytes even when a missing
-        // AND token empties the result, plus the dictionary reads this call made.
-        let mut work = MatchWork::for_cursors(&cursors);
-        work.planned_ranges += lookup_ranges;
-        Ok((cursors, work))
+        Ok((slots, lookup_ranges))
     }
 
     /// The documents of `column` holding every one of `tokens` whose length is
@@ -1395,6 +1457,14 @@ fn term_bitmap(cursors: Vec<TermCursor>, n_docs: u32) -> Result<RoaringBitmap, F
                 .unwrap_or_else(|_| docs.into_iter().collect()))
         }
     }
+}
+
+/// What a match over `cursors` costs: the cursors that did build cost their bytes even when a
+/// missing AND token empties the result, plus the `lookup_ranges` dictionary reads.
+fn cursors_work(cursors: &[TermCursor], lookup_ranges: u64) -> MatchWork {
+    let mut work = MatchWork::for_cursors(cursors);
+    work.planned_ranges += lookup_ranges;
+    work
 }
 
 /// The documents any of `cursors` holds, in blob ids, ascending.

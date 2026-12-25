@@ -1170,6 +1170,14 @@ fn a_json_field_search_refuses_what_it_cannot_answer() {
         "SELECT seq FROM bm25_search('fielded', 'doc.answer[]', 'alpha', 5)",
         "array step",
     );
+    refused(
+        "SELECT seq FROM bm25_search('fielded', 'doc.answer.comment', 'alpha beta', 5, 'or', 2)",
+        "min_should_match",
+    );
+    refused(
+        "SELECT seq FROM token_match('fielded', 'doc.answer.comment', 'alpha beta', 'or', 2)",
+        "min_should_match",
+    );
     // A field no row holds matches nothing.
     let none = db
         .query_sql("SELECT seq FROM bm25_search('fielded', 'doc.nowhere', 'alpha', 5)")
