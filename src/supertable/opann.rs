@@ -64,7 +64,7 @@ use crate::{
         manifest::{
             ClusterCentroids, RABITQ_ADMIT_CELL_SHORTLIST_FRACTION,
             RABITQ_ADMIT_CELL_SHORTLIST_MIN, RabitqAdmitContext,
-            list::{WIDTH_LAW_KS, WIDTH_LAW_MAX_K},
+            list::{CellRoutingParams, WIDTH_LAW_KS, WIDTH_LAW_MAX_K},
         },
     },
 };
@@ -1611,6 +1611,50 @@ pub(crate) fn clear_rerank_beyond_pool(
         if *w > *pool {
             *r = 0;
         }
+    }
+}
+
+/// The probe widths and grid size a split pass starts from. A split spreads
+/// a query's top-k over more cells, so a width measured on the coarser grid
+/// would leave part of it unprobed; each of the pass's commits widens the
+/// widths it stamps by the pass's growth so far, measured from here, so the
+/// pass rounds once however many commits it makes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SplitPassStart {
+    cells: u32,
+    width_for_k: [u32; WIDTH_LAW_KS.len()],
+}
+
+impl SplitPassStart {
+    pub(crate) fn new(cells: u32, routing: &CellRoutingParams) -> Self {
+        Self {
+            cells,
+            width_for_k: routing.width_for_k,
+        }
+    }
+
+    /// Widens `routing`, stamped with a grid of `cells` cells, by the growth
+    /// from the pass start: each width becomes at least the start width
+    /// scaled by the growth, rounded up and capped at the grid, and is never
+    /// narrowed. The growth baseline goes back to zero, so the next optimize
+    /// recalibrates and narrows the widths again.
+    pub(crate) fn widen(&self, routing: &mut CellRoutingParams, cells: u32) {
+        if self.cells == 0 || cells <= self.cells || self.width_for_k.iter().all(|&w| w == 0) {
+            return;
+        }
+        for (width, &start) in routing.width_for_k.iter_mut().zip(&self.width_for_k) {
+            // At most `cells`, so it fits back in a `u32`.
+            let grown = (u64::from(start) * u64::from(cells))
+                .div_ceil(u64::from(self.cells))
+                .min(u64::from(cells)) as u32;
+            *width = (*width).max(grown);
+        }
+        clear_rerank_beyond_pool(
+            &routing.width_for_k,
+            &mut routing.rerank_for_k,
+            &routing.rerank_pool_cells,
+        );
+        routing.last_recal_rows = 0;
     }
 }
 
@@ -3507,6 +3551,51 @@ mod tests {
             &cents,
             vec![rows_per_cell as u32; n_cells],
         )
+    }
+
+    #[test]
+    fn a_split_widens_the_probe_widths_by_its_growth() {
+        let routing = CellRoutingParams {
+            width_for_k: [0, 3, 5, 8],
+            rerank_for_k: [0, 7, 7, 7],
+            rerank_pool_cells: [0, 16, 16, 16],
+            last_recal_rows: 1_000,
+            ..CellRoutingParams::default()
+        };
+        let start = SplitPassStart::new(8, &routing);
+        let widened = |routing: CellRoutingParams, cells| {
+            let mut widened = routing;
+            start.widen(&mut widened, cells);
+            widened
+        };
+        // 8 -> 20 cells: each width grows by 2.5x, rounded up, capped at the
+        // grid; an unstamped knot stays unstamped. Rerank stays where the width
+        // is within its pool and clears where it is not.
+        let grown = widened(routing, 20);
+        assert_eq!(grown.width_for_k, [0, 8, 13, 20]);
+        assert_eq!(grown.rerank_for_k, [0, 7, 7, 0]);
+        assert_eq!(grown.last_recal_rows, 0, "a split owes a recalibration");
+        // Twelve commits of one cell each round once, from the pass start, so
+        // they land where one commit of all twelve does.
+        let mut stepped = routing;
+        for cells in 9..=20 {
+            stepped = widened(stepped, cells);
+        }
+        assert_eq!(stepped, grown);
+        // No growth, or a shrink, changes nothing.
+        for cells in [8, 4] {
+            assert_eq!(widened(routing, cells), routing);
+        }
+        // A start width already past its grid grows no further than the new grid.
+        let past_grid = SplitPassStart::new(4, &routing);
+        let mut capped = routing;
+        past_grid.widen(&mut capped, 8);
+        assert_eq!(capped.width_for_k, [0, 6, 8, 8]);
+        // A width stamped since the pass start, wider than the growth asks, is
+        // kept.
+        let mut drained = routing;
+        drained.width_for_k[1] = 12;
+        assert_eq!(widened(drained, 20).width_for_k, [0, 12, 13, 20]);
     }
 
     /// A materialized row of `cell` whose codes and 1-bit code vary with

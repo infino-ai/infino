@@ -2045,12 +2045,9 @@ impl Supertable {
             return Ok(0);
         };
         let manifest = hidden.inner.manifest.load_full();
-        if !matches!(
-            manifest.get_partition_strategy(),
-            PartitionStrategy::VectorCell { .. }
-        ) {
+        let Some(pass_start) = super::writer::split_pass_start(&manifest) else {
             return Ok(0);
-        }
+        };
         // Candidates from the same physical scan that builds the parent
         // index — grid counts can name cells with no live postings.
         let (scan_counts, parents_by_cell) = bridge_on_runtime(
@@ -2073,6 +2070,7 @@ impl Supertable {
                 candidates,
                 0.0,
                 &parents_by_cell,
+                pass_start,
             ),
             &self.query_runtime(),
         )?;
@@ -3641,7 +3639,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::{CrcVerification, OptimizeOptions},
+        config::{CrcVerification, OptimizeOptions, RecalibratePolicy},
         memory::ConnectionMemoryBudget,
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
         superfile::{
@@ -6691,7 +6689,7 @@ mod tests {
             },
             supertable::{
                 manifest::list::PartitionStrategy,
-                writer::{scan_cell_parents, split_overflow_cell_batch},
+                writer::{scan_cell_parents, split_overflow_cell_batch, split_pass_start},
             },
         };
 
@@ -6795,6 +6793,7 @@ mod tests {
                 &populated,
                 0.0,
                 &parents_by_cell,
+                split_pass_start(&manifest_before).expect("a cell grid"),
             ))
             .expect("batched split");
 
@@ -6888,7 +6887,7 @@ mod tests {
             supertable::{
                 manifest::list::PartitionStrategy,
                 slow_vector_state,
-                writer::{scan_cell_parents, split_repack_bulk},
+                writer::{scan_cell_parents, split_pass_start, split_repack_bulk},
             },
         };
 
@@ -6989,6 +6988,7 @@ mod tests {
                 candidates.clone(),
                 0.0,
                 &parents_by_cell,
+                split_pass_start(&manifest_before).expect("a cell grid"),
             ))
             .expect("bulk repack");
 
@@ -7028,11 +7028,25 @@ mod tests {
             "every child lands in ONE packed shard superfile (shard_count 1) — write-once output"
         );
         match manifest.get_partition_strategy() {
-            PartitionStrategy::VectorCell { clusters, .. } => {
+            PartitionStrategy::VectorCell {
+                clusters, routing, ..
+            } => {
                 assert_eq!(
                     clusters.n_cent,
                     n_cent_before + appended_total,
                     "grid grows by every split's appended children"
+                );
+                // The split's commit widens the probe widths by the growth.
+                let law = manifest_before
+                    .vector_cell_routing()
+                    .expect("a routing")
+                    .width_for_k;
+                let (before, after) = (n_cent_before as usize, clusters.n_cent as usize);
+                assert!(law.iter().any(|&w| w > 0), "the drain stamps a width law");
+                assert_eq!(
+                    routing.width_for_k,
+                    law.map(|w| (w as usize * after).div_ceil(before).min(after) as u32),
+                    "widened from {law:?} over {before} -> {after} cells"
                 );
             }
             other => panic!("still VectorCell, got {other:?}"),
@@ -7100,7 +7114,7 @@ mod tests {
                 manifest::list::PartitionStrategy,
                 opann::cell_split_doc_cap,
                 slow_vector_state,
-                writer::{scan_cell_parents, split_repack_bulk},
+                writer::{scan_cell_parents, split_pass_start, split_repack_bulk},
             },
         };
 
@@ -7205,6 +7219,7 @@ mod tests {
                 candidates.clone(),
                 0.0,
                 &parents_by_cell,
+                split_pass_start(&manifest_before).expect("a cell grid"),
             ))
             .expect("bulk repack");
 
@@ -7253,11 +7268,25 @@ mod tests {
             "every child lands in ONE packed shard superfile (shard_count 1) — write-once output"
         );
         match manifest.get_partition_strategy() {
-            PartitionStrategy::VectorCell { clusters, .. } => {
+            PartitionStrategy::VectorCell {
+                clusters, routing, ..
+            } => {
                 assert_eq!(
                     clusters.n_cent,
                     n_cent_before + appended_total,
                     "grid grows by every split's appended children"
+                );
+                // The split's commit widens the probe widths by the growth.
+                let law = manifest_before
+                    .vector_cell_routing()
+                    .expect("a routing")
+                    .width_for_k;
+                let (before, after) = (n_cent_before as usize, clusters.n_cent as usize);
+                assert!(law.iter().any(|&w| w > 0), "the drain stamps a width law");
+                assert_eq!(
+                    routing.width_for_k,
+                    law.map(|w| (w as usize * after).div_ceil(before).min(after) as u32),
+                    "widened from {law:?} over {before} -> {after} cells"
                 );
             }
             other => panic!("still VectorCell, got {other:?}"),
@@ -8872,7 +8901,10 @@ mod tests {
     /// split's room, and every parent superseded.
     #[test]
     fn a_streamed_split_reads_two_parents_in_pieces_from_object_storage() {
-        use crate::supertable::{opann::cell_split_doc_cap, writer::split_repack_bulk};
+        use crate::supertable::{
+            opann::cell_split_doc_cap,
+            writer::{split_pass_start, split_repack_bulk},
+        };
 
         /// Rows per axis in each of the two commits.
         const PER_AXIS: usize = 12;
@@ -8911,6 +8943,7 @@ mod tests {
                 cells.clone(),
                 0.0,
                 &parents_by_cell,
+                split_pass_start(&manifest_before).expect("a cell grid"),
             ))
             .expect("bulk repack");
         assert!(outcome.deferred.is_empty(), "nothing is deferred");
@@ -8952,7 +8985,7 @@ mod tests {
     /// deferred, not an error.
     #[test]
     fn a_streamed_split_with_too_many_children_for_its_files_is_deferred() {
-        use crate::supertable::writer::split_repack_bulk;
+        use crate::supertable::writer::{split_pass_start, split_repack_bulk};
 
         /// Rows of each of the two cells.
         const PER_AXIS: usize = 12;
@@ -8987,6 +9020,7 @@ mod tests {
                 cells.clone(),
                 0.0,
                 &parents_by_cell,
+                split_pass_start(&manifest_before).expect("a cell grid"),
             ))
             .expect("a split left whole is not an error");
         let mut deferred = outcome.deferred.clone();
@@ -9007,7 +9041,7 @@ mod tests {
     /// deferred (no verdict), not split unreserved.
     #[test]
     fn a_cell_the_budget_refuses_even_streamed_is_deferred() {
-        use crate::supertable::writer::split_repack_bulk;
+        use crate::supertable::writer::{split_pass_start, split_repack_bulk};
 
         /// Rows of the one cell.
         const ROWS: usize = 40;
@@ -9028,6 +9062,7 @@ mod tests {
                 cells.clone(),
                 0.0,
                 &parents_by_cell,
+                split_pass_start(&manifest_before).expect("a cell grid"),
             ))
             .expect("a refused split is not an error");
         drop(held);
@@ -9934,6 +9969,63 @@ mod tests {
         st.optimize(&OptimizeOptions::compact(cfg))
             .expect("optimize");
         assert_eq!(hidden_cell_count(&hidden), 1, "the cell must not split");
+    }
+
+    /// An `optimize` that splits under `RecalibratePolicy::Skip` still widens
+    /// the widths for the cells it adds and owes a recalibration, which the
+    /// next default `optimize` runs.
+    #[test]
+    fn a_split_under_skip_widens_the_widths_and_owes_a_recalibration() {
+        let (_dir, st, hidden) = single_multimodal_cell_table();
+        let with_policy = |recalibrate| {
+            OptimizeOptions::compact(config::CompactionSettings {
+                steps: CompactionSteps {
+                    recalibrate,
+                    ..CompactionSteps::default()
+                },
+                ..config::CompactionSettings::default()
+            })
+        };
+        let read_routing = || {
+            hidden
+                .reader()
+                .expect("hidden reader")
+                .manifest()
+                .vector_cell_routing()
+                .expect("a routing")
+        };
+        let law = read_routing().width_for_k;
+        assert!(law.iter().any(|&w| w > 0), "the drain stamps a width law");
+        let before = hidden_cell_count(&hidden) as usize;
+
+        st.optimize(&with_policy(RecalibratePolicy::Skip))
+            .expect("optimize (skip)");
+        let after = hidden_cell_count(&hidden) as usize;
+        assert!(
+            after > before,
+            "the cell must split, grid stayed at {after}"
+        );
+        let widened = read_routing();
+        assert_eq!(
+            widened.width_for_k,
+            law.map(|w| (w as usize * after).div_ceil(before).min(after) as u32),
+            "widened from {law:?} over {before} -> {after} cells"
+        );
+        assert_eq!(widened.last_recal_rows, 0, "the split owes a recalibration");
+
+        st.optimize(&OptimizeOptions::default()).expect("optimize");
+        let fresh = read_routing();
+        assert_ne!(fresh.last_recal_rows, 0, "the next optimize recalibrates");
+        assert!(
+            fresh
+                .width_for_k
+                .iter()
+                .zip(&widened.width_for_k)
+                .all(|(&fresh, &wide)| fresh <= wide),
+            "recalibrated {:?} is no wider than widened {:?}",
+            fresh.width_for_k,
+            widened.width_for_k
+        );
     }
 
     #[test]

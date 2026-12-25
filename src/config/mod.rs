@@ -1392,7 +1392,9 @@ pub enum RecalibratePolicy {
     Force,
     /// Skip recalibration this optimize; drain/split/merge still run if their
     /// steps are on. For a repeated-optimize ingest loop where no query is served
-    /// until a later, deliberately recalibrated optimize.
+    /// until a later, deliberately recalibrated optimize. A split still widens
+    /// the stamped probe widths for the new cells (no rows are read), so a query
+    /// served before that optimize does not run on the coarser grid's widths.
     Skip,
 }
 

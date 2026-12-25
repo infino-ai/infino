@@ -203,7 +203,7 @@ use crate::{
             commit::{get_current_manifest_etag, manifest_uri},
             list::{
                 CellRoutingParams, CellSplitCheck, DrainedVersionRanges, GlobalVectorIndex,
-                PartitionStrategy, WIDTH_LAW_KS,
+                PartitionStrategy, RECALIBRATION_OWED_ONCE, WIDTH_LAW_KS,
             },
             listed_once, options_hash,
             part::{self as part_mod, PartId},
@@ -13368,8 +13368,9 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
     batch_cells: &[u32],
     modality_d: f64,
     parents_by_cell: &HashMap<u32, Vec<Arc<SuperfileEntry>>>,
+    pass_start: opann::SplitPassStart,
 ) -> Result<SplitBatchOutcome, BuildError> {
-    let (clusters, column, routing, metric) = match manifest.get_partition_strategy() {
+    let (clusters, column, mut routing, metric) = match manifest.get_partition_strategy() {
         PartitionStrategy::VectorCell {
             clusters,
             column,
@@ -13618,6 +13619,7 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
     // serialized by `compaction_outstanding`). Every other manifest field
     // rides through `update` unchanged — a hidden-space reorg consumes no
     // user commit and must not disturb coverage.
+    pass_start.widen(&mut routing, updated_clusters.n_cent);
     let list_metadata = CommitListMetadata {
         partition_strategy: Some(PartitionStrategy::VectorCell {
             column: column.clone(),
@@ -13737,8 +13739,8 @@ pub(in crate::supertable) async fn split_overflow_cell_batch(
 /// extraction against the connection budget; a lone cell the budget refuses
 /// whole is split streamed ([`stream_split_cell`]), and one it refuses even
 /// that window is left whole for the next optimize. Probe laws are not
-/// measured here: the recalibration that follows the split pass
-/// (`recalibrate_probe_laws`) re-measures them over the new cells.
+/// measured here: the commit widens them by the pass's growth, and the
+/// recalibration that follows (`recalibrate_probe_laws`) re-measures them.
 #[cfg_attr(
     feature = "detailed-tracing",
     tracing::instrument(
@@ -13759,6 +13761,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
     candidates: Vec<(u32, u64)>,
     modality_d: f64,
     parents_by_cell: &HashMap<u32, Vec<Arc<SuperfileEntry>>>,
+    pass_start: opann::SplitPassStart,
 ) -> Result<SplitBatchOutcome, BuildError> {
     let all_cells = || {
         candidates
@@ -13766,7 +13769,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
             .map(|&(cell, _)| cell)
             .collect::<Vec<u32>>()
     };
-    let (clusters, column, routing, metric) = match manifest.get_partition_strategy() {
+    let (clusters, column, mut routing, metric) = match manifest.get_partition_strategy() {
         PartitionStrategy::VectorCell {
             clusters,
             column,
@@ -14249,6 +14252,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
     // ONE OCC commit for the whole reshape: shard entries + grown grid +
     // superseded union. The commit's own slow-state restamp carries no
     // pending state, so publication clears the upload pin atomically.
+    pass_start.widen(&mut routing, final_clusters.n_cent);
     let list_metadata = CommitListMetadata {
         partition_strategy: Some(PartitionStrategy::VectorCell {
             column: column.clone(),
@@ -14338,6 +14342,33 @@ pub(in crate::supertable) async fn split_overflow_cell(
     split_cell: u32,
     modality_d: f64,
 ) -> Result<Option<Vec<(u32, u64)>>, BuildError> {
+    let Some(pass_start) = split_pass_start(&inner.manifest.load()) else {
+        return Ok(None);
+    };
+    split_overflow_cell_in_pass(inner, split_cell, modality_d, pass_start).await
+}
+
+/// Where a split pass starting from `manifest` starts, or `None` for a table
+/// that is not cell-partitioned.
+pub(in crate::supertable) fn split_pass_start(
+    manifest: &ManifestSnapshot,
+) -> Option<opann::SplitPassStart> {
+    match manifest.partition_strategy()? {
+        PartitionStrategy::VectorCell {
+            clusters, routing, ..
+        } => Some(opann::SplitPassStart::new(clusters.n_cent, routing)),
+        _ => None,
+    }
+}
+
+/// [`split_overflow_cell`] as one commit of a split pass that started from
+/// `pass_start`.
+pub(in crate::supertable) async fn split_overflow_cell_in_pass(
+    inner: Arc<SupertableInner>,
+    split_cell: u32,
+    modality_d: f64,
+    pass_start: opann::SplitPassStart,
+) -> Result<Option<Vec<(u32, u64)>>, BuildError> {
     let manifest = inner.manifest.load_full();
     if !matches!(
         manifest.get_partition_strategy(),
@@ -14348,9 +14379,15 @@ pub(in crate::supertable) async fn split_overflow_cell(
     let only_cell = [split_cell];
     let (_cell_counts, parents_by_cell) =
         scan_cell_parents(&inner, &manifest, Some(&only_cell)).await?;
-    let outcome =
-        split_overflow_cell_batch(&inner, &manifest, &only_cell, modality_d, &parents_by_cell)
-            .await?;
+    let outcome = split_overflow_cell_batch(
+        &inner,
+        &manifest,
+        &only_cell,
+        modality_d,
+        &parents_by_cell,
+        pass_start,
+    )
+    .await?;
     Ok(outcome
         .per_cell
         .into_iter()
@@ -14429,6 +14466,9 @@ pub(in crate::supertable) async fn split_overflow_cells(
         PartitionStrategy::VectorCell { clusters, .. } => (clusters.dim, clusters.n_cent),
         _ => return Ok(()),
     };
+    let Some(pass_start) = split_pass_start(&manifest) else {
+        return Ok(());
+    };
     // Compute physical counts AND the cell → holding-superfiles index once.
     // Each committed split returns its replacement counts and child entries,
     // so later batches update both tables in O(children) instead of
@@ -14496,6 +14536,7 @@ pub(in crate::supertable) async fn split_overflow_cells(
             eligible,
             opann::cell_split_modality_d(),
             &parents_by_cell,
+            pass_start,
         )
         .await?;
         apply_split_outcome_to_pass(
@@ -14570,6 +14611,7 @@ pub(in crate::supertable) async fn split_overflow_cells(
                 vec![(cell, rows)],
                 modality_d,
                 &parents_by_cell,
+                pass_start,
             )
             .await?;
             apply_split_outcome_to_pass(
@@ -14595,6 +14637,7 @@ pub(in crate::supertable) async fn split_overflow_cells(
             &batch,
             opann::cell_split_modality_d(),
             &parents_by_cell,
+            pass_start,
         )
         .await?;
         drop(reservation);
@@ -14742,6 +14785,49 @@ fn refuse_recalibration(
         "probe-law recalibration: memory budget refused this pass even one cell at a time; \
          the stamped laws stay this optimize"
     );
+}
+
+/// The growth baseline a recalibration that scanned `scan_rows` rows leaves,
+/// given the one it found (`previous`) and whether every width it stamped is
+/// the measured one ([`stamp_measured_widths`]). A width that stale evidence
+/// kept wider than measured is owed one more pass only when the baseline was
+/// `0` (a split's widening, a fresh table or an older manifest): the baseline
+/// becomes [`RECALIBRATION_OWED_ONCE`], which the next optimize's growth check
+/// fires on, and that pass resets it whatever its evidence, so a table under
+/// constant ingest rescans at most twice per split. A drain's wider law kept
+/// this way is accepted, as the stamp always has.
+fn recalibrated_baseline(previous: u64, scan_rows: u64, measured_all: bool) -> u64 {
+    if measured_all || previous != 0 {
+        scan_rows
+    } else {
+        RECALIBRATION_OWED_ONCE
+    }
+}
+
+/// Stamps a recalibration's measured widths into `stamped`: replaced while
+/// the scan's evidence is current, max-merged when a drain moved the
+/// superfile set after the scan (a law measured on rows the scan never saw
+/// must not be narrowed). A measured `0` (no evidence at that k) keeps the
+/// stamp. Returns whether every stamped width is now the measured one, so
+/// none is still wider than this scan's evidence asks.
+fn stamp_measured_widths(
+    stamped: &mut [u32; WIDTH_LAW_KS.len()],
+    measured: &[u32; WIDTH_LAW_KS.len()],
+    evidence_current: bool,
+) -> bool {
+    let mut measured_all = true;
+    for (slot, &measured) in stamped.iter_mut().zip(measured) {
+        if measured == 0 {
+            continue;
+        }
+        *slot = if evidence_current {
+            measured
+        } else {
+            (*slot).max(measured)
+        };
+        measured_all &= *slot == measured;
+    }
+    measured_all
 }
 
 /// Re-measure both probe laws (width + fine depth) over the CURRENT cell
@@ -15400,15 +15486,11 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
             .map(|e| e.superfile_id)
             .collect::<HashSet<Uuid>>()
             == scan_ids;
-        for (slot, measured) in routing.width_for_k.iter_mut().zip(laws.width_for_k) {
-            if evidence_current {
-                if measured > 0 {
-                    *slot = measured;
-                }
-            } else {
-                *slot = (*slot).max(measured);
-            }
-        }
+        let measured_all = stamp_measured_widths(
+            &mut routing.width_for_k,
+            &laws.width_for_k,
+            evidence_current,
+        );
         // Fine depth and rerank MAX-MERGE against the live stamp, exactly as
         // the drain does: a sample that under-measures a per-stage walk must
         // never shallow a stamp the previous full measurement certified —
@@ -15447,7 +15529,8 @@ pub(in crate::supertable) async fn recalibrate_probe_laws(
         // laws did not change, so a grown-but-stable table does not
         // recalibrate again next optimize. Set before the no-op check so it
         // counts as a change to commit.
-        routing.last_recal_rows = scan_rows;
+        routing.last_recal_rows =
+            recalibrated_baseline(fresh_routing.last_recal_rows, scan_rows, measured_all);
         if routing == fresh_routing {
             // The live stamp already carries everything this pass measured
             // (e.g. a concurrent drain max-merged past us) — nothing to
@@ -21962,6 +22045,42 @@ mod tests {
         assert_eq!(drain_disk_room(Some(10), Some(11)), Some(10));
         assert_eq!(drain_disk_room(Some(10), None), Some(10), "no disk cache");
         assert_eq!(drain_disk_room(None, Some(10)), None, "an unreadable disk");
+    }
+
+    #[test]
+    fn a_stale_recalibration_keeps_a_widened_width_owed_once() {
+        let measured = [0, 4, 6, 9];
+        // Current evidence replaces every measured width, narrowing too; a
+        // knot with no evidence keeps its stamp.
+        let mut stamped = [7, 30, 30, 30];
+        assert!(stamp_measured_widths(&mut stamped, &measured, true));
+        assert_eq!(stamped, [7, 4, 6, 9]);
+        // Stale evidence never narrows, and a width it keeps wider than
+        // measured, as a split's widening leaves it, stays owed.
+        let mut stamped = [7, 30, 30, 30];
+        assert!(!stamp_measured_widths(&mut stamped, &measured, false));
+        assert_eq!(stamped, [7, 30, 30, 30]);
+        // Stale evidence that only widens leaves every width measured.
+        let mut stamped = [7, 2, 6, 5];
+        assert!(stamp_measured_widths(&mut stamped, &measured, false));
+        assert_eq!(stamped, [7, 4, 6, 9]);
+        // Only a split's widening (baseline 0) is owed, and only once.
+        let rows = 5_000;
+        assert_eq!(
+            recalibrated_baseline(0, rows, false),
+            RECALIBRATION_OWED_ONCE
+        );
+        assert_eq!(
+            recalibrated_baseline(RECALIBRATION_OWED_ONCE, rows, false),
+            rows,
+            "the owed pass resets it however stale"
+        );
+        assert_eq!(
+            recalibrated_baseline(4_000, rows, false),
+            rows,
+            "a drain's wider law is accepted"
+        );
+        assert_eq!(recalibrated_baseline(0, rows, true), rows);
     }
 
     #[test]
