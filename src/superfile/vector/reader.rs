@@ -5174,14 +5174,20 @@ fn pool_wave_cap(pool: Option<&ThreadPool>) -> usize {
         .max(1)
 }
 
+/// Most of the connection's memory budget, in percent, that may be in use when
+/// a transposed copy is kept. The copies live as long as their reader and
+/// nothing takes them back, so the rest stays free for the reads of queries.
+const TRANSPOSED_CODES_SHARE_PERCENT: usize = 50;
+
 /// Per-cell cache of cluster codes in transposed (position-major)
 /// layout for the FastScan LUT scan — the codes counterpart of the
 /// routing layer's transposed centroid cache. Built lazily per cluster
 /// on the first scan that touches it (every later query reuses the
 /// blocks) and dropped with the reader, so its lifetime and footprint
 /// ride the reader cache. Each entry holds the RAII budget reservation
-/// that admitted it; a denied reservation keeps that cluster on the
-/// row-major estimator instead of evicting anything.
+/// that admitted it; a reservation past [`TRANSPOSED_CODES_SHARE_PERCENT`]
+/// is denied, which keeps that cluster on the row-major estimator instead of
+/// evicting anything.
 #[derive(Default)]
 pub(super) struct TransposedCodeCache {
     clusters: Mutex<HashMap<u32, TransposedCluster>>,
@@ -5249,19 +5255,21 @@ impl TransposedCodeCache {
         // no lock held across the transpose.
         let transposed_len = cnt.div_ceil(LUT_BLOCK_ROWS) * cb * LUT_BLOCK_ROWS;
         let reservation = match budget {
-            Some(b) => match b.try_reserve(transposed_len) {
-                Ok(r) => Some(r),
-                Err(_) => {
-                    self.budget_denied.store(true, AtomicOrdering::Relaxed);
-                    tracing::warn!(
-                        transposed_len,
-                        "vector scan: connection memory budget declined the \
+            Some(b) => {
+                match b.try_reserve_within_share(transposed_len, TRANSPOSED_CODES_SHARE_PERCENT) {
+                    Some(r) => Some(r),
+                    None => {
+                        self.budget_denied.store(true, AtomicOrdering::Relaxed);
+                        tracing::warn!(
+                            transposed_len,
+                            "vector scan: connection memory budget declined the \
                          transposed-code cache; this reader keeps the exact \
                          row-major estimator"
-                    );
-                    return None;
+                        );
+                        return None;
+                    }
                 }
-            },
+            }
             // No budget attached: measure-only, same as the cold path.
             None => None,
         };
@@ -13232,7 +13240,7 @@ pub(crate) mod tests {
                 .get_or_build(9, &codes, cnt, cb, Some(&tiny))
                 .is_none()
         );
-        assert_eq!(tiny.denials(), 1);
+        assert_eq!(tiny.used(), 0, "a declined build holds nothing");
         let roomy = ConnectionMemoryBudget::with_limit(1 << 20);
         assert!(
             denied
@@ -13252,6 +13260,31 @@ pub(crate) mod tests {
             roomy.used() > 0,
             "admitted bytes stay reserved by the entry"
         );
+    }
+
+    /// Copies of more codes than the budget holds stop at their share, and a
+    /// query's cold read still fits next to them.
+    #[tokio::test]
+    async fn transposed_codes_leave_room_for_a_cold_read() {
+        const LIMIT: u64 = 1 << 20;
+        const ROWS: usize = 1024;
+        const CODE_BYTES: usize = 96;
+        const CELLS: usize = 32;
+        let budget = ConnectionMemoryBudget::with_limit(LIMIT);
+        let codes = vec![0u8; ROWS * CODE_BYTES];
+        let cells: Vec<TransposedCodeCache> = (0..CELLS).map(|_| Default::default()).collect();
+        let kept = cells
+            .iter()
+            .filter(|cell| {
+                cell.get_or_build(0, &codes, ROWS, CODE_BYTES, Some(&budget))
+                    .is_some()
+            })
+            .count();
+        assert!(kept > 0 && kept < CELLS, "the share fills: {kept} kept");
+        budget
+            .admit_cold_read(LIMIT as usize * 2 / 5)
+            .await
+            .expect("a cold read fits next to the kept copies");
     }
 
     /// Keeps the `limit` highest-estimate rows; the survivor set matches
