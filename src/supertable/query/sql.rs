@@ -48,10 +48,12 @@
 //!
 //! **String result type.** String columns are always returned as
 //! `LargeUtf8`, regardless of how they are stored or scanned. The scan may
-//! run a non-FTS string column internally as `Utf8View` (a comparison
-//! optimization), but that view is coerced back to `LargeUtf8` at the plan
-//! output and never reaches a caller — a `SELECT`, `GROUP BY` key, or
-//! `MIN`/`MAX` over a string column always comes back `LargeUtf8`.
+//! run a string column internally as `Utf8View` (faster comparisons, and
+//! grouping keeps its keys in blocks), but that view is coerced back to
+//! `LargeUtf8` at the plan output and never reaches a caller: a `SELECT`,
+//! `GROUP BY` key, or `MIN`/`MAX` over a string column always comes back
+//! `LargeUtf8`. The coercion covers top-level columns only: a string nested in
+//! a list or struct, as from `array_agg(body)`, comes back as `Utf8View`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -144,7 +146,7 @@ use crate::{
 /// handle instead of recomputed per query. Cheap to clone (fields are `Arc`s).
 ///
 /// - `scalar`: id + scalar + FTS columns, no vectors. What the search TVFs bind to.
-/// - `scan`: `scalar` with non-FTS strings viewed as `Utf8View`
+/// - `scan`: `scalar` with strings viewed as `Utf8View`
 ///   (`view_string_schema`). What the provider plans against.
 /// - `scan_columns`: each `scan` column's index by name, so a lookup of the
 ///   few columns a predicate names does not search a wide schema by name.
@@ -182,9 +184,7 @@ pub(crate) fn build_sql_schemas(manifest: &ManifestSnapshot) -> SqlSchemas {
     // time like any unknown column. Field ids stay out of what SQL plans
     // against (`sql_schema`).
     let scalar = sql_schema(manifest.stored_schema());
-    let fts_configs = manifest.fts_configs();
-    let fts: HashSet<&str> = fts_configs.iter().map(|c| c.column.as_str()).collect();
-    let scan = view_string_schema(&scalar, &fts);
+    let scan = view_string_schema(&scalar);
     let mut scan_columns = HashMap::with_capacity(scan.fields().len());
     for (i, field) in scan.fields().iter().enumerate() {
         scan_columns.entry(field.name().clone()).or_insert(i);
@@ -3092,13 +3092,13 @@ mod tests {
         assert_eq!(col.value(0), "go");
     }
 
-    /// Unit: `build_sql_schemas` views the scan schema (non-FTS strings ->
-    /// `Utf8View`, FTS kept) and keeps the plain `scalar`. The walk done once
+    /// Unit: `build_sql_schemas` views the scan schema (strings ->
+    /// `Utf8View`) and keeps the plain `scalar`. The walk done once
     /// per table.
     #[test]
     fn build_sql_schemas_views_scan_and_keeps_scalar() {
         let s = build_sql_schemas(&ManifestSnapshot::empty(Arc::new(options_id_cat_title())));
-        // scan: `category` (non-FTS string) viewed; `title` (FTS) kept.
+        // scan: `category` and the full-text column `title` are both viewed.
         assert_eq!(
             s.scan()
                 .field_with_name("category")
@@ -3111,8 +3111,8 @@ mod tests {
                 .field_with_name("title")
                 .expect("title")
                 .data_type(),
-            &DataType::LargeUtf8,
-            "FTS column stays LargeUtf8 in the scan schema",
+            &DataType::Utf8View,
+            "a full-text column is viewed in the scan schema",
         );
         // scalar: no viewing.
         assert_eq!(

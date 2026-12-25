@@ -73,7 +73,7 @@ fn held_vector_bytes(column: &dyn Array, size: u64) -> u64 {
 ///   whatever it carries, roughly 13x under a `LargeUtf8` column of the
 ///   same strings. The capacity-based size is the closer answer, so these
 ///   use it. This matters here and not only in theory: the SQL provider
-///   retypes non-FTS string columns to `Utf8View` for the scan.
+///   retypes string columns to `Utf8View` for the scan.
 /// - **Offset-addressed children.** `ArrayData::slice` recurses into
 ///   children only for `Struct`, so a sliced `List` bills its whole shared
 ///   values array — the over-count this function exists to avoid. Lists
@@ -307,7 +307,7 @@ mod tests {
         // declares, and the view layout declares one 16-byte view buffer
         // with the payload buffers variadic — so a view column priced that
         // way reports 16 bytes a row however much text it carries. The SQL
-        // provider retypes non-FTS string columns to Utf8View, so this is
+        // provider retypes string columns to Utf8View, so this is
         // a shape the engine really sees.
         let view = StringViewArray::from(OUT_OF_LINE.to_vec());
         let large = LargeStringArray::from(OUT_OF_LINE.to_vec());
