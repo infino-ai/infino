@@ -86,6 +86,7 @@ use tokio::{
     task::JoinError,
     time::{self, sleep},
 };
+use tokio_util::sync::DropGuard;
 use tracing::{Instrument, Span, warn};
 
 use crate::{
@@ -433,10 +434,11 @@ const GROWTH_DIVISOR: u64 = 4;
 ///    statement waits a moment for more ([`ROOM_WAIT`]). Refused, and never run, if the process is
 ///    still over.
 ///  - over the limit while it runs: refused, unless giving back what a statement stopped lately
-///    freed, or what is kept between queries, brings the process back under. Left running while a
-///    larger statement accounts for the excess ([`StatementMemory::is_outweighed`]), as that one
-///    is being stopped, until the process is past the limit by [`tolerance`]. Refused as well if
-///    the process grows on while memory is given back ([`GROWTH_DIVISOR`]).
+///    freed, or what is kept between queries, brings the process back under. Left running while
+///    stopped statements' memory on its way back covers the excess, or while another statement is
+///    the one to stop ([`StatementMemory::weigh`]); past [`tolerance`], only while that one's
+///    refusal would bring the process back under. Refused as well if the process grows on while
+///    memory is given back ([`GROWTH_DIVISOR`]).
 ///  - it runs on a task of its own, limit or not, as work over cached data can finish in one poll:
 ///    a check in the same task would only run after it, and so would the caller's cancel. The task
 ///    keeps this call's span and `collector`.
@@ -470,8 +472,9 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
             stopped_statements_hold(),
         ));
     }
-    let running = NoteIfStopped(StatementMemory::start());
-    let unfinished = running.0.stop().clone().drop_guard();
+    let statement_memory = StatementMemory::start();
+    let unfinished = statement_memory.stop().clone().drop_guard();
+    let mut running = NoteIfStopped(statement_memory, Some(unfinished));
     let statement = stopping(Some(running.0.stop().clone()), statement);
     let statement = attached_to_future(collector, statement.in_current_span());
     let mut task = SpawnedTask::spawn(Arc::clone(&running.0).scope(statement));
@@ -482,10 +485,11 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                 (anon, limit) = passing(limit) => {
                     let excess = anon - limit;
                     let tolerance = tolerance(limit);
-                    if running.0.is_outweighed(excess, tolerance) {
-                        if excess < tolerance {
-                            continue;
-                        }
+                    let weight = running.0.weigh(anon, limit, tolerance);
+                    if weight.spared {
+                        continue;
+                    }
+                    if weight.outweighed {
                         return Err(over_process_limit(anon, limit));
                     }
                     // It may be what is growing, so it is stopped at once unless there is likely
@@ -502,7 +506,7 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
                     };
                     // A larger statement may have grown meanwhile, and be the one to stop.
                     if let Some(anon) = over
-                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit, tolerance))
+                        && !running.0.weigh(anon, limit, tolerance).spared
                     {
                         return Err(over_process_limit(anon, limit));
                     }
@@ -514,7 +518,9 @@ pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'stati
     .await;
     // A failure or a panic leaves the stop cancelled: what the statement started has no one left
     // to answer.
-    if matches!(finished, Ok(Ok(_))) {
+    if matches!(finished, Ok(Ok(_)))
+        && let Some(unfinished) = running.1.take()
+    {
         unfinished.disarm();
     }
     finished
@@ -579,8 +585,9 @@ async fn passing(limit: Option<u64>) -> (u64, u64) {
 }
 
 /// Notes the statement as stopped if it drops before the statement finished: refused, or cancelled
-/// by its caller.
-struct NoteIfStopped(Arc<StatementMemory>);
+/// by its caller. Its stop is cancelled after that, by the guard it holds, so no statement sees it
+/// stopped before what the process held at the stop is read.
+struct NoteIfStopped(Arc<StatementMemory>, Option<DropGuard>);
 
 impl Drop for NoteIfStopped {
     fn drop(&mut self) {

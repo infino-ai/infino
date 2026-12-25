@@ -522,14 +522,16 @@ pub(crate) fn held_pool() -> (ThreadPool, mpsc::Sender<()>) {
 /// tasks, one per worker, and another while the last one reached a worker that had not collected,
 /// up to [`COLLECT_WAKE_ROUNDS`]. A worker busy in a long poll is left to collect when it next
 /// parks. Returns at once; an ask while one is under way is covered by it. A no-op where the
-/// allocator does not keep freed memory per thread.
+/// allocator does not keep freed memory per thread. `then` runs once this ask's rounds end, or at
+/// once where there is nothing to collect; never for an ask covered by one under way.
 ///
 /// The count of workers that collected is reset before the ask is raised, so a worker finishing
 /// the previous ask in between counts twice and the rounds can end one worker early: that worker
 /// collects when it next parks.
-pub(crate) fn collect_on_query_workers() {
-    if let Some(runtime) = SHARED_IO_RUNTIME.get() {
-        QUERY_WORKER_ASKS.ask(runtime);
+pub(crate) fn collect_on_query_workers(then: impl FnOnce() + Send + 'static) {
+    match SHARED_IO_RUNTIME.get() {
+        Some(runtime) => QUERY_WORKER_ASKS.ask(runtime, then),
+        None => then(),
     }
 }
 
@@ -544,8 +546,12 @@ impl CollectAsks {
 
     /// Ask every worker of `runtime`, whose hooks answer these asks, for one forced collect: see
     /// [`collect_on_query_workers`].
-    fn ask(&'static self, runtime: &Arc<runtime::Runtime>) {
-        if !HANDS_BACK_PER_THREAD || self.waking.swap(true, Ordering::AcqRel) {
+    fn ask(&'static self, runtime: &Arc<runtime::Runtime>, then: impl FnOnce() + Send + 'static) {
+        if !HANDS_BACK_PER_THREAD {
+            then();
+            return;
+        }
+        if self.waking.swap(true, Ordering::AcqRel) {
             return;
         }
         self.collected.store(0, Ordering::Release);
@@ -578,6 +584,7 @@ impl CollectAsks {
                 );
             }
             self.waking.store(false, Ordering::Release);
+            then();
         }));
     }
 
@@ -648,7 +655,9 @@ mod tests {
         runtime.block_on(async {});
         let asked = ASKS.asked();
         thread::sleep(BESIDE_WAITS / 50);
-        ASKS.ask(&runtime);
+        let ended = Arc::new(AtomicBool::new(false));
+        let then = Arc::clone(&ended);
+        ASKS.ask(&runtime, move || then.store(true, Ordering::Release));
         assert!(ASKS.asked() > asked, "the ask was raised");
         assert!(
             !ASKS.waking.load(Ordering::Acquire),
@@ -665,6 +674,7 @@ mod tests {
             "{} of {workers} workers collected",
             ASKS.collected.load(Ordering::Acquire)
         );
+        assert!(ended.load(Ordering::Acquire), "what follows the rounds ran");
     }
 
     /// Blocking work on a runtime worker leaves the worker's other tasks running: with one worker,

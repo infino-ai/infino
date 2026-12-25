@@ -84,6 +84,10 @@ fn resting_bytes() -> u64 {
 
 /// A table `name(name, body)` with `body` full-text indexed; every body holds the word `common`.
 fn load(db: &Connection, name: &str) {
+    load_indexed(db, name, IndexSpec::new().fts("body"));
+}
+
+fn load_indexed(db: &Connection, name: &str, index: IndexSpec) {
     let schema = Arc::new(Schema::new(vec![
         Field::new("name", DataType::LargeUtf8, false),
         Field::new("body", DataType::LargeUtf8, false),
@@ -98,7 +102,7 @@ fn load(db: &Connection, name: &str) {
         ],
     )
     .expect("batch");
-    db.create_table(name, schema, IndexSpec::new().fts("body"))
+    db.create_table(name, schema, index)
         .expect("create")
         .append(&batch, None)
         .expect("append");
@@ -271,21 +275,35 @@ fn a_statement_that_fills_memory_is_the_one_refused() {
     refuses_only(HEAVY_QUERY);
 }
 
+/// Text with no index is scanned as views, which a sort takes in larger steps.
+#[test]
+fn a_statement_that_fills_memory_with_unindexed_text_is_the_one_refused() {
+    refuses_only_over(HEAVY_QUERY, IndexSpec::new());
+}
+
 #[test]
 fn a_statement_whose_result_fills_memory_is_the_one_refused() {
     refuses_only(LARGE_RESULT_QUERY);
 }
 
 /// Runs `heavy`, which passes the limit, beside light statements, and checks none of those is
-/// refused.
+/// refused, and that sparing them lets the process get no further past the limit than a statement
+/// alone does ([`OVERSHOOT_BOUND`]).
 fn refuses_only(heavy: &str) {
+    refuses_only_over(heavy, IndexSpec::new().fts("body"));
+}
+
+/// [`refuses_only`] over a table indexed by `index`.
+fn refuses_only_over(heavy: &str, index: IndexSpec) {
     let _turn = alone();
     let dir = TempDir::new().expect("tempdir");
     let db = connection(&dir);
-    load(&db, "docs");
+    load_indexed(&db, "docs", index);
     set_process_memory_limit(None);
     db.query_sql(LIGHT_QUERY).expect("no limit");
-    set_process_memory_limit(Some(resting_bytes() + SHARED_HEADROOM));
+    let limit = resting_bytes() + SHARED_HEADROOM;
+    set_process_memory_limit(Some(limit));
+    fs::write("/proc/self/clear_refs", RESET_PEAK).expect("reset the peak");
 
     let done = Arc::new(AtomicBool::new(false));
     let refused = Arc::new(AtomicUsize::new(0));
@@ -311,6 +329,8 @@ fn refuses_only(heavy: &str) {
         let err = db.query_sql(heavy).expect_err("passes the limit");
         assert!(is_process_limit_refusal(&err), "got {err:?}");
     }
+    thread::sleep(DRAINED_AFTER);
+    let past = peak_anon_bytes().saturating_sub(limit);
     done.store(true, Ordering::Relaxed);
     for client in clients {
         client.join().expect("client");
@@ -319,8 +339,9 @@ fn refuses_only(heavy: &str) {
         refused.load(Ordering::Relaxed),
         served.load(Ordering::Relaxed),
     );
-    assert!(served > 0);
+    assert!(served > 0, "{refused} refused");
     assert_eq!(refused, 0, "{served} served");
+    assert!(past <= OVERSHOOT_BOUND, "{} MiB past", past / MIB);
 }
 
 /// Less than the tables keep together.
