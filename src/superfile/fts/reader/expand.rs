@@ -25,7 +25,7 @@ use super::{
 };
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::superfile::fts::json_path::{
-    ColumnPaths, PathString, dictionary_paths, string_is_its_head, string_terms_start,
+    ColumnPaths, PathString, PathStrings, dictionary_paths, string_is_its_head, string_terms_start,
 };
 use crate::{
     memory::{ConnectionMemoryBudget, OverBudget, Reservation},
@@ -714,12 +714,12 @@ impl FtsReader {
         /// `paths` (as [`encode_path`] spells them) in this superfile, one
         /// list per path in order, each in lex order: every string as its
         /// string term holds it, with the rows holding it (see
-        /// [`PathString`]). One fetch of the dictionary and a walk of each
+        /// [`PathString`]), and the rows the index left partly unread (see
+        /// [`PathStrings`]). One fetch of the dictionary and a walk of each
         /// path's string terms, then one batched read of every listed term's
-        /// document frequency; no posting is decoded. A string the index left
-        /// out (see [`UNINDEXED_TERM`]) is not listed, nor is a number, a
-        /// boolean or a null, which have no value terms. Every list is empty
-        /// when `column` is not FTS-indexed here.
+        /// document frequency and the unread rows'; no posting is decoded. A
+        /// number, a boolean or a null has no value term and is not listed.
+        /// Every list is empty when `column` is not FTS-indexed here.
         ///
         /// [`encode_path`]: crate::superfile::fts::json_path::encode_path
         #[cfg(any(test, feature = "test-helpers"))]
@@ -728,9 +728,12 @@ impl FtsReader {
             column: &str,
             paths: &[&str],
             pool: Option<&ThreadPool>,
-        ) -> Result<Vec<Vec<PathString>>, FtsError> {
+        ) -> Result<PathStrings, FtsError> {
             if !self.has_column(column) {
-                return Ok(vec![Vec::new(); paths.len()]);
+                return Ok(PathStrings {
+                    paths: vec![Vec::new(); paths.len()],
+                    unindexed_rows: 0,
+                });
             }
             let dict_bytes = self.dict_bytes_async().await?;
             let starts: Vec<String> = paths.iter().map(|path| string_terms_start(path)).collect();
@@ -749,14 +752,12 @@ impl FtsReader {
             })
             .await
             .map_err(|_| FtsError::TaskDropped("json path strings"))??;
-            let terms: Vec<&str> = listed.iter().flatten().map(String::as_str).collect();
-            let mut rows = if terms.is_empty() {
-                Vec::new()
-            } else {
-                self.term_dfs(column, &terms).await?.0
-            }
-            .into_iter();
-            Ok(listed
+            let mut terms: Vec<&str> = listed.iter().flatten().map(String::as_str).collect();
+            terms.push(UNINDEXED_TERM);
+            let (mut rows, _) = self.term_dfs(column, &terms).await?;
+            let unindexed_rows = rows.pop().unwrap_or(0);
+            let mut rows = rows.into_iter();
+            let paths = listed
                 .iter()
                 .zip(&starts)
                 .map(|(terms, start)| {
@@ -773,7 +774,11 @@ impl FtsReader {
                         })
                         .collect()
                 })
-                .collect())
+                .collect();
+            Ok(PathStrings {
+                paths,
+                unindexed_rows,
+            })
         }
     }
 
@@ -1966,7 +1971,8 @@ mod tests {
 
     /// A path's strings are listed with the rows holding each, a string past
     /// a head's length by its head and marked as not whole. A number has no
-    /// value term, and another path's strings are not listed.
+    /// value term, another path's strings are not listed, and a document
+    /// that stops parsing part way is counted as partly unread.
     #[test]
     fn a_json_path_lists_its_strings_with_their_rows() {
         let long = "a".repeat(300);
@@ -1978,6 +1984,7 @@ mod tests {
             r#"{"user":{"name":7}}"#.to_owned(),
             format!(r#"{{"user":{{"name":"{long}"}}}}"#),
             format!(r#"{{"user":{{"name":"{near}"}}}}"#),
+            r#"{"user":{"name":"cy"#.to_owned(),
         ];
         let mut b = FtsBuilder::new();
         b.register_column_with_tokenizer(
@@ -2007,8 +2014,9 @@ mod tests {
             rows,
             whole,
         };
+        assert_eq!(listed.unindexed_rows, 1);
         assert_eq!(
-            listed[0],
+            listed.paths[0],
             vec![
                 string("a".repeat(STRING_HEAD_BYTES).as_str(), 1, false),
                 string("ann", 2, true),
@@ -2016,13 +2024,16 @@ mod tests {
                 string("bob", 1, true),
             ]
         );
-        assert_eq!(listed[1], vec![string("pro", 1, true)]);
-        assert!(listed[2].is_empty());
-        assert!(listed[3].is_empty());
+        assert_eq!(listed.paths[1], vec![string("pro", 1, true)]);
+        assert!(listed.paths[2].is_empty());
+        assert!(listed.paths[3].is_empty());
         assert_eq!(
             rt.block_on(r.json_path_strings("nope", &[&plan], None))
                 .expect("strings"),
-            vec![Vec::<PathString>::new()]
+            PathStrings {
+                paths: vec![Vec::new()],
+                unindexed_rows: 0,
+            }
         );
     }
 

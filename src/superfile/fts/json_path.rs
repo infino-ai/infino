@@ -494,6 +494,22 @@ pub struct PathString {
     pub whole: bool,
 }
 
+/// The strings one `json_path` column holds at some of its paths in one
+/// superfile ([`FtsReader::json_path_strings`]).
+///
+/// [`FtsReader::json_path_strings`]: crate::superfile::fts::reader::FtsReader::json_path_strings
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathStrings {
+    /// Each path's strings, in the order the paths were asked for, each
+    /// list in lex order of the heads.
+    pub paths: Vec<Vec<PathString>>,
+    /// Rows the index left partly unread (see [`UNINDEXED_TERM`]): a string
+    /// of theirs may be missing from `paths`, so the lists count every
+    /// string only when this is 0.
+    pub unindexed_rows: u64,
+}
+
 /// The start of every string term at `path`, which the strings' heads
 /// follow.
 #[cfg(any(test, feature = "test-helpers"))]
