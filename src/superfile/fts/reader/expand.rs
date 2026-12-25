@@ -24,7 +24,9 @@ use super::{
     work::MatchWork,
 };
 #[cfg(any(test, feature = "test-helpers"))]
-use crate::superfile::fts::json_path::{ColumnPaths, dictionary_paths};
+use crate::superfile::fts::json_path::{
+    ColumnPaths, PathString, dictionary_paths, string_is_its_head, string_terms_start,
+};
 use crate::{
     memory::{ConnectionMemoryBudget, OverBudget, Reservation},
     runtime_bridge::run_on_pool,
@@ -704,6 +706,52 @@ impl FtsReader {
                 paths: paths.into_iter().zip(rows).collect(),
                 unindexed_rows,
             })
+        }
+    }
+
+    test_visible! {
+        /// The strings `column`, a `json_path` column, holds at `path` (as
+        /// [`encode_path`] spells it) in this superfile, in lex order, each as
+        /// its string term holds it, with the rows holding it (see
+        /// [`PathString`]). One walk of the dictionary's terms under the
+        /// path's string terms, then one batched read of their document
+        /// frequencies; no posting is decoded. A string the index left out
+        /// (see [`UNINDEXED_TERM`]) is not listed, nor is a number, a boolean
+        /// or a null, which have no value terms. Empty when `column` is not
+        /// FTS-indexed here or holds no string at `path`.
+        ///
+        /// [`encode_path`]: crate::superfile::fts::json_path::encode_path
+        #[cfg(any(test, feature = "test-helpers"))]
+        async fn json_path_strings(
+            &self,
+            column: &str,
+            path: &str,
+            pool: Option<&ThreadPool>,
+        ) -> Result<Vec<PathString>, FtsError> {
+            let start = string_terms_start(path);
+            let terms = self
+                .terms_with_prefix(column, start.as_bytes(), pool)
+                .await?
+                .into_iter()
+                .map(|term| String::from_utf8(term).map_err(|_| non_utf8_key()))
+                .collect::<Result<Vec<String>, FtsError>>()?;
+            if terms.is_empty() {
+                return Ok(Vec::new());
+            }
+            let listed: Vec<&str> = terms.iter().map(String::as_str).collect();
+            let (rows, _) = self.term_dfs(column, &listed).await?;
+            Ok(terms
+                .iter()
+                .zip(rows)
+                .map(|(term, rows)| {
+                    let head = term[start.len()..].to_owned();
+                    PathString {
+                        whole: string_is_its_head(&head),
+                        head,
+                        rows,
+                    }
+                })
+                .collect())
         }
     }
 
@@ -1723,7 +1771,9 @@ mod tests {
             fts::{
                 bm25::Bm25Params,
                 builder::{FtsBuilder, SIDE_DICTIONARY_MAX_BYTES},
-                json_path::{JsonPathTokenizer, MAX_TERM_BYTES, PathStep, encode_path},
+                json_path::{
+                    JsonPathTokenizer, MAX_TERM_BYTES, PathStep, STRING_HEAD_BYTES, encode_path,
+                },
                 tokenize::{MAX_TOKEN_CHARS, SplitByNonAlphaTokenizer},
             },
             lazy_source::{LazyByteSource, LazyByteSourceError},
@@ -1890,6 +1940,68 @@ mod tests {
         assert_eq!(listed.unindexed_rows, 1);
         let missing = rt.block_on(r.json_paths("nope", None)).expect("paths");
         assert_eq!(missing, ColumnPaths::default());
+    }
+
+    /// A path's strings are listed with the rows holding each, a string past
+    /// a head's length by its head and marked as not whole. A number has no
+    /// value term, and another path's strings are not listed.
+    #[test]
+    fn a_json_path_lists_its_strings_with_their_rows() {
+        let long = "a".repeat(300);
+        let near = "b".repeat(STRING_HEAD_BYTES - 2);
+        let docs = [
+            r#"{"user":{"name":"ann"},"plan":"pro"}"#.to_owned(),
+            r#"{"user":{"name":"ann","age":3}}"#.to_owned(),
+            r#"{"user":{"name":"bob"}}"#.to_owned(),
+            r#"{"user":{"name":7}}"#.to_owned(),
+            format!(r#"{{"user":{{"name":"{long}"}}}}"#),
+            format!(r#"{{"user":{{"name":"{near}"}}}}"#),
+        ];
+        let mut b = FtsBuilder::new();
+        b.register_column_with_tokenizer(
+            "body".into(),
+            false,
+            Arc::new(JsonPathTokenizer::default()),
+            Bm25Params::STANDARD,
+        )
+        .expect("register column");
+        for (row, doc) in docs.iter().enumerate() {
+            b.add_doc(0, row as u32, doc).expect("add doc");
+        }
+        let blob = Bytes::from(b.finish().expect("finish"));
+        let json = r#"[{"name":"body","tokenizer":"json_path","k1":1.2,"b":0.75}]"#;
+        let r = FtsReader::open(blob, json).expect("open");
+        let rt = Runtime::new().expect("runtime");
+        let key = PathStep::Key;
+        let strings = |path: &str| {
+            rt.block_on(r.json_path_strings("body", path, None))
+                .expect("strings")
+        };
+        let string = |head: &str, rows: u64, whole: bool| PathString {
+            head: head.to_owned(),
+            rows,
+            whole,
+        };
+        assert_eq!(
+            strings(&encode_path(&[key("user"), key("name")])),
+            vec![
+                string("a".repeat(STRING_HEAD_BYTES).as_str(), 1, false),
+                string("ann", 2, true),
+                string(&near, 1, false),
+                string("bob", 1, true),
+            ]
+        );
+        assert_eq!(
+            strings(&encode_path(&[key("plan")])),
+            vec![string("pro", 1, true)]
+        );
+        assert!(strings(&encode_path(&[key("user"), key("age")])).is_empty());
+        assert!(strings(&encode_path(&[key("user")])).is_empty());
+        assert!(
+            rt.block_on(r.json_path_strings("nope", &encode_path(&[key("plan")]), None))
+                .expect("strings")
+                .is_empty()
+        );
     }
 
     #[test]
