@@ -2137,6 +2137,9 @@ async fn tombstone_rounds(
         let mut abandoned: Vec<(usize, RowId)> = Vec::new();
         let may_take_over = mem::take(&mut abandoned_seals);
         let mut landed_any = false;
+        // What landed this round, as (progress index, target, superfile, doc id),
+        // for the check below that the superfile is still the one that holds it.
+        let mut landed_now: Vec<(usize, RowId, Uuid, u32)> = Vec::new();
         for (superfile_id, hits) in doc_ids_in_superfile_map {
             let doc_ids: Vec<u32> = hits.iter().map(|&(doc_id, _)| doc_id).collect();
             // An update's bits must not read as deletes before the commit
@@ -2168,7 +2171,13 @@ async fn tombstone_rounds(
             {
                 SidecarCasOutcome::Landed => {
                     landed_any = true;
-                    for (_, idx) in hits {
+                    for (doc_id, idx) in hits {
+                        landed_now.push((
+                            idx,
+                            wal_cur.tombstone_progress[idx].target_id,
+                            superfile_id,
+                            doc_id,
+                        ));
                         wal_cur.tombstone_progress[idx].tombstoned_in_superfile =
                             Some(superfile_id);
                         wal_cur.tombstone_progress[idx].outcome = TombstoneOutcome::Tombstoned;
@@ -2207,6 +2216,52 @@ async fn tombstone_rounds(
         if sealed.is_empty() && abandoned.is_empty() {
             break;
         }
+        // A handle that is behind may have resolved a target to a superfile that
+        // a merge in another process has replaced, and whose deferred reclaim has
+        // since deleted it and its sidecar. The write above then found no
+        // sidecar, made one, and landed the bit on a superfile no reader opens:
+        // a delete reported done with its row still visible. So once the bits
+        // are down the manifest is read from storage, and where it moved the
+        // targets are resolved again: any that no longer sit where its bit went
+        // are settled again. A pointer that did not move costs one conditional
+        // read. A read that failed leaves nothing proven, so those bits are
+        // landed and checked again.
+        if !landed_now.is_empty() {
+            let moved: Vec<(usize, RowId, Uuid, u32)> = match refresh_for_round(supertable).await? {
+                RoundRefresh::Unchanged => Vec::new(),
+                RoundRefresh::Advanced => {
+                    let ids: Vec<RowId> = landed_now.iter().map(|landed| landed.1).collect();
+                    let now = resolve_all(inner, &ids).await?;
+                    landed_now
+                        .iter()
+                        .filter(|&&(_, target_id, superfile_id, doc_id)| {
+                            now.get(&target_id) != Some(&(superfile_id, doc_id))
+                        })
+                        .copied()
+                        .collect()
+                }
+                RoundRefresh::Failed => landed_now.clone(),
+            };
+            if !moved.is_empty() {
+                let unpublished = inner.tombstone_cache.as_ref().filter(|_| {
+                    wal_cur.op_kind == OpKind::Update && wal_cur.state == WalState::Intent
+                });
+                let mut replaced: HashSet<Uuid> = HashSet::new();
+                for &(idx, target_id, superfile_id, _) in &moved {
+                    let entry = &mut wal_cur.tombstone_progress[idx];
+                    entry.outcome = TombstoneOutcome::Pending;
+                    entry.tombstoned_in_superfile = None;
+                    sealed.push((idx, target_id));
+                    replaced.insert(superfile_id);
+                }
+                if let Some(cache) = unpublished {
+                    for superfile_id in replaced {
+                        cache.not_landed(wal_cur.wal_id.0, superfile_id);
+                    }
+                }
+                landed_any = landed_now.len() > moved.len();
+            }
+        }
         if landed_any {
             abandoned_rounds = 0;
         }
@@ -2221,7 +2276,7 @@ async fn tombstone_rounds(
                     targets: pending_batch_label(&abandoned),
                 });
             }
-            if !refresh_for_round(supertable).await? {
+            if refresh_for_round(supertable).await? == RoundRefresh::Failed {
                 // The manifest was not read, so no seal is vouched for.
                 abandoned_seals.clear();
                 sleep(Duration::from_millis(SEALED_RETRY_BASE_MS)).await;
@@ -2286,17 +2341,29 @@ async fn tombstone_rounds(
     Ok(())
 }
 
-/// Reads the manifest from storage for the next round of a tombstone phase.
-/// `Ok(false)` is a read that failed for a moment (storage hiccup): the
-/// handle keeps the manifest it had, and the caller must take no seal over
-/// on its word. A vanished pointer, a corrupt manifest or refused
-/// credentials are not retried and fail the phase.
-async fn refresh_for_round(supertable: &Supertable) -> Result<bool, TombstonePhaseError> {
+/// What reading the manifest from storage for a round of a tombstone phase
+/// found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoundRefresh {
+    /// The pointer had not moved since this handle last read it.
+    Unchanged,
+    /// The pointer had moved, and this handle now holds what it names.
+    Advanced,
+    /// The read failed for a moment (a storage hiccup): the handle keeps the
+    /// manifest it had, and the caller must take no seal over on its word.
+    Failed,
+}
+
+/// Reads the manifest from storage for the next round of a tombstone phase. A
+/// vanished pointer, a corrupt manifest or refused credentials are not
+/// retried and fail the phase.
+async fn refresh_for_round(supertable: &Supertable) -> Result<RoundRefresh, TombstonePhaseError> {
     match supertable.refresh().await {
-        Ok(_) => Ok(true),
+        Ok(true) => Ok(RoundRefresh::Advanced),
+        Ok(false) => Ok(RoundRefresh::Unchanged),
         Err(ManifestLoadError::Storage(e)) if !e.is_permission_denied() => {
             tracing::warn!("manifest refresh failed, retrying within the sealed budget: {e}");
-            Ok(false)
+            Ok(RoundRefresh::Failed)
         }
         Err(e) => Err(TombstonePhaseError::ManifestLoad(e)),
     }
@@ -5976,6 +6043,79 @@ mod tests {
                 n_not_found: 0,
             }
         );
+        let opened_after = Supertable::open(options()).expect("open");
+        assert_eq!(
+            visible_titles(&opened_after),
+            ["kept one", "kept three", "kept two"]
+        );
+    }
+
+    /// A delete on a handle that is behind lists a superfile a merge in another
+    /// process has replaced, and whose reclaim has deleted it with its sidecar.
+    /// The write finds no sidecar, which for a superfile never tombstoned is
+    /// also what a live one looks like, so it makes one and lands the bit on a
+    /// superfile no reader opens. The delete must notice that the manifest
+    /// moved and land the bit on the merged superfile that holds the row now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_delete_does_not_land_on_a_superfile_a_merge_replaced_and_reclaimed() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options = || default_supertable_options().with_storage(Arc::clone(&storage));
+        let compactor = Supertable::create(options()).expect("create");
+        for titles in [["doomed", "kept one"], ["kept two", "kept three"]] {
+            let mut writer = compactor.writer().expect("writer");
+            writer.append(&build_title_batch(&titles)).expect("append");
+            writer.commit().expect("commit");
+        }
+        let behind = Supertable::open(options()).expect("open");
+        let inputs: Vec<Uuid> = behind
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .iter()
+            .map(|entry| entry.superfile_id)
+            .collect();
+        let doomed = id_of_title(&behind, "doomed");
+
+        let prepared = compactor
+            .prepare_compaction_job(
+                CompactionJob {
+                    inputs: inputs.clone(),
+                    ..CompactionJob::default()
+                },
+                Duration::from_millis(tombstones_admin::DEFAULT_STALE_SEAL_TIMEOUT_MS),
+            )
+            .await
+            .expect("prepare");
+        compactor
+            .commit_compaction_batch(vec![prepared])
+            .await
+            .expect("the merge commits");
+        // The reclaim: the replaced superfiles' sidecars, and their seals with
+        // them, are gone. The handle that is behind still lists them.
+        for input in &inputs {
+            storage
+                .delete(&WalStore::tombstones_path(*input))
+                .await
+                .expect("reclaim the sidecar");
+        }
+
+        let ws = WalStore::new(Arc::clone(&storage));
+        let (wal, etag) = create_delete_wal(&ws, 210, &[doomed]).await;
+        let (outcome, _, _) = run_tombstone_phase(&behind, &ws, &wal, &etag)
+            .await
+            .expect("tombstone phase");
+        assert_eq!(
+            outcome,
+            TombstonePhaseOutcome::Applied {
+                n_tombstoned: 1,
+                n_not_found: 0,
+            }
+        );
+        // The sidecar the write made on a replaced superfile is an orphan the
+        // sweep removes; what counts is that the row is gone for every reader.
         let opened_after = Supertable::open(options()).expect("open");
         assert_eq!(
             visible_titles(&opened_after),
