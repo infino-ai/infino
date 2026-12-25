@@ -25,18 +25,38 @@
 //! reads to tell an operation that failed because the store failed it from one that should have
 //! succeeded.
 //!
-//! Calls go through in the order they arrive: the seed decides faults, not the interleaving of
-//! concurrent callers, so two runs of one seed under threads draw the same faults only when their
-//! calls arrive in the same order.
+//! A store from [`SimStore::new`] answers calls in the order they arrive, so the seed decides the
+//! faults but not how concurrent callers interleave. One from [`SimStore::scheduled`] also decides
+//! the interleaving of its actors ([`SimStore::actor`]): a call waits until every unfinished actor
+//! is waiting on all the calls it has made, then the seed picks the actor whose call goes next.
+//! Now and then it stalls an actor about to make a conditional write instead, as a process paused
+//! just before it commits would be. Between calls the actors run on their own threads, untouched.
+//! A call counts from the moment the store's method is called, so when one operation makes several
+//! at once the driver waits for all of them and lets them through in the order made.
+//!
+//! Two kinds of call are made in an order no seed decides, so a seed can replay differently where
+//! they occur:
+//! - calls an operation makes after some other wait inside a fan-out, such as a task the engine
+//!   spawns per call (a table's term-index uploads) or a CPU wave, which are made in the threads'
+//!   order;
+//! - a second attempt the engine sends once a call has been out for a while, since time a call
+//!   spends waiting for its turn counts toward that.
+//!
+//! An actor parks only at the store. One that waits on anything else first, such as a call it
+//! made and has not awaited, or a lock or a load another actor holds across a store call, never
+//! parks, and after [`HANG`] the run is reported hung rather than left to hang.
 
 use std::{
     collections::BTreeMap,
     error::Error as StdError,
     fmt::{Debug, Formatter, Result as FmtResult},
+    future::Future,
     mem,
     ops::Range,
-    sync::{Arc, Mutex, MutexGuard},
-    time::SystemTime,
+    pin::Pin,
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime},
 };
 
 use async_trait::async_trait;
@@ -46,11 +66,31 @@ use object_store::{
     UploadPart,
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
+use tokio::sync::oneshot;
 
 use crate::{
     storage::{ObjectMeta, StorageError, StorageProvider},
     test_helpers::fault_storage::{FaultKind, guard},
 };
+
+/// How long the scheduler waits, with calls waiting and no actor making, finishing or queuing a
+/// call, before it calls the run hung: it stops scheduling, lets every call through, and
+/// [`SimStore::hung`] says so. Well above the writers' longest backoff.
+const HANG: Duration = Duration::from_secs(30);
+
+/// The chance that an actor picked to make a conditional write stalls instead: it is passed over
+/// for the next [`STALL_PICKS`] picks while another actor has a call waiting, as a process paused
+/// just before it commits would be. Without stalls, a writer held between writing its manifest
+/// list and swapping the pointer for long enough for its peers to make several calls is too rare
+/// for a few seeds to reach.
+const STALL_CHANCE: f64 = 0.1;
+
+/// Picks a stalled actor is passed over for.
+const STALL_PICKS: usize = 20;
+
+/// Mixed into the seed for the scheduler's generator, so the order it picks and the faults the
+/// store draws come from separate streams.
+const SCHEDULE_SALT: u64 = 0x5eed_5eed;
 
 /// Name the multipart errors carry, as `object_store` asks of a store.
 const STORE_NAME: &str = "simulated";
@@ -145,6 +185,8 @@ impl SimFaults {
 pub struct SimCall {
     pub op: SimOp,
     pub uri: String,
+    /// The actor that made the call ([`SimStore::actor`]); none for a call on the store itself.
+    pub actor: Option<usize>,
     /// The fault the call drew, if any.
     pub fault: Option<FaultKind>,
 }
@@ -194,7 +236,7 @@ impl State {
     }
 
     /// Draw the fault, if any, for a call of `op` on `uri`, and record the call.
-    fn draw(&mut self, op: SimOp, uri: &str) -> Option<FaultKind> {
+    fn draw(&mut self, op: SimOp, uri: &str, actor: Option<usize>) -> Option<FaultKind> {
         let holds = self.objects.contains_key(uri);
         let open: Vec<FaultKind> = self
             .faults
@@ -205,15 +247,16 @@ impl State {
             .collect();
         let fault = (!open.is_empty() && self.rng.random_bool(self.faults.rate))
             .then(|| open[self.rng.random_range(0..open.len())]);
-        self.record(op, uri, fault);
+        self.record(op, uri, actor, fault);
         fault
     }
 
     /// Record a call of `op` on `uri` that met `fault`.
-    fn record(&mut self, op: SimOp, uri: &str, fault: Option<FaultKind>) {
+    fn record(&mut self, op: SimOp, uri: &str, actor: Option<usize>, fault: Option<FaultKind>) {
         self.history.push(SimCall {
             op,
             uri: uri.to_owned(),
+            actor,
             fault,
         });
     }
@@ -227,10 +270,283 @@ impl State {
     }
 }
 
-/// See the module docs. Build with [`SimStore::new`] and pass the `Arc` anywhere an
-/// `Arc<dyn StorageProvider>` goes.
+/// What a store call answers with, boxed as the trait's methods return it.
+type Answer<'f, T> = Pin<Box<dyn Future<Output = Result<T, StorageError>> + Send + 'f>>;
+
+/// One actor's place in the schedule.
+#[derive(Default)]
+struct ActorTurns {
+    /// Set when the actor's [`SimActor`] is dropped: the driver stops waiting for it to call.
+    finished: bool,
+    /// Its calls made and not yet finished, waiting for their turn or not ([`Made`]).
+    made: usize,
+    /// The number the actor's next call is made with: its calls go through in the order made.
+    next_made: u64,
+    /// Its calls waiting for their turn, by the number each was made with.
+    waiting: BTreeMap<u64, (SimOp, oneshot::Sender<()>)>,
+    /// Picks left for which the actor is stalled ([`STALL_CHANCE`]).
+    stalled_for: usize,
+}
+
+impl ActorTurns {
+    /// The waiting call to let through next: the first made, so the order does not depend on
+    /// which of an operation's concurrent calls was first polled.
+    fn next(&mut self) -> Option<(u64, oneshot::Sender<()>)> {
+        self.waiting
+            .pop_first()
+            .map(|(number, (_, go))| (number, go))
+    }
+
+    /// Whether the actor is held at the store: every call it has made is waiting, so nothing it
+    /// does can change until the driver lets one through.
+    fn parked(&self) -> bool {
+        !self.waiting.is_empty() && self.waiting.len() == self.made
+    }
+}
+
+/// Every actor's place in the schedule.
+#[derive(Default)]
+struct Turns {
+    actors: Vec<ActorTurns>,
+    /// The actor and number of the call let through, from then until it holds the store's state
+    /// or is dropped, so the next call let through cannot reach the state first.
+    in_flight: Option<(usize, u64)>,
+    /// Counts every call made, finished or queued, so the driver can tell a slow run from a hung
+    /// one ([`HANG`]).
+    changes: u64,
+    /// Set when the store is dropped or the run hangs: every call goes through at once.
+    stopped: bool,
+    /// Set when the run hung ([`SimStore::hung`]).
+    hung: bool,
+}
+
+impl Turns {
+    /// Whether the driver may let a call through: none is in flight, every unfinished actor is
+    /// parked, and every call a finished actor has made is waiting, so no actor can make or reach
+    /// another call and change the choice.
+    fn ready(&self) -> bool {
+        self.in_flight.is_none()
+            && self.actors.iter().any(|actor| !actor.waiting.is_empty())
+            && self.actors.iter().all(|actor| {
+                actor.parked() || (actor.finished && actor.waiting.len() == actor.made)
+            })
+    }
+}
+
+/// Lets a [`SimStore`]'s actors' calls through one at a time. A call counts from the moment the
+/// engine makes it, before anything polls it ([`Made`]). The driver waits until every unfinished
+/// actor is parked, then the seed picks an actor that is not stalled ([`STALL_CHANCE`]), and that
+/// actor's earliest-made waiting call goes through, unless it is a conditional write and the
+/// seed stalls the actor instead. The order therefore depends on the seed and on what each actor
+/// calls, not on when the calls arrive.
+#[derive(Default)]
+struct Scheduler {
+    turns: Mutex<Turns>,
+    changed: Condvar,
+}
+
+/// A call's turn. It ends when the call holds the store's state, which lets the driver pick the
+/// next call.
+struct Turn<'a>(Option<&'a Scheduler>);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        if let Some(scheduler) = self.0 {
+            guard(&scheduler.turns).in_flight = None;
+            scheduler.changed.notify_all();
+        }
+    }
+}
+
+/// A call counted from the moment the engine makes it until it finishes or is dropped: the
+/// actor, and the number it was made with. While it lives, its actor is not parked unless the
+/// call is waiting.
+struct Made(Option<(Arc<Scheduler>, usize, u64)>);
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        if let Some((scheduler, actor, number)) = &self.0 {
+            let mut turns = guard(&scheduler.turns);
+            let made = &mut turns.actors[*actor];
+            made.made -= 1;
+            // A call dropped while it waits gives up its place.
+            made.waiting.remove(number);
+            // One dropped after it was let through, before it reached the state, gives up its turn.
+            if turns.in_flight == Some((*actor, *number)) {
+                turns.in_flight = None;
+            }
+            turns.changes += 1;
+            drop(turns);
+            scheduler.changed.notify_all();
+        }
+    }
+}
+
+impl Scheduler {
+    /// Count a call by `actor` as made. A call with no actor, or on a store with no scheduler,
+    /// is not counted and goes at once.
+    fn made(scheduler: Option<&Arc<Self>>, actor: Option<usize>) -> Made {
+        let (Some(scheduler), Some(actor)) = (scheduler, actor) else {
+            return Made(None);
+        };
+        let mut turns = guard(&scheduler.turns);
+        let made = &mut turns.actors[actor];
+        made.made += 1;
+        let number = made.next_made;
+        made.next_made += 1;
+        turns.changes += 1;
+        Made(Some((Arc::clone(scheduler), actor, number)))
+    }
+
+    /// Wait for the turn of the call `made`. On a stopped scheduler it goes at once.
+    async fn turn(made: &Made, op: SimOp) -> Turn<'_> {
+        let Some((scheduler, actor, number)) = &made.0 else {
+            return Turn(None);
+        };
+        let (go, turn) = oneshot::channel();
+        {
+            let mut turns = guard(&scheduler.turns);
+            if turns.stopped {
+                return Turn(None);
+            }
+            turns.actors[*actor].waiting.insert(*number, (op, go));
+            turns.changes += 1;
+        }
+        scheduler.changed.notify_all();
+        match turn.await {
+            Ok(()) => Turn(Some(scheduler)),
+            // The scheduler stopped and dropped the call's place: it goes ahead unscheduled.
+            Err(_) => Turn(None),
+        }
+    }
+
+    /// Add an actor, numbered in the order added.
+    fn add_actor(&self) -> usize {
+        let mut turns = guard(&self.turns);
+        turns.actors.push(ActorTurns::default());
+        turns.actors.len() - 1
+    }
+
+    /// Stop waiting for `actor` to call, once its [`SimActor`] is dropped.
+    fn finish(&self, actor: usize) {
+        guard(&self.turns).actors[actor].finished = true;
+        self.changed.notify_all();
+    }
+
+    /// The driver: let calls through as [`Scheduler`] says, the actor picked by `rng`, until
+    /// stopped. A run that waits [`HANG`] with calls waiting and nothing changing is hung.
+    fn drive(&self, mut rng: StdRng) {
+        let mut turns = guard(&self.turns);
+        let mut deadline = Instant::now() + HANG;
+        let mut seen = turns.changes;
+        loop {
+            if turns.stopped {
+                for actor in &mut turns.actors {
+                    while let Some((_, go)) = actor.next() {
+                        let _ = go.send(());
+                    }
+                }
+                return;
+            }
+            if !turns.ready() {
+                let any_waiting = turns.actors.iter().any(|actor| !actor.waiting.is_empty());
+                let now = Instant::now();
+                if !any_waiting || turns.changes != seen {
+                    seen = turns.changes;
+                    deadline = now + HANG;
+                } else if now >= deadline {
+                    turns.hung = true;
+                    turns.stopped = true;
+                    continue;
+                }
+                turns = self
+                    .changed
+                    .wait_timeout(turns, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
+                continue;
+            }
+            let waiting: Vec<usize> = (0..turns.actors.len())
+                .filter(|&actor| !turns.actors[actor].waiting.is_empty())
+                .collect();
+            let running: Vec<usize> = waiting
+                .iter()
+                .copied()
+                .filter(|&actor| turns.actors[actor].stalled_for == 0)
+                .collect();
+            let choices = if running.is_empty() {
+                &waiting
+            } else {
+                &running
+            };
+            let actor = choices[rng.random_range(0..choices.len())];
+            for other in &mut turns.actors {
+                other.stalled_for = other.stalled_for.saturating_sub(1);
+            }
+            let at_swap = turns.actors[actor]
+                .waiting
+                .first_key_value()
+                .is_some_and(|(_, (op, _))| *op == SimOp::PutIfMatch);
+            if at_swap && rng.random_bool(STALL_CHANCE) {
+                turns.actors[actor].stalled_for = STALL_PICKS;
+                continue;
+            }
+            if let Some((number, go)) = turns.actors[actor].next() {
+                // A call whose caller gave up has nothing to let through.
+                turns.in_flight = go.send(()).is_ok().then_some((actor, number));
+            }
+            deadline = Instant::now() + HANG;
+        }
+    }
+
+    fn stop(&self) {
+        guard(&self.turns).stopped = true;
+        self.changed.notify_all();
+    }
+}
+
+/// See the module docs. Build with [`SimStore::new`] or [`SimStore::scheduled`] and pass the `Arc`
+/// anywhere an `Arc<dyn StorageProvider>` goes.
 pub struct SimStore {
     state: Arc<Mutex<State>>,
+    scheduler: Option<Arc<Scheduler>>,
+    /// The actor this view of the store calls for ([`SimStore::actor`]); none for the store itself,
+    /// whose calls are not scheduled.
+    actor: Option<usize>,
+    /// The scheduler's driver, joined when the store itself is dropped.
+    driver: Option<JoinHandle<()>>,
+}
+
+impl Drop for SimStore {
+    fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            if let Some(scheduler) = &self.scheduler {
+                scheduler.stop();
+            }
+            let _ = driver.join();
+        }
+    }
+}
+
+/// One actor on a scheduled store: hand [`SimActor::storage`] to the handle the actor uses, and
+/// drop the actor when it has made its last call.
+pub struct SimActor {
+    store: Arc<SimStore>,
+}
+
+impl SimActor {
+    /// The store as this actor calls it.
+    pub fn storage(&self) -> Arc<dyn StorageProvider> {
+        Arc::clone(&self.store) as Arc<dyn StorageProvider>
+    }
+}
+
+impl Drop for SimActor {
+    fn drop(&mut self) {
+        if let (Some(scheduler), Some(actor)) = (&self.store.scheduler, self.store.actor) {
+            scheduler.finish(actor);
+        }
+    }
 }
 
 impl Debug for SimStore {
@@ -243,14 +559,72 @@ impl SimStore {
     /// An empty store whose faults are drawn from `faults` by a generator seeded with `seed`.
     pub fn new(seed: u64, faults: SimFaults) -> Arc<Self> {
         Arc::new(Self {
-            state: Arc::new(Mutex::new(State {
-                objects: BTreeMap::new(),
-                version: 0,
-                rng: StdRng::seed_from_u64(seed),
-                faults,
-                history: Vec::new(),
-            })),
+            state: Self::state(seed, faults),
+            scheduler: None,
+            actor: None,
+            driver: None,
         })
+    }
+
+    /// As [`SimStore::new`], but the calls of its actors ([`SimStore::actor`]) go through one at a
+    /// time, in an order the seed picks (see [`Scheduler`]). Add every actor before any of them
+    /// calls. Calls on the store itself are not scheduled; make them before the actors start or
+    /// after they finish.
+    pub fn scheduled(seed: u64, faults: SimFaults) -> Arc<Self> {
+        let scheduler = Arc::new(Scheduler::default());
+        let driving = Arc::clone(&scheduler);
+        let rng = StdRng::seed_from_u64(seed ^ SCHEDULE_SALT);
+        let driver = thread::Builder::new()
+            .name("sim-store-scheduler".into())
+            .spawn(move || driving.drive(rng))
+            .expect("spawn the scheduler");
+        Arc::new(Self {
+            state: Self::state(seed, faults),
+            scheduler: Some(scheduler),
+            actor: None,
+            driver: Some(driver),
+        })
+    }
+
+    /// A new actor on this store. On a store from [`SimStore::new`] its calls go through as they
+    /// arrive.
+    pub fn actor(&self) -> SimActor {
+        let actor = self
+            .scheduler
+            .as_ref()
+            .map(|scheduler| scheduler.add_actor());
+        SimActor {
+            store: Arc::new(Self {
+                state: Arc::clone(&self.state),
+                scheduler: self.scheduler.clone(),
+                actor,
+                driver: None,
+            }),
+        }
+    }
+
+    /// The store as a caller that is not an actor calls it: on a scheduled store its calls go
+    /// through unscheduled.
+    pub fn storage(self: &Arc<Self>) -> Arc<dyn StorageProvider> {
+        Arc::clone(self) as Arc<dyn StorageProvider>
+    }
+
+    /// Whether the scheduler gave up waiting for an actor to call ([`HANG`]) and let every call
+    /// through: a run that hung is not one the seed decided.
+    pub fn hung(&self) -> bool {
+        self.scheduler
+            .as_ref()
+            .is_some_and(|scheduler| guard(&scheduler.turns).hung)
+    }
+
+    fn state(seed: u64, faults: SimFaults) -> Arc<Mutex<State>> {
+        Arc::new(Mutex::new(State {
+            objects: BTreeMap::new(),
+            version: 0,
+            rng: StdRng::seed_from_u64(seed),
+            faults,
+            history: Vec::new(),
+        }))
     }
 
     /// Draw every later call's fault from `faults`, uploads already begun included.
@@ -264,10 +638,23 @@ impl SimStore {
         guard(&self.state).history.clone()
     }
 
-    /// The state, with the fault for a call of `op` on `uri` drawn and recorded.
-    fn call(&self, op: SimOp, uri: &str) -> (MutexGuard<'_, State>, Option<FaultKind>) {
+    /// Count a call on this view of the store as made by its actor ([`Made`]).
+    fn made(&self) -> Made {
+        Scheduler::made(self.scheduler.as_ref(), self.actor)
+    }
+
+    /// The state, once the call has its turn, with the fault for a call of `op` on `uri` drawn and
+    /// recorded.
+    async fn call<'a>(
+        &'a self,
+        made: &'a Made,
+        op: SimOp,
+        uri: &str,
+    ) -> (MutexGuard<'a, State>, Option<FaultKind>) {
+        let turn = Scheduler::turn(made, op).await;
         let mut state = guard(&self.state);
-        let fault = state.draw(op, uri);
+        drop(turn);
+        let fault = state.draw(op, uri, self.actor);
         (state, fault)
     }
 }
@@ -334,112 +721,179 @@ fn answer_read<T>(
 
 #[async_trait]
 impl StorageProvider for SimStore {
-    async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
-        let (state, fault) = self.call(SimOp::Head, uri);
-        answer_read(&state, fault, uri, |object| Ok(object.meta()))
-    }
-
-    async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
-        let (state, fault) = self.call(SimOp::Get, uri);
-        answer_read(&state, fault, uri, |object| {
-            Ok((object.bytes.clone(), object.meta()))
+    fn head<'s, 'u, 'f>(&'s self, uri: &'u str) -> Answer<'f, ObjectMeta>
+    where
+        's: 'f,
+        'u: 'f,
+        Self: 'f,
+    {
+        let made = self.made();
+        Box::pin(async move {
+            let (state, fault) = self.call(&made, SimOp::Head, uri).await;
+            answer_read(&state, fault, uri, |object| Ok(object.meta()))
         })
     }
 
-    async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
-        let (state, fault) = self.call(SimOp::GetRange, uri);
-        answer_read(&state, fault, uri, |object| {
-            let len = object.bytes.len() as u64;
-            if range.start > range.end || range.end > len {
-                let source: Box<dyn StdError + Send + Sync> =
-                    format!("range {range:?} past the object's {len} bytes").into();
-                return Err(StorageError::Permanent {
-                    uri: uri.into(),
-                    source,
-                });
+    fn get<'s, 'u, 'f>(&'s self, uri: &'u str) -> Answer<'f, (Bytes, ObjectMeta)>
+    where
+        's: 'f,
+        'u: 'f,
+        Self: 'f,
+    {
+        let made = self.made();
+        Box::pin(async move {
+            let (state, fault) = self.call(&made, SimOp::Get, uri).await;
+            answer_read(&state, fault, uri, |object| {
+                Ok((object.bytes.clone(), object.meta()))
+            })
+        })
+    }
+
+    fn get_range<'s, 'u, 'f>(&'s self, uri: &'u str, range: Range<u64>) -> Answer<'f, Bytes>
+    where
+        's: 'f,
+        'u: 'f,
+        Self: 'f,
+    {
+        let made = self.made();
+        Box::pin(async move {
+            let (state, fault) = self.call(&made, SimOp::GetRange, uri).await;
+            answer_read(&state, fault, uri, |object| {
+                let len = object.bytes.len() as u64;
+                if range.start > range.end || range.end > len {
+                    let source: Box<dyn StdError + Send + Sync> =
+                        format!("range {range:?} past the object's {len} bytes").into();
+                    return Err(StorageError::Permanent {
+                        uri: uri.into(),
+                        source,
+                    });
+                }
+                Ok(object.bytes.slice(range.start as usize..range.end as usize))
+            })
+        })
+    }
+
+    fn put_atomic<'s, 'u, 'f>(&'s self, uri: &'u str, bytes: Bytes) -> Answer<'f, Option<String>>
+    where
+        's: 'f,
+        'u: 'f,
+        Self: 'f,
+    {
+        let made = self.made();
+        Box::pin(async move {
+            let (mut state, fault) = self.call(&made, SimOp::PutAtomic, uri).await;
+            if let Some(error) = fault.and_then(|f| refusal(f, uri)) {
+                return Err(error);
             }
-            Ok(object.bytes.slice(range.start as usize..range.end as usize))
+            if state.objects.contains_key(uri) {
+                state.refused_first();
+                return Err(precondition_failed(uri));
+            }
+            let etag = state.write(uri, bytes);
+            after_landing(fault, uri, Some(etag), || Err(precondition_failed(uri)))
         })
     }
 
-    async fn put_atomic(&self, uri: &str, bytes: Bytes) -> Result<Option<String>, StorageError> {
-        let (mut state, fault) = self.call(SimOp::PutAtomic, uri);
-        if let Some(error) = fault.and_then(|f| refusal(f, uri)) {
-            return Err(error);
-        }
-        if state.objects.contains_key(uri) {
-            state.refused_first();
-            return Err(precondition_failed(uri));
-        }
-        let etag = state.write(uri, bytes);
-        after_landing(fault, uri, Some(etag), || Err(precondition_failed(uri)))
-    }
-
-    async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
-        let (mut state, fault) = self.call(SimOp::PutOverwrite, uri);
-        if let Some(error) = fault.and_then(|f| refusal(f, uri)) {
-            return Err(error);
-        }
-        state.write(uri, bytes.clone());
-        after_landing(fault, uri, (), || {
-            state.write(uri, bytes);
-            Ok(())
+    fn put_overwrite<'s, 'u, 'f>(&'s self, uri: &'u str, bytes: Bytes) -> Answer<'f, ()>
+    where
+        's: 'f,
+        'u: 'f,
+        Self: 'f,
+    {
+        let made = self.made();
+        Box::pin(async move {
+            let (mut state, fault) = self.call(&made, SimOp::PutOverwrite, uri).await;
+            if let Some(error) = fault.and_then(|f| refusal(f, uri)) {
+                return Err(error);
+            }
+            state.write(uri, bytes.clone());
+            after_landing(fault, uri, (), || {
+                state.write(uri, bytes);
+                Ok(())
+            })
         })
     }
 
-    async fn put_if_match(
-        &self,
-        uri: &str,
+    fn put_if_match<'s, 'u, 'e, 'f>(
+        &'s self,
+        uri: &'u str,
         bytes: Bytes,
-        expected_etag: Option<&str>,
-    ) -> Result<Option<String>, StorageError> {
-        let (mut state, fault) = self.call(SimOp::PutIfMatch, uri);
-        if let Some(error) = fault.and_then(|f| refusal(f, uri)) {
-            return Err(error);
-        }
-        let current = state.objects.get(uri).map(|object| object.etag.as_str());
-        if current != expected_etag {
-            state.refused_first();
-            return Err(precondition_failed(uri));
-        }
-        let etag = state.write(uri, bytes);
-        // Issued again, the write carries the token the first issue replaced.
-        after_landing(fault, uri, Some(etag), || Err(precondition_failed(uri)))
+        expected_etag: Option<&'e str>,
+    ) -> Answer<'f, Option<String>>
+    where
+        's: 'f,
+        'u: 'f,
+        'e: 'f,
+        Self: 'f,
+    {
+        let made = self.made();
+        Box::pin(async move {
+            let (mut state, fault) = self.call(&made, SimOp::PutIfMatch, uri).await;
+            if let Some(error) = fault.and_then(|f| refusal(f, uri)) {
+                return Err(error);
+            }
+            let current = state.objects.get(uri).map(|object| object.etag.as_str());
+            if current != expected_etag {
+                state.refused_first();
+                return Err(precondition_failed(uri));
+            }
+            let etag = state.write(uri, bytes);
+            // Issued again, the write carries the token the first issue replaced.
+            after_landing(fault, uri, Some(etag), || Err(precondition_failed(uri)))
+        })
     }
 
     async fn put_multipart(&self, uri: &str) -> Result<Box<dyn MultipartUpload>, StorageError> {
         Ok(Box::new(SimUpload {
             store: Arc::clone(&self.state),
+            scheduler: self.scheduler.clone(),
+            actor: self.actor,
             uri: uri.to_owned(),
             parts: Arc::new(Mutex::new(Vec::new())),
             completed: false,
         }))
     }
 
-    async fn delete(&self, uri: &str) -> Result<(), StorageError> {
-        let (mut state, fault) = self.call(SimOp::Delete, uri);
-        if let Some(error) = fault.and_then(|f| refusal(f, uri)) {
-            return Err(error);
-        }
-        state.objects.remove(uri);
-        // Deleting is idempotent, so issuing it again answers as the first issue did.
-        after_landing(fault, uri, (), || Ok(()))
+    fn delete<'s, 'u, 'f>(&'s self, uri: &'u str) -> Answer<'f, ()>
+    where
+        's: 'f,
+        'u: 'f,
+        Self: 'f,
+    {
+        let made = self.made();
+        Box::pin(async move {
+            let (mut state, fault) = self.call(&made, SimOp::Delete, uri).await;
+            if let Some(error) = fault.and_then(|f| refusal(f, uri)) {
+                return Err(error);
+            }
+            state.objects.remove(uri);
+            // Deleting is idempotent, so issuing it again answers as the first issue did.
+            after_landing(fault, uri, (), || Ok(()))
+        })
     }
 
-    async fn list_with_prefix_metadata(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<(String, ObjectMeta)>, StorageError> {
-        let (state, fault) = self.call(SimOp::List, prefix);
-        if let Some(error) = fault.and_then(|f| refusal(f, prefix)) {
-            return Err(error);
-        }
-        Ok(state
-            .objects
-            .range(prefix.to_owned()..)
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .map(|(key, object)| (key.clone(), object.meta()))
-            .collect())
+    fn list_with_prefix_metadata<'s, 'u, 'f>(
+        &'s self,
+        prefix: &'u str,
+    ) -> Answer<'f, Vec<(String, ObjectMeta)>>
+    where
+        's: 'f,
+        'u: 'f,
+        Self: 'f,
+    {
+        let made = self.made();
+        Box::pin(async move {
+            let (state, fault) = self.call(&made, SimOp::List, prefix).await;
+            if let Some(error) = fault.and_then(|f| refusal(f, prefix)) {
+                return Err(error);
+            }
+            Ok(state
+                .objects
+                .range(prefix.to_owned()..)
+                .take_while(|(key, _)| key.starts_with(prefix))
+                .map(|(key, object)| (key.clone(), object.meta()))
+                .collect())
+        })
     }
 }
 
@@ -447,6 +901,8 @@ impl StorageProvider for SimStore {
 /// object as one overwrite and draws its fault then.
 struct SimUpload {
     store: Arc<Mutex<State>>,
+    scheduler: Option<Arc<Scheduler>>,
+    actor: Option<usize>,
     uri: String,
     parts: Arc<Mutex<Vec<Bytes>>>,
     /// Whether the upload has landed. A store keeps the object an upload completed, and refuses
@@ -483,35 +939,46 @@ impl MultipartUpload for SimUpload {
         })
     }
 
-    async fn complete(&mut self) -> ObjectStoreResult<PutResult> {
-        let mut state = guard(&self.store);
-        if self.completed {
-            state.record(SimOp::PutMultipart, &self.uri, None);
-            return Err(upload_error(UPLOAD_COMPLETED));
-        }
-        let fault = state.draw(SimOp::PutMultipart, &self.uri);
-        // A refused complete lands nothing and keeps the parts, so the caller can complete again.
-        if let Some(refused) = fault.and_then(|f| refusal(f, &self.uri)) {
-            return Err(upload_error(&refused.to_string()));
-        }
-        let mut bytes = BytesMut::new();
-        for part in mem::take(&mut *guard(&self.parts)) {
-            bytes.extend_from_slice(&part);
-        }
-        let etag = state.write(&self.uri, bytes.freeze());
-        self.completed = true;
-        match fault {
-            Some(FaultKind::LandedThenFailed) => Err(upload_error("landed, then failed")),
-            // Completing again finds the upload already completed. A store that settles that
-            // answer to success would be kinder; the sim keeps the error, so a caller is tested
-            // against it.
-            Some(FaultKind::ResponseLost) => Err(upload_error(UPLOAD_COMPLETED)),
-            _ => Ok(PutResult {
-                e_tag: Some(etag),
-                version: None,
-                extensions: Default::default(),
-            }),
-        }
+    fn complete<'s, 'f>(
+        &'s mut self,
+    ) -> Pin<Box<dyn Future<Output = ObjectStoreResult<PutResult>> + Send + 'f>>
+    where
+        's: 'f,
+        Self: 'f,
+    {
+        let made = Scheduler::made(self.scheduler.as_ref(), self.actor);
+        Box::pin(async move {
+            let turn = Scheduler::turn(&made, SimOp::PutMultipart).await;
+            let mut state = guard(&self.store);
+            drop(turn);
+            if self.completed {
+                state.record(SimOp::PutMultipart, &self.uri, self.actor, None);
+                return Err(upload_error(UPLOAD_COMPLETED));
+            }
+            let fault = state.draw(SimOp::PutMultipart, &self.uri, self.actor);
+            // A refused complete lands nothing and keeps the parts, so the caller can complete again.
+            if let Some(refused) = fault.and_then(|f| refusal(f, &self.uri)) {
+                return Err(upload_error(&refused.to_string()));
+            }
+            let mut bytes = BytesMut::new();
+            for part in mem::take(&mut *guard(&self.parts)) {
+                bytes.extend_from_slice(&part);
+            }
+            let etag = state.write(&self.uri, bytes.freeze());
+            self.completed = true;
+            match fault {
+                Some(FaultKind::LandedThenFailed) => Err(upload_error("landed, then failed")),
+                // Completing again finds the upload already completed. A store that settles that
+                // answer to success would be kinder; the sim keeps the error, so a caller is tested
+                // against it.
+                Some(FaultKind::ResponseLost) => Err(upload_error(UPLOAD_COMPLETED)),
+                _ => Ok(PutResult {
+                    e_tag: Some(etag),
+                    version: None,
+                    extensions: Default::default(),
+                }),
+            }
+        })
     }
 
     async fn abort(&mut self) -> ObjectStoreResult<()> {
@@ -522,7 +989,9 @@ impl MultipartUpload for SimUpload {
 
 #[cfg(test)]
 mod tests {
+    use futures::{future::join_all, poll};
     use object_store::PutPayload;
+    use tokio::time::{sleep, timeout};
 
     use super::*;
     use crate::test_helpers::cas_conformance::cas_conformance;
@@ -533,8 +1002,27 @@ mod tests {
     /// Calls a determinism test makes.
     const CALLS: usize = 200;
 
+    /// Actors the scheduling tests run at once.
+    const ACTORS: usize = 4;
+
+    /// Rounds of calls each of those actors makes, one after another.
+    const ROUNDS_PER_ACTOR: usize = 4;
+
+    /// Calls each actor makes at once in a round.
+    const CALLS_PER_ROUND: usize = 3;
+
+    /// Times the scheduling test reruns a seed, each to the same order.
+    const REPLAYS: usize = 20;
+
     /// Fault rate of the determinism test: high, so its calls draw many faults.
     const DETERMINISM_FAULT_RATE: f64 = 0.3;
+
+    /// How long a call may take to go through on a scheduled store before a test calls it
+    /// stuck: far under [`HANG`], so a stuck scheduler fails the test rather than recovering.
+    const GOES_WITHIN: Duration = Duration::from_secs(5);
+
+    /// How often a test looks at the scheduler while waiting for it to let a call through.
+    const LOOK_EVERY: Duration = Duration::from_millis(1);
 
     /// A store that draws `fault` on every call it applies to.
     fn always(fault: FaultKind) -> Arc<SimStore> {
@@ -752,5 +1240,83 @@ mod tests {
             store.list_with_prefix("a/").await.expect("list"),
             vec!["a/1".to_owned(), "a/2".to_owned()]
         );
+    }
+
+    /// The keys `ACTORS` actors create on a store scheduled by `seed`, in the order the store
+    /// answered them. Each actor makes its creates in rounds of several at once, as an operation
+    /// that fans out does.
+    async fn scheduled_order(seed: u64) -> Vec<String> {
+        let store = SimStore::scheduled(seed, SimFaults::none());
+        let actors: Vec<SimActor> = (0..ACTORS).map(|_| store.actor()).collect();
+        let calls: Vec<_> = actors
+            .into_iter()
+            .enumerate()
+            .map(|(a, actor)| {
+                tokio::spawn(async move {
+                    let storage = actor.storage();
+                    for round in 0..ROUNDS_PER_ACTOR {
+                        let keys: Vec<String> = (0..CALLS_PER_ROUND)
+                            .map(|c| format!("a{a}r{round}c{c}"))
+                            .collect();
+                        let creates = keys
+                            .iter()
+                            .map(|key| storage.put_atomic(key, Bytes::from_static(b"x")));
+                        for created in join_all(creates).await {
+                            created.expect("create");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for call in calls {
+            call.await.expect("actor");
+        }
+        assert!(!store.hung());
+        store.history().into_iter().map(|call| call.uri).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scheduled_store_answers_its_actors_in_an_order_the_seed_decides() {
+        let order = scheduled_order(SEED).await;
+        assert_eq!(order.len(), ACTORS * ROUNDS_PER_ACTOR * CALLS_PER_ROUND);
+        for _ in 0..REPLAYS {
+            assert_eq!(scheduled_order(SEED).await, order);
+        }
+        assert_ne!(scheduled_order(SEED + 1).await, order);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scheduled_actor_keeps_the_cas_contract() {
+        let store = SimStore::scheduled(SEED, SimFaults::none());
+        let actor = store.actor();
+        cas_conformance(actor.storage().as_ref(), "pointer", true).await;
+    }
+
+    /// A call dropped after the driver let it through, before it reached the store, as the loser
+    /// of a hedge is, must give its turn back, or no later call ever goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_call_dropped_after_its_turn_came_gives_the_turn_back() {
+        let store = SimStore::scheduled(SEED, SimFaults::none());
+        let scheduler = Arc::clone(store.scheduler.as_ref().expect("scheduled"));
+        let actor = store.actor();
+        let storage = actor.storage();
+        let mut dropped = storage.put_atomic("dropped", Bytes::from_static(b"x"));
+        assert!(poll!(&mut dropped).is_pending(), "it waits for its turn");
+        timeout(GOES_WITHIN, async {
+            while guard(&scheduler.turns).in_flight.is_none() {
+                sleep(LOOK_EVERY).await;
+            }
+        })
+        .await
+        .expect("the driver lets the call through");
+        drop(dropped);
+        timeout(
+            GOES_WITHIN,
+            storage.put_atomic("next", Bytes::from_static(b"x")),
+        )
+        .await
+        .expect("the next call goes")
+        .expect("create");
+        assert!(!store.hung());
     }
 }
