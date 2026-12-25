@@ -715,10 +715,11 @@ impl FtsReader {
         /// list per path in order, each in lex order: every string as its
         /// string term holds it, with the rows holding it (see
         /// [`PathString`]), and the rows the index left partly unread (see
-        /// [`PathStrings`]). One fetch of the dictionary and a walk of each
-        /// path's string terms, then one batched read of every listed term's
-        /// document frequency and the unread rows'; no posting is decoded. A
-        /// number, a boolean or a null has no value term and is not listed.
+        /// [`PathStrings`]). One fetch and one opening of the dictionary, a
+        /// walk of each path's string terms, then one batched read of every
+        /// listed term's document frequency and the unread rows'; no posting
+        /// is decoded. A number, a boolean or a null has no value term and is
+        /// not listed.
         /// Every list is empty when `column` is not FTS-indexed here.
         ///
         /// [`encode_path`]: crate::superfile::fts::json_path::encode_path
@@ -740,10 +741,11 @@ impl FtsReader {
             let owned = column.to_owned();
             let walked = starts.clone();
             let listed = run_on_pool(pool, "json path strings", move || {
+                let dict = FtsReader::open_dict(&dict_bytes)?;
                 walked
                     .iter()
                     .map(|start| {
-                        collect_terms_with_prefix(&dict_bytes, &owned, start.as_bytes())?
+                        collect_terms_with_prefix_from(&dict, &owned, start.as_bytes())
                             .into_iter()
                             .map(|term| String::from_utf8(term).map_err(|_| non_utf8_key()))
                             .collect::<Result<Vec<String>, FtsError>>()
