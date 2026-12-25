@@ -895,7 +895,7 @@ pub(crate) mod test_support {
         time::{Duration, Instant},
     };
 
-    use arrow_array::{LargeStringArray, RecordBatch};
+    use arrow_array::{ArrayRef, LargeStringArray, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -1363,45 +1363,38 @@ pub(crate) mod test_support {
     /// vector blob. Needed to drive the cold-fetch promote down its vector-hole path, where the
     /// blob stays on the block cache instead of the mmap.
     pub(crate) fn tiny_vector_superfile_bytes() -> Bytes {
-        let schema = Arc::new(Schema::new(vec![decimal128_id_field("doc_id")]));
-        let opts = BuilderOptions::new(
-            schema.clone(),
-            "doc_id",
-            vec![],
-            vec![default_vector_config("emb", 7)],
-        );
-        let mut b = SuperfileBuilder::new(opts).expect("builder");
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(decimal128_ids(vec![10u64, 11]))])
-            .expect("batch");
-        // Two rows on distinct axes so IVF clustering has something to place.
-        let mut embeddings = vec![0.0f32; 2 * 16];
-        embeddings[0] = 1.0;
-        embeddings[16 + 1] = 1.0;
-        b.add_batch(&batch, &[embeddings.as_slice()])
-            .expect("add_batch");
-        Bytes::from(b.finish().expect("finish"))
+        tiny_vector_superfile(false)
     }
 
     /// Like [`tiny_vector_superfile_bytes`] with a full-text index on a title column too, so a copy
     /// missing its vector blob still holds a section with CRCs of its own.
     pub(crate) fn tiny_text_vector_superfile_bytes() -> Bytes {
-        let schema = Arc::new(Schema::new(vec![
-            decimal128_id_field("doc_id"),
-            Field::new("title", DataType::LargeUtf8, false),
-        ]));
+        tiny_vector_superfile(true)
+    }
+
+    /// Two rows with a 16-dim vector column, and a full-text-indexed title column if `with_title`.
+    fn tiny_vector_superfile(with_title: bool) -> Bytes {
+        let mut fields = vec![decimal128_id_field("doc_id")];
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(decimal128_ids(vec![10u64, 11]))];
+        let mut fts = Vec::new();
+        if with_title {
+            fields.push(Field::new("title", DataType::LargeUtf8, false));
+            columns.push(Arc::new(LargeStringArray::from(vec![
+                "alpha beta",
+                "beta gamma",
+            ])));
+            fts.push(FtsConfig::new("title"));
+        }
+        let schema = Arc::new(Schema::new(fields));
         let opts = BuilderOptions::new(
             schema.clone(),
             "doc_id",
-            vec![FtsConfig::new("title")],
+            fts,
             vec![default_vector_config("emb", 7)],
         );
         let mut b = SuperfileBuilder::new(opts).expect("builder");
-        let titles = LargeStringArray::from(vec!["alpha beta", "beta gamma"]);
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![Arc::new(decimal128_ids(vec![10u64, 11])), Arc::new(titles)],
-        )
-        .expect("batch");
+        let batch = RecordBatch::try_new(schema, columns).expect("batch");
+        // Two rows on distinct axes so IVF clustering has something to place.
         let mut embeddings = vec![0.0f32; 2 * 16];
         embeddings[0] = 1.0;
         embeddings[16 + 1] = 1.0;
