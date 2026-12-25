@@ -24,7 +24,7 @@
 //! separate cache).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::{self, File, TryLockError},
     io,
     mem::size_of,
@@ -380,6 +380,7 @@ struct SectionCell {
     offset: u64,
     n_cent: u32,
     dim: u32,
+    has_rows: bool,
 }
 
 /// One hydrated centroid-section generation: the section bytes spilled to
@@ -421,6 +422,48 @@ impl CentroidSection {
         let mut buf = vec![0u8; len];
         self.spill.as_file().read_exact_at(&mut buf, cell.offset)?;
         Ok(Some(buf))
+    }
+
+    /// The fine centroids of one superfile, each with its `flat` cluster id:
+    /// its position across the superfile's cells, in the order the section and
+    /// the superfile both list them. Leaves out the cells in `superseded`, cells
+    /// without rows and cells of dimension 0, whose clusters still count toward
+    /// later ids. Empty for a superfile that is not split into cells.
+    pub(crate) fn fine_cluster_vectors(
+        &self,
+        superfile_id: Uuid,
+        column: FieldId,
+        superseded: Option<&BTreeSet<u32>>,
+    ) -> io::Result<Vec<(u32, Vec<f32>)>> {
+        let mut out = Vec::new();
+        let mut base = 0u32;
+        for cell in self
+            .cells
+            .get(&(superfile_id, column))
+            .into_iter()
+            .flatten()
+        {
+            let Some(cell_id) = cell.cell_id else {
+                continue;
+            };
+            let first = base;
+            base += cell.n_cent;
+            if cell.dim == 0
+                || !cell.has_rows
+                || superseded.is_some_and(|cells| cells.contains(&cell_id))
+            {
+                continue;
+            }
+            let Some(centroids) = self.read_cell(superfile_id, column, cell.cell_id)? else {
+                continue;
+            };
+            out.extend(
+                (first..)
+                    .zip(centroids.chunks_exact(cell.dim as usize))
+                    .map(|(flat, centroid)| (flat, centroid.to_vec())),
+            );
+        }
+        Ok(out)
     }
 
     /// Every fine centroid the section holds for `column`, each tagged with
@@ -593,6 +636,7 @@ pub(crate) async fn fetch_centroid_section(
                     offset: cursor,
                     n_cent: cell.clusters.n_cent,
                     dim: cell.clusters.dim,
+                    has_rows: cell.clusters.counts.iter().any(|&count| count > 0),
                 });
                 cursor += cell.clusters.n_cent as u64 * cell.clusters.dim as u64 * 4;
             }
@@ -1168,6 +1212,36 @@ mod tests {
         },
         test_helpers::fid,
     };
+
+    /// A cell of dimension 0 is left out, and the cell after it keeps its
+    /// cluster id.
+    #[test]
+    fn fine_cluster_vectors_skips_a_cell_of_dimension_zero() {
+        let superfile_id = Uuid::from_u128(1);
+        let column = fid("emb");
+        let centroid = [1.0f32, 2.0];
+        let spill = NamedTempFile::new().expect("spill");
+        let bytes: Vec<u8> = centroid.iter().flat_map(|x| x.to_le_bytes()).collect();
+        fs::write(spill.path(), bytes).expect("write centroid");
+        let cell = |cell_id, dim| SectionCell {
+            cell_id: Some(cell_id),
+            offset: 0,
+            n_cent: 1,
+            dim,
+            has_rows: true,
+        };
+        let section = CentroidSection {
+            uri: String::new(),
+            spill,
+            cells: HashMap::from([((superfile_id, column), vec![cell(0, 0), cell(1, 2)])]),
+        };
+
+        let vectors = section
+            .fine_cluster_vectors(superfile_id, column, None)
+            .expect("read section");
+
+        assert_eq!(vectors, vec![(1, centroid.to_vec())]);
+    }
 
     /// A spill whose lock is free was left by an exited process and is
     /// removed when the next spill is created; a spill a live handle holds,

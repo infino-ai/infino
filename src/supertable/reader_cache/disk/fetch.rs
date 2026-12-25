@@ -2447,7 +2447,8 @@ mod tests {
     }
 
     /// Push the idle-entry cap down to one entry and run it, with a second lazy entry so the
-    /// table is over the cap. Returns that second entry's file.
+    /// table is over the cap. The store needs a heap budget with no room to spare, or the cap
+    /// drops nothing. Returns that second entry's file.
     fn run_the_cap_over(store: &Arc<DiskCacheStore>) -> SuperfileUri {
         let other = SuperfileUri::new_v4();
         store.install_block_entry_for_test(other, dummy_block_source(store, other));
@@ -2810,6 +2811,7 @@ mod tests {
     #[tokio::test]
     async fn a_download_survives_its_entry_being_dropped_and_the_file_reopened() {
         let (_dir, store, recording) = recording_store(None);
+        store.use_heap_budget(HeapBudget::with_budget(None));
         let (uri, _) = put_tiny_superfile(&recording).await;
         let permit = hold_fill_slot(&store).await;
         warm_open(&store, &uri).await;
@@ -2848,6 +2850,7 @@ mod tests {
     #[tokio::test]
     async fn a_downloading_files_entry_stays_charged_over_the_cap() {
         let (_dir, store, recording) = recording_store(None);
+        store.use_heap_budget(HeapBudget::with_budget(None));
         let (uri, size) = put_tiny_superfile(&recording).await;
         let permit = hold_fill_slot(&store).await;
         warm_open(&store, &uri).await;
@@ -2878,6 +2881,7 @@ mod tests {
     async fn each_file_is_downloaded_once_over_the_cap() {
         const FILES: usize = 4;
         let (_dir, store, recording) = recording_store(None);
+        store.use_heap_budget(HeapBudget::with_budget(None));
         store.set_lazy_entry_cap(1);
         let mut uris = Vec::new();
         for _ in 0..FILES {
@@ -3081,6 +3085,7 @@ mod tests {
     #[tokio::test]
     async fn a_download_for_a_file_nobody_has_open_does_not_evict() {
         let (_dir, store, recording) = recording_store(None);
+        store.use_heap_budget(HeapBudget::with_budget(None));
         let (uri, _) = put_tiny_superfile(&recording).await;
         let permit = hold_fill_slot(&store).await;
         warm_open(&store, &uri).await;
@@ -3111,6 +3116,7 @@ mod tests {
     #[tokio::test]
     async fn a_corrupt_download_does_not_land() {
         let (_dir, store, recording) = recording_store(None);
+        store.use_heap_budget(HeapBudget::with_budget(None));
         let (uri, _) = put_tiny_superfile(&recording).await;
         let permit = hold_fill_slot(&store).await;
         warm_open(&store, &uri).await;
