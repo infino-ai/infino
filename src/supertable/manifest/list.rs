@@ -2050,9 +2050,8 @@ impl FtsSummaryAgg {
     /// Merge `other` into `self` — the union the part-level aggregate forms
     /// across a part's superfiles:
     ///
-    /// - **bloom**: bit-OR of the two filters (a term in either is in the
-    ///   union). Both must share a shape; a mismatch can't be unioned soundly,
-    ///   so the merged bloom drops to `None`.
+    /// - **bloom**: bit-OR of the two filters at the smaller one's block count
+    ///   (see [`Bloom::union_all`]); a term in either is in the union.
     /// - **term range**: widened to span both — `(min(mins), max(maxes))` lex.
     /// - **distinct count**: a deferred planner hint; takes the larger side.
     ///
@@ -2066,13 +2065,12 @@ impl FtsSummaryAgg {
     /// bloom-less superfiles. The term range keeps the identity rule: an
     /// absent range means an empty column, which widens nothing.
     ///
-    /// Folding `merge` over a part's superfiles yields the same bloom-union and
-    /// range-union as [`crate::supertable::manifest::aggregates`]'s rollup; the
-    /// `n_terms_distinct` hint differs (here the larger side, vs. the rollup's
-    /// current placeholder `0`).
+    /// The rollup in [`crate::supertable::manifest::aggregates`] folds a
+    /// part's superfiles through this, so `n_terms_distinct` there is the
+    /// largest side's too.
     pub fn merge_with(&mut self, other: &FtsSummaryAgg) {
         self.term_bloom = match (self.term_bloom.take(), other.term_bloom.as_ref()) {
-            (Some(a), Some(b)) => union_blooms(&a, b),
+            (Some(a), Some(b)) => Bloom::union_all(&[&a, b]),
             _ => None,
         };
         self.term_range = match (self.term_range.take(), other.term_range.as_ref()) {
@@ -2090,34 +2088,6 @@ impl FtsSummaryAgg {
         self.length_stats = ColumnLengthStats::fold(self.length_stats, other.length_stats);
         // A merged summary covers files built at different averages.
         self.baked_avgdl = None;
-    }
-
-    /// Merge two per-FTS-column summary tables
-    /// (`BTreeMap<String, FtsSummaryAgg>`), folding `other` into `into`.
-    ///
-    /// Column **union**: a column present only in `other` is inserted; a
-    /// column present in both is merged per-column via
-    /// [`FtsSummaryAgg::merge`]. Folding this over a set of per-part
-    /// tables yields the table-level aggregate.
-    ///
-    /// If a shared column's bloom shapes are incompatible (merge yields `None`),
-    /// the column is **dropped** from `into` rather than kept with a `None`
-    /// bloom — an absent column is "no info" to the pruner (always keep), which
-    /// is conservative and equivalent.
-    pub fn merge(
-        into: &mut BTreeMap<FieldId, FtsSummaryAgg>,
-        other: &BTreeMap<FieldId, FtsSummaryAgg>,
-    ) {
-        for (col, other_agg) in other {
-            if let Some(existing) = into.get_mut(col) {
-                existing.merge_with(other_agg);
-                if existing.term_bloom.is_none() {
-                    into.remove(col);
-                }
-            } else {
-                into.insert(*col, other_agg.clone());
-            }
-        }
     }
 
     /// Build the per-superfile summary for one column from its freshly-built
@@ -2178,24 +2148,6 @@ impl FtsSummaryAgg {
             None => false,
         }
     }
-}
-
-/// Bit-OR two blooms into their union. Per-superfile blooms are sized to their
-/// own distinct-term count, so a part can hold heterogeneous sizes; fold both
-/// down to the smaller block count first (block-blooms down-fold losslessly for
-/// may-contain) so the union is still valid. This preserves part-level skip
-/// even when a part mixes bloom sizes.
-fn union_blooms(a: &Bloom, b: &Bloom) -> Option<Bloom> {
-    let target = a.n_blocks().min(b.n_blocks());
-    let mut ab = a.folded_to(target)?.to_bytes();
-    let bb = b.folded_to(target)?.to_bytes();
-    if ab.len() != bb.len() {
-        return None;
-    }
-    for (x, y) in ab.iter_mut().zip(bb.iter()) {
-        *x |= *y;
-    }
-    Bloom::from_bytes(&ab)
 }
 
 // ---------- Errors ----------
@@ -6524,190 +6476,6 @@ mod tests {
             matches!(err, ListParseError::BadFieldValue("id_range[1]", _)),
             "expected BadFieldValue, got {err:?}"
         );
-    }
-
-    // ----- Tests for FtsSummaryAgg::merge_tables -----
-
-    #[test]
-    fn fts_merge_empty_into_and_empty_other() {
-        let mut into = BTreeMap::new();
-        let other = BTreeMap::new();
-        FtsSummaryAgg::merge(&mut into, &other);
-        assert!(into.is_empty());
-    }
-
-    #[test]
-    fn fts_merge_empty_into_adopts_other() {
-        let mut into = BTreeMap::new();
-        let mut other = BTreeMap::new();
-        let mut b = super::super::bloom::BloomBuilder::with_n_blocks(16);
-        b.insert(b"test");
-        let bloom = b.finish();
-        let summary = FtsSummaryAgg {
-            term_bloom: Some(bloom),
-            n_terms_distinct: 42,
-            term_range: Some((b"apple".to_vec(), b"zebra".to_vec())),
-            length_stats: None,
-            baked_avgdl: None,
-        };
-        other.insert(fid("col1"), summary.clone());
-        FtsSummaryAgg::merge(&mut into, &other);
-        assert_eq!(into.len(), 1);
-        assert_eq!(into[&fid("col1")], summary);
-    }
-
-    #[test]
-    fn fts_merge_preserves_columns_only_in_into() {
-        let mut into = BTreeMap::new();
-        let other = BTreeMap::new();
-        let mut b = super::super::bloom::BloomBuilder::with_n_blocks(16);
-        b.insert(b"test");
-        let bloom = b.finish();
-        let summary = FtsSummaryAgg {
-            term_bloom: Some(bloom),
-            n_terms_distinct: 10,
-            term_range: Some((b"a".to_vec(), b"z".to_vec())),
-            length_stats: None,
-            baked_avgdl: None,
-        };
-        into.insert(fid("only_in_into"), summary.clone());
-        FtsSummaryAgg::merge(&mut into, &other);
-        assert_eq!(into.len(), 1);
-        assert_eq!(into[&fid("only_in_into")], summary);
-    }
-
-    #[test]
-    fn fts_merge_tables_merges_shared_columns() {
-        let mut into = BTreeMap::new();
-        let mut other = BTreeMap::new();
-        let mut b1 = super::super::bloom::BloomBuilder::with_n_blocks(16);
-        b1.insert(b"test1");
-        let bloom1 = b1.finish();
-        let mut b2 = super::super::bloom::BloomBuilder::with_n_blocks(16);
-        b2.insert(b"test2");
-        let bloom2 = b2.finish();
-        let summary1 = FtsSummaryAgg {
-            term_bloom: Some(bloom1),
-            n_terms_distinct: 10,
-            term_range: Some((b"apple".to_vec(), b"mango".to_vec())),
-            length_stats: None,
-            baked_avgdl: None,
-        };
-        let summary2 = FtsSummaryAgg {
-            term_bloom: Some(bloom2),
-            n_terms_distinct: 15,
-            term_range: Some((b"banana".to_vec(), b"zebra".to_vec())),
-            length_stats: None,
-            baked_avgdl: None,
-        };
-        into.insert(fid("shared"), summary1);
-        other.insert(fid("shared"), summary2);
-        FtsSummaryAgg::merge(&mut into, &other);
-        assert_eq!(into.len(), 1);
-        // After merge: ranges should widen, distinct count should be max
-        let merged = &into[&fid("shared")];
-        assert_eq!(merged.n_terms_distinct, 15);
-        assert_eq!(
-            merged.term_range.as_ref().expect("should be present").0,
-            b"apple"
-        ); // min
-        assert_eq!(
-            merged.term_range.as_ref().expect("should be present").1,
-            b"zebra"
-        ); // max
-    }
-
-    #[test]
-    fn fts_merge_folds_column_on_bloom_shape_mismatch() {
-        let mut into = BTreeMap::new();
-        let mut other = BTreeMap::new();
-        let mut b1 = super::super::bloom::BloomBuilder::with_n_blocks(16);
-        b1.insert(b"test1");
-        let bloom1 = b1.finish();
-        let mut b2 = super::super::bloom::BloomBuilder::with_n_blocks(8);
-        b2.insert(b"test2");
-        let bloom2 = b2.finish();
-        let summary1 = FtsSummaryAgg {
-            term_bloom: Some(bloom1),
-            n_terms_distinct: 10,
-            term_range: Some((b"a".to_vec(), b"z".to_vec())),
-            length_stats: None,
-            baked_avgdl: None,
-        };
-        let summary2 = FtsSummaryAgg {
-            term_bloom: Some(bloom2),
-            n_terms_distinct: 15,
-            term_range: Some((b"a".to_vec(), b"z".to_vec())),
-            length_stats: None,
-            baked_avgdl: None,
-        };
-        into.insert(fid("col"), summary1);
-        other.insert(fid("col"), summary2);
-        FtsSummaryAgg::merge(&mut into, &other);
-        // Mismatched shapes fold to the smaller and union — the column survives.
-        let merged = into.get(&fid("col")).expect("column kept via fold+union");
-        let bloom = merged.term_bloom.as_ref().expect("folded union bloom");
-        assert_eq!(bloom.n_blocks(), 8, "folded to the smaller block count");
-        assert!(bloom.contains(b"test1"));
-        assert!(bloom.contains(b"test2"));
-    }
-
-    #[test]
-    fn fts_merge_union_of_columns() {
-        let mut into = BTreeMap::new();
-        let mut other = BTreeMap::new();
-        let mut b = super::super::bloom::BloomBuilder::with_n_blocks(16);
-        b.insert(b"test");
-        let bloom = b.finish();
-        into.insert(
-            fid("col1"),
-            FtsSummaryAgg {
-                term_bloom: Some(bloom.clone()),
-                n_terms_distinct: 10,
-                term_range: Some((b"a".to_vec(), b"z".to_vec())),
-                length_stats: None,
-                baked_avgdl: None,
-            },
-        );
-        other.insert(
-            fid("col2"),
-            FtsSummaryAgg {
-                term_bloom: Some(bloom),
-                n_terms_distinct: 20,
-                term_range: Some((b"a".to_vec(), b"z".to_vec())),
-                length_stats: None,
-                baked_avgdl: None,
-            },
-        );
-        FtsSummaryAgg::merge(&mut into, &other);
-        assert_eq!(into.len(), 2);
-        assert!(into.contains_key(&fid("col1")));
-        assert!(into.contains_key(&fid("col2")));
-    }
-
-    #[test]
-    fn fts_merge_with_none_blooms() {
-        let mut into = BTreeMap::new();
-        let mut other = BTreeMap::new();
-        let summary1 = FtsSummaryAgg {
-            term_bloom: None,
-            n_terms_distinct: 0,
-            term_range: None,
-            length_stats: None,
-            baked_avgdl: None,
-        };
-        let summary2 = FtsSummaryAgg {
-            term_bloom: None,
-            n_terms_distinct: 0,
-            term_range: None,
-            length_stats: None,
-            baked_avgdl: None,
-        };
-        into.insert(fid("col"), summary1);
-        other.insert(fid("col"), summary2);
-        FtsSummaryAgg::merge(&mut into, &other);
-        // Both had None blooms, result should be None (dropped)
-        assert!(into.is_empty());
     }
 
     /// The same columns counted two ways: on the native type, and with one

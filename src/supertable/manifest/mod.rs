@@ -4165,7 +4165,7 @@ fn rebuild_part_and_entry(
     // count while the section written for it keeps them; the list-level
     // pruner would then skip the part for a value only that row holds.
     let _held = ensure_statistics_readable(&new_superfiles)?;
-    let aggregates = aggregates::compute(&new_superfiles, base_part);
+    let aggregates = aggregates::compute(&new_superfiles, &old_superfiles, base_part);
     let superfiles = old_superfiles
         .into_iter()
         .chain(new_superfiles)
@@ -9666,7 +9666,7 @@ mod tests {
         fn stamp_birth_ranges(parts: &[ManifestPart], entries: &mut [ManifestPartEntry]) {
             for (part, entry) in parts.iter().zip(entries) {
                 entry.scalar_stats_agg =
-                    aggregates::compute(&part.superfiles, None).scalar_stats_agg;
+                    aggregates::compute(&part.superfiles, &[], None).scalar_stats_agg;
             }
         }
 
@@ -16831,7 +16831,7 @@ mod tests {
                 .expect("part");
             assert_eq!(
                 entry.scalar_stats_agg,
-                aggregates::compute(&part.superfiles, None).scalar_stats_agg,
+                aggregates::compute(&part.superfiles, &[], None).scalar_stats_agg,
                 "part {}: the folded rollups are the part's",
                 entry.part_id
             );
