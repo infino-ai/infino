@@ -6028,16 +6028,10 @@ mod tests {
             "nothing landed under the etag of a seal that was replaced"
         );
 
-        let outcome = cas_tombstone_bits(
-            &ws,
-            sf_id,
-            &[0],
-            timeout_for_stale,
-            false,
-            Some(&restamped),
-        )
-        .await
-        .expect("cas");
+        let outcome =
+            cas_tombstone_bits(&ws, sf_id, &[0], timeout_for_stale, false, Some(&restamped))
+                .await
+                .expect("cas");
         assert_eq!(outcome, SidecarCasOutcome::Landed);
         assert!(read_sidecar_bitmap(&ws, sf_id).await.contains(0u32));
     }
@@ -6051,8 +6045,9 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let st = Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
-            .expect("create");
+        let st =
+            Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
         for titles in [["one", "two"], ["three", "four"]] {
             let mut writer = st.writer().expect("writer");
             writer.append(&build_title_batch(&titles)).expect("append");
@@ -6084,7 +6079,10 @@ mod tests {
             run_tombstone_phase(&st, &ws, &wal, &etag),
         )
         .await;
-        assert!(result.is_err(), "still waiting on the fresh seal: {result:?}");
+        assert!(
+            result.is_err(),
+            "still waiting on the fresh seal: {result:?}"
+        );
         let (after, _) = ws.read(wal.wal_id).await.expect("read back");
         let outcome_of = |target: i128| {
             after
