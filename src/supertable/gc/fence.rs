@@ -33,9 +33,12 @@
 //! such a sweep deleted lands as it would without the fence, for the same reads to answer around.
 //!
 //! A sweep does keep a copy another process uploaded after the sweep's own handle dropped the name
-//! (see [`delete_dropped`](super::delete_dropped)). Two orders between processes are left: an
-//! upload that lands between that check and the DELETE, and a publish that names an old copy it
-//! found stored, without uploading it.
+//! (see [`delete_dropped`](super::delete_dropped)), and a commit uploads an old copy of a
+//! term-index object again rather than name it as found (see
+//! [`put_content_fresh`](crate::supertable::writer::put_content_fresh)). Between processes that
+//! leaves an upload that lands between the sweep's check and its DELETE, a term-index rebuild that
+//! takes longer than the reclaim grace from its upload to its pointer swap, and a publish that
+//! names an old copy of any other object.
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry},
