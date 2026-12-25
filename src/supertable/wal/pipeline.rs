@@ -6155,9 +6155,11 @@ mod tests {
             .expect("cas");
         assert_eq!(outcome, SidecarCasOutcome::Abandoned(seen.clone()));
 
-        // A merge re-stamps the seal, and it goes stale again.
+        // A merge re-stamps the seal, and it goes stale again. The stamp is
+        // another instant than the first: an etag is a hash of the sidecar's
+        // content, so a stamp that matched the first would not change it.
         let restamped = ws
-            .put_tombstones(sf_id, Some(&seen), &sidecar_sealed_ago(3600))
+            .put_tombstones(sf_id, Some(&seen), &sidecar_sealed_ago(7200))
             .await
             .expect("re-stamp");
         assert_ne!(restamped, seen, "a re-stamp changes the etag");
