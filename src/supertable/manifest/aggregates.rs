@@ -14,9 +14,8 @@
 //!   bytes (same encoding `ManifestPartEntry` uses).
 //! - `fts_summary_agg`: per FTS column, the union of the superfiles'
 //!   [`FtsSummaryAgg`]s — bloom bit-OR union + `(min(min_term),
-//!   max(max_term))` term-range union — folded via
-//!   [`FtsSummaryAgg::merge_with`] over every superfile of the part,
-//!   kept only for a column every superfile summarizes.
+//!   max(max_term))` term-range union — folded over every superfile
+//!   of the part, kept only for a column every superfile summarizes.
 //!
 //! The bloom union is exact for "any superfile contained this term"
 //! (the block-and-mask scheme is positional). `n_terms_distinct` is a
@@ -36,6 +35,7 @@ use crate::{
     supertable::{
         manifest::{
             SuperfileEntry,
+            bloom::Bloom,
             encoding::detach_bound,
             list::{FtsSummaryAgg, ManifestPartEntry, ScalarStatsAgg},
         },
@@ -63,8 +63,8 @@ pub struct AggregateSet {
 /// `base_part`'s, since `kept`'s statistics live in the part's
 /// section. The full-text rollup is folded afresh from `kept` and
 /// `superfiles`, whose summaries every entry carries, so a part
-/// rollup an older list left too narrow is rebuilt at its next
-/// commit.
+/// rollup an older list left too narrow is rebuilt when a commit,
+/// merge or delete next rewrites that part.
 ///
 /// Empty `superfiles` → `base_part`'s aggregates unchanged, or
 /// all-default without one (id_range `(0, 0)`, empty maps, which
@@ -227,30 +227,39 @@ fn scalar_stats_agg(superfiles: &[Arc<SuperfileEntry>]) -> ScalarRollup {
 // ---------------------------------------------------------
 
 /// The part's full-text summary per column, folded from every one of its
-/// superfiles, `kept` and `added`, with `FtsSummaryAgg::merge_with`: blooms
-/// union, or none if a side has none, and ranges widen. A column some
-/// superfile has no summary for (it was written before the column was
-/// indexed) stays out: the others' range would let a prefix skip terms that
-/// superfile holds.
+/// superfiles, `kept` and `added`: ranges widen through
+/// `FtsSummaryAgg::merge_with`, and blooms union in one pass, or none if a
+/// superfile has none. A column some superfile has no summary for (it was
+/// written before the column was indexed) stays out: the others' range would
+/// let a prefix skip terms that superfile holds.
 fn fts_summary_agg(
     kept: &[Arc<SuperfileEntry>],
     added: &[Arc<SuperfileEntry>],
 ) -> BTreeMap<FieldId, FtsSummaryAgg> {
-    let mut out: BTreeMap<FieldId, (FtsSummaryAgg, usize)> = BTreeMap::new();
+    let mut held: BTreeMap<FieldId, Vec<&FtsSummaryAgg>> = BTreeMap::new();
     for seg in kept.iter().chain(added) {
         for (col, summary) in &seg.fts_summary {
-            out.entry(*col)
-                .and_modify(|(acc, held)| {
-                    acc.merge_with(summary);
-                    *held += 1;
-                })
-                .or_insert_with(|| (summary.clone(), 1));
+            held.entry(*col).or_default().push(summary);
         }
     }
     let n_superfiles = kept.len() + added.len();
-    out.into_iter()
-        .filter(|(_, (_, held))| *held == n_superfiles)
-        .map(|(col, (summary, _))| (col, summary))
+    held.into_iter()
+        .filter(|(_, summaries)| summaries.len() == n_superfiles)
+        .map(|(col, summaries)| {
+            // Folding blooms pairwise would copy the growing union once per
+            // superfile; with no bloom on the left, merge_with skips them.
+            let mut acc = FtsSummaryAgg {
+                term_bloom: None,
+                ..summaries[0].clone()
+            };
+            for summary in &summaries[1..] {
+                acc.merge_with(summary);
+            }
+            let blooms: Option<Vec<&Bloom>> =
+                summaries.iter().map(|s| s.term_bloom.as_ref()).collect();
+            acc.term_bloom = blooms.and_then(|blooms| Bloom::union_all(&blooms));
+            (col, acc)
+        })
         .collect()
 }
 
@@ -272,6 +281,7 @@ mod tests {
             manifest::{
                 ConstantColumns, FtsSummaryAgg, ScalarStats, ScalarStatsAgg, SuperfileEntry,
                 SuperfileUri,
+                bloom::BloomBuilder,
                 part::{ContentHash, PartId},
                 summaries::{SummariesSection, rows_from_entries},
             },
@@ -661,6 +671,47 @@ mod tests {
             },
         )]);
         Arc::new(entry)
+    }
+
+    /// A superfile titled `term`, its bloom `n_blocks` wide, or none.
+    fn bloomed(term: &str, n_blocks: Option<usize>) -> Arc<SuperfileEntry> {
+        let mut entry = (*titled(term, term)).clone();
+        let summary = entry.fts_summary.get_mut(&fid("title")).expect("titled");
+        summary.term_bloom = n_blocks.map(|n| {
+            let mut bloom = BloomBuilder::with_n_blocks(n);
+            bloom.insert(term.as_bytes());
+            bloom.finish()
+        });
+        Arc::new(entry)
+    }
+
+    /// The one-pass bloom union matches folding the superfiles pairwise, at
+    /// mixed sizes, and a superfile with no bloom leaves the part none.
+    #[test]
+    fn a_part_bloom_is_the_union_of_its_superfiles_blooms() {
+        let kept = [bloomed("alpha", Some(16)), bloomed("bravo", Some(4))];
+        let added = [bloomed("charlie", Some(8))];
+        let rollup = compute(&added, &kept, None).fts_summary_agg;
+        let bloom = rollup[&fid("title")]
+            .term_bloom
+            .as_ref()
+            .expect("all bloomed");
+
+        let mut pairwise = kept[0].fts_summary[&fid("title")].clone();
+        for seg in kept[1..].iter().chain(&added) {
+            pairwise.merge_with(&seg.fts_summary[&fid("title")]);
+        }
+        let expected = pairwise.term_bloom.expect("pairwise union");
+        assert_eq!(bloom.to_bytes(), expected.to_bytes());
+        for term in ["alpha", "bravo", "charlie"] {
+            assert!(
+                bloom.contains(term.as_bytes()),
+                "{term} is in the part bloom"
+            );
+        }
+
+        let unbloomed = compute(&[bloomed("delta", None)], &kept, None).fts_summary_agg;
+        assert!(unbloomed[&fid("title")].term_bloom.is_none());
     }
 
     /// A part's second commit comes out as one commit of all its superfiles

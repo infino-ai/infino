@@ -2050,9 +2050,8 @@ impl FtsSummaryAgg {
     /// Merge `other` into `self` — the union the part-level aggregate forms
     /// across a part's superfiles:
     ///
-    /// - **bloom**: bit-OR of the two filters (a term in either is in the
-    ///   union). Both must share a shape; a mismatch can't be unioned soundly,
-    ///   so the merged bloom drops to `None`.
+    /// - **bloom**: bit-OR of the two filters at the smaller one's block count
+    ///   (see [`Bloom::union_all`]); a term in either is in the union.
     /// - **term range**: widened to span both — `(min(mins), max(maxes))` lex.
     /// - **distinct count**: a deferred planner hint; takes the larger side.
     ///
@@ -2071,7 +2070,7 @@ impl FtsSummaryAgg {
     /// largest side's too.
     pub fn merge_with(&mut self, other: &FtsSummaryAgg) {
         self.term_bloom = match (self.term_bloom.take(), other.term_bloom.as_ref()) {
-            (Some(a), Some(b)) => union_blooms(&a, b),
+            (Some(a), Some(b)) => Bloom::union_all(&[&a, b]),
             _ => None,
         };
         self.term_range = match (self.term_range.take(), other.term_range.as_ref()) {
@@ -2149,24 +2148,6 @@ impl FtsSummaryAgg {
             None => false,
         }
     }
-}
-
-/// Bit-OR two blooms into their union. Per-superfile blooms are sized to their
-/// own distinct-term count, so a part can hold heterogeneous sizes; fold both
-/// down to the smaller block count first (block-blooms down-fold losslessly for
-/// may-contain) so the union is still valid. This preserves part-level skip
-/// even when a part mixes bloom sizes.
-fn union_blooms(a: &Bloom, b: &Bloom) -> Option<Bloom> {
-    let target = a.n_blocks().min(b.n_blocks());
-    let mut ab = a.folded_to(target)?.to_bytes();
-    let bb = b.folded_to(target)?.to_bytes();
-    if ab.len() != bb.len() {
-        return None;
-    }
-    for (x, y) in ab.iter_mut().zip(bb.iter()) {
-        *x |= *y;
-    }
-    Bloom::from_bytes(&ab)
 }
 
 // ---------- Errors ----------
