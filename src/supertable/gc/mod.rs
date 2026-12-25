@@ -10,7 +10,7 @@ use std::{
 };
 
 use futures::{StreamExt, future::try_join_all, stream};
-use tokio::task::spawn_blocking;
+use tokio::{task::spawn_blocking, time::timeout};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -64,6 +64,16 @@ pub(crate) const RECLAIM_CONCURRENCY: usize = 256;
 /// meanwhile names. One wave is the shortest hold that keeps a compaction's reclaim at full
 /// concurrency; a publish waits behind at most this many deletes.
 const RECLAIM_GATE_BATCH: usize = RECLAIM_CONCURRENCY;
+
+/// How much later than its drop a stored copy must be uploaded to count as uploaded again. The
+/// drop is timed by this machine and the upload by the store, so this covers the difference
+/// between their clocks. Kept small: a copy uploaded within it is not protected, while one taken
+/// for new by mistake only waits for the listing sweep.
+const UPLOADED_AGAIN_MARGIN: Duration = Duration::from_secs(5);
+
+/// How long the check before a delete may take. The reclaim fence is held meanwhile, which commits
+/// on the handle wait for; an object not checked in time is left to the listing sweep.
+const UPLOAD_TIME_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Times a batch of deletes is checked against new commits outside the fence before it is checked
 /// once under it. A check outside costs commits nothing, so this only bounds how long a sweep
@@ -222,17 +232,55 @@ async fn term_index_slices(
     Ok(term_index::object_uris(&loaded).collect())
 }
 
+/// What became of an object a sweep went to delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removed {
+    /// It is gone, by this sweep or another.
+    Deleted,
+    /// Kept: the stored copy was uploaded after this handle dropped the name.
+    UploadedAgain,
+}
+
+/// Delete `key`, a content-named object this handle dropped at `dropped_at`, unless the stored copy
+/// was uploaded after that. Another process, which the fence does not hold off, may have uploaded
+/// it for a commit that has not landed, so no manifest names it yet.
+///
+/// The DELETE is not issued again if it fails: the first may have landed, and a copy uploaded
+/// since would go with the second.
+async fn delete_dropped(
+    storage: &dyn StorageProvider,
+    key: &str,
+    dropped_at: SystemTime,
+) -> Result<Removed, StorageError> {
+    let stored = match timeout(UPLOAD_TIME_TIMEOUT, storage.head(key)).await {
+        Ok(Ok(stored)) => stored,
+        Ok(Err(StorageError::NotFound { .. })) => return Ok(Removed::Deleted),
+        Ok(Err(error)) => return Err(error),
+        Err(elapsed) => {
+            return Err(StorageError::TransientExhausted {
+                uri: key.into(),
+                source: Box::new(elapsed),
+            });
+        }
+    };
+    if stored.last_modified > dropped_at + UPLOADED_AGAIN_MARGIN {
+        return Ok(Removed::UploadedAgain);
+    }
+    storage.delete_once(key).await.map(|()| Removed::Deleted)
+}
+
 /// Delete `keys`, the batch `sweeping` holds the fence for, each one's cached local copy first, at
 /// most [`RECLAIM_CONCURRENCY`] in flight. `on_result` sees every key's outcome as it arrives. Both
 /// sweeps delete through here. The batch is recorded before any delete, for every publish whose
 /// ticket is taken before the fence is let go, and the fence is let go only once the deletes are
-/// over or the sweep is cancelled part way.
+/// over or the sweep is cancelled part way. A key in `dropped_at` goes through [`delete_dropped`].
 async fn delete_objects(
     inner: &SupertableInner,
     storage: &Arc<dyn StorageProvider>,
     mut sweeping: Sweeping<'_>,
     keys: Vec<String>,
-    mut on_result: impl FnMut(String, Result<(), StorageError>),
+    dropped_at: &HashMap<String, SystemTime>,
+    mut on_result: impl FnMut(String, Result<Removed, StorageError>),
 ) {
     let swept: Arc<HashSet<String>> = Arc::new(keys.iter().cloned().collect());
     sweeping.deleting(Arc::clone(&swept));
@@ -245,8 +293,12 @@ async fn delete_objects(
     stream::iter(keys)
         .map(|key| {
             let storage = Arc::clone(storage);
+            let dropped_at = dropped_at.get(&key).copied();
             async move {
-                let result = storage.delete(&key).await;
+                let result = match dropped_at {
+                    Some(at) => delete_dropped(storage.as_ref(), &key, at).await,
+                    None => storage.delete(&key).await.map(|()| Removed::Deleted),
+                };
                 (key, result)
             }
         })
@@ -981,8 +1033,10 @@ pub(super) async fn gc_storage_sweep_for_inner(
             &storage,
             sweeping,
             keys,
+            // Older than the safety gap, so none was uploaded lately.
+            &HashMap::new(),
             |key, result| match result {
-                Ok(()) => {
+                Ok(_) => {
                     let (size, last_modified) = listed[&key];
                     report.objects_deleted += 1;
                     report.bytes_freed += size;
