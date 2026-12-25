@@ -229,6 +229,46 @@ pub fn cleanup_prefix(cleanup: &PrefixCleanup) {
     }
 }
 
+/// Where one bench table lives, kept alive for as long as the table is used.
+/// Holds the whole [`StorageFixture`], so a RustFS bucket lease lives as
+/// long as this does, and deletes the run's prefix on a real backend when it
+/// drops, unwinding included.
+pub enum FixtureStore {
+    /// A temporary directory, removed when the fixture goes.
+    Local { _dir: TempDir },
+    /// The object store `INFINO_BENCH_STORE` names, its prefix deleted when
+    /// the fixture goes.
+    Selected(StorageFixture),
+}
+
+impl Drop for FixtureStore {
+    fn drop(&mut self) {
+        if let Self::Selected(fixture) = self
+            && let Some(cleanup) = &fixture.cleanup
+        {
+            cleanup_prefix(cleanup);
+        }
+    }
+}
+
+/// Storage for one table: the object store `INFINO_BENCH_STORE` names when
+/// set, a temporary directory otherwise. Keep the returned [`FixtureStore`]
+/// alive for as long as the table is used.
+pub fn fixture_store() -> (Arc<dyn StorageProvider>, FixtureStore) {
+    if std::env::var_os("INFINO_BENCH_STORE").is_some() {
+        let fixture = block_on(supertable_storage_fixture());
+        (
+            Arc::clone(&fixture.storage),
+            FixtureStore::Selected(fixture),
+        )
+    } else {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("localfs"));
+        (storage, FixtureStore::Local { _dir: dir })
+    }
+}
+
 /// A single superfile committed to object storage (1M tier benches).
 pub struct SuperfileCommitted {
     pub storage: Arc<dyn StorageProvider>,

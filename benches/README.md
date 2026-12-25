@@ -35,6 +35,8 @@ cargo bench -- tombstone
 cargo bench -- wide-sparse               # compaction of a wide, sparse table (by name only)
 cargo bench -- wide-statements           # small statements by table width (by name only)
 cargo bench -- hybrid-optimize           # optimize after a small hybrid build (by name only)
+cargo bench -- commit-contention         # commit time, one writer vs several on one table (by name only)
+cargo bench -- commit-latency            # commit time on a wide table, with and without a metadata cache (by name only)
 ```
 
 Positional args after `--`: `[tier] [modality] [phase...] [corpus=…]`.

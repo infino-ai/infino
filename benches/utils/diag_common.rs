@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arrow_array::{Int64Array, LargeStringArray, RecordBatch};
+use arrow_array::{ArrayRef, Int64Array, LargeStringArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use infino::{
     OptimizeOptions,
@@ -216,6 +216,30 @@ pub fn build_supertable(cfg: &DiagConfig) -> (Supertable, Vec<RecordBatch>) {
         Err(other) => panic!("optimize diag supertable: {other}"),
     }
     (table, batches)
+}
+
+/// A wide table's schema: `columns` non-null `Int64` columns, `c0`, `c1`, ….
+pub fn int64_schema(columns: usize) -> Arc<Schema> {
+    Arc::new(Schema::new(
+        (0..columns)
+            .map(|i| Field::new(format!("c{i}"), DataType::Int64, false))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// `rows` rows for an [`int64_schema`] table. `seed` picks the values: no two
+/// cells of one batch, or of batches with different seeds, hold the same one.
+pub fn int64_batch(schema: &Arc<Schema>, rows: usize, seed: usize) -> RecordBatch {
+    let columns = schema.fields().len();
+    let arrays: Vec<ArrayRef> = (0..columns)
+        .map(|column| {
+            let values: Vec<i64> = (0..rows)
+                .map(|row| (seed * rows * columns + column * rows + row) as i64)
+                .collect();
+            Arc::new(Int64Array::from(values)) as ArrayRef
+        })
+        .collect();
+    RecordBatch::try_new(Arc::clone(schema), arrays).expect("int64 batch")
 }
 
 /// The `p`-th percentile of `samples` (sorts in place). `Duration::ZERO`
