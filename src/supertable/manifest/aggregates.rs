@@ -15,7 +15,8 @@
 //! - `fts_summary_agg`: per FTS column, the union of the superfiles'
 //!   [`FtsSummaryAgg`]s — bloom bit-OR union + `(min(min_term),
 //!   max(max_term))` term-range union — folded via
-//!   [`FtsSummaryAgg::merge`].
+//!   [`FtsSummaryAgg::merge_with`] over every superfile of the part,
+//!   kept only for a column every superfile summarizes.
 //!
 //! The bloom union is exact for "any superfile contained this term"
 //! (the block-and-mask scheme is positional). `n_terms_distinct` is a
@@ -55,14 +56,22 @@ pub struct AggregateSet {
 }
 
 /// Build the aggregate set for one manifest part from its
-/// superfile list.
+/// superfile list: `superfiles` added to `base_part`, whose
+/// superfiles are `kept`.
 ///
-/// Empty `superfiles` → all-default `AggregateSet` (id_range
-/// `(0, 0)`, empty maps). The list-level pruner treats empty
-/// maps as "no info on these columns" and defaults to
-/// "always-keep" — correctness is preserved.
+/// The scalar rollups and the id range fold `superfiles` into
+/// `base_part`'s, since `kept`'s statistics live in the part's
+/// section. The full-text rollup is folded afresh from `kept` and
+/// `superfiles`, whose summaries every entry carries, so a part
+/// rollup an older list left too narrow is rebuilt at its next
+/// commit.
+///
+/// Empty `superfiles` → `base_part`'s aggregates unchanged, or
+/// all-default without one (id_range `(0, 0)`, empty maps, which
+/// the list-level pruner reads as "no info" and keeps).
 pub fn compute(
     superfiles: &[Arc<SuperfileEntry>],
+    kept: &[Arc<SuperfileEntry>],
     base_part: Option<&ManifestPartEntry>,
 ) -> AggregateSet {
     if superfiles.is_empty() {
@@ -102,7 +111,7 @@ pub fn compute(
             value_counts: None,
         },
     );
-    let mut fts_summary_agg = fts_summary_agg(superfiles);
+    let fts_summary_agg = fts_summary_agg(kept, superfiles);
 
     if let Some(base_part) = base_part {
         id_min = min(id_min, base_part.id_range.0);
@@ -113,12 +122,6 @@ pub fn compute(
         for column in &conflicted {
             scalar_stats_agg.remove(column);
         }
-        FtsSummaryAgg::merge(&mut fts_summary_agg, &base_part.fts_summary_agg);
-        // A column the base part holds no summary for has terms in its
-        // superfiles that no summary saw (an older list dropped it, or the
-        // column was indexed later), so it stays out: the new superfiles'
-        // range alone would let a prefix skip the part.
-        fts_summary_agg.retain(|column, _| base_part.fts_summary_agg.contains_key(column));
     }
 
     AggregateSet {
@@ -223,20 +226,32 @@ fn scalar_stats_agg(superfiles: &[Arc<SuperfileEntry>]) -> ScalarRollup {
 // FTS summary aggregate: fold the superfiles' summaries.
 // ---------------------------------------------------------
 
-fn fts_summary_agg(superfiles: &[Arc<SuperfileEntry>]) -> BTreeMap<FieldId, FtsSummaryAgg> {
-    // Fold each superfile's per-column summary with
-    // `FtsSummaryAgg::merge_with`, the rule `FtsSummaryAgg::merge` applies
-    // across commits: blooms union, or none if a side has none, and ranges
-    // widen.
-    let mut out: BTreeMap<FieldId, FtsSummaryAgg> = BTreeMap::new();
-    for seg in superfiles {
+/// The part's full-text summary per column, folded from every one of its
+/// superfiles, `kept` and `added`, with `FtsSummaryAgg::merge_with`: blooms
+/// union, or none if a side has none, and ranges widen. A column some
+/// superfile has no summary for (it was written before the column was
+/// indexed) stays out: the others' range would let a prefix skip terms that
+/// superfile holds.
+fn fts_summary_agg(
+    kept: &[Arc<SuperfileEntry>],
+    added: &[Arc<SuperfileEntry>],
+) -> BTreeMap<FieldId, FtsSummaryAgg> {
+    let mut out: BTreeMap<FieldId, (FtsSummaryAgg, usize)> = BTreeMap::new();
+    for seg in kept.iter().chain(added) {
         for (col, summary) in &seg.fts_summary {
             out.entry(*col)
-                .and_modify(|acc| acc.merge_with(summary))
-                .or_insert_with(|| summary.clone());
+                .and_modify(|(acc, held)| {
+                    acc.merge_with(summary);
+                    *held += 1;
+                })
+                .or_insert_with(|| (summary.clone(), 1));
         }
     }
-    out
+    let n_superfiles = kept.len() + added.len();
+    out.into_iter()
+        .filter(|(_, (_, held))| *held == n_superfiles)
+        .map(|(col, (summary, _))| (col, summary))
+        .collect()
 }
 
 #[cfg(test)]
@@ -305,7 +320,7 @@ mod tests {
         first.birth_version = 3;
         let mut second = (*seg_with_string_minmax("title", "c", "d", false)).clone();
         second.birth_version = 9;
-        let aggregate = compute(&[Arc::new(first), Arc::new(second)], None);
+        let aggregate = compute(&[Arc::new(first), Arc::new(second)], &[], None);
         let birth = aggregate
             .scalar_stats_agg
             .get(&FieldId::BIRTH_VERSION)
@@ -575,7 +590,7 @@ mod tests {
 
         // Nor through the base part's rollup, which covers other superfiles.
         let base = base_entry((0, 9), scalar_i64("n", vec![50, 60]));
-        let aggregate = compute(&segs, Some(&base));
+        let aggregate = compute(&segs, &[], Some(&base));
         assert!(
             !aggregate.scalar_stats_agg.contains_key(&fid("n")),
             "the base's bounds alone would describe only its superfiles"
@@ -628,35 +643,37 @@ mod tests {
         assert!(agg.hll.is_none());
     }
 
-    /// A part's second commit folds the new superfiles' full-text summaries
-    /// into the part's, and must come out as one commit of all of them would.
-    /// Superfiles written to storage carry no bloom.
+    /// A superfile written to storage, with no bloom, whose `title` terms run
+    /// from `min` to `max`.
+    fn titled(min: &str, max: &str) -> Arc<SuperfileEntry> {
+        let mut entry = (*seg_with_i64("n", vec![1])).clone();
+        entry.fts_summary = HashMap::from([(
+            fid("title"),
+            FtsSummaryAgg {
+                term_bloom: None,
+                n_terms_distinct: 2,
+                term_range: Some((min.into(), max.into())),
+                length_stats: Some(ColumnLengthStats {
+                    total_tokens: 2,
+                    n_scored_docs: 1,
+                }),
+                baked_avgdl: None,
+            },
+        )]);
+        Arc::new(entry)
+    }
+
+    /// A part's second commit comes out as one commit of all its superfiles
+    /// would.
     #[test]
     fn a_part_folded_over_two_commits_keeps_the_summary_of_one() {
-        let superfile = |min: &str, max: &str| {
-            let mut entry = (*seg_with_i64("n", vec![1])).clone();
-            entry.fts_summary = HashMap::from([(
-                fid("title"),
-                FtsSummaryAgg {
-                    term_bloom: None,
-                    n_terms_distinct: 2,
-                    term_range: Some((min.into(), max.into())),
-                    length_stats: Some(ColumnLengthStats {
-                        total_tokens: 2,
-                        n_scored_docs: 1,
-                    }),
-                    baked_avgdl: None,
-                },
-            )]);
-            Arc::new(entry)
-        };
-        let (first, second) = (superfile("echo", "golf"), superfile("alpha", "delta"));
-        let one_commit = compute(&[Arc::clone(&first), Arc::clone(&second)], None);
+        let (first, second) = (titled("echo", "golf"), titled("alpha", "delta"));
+        let one_commit = compute(&[Arc::clone(&first), Arc::clone(&second)], &[], None);
 
-        let first_commit = compute(&[first], None);
+        let first_commit = compute(&[Arc::clone(&first)], &[], None);
         let mut base = base_entry(first_commit.id_range, HashMap::new());
         base.fts_summary_agg = first_commit.fts_summary_agg;
-        let two_commits = compute(&[second], Some(&base));
+        let two_commits = compute(&[second], &[first], Some(&base));
 
         assert_eq!(
             one_commit.fts_summary_agg[&fid("title")].term_range,
@@ -665,27 +682,41 @@ mod tests {
         assert_eq!(two_commits.fts_summary_agg, one_commit.fts_summary_agg);
     }
 
-    /// A part with no summary for a column (an older list dropped it, or the
-    /// column was indexed after the part was written) keeps none after a
-    /// commit adds superfiles that carry one: their range would bound only
-    /// their own terms, not those of the superfiles already in the part.
+    /// A part rollup an older list left covering only its latest commit is
+    /// rebuilt from every superfile at the part's next commit, so a prefix
+    /// held only by an earlier commit no longer skips the part.
     #[test]
-    fn a_commit_to_a_part_without_a_column_summary_keeps_none() {
-        let mut entry = (*seg_with_i64("n", vec![1])).clone();
-        entry.fts_summary = HashMap::from([(
-            fid("title"),
-            FtsSummaryAgg {
-                term_range: Some(("echo".into(), "golf".into())),
-                ..FtsSummaryAgg::default()
-            },
-        )]);
-        let base = base_entry((0, 0), HashMap::new());
-        assert!(
-            !base.fts_summary_agg.contains_key(&fid("title")),
-            "guard: the part holds no summary for the column"
+    fn a_part_rollup_an_older_list_left_narrow_is_rebuilt_at_its_next_commit() {
+        let kept = [titled("alpha", "bravo"), titled("golf", "hotel")];
+        let mut base = base_entry((0, 0), HashMap::new());
+        base.fts_summary_agg = compute(&kept[1..], &[], None).fts_summary_agg;
+        assert_eq!(
+            base.fts_summary_agg[&fid("title")].term_range,
+            Some(("golf".into(), "hotel".into())),
+            "guard: the stored rollup misses the first commit's terms"
         );
 
-        let folded = compute(&[Arc::new(entry)], Some(&base));
+        let folded = compute(&[titled("kilo", "lima")], &kept, Some(&base));
+
+        assert_eq!(
+            folded.fts_summary_agg[&fid("title")].term_range,
+            Some(("alpha".into(), "lima".into()))
+        );
+    }
+
+    /// A column some superfile of the part has no summary for (it was written
+    /// before the column was indexed) has no rollup: the others' range would
+    /// bound only their own terms.
+    #[test]
+    fn a_column_a_superfile_has_no_summary_for_has_no_rollup() {
+        let unsummarized = seg_with_i64("n", vec![1]);
+        assert!(
+            unsummarized.fts_summary.is_empty(),
+            "guard: the kept superfile has no summary for the column"
+        );
+        let base = base_entry((0, 0), HashMap::new());
+
+        let folded = compute(&[titled("echo", "golf")], &[unsummarized], Some(&base));
 
         assert!(
             !folded.fts_summary_agg.contains_key(&fid("title")),
@@ -706,7 +737,7 @@ mod tests {
                 ..FtsSummaryAgg::default()
             },
         )]));
-        let aggs = compute(&[], Some(&base));
+        let aggs = compute(&[], &[], Some(&base));
         assert_eq!(aggs.id_range, (100, 200));
         let n = aggs
             .scalar_stats_agg
@@ -721,7 +752,7 @@ mod tests {
     #[test]
     fn compute_empty_superfiles_without_base_part_is_default() {
         // The `None` arm of the empty-superfiles branch → all-default.
-        let aggs = compute(&[], None);
+        let aggs = compute(&[], &[], None);
         assert_eq!(aggs.id_range, (0, 0));
         assert!(aggs.scalar_stats_agg.is_empty());
     }
@@ -738,7 +769,7 @@ mod tests {
         // Base id_range (-5, 200) straddles the segs' (0, 0) on both ends.
         let base = base_entry((-5, 200), base_scalar);
 
-        let aggs = compute(&new_segs, Some(&base));
+        let aggs = compute(&new_segs, &[], Some(&base));
 
         // id_range = (min(0, -5), max(0, 200)).
         assert_eq!(aggs.id_range, (-5, 200));

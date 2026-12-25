@@ -1033,7 +1033,7 @@ mod tests {
     }
 
     fn part_from(segs: &[Arc<SuperfileEntry>], seed: u8) -> ManifestPartEntry {
-        let aggs = aggregates::compute(segs, None);
+        let aggs = aggregates::compute(segs, &[], None);
         ManifestPartEntry {
             rollups: Default::default(),
             part_id: PartId(Uuid::from_bytes([seed; 16])),

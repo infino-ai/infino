@@ -270,7 +270,7 @@ mod tests {
     }
 
     fn entry_from_superfiles(superfiles: &[Arc<SuperfileEntry>], seed: u8) -> ManifestPartEntry {
-        let aggs = aggregates::compute(superfiles, None);
+        let aggs = aggregates::compute(superfiles, &[], None);
         ManifestPartEntry {
             rollups: Default::default(),
             part_id: PartId(Uuid::from_bytes([seed; 16])),
@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn aggregates_compute_empty_returns_default() {
-        let aggs = aggregates::compute(&[], None);
+        let aggs = aggregates::compute(&[], &[], None);
         assert_eq!(aggs.id_range, (0, 0));
         assert!(aggs.scalar_stats_agg.is_empty());
         assert!(aggs.fts_summary_agg.is_empty());
@@ -336,7 +336,7 @@ mod tests {
         let s_a = seg(100, 199, &["alpha"], None);
         let s_b = seg(0, 99, &["beta"], None);
         let s_c = seg(500, 599, &["gamma"], None);
-        let aggs = aggregates::compute(&[s_a, s_b, s_c], None);
+        let aggs = aggregates::compute(&[s_a, s_b, s_c], &[], None);
         assert_eq!(aggs.id_range, (0, 599));
     }
 
@@ -377,7 +377,7 @@ mod tests {
             subsection_offsets: None,
         });
 
-        let aggs = aggregates::compute(&[s_a, s_b, s_c], None);
+        let aggs = aggregates::compute(&[s_a, s_b, s_c], &[], None);
         let fts_agg = aggs.fts_summary_agg.get(&fid("title")).expect("title agg");
         let (mn, mx) = fts_agg.term_range.as_ref().expect("range");
         assert_eq!(mn, b"alpha", "min of mins across non-empty dictionaries");
@@ -417,7 +417,7 @@ mod tests {
             subsection_offsets: None,
         });
 
-        let aggs = aggregates::compute(&[s], None);
+        let aggs = aggregates::compute(&[s], &[], None);
         // Column not in the map (skipped entirely) — list-
         // level pruner treats this as "no info, always-keep".
         assert!(
@@ -460,7 +460,7 @@ mod tests {
             })
         }
         let segs = vec![make(0, 100, 200), make(1, 50, 150), make(2, 300, 400)];
-        let aggs = aggregates::compute(&segs, None);
+        let aggs = aggregates::compute(&segs, &[], None);
         let s = aggs
             .scalar_stats_agg
             .get(&fid("ts"))
@@ -510,7 +510,7 @@ mod tests {
             })
         }
         let segs = vec![make(0, 99), make(100, 199), make(200, 299)];
-        let aggs = aggregates::compute(&segs, None);
+        let aggs = aggregates::compute(&segs, &[], None);
         assert_eq!(aggs.id_range, (0, 299));
         assert!(aggs.scalar_stats_agg.contains_key(&fid("_id")));
     }
