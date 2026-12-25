@@ -5448,7 +5448,7 @@ async fn scan_shortlist(
         // the compute. Cluster scoring is order-independent — the partition
         // below and every caller re-sort survivors — so chunked-parallel
         // and serial shortlists rank identically.
-        let n_tasks = parallel_chunks(cluster_meta.len());
+        let n_tasks = scan_tasks(cluster_meta.len(), total_candidates);
         let chunk = cluster_meta.len().div_ceil(n_tasks).max(1);
         let quant = col.quant.clone();
         let transposed_cache = Arc::clone(&col.transposed_codes);
@@ -5954,6 +5954,10 @@ fn score_centroids(
 /// supertable's `nprobe × superfiles` fan-out goes parallel.
 const PARALLEL_SCAN_MIN: usize = 2048;
 
+/// Candidate rows each task of a parallel 1-bit scan covers, so handing the
+/// task to a pool thread costs little next to its scoring.
+const SCAN_ROWS_PER_TASK: usize = 16_384;
+
 /// Amortized shortlist-truncation slack: scan accumulators may grow to
 /// this multiple of `coarse_limit` before being partitioned back down.
 /// At real cell shapes (~9K rows vs a 6.4K cap) the guard never fires;
@@ -5973,6 +5977,13 @@ fn parallel_chunks(n_items: usize) -> usize {
         .unwrap_or(1)
         .min(n_items)
         .max(1)
+}
+
+/// Number of tasks to split a 1-bit scan of `n_rows` rows in `n_clusters`
+/// clusters into: one per [`SCAN_ROWS_PER_TASK`] rows, at most one per
+/// cluster or logical core.
+fn scan_tasks(n_clusters: usize, n_rows: usize) -> usize {
+    parallel_chunks(n_clusters).min(n_rows.div_ceil(SCAN_ROWS_PER_TASK).max(1))
 }
 
 /// Map `f` over `items` on the configured rayon pool, preserving input
@@ -13145,6 +13156,18 @@ pub(crate) mod tests {
     // -----------------------------------------------------------------
     // parallel_chunks
     // -----------------------------------------------------------------
+
+    /// A scan gets one task per `SCAN_ROWS_PER_TASK` rows, never more than
+    /// its clusters or the cores.
+    #[test]
+    fn scan_tasks_follow_the_rows_scanned() {
+        const MANY: usize = 1_000_000;
+        assert_eq!(scan_tasks(MANY, 0), 1);
+        assert_eq!(scan_tasks(MANY, SCAN_ROWS_PER_TASK), 1);
+        assert_eq!(scan_tasks(MANY, SCAN_ROWS_PER_TASK + 1), parallel_chunks(2));
+        assert_eq!(scan_tasks(1, usize::MAX), 1);
+        assert_eq!(scan_tasks(MANY, usize::MAX), parallel_chunks(MANY));
+    }
 
     /// `parallel_chunks` is clamped to `[1, available_parallelism]` and
     /// never exceeds the item count.
