@@ -3503,6 +3503,7 @@ mod tests {
                 commit::{
                     MANIFEST_PARTS_DIR, POINTER_PATH, get_current_manifest_etag, manifest_uri,
                 },
+                list::RECALIBRATION_OWED_ONCE,
                 part::ContentHash,
                 term_index::{self, STORAGE_PREFIX as TERM_INDEX_PREFIX, slice_uri, tier_uri},
             },
@@ -8546,6 +8547,8 @@ mod tests {
 
         // A watermark of 0 (fresh table or older manifest) recalibrates once.
         assert!(corpus_grew_enough(1, 0, 0.5));
+        // A recalibration owed once more fires on the next optimize.
+        assert!(corpus_grew_enough(1_000, RECALIBRATION_OWED_ONCE, 0.5));
         assert!(
             !corpus_grew_enough(0, 0, 0.5),
             "an empty table has nothing to calibrate"

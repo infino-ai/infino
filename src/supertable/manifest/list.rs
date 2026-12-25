@@ -575,10 +575,18 @@ pub struct CellRoutingParams {
     /// Row count at the last full recalibration. `optimize` uses it to
     /// recalibrate only after the corpus grows by a set fraction, not on
     /// every drain. Set by recalibration; the drain's incremental widen
-    /// leaves it alone. `0` on a fresh table or an older manifest, which
-    /// recalibrates once on the next optimize.
+    /// leaves it alone. Two values are not row counts:
+    /// - `0`: a fresh table, an older manifest, or a split that widened the
+    ///   widths, so a recalibration is owed on the next optimize;
+    /// - [`RECALIBRATION_OWED_ONCE`]: the owed pass ran on stale evidence and
+    ///   kept a widened width, so one more is owed.
     pub last_recal_rows: u64,
 }
+
+/// [`CellRoutingParams::last_recal_rows`] of a recalibration owed once more.
+/// `1` because any table past `1 + f` rows, for a growth fraction `f`, has
+/// grown past it, so the next optimize's growth check fires.
+pub(crate) const RECALIBRATION_OWED_ONCE: u64 = 1;
 
 impl Default for CellRoutingParams {
     fn default() -> Self {

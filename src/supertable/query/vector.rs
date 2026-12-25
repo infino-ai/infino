@@ -9305,6 +9305,7 @@ mod tests {
             Arc, Mutex as StdMutex,
             atomic::{AtomicUsize, Ordering},
         },
+        time::Instant,
     };
 
     use arrow::array::Array;
@@ -9373,6 +9374,7 @@ mod tests {
     use crate::{
         BoolMode, InfinoError,
         config::{CompactionSettings, OptimizeOptions},
+        memory::ConnectionMemoryBudget,
         superfile::{
             BytesLazyByteSource, LazyByteSource, LazyByteSourceError, SuperfileReader,
             builder::{BuilderOptions, FtsConfig, SuperfileBuilder, VectorConfig},
@@ -9394,11 +9396,12 @@ mod tests {
                 CellVectorSummary, ClusterCentroids, ManifestSnapshot, VectorSummary,
                 list::{CellRoutingParams, PartitionStrategy},
             },
+            opann::SplitPassStart,
             options::Consistency,
             query::vector::global_fine_shortlist_limit,
             reader_cache::{ReaderCacheError, SuperfileReaderCache},
             slow_vector_state::{ResidentIndexKind, write_resident_index_blob},
-            writer::{recalibrate_probe_laws, split_overflow_cell},
+            writer::{recalibrate_probe_laws, split_overflow_cell, split_overflow_cell_in_pass},
         },
         test_helpers::{
             distinct_unit_vectors, lazy_disk_cache_without_promotion, lazy_foreground_disk_cache,
@@ -14497,6 +14500,229 @@ mod tests {
             near, k,
             "recalibrated laws must serve the full {k} planted neighbors \
              at default settings, got {near}"
+        );
+    }
+
+    /// A split the budget then refuses to recalibrate after must not leave
+    /// queries on the coarser grid's laws: a default search over the split
+    /// grid still finds what an exhaustive one does, as it does once the laws
+    /// are re-measured.
+    #[test]
+    fn a_refused_recalibration_after_a_split_keeps_recall() {
+        /// Cells the drain builds.
+        const CELLS: usize = 16;
+        /// Rows per commit, and commits.
+        const ROWS: usize = 500;
+        const COMMITS: u64 = 4;
+        /// Rounds of splitting every live cell.
+        const SPLIT_ROUNDS: usize = 4;
+        /// Queries, and neighbors per query.
+        const QUERIES: usize = 50;
+        const K: usize = 10;
+        /// The connection's memory limit: room for every step but the refused
+        /// recalibration.
+        const BUDGET_BYTES: u64 = 1 << 30;
+        /// Bytes left free while the budget is held, too few for any reservation.
+        const BYTES_LEFT_FREE: usize = 64;
+        /// How far recall on the widened widths may fall under the re-measured ones.
+        const RECALL_TOLERANCE: f64 = 0.02;
+        const SEED: u64 = 0x5EED;
+        let dim = FIXTURE_DIM;
+        let schema = schema_with_vector(dim);
+        let mut rng = StdRng::seed_from_u64(SEED);
+        let mut random_vector =
+            || -> Vec<f32> { (0..dim).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect() };
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let mut opts = options_one_superfile_per_commit(dim);
+        opts.connection_memory_budget = Arc::clone(&budget);
+        opts.hidden_cell_count = Some(CELLS);
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        let st = Supertable::create(opts.with_storage(storage)).expect("create");
+        for _ in 0..COMMITS {
+            let titles =
+                LargeStringArray::from((0..ROWS).map(|i| format!("doc {i}")).collect::<Vec<_>>());
+            let flat: Vec<f32> = (0..ROWS).flat_map(|_| random_vector()).collect();
+            let item = Arc::new(Field::new("item", DataType::Float32, true));
+            let vectors =
+                FixedSizeListArray::new(item, dim as i32, Arc::new(Float32Array::from(flat)), None);
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(titles), Arc::new(vectors)])
+                    .expect("batch");
+            let mut w = st.writer().expect("writer");
+            w.append(&batch).expect("append");
+            w.commit().expect("commit");
+        }
+        st.drain_vectors_to_cells_sync().expect("drain");
+        let hidden = st
+            .reader()
+            .expect("reader")
+            .vector_index_table()
+            .expect("hidden index")
+            .clone();
+        let n_cent = || match hidden
+            .reader()
+            .expect("hidden reader")
+            .manifest()
+            .get_partition_strategy()
+        {
+            PartitionStrategy::VectorCell { clusters, .. } => clusters.n_cent as usize,
+            _ => panic!("hidden index must be VectorCell"),
+        };
+        let width = || {
+            hidden
+                .reader()
+                .expect("hidden reader")
+                .manifest()
+                .vector_cell_routing()
+                .map(|routing| routing.width_for_k)
+        };
+        // Measured once with room, so the growth baseline is set and only a
+        // split can owe the next recalibration.
+        hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("recalibrate with room");
+        let baseline = || {
+            hidden
+                .reader()
+                .expect("hidden reader")
+                .manifest()
+                .vector_cell_routing()
+                .map(|routing| routing.last_recal_rows)
+        };
+        assert_ne!(baseline(), Some(0), "the recalibration sets the baseline");
+        let measured = width().expect("a width law");
+        assert!(
+            measured.iter().any(|&w| w > 0 && (w as usize) < CELLS),
+            "some width narrower than the grid, so the widening shows: {measured:?}"
+        );
+        // Split every live cell, one commit each, as one optimize pass over
+        // cells that grew far past the cap does under a tight budget.
+        let cells_before = n_cent();
+        let pass_start = SplitPassStart::new(
+            cells_before as u32,
+            &hidden
+                .reader()
+                .expect("hidden reader")
+                .manifest()
+                .vector_cell_routing()
+                .expect("a routing"),
+        );
+        let split_every_cell = || {
+            for cell in 0..n_cent() as u32 {
+                let _ = hidden
+                    .block_on_query(split_overflow_cell_in_pass(
+                        hidden.inner().clone(),
+                        cell,
+                        0.0,
+                        pass_start,
+                    ))
+                    .expect("split");
+            }
+        };
+        for _ in 0..SPLIT_ROUNDS {
+            split_every_cell();
+        }
+        let cells_after = n_cent();
+        let queries: Vec<Vec<f32>> = (0..QUERIES).map(|_| random_vector()).collect();
+        let ids = |q: &[f32], options: VectorSearchOptions| -> HashSet<i128> {
+            st.reader()
+                .expect("reader")
+                .vector_hits("emb", q, K, options, None)
+                .expect("search")
+                .iter()
+                .filter_map(|h| h.stable_id)
+                .collect()
+        };
+        let exact: Vec<HashSet<i128>> = queries
+            .iter()
+            .map(|q| ids(q, VectorSearchOptions::new().with_nprobe(cells_after)))
+            .collect();
+        // Recall@K of default searches against `exact`, printed under `label`
+        // with what the searches scanned.
+        let measure = |label: &str| {
+            let started = Instant::now();
+            let (found, stats) = with_op_stats(|| {
+                queries
+                    .iter()
+                    .zip(&exact)
+                    .map(|(q, exact)| {
+                        ids(q, VectorSearchOptions::new())
+                            .intersection(exact)
+                            .count()
+                    })
+                    .sum::<usize>()
+            });
+            let width = width();
+            let recall = found as f64 / (QUERIES * K) as f64;
+            eprintln!(
+                "  {label}: recall@{K} {recall:.3}, width {width:?}, cells/query {:.1}, \
+                 candidates/query {:.0}, reranked/query {:.0}, {:.2} ms/query",
+                stats.vector_cells_scanned as f64 / QUERIES as f64,
+                stats.vector_candidates_scanned as f64 / QUERIES as f64,
+                stats.vector_rows_reranked as f64 / QUERIES as f64,
+                started.elapsed().as_secs_f64() * 1e3 / QUERIES as f64,
+            );
+            recall
+        };
+
+        eprintln!("cells {cells_before} -> {cells_after}:");
+        // Each commit widened the laws by the pass's growth so far, so the
+        // pass rounded once: the width measured on the coarser grid, scaled by
+        // the whole growth, rounded up and capped at the grid.
+        let widened = width().expect("a width law");
+        assert_eq!(baseline(), Some(0), "a split owes the next recalibration");
+        let expected = measured.map(|law| {
+            (law as usize * cells_after)
+                .div_ceil(cells_before)
+                .min(cells_after) as u32
+        });
+        assert_eq!(
+            widened, expected,
+            "widened from {measured:?} over {cells_before} -> {cells_after} cells"
+        );
+
+        // A recalibration the budget refuses leaves the widened width. All but
+        // a few bytes of the whole limit are held: the caches the split filled
+        // give their memory back first, so the pass has nothing to reclaim.
+        let held = budget
+            .try_reserve(budget.share_of_limit(100).expect("a bounded budget") - BYTES_LEFT_FREE)
+            .expect("hold all but a few bytes");
+        let stamped = hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("a refused recalibration is not an error");
+        drop(held);
+        assert!(!stamped);
+        assert_eq!(hidden.recalibrations_refused(), 1, "the budget refused it");
+        assert_eq!(width(), Some(widened));
+        let recall_widened = measure("widened, recalibration refused");
+
+        // A process that opens the table later knows of no refusal, yet its
+        // next optimize with room re-measures the widened laws.
+        hidden
+            .inner()
+            .recalibration_owed
+            .store(false, Ordering::Relaxed);
+        st.optimize(&OptimizeOptions::default()).expect("optimize");
+        let recall_fresh = measure("recalibrated");
+        let fresh = width();
+        // The pass replaces the widened width with what it measured: no wider,
+        // narrower somewhere, and no narrower than the coarser grid needed.
+        assert!(
+            fresh.is_some_and(|fresh| fresh != widened
+                && fresh
+                    .iter()
+                    .zip(&widened)
+                    .zip(&measured)
+                    .all(|((&fresh, &wide), &law)| law <= fresh && fresh <= wide)),
+            "recalibrated {fresh:?}, widened {widened:?}, measured on {cells_before} cells {measured:?}"
+        );
+        assert!(
+            recall_widened >= recall_fresh - RECALL_TOLERANCE,
+            "after a split whose recalibration was refused, recall@{K} is \
+             {recall_widened:.3} against {recall_fresh:.3} under fresh laws \
+             (cells {cells_before} -> {cells_after})"
         );
     }
 
