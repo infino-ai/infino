@@ -36,13 +36,13 @@
 //!   `all`       : explicit "every tier × modality × phase" (the default).
 //!                 Matrix only — diagnostics are NEVER implied by `all` or
 //!                 by a bare `cargo bench`.
-//!   diagnostic  : `scale` | `tombstone` | `update` | `sql-diag` | `fts-diag` | `fts-merge` | `object-store` | `concurrent` | `disk-warm` | `write-diag` | `filtered-vector` | `wide-sparse` | `null-prune` | `hybrid-optimize` | `stats-deletes` | `fts-fields`,
+//!   diagnostic  : `scale` | `tombstone` | `update` | `sql-diag` | `fts-diag` | `fts-merge` | `object-store` | `concurrent` | `disk-warm` | `write-diag` | `filtered-vector` | `wide-sparse` | `null-prune` | `hybrid-optimize` | `stats-deletes` | `fts-fields` | `commit-contention` | `commit-latency`,
 //!                 by name, or grouped under the `diagnostic` keyword —
 //!                 `cargo bench -- diagnostic` runs all ten,
 //!                 `cargo bench -- diagnostic scale tombstone` a subset.
 //!                 `filtered-vector` (builds 1M-row tables), `wide-sparse`
-//!                 (a 2 500-column table), `null-prune`, `hybrid-optimize`, `stats-deletes` and
-//!                 `fts-fields`
+//!                 (a 2 500-column table), `null-prune`, `hybrid-optimize`, `stats-deletes`,
+//!                 `fts-fields`, `commit-contention` and `commit-latency`
 //!                 run by name only.
 //!
 //! The matrix tests run = (selected tiers) × (selected modalities).
@@ -374,7 +374,7 @@ fn print_usage_and_exit(code: i32) -> ! {
          \x20           quality = FTS BM25 parity vs a textbook oracle, the two fts cells only)\n\
          all       : every tier x modality x phase (the default for a bare\n\
          \x20           `cargo bench`); matrix only — never implies diagnostics\n\
-         Diagnostic: scale | tombstone | update | sql-diag | fts-diag | fts-merge | object-store | concurrent | disk-warm | recall_while_ingest | filtered-vector | wide-sparse | null-prune | hybrid-optimize | stats-deletes | fts-fields,\n\
+         Diagnostic: scale | tombstone | update | sql-diag | fts-diag | fts-merge | object-store | concurrent | disk-warm | recall_while_ingest | filtered-vector | wide-sparse | null-prune | hybrid-optimize | stats-deletes | fts-fields | commit-contention | commit-latency,\n\
          \x20           or `diagnostic` for the grouped set / `diagnostic <names>` for a subset\n\
          \n\
          corpus=<spec>     : corpus source. Default: `realistic` for the two fts\n\
