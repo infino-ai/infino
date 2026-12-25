@@ -377,7 +377,10 @@ mod tests {
 
     use datafusion::{
         arrow::{
-            array::{Array, AsArray, Int64Array, StringArray, StringViewArray, UInt32Array},
+            array::{
+                Array, AsArray, BinaryViewArray, Int64Array, StringArray, StringViewArray,
+                UInt32Array,
+            },
             compute::take,
             datatypes::{DataType, Field, Int64Type, Schema},
             record_batch::RecordBatch,
@@ -1011,7 +1014,7 @@ mod tests {
                 ),
                 (
                     "SELECT k, v FROM t ORDER BY v",
-                    Some(("SortKeyCastExec", Some("SortKeyCastExec"))),
+                    Some(("RightSizeBuildExec", Some("SortKeyCastExec"))),
                 ),
                 (
                     "SELECT k, v FROM t ORDER BY upper(v)",
@@ -1266,6 +1269,7 @@ mod tests {
             Field::new("v", DataType::Utf8View, true),
             Field::new("w", DataType::Utf8View, false),
             Field::new("g", DataType::Int64, false),
+            Field::new("b", DataType::BinaryView, true),
         ]));
         let partitions: Vec<Vec<RecordBatch>> = (0..PARTITIONS)
             .map(|p| {
@@ -1280,7 +1284,13 @@ mod tests {
                     rows.clone()
                         .map(|i| format!("text value number {:05}", (i * 31) % DISTINCT_W)),
                 );
-                let groups = Int64Array::from_iter_values(rows.map(|i| i as i64 % GROUPS));
+                let groups = Int64Array::from_iter_values(rows.clone().map(|i| i as i64 % GROUPS));
+                // `v`'s values as bytes, so a binary key sorts as `v` does.
+                let bytes = BinaryViewArray::from_iter(rows.map(|i| {
+                    (i % NULL_EVERY != 0).then(|| {
+                        format!("text value number {:05}", (i * 7919) % DISTINCT).into_bytes()
+                    })
+                }));
                 vec![
                     RecordBatch::try_new(
                         Arc::clone(&schema),
@@ -1289,6 +1299,7 @@ mod tests {
                             Arc::new(values),
                             Arc::new(others),
                             Arc::new(groups),
+                            Arc::new(bytes),
                         ],
                     )
                     .expect("batch"),
@@ -1298,6 +1309,7 @@ mod tests {
         // Each query and whether our plan casts a key.
         let cases = [
             ("SELECT k, v FROM t ORDER BY v, k", true),
+            ("SELECT k, b FROM t ORDER BY b DESC, k", true),
             ("SELECT k, v FROM t ORDER BY v DESC NULLS LAST, k", true),
             ("SELECT k, v FROM t ORDER BY v NULLS FIRST, k DESC", true),
             ("SELECT k, v FROM t ORDER BY v, v DESC, k", true),
@@ -1395,6 +1407,14 @@ mod tests {
                         casts && !plain,
                         "{sql}:\n{shape}"
                     );
+                    // The keys are cast under the copy of the other columns,
+                    // so the copy never copies a key the cast copies again.
+                    let lines: Vec<&str> = shape.lines().collect();
+                    let cast_under_copy = lines.windows(2).any(|pair| {
+                        pair[0].contains("RightSizeBuildExec")
+                            && pair[1].contains("SortKeyCastExec")
+                    });
+                    assert_eq!(cast_under_copy, casts && !plain, "{sql}:\n{shape}");
                     let out = collect(plan, ctx.task_ctx())
                         .await
                         .unwrap_or_else(|e| panic!("{sql}: runs: {e}"));

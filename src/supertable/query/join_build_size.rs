@@ -214,23 +214,26 @@ impl PhysicalOptimizerRule for RightSizeSortInput {
             }
             let schema = sort.input().schema();
             let keys = view_sort_keys(sort, &schema);
-            let mut input: Arc<dyn ExecutionPlan> =
-                Arc::new(RightSizeBuildExec::new(Arc::clone(sort.input())));
             if keys.is_empty() {
+                let input = Arc::new(RightSizeBuildExec::new(Arc::clone(sort.input())));
                 return Ok(Transformed::yes(replace_children_if_necessary(
                     Arc::clone(&node),
                     vec![input],
                 )?));
             }
             let sorted_properties = sort.properties().equivalence_properties().clone();
-            input = Arc::new(SortKeyCastExec::new(
-                input,
+            // The keys are cast first: a cast copies a key's values into
+            // buffers of their own size, so copying the keys first as well
+            // would only make a copy the cast drops.
+            let cast: Arc<dyn ExecutionPlan> = Arc::new(SortKeyCastExec::new(
+                Arc::clone(sort.input()),
                 keys.clone(),
                 retype_keys(&schema, &keys, |_, data_type| {
                     bytes_type_of(data_type).unwrap_or_else(|| data_type.clone())
                 }),
                 None,
             ));
+            let input = Arc::new(RightSizeBuildExec::new(cast));
             let sorted = replace_children_if_necessary(Arc::clone(&node), vec![input])?;
             Ok(Transformed::yes(Arc::new(SortKeyCastExec::new(
                 sorted,
