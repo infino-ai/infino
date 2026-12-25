@@ -115,7 +115,9 @@ use crate::{
             fuzzy_run, phrase_slop, quoted_phrase,
         },
     },
-    supertable::query::{exec::common::searched_reader, provider::SupertableProvider},
+    supertable::query::{
+        exec::common::searched_reader, provider::SupertableProvider, sql::holds_subquery,
+    },
 };
 
 /// SQL name of the token-match predicate.
@@ -651,20 +653,6 @@ fn bind_plan(plan: LogicalPlan, outer: &[Scope]) -> DfResult<Transformed<Logical
 
 /// The inputs of one plan node, which its expressions read columns of.
 type Scope = Arc<[LogicalPlan]>;
-
-/// Whether `expr` holds a subquery.
-fn holds_subquery(expr: &Expr) -> bool {
-    expr.exists(|e| {
-        Ok(matches!(
-            e,
-            Expr::Exists(_)
-                | Expr::InSubquery(_)
-                | Expr::ScalarSubquery(_)
-                | Expr::SetComparison(_)
-        ))
-    })
-    .unwrap_or(true)
-}
 
 /// `expr`, a `text_match` call on a column, fixed to that column's analyzer;
 /// any other expression as it is. `scopes` holds the inputs of the node

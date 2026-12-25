@@ -70,7 +70,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
-    catalog::{CatalogProviderList, MemoryCatalogProviderList},
+    catalog::{CatalogProviderList, MemoryCatalogProviderList, TableProvider},
     common::{
         Column, DFSchema, ScalarValue, TableReference,
         tree_node::{Transformed, TreeNode, TreeNodeRecursion},
@@ -435,10 +435,28 @@ impl NamedColumns {
         Self(names)
     }
 
+    /// The columns `exprs` name; `None` when one holds a subquery, which may
+    /// name columns not seen here.
+    fn of_exprs<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> Option<Self> {
+        let mut names = HashSet::new();
+        for expr in exprs {
+            if holds_subquery(expr) {
+                return None;
+            }
+            names.extend(expr.column_refs().into_iter().map(|c| c.name.clone()));
+        }
+        Some(Self(names))
+    }
+
     /// Whether the statement may name `column`: the planner matches a
     /// normalized name to a column's exactly.
     pub(crate) fn may_name(&self, column: &str) -> bool {
         self.0.contains(column)
+    }
+
+    /// Whether every name is a column of `schema`.
+    fn all_in(&self, schema: &Schema) -> bool {
+        self.0.iter().all(|name| schema.index_of(name).is_ok())
     }
 
     /// About the heap the names hold, erring high: each slot the set
@@ -956,9 +974,9 @@ impl SupertableReader {
         let op_stats = op_stats::current();
         let collector = op_stats.clone();
         let (group, aggregate) = value_count_exprs(column);
+        let names = NamedColumns::of_exprs(&group);
         let drive = async move {
-            let df = ctx
-                .table(TABLE_NAME)
+            let df = Self::narrowed_table(&ctx, names)
                 .await
                 .and_then(|table| table.aggregate(group, aggregate))
                 .map_err(QueryError::DataFusion)?;
@@ -1375,6 +1393,31 @@ impl SupertableReader {
         Ok((schema, simplifier))
     }
 
+    /// The table of `ctx`, planned over only the columns `names` holds: every
+    /// optimizer pass rebuilds the plan's schemas, and over every column of a
+    /// wide table that costs more than a small statement's read.
+    ///
+    /// Planned over every column when `names` is `None` or holds a column the
+    /// table lacks, so the error lists the table's own.
+    async fn narrowed_table(
+        ctx: &SessionContext,
+        names: Option<NamedColumns>,
+    ) -> Result<DataFrame, DataFusionError> {
+        let table = ctx.table_provider(TABLE_NAME).await?;
+        let (Some(names), Some(provider)) = (names, table.downcast_ref::<SupertableProvider>())
+        else {
+            return ctx.table(TABLE_NAME).await;
+        };
+        let narrowed = provider.narrowed_copy(&names);
+        let schema = narrowed.schema();
+        if !names.all_in(&schema) {
+            return ctx.table(TABLE_NAME).await;
+        }
+        let scan =
+            LogicalPlanBuilder::scan(TABLE_NAME, provider_as_source(Arc::new(narrowed)), None)?;
+        Ok(DataFrame::new(ctx.state(), scan.build()?))
+    }
+
     /// `aggregates` over the table's live rows, over those `filter` holds
     /// when there is one: [`Self::count_where`]'s statement, built as a plan.
     fn count_where_aggregate(
@@ -1385,26 +1428,10 @@ impl SupertableReader {
         let ctx = self.sql_session_context()?;
         let op_stats = op_stats::current();
         let collector = op_stats.clone();
-        // A subquery may read this table's columns from inside it, where
-        // the columns a predicate names are not seen: its scan keeps them all.
-        let read: Option<Vec<Expr>> = (!filter.iter().chain(&aggregates).any(holds_subquery))
-            .then(|| filter.iter().chain(&aggregates).cloned().collect());
+        let names = NamedColumns::of_exprs(filter.iter().chain(&aggregates));
         let drive = async move {
-            // The scan is planned over the columns the counts read: every
-            // optimizer pass rebuilds the plan's schemas, and over every
-            // column of a wide table that rebuilding cost more than the count.
-            let df = ctx
-                .table_provider(TABLE_NAME)
+            let df = Self::narrowed_table(&ctx, names)
                 .await
-                .and_then(|provider| {
-                    let projection = read.as_deref().map(|read| {
-                        let schema = provider.schema();
-                        scan_columns_read(|name| schema.index_of(name).ok(), read)
-                    });
-                    LogicalPlanBuilder::scan(TABLE_NAME, provider_as_source(provider), projection)?
-                        .build()
-                })
-                .map(|plan| DataFrame::new(ctx.state(), plan))
                 .and_then(|table| match filter {
                     Some(filter) => table.filter(filter),
                     None => Ok(table),
@@ -1707,13 +1734,13 @@ impl SupertableReader {
         // report zero for an arbitrarily large table scan.
         let ctx = self.metered_session_context()?;
         let id_column = self.options().id_column.clone();
+        let names = NamedColumns::of_exprs([&expr]);
 
         // Runs on this runtime's 16 MiB workers, as every statement does: predicate planning depth
         // must not hang on a caller's stack. The statement's task carries this op's collector for
         // the prune's counts and the statement's stop for the scan opens it starts.
         let drive = async move {
-            let df = ctx
-                .table(TABLE_NAME)
+            let df = Self::narrowed_table(&ctx, names)
                 .await
                 .map_err(QueryError::DataFusion)?
                 .filter(expr)
@@ -1887,13 +1914,16 @@ fn scan_columns_read(index_of: impl Fn(&str) -> Option<usize>, exprs: &[Expr]) -
     read
 }
 
-/// Whether `expr` reads another relation: an `IN`, `EXISTS` or scalar
-/// subquery anywhere in it.
+/// Whether `expr` reads another relation: an `IN`, `EXISTS`, `ANY`, `ALL` or
+/// scalar subquery anywhere in it.
 pub(crate) fn holds_subquery(expr: &Expr) -> bool {
     expr.exists(|e| {
         Ok(matches!(
             e,
-            Expr::InSubquery(_) | Expr::Exists(_) | Expr::ScalarSubquery(_)
+            Expr::InSubquery(_)
+                | Expr::Exists(_)
+                | Expr::ScalarSubquery(_)
+                | Expr::SetComparison(_)
         ))
     })
     .unwrap_or(true)
@@ -1987,6 +2017,7 @@ fn leading_files(files: &[Arc<SuperfileEntry>], rows: u64) -> usize {
 mod tests {
     use std::{
         collections::HashSet,
+        slice::from_ref,
         sync::{Arc, mpsc},
         thread::{available_parallelism, sleep, spawn},
         time::{Duration, Instant},
@@ -1995,11 +2026,17 @@ mod tests {
     use arrow::util::display::array_value_to_string;
     use arrow_array::{
         Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Float64Array,
-        Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
+        Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray, cast::AsArray,
+        new_null_array, types::Int64Type,
     };
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use datafusion::{
-        datasource::MemTable,
+        common::{Column, Spans},
+        datasource::{MemTable, provider_as_source},
+        logical_expr::{
+            Expr, LogicalPlan, LogicalPlanBuilder, Operator, Subquery,
+            expr::{SetComparison, SetQuantifier},
+        },
         prelude::{SessionContext, col, lit},
     };
     use tempfile::TempDir;
@@ -2016,16 +2053,18 @@ mod tests {
             vector::{distance::Metric, rerank_codec::RerankCodec},
         },
         supertable::{
-            Supertable, SupertableOptions,
+            Supertable, SupertableOptions, SupertableReader,
             manifest::{
                 ManifestSnapshot, ScalarStats, disk_cache::MetadataDiskCache,
                 list::VALUE_TABLES_BUDGET_BYTES, section_gate::Gate, summaries::SummariesSection,
             },
             query::{
                 candidate::LIKE_MAX_TERMS,
+                provider::TABLE_NAME,
                 prune::PRUNE_CHUNK_GROUP_BYTES,
                 sql::{
-                    VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts, value_count_schema,
+                    NamedColumns, VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts,
+                    value_count_schema,
                 },
                 text_match::register_text_match,
             },
@@ -2790,6 +2829,303 @@ mod tests {
                 .expect("may_match after commit"),
             "the new snapshot holds a rating past 100"
         );
+    }
+
+    /// Columns [`three_rows_of_many_columns`] declares beside `rating` and `category`.
+    const UNNAMED_COLUMNS: usize = 50;
+    /// Rows of each file in [`statements_naming_different_columns_share_a_session_after_a_delete`].
+    const ROWS_PER_FILE: i64 = 40;
+    /// Distinct values of that table's `word` column.
+    const WORDS: i64 = 7;
+
+    /// Three rows of `rating` and `category`, in a table of many columns.
+    fn three_rows_of_many_columns() -> Supertable {
+        let mut fields = vec![
+            Field::new("rating", DataType::Int64, false),
+            Field::new("category", DataType::LargeUtf8, false),
+        ];
+        fields.extend(
+            (0..UNNAMED_COLUMNS).map(|i| Field::new(format!("w{i}"), DataType::Int64, true)),
+        );
+        let schema = Arc::new(Schema::new(fields));
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(LargeStringArray::from(vec!["x", "y", "x"])),
+        ];
+        columns.extend((0..UNNAMED_COLUMNS).map(|_| new_null_array(&DataType::Int64, 3)));
+        let table = Supertable::create(
+            SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
+        )
+        .expect("create");
+        let mut writer = table.writer().expect("writer");
+        writer
+            .append(&RecordBatch::try_new(schema, columns).expect("batch"))
+            .expect("append");
+        writer.commit().expect("commit");
+        table
+    }
+
+    /// A wide table is planned over the columns the expressions name and the id column, and over
+    /// every column when a name is not the table's.
+    #[test]
+    fn a_plan_built_from_expressions_holds_only_the_columns_they_name() {
+        let table = three_rows_of_many_columns();
+        let reader = table.reader().expect("reader");
+        let ctx = reader.sql_session_context().expect("session");
+        let planned = |expr: Expr| {
+            let planned = reader
+                .block_on(SupertableReader::narrowed_table(
+                    &ctx,
+                    NamedColumns::of_exprs([&expr]),
+                ))
+                .expect("table");
+            let LogicalPlan::TableScan(scan) = planned.logical_plan().clone() else {
+                panic!("not a scan");
+            };
+            scan.source.schema().fields().len()
+        };
+        // Those named, and the id column every scan keeps.
+        assert_eq!(planned(col("rating").gt(lit(1_i64))), 2);
+        assert_eq!(
+            planned(
+                col("rating")
+                    .gt(lit(1_i64))
+                    .and(col("category").eq(lit("x")))
+            ),
+            3
+        );
+        // A misspelt name plans over the whole table, whose columns its error lists.
+        assert_eq!(planned(col("ratings").gt(lit(1_i64))), UNNAMED_COLUMNS + 3);
+    }
+
+    /// Counts, value counts and id lookups over narrowed plans answer as over the whole table,
+    /// and a name the table lacks is an error.
+    #[test]
+    fn narrowed_plans_count_and_resolve_the_rows_their_statements_do() {
+        let table = three_rows_of_many_columns();
+        let reader = table.reader().expect("reader");
+        let of_x = col("rating")
+            .gt(lit(1_i64))
+            .and(col("category").eq(lit("x")));
+        // Twice: the second call plans in the session the first one kept.
+        for _ in 0..2 {
+            assert_eq!(
+                reader
+                    .count_where(&[
+                        of_x.clone(),
+                        col("rating").lt(lit(3_i64)),
+                        col("w7").is_null()
+                    ])
+                    .expect("counts"),
+                vec![1, 2, 3]
+            );
+            assert_eq!(reader.count_where(from_ref(&of_x)).expect("count"), vec![1]);
+            assert_eq!(
+                reader
+                    .value_counts("rating")
+                    .expect("value counts")
+                    .num_rows(),
+                3
+            );
+            assert_eq!(
+                reader.scan_ids_matching(of_x.clone()).expect("ids").len(),
+                1
+            );
+        }
+        // No column named: every row.
+        assert_eq!(reader.count_where(&[lit(true)]).expect("count"), vec![3]);
+        assert!(reader.value_counts("nope").is_err());
+        // Qualified by the table's own name, a column is found; by another, it is not.
+        let above_one = |column: &str| col(column).gt(lit(1_i64));
+        let own = above_one(&format!("{TABLE_NAME}.rating"));
+        assert_eq!(reader.count_where(from_ref(&own)).expect("count"), vec![2]);
+        assert_eq!(reader.scan_ids_matching(own).expect("ids").len(), 2);
+        let other = above_one("wide.rating");
+        assert!(reader.count_where(from_ref(&other)).is_err());
+        assert!(reader.scan_ids_matching(other).is_err());
+        let error = reader
+            .scan_ids_matching(col("ratings").gt(lit(1_i64)))
+            .expect_err("no such column")
+            .to_string();
+        assert!(error.contains("w7"), "lists the table's columns: {error}");
+    }
+
+    /// `rating > ANY (SELECT floor FROM kinds WHERE kind = category)`: `category` is named inside
+    /// the subquery alone.
+    fn above_any_floor_of_its_kind() -> Expr {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("kind", DataType::Utf8View, false),
+            Field::new("floor", DataType::Int64, false),
+        ]));
+        let rows = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringViewArray::from(vec!["x", "y"])),
+                Arc::new(Int64Array::from(vec![2, 0])),
+            ],
+        )
+        .expect("kinds");
+        let kinds = MemTable::try_new(schema, vec![vec![rows]]).expect("mem table");
+        let category = Expr::OuterReferenceColumn(
+            Arc::new(Field::new("category", DataType::Utf8View, false)),
+            Column::new(Some(TABLE_NAME), "category"),
+        );
+        let plan = LogicalPlanBuilder::scan("kinds", provider_as_source(Arc::new(kinds)), None)
+            .and_then(|b| b.filter(col("kind").eq(category.clone())))
+            .and_then(|b| b.project(vec![col("floor")]))
+            .and_then(|b| b.build())
+            .expect("subquery");
+        Expr::SetComparison(SetComparison::new(
+            Box::new(col("rating")),
+            Subquery {
+                subquery: Arc::new(plan),
+                outer_ref_columns: vec![category],
+                spans: Spans::new(),
+            },
+            Operator::Gt,
+            SetQuantifier::Any,
+        ))
+    }
+
+    /// A correlated `ANY` subquery, which plans over every column, counts and resolves the rows
+    /// its statement finds.
+    #[test]
+    fn a_correlated_any_subquery_counts_and_resolves() {
+        let table = three_rows_of_many_columns();
+        let reader = table.reader().expect("reader");
+        let expr = above_any_floor_of_its_kind();
+        // What the plan over every column finds.
+        let ctx = reader.sql_session_context().expect("session");
+        let wide = expr.clone();
+        let rows: usize = reader
+            .block_on(async move {
+                ctx.table(TABLE_NAME)
+                    .await?
+                    .filter(wide)?
+                    .select_columns(&["_id"])?
+                    .collect()
+                    .await
+            })
+            .expect("the whole table's plan answers")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, 2);
+        assert_eq!(
+            reader.count_where(from_ref(&expr)).expect("count"),
+            vec![rows as u64]
+        );
+        assert_eq!(reader.scan_ids_matching(expr).expect("ids").len(), rows);
+    }
+
+    /// Statements over different columns, run at once, share the session's opened files and each
+    /// count only their own live rows.
+    #[test]
+    fn statements_naming_different_columns_share_a_session_after_a_delete() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        let mut fields = vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("word", DataType::LargeUtf8, false),
+        ];
+        fields.extend(
+            (0..UNNAMED_COLUMNS).map(|i| Field::new(format!("w{i}"), DataType::Int64, true)),
+        );
+        let schema = Arc::new(Schema::new(fields));
+        let table = Supertable::create(
+            SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+                .expect("options")
+                .with_storage(storage),
+        )
+        .expect("create");
+        for file in 0..3 {
+            let ns: Vec<i64> = (file * ROWS_PER_FILE..(file + 1) * ROWS_PER_FILE).collect();
+            let mut columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(ns.clone())),
+                Arc::new(LargeStringArray::from_iter_values(
+                    ns.iter().map(|n| format!("v{}", n % WORDS)),
+                )),
+            ];
+            columns.extend((0..UNNAMED_COLUMNS).map(|i| {
+                Arc::new(Int64Array::from_iter(
+                    ns.iter().map(|n| (n % 3 == 0).then_some(n + i as i64)),
+                )) as ArrayRef
+            }));
+            table
+                .append(&RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch"))
+                .expect("append");
+        }
+        // Deletes n = 0, 30, 60 and 90: found by a column no later statement names.
+        let deleted = table
+            .delete((col("w5") % lit(30_i64)).eq(lit(5_i64)))
+            .expect("delete");
+        assert_eq!(deleted.matched, 4);
+        let reader = Arc::new(table.reader().expect("reader"));
+        let live: Vec<i64> = (0..3 * ROWS_PER_FILE).filter(|n| n % 30 != 0).collect();
+        let held = |keep: &dyn Fn(i64) -> bool| live.iter().filter(|&&n| keep(n)).count();
+        let asks: Vec<(Expr, usize)> = vec![
+            (
+                (col("n") % lit(2_i64)).eq(lit(1_i64)),
+                held(&|n| n % 2 == 1),
+            ),
+            (col("word").like(lit("%3")), held(&|n| n % WORDS == 3)),
+            (
+                (col("w9") % lit(2_i64)).eq(lit(0_i64)),
+                held(&|n| n % 3 == 0 && (n + 9) % 2 == 0),
+            ),
+            (
+                (col("w40") + col("n")).gt(lit(100_i64)),
+                held(&|n| n % 3 == 0 && 2 * n + 40 > 100),
+            ),
+        ];
+        let threads: Vec<_> = asks
+            .into_iter()
+            .map(|(ask, expected)| {
+                let reader = Arc::clone(&reader);
+                spawn(move || {
+                    for _ in 0..5 {
+                        assert_eq!(
+                            reader.count_where(from_ref(&ask)).expect("count"),
+                            vec![expected as u64],
+                            "{ask}"
+                        );
+                        assert_eq!(
+                            reader.scan_ids_matching(ask.clone()).expect("ids").len(),
+                            expected,
+                            "{ask}"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("statement thread");
+        }
+
+        // Statistics can't count the values of a file with deletes, so a statement does.
+        let schema = value_count_schema(&Field::new("word", DataType::LargeUtf8, false))
+            .expect("value count schema");
+        assert!(
+            reader
+                .value_counts_from_stats("word", &schema)
+                .expect("statistics")
+                .is_none()
+        );
+        let counts = reader.value_counts("word").expect("value counts");
+        let mut counts: Vec<(String, i64)> = (0..counts.num_rows())
+            .map(|row| {
+                (
+                    array_value_to_string(counts.column(0), row).expect("word"),
+                    counts.column(1).as_primitive::<Int64Type>().value(row),
+                )
+            })
+            .collect();
+        counts.sort();
+        let expected: Vec<(String, i64)> = (0..WORDS)
+            .map(|word| (format!("v{word}"), held(&|n| n % WORDS == word) as i64))
+            .collect();
+        assert_eq!(counts, expected);
     }
 
     #[test]

@@ -1211,6 +1211,13 @@ impl SupertableProvider {
         self
     }
 
+    /// A copy of this provider [narrowed](Self::narrowed) to `columns`, for one statement of a
+    /// session that outlives it. It scans through this provider's store registration, since a
+    /// session never gives one back.
+    pub(crate) fn narrowed_copy(&self, columns: &NamedColumns) -> Self {
+        self.sibling_in_place().narrowed(columns)
+    }
+
     /// This provider merging value counts through the table's `carry`, so
     /// each snapshot adds only the superfiles that changed.
     pub(crate) fn with_value_count_carry(mut self, carry: Arc<ValueCountCarry>) -> Self {
@@ -1494,6 +1501,18 @@ impl SupertableProvider {
     /// object-store registry key so the clone's scan registration cannot
     /// collide with the parent's.
     pub(crate) fn sibling(&self) -> Self {
+        self.sibling_at(unique_store_url())
+    }
+
+    /// A [`Self::sibling`] that scans through this provider's own object-store
+    /// registration, for a scan that runs in this one's place.
+    fn sibling_in_place(&self) -> Self {
+        self.sibling_at(self.store_url.clone())
+    }
+
+    /// A clone sharing this provider's snapshot and caches, whose scans
+    /// register their object store under `store_url`.
+    fn sibling_at(&self, store_url: ObjectStoreUrl) -> Self {
         Self {
             schema: Arc::clone(&self.schema),
             manifest: Arc::clone(&self.manifest),
@@ -1503,7 +1522,7 @@ impl SupertableProvider {
             statement: Arc::clone(&self.statement),
             tombstone_cache: self.tombstone_cache.clone(),
             tombstones_read: self.tombstones_read.clone(),
-            store_url: unique_store_url(),
+            store_url,
             segment_filter: self.segment_filter.clone(),
             scan_note: self.scan_note.clone(),
             prepared_scan_files: Arc::clone(&self.prepared_scan_files),
@@ -6644,8 +6663,7 @@ impl TableProvider for SupertableProvider {
             // The same provider with deletes read once, keeping this scan's store registration.
             let once = Self {
                 tombstones_read: Some(Arc::default()),
-                store_url: self.store_url.clone(),
-                ..self.sibling()
+                ..self.sibling_in_place()
             };
             return once.scan(state, projection, filters, limit).await;
         }
