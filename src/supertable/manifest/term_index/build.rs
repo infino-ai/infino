@@ -22,7 +22,7 @@
 
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{BTreeMap, BinaryHeap, HashMap, VecDeque, btree_map::Entry},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque, btree_map::Entry},
     fmt,
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
@@ -1902,6 +1902,12 @@ struct LayerWriter {
     keeps_sent: bool,
     /// The tier objects of the slices cut so far, keyed by content hash.
     tier_bytes: Vec<(ContentHash, BuiltBytes)>,
+    /// The tier objects this writer handed over so far. Two of its slices
+    /// can cut the same tier bytes, which are one object under one file
+    /// name, so a repeat is handed over once. Writers of other key ranges
+    /// spill to their own directories, so a repeat across them is only a
+    /// second store of the same bytes.
+    tiers_cut: HashSet<ContentHash>,
     /// Where cut slices and tier objects are spilled, when they are.
     spill: Option<Arc<TempDir>>,
     target_bytes: usize,
@@ -1963,6 +1969,7 @@ impl LayerWriter {
             slices: Vec::new(),
             slice_bytes: Vec::new(),
             tier_bytes: Vec::new(),
+            tiers_cut: HashSet::new(),
             sink: None,
             keeps_sent: true,
             spill,
@@ -2305,8 +2312,8 @@ impl LayerWriter {
     }
 
     /// Cut the open slice, and its tier object when it has one. A spilled
-    /// slice is named by its hash and its tier object beside it by the same
-    /// hash, as [`tier_path`] places them for a merge.
+    /// slice is named by its hash and its tier object by its own, as
+    /// [`tier_path`] places them for a merge.
     fn cut(&mut self) -> Result<(), TermIndexError> {
         let started = Instant::now();
         let object = self.current_tier.finish()?;
@@ -2314,9 +2321,19 @@ impl LayerWriter {
         if let Some((reference, bytes)) =
             mem::replace(&mut self.current, SliceBuilder::new()).finish(tier)
         {
-            let stem = reference.content_hash.to_hex();
+            let object = match object {
+                // Another slice cut the same bytes, already handed over.
+                Some((hash, bytes)) if !self.tiers_cut.insert(hash) => {
+                    if let ObjectBytes::File(path, _) = bytes {
+                        // The scratch directory goes with the writer anyway.
+                        let _ = fs::remove_file(path);
+                    }
+                    None
+                }
+                object => object,
+            };
             if let Some((hash, bytes)) = object {
-                let name = format!("{stem}.{TIER_FILE_EXTENSION}");
+                let name = tier_file_name(&hash);
                 let kept = match bytes {
                     ObjectBytes::Resident(bytes) => self.keep(&name, bytes)?,
                     ObjectBytes::File(path, len) => {
@@ -2339,7 +2356,7 @@ impl LayerWriter {
                     ("tier", hash, kept),
                 )?;
             }
-            let kept = self.keep(&format!("{stem}.slice"), bytes)?;
+            let kept = self.keep(&format!("{}.slice", reference.content_hash.to_hex()), bytes)?;
             hand_over(
                 self.sink.as_ref(),
                 self.keeps_sent,
@@ -2352,8 +2369,8 @@ impl LayerWriter {
         Ok(())
     }
 
-    /// The layer, its slices and their tier objects, each written beside
-    /// the slice that names it, and what the writer spent its time on.
+    /// The layer, its slices and their tier objects, each tier object once
+    /// under its own hash, and what the writer spent its time on.
     #[allow(clippy::type_complexity)]
     fn finish(
         mut self,
@@ -2713,6 +2730,8 @@ pub(crate) struct SliceFile {
     /// What the ordinals stored in the slice are relative to: its layer's
     /// base.
     pub(crate) base: u32,
+    /// The slice's tier object, when it has one.
+    pub(crate) tier: Option<ContentHash>,
 }
 
 impl SliceFile {
@@ -2722,8 +2741,20 @@ impl SliceFile {
             SliceSource::Remote(remote) => Ok((remote.len, remote.tier_len)),
             SliceSource::Local(path) => Ok((
                 fs::metadata(path)?.len(),
-                fs::metadata(path.with_extension(TIER_FILE_EXTENSION)).map_or(0, |m| m.len()),
+                self.tier_file()
+                    .and_then(|tier| fs::metadata(tier).ok())
+                    .map_or(0, |m| m.len()),
             )),
+        }
+    }
+
+    /// Where a slice on local disk finds its tier object: beside it, named
+    /// by the object's own hash. `None` for a streamed slice or one without
+    /// a tier.
+    fn tier_file(&self) -> Option<PathBuf> {
+        match &self.source {
+            SliceSource::Local(path) => Some(tier_path(path.parent()?, &self.tier?)),
+            SliceSource::Remote(_) => None,
         }
     }
 }
@@ -2899,6 +2930,7 @@ impl LayerCursor {
             let Some(file) = self.files.pop_front() else {
                 return Ok(None);
             };
+            let tier_file = file.tier_file();
             // The tier window fetched ahead was the last slice's.
             if let Some((_, _, fetch)) = self.next_window.take() {
                 fetch.abort();
@@ -2922,7 +2954,7 @@ impl LayerCursor {
                 SliceSource::Local(path) => {
                     self.bytes = map_file(&path)?;
                     self.decode_secs += started.elapsed().as_secs_f64();
-                    self.tier_file = Some(path.with_extension(TIER_FILE_EXTENSION));
+                    self.tier_file = tier_file;
                     self.remote = None;
                 }
             }
@@ -3056,14 +3088,21 @@ impl LayerCursor {
     }
 }
 
-/// Extension of a slice's tier object on local disk, beside the slice file
-/// that shares its stem.
+/// Extension of a tier object's file on local disk, named by the object's
+/// own hash (see [`tier_path`]).
 const TIER_FILE_EXTENSION: &str = "tier";
 
-/// Where a slice's tier object sits on local disk once downloaded or
-/// spilled: beside the slice file, named by the slice's hash.
-pub(crate) fn tier_path(dir: &Path, slice_hash: &ContentHash) -> PathBuf {
-    dir.join(format!("{}.{TIER_FILE_EXTENSION}", slice_hash.to_hex()))
+/// Where a tier object sits on local disk once downloaded or spilled:
+/// beside the slices that name it, by its own hash. Not by a slice's: a
+/// slice's hash does not cover its tier, and two layers can write the same
+/// slice over different tiers, whose best documents would then share a file.
+pub(crate) fn tier_path(dir: &Path, tier: &ContentHash) -> PathBuf {
+    dir.join(tier_file_name(tier))
+}
+
+/// The file name [`tier_path`] gives the tier object `tier`.
+fn tier_file_name(tier: &ContentHash) -> String {
+    format!("{}.{TIER_FILE_EXTENSION}", tier.to_hex())
 }
 
 /// The new ordinal of old ordinal `old` under `ordinals`; `None` for a
