@@ -269,8 +269,11 @@ const DEFAULT_READ_STALENESS_SECS: u64 = 1;
 /// Default soft cap on superfiles per manifest part; exceeding it
 /// triggers a part split on commit.
 const DEFAULT_TARGET_SUPERFILES_PER_PART: u64 = 10_000;
-/// Default soft cap on a manifest part's compressed size (10 MiB).
-const DEFAULT_PART_SIZE_THRESHOLD_BYTES: u64 = 10 * (1 << 20);
+/// Default soft cap on a manifest part's compressed size (256 KiB). A commit
+/// that adds to the latest part uploads that part whole, so a table taking
+/// a stream of small commits pays up to this much per commit until an
+/// optimize folds its parts.
+const DEFAULT_PART_SIZE_THRESHOLD_BYTES: u64 = 256 * (1 << 10);
 /// Default: always eager-load every manifest part at open. Open pays the
 /// full (parallel) part fetch up front so search never issues a serial
 /// manifest GET wave before its data fetches; snapshot refreshes inherit
