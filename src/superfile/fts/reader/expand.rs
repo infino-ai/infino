@@ -710,46 +710,68 @@ impl FtsReader {
     }
 
     test_visible! {
-        /// The strings `column`, a `json_path` column, holds at `path` (as
-        /// [`encode_path`] spells it) in this superfile, in lex order, each as
-        /// its string term holds it, with the rows holding it (see
-        /// [`PathString`]). One walk of the dictionary's terms under the
-        /// path's string terms, then one batched read of their document
-        /// frequencies; no posting is decoded. A string the index left out
-        /// (see [`UNINDEXED_TERM`]) is not listed, nor is a number, a boolean
-        /// or a null, which have no value terms. Empty when `column` is not
-        /// FTS-indexed here or holds no string at `path`.
+        /// The strings `column`, a `json_path` column, holds at each of
+        /// `paths` (as [`encode_path`] spells them) in this superfile, one
+        /// list per path in order, each in lex order: every string as its
+        /// string term holds it, with the rows holding it (see
+        /// [`PathString`]). One fetch of the dictionary and a walk of each
+        /// path's string terms, then one batched read of every listed term's
+        /// document frequency; no posting is decoded. A string the index left
+        /// out (see [`UNINDEXED_TERM`]) is not listed, nor is a number, a
+        /// boolean or a null, which have no value terms. Every list is empty
+        /// when `column` is not FTS-indexed here.
         ///
         /// [`encode_path`]: crate::superfile::fts::json_path::encode_path
         #[cfg(any(test, feature = "test-helpers"))]
         async fn json_path_strings(
             &self,
             column: &str,
-            path: &str,
+            paths: &[&str],
             pool: Option<&ThreadPool>,
-        ) -> Result<Vec<PathString>, FtsError> {
-            let start = string_terms_start(path);
-            let terms = self
-                .terms_with_prefix(column, start.as_bytes(), pool)
-                .await?
-                .into_iter()
-                .map(|term| String::from_utf8(term).map_err(|_| non_utf8_key()))
-                .collect::<Result<Vec<String>, FtsError>>()?;
-            if terms.is_empty() {
-                return Ok(Vec::new());
+        ) -> Result<Vec<Vec<PathString>>, FtsError> {
+            if !self.has_column(column) {
+                return Ok(vec![Vec::new(); paths.len()]);
             }
-            let listed: Vec<&str> = terms.iter().map(String::as_str).collect();
-            let (rows, _) = self.term_dfs(column, &listed).await?;
-            Ok(terms
+            let dict_bytes = self.dict_bytes_async().await?;
+            let starts: Vec<String> = paths.iter().map(|path| string_terms_start(path)).collect();
+            let owned = column.to_owned();
+            let walked = starts.clone();
+            let listed = run_on_pool(pool, "json path strings", move || {
+                walked
+                    .iter()
+                    .map(|start| {
+                        collect_terms_with_prefix(&dict_bytes, &owned, start.as_bytes())?
+                            .into_iter()
+                            .map(|term| String::from_utf8(term).map_err(|_| non_utf8_key()))
+                            .collect::<Result<Vec<String>, FtsError>>()
+                    })
+                    .collect::<Result<Vec<Vec<String>>, FtsError>>()
+            })
+            .await
+            .map_err(|_| FtsError::TaskDropped("json path strings"))??;
+            let terms: Vec<&str> = listed.iter().flatten().map(String::as_str).collect();
+            let mut rows = if terms.is_empty() {
+                Vec::new()
+            } else {
+                self.term_dfs(column, &terms).await?.0
+            }
+            .into_iter();
+            Ok(listed
                 .iter()
-                .zip(rows)
-                .map(|(term, rows)| {
-                    let head = term[start.len()..].to_owned();
-                    PathString {
-                        whole: string_is_its_head(&head),
-                        head,
-                        rows,
-                    }
+                .zip(&starts)
+                .map(|(terms, start)| {
+                    terms
+                        .iter()
+                        .zip(rows.by_ref())
+                        .map(|(term, rows)| {
+                            let head = term[start.len()..].to_owned();
+                            PathString {
+                                whole: string_is_its_head(&head),
+                                head,
+                                rows,
+                            }
+                        })
+                        .collect()
                 })
                 .collect())
         }
@@ -1973,17 +1995,20 @@ mod tests {
         let r = FtsReader::open(blob, json).expect("open");
         let rt = Runtime::new().expect("runtime");
         let key = PathStep::Key;
-        let strings = |path: &str| {
-            rt.block_on(r.json_path_strings("body", path, None))
-                .expect("strings")
-        };
+        let name = encode_path(&[key("user"), key("name")]);
+        let plan = encode_path(&[key("plan")]);
+        let age = encode_path(&[key("user"), key("age")]);
+        let user = encode_path(&[key("user")]);
+        let listed = rt
+            .block_on(r.json_path_strings("body", &[&name, &plan, &age, &user], None))
+            .expect("strings");
         let string = |head: &str, rows: u64, whole: bool| PathString {
             head: head.to_owned(),
             rows,
             whole,
         };
         assert_eq!(
-            strings(&encode_path(&[key("user"), key("name")])),
+            listed[0],
             vec![
                 string("a".repeat(STRING_HEAD_BYTES).as_str(), 1, false),
                 string("ann", 2, true),
@@ -1991,16 +2016,13 @@ mod tests {
                 string("bob", 1, true),
             ]
         );
+        assert_eq!(listed[1], vec![string("pro", 1, true)]);
+        assert!(listed[2].is_empty());
+        assert!(listed[3].is_empty());
         assert_eq!(
-            strings(&encode_path(&[key("plan")])),
-            vec![string("pro", 1, true)]
-        );
-        assert!(strings(&encode_path(&[key("user"), key("age")])).is_empty());
-        assert!(strings(&encode_path(&[key("user")])).is_empty());
-        assert!(
-            rt.block_on(r.json_path_strings("nope", &encode_path(&[key("plan")]), None))
-                .expect("strings")
-                .is_empty()
+            rt.block_on(r.json_path_strings("nope", &[&plan], None))
+                .expect("strings"),
+            vec![Vec::<PathString>::new()]
         );
     }
 
