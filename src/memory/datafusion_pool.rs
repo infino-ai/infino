@@ -57,11 +57,16 @@ use crate::{
     storage::error_chain,
     supertable::{
         query::{
-            filter_in_scan::FilterIntoCachedScan, id_order::IdOrderUnderTopK,
-            join_build_size::RightSizeJoinBuild, json_paths_scan::JsonPathsIntoScan,
-            limit_stage::StageLimitGathers, read_ahead_rule::ReadAheadUnderLimit,
-            scan_order::ScanOrderUnderLimit, sorted_root::KeepSortedRoot,
-            topk_row_filter::RowFilterUnderTopK, values_subquery::ValuesSubqueryRewrite,
+            filter_in_scan::FilterIntoCachedScan,
+            id_order::IdOrderUnderTopK,
+            join_build_size::{RightSizeJoinBuild, RightSizeSortInput},
+            json_paths_scan::JsonPathsIntoScan,
+            limit_stage::StageLimitGathers,
+            read_ahead_rule::ReadAheadUnderLimit,
+            scan_order::ScanOrderUnderLimit,
+            sorted_root::KeepSortedRoot,
+            topk_row_filter::RowFilterUnderTopK,
+            values_subquery::ValuesSubqueryRewrite,
         },
         reader_cache::RunScratch,
     },
@@ -93,7 +98,7 @@ const PARTIAL_AGG_SKIP_PROBE_RATIO: f64 = 0.5;
 /// split file is opened once per partition, so a scan of many small
 /// superfiles would open each several times; kept here until a benchmark
 /// shows the lower one pays.
-const REPARTITION_FILE_MIN_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const REPARTITION_FILE_MIN_BYTES: usize = 10 * 1024 * 1024;
 
 /// Folder, under a connection's disk cache folder, that its SQL spills into.
 /// A table name cannot start with `_`, so it never names a table's cache.
@@ -320,6 +325,10 @@ pub(crate) fn budgeted_session_context(
     //    earlier onto the probe side. It copies build columns whose buffers
     //    are much larger than their rows, so the join is charged for the rows
     //    it keeps.
+    //  - `RightSizeSortInput` after DataFusion's too, since its node also
+    //    stops pushdown. Under a sort that buffers view columns, it copies
+    //    those whose buffers are much larger than their rows, so the sort is
+    //    charged for the rows it holds.
     //  - `JsonPathsIntoScan` after DataFusion's rules, once its projection
     //    pushdown has left a filter's JSON function calls above the scan, to
     //    compute them in the scan, where a file reads a typed path's column.
@@ -343,6 +352,7 @@ pub(crate) fn budgeted_session_context(
     rules.insert(0, Arc::new(RowFilterUnderTopK));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
     rules.push(Arc::new(RightSizeJoinBuild));
+    rules.push(Arc::new(RightSizeSortInput));
     rules.push(Arc::new(JsonPathsIntoScan));
     rules.push(Arc::new(FilterIntoCachedScan));
     rules.push(Arc::new(KeepSortedRoot));
@@ -367,7 +377,8 @@ mod tests {
 
     use datafusion::{
         arrow::{
-            array::{AsArray, Int64Array, StringArray, StringViewArray},
+            array::{Array, AsArray, Int64Array, StringArray, StringViewArray, UInt32Array},
+            compute::take,
             datatypes::{DataType, Field, Int64Type, Schema},
             record_batch::RecordBatch,
             util::display::array_value_to_string,
@@ -942,6 +953,181 @@ mod tests {
                 .await;
             let err = result.expect_err("a many-row scalar subquery fails");
             assert!(err.to_string().contains("more than one row"), "{err}");
+        });
+    }
+
+    /// Names of the nodes directly under each sort in `plan`, a top-k
+    /// included.
+    fn sort_inputs(plan: &dyn ExecutionPlan) -> Vec<String> {
+        let mut names: Vec<String> = plan
+            .children()
+            .iter()
+            .flat_map(|child| sort_inputs(child.as_ref()))
+            .collect();
+        // A top-k is named `SortExec(TopK)`.
+        if plan.name().starts_with("SortExec") {
+            names.extend(plan.children().iter().map(|c| c.name().to_owned()));
+        }
+        names
+    }
+
+    /// `RightSizeSortInput` wraps the input of a sort that buffers view
+    /// columns, and leaves a top-k and a sort of plain columns as they are.
+    #[test]
+    fn only_a_full_sort_of_view_columns_gets_its_input_right_sized() {
+        const RIGHT_SIZE_NODE: &str = "RightSizeBuildExec";
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8View, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 1])),
+                Arc::new(StringViewArray::from(vec!["b", "a"])),
+            ],
+        )
+        .expect("batch");
+        let table = MemTable::try_new(schema, vec![vec![batch]]).expect("memtable");
+        let runtime = Runtime::new().expect("tokio runtime");
+        runtime.block_on(async {
+            let ctx = budgeted_session_context(&ConnectionMemoryBudget::measured(), None)
+                .expect("session");
+            ctx.register_table("t", Arc::new(table)).expect("register");
+            for (sql, wrapped) in [
+                ("SELECT k, v FROM t ORDER BY k", true),
+                ("SELECT k, v FROM t ORDER BY k LIMIT 1", false),
+                ("SELECT k FROM t ORDER BY k", false),
+            ] {
+                let plan = ctx
+                    .sql(sql)
+                    .await
+                    .expect("plan")
+                    .create_physical_plan()
+                    .await
+                    .expect("physical plan");
+                let inputs = sort_inputs(plan.as_ref());
+                assert!(!inputs.is_empty(), "{sql}: no sort in the plan");
+                assert_eq!(
+                    inputs.iter().all(|name| name == RIGHT_SIZE_NODE),
+                    wrapped,
+                    "{sql}: {inputs:?}"
+                );
+            }
+        });
+    }
+
+    /// A sort of view slices that all point into one large buffer, as a
+    /// scan's or a filter's string batches do, fits a 32 MiB budget once
+    /// `RightSizeSortInput` copies them, with the rows in order. Plain
+    /// DataFusion charges every slice for the whole buffer and refuses the
+    /// first one:
+    ///
+    ///   source       512 Ki 64-byte strings, ~32 MiB of buffers
+    ///   kept         every 16th row (a `take` keeps the buffers): 32 Ki rows
+    ///   each slice   8,192 rows, ~0.7 MB of rows, charged ~32 MiB
+    ///   gate         28.8 MiB (90% of 32 MiB), less the merge's reservation
+    #[test]
+    fn a_sort_of_view_slices_of_one_large_buffer_fits_once_they_are_copied() {
+        /// Rows of the source array the kept rows are taken from.
+        const SOURCE_ROWS: usize = 512 * 1024;
+        /// One source row in this many is kept.
+        const KEEP_EVERY: usize = 16;
+        /// Filler after each value's 16-digit row number: 64-byte strings,
+        /// long enough to live in the buffers, not inline in the view.
+        const FILLER_BYTES: usize = 48;
+        const CONFIGURED: u64 = 32 * 1024 * 1024;
+        const SQL: &str = "SELECT k, v FROM t ORDER BY k";
+        let filler = "x".repeat(FILLER_BYTES);
+        let value_of = |i: usize| format!("{i:016}{filler}");
+
+        let source = StringViewArray::from_iter_values((0..SOURCE_ROWS).map(value_of));
+        let kept_rows: Vec<usize> = (0..SOURCE_ROWS).step_by(KEEP_EVERY).collect();
+        let indices = UInt32Array::from_iter_values(kept_rows.iter().map(|&i| i as u32));
+        let values = take(&source, &indices, None).expect("take");
+        // Keys count down, so the sort reverses every row.
+        let keys = Int64Array::from_iter_values(kept_rows.iter().map(|&i| -(i as i64)));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8View, false),
+        ]));
+        let batches: Vec<RecordBatch> = (0..kept_rows.len())
+            .step_by(BATCH_ROWS)
+            .map(|start| {
+                let len = BATCH_ROWS.min(kept_rows.len() - start);
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(keys.slice(start, len)), values.slice(start, len)],
+                )
+                .expect("batch")
+            })
+            .collect();
+        assert!(batches.len() > 1, "the sort buffers several slices");
+        let table = || -> Arc<dyn TableProvider> {
+            Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![batches.clone()]).expect("memtable"),
+            )
+        };
+
+        let runtime = Runtime::new().expect("tokio runtime");
+        runtime.block_on(async {
+            let one_partition = "SET datafusion.execution.target_partitions = 1";
+            let budget = ConnectionMemoryBudget::with_limit(CONFIGURED);
+            let ctx = budgeted_session_context(&budget, None).expect("session");
+            ctx.sql(one_partition).await.expect("set");
+            ctx.register_table("t", table()).expect("register");
+            let plan = ctx
+                .sql(SQL)
+                .await
+                .expect("plan")
+                .create_physical_plan()
+                .await
+                .expect("physical plan");
+            let out = collect(Arc::clone(&plan), ctx.task_ctx())
+                .await
+                .expect("the copied slices fit the budget");
+            let mut expected = kept_rows.clone();
+            expected.reverse();
+            let got: Vec<(i64, String)> = out
+                .iter()
+                .flat_map(|batch| {
+                    let keys = batch.column(0).as_primitive::<Int64Type>();
+                    (0..batch.num_rows())
+                        .map(|row| {
+                            let value = array_value_to_string(batch.column(1), row).expect("value");
+                            (keys.value(row), value)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let want: Vec<(i64, String)> = expected
+                .iter()
+                .map(|&i| (-(i as i64), value_of(i)))
+                .collect();
+            assert_eq!(got, want, "every row, in key order");
+            let right_sized = total_metric(plan.as_ref(), &|m| {
+                m.sum_by_name(RIGHT_SIZED_BATCHES).map(|v| v.as_usize())
+            });
+            assert!(right_sized > 0, "the slices were copied");
+
+            let plain = SessionContext::new_with_config_rt(
+                SessionConfig::new(),
+                budgeted_runtime(&ConnectionMemoryBudget::with_limit(CONFIGURED), None)
+                    .expect("runtime"),
+            );
+            plain.sql(one_partition).await.expect("set");
+            plain.register_table("t", table()).expect("register");
+            let err = plain
+                .sql(SQL)
+                .await
+                .expect("plan")
+                .collect()
+                .await
+                .expect_err("without the copy each slice is charged the whole buffer");
+            assert!(
+                matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+                "{err}"
+            );
         });
     }
 

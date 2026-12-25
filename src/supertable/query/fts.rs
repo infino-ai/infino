@@ -130,6 +130,7 @@ use crate::{
             bm25::Bm25Params,
             fuzzy_term::FuzzyTerm,
             json_path::listed_in_term_index,
+            list_terms::is_string_list,
             reader::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
@@ -5529,6 +5530,16 @@ impl SupertableReader {
                 &manifest.fts_configs(),
             )));
         };
+        if manifest
+            .table_schema()
+            .field_named(column)
+            .is_some_and(|field| is_string_list(&field.data_type))
+        {
+            return Err(QueryError::InvalidQuery(format!(
+                "exact_match compares a whole string, and column `{column}` is a list of \
+                 strings: use token_match, or array_has in SQL"
+            )));
+        }
         let term_strings: Vec<String> = tokenizer.tokenize(value).collect();
         // Tokens prune superfiles via the term bloom (AND); a token-less
         // value (e.g. punctuation only) can't prune, so keep all.

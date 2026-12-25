@@ -971,7 +971,8 @@ impl IndexSpec {
         Self::default()
     }
 
-    /// Mark `column` (a UTF-8 string column) as full-text indexed, with
+    /// Mark `column` (a UTF-8 string column, or a list of strings under the
+    /// `keyword` analyzer) as full-text indexed, with
     /// optional per-column `options` (stopwords, stemmer, positions,
     /// stored, k1/b).
     #[napi]

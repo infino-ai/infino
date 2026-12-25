@@ -162,6 +162,16 @@ impl KeptLazyReaders {
             state.touch(&uri);
             return kept;
         }
+        // Empty for now: the weighing below grows it to the reader's weight, or drops the reader
+        // when the budget refuses. A budget already past its limit, as memory it grants without
+        // a check can take it, refuses even this, and the reader is handed back unkept.
+        let charge = match state.budget.clone() {
+            Some(budget) => match budget.try_reserve_without_reclaim(0) {
+                Ok(charge) => Some(charge),
+                Err(_) => return reader,
+            },
+            None => None,
+        };
         let used = state.tick();
         state.recency.insert(used, uri);
         state.readers.insert(
@@ -170,17 +180,9 @@ impl KeptLazyReaders {
                 reader: Arc::clone(&reader),
                 bytes: 0,
                 used,
-                charge: None,
+                charge,
             },
         );
-        if let Some(budget) = state.budget.clone() {
-            // Empty for now: the weighing below grows it to the reader's
-            // weight, or drops the reader when the budget refuses.
-            let charge = budget
-                .try_reserve_without_reclaim(0)
-                .expect("an empty reservation always fits");
-            state.readers.get_mut(&uri).expect("kept above").charge = Some(charge);
-        }
         state.reweigh(&uri, reader.held_bytes(), self.max_bytes);
         if state.readers.contains_key(&uri) {
             drop(state);
