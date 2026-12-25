@@ -5965,7 +5965,7 @@ mod tests {
     #[tokio::test]
     async fn a_wait_for_room_ends_with_a_hand_back_however_slow_the_last() {
         for (handed_back, want) in [(false, 2), (true, 1)] {
-            let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
+            let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false).purges_holding_up(true);
             let purges = Arc::new(AtomicUsize::new(0));
             let over = still_over_after_waiting(
                 0,
@@ -5999,7 +5999,7 @@ mod tests {
         /// What each purge reports it took, so the rest after one is [`LONGEST_REST`].
         const PURGE_TOOK: Duration = Duration::from_millis(200);
         let drain_for = ROOM_WAIT * 2;
-        let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
+        let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false).purges_holding_up(true);
         let purged = Arc::new(Mutex::new(Vec::new()));
         let started = Instant::now();
         // Covers the excess and falls on every try while the drain lasts, then is gone.
@@ -6051,7 +6051,7 @@ mod tests {
             .saturating_add(Duration::from_millis(50));
         /// How long after the first purge ends the purges are counted.
         const WINDOW: Duration = Duration::from_secs(3);
-        let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false);
+        let hand_back = HandBack::new(FUTILE_ROOM_BACKOFF, |_| false).purges_holding_up(true);
         let purged = Arc::new(Mutex::new(Vec::new()));
         let handed_back_since = |then| {
             purged
