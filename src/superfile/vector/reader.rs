@@ -5191,12 +5191,9 @@ const TRANSPOSED_CODES_SHARE_PERCENT: usize = 50;
 #[derive(Default)]
 pub(super) struct TransposedCodeCache {
     clusters: Mutex<HashMap<u32, TransposedCluster>>,
-    /// Sticky once the budget declines a build: warm queries must not
-    /// keep knocking on the gate (the budget's denial counter is an
-    /// operator diagnostic, and warm search's contract is to reserve
-    /// nothing at steady state). Already-built entries keep serving;
-    /// a reader-cache reopen retries naturally.
-    budget_denied: AtomicBool,
+    /// Set once the budget declines a build, so a reader logs it once. Later
+    /// scans still ask, and keep copies again once the budget has room.
+    decline_logged: AtomicBool,
 }
 
 impl fmt::Debug for TransposedCodeCache {
@@ -5246,9 +5243,6 @@ impl TransposedCodeCache {
                 return Some(Arc::clone(&hit.bytes));
             }
         }
-        if self.budget_denied.load(AtomicOrdering::Relaxed) {
-            return None;
-        }
         // Build outside the lock: concurrent chunks of one cell may race
         // to build the same cluster; the first insert wins and the
         // loser's work (and reservation) is discarded — bounded waste,
@@ -5259,13 +5253,14 @@ impl TransposedCodeCache {
                 match b.try_reserve_within_share(transposed_len, TRANSPOSED_CODES_SHARE_PERCENT) {
                     Some(r) => Some(r),
                     None => {
-                        self.budget_denied.store(true, AtomicOrdering::Relaxed);
-                        tracing::warn!(
-                            transposed_len,
-                            "vector scan: connection memory budget declined the \
-                         transposed-code cache; this reader keeps the exact \
-                         row-major estimator"
-                        );
+                        if !self.decline_logged.swap(true, AtomicOrdering::Relaxed) {
+                            tracing::warn!(
+                                transposed_len,
+                                "vector scan: connection memory budget declined a \
+                                 transposed-code copy; its cluster is scored from \
+                                 the row-major codes"
+                            );
+                        }
                         return None;
                     }
                 }
@@ -12684,16 +12679,10 @@ pub(crate) mod tests {
             "warm search returns hits under a tiny budget"
         );
 
-        // Resident slices reserve nothing for the scan itself. The one
-        // permitted knock on the gate is the transposed-code cache's
-        // single opportunistic reservation attempt: denied here (sticky
-        // per reader), after which warm search reserves nothing again —
-        // peak stays 0 under the tiny gate either way.
-        assert!(
-            budget.denials() <= 1,
-            "at most the cache's one sticky attempt, got {}",
-            budget.denials()
-        );
+        // Resident slices reserve nothing for the scan itself, and the
+        // transposed-code cache checks its share before it reserves, so a
+        // copy that does not fit is not a denial.
+        assert_eq!(budget.denials(), 0, "warm search is never refused");
         assert_eq!(budget.peak(), 0, "warm search commits no bytes");
         let denials_after_first = budget.denials();
         let (hits, _) = r_eager
@@ -12714,7 +12703,7 @@ pub(crate) mod tests {
         assert_eq!(
             budget.denials(),
             denials_after_first,
-            "denied cache stays off the gate on later queries"
+            "later queries are not refused either"
         );
         assert_eq!(budget.peak(), 0);
     }
@@ -13228,11 +13217,8 @@ pub(crate) mod tests {
         );
 
         // A budget too small for the transposed buffer declines the
-        // build — and the denial is sticky for the cache's lifetime:
-        // even a roomier budget on a later query is not consulted (a
-        // reader keeps one budget in production; the reopen cycle is
-        // the retry). A separate cache with room admits the build and
-        // holds the reservation for the entry's lifetime.
+        // build, and the same cache admits it once there is room,
+        // holding the reservation for the entry's lifetime.
         let denied = TransposedCodeCache::default();
         let tiny = ConnectionMemoryBudget::with_limit(64);
         assert!(
@@ -13245,16 +13231,8 @@ pub(crate) mod tests {
         assert!(
             denied
                 .get_or_build(9, &codes, cnt, cb, Some(&roomy))
-                .is_none(),
-            "denial is sticky per cache"
-        );
-        assert_eq!(roomy.denials(), 0, "sticky path never touches the gate");
-
-        let admitted = TransposedCodeCache::default();
-        assert!(
-            admitted
-                .get_or_build(9, &codes, cnt, cb, Some(&roomy))
-                .is_some()
+                .is_some(),
+            "a declined cluster is built once the budget has room"
         );
         assert!(
             roomy.used() > 0,
