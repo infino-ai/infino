@@ -18549,6 +18549,15 @@ mod tests {
             .iter()
             .map(|slice| slice.content_hash)
             .collect();
+        let kept_tiers: Vec<ContentHash> =
+            first.slices.iter().filter_map(|slice| slice.tier).collect();
+        assert!(!kept_tiers.is_empty(), "the folded layer has tier objects");
+        assert!(
+            kept_tiers
+                .iter()
+                .all(|tier| tier_path(reuse.path(), tier).exists()),
+            "the first fold kept its tier objects"
+        );
         let again = rt.block_on(fold_layers(
             &local,
             &[first],
@@ -18566,6 +18575,12 @@ mod tests {
             kept.iter()
                 .all(|hash| !slice_file_path(reuse.path(), hash).exists()),
             "a fold that keeps nothing still clears what it consumed"
+        );
+        assert!(
+            kept_tiers
+                .iter()
+                .all(|tier| !tier_path(reuse.path(), tier).exists()),
+            "a fold that keeps nothing still clears the tier objects it consumed"
         );
     }
 
