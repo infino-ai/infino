@@ -55,6 +55,9 @@ use crate::{
 /// Name the multipart errors carry, as `object_store` asks of a store.
 const STORE_NAME: &str = "simulated";
 
+/// What completing an upload that already landed answers.
+const UPLOAD_COMPLETED: &str = "upload already completed";
+
 /// A store call, as the fault menu and the history name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SimOp {
@@ -461,9 +464,6 @@ impl Debug for SimUpload {
             .finish_non_exhaustive()
     }
 }
-
-/// What completing an upload that already landed answers.
-const UPLOAD_COMPLETED: &str = "upload already completed";
 
 /// The `object_store` error a multipart fault gives.
 fn upload_error(why: &str) -> ObjectStoreError {
