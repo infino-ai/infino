@@ -683,6 +683,15 @@ mod tests {
         longest: WHOLE_ROUND_WITHIN,
     };
 
+    /// Most a round of the shared query runtime may hold its workers: a few times what a 32-worker
+    /// round's wakes take on a host with every core busy.
+    const QUERY_WORKER_HOLD_CEILING: Duration = Duration::from_millis(100);
+
+    /// Allowance for the waking thread to start and to spawn each round's tasks on a busy host, on
+    /// top of the rounds' own caps.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    const ROUNDS_START_WITHIN: Duration = Duration::from_secs(1);
+
     /// Far past the time a test gives an ask's rounds to end, so rounds that end in time ended on
     /// their stall.
     #[cfg(all(not(miri), feature = "mimalloc"))]
@@ -767,6 +776,64 @@ mod tests {
             ASKS.collected.load(Ordering::Acquire),
             workers - 1,
             "every worker but the stuck one collected"
+        );
+        drop(release);
+        runtime.block_on(poll).expect("the long poll ended");
+    }
+
+    /// The shared query runtime's hold waits out more than one check of the round, lets its wake
+    /// tasks go on the cap only after the stall has had its chance, and never holds query workers
+    /// long enough to show in a query's latency.
+    #[test]
+    fn the_query_workers_hold_stalls_and_is_capped() {
+        assert!(
+            QUERY_WORKER_HOLD.stall > COLLECT_WAIT_STEP,
+            "the stall outlasts one check of the round"
+        );
+        assert!(
+            QUERY_WORKER_HOLD.longest > QUERY_WORKER_HOLD.stall,
+            "the cap is past the stall"
+        );
+        assert!(
+            QUERY_WORKER_HOLD.longest <= QUERY_WORKER_HOLD_CEILING,
+            "a round holds query workers at most {QUERY_WORKER_HOLD_CEILING:?}"
+        );
+    }
+
+    /// With a worker stuck in a long poll, an ask through the shared query runtime's hold ends its
+    /// rounds within the rounds' caps, and leaves the stuck worker uncollected.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    #[test]
+    fn the_query_workers_hold_ends_the_rounds_beside_a_stuck_worker() {
+        static ASKS: CollectAsks = CollectAsks::new(QUERY_WORKER_HOLD);
+        let runtime = build_query_runtime("collect-prod", Some(&ASKS));
+        let workers = runtime.metrics().num_workers();
+        let (stuck, is_stuck) = mpsc::channel::<()>();
+        let (release, held) = mpsc::channel::<()>();
+        let poll = runtime.spawn(async move {
+            let _ = stuck.send(());
+            let _ = held.recv();
+        });
+        is_stuck
+            .recv_timeout(BESIDE_WAITS)
+            .expect("a worker is in the long poll");
+        let asked = ASKS.asked();
+        let started = Instant::now();
+        ASKS.ask(&runtime);
+        assert!(ASKS.asked() > asked, "the ask was raised");
+        let took = started.elapsed();
+        assert!(
+            !ASKS.waking.load(Ordering::Acquire),
+            "the wake rounds ended while a worker was stuck"
+        );
+        let rounds_cap = QUERY_WORKER_HOLD.longest * COLLECT_WAKE_ROUNDS + ROUNDS_START_WITHIN;
+        assert!(
+            took <= rounds_cap,
+            "the rounds took {took:?}, past every round's cap ({rounds_cap:?})"
+        );
+        assert!(
+            ASKS.collected.load(Ordering::Acquire) < workers,
+            "the stuck worker did not collect"
         );
         drop(release);
         runtime.block_on(poll).expect("the long poll ended");
