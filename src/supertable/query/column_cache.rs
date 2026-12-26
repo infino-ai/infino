@@ -223,7 +223,7 @@ impl DecodedColumnCache {
 
     /// Keep the rows a `WHERE` matched in a row group.
     pub(crate) fn keep_matches(&self, key: MatchKey, matches: Matches) {
-        let bytes = matches.bytes();
+        let bytes = matches.bytes(&key);
         self.matches.insert(key, matches, bytes);
     }
 
@@ -234,7 +234,7 @@ impl DecodedColumnCache {
 
     /// Keep a column's bounds over the rows a `WHERE` matched in a row group.
     pub(crate) fn keep_matched_bounds(&self, key: BoundsKey, bounds: MatchedBounds) {
-        let bytes = bounds.bytes();
+        let bytes = bounds.bytes(&key);
         self.bounds.insert(key, Arc::new(bounds), bytes);
     }
 

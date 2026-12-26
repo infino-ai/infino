@@ -835,14 +835,11 @@ fn sums_without_offsets(agg: &Aggregate) -> DfResult<Option<(Aggregate, Vec<Expr
         return Ok(None);
     }
     // The new aggregate's outputs, each once, and where each original output
-    // reads them.
+    // reads them. Outputs are the same only when their expressions are: a
+    // name leaves out a cast (`SUM(CAST(x AS TINYINT))` is named `sum(x)`).
     let mut aggregates: Vec<Expr> = Vec::new();
     let mut at = |expr: Expr| -> usize {
-        let name = expr.schema_name().to_string();
-        match aggregates
-            .iter()
-            .position(|seen| seen.schema_name().to_string() == name)
-        {
+        match aggregates.iter().position(|seen| seen == &expr) {
             Some(at) => at,
             None => {
                 aggregates.push(expr);
@@ -867,6 +864,16 @@ fn sums_without_offsets(agg: &Aggregate) -> DfResult<Option<(Aggregate, Vec<Expr
             },
         })
         .collect();
+    // The statistics name what they answer by an aggregate's name, which
+    // leaves out a cast: two outputs that differ but share one are left as
+    // planned.
+    let names: HashSet<String> = aggregates
+        .iter()
+        .map(|expr| expr.schema_name().to_string())
+        .collect();
+    if names.len() < aggregates.len() {
+        return Ok(None);
+    }
     let summed = Aggregate::try_new(Arc::clone(&agg.input), Vec::new(), aggregates)?;
     let output = |at: usize| Expr::Column(Column::from(summed.schema.qualified_field(at)));
     let exprs = outputs
@@ -3337,10 +3344,15 @@ fn widens(from: &DataType, to: &DataType) -> bool {
 fn avg_column(arg: &Expr) -> Option<String> {
     match unaliased(arg) {
         Expr::Column(c) => Some(c.name.clone()),
-        Expr::Cast(cast) => match unaliased(&cast.expr) {
-            Expr::Column(c) => Some(c.name.clone()),
-            _ => None,
-        },
+        // The cast `AVG` puts over an integer column, and no other: an
+        // average over a decimal cast is a decimal, which the statistics'
+        // `Float64` answer is not.
+        Expr::Cast(cast) if cast.field.data_type() == &DataType::Float64 => {
+            match unaliased(&cast.expr) {
+                Expr::Column(c) => Some(c.name.clone()),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -3942,6 +3954,11 @@ mod tests {
         assert_eq!(avg_column(&col("price")), Some("price".to_string()));
         let casted = Expr::Cast(Cast::new(Box::new(col("price")), DataType::Float64));
         assert_eq!(avg_column(&casted), Some("price".to_string()));
+        let decimal = Expr::Cast(Cast::new(
+            Box::new(col("price")),
+            DataType::Decimal128(10, 2),
+        ));
+        assert_eq!(avg_column(&decimal), None);
         assert_eq!(avg_column(&lit(1.0)), None);
     }
 

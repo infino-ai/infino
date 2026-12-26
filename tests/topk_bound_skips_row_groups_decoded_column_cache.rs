@@ -507,3 +507,44 @@ fn a_top_k_over_kept_columns_answers_as_a_full_sort() {
         }
     }
 }
+
+/// Commits of the table the failing sort key is over.
+const ZERO_COMMITS: i64 = 6;
+
+/// Every this many rows of it holds a zero.
+const ZERO_EVERY: i64 = 7;
+
+/// The numerator the sort key divides.
+const NUMERATOR: i64 = 1_000_000;
+
+/// A top-k's bound is checked in the scan on rows its `WHERE` may still
+/// drop: a sort key that fails on those rows (`NUMERATOR / x` where
+/// `x <> 0`) must answer on every run, as on the first, which decodes.
+#[test]
+fn a_sort_key_failing_on_rows_the_where_drops_answers_every_run() {
+    kept_columns_config();
+
+    let root = TempDir::new().expect("tempdir");
+    let conn = connect(format!("file://{}", root.path().display())).expect("connect");
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let t = conn
+        .create_table("z", Arc::clone(&schema), IndexSpec::new())
+        .expect("create z");
+    for commit in 0..ZERO_COMMITS {
+        let x: Vec<i64> = (commit * ROWS..(commit + 1) * ROWS)
+            .map(|n| n % ZERO_EVERY)
+            .collect();
+        t.append(
+            &RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(x))])
+                .expect("batch"),
+            None,
+        )
+        .expect("append");
+    }
+    let sql = format!("SELECT {NUMERATOR} / x FROM z WHERE x <> 0 ORDER BY 1 LIMIT {SMALL_K}");
+    let first = answer(&conn, &sql);
+    assert_eq!(first.len(), SMALL_K);
+    for run in ["second", "third"] {
+        assert_eq!(answer(&conn, &sql), first, "{run} run: {sql}");
+    }
+}

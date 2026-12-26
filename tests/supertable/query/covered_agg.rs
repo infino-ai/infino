@@ -939,6 +939,63 @@ const STATISTICS_QUERIES: [&str; 12] = [
     "SELECT SUM(level - 1), SUM(level + 100) FROM supertable",
 ];
 
+/// `sql` returns what the same statement forced to scan returns; `case`
+/// names the table in a failure.
+fn assert_matches_the_scan(st: &Supertable, sql: &str, case: &str) {
+    let oracle = forced_scan(sql);
+    assert!(
+        !explain(st, &oracle).contains("EmptyRelation")
+            && !explain(st, &oracle).contains("__statistics_groups"),
+        "{oracle}: the oracle must scan"
+    );
+    let got = rows_of(st, sql);
+    let want = rows_of(st, &oracle);
+    assert_eq!(got.len(), want.len(), "{sql} ({case})");
+    for (got, want) in got.iter().zip(&want) {
+        for (got, want) in got.iter().zip(want) {
+            match (got, want) {
+                // An average from statistics divides the exact sum; the
+                // scan's adds floats: they agree to rounding.
+                (ScalarValue::Float64(Some(got)), ScalarValue::Float64(Some(want))) => assert!(
+                    ((got - want) / want).abs() <= AVG_TOLERANCE,
+                    "{sql} ({case}): {got} against {want}"
+                ),
+                _ => assert_eq!(got, want, "{sql} ({case})"),
+            }
+        }
+    }
+}
+
+/// Sums under a cast beside sums with an offset: the offsets are split over
+/// a new aggregate, and a cast output must stay itself there, not merge with
+/// the uncast sum whose name it shares.
+const CAST_BESIDE_OFFSET_QUERIES: [&str; 3] = [
+    "SELECT SUM(width + 1), SUM(TRY_CAST(width AS TINYINT)) FROM supertable",
+    "SELECT SUM(width + 1), SUM(CAST(width AS DOUBLE)) FROM supertable",
+    "SELECT SUM(width - 3), SUM(TRY_CAST(width AS SMALLINT)) FROM supertable",
+];
+
+/// A cast sum beside an offset sum keeps its cast.
+#[test]
+fn a_cast_sum_beside_an_offset_sum_keeps_its_cast() {
+    let (st, _dir, _cache_dir) = build_random_table(1, false);
+    for sql in CAST_BESIDE_OFFSET_QUERIES {
+        assert_matches_the_scan(&st, sql, "seed 1");
+    }
+}
+
+/// An average over a decimal cast in a subquery is a decimal: it is left
+/// to the scan, and answers as the scan does.
+#[test]
+fn an_average_over_a_decimal_cast_answers_as_the_scan() {
+    let (st, _dir, _cache_dir) = build_random_table(1, false);
+    let sql = "SELECT AVG(y) FROM (SELECT CAST(width AS DECIMAL(10, 2)) AS y FROM supertable)";
+    let oracle = format!(
+        "SELECT AVG(y) FROM (SELECT CAST(width AS DECIMAL(10, 2)) AS y FROM supertable WHERE {FORCE_SCAN})"
+    );
+    assert_eq!(rows_of(&st, sql), rows_of(&st, &oracle));
+}
+
 /// Each statistics answer equals the scan's, on several random tables, with
 /// and without deletes; without deletes none of them scans the table.
 #[test]
@@ -947,35 +1004,7 @@ fn value_filters_widened_sums_and_offsets_match_the_scan() {
         for delete in [false, true] {
             let (st, _dir, _cache_dir) = build_random_table(seed, delete);
             for sql in STATISTICS_QUERIES {
-                let oracle = forced_scan(sql);
-                assert!(
-                    !explain(&st, &oracle).contains("EmptyRelation")
-                        && !explain(&st, &oracle).contains("__statistics_groups"),
-                    "{oracle}: the oracle must scan"
-                );
-                let got = rows_of(&st, sql);
-                let want = rows_of(&st, &oracle);
-                assert_eq!(
-                    got.len(),
-                    want.len(),
-                    "{sql} (seed {seed}, delete {delete})"
-                );
-                for (got, want) in got.iter().zip(&want) {
-                    for (got, want) in got.iter().zip(want) {
-                        match (got, want) {
-                            // An average from statistics divides the exact
-                            // sum; the scan's adds floats: they agree to
-                            // rounding.
-                            (ScalarValue::Float64(Some(got)), ScalarValue::Float64(Some(want))) => {
-                                assert!(
-                                    ((got - want) / want).abs() <= AVG_TOLERANCE,
-                                    "{sql} (seed {seed}, delete {delete}): {got} against {want}"
-                                )
-                            }
-                            _ => assert_eq!(got, want, "{sql} (seed {seed}, delete {delete})"),
-                        }
-                    }
-                }
+                assert_matches_the_scan(&st, sql, &format!("seed {seed}, delete {delete}"));
                 if !delete {
                     let plan = explain(&st, sql);
                     assert!(

@@ -164,7 +164,9 @@ use crate::{
         query::{
             column_cache::{ColumnKey, DecodedColumnCache, RowGroupKey},
             exec::common::{hit_output_schema, read_file_row_group, take_file_columns},
-            predicate_matches::{BoundsKey, MatchKey, MatchedBounds, Matches, predicate_key},
+            predicate_matches::{
+                BoundsKey, MatchKey, MatchedBounds, Matches, PredicateKey, predicate_key,
+            },
             read_ahead::{file_pruning, file_schema, pruning_for, statistics_pruned},
             schema_adapter::TableExprAdapterFactory,
         },
@@ -328,7 +330,7 @@ struct ScanContext {
     /// [`Self::predicate`]'s key among the rows `WHERE`s matched, kept across
     /// statements ([`predicate_key`]); `None` without one, or for one whose
     /// rows may differ from run to run.
-    predicate_key: Option<Arc<str>>,
+    predicate_key: Option<PredicateKey>,
     /// The output column a sort above reads the scan best first by, when it
     /// checks a `WHERE` too: its bounds over the rows the `WHERE` matched
     /// are kept with the matches ([`MatchedBounds`]).
@@ -935,7 +937,8 @@ impl LiveFilters {
     /// `batch` without the rows the filters as they stand rule out. A filter
     /// that rules nothing out yet (a top-k's before its first `k` rows) is
     /// not evaluated, nor is one `tallies` (one per filter, when given) has
-    /// found keeps nearly every row.
+    /// found keeps nearly every row; one that fails on the batch drops none
+    /// of its rows.
     fn keep(
         &self,
         mut batch: RecordBatch,
@@ -955,7 +958,16 @@ impl LiveFilters {
             {
                 continue;
             }
-            let mask = now.evaluate(&batch)?.into_array(batch.num_rows())?;
+            // A filter is checked here on rows a `WHERE` above may still drop,
+            // so it may fail on a row the statement never sees (`100 / x`
+            // where `x <> 0`). An error drops nothing: the plan above checks
+            // every row it is handed.
+            let Ok(mask) = now
+                .evaluate(&batch)
+                .and_then(|value| value.into_array(batch.num_rows()))
+            else {
+                continue;
+            };
             let mask = mask
                 .as_any()
                 .downcast_ref::<BooleanArray>()
@@ -1727,7 +1739,7 @@ impl ScanContext {
             uri: unit.file.uri,
             schema_id: self.schema_id,
             row_group: unit.row_group,
-            predicate: Arc::clone(predicate),
+            predicate: predicate.clone(),
         })
     }
 

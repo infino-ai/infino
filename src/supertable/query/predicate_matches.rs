@@ -16,9 +16,9 @@
 //! dropped; a superfile never changes, so an entry holds for as long as its
 //! file does, and a compaction's new files start with none.
 //!
-//! Only a `WHERE` that gives the same rows on every run, and whose printed
-//! form says all that decides them, is kept: one built of columns, literals
-//! and the plain operators ([`predicate_key`]). A filter whose value comes
+//! Only a `WHERE` that gives the same rows on every run, and whose
+//! expression says all that decides them, is kept: one built of columns,
+//! literals and the plain operators ([`predicate_key`]). A filter whose value comes
 //! from the statement as it runs (a join's or a top-k's tightening bound, a
 //! subquery's result) or any function call is checked as before. Two
 //! `WHERE`s share entries only when they are the same expression, literals
@@ -27,7 +27,10 @@
 //!
 //! [`CachedScanExec`]: super::exec::cached_scan_exec::CachedScanExec
 
-use std::sync::Arc;
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 use datafusion::{
     arrow::{
@@ -57,8 +60,45 @@ use crate::supertable::manifest::SuperfileUri;
 /// copies about as many rows as the filter above copies again.
 const SELECTS_SHARE_DIVISOR: usize = 4;
 
-/// Bytes an entry takes beside its rows: its key and the list's own.
+/// Bytes an entry takes beside its rows and its `WHERE`'s literals: the
+/// rest of its key and the list's own.
 const ENTRY_OVERHEAD_BYTES: usize = 128;
+
+/// Bytes charged for each node of a keyed `WHERE`, beside its literals' own.
+const KEY_NODE_BYTES: usize = 64;
+
+/// A `WHERE` as a key among kept matches: the expression itself, compared and
+/// hashed by its nodes, literals and types, with its columns named rather
+/// than placed ([`predicate_key`]). Two `WHERE`s that print alike but differ
+/// in a value (`make_array('a, b')` and `make_array('a', 'b')`) are other
+/// keys.
+#[derive(Debug, Clone)]
+pub(crate) struct PredicateKey {
+    expr: Arc<dyn PhysicalExpr>,
+    /// About the bytes the expression holds: its literals and nodes.
+    bytes: usize,
+}
+
+impl PredicateKey {
+    /// About the bytes the key holds, charged to every entry it keys.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl PartialEq for PredicateKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.expr.as_ref() == other.expr.as_ref()
+    }
+}
+
+impl Eq for PredicateKey {}
+
+impl Hash for PredicateKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.expr.as_ref().hash(state);
+    }
+}
 
 /// One row group of one superfile, under one schema generation, and a
 /// `WHERE` over its columns ([`predicate_key`]).
@@ -67,7 +107,7 @@ pub(crate) struct MatchKey {
     pub(crate) uri: SuperfileUri,
     pub(crate) schema_id: u32,
     pub(crate) row_group: usize,
-    pub(crate) predicate: Arc<str>,
+    pub(crate) predicate: PredicateKey,
 }
 
 /// Which rows of a row group a `WHERE` matched, deleted ones included.
@@ -105,9 +145,10 @@ impl Matches {
         }
     }
 
-    /// About the bytes the entry keeps.
-    pub(crate) fn bytes(&self) -> usize {
+    /// About the bytes the entry keeps under `key`.
+    pub(crate) fn bytes(&self, key: &MatchKey) -> usize {
         ENTRY_OVERHEAD_BYTES
+            + key.predicate.bytes()
             + match self {
                 Self::None | Self::All => 0,
                 Self::Some(rows) => rows.inner().len(),
@@ -175,24 +216,33 @@ impl MatchedBounds {
         })
     }
 
-    /// About the bytes the entry keeps.
-    pub(crate) fn bytes(&self) -> usize {
-        ENTRY_OVERHEAD_BYTES + self.min.size() + self.max.size()
+    /// About the bytes the entry keeps under `key`.
+    pub(crate) fn bytes(&self, key: &BoundsKey) -> usize {
+        ENTRY_OVERHEAD_BYTES
+            + key.matches.predicate.bytes()
+            + key.column.len()
+            + self.min.size()
+            + self.max.size()
     }
 }
 
 /// `predicate`'s key, when the rows it matches depend only on the row's
 /// values: `None` for one any node of which isn't a column, a literal or a
 /// plain operator (comparisons, `LIKE`, `IN`, `IS NULL`, `CASE`, casts).
-/// A function call gets none, however stable: an expression's printed form,
-/// which the key is, names no function nor what it carries (a text match's
-/// analyzer, a fuzzy word's expansion over the table's other files), so two
-/// calls that match different rows would share it. Columns are keyed by
-/// name, not by their place in the scan.
-pub(crate) fn predicate_key(predicate: &Arc<dyn PhysicalExpr>) -> Option<Arc<str>> {
+/// A function call gets none, however stable: a function compares by its
+/// name and arguments, not by what it carries (a text match's analyzer, a
+/// fuzzy word's expansion over the table's other files), so two calls that
+/// match different rows could share a key. Columns are keyed by name, not by
+/// their place in the scan.
+pub(crate) fn predicate_key(predicate: &Arc<dyn PhysicalExpr>) -> Option<PredicateKey> {
     let mut stable = true;
+    let mut bytes = 0;
     predicate
         .apply(|node| {
+            bytes += KEY_NODE_BYTES
+                + node
+                    .downcast_ref::<Literal>()
+                    .map_or(0, |literal| literal.value().size());
             let plain = node.downcast_ref::<Column>().is_some()
                 || node.downcast_ref::<Literal>().is_some()
                 || node.downcast_ref::<BinaryExpr>().is_some()
@@ -226,7 +276,7 @@ pub(crate) fn predicate_key(predicate: &Arc<dyn PhysicalExpr>) -> Option<Arc<str
         })
         .ok()?
         .data;
-    Some(format!("{named:?}").into())
+    Some(PredicateKey { expr: named, bytes })
 }
 
 #[cfg(test)]
@@ -238,11 +288,22 @@ mod tests {
         logical_expr::Operator,
         physical_expr::{
             ScalarFunctionExpr,
-            expressions::{binary, col, lit},
+            expressions::{binary, col, in_list, lit},
         },
     };
 
+    use datafusion::arrow::{
+        array::{ListArray, StringArray},
+        buffer::OffsetBuffer,
+    };
+
     use super::*;
+
+    /// Values in the long `IN` list.
+    const IN_LIST_VALUES: usize = 1_000;
+
+    /// Bytes each of them holds at least, as a string literal.
+    const IN_LIST_VALUE_BYTES: usize = 16;
 
     /// `name` compared with `value` by `op`, over a scan of `columns`.
     fn compare(
@@ -276,6 +337,45 @@ mod tests {
         let keys = [&five, &six, &other_op].map(predicate_key);
         assert_ne!(keys[0], keys[1]);
         assert_ne!(keys[0], keys[2]);
+    }
+
+    #[test]
+    fn lists_that_print_alike_have_other_keys() {
+        let item = Arc::new(Field::new_list_field(DataType::Utf8, true));
+        let list = |values: &[&str]| {
+            ScalarValue::List(Arc::new(ListArray::new(
+                Arc::clone(&item),
+                OffsetBuffer::from_lengths([values.len()]),
+                Arc::new(StringArray::from(values.to_vec())),
+                None,
+            )))
+        };
+        let schema = Schema::new(vec![Field::new("tags", DataType::List(item.clone()), true)]);
+        let equals = |value: ScalarValue| {
+            binary(
+                col("tags", &schema).expect("column"),
+                Operator::Eq,
+                lit(value),
+                &schema,
+            )
+            .expect("tags = [..]")
+        };
+        let one = equals(list(&["a, b"]));
+        let two = equals(list(&["a", "b"]));
+        assert_eq!(format!("{one}"), format!("{two}"), "the two print alike");
+        assert_ne!(predicate_key(&one), predicate_key(&two));
+    }
+
+    #[test]
+    fn a_long_in_list_is_charged_for_its_values() {
+        let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
+        let values = (0..IN_LIST_VALUES)
+            .map(|n| lit(ScalarValue::Utf8(Some(format!("value number {n}")))))
+            .collect::<Vec<_>>();
+        let predicate = in_list(col("s", &schema).expect("column"), values, &false, &schema)
+            .expect("s IN (..)");
+        let key = predicate_key(&predicate).expect("a key");
+        assert!(key.bytes() > IN_LIST_VALUES * IN_LIST_VALUE_BYTES);
     }
 
     #[test]
