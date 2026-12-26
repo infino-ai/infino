@@ -40,7 +40,7 @@ use rustc_hash::FxHashSet;
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio::{runtime::Runtime, sync::Mutex as AsyncMutex};
-use tracing::{Instrument, debug, warn};
+use tracing::{Instrument, debug, debug_span, warn};
 
 use super::{
     companion::{VECTOR_INDEX_SUFFIX, companion_purpose_of, hidden_table_prefix},
@@ -56,12 +56,13 @@ use super::{
 };
 #[cfg(test)]
 use crate::supertable::reader_cache::DiskCacheStore;
-#[cfg(feature = "detailed-tracing")]
-use crate::utils::trace::OpOrigin;
 use crate::{
     config::{self, CompactionSteps},
     runtime_bridge::{bridge_on_runtime, bridge_sync_to_async, shared_io_runtime},
-    runtime_metrics::op_stats::{self, OpStatsCollector},
+    runtime_metrics::{
+        op_stats::{self, OpStatsCollector},
+        scope_background,
+    },
     storage::{PrefixedStorageProvider, StorageError, StorageProvider},
     superfile::{
         builder::{BuilderOptions, FtsConfig, VectorConfig},
@@ -95,7 +96,7 @@ use crate::{
         },
         writer::{AppendQueue, CommitContention, WriterSlot, builder_options_of},
     },
-    utils::trace::{CloseOut, TableRole, record},
+    utils::trace::{CloseOut, OpOrigin, TableRole, detached, record},
 };
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::{
@@ -533,6 +534,9 @@ pub(super) struct SupertableInner {
     /// Unused for [`Consistency::Strong`] (always checks) and
     /// [`Consistency::Snapshot`] (never checks).
     pub(super) last_pointer_check: Mutex<Option<Instant>>,
+    /// When [`Supertable::read_pointer_ahead`] last started a read. That read
+    /// holds the lock until it ends, however it ends, so one runs at a time.
+    pub(super) pointer_read_ahead: Arc<AsyncMutex<Option<Instant>>>,
     /// Etag of the manifest pointer from this handle's last storage
     /// probe. Powers the conditional (`If-None-Match`) freshness
     /// probe in [`Supertable::refresh`]: an unchanged pointer answers
@@ -1566,6 +1570,60 @@ impl Supertable {
         }
     }
 
+    /// Once half the staleness window has passed since the pointer was read,
+    /// start the next read in the background, so that a table in steady use
+    /// has it done before the window runs out and no query waits for it.
+    ///
+    /// The window keeps its meaning: a read that succeeds counts from when it
+    /// started, and one that is still under way or failed counts for nothing,
+    /// so a query past the window reads the pointer itself. Reads start at
+    /// least half a window apart, so a failing one is not retried by every
+    /// query.
+    ///
+    /// A table with a hidden vector index is not read ahead: a vector search
+    /// pairs a snapshot of each, and refreshing one of them behind it would
+    /// pair rows with an index that lacks or has dropped them.
+    fn read_pointer_ahead(&self) {
+        if self.vector_index_table().is_some() {
+            return;
+        }
+        let Some(window) = self.staleness_bound() else {
+            return;
+        };
+        let lead = window / 2;
+        if self
+            .last_pointer_check()
+            .is_none_or(|last| last.elapsed() < lead)
+        {
+            return;
+        }
+        let Ok(mut last_started) = Arc::clone(&self.inner.pointer_read_ahead).try_lock_owned()
+        else {
+            return;
+        };
+        if last_started.is_some_and(|at| at.elapsed() < lead) {
+            return;
+        }
+        let started = Instant::now();
+        *last_started = Some(started);
+        let table = self.clone();
+        let read = async move {
+            let _one_at_a_time = last_started;
+            if let Err(e) = table.refresh().await {
+                debug!(error = %e, "manifest pointer read ahead failed");
+                return;
+            }
+            let mut last = table.last_pointer_check();
+            *last = (*last).max(Some(started));
+        };
+        let span = detached(debug_span!(
+            "manifest.read_ahead",
+            origin = OpOrigin::Maintenance.as_str(),
+        ));
+        self.query_runtime()
+            .spawn(scope_background(read).instrument(span));
+    }
+
     /// Engine-driven read-path freshness. Applies
     /// `options.read_consistency` ([`crate::supertable::options::Consistency`]):
     /// re-checks the storage manifest pointer and advances the
@@ -1589,6 +1647,7 @@ impl Supertable {
     /// leaves the current snapshot in place and only logs.
     pub(crate) fn ensure_fresh(&self) -> Result<(), ManifestLoadError> {
         if !self.pointer_refresh_due() {
+            self.read_pointer_ahead();
             return Ok(());
         }
         if let Err(e) = bridge_on_runtime(self.refresh(), &self.query_runtime()) {
@@ -2906,6 +2965,7 @@ async fn build_handle(
         companions: Mutex::new(companions),
         hidden_index_open_error: std::sync::OnceLock::new(),
         last_pointer_check: Mutex::new(None),
+        pointer_read_ahead: Arc::default(),
         last_pointer_etag: Mutex::new(None),
         superseded: Mutex::default(),
         reclaim_fence: Arc::default(),
@@ -3643,6 +3703,7 @@ mod tests {
     use crate::{
         config::{CrcVerification, OptimizeOptions},
         memory::ConnectionMemoryBudget,
+        runtime_metrics::io::{UriClass, UsageMeter},
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
         superfile::{
             builder::{FtsConfig, VectorConfig},
@@ -12057,6 +12118,171 @@ mod tests {
                 pointer_reads,
                 "pointer reads by the first query after an open, window {window:?}"
             );
+        }
+    }
+
+    /// A staleness window no test step outlasts; the tests age a handle's last pointer read
+    /// instead of waiting.
+    const READ_AHEAD_WINDOW: Duration = Duration::from_secs(600);
+    /// Longest a test waits for a background read to start or to land.
+    const READ_AHEAD_DEADLINE: Duration = Duration::from_secs(30);
+
+    /// A one-row table, a handle on it that reads through `FaultStorage` under `consistency`, and
+    /// a second row, "later", another handle committed since.
+    fn behind_a_peers_commit(consistency: Consistency) -> (TempDir, Arc<FaultStorage>, Supertable) {
+        let dir = TempDir::new().expect("tempdir");
+        // Its own meter: the default one counts every table in the process.
+        let meter = Arc::new(UsageMeter::default());
+        let inner: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new_with_meter(dir.path(), meter).expect("provider"));
+        let producer = Supertable::create(opts().with_storage(Arc::clone(&inner))).expect("create");
+        let commit = |title: &str| {
+            let mut w = producer.writer().expect("writer");
+            w.append(&title_batch(&[title])).expect("append");
+            w.commit().expect("commit");
+        };
+        commit("initial");
+        let faults = FaultStorage::wrap(inner);
+        let consumer = Supertable::open(
+            opts()
+                .with_storage(Arc::clone(&faults) as Arc<dyn StorageProvider>)
+                .with_read_consistency(consistency),
+        )
+        .expect("open");
+        commit("later");
+        (dir, faults, consumer)
+    }
+
+    /// Make `table`'s last pointer read, and its last read ahead, look `age` old.
+    fn age_pointer_read(table: &Supertable, age: Duration) {
+        let then = Instant::now()
+            .checked_sub(age)
+            .expect("the clock goes back that far");
+        *table.last_pointer_check() = Some(then);
+        let mut ahead = table.inner.pointer_read_ahead.blocking_lock();
+        *ahead = ahead.map(|_| then);
+    }
+
+    /// Wait for the read ahead under way on `table`, if any, to end.
+    fn read_ahead_ended(table: &Supertable) {
+        drop(table.inner.pointer_read_ahead.blocking_lock());
+    }
+
+    /// Past half the window, a query answers from its snapshot while the pointer is read behind
+    /// it, and one held read is the only one however many queries run. Once it lands, queries see
+    /// the peer's commit, and the window counts from the read's start. The read is metered as
+    /// background I/O.
+    #[test]
+    fn a_query_past_half_the_window_reads_the_pointer_ahead() {
+        let (_dir, faults, consumer) =
+            behind_a_peers_commit(Consistency::BoundedStaleness(READ_AHEAD_WINDOW));
+        let (started_tx, started_rx) = channel::<()>();
+        let (release_tx, release_rx) = channel::<()>();
+        faults.before(FaultOp::Get, POINTER_PATH, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(READ_AHEAD_DEADLINE);
+        });
+
+        age_pointer_read(&consumer, READ_AHEAD_WINDOW / 4);
+        assert_eq!(bm25_title_hits(&consumer, "later"), 0);
+        assert!(
+            started_rx.try_recv().is_err(),
+            "nothing is read before half the window"
+        );
+
+        age_pointer_read(&consumer, READ_AHEAD_WINDOW * 3 / 4);
+        let aged = *consumer.last_pointer_check();
+        let before = faults.usage_meter().snapshot();
+        assert_eq!(
+            bm25_title_hits(&consumer, "later"),
+            0,
+            "the query did not wait"
+        );
+        started_rx
+            .recv_timeout(READ_AHEAD_DEADLINE)
+            .expect("the query started a pointer read");
+        let held = Instant::now();
+        // A second read would fail on this rule, which `fired` counts.
+        faults.fail(FaultOp::Get, POINTER_PATH, usize::MAX);
+        assert_eq!(bm25_title_hits(&consumer, "later"), 0);
+        assert_eq!(
+            *consumer.last_pointer_check(),
+            aged,
+            "a read under way counts for nothing"
+        );
+        faults.clear();
+        release_tx.send(()).expect("release the held read");
+        read_ahead_ended(&consumer);
+
+        assert_eq!(faults.fired(), 0, "one read ahead at a time");
+        let read = faults.usage_meter().snapshot().since(&before);
+        assert!(read.bg_get_count > 0, "{read:?}");
+        assert_eq!(read.class_io(UriClass::UserManifest).get_count, 0);
+        assert_eq!(bm25_title_hits(&consumer, "later"), 1);
+        let last = *consumer.last_pointer_check();
+        assert!(last > aged && last < Some(held), "counts from its start");
+    }
+
+    /// A read ahead that fails leaves the window running from the last read that succeeded, is
+    /// not repeated within half a window, and a query past the window reads the pointer itself.
+    #[test]
+    fn a_failed_read_ahead_leaves_the_window_to_the_next_query() {
+        let (_dir, faults, consumer) =
+            behind_a_peers_commit(Consistency::BoundedStaleness(READ_AHEAD_WINDOW));
+        age_pointer_read(&consumer, READ_AHEAD_WINDOW * 3 / 4);
+        let aged = *consumer.last_pointer_check();
+        faults.fail(FaultOp::Get, POINTER_PATH, usize::MAX);
+        for _ in 0..3 {
+            assert_eq!(bm25_title_hits(&consumer, "later"), 0);
+            read_ahead_ended(&consumer);
+        }
+        assert_eq!(
+            faults.fired(),
+            1,
+            "a failed read is not repeated by every query"
+        );
+        assert_eq!(*consumer.last_pointer_check(), aged);
+
+        faults.clear();
+        age_pointer_read(&consumer, READ_AHEAD_WINDOW * 2);
+        assert_eq!(
+            bm25_title_hits(&consumer, "later"),
+            1,
+            "past the window a query waits"
+        );
+    }
+
+    /// `Snapshot` never reads the pointer, and `Strong` reads it itself before each query.
+    #[test]
+    fn only_a_staleness_window_reads_the_pointer_ahead() {
+        for (consistency, hits) in [(Consistency::Snapshot, 0), (Consistency::Strong, 1)] {
+            let (_dir, _faults, consumer) = behind_a_peers_commit(consistency);
+            age_pointer_read(&consumer, READ_AHEAD_WINDOW);
+            assert_eq!(bm25_title_hits(&consumer, "later"), hits, "{consistency:?}");
+            assert_eq!(*consumer.inner.pointer_read_ahead.blocking_lock(), None);
+        }
+    }
+
+    /// A table with a vector index is left to read its pointer when it is due, as its hidden
+    /// index is, so a search never pairs snapshots that moved apart behind it.
+    #[test]
+    fn a_table_with_a_vector_index_is_not_read_ahead() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = Supertable::create(
+            small_vector_options(storage)
+                .with_read_consistency(Consistency::BoundedStaleness(READ_AHEAD_WINDOW)),
+        )
+        .expect("create");
+        let hidden = st.vector_index_table().expect("hidden index");
+        for table in [&st, hidden.as_ref()] {
+            age_pointer_read(table, READ_AHEAD_WINDOW * 3 / 4);
+        }
+        st.reader().expect("reader");
+        st.block_on_query(hidden.ensure_fresh_async());
+        for table in [&st, hidden.as_ref()] {
+            assert_eq!(*table.inner.pointer_read_ahead.blocking_lock(), None);
         }
     }
 

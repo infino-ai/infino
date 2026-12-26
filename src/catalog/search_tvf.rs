@@ -89,6 +89,20 @@ struct ResolvedTable {
     scalar_schema: SchemaRef,
 }
 
+impl ResolvedTable {
+    fn new(reader: Arc<SupertableReader>) -> Self {
+        Self {
+            // Stored shape: search TVF output columns resolve against
+            // what Parquet actually holds (index-only FTS columns are
+            // not projectable). Built from this reader's own snapshot, so a
+            // schema change landing after `reader()` cannot name columns the
+            // reader lacks, and with field ids kept out of the plan.
+            scalar_schema: sql_schema(reader.manifest().stored_schema()),
+            reader,
+        }
+    }
+}
+
 /// The catalog tables one SQL statement reads, each counted once into its
 /// op's `tables_read`. One set serves the statement's relations and every
 /// search and graph function in it, so a table named in both places counts
@@ -125,9 +139,14 @@ impl TableReads {
 }
 
 /// Opens catalog tables by name (once per query) for the search TVFs.
-/// Shared across the four TVF adapters registered for one query.
-struct TableResolver {
+/// Shared by every search and graph function of one query, so they all read
+/// one snapshot of a table.
+pub(crate) struct TableResolver {
     conn: Connection,
+    /// The snapshots the statement's relations read, by table name. Kept
+    /// as readers: building a wide table's schema costs more than a small
+    /// statement, so only a function that names the table builds it.
+    pinned: HashMap<String, Arc<SupertableReader>>,
     cache: Mutex<HashMap<String, ResolvedTable>>,
     /// Per-query work collector, captured when the TVFs are registered —
     /// registration happens per query on the caller's thread inside
@@ -146,9 +165,17 @@ impl fmt::Debug for TableResolver {
 }
 
 impl TableResolver {
-    fn new(conn: Connection, reads: Option<Arc<TableReads>>) -> Self {
+    /// Resolves tables through `conn`, counting each into `reads`. A table in
+    /// `pinned`, the snapshots the statement's relations read, resolves to that
+    /// snapshot.
+    pub(crate) fn new(
+        conn: Connection,
+        reads: Option<Arc<TableReads>>,
+        pinned: HashMap<String, Arc<SupertableReader>>,
+    ) -> Self {
         Self {
             conn,
+            pinned,
             cache: Mutex::new(HashMap::new()),
             op_stats: op_stats::current(),
             reads,
@@ -166,30 +193,28 @@ impl TableResolver {
         {
             return Ok(t.clone());
         }
-        let table = self
-            .conn
-            .open_table_handle(name)
-            .map_err(|e| open_table_error(name, e))?;
-        // `reader()` applies the read-consistency freshness check itself (and,
-        // under Strong, fails rather than serving a stale snapshot), so there
-        // is no separate `ensure_fresh` call here. A failure is classified
-        // like the open's, so a table purged in between is an unknown table
-        // here too, not a separate `NotFound`.
-        let mut reader = table
-            .reader()
-            .map_err(|e| open_table_error(name, InfinoError::from(e)))?;
-        // The mint ran on a runtime thread where the scope's thread-local
-        // is invisible; hand it the collector captured at registration.
-        reader.op_stats = self.op_stats.clone();
-        let resolved = ResolvedTable {
-            // Stored shape: search TVF output columns resolve against
-            // what Parquet actually holds (index-only FTS columns are
-            // not projectable). Built from this reader's own snapshot, so a
-            // schema change landing after `reader()` cannot name columns the
-            // reader lacks, and with field ids kept out of the plan.
-            scalar_schema: sql_schema(reader.manifest().stored_schema()),
-            reader: Arc::new(reader),
+        let reader = match self.pinned.get(name) {
+            Some(reader) => Arc::clone(reader),
+            None => {
+                let table = self
+                    .conn
+                    .open_table_handle(name)
+                    .map_err(|e| open_table_error(name, e))?;
+                // `reader()` applies the read-consistency freshness check itself (and,
+                // under Strong, fails rather than serving a stale snapshot), so there
+                // is no separate `ensure_fresh` call here. A failure is classified
+                // like the open's, so a table purged in between is an unknown table
+                // here too, not a separate `NotFound`.
+                let mut reader = table
+                    .reader()
+                    .map_err(|e| open_table_error(name, InfinoError::from(e)))?;
+                // The mint ran on a runtime thread where the scope's thread-local
+                // is invisible; hand it the collector captured at registration.
+                reader.op_stats = self.op_stats.clone();
+                Arc::new(reader)
+            }
         };
+        let resolved = ResolvedTable::new(reader);
         self.cache
             .lock()
             .expect("resolver cache poisoned")
@@ -303,16 +328,11 @@ enum IndexedColumns {
 }
 
 /// Register the catalog search TVFs (table-name-first form) on `ctx`,
-/// resolving tables through `conn` and counting each into `reads`.
-pub(crate) fn register_search_tvfs(
-    ctx: &SessionContext,
-    conn: Connection,
-    reads: Option<Arc<TableReads>>,
-) {
+/// resolving tables through `resolver`.
+pub(crate) fn register_search_tvfs(ctx: &SessionContext, resolver: Arc<TableResolver>) {
     // `text_match`, the token match as a WHERE predicate, beside the
     // table functions it stands in for.
     register_text_match(ctx);
-    let resolver = Arc::new(TableResolver::new(conn, reads));
     ctx.register_udtf(
         BM25_SEARCH_UDTF,
         Arc::new(Bm25SearchCatalogFunc {
@@ -364,17 +384,14 @@ pub(crate) fn register_search_tvfs(
 /// form a graph attached from another catalog is served in
 /// (`Connection::attach_graph`), where the edge table is not one the
 /// statement could name. Under one catalog `graph` and `tables` are the
-/// same connection. Each table a walk opens is counted into `reads`.
+/// same resolver.
 #[cfg(feature = "graph-index")]
 pub(crate) fn register_graph_tvfs(
     ctx: &SessionContext,
-    graph: Connection,
-    tables: Connection,
+    graph: Arc<TableResolver>,
+    tables: Arc<TableResolver>,
     edge_table: Option<String>,
-    reads: Option<Arc<TableReads>>,
 ) {
-    let graph = Arc::new(TableResolver::new(graph, reads.clone()));
-    let tables = Arc::new(TableResolver::new(tables, reads));
     for traversal in [Traversal::Walk, Traversal::Rank] {
         ctx.register_udtf(
             traversal.name(),

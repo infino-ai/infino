@@ -80,6 +80,7 @@ use manifest::{
     read_catalog_kept, schema_from_ipc, schema_to_ipc,
 };
 pub use options::{ColdFetchMode, ConnectOptions, KeepBetweenQueries};
+use search_tvf::{TableReads, TableResolver};
 pub use table::Supertable;
 use tokio::{
     runtime::Runtime,
@@ -163,7 +164,7 @@ use crate::{
     supertable::{
         Supertable as SupertableHandle,
         gc::RECLAIM_CONCURRENCY,
-        handle::TableSize,
+        handle::{SupertableReader, TableSize},
         manifest::{
             ManifestLoadError, ManifestSnapshot, commit::POINTER_PATH,
             disk_cache::MetadataDiskCache,
@@ -1665,7 +1666,7 @@ impl Connection {
         let table_reads = op_stats
             .as_ref()
             .filter(|_| tables.reads_data)
-            .map(|stats| Arc::new(search_tvf::TableReads::new(Arc::clone(stats))));
+            .map(|stats| Arc::new(TableReads::new(Arc::clone(stats))));
 
         let registration = Registration {
             statistics: tables.statistics,
@@ -1675,9 +1676,12 @@ impl Connection {
         let mut seen = HashSet::new();
         let mut handles: Vec<SupertableHandle> = Vec::new();
         let mut registered: Vec<String> = Vec::new();
+        // The snapshot of each table the statement's relations read, for its
+        // search and graph functions to read the same one.
+        let mut pinned: HashMap<String, Arc<SupertableReader>> = HashMap::new();
         // Open the catalog table `name` and register it as `registered_as`.
         let mut open = |name: &str, registered_as: &str| -> Result<(), InfinoError> {
-            if let Some(table) = self
+            if let Some((table, reader)) = self
                 .open_and_register_cancellable(
                     &ctx,
                     name,
@@ -1694,6 +1698,7 @@ impl Connection {
                     reads.record(self, name);
                 }
                 handles.push(table);
+                pinned.insert(name.to_owned(), reader);
                 registered.push(registered_as.to_owned());
             }
             Ok(())
@@ -1801,7 +1806,12 @@ impl Connection {
         // Search TVFs resolve their leading table-name argument through
         // the catalog at call time (so a table named only inside a TVF —
         // not as a `FROM` relation — still resolves).
-        search_tvf::register_search_tvfs(&ctx, self.clone(), table_reads.clone());
+        let resolver = Arc::new(TableResolver::new(
+            self.clone(),
+            table_reads.clone(),
+            pinned.clone(),
+        ));
+        search_tvf::register_search_tvfs(&ctx, Arc::clone(&resolver));
         // The graph functions walk an edge table of this catalog by name, or
         // the one attached from another catalog with no name.
         #[cfg(feature = "graph-index")]
@@ -1824,21 +1834,12 @@ impl Connection {
                                     .to_string(),
                             )
                         })?;
-                    search_tvf::register_graph_tvfs(
-                        &ctx,
-                        graph,
-                        self.clone(),
-                        Some(table),
-                        table_reads,
-                    );
+                    let graph = Arc::new(TableResolver::new(graph, table_reads, HashMap::new()));
+                    search_tvf::register_graph_tvfs(&ctx, graph, resolver, Some(table));
                 }
-                None => search_tvf::register_graph_tvfs(
-                    &ctx,
-                    self.clone(),
-                    self.clone(),
-                    None,
-                    table_reads,
-                ),
+                None => {
+                    search_tvf::register_graph_tvfs(&ctx, Arc::clone(&resolver), resolver, None)
+                }
             }
         }
         trace::follow_spans_into_datafusion_tasks();
@@ -1854,14 +1855,10 @@ impl Connection {
         let kept_plan = kept.map(|(_, plan)| plan);
         // The tables registered narrowed, to register over every column
         // again should the statement fail to plan over the narrowed ones.
-        let narrowed_tables: Vec<(String, SupertableHandle)> = if tables.columns.is_some() {
-            registered
-                .iter()
-                .cloned()
-                .zip(handles.iter().cloned())
-                .collect()
+        let narrowed_tables = if tables.columns.is_some() {
+            pinned
         } else {
-            Vec::new()
+            HashMap::new()
         };
         let mut kept_tables = KeptTables {
             names: registered,
@@ -1915,13 +1912,12 @@ impl Connection {
                                 // should registering them again fail, its own
                                 // error stands.
                                 let widened =
-                                    narrowed_tables.iter().try_for_each(|(name, table)| {
+                                    narrowed_tables.iter().try_for_each(|(name, reader)| {
                                         planner_ctx
                                             .deregister_table(TableReference::bare(name.as_str()))
                                             .map_err(|e| datafusion_planning_error(&e))?;
-                                        table
+                                        reader
                                             .register_into(&planner_ctx, name, false, None)
-                                            .map(drop)
                                             .map_err(InfinoError::from)
                                     });
                                 if widened.is_err() {
@@ -2121,7 +2117,7 @@ impl Connection {
         registered_as: &str,
         cancel: &QueryCancel,
         registration: Registration,
-    ) -> Result<Option<SupertableHandle>, InfinoError> {
+    ) -> Result<Option<PinnedTable>, InfinoError> {
         cancel.check()?;
         // A memory catalog opens without reading storage, and a hosted one
         // never opens tables here.
@@ -2160,7 +2156,7 @@ impl Connection {
         slot: SemaphorePermit<'static>,
         collector: Option<Arc<OpStatsCollector>>,
         registration: Registration,
-    ) -> impl Future<Output = Result<Option<SupertableHandle>, InfinoError>> + use<> {
+    ) -> impl Future<Output = Result<Option<PinnedTable>, InfinoError>> + use<> {
         let conn = self.clone();
         let session = ctx.clone();
         let table = name.to_owned();
@@ -2271,7 +2267,7 @@ impl Connection {
         name: &str,
         registered_as: &str,
         registration: Registration,
-    ) -> Result<Option<SupertableHandle>, InfinoError> {
+    ) -> Result<Option<PinnedTable>, InfinoError> {
         match self.open_table_handle_for(name, registration.statistics) {
             Ok(table) => register(table, ctx, registered_as, &registration),
             Err(InfinoError::NotFound(_)) => Ok(None),
@@ -2451,6 +2447,9 @@ fn connective_upper_bound(sql: &str) -> usize {
     count
 }
 
+/// An opened table, and the snapshot of it a statement reads.
+type PinnedTable = (SupertableHandle, Arc<SupertableReader>);
+
 /// Register the opened `table` into `ctx` as `name`.
 ///
 /// `None` when the table was purged since it was opened: the name is then
@@ -2462,7 +2461,7 @@ fn register(
     ctx: &SessionContext,
     name: &str,
     registration: &Registration,
-) -> Result<Option<SupertableHandle>, InfinoError> {
+) -> Result<Option<PinnedTable>, InfinoError> {
     match table
         .register_into(
             ctx,
@@ -2472,7 +2471,7 @@ fn register(
         )
         .map_err(InfinoError::from)
     {
-        Ok(_) => Ok(Some(table)),
+        Ok(reader) => Ok(Some((table, reader))),
         Err(InfinoError::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }
@@ -17887,6 +17886,57 @@ mod tests {
             .query_sql("SELECT count(*) FROM docs")
             .expect("query after the cancel");
         assert_eq!(fox_count(&rows), 1);
+    }
+
+    /// Pointer reads the peer in the next test commits before: more than the
+    /// statement makes.
+    const PEER_COMMITS: usize = 16;
+
+    /// A statement that reads a table both as a relation and through a search
+    /// function reads one snapshot of it, though a peer commits before every
+    /// pointer read.
+    #[test]
+    fn a_statement_reads_one_snapshot_of_a_table_it_names_twice() {
+        let (writer, dir) = storage_conn();
+        write_fox_table(&writer, "docs", 1, 1);
+        let wrappers = Arc::new(Mutex::new(Vec::<Arc<FaultStorage>>::new()));
+        let wrapping = Arc::clone(&wrappers);
+        let options = ConnectOptions::new()
+            .with_read_consistency(Consistency::Strong)
+            .with_storage_wrapper(move |inner| {
+                let wrapped = FaultStorage::wrap(inner);
+                wrapping
+                    .lock()
+                    .expect("wrappers")
+                    .push(Arc::clone(&wrapped));
+                wrapped
+            });
+        let conn = connect_with(dir.path().to_str().expect("utf8 path"), options).expect("connect");
+        conn.query_sql("SELECT count(*) FROM docs")
+            .expect("opens docs");
+
+        let docs = writer.open_table("docs").expect("open");
+        for wrapper in wrappers.lock().expect("wrappers").iter() {
+            for _ in 0..PEER_COMMITS {
+                let docs = docs.clone();
+                wrapper.before(FaultOp::Get, POINTER_PATH, move || {
+                    // Off the runtime thread the read is made on.
+                    thread::spawn(move || docs.append(&build_title_batch(&["fox"]), None))
+                        .join()
+                        .expect("appending thread")
+                        .expect("append");
+                });
+            }
+        }
+        let rows = conn
+            .query_sql(
+                "SELECT (SELECT count(*) FROM docs) AS scanned, \
+                 (SELECT count(*) FROM bm25_search('docs', 'title', 'fox', 100)) AS found",
+            )
+            .expect("query");
+        let count = |i: usize| rows[0].column(i).as_primitive::<Int64Type>().value(0);
+        assert!(count(0) > 1, "the peer committed while the statement ran");
+        assert_eq!(count(0), count(1));
     }
 
     /// Strong reads the pointer before every query.
