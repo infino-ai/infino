@@ -317,7 +317,7 @@ pub struct SupertableSettings {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SqlLayoutSettings {
-    /// Rows per row group.
+    /// Rows per row group, from 1,024 to 4,194,304.
     pub row_group_rows: Option<usize>,
     /// Codec of every column that is not a string or binary column, as
     /// Parquet names it: `lz4_raw`, `snappy`, `zstd(1)`, `uncompressed`.

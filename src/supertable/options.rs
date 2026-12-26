@@ -155,6 +155,14 @@ pub(crate) struct GappedIdPlacementCache {
 
 /// Vector column dim must be in this inclusive range. Mirrors
 /// `superfile::error::BuildError::VectorDimOutOfRange`.
+/// The fewest rows a `sql_layout` row group may hold: fewer, and a row
+/// group's footer metadata outweighs its data.
+const SQL_LAYOUT_MIN_ROW_GROUP_ROWS: usize = 1_024;
+
+/// The most rows a `sql_layout` row group may hold: a writer holds a row
+/// group's rows, and sizes each bloom filter, by it.
+const SQL_LAYOUT_MAX_ROW_GROUP_ROWS: usize = 1 << 22;
+
 const VECTOR_DIM_MIN: usize = 16;
 const VECTOR_DIM_MAX: usize = 4096;
 
@@ -1915,7 +1923,7 @@ pub(crate) struct SqlLayout {
 
 impl SqlLayout {
     /// The layout `settings` names; an error for a codec Parquet doesn't
-    /// name, or a row group of no rows.
+    /// name, or a row group outside its bounds.
     pub(crate) fn from_settings(settings: &SqlLayoutSettings) -> Result<Self, BuildError> {
         // LZO parses as a Parquet codec but has no writer: every write of
         // the table would fail.
@@ -1929,10 +1937,13 @@ impl SqlLayout {
                 })
                 .transpose()
         };
-        if settings.row_group_rows == Some(0) {
-            return Err(BuildError::SqlLayout(
-                "row_group_rows must be at least 1".into(),
-            ));
+        if let Some(rows) = settings.row_group_rows
+            && !(SQL_LAYOUT_MIN_ROW_GROUP_ROWS..=SQL_LAYOUT_MAX_ROW_GROUP_ROWS).contains(&rows)
+        {
+            return Err(BuildError::SqlLayout(format!(
+                "row_group_rows must be between {SQL_LAYOUT_MIN_ROW_GROUP_ROWS} and \
+                 {SQL_LAYOUT_MAX_ROW_GROUP_ROWS}; found {rows}"
+            )));
         }
         Ok(Self {
             row_group_rows: settings.row_group_rows,
@@ -2071,7 +2082,7 @@ mod tests {
     use crate::error::InfinoError;
 
     /// The row groups of the layout the layout test sets.
-    const LAYOUT_ROW_GROUP_ROWS: usize = 1_000;
+    const LAYOUT_ROW_GROUP_ROWS: usize = 4_096;
 
     /// The default superfiles in flight follow the host's memory: a quarter
     /// of it at 64 MB each, never below the floor or past the ceiling.
@@ -2776,7 +2787,8 @@ supertable:
 
     /// `supertable.sql_layout` sets a table with no index's row groups and
     /// each column's codec by its kind; a table with an index keeps the
-    /// defaults; a codec Parquet doesn't name, or a row group of no rows, is
+    /// defaults; a codec Parquet doesn't name, or a row group outside its
+    /// bounds, is
     /// refused.
     #[test]
     fn a_sql_layout_lays_out_tables_with_no_index_only() {
@@ -2824,6 +2836,10 @@ supertable:
             },
             SqlLayoutSettings {
                 row_group_rows: Some(0),
+                ..SqlLayoutSettings::default()
+            },
+            SqlLayoutSettings {
+                row_group_rows: Some(SQL_LAYOUT_MAX_ROW_GROUP_ROWS + 1),
                 ..SqlLayoutSettings::default()
             },
         ] {
