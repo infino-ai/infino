@@ -373,22 +373,31 @@ pub(crate) fn budgeted_session_context(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::{fmt, io::Write};
 
+    use async_trait::async_trait;
     use datafusion::{
         arrow::{
             array::{
                 Array, AsArray, BinaryViewArray, Int64Array, StringArray, StringViewArray,
-                UInt32Array,
+                StringViewBuilder, UInt32Array,
             },
             compute::take,
-            datatypes::{DataType, Field, Int64Type, Schema},
+            datatypes::{DataType, Field, Int64Type, Schema, SchemaRef},
             record_batch::RecordBatch,
             util::{display::array_value_to_string, pretty::pretty_format_batches},
         },
+        catalog::Session,
+        common::{Statistics, stats::Precision, tree_node::TreeNodeRecursion},
         datasource::{MemTable, TableProvider},
-        execution::memory_pool::MemoryConsumer,
-        physical_plan::{ExecutionPlan, collect, displayable, metrics::MetricsSet},
+        execution::{TaskContext, memory_pool::MemoryConsumer},
+        logical_expr::{Expr, TableType},
+        physical_expr::PhysicalExpr,
+        physical_plan::{
+            ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+            SendableRecordBatchStream, collect, displayable, metrics::MetricsSet,
+            statistics::StatisticsArgs,
+        },
     };
     use tokio::runtime::{Builder, Runtime};
 
@@ -978,35 +987,169 @@ mod tests {
         found
     }
 
+    /// A [`MemTable`] whose scan estimates each column's distinct values as
+    /// `distinct` does, as a table with distinct-count sketches reports them;
+    /// a `MemTable` reports none.
+    #[derive(Debug)]
+    struct SketchedTable {
+        table: MemTable,
+        distinct: Vec<usize>,
+    }
+
+    impl SketchedTable {
+        fn new(table: MemTable, distinct: &[usize]) -> Arc<Self> {
+            assert_eq!(
+                distinct.len(),
+                table.schema().fields().len(),
+                "one count per column"
+            );
+            Arc::new(Self {
+                table,
+                distinct: distinct.to_vec(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl TableProvider for SketchedTable {
+        fn schema(&self) -> SchemaRef {
+            self.table.schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn Session,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            limit: Option<usize>,
+        ) -> DfResult<Arc<dyn ExecutionPlan>> {
+            let input = self.table.scan(state, projection, filters, limit).await?;
+            let distinct = match projection {
+                Some(columns) => columns.iter().map(|&i| self.distinct[i]).collect(),
+                None => self.distinct.clone(),
+            };
+            Ok(Arc::new(SketchedExec { input, distinct }))
+        }
+    }
+
+    /// [`SketchedTable`]'s scan: its input, with each column's distinct count
+    /// estimated as `distinct` says.
+    #[derive(Debug)]
+    struct SketchedExec {
+        input: Arc<dyn ExecutionPlan>,
+        distinct: Vec<usize>,
+    }
+
+    impl DisplayAs for SketchedExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "SketchedExec")
+        }
+    }
+
+    impl ExecutionPlan for SketchedExec {
+        fn name(&self) -> &'static str {
+            "SketchedExec"
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+        ) -> DfResult<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.input.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.input]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            mut children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> DfResult<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(Self {
+                input: children.remove(0),
+                distinct: self.distinct.clone(),
+            }))
+        }
+
+        fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+            vec![ChildStats::At(partition)]
+        }
+
+        fn statistics_from_inputs(
+            &self,
+            input_stats: &[Arc<Statistics>],
+            _args: &StatisticsArgs,
+        ) -> DfResult<Arc<Statistics>> {
+            let mut stats = input_stats[0].as_ref().clone();
+            for (column, &distinct) in stats.column_statistics.iter_mut().zip(&self.distinct) {
+                column.distinct_count = Precision::Inexact(distinct);
+            }
+            Ok(Arc::new(stats))
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> DfResult<SendableRecordBatchStream> {
+            self.input.execute(partition, context)
+        }
+    }
+
+    /// The schema of the sort tests' tables: an integer `k` and a text `v`,
+    /// both non-null.
+    fn key_value_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Utf8View, false),
+        ]))
+    }
+
     /// `RightSizeSortInput` copies the input of a sort that buffers view
-    /// columns, and also casts a view key under the sort and back above it.
-    /// It leaves a top-k, a sort of plain columns and a computed key's view
-    /// as they are.
+    /// columns, and also casts a view key under the sort and back above it
+    /// when the key's values are estimated mostly distinct. It leaves a
+    /// top-k, a sort of plain columns and a computed key's view as they are,
+    /// and doesn't cast a key of few values or one with no estimate.
     #[test]
     fn only_a_full_sort_of_view_columns_is_rewritten() {
         const ROWS: usize = 1000;
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("v", DataType::Utf8View, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from_iter_values((0..ROWS as i64).rev())),
-                Arc::new(StringViewArray::from_iter_values(
-                    (0..ROWS).map(|i| format!("value {i}")),
-                )),
-            ],
-        )
-        .expect("batch");
-        let table = MemTable::try_new(schema, vec![vec![batch]]).expect("memtable");
+        /// Distinct values of `few`'s `v`.
+        const FEW: usize = 10;
+        let schema = key_value_schema();
+        let table = |distinct: usize| {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values((0..ROWS as i64).rev())),
+                    Arc::new(StringViewArray::from_iter_values(
+                        (0..ROWS).map(|i| format!("value {}", i % distinct)),
+                    )),
+                ],
+            )
+            .expect("batch");
+            MemTable::try_new(Arc::clone(&schema), vec![vec![batch]]).expect("memtable")
+        };
         let runtime = Runtime::new().expect("tokio runtime");
         runtime.block_on(async {
             let ctx = budgeted_session_context(&ConnectionMemoryBudget::measured(), None)
                 .expect("session");
-            ctx.register_table("t", Arc::new(table)).expect("register");
+            ctx.register_table("t", SketchedTable::new(table(ROWS), &[ROWS, ROWS]))
+                .expect("register");
+            ctx.register_table("few", SketchedTable::new(table(FEW), &[ROWS, FEW]))
+                .expect("register");
+            ctx.register_table("unsketched", Arc::new(table(ROWS)))
+                .expect("register");
             // The node under each sort, and the node over it when that is
-            // the rule's; `None` where the sort's input is left alone.
+            // the rule's cast; `None` where the sort's input is left alone.
             for (sql, rewritten) in [
                 (
                     "SELECT k, v FROM t ORDER BY k",
@@ -1024,8 +1167,23 @@ mod tests {
                     "SELECT k, v FROM t ORDER BY upper(v), v",
                     Some(("RightSizeBuildExec", None)),
                 ),
+                // Each sort is cast: the cast under the window's keeps the
+                // estimate for the final one.
+                (
+                    "SELECT k, v, row_number() OVER (PARTITION BY v ORDER BY k) AS n \
+                     FROM t ORDER BY v DESC",
+                    Some(("RightSizeBuildExec", Some("SortKeyCastExec"))),
+                ),
                 ("SELECT k, v FROM t ORDER BY v LIMIT 10", None),
                 ("SELECT k FROM t ORDER BY k", None),
+                (
+                    "SELECT k, v FROM few ORDER BY v",
+                    Some(("RightSizeBuildExec", None)),
+                ),
+                (
+                    "SELECT k, v FROM unsketched ORDER BY v",
+                    Some(("RightSizeBuildExec", None)),
+                ),
             ] {
                 let plan = ctx
                     .sql(sql)
@@ -1041,8 +1199,12 @@ mod tests {
                     match rewritten {
                         Some((node, over)) => {
                             assert_eq!(input, node, "{sql}:\n{shape}");
-                            if let Some(over) = over {
-                                assert_eq!(parent, over, "{sql}:\n{shape}");
+                            match over {
+                                Some(over) => assert_eq!(parent, over, "{sql}:\n{shape}"),
+                                None => assert!(
+                                    !shape.contains("SortKeyCastExec"),
+                                    "{sql}: no key is cast:\n{shape}"
+                                ),
                             }
                         }
                         None => assert!(
@@ -1079,10 +1241,7 @@ mod tests {
         let indices = UInt32Array::from_iter_values(kept_rows.iter().map(|&i| i as u32));
         let values = take(&source, &indices, None).expect("take");
         let keys = Int64Array::from_iter_values(kept_rows.iter().map(|&i| -(i as i64)));
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("v", DataType::Utf8View, false),
-        ]));
+        let schema = key_value_schema();
         let batches = (0..kept_rows.len())
             .step_by(BATCH_ROWS)
             .map(|start| {
@@ -1113,12 +1272,14 @@ mod tests {
             .collect()
     }
 
-    /// Runs `sql` over `batches` as table `t` on one partition, in our
-    /// session on a `configured`-byte budget, or in plain DataFusion on the
-    /// same budget when `plain`. Returns the result, the plan's total
+    /// Runs `sql` over `batches` as table `t`, its columns estimated to hold
+    /// `distinct` values each, on one partition, in our session on a
+    /// `configured`-byte budget, or in plain DataFusion on the same budget
+    /// when `plain`. Returns the result, the plan's total
     /// `RIGHT_SIZED_BATCHES`, and the most the budget was charged.
     async fn sort_on_budget(
         batches: &[RecordBatch],
+        distinct: &[usize],
         sql: &str,
         configured: u64,
         plain: bool,
@@ -1135,7 +1296,7 @@ mod tests {
         ctx.sql("SET datafusion.execution.target_partitions = 1")
             .await?;
         let table = MemTable::try_new(batches[0].schema(), vec![batches.to_vec()])?;
-        ctx.register_table("t", Arc::new(table))?;
+        ctx.register_table("t", SketchedTable::new(table, distinct))?;
         let plan = ctx.sql(sql).await?.create_physical_plan().await?;
         let out = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
         let right_sized = total_metric(plan.as_ref(), &|m| {
@@ -1167,12 +1328,13 @@ mod tests {
             .collect();
         let runtime = Runtime::new().expect("tokio runtime");
         runtime.block_on(async {
-            let (out, right_sized, _) = sort_on_budget(&batches, SQL, CONFIGURED, false)
+            let distinct = [kept_rows.len(); 2];
+            let (out, right_sized, _) = sort_on_budget(&batches, &distinct, SQL, CONFIGURED, false)
                 .await
                 .expect("the copied slices fit the budget");
             assert_eq!(key_value_rows(&out), want, "every row, in key order");
             assert!(right_sized > 0, "the slices were copied");
-            let err = sort_on_budget(&batches, SQL, CONFIGURED, true)
+            let err = sort_on_budget(&batches, &distinct, SQL, CONFIGURED, true)
                 .await
                 .expect_err("without the copy each slice is charged the whole buffer");
             assert!(
@@ -1186,10 +1348,7 @@ mod tests {
     /// string view `v`, each owning buffers sized to its rows, so the copy
     /// step finds nothing to copy. `k` counts down.
     fn owned_view_batches(batches: usize) -> Vec<RecordBatch> {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("v", DataType::Utf8View, false),
-        ]));
+        let schema = key_value_schema();
         (0..batches)
             .map(|b| {
                 let rows = b * BATCH_ROWS..(b + 1) * BATCH_ROWS;
@@ -1207,12 +1366,12 @@ mod tests {
             .collect()
     }
 
-    /// A sort by a text key is charged about what the same sort of plain
-    /// strings is, once `RightSizeSortInput` casts the key to `LargeUtf8`
-    /// under it, with the rows in order. DataFusion charges a sort by view
-    /// keys about twice their size; these batches own tight buffers, so the
-    /// copy alone saves nothing. Measured without the cast: 610 MiB against
-    /// 330 MiB.
+    /// A sort by a text key of unique values is charged about what the same
+    /// sort of plain strings is, once `RightSizeSortInput` casts the key to
+    /// `LargeUtf8` under it, with the rows in order. DataFusion charges a
+    /// sort by view keys about twice their size; these batches own tight
+    /// buffers, so the copy alone saves nothing. Measured without the cast:
+    /// 610 MiB against 330 MiB.
     ///
     ///   rows    2 Mi 64-byte keys, ~128 MiB of text, one partition
     ///   budget  4 GiB, far above what either sort needs
@@ -1232,16 +1391,85 @@ mod tests {
             .collect();
         let runtime = Runtime::new().expect("tokio runtime");
         runtime.block_on(async {
-            let (out, _, peak) = sort_on_budget(&batches, SQL, CONFIGURED, false)
+            let distinct = [BATCHES * BATCH_ROWS; 2];
+            let (out, _, peak) = sort_on_budget(&batches, &distinct, SQL, CONFIGURED, false)
                 .await
                 .expect("the view-key sort runs");
             assert_eq!(key_value_rows(&out), want, "every row, in key order");
-            let (_, _, plain_peak) = sort_on_budget(&batches, PLAIN_SQL, CONFIGURED, false)
-                .await
-                .expect("the plain-string sort runs");
+            let (_, _, plain_peak) =
+                sort_on_budget(&batches, &distinct, PLAIN_SQL, CONFIGURED, false)
+                    .await
+                    .expect("the plain-string sort runs");
             assert!(
                 peak as f64 <= plain_peak as f64 * SLACK,
                 "the view-key sort was charged {peak} B, the plain-string one {plain_peak} B"
+            );
+        });
+    }
+
+    /// Distinct values of `v` in [`few_value_batches`].
+    const FEW_VALUES: usize = 50;
+    /// Bytes of each of them: long enough to live in the buffers, not inline
+    /// in the view.
+    const FEW_VALUE_BYTES: usize = 100;
+
+    /// `batches` batches of [`BATCH_ROWS`] rows of `k`, counting down, and
+    /// `v`, one of [`FEW_VALUES`] values, each batch's views pointing into
+    /// one buffer that holds every value once, as a scan reads a column from
+    /// its dictionary.
+    fn few_value_batches(batches: usize) -> Vec<RecordBatch> {
+        let schema = key_value_schema();
+        let value = |i: usize| format!("{:0width$}", i % FEW_VALUES, width = FEW_VALUE_BYTES);
+        (0..batches)
+            .map(|b| {
+                let rows = b * BATCH_ROWS..(b + 1) * BATCH_ROWS;
+                let mut values = StringViewBuilder::new().with_deduplicate_strings();
+                rows.clone().for_each(|i| values.append_value(value(i)));
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(rows.map(|i| -(i as i64)))),
+                        Arc::new(values.finish()),
+                    ],
+                )
+                .expect("batch")
+            })
+            .collect()
+    }
+
+    /// A sort by a text key of few values is charged about what plain
+    /// DataFusion charges it: `RightSizeSortInput` leaves the key a view, so
+    /// each row costs its 16-byte view and not its whole text. Measured with
+    /// the key cast: 538 MiB against 358 MiB.
+    ///
+    ///   rows    2 Mi, `v` one of 50 100-byte values, ~5 KB of buffer a batch
+    ///   budget  4 GiB, far above what either sort needs
+    #[test]
+    fn a_sort_by_a_text_key_of_few_values_is_charged_like_plain_datafusion() {
+        const BATCHES: usize = 256;
+        const CONFIGURED: u64 = 4 * 1024 * 1024 * 1024;
+        /// Most our sort may be charged over plain DataFusion's.
+        const SLACK: f64 = 1.25;
+        const SQL: &str = "SELECT k, v FROM t ORDER BY v, k";
+        let batches = few_value_batches(BATCHES);
+        let distinct = [BATCHES * BATCH_ROWS, FEW_VALUES];
+        let runtime = Runtime::new().expect("tokio runtime");
+        runtime.block_on(async {
+            let (out, _, peak) = sort_on_budget(&batches, &distinct, SQL, CONFIGURED, false)
+                .await
+                .expect("our sort runs");
+            let (plain_out, _, plain_peak) =
+                sort_on_budget(&batches, &distinct, SQL, CONFIGURED, true)
+                    .await
+                    .expect("plain DataFusion's sort runs");
+            assert_eq!(
+                key_value_rows(&out),
+                key_value_rows(&plain_out),
+                "the same rows, in the same order"
+            );
+            assert!(
+                peak as f64 <= plain_peak as f64 * SLACK,
+                "our sort was charged {peak} B, plain DataFusion's {plain_peak} B"
             );
         });
     }
@@ -1393,7 +1621,13 @@ mod tests {
                     .expect("set");
                     let table = MemTable::try_new(Arc::clone(&schema), partitions.clone())
                         .expect("memtable");
-                    ctx.register_table("t", Arc::new(table)).expect("register");
+                    // Every column estimated as distinct as it has rows, so
+                    // each bare key is cast: this test is of the cast's round
+                    // trip, which keeps its keys' ties.
+                    let rows = PARTITIONS * ROWS_PER_PARTITION;
+                    let distinct = [rows; 5];
+                    ctx.register_table("t", SketchedTable::new(table, &distinct))
+                        .expect("register");
                     let plan = ctx
                         .sql(sql)
                         .await

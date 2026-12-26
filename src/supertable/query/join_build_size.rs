@@ -80,6 +80,21 @@
 //! round trip gives back the sort's own output, and a value sorts the same
 //! as either type. A key computed from a column isn't cast.
 //!
+//! The cast gives every row its own copy of its text, so it pays only where
+//! most rows hold a value of their own. A column of few values is read as
+//! views into one small dictionary, which the sort charges about 16 bytes a
+//! row; cast, it would be charged each row's whole text:
+//!
+//! ```text
+//!   2 Mi rows of 50 distinct 100-byte values, ORDER BY v
+//!   left as views   ~16 B a row + the 5 KB dictionary
+//!   cast            ~108 B a row: the text, and its offset
+//! ```
+//!
+//! So a key is cast only where the planner estimates its column has at
+//! least one distinct value per [`MOST_ROWS_PER_CAST_VALUE`] rows; without
+//! an estimate, it is left a view, as plain DataFusion leaves it.
+//!
 //! TODO: DataFusion 55 and later count a buffer shared by several build
 //! batches once (<https://github.com/apache/datafusion/pull/22862>), so
 //! aggregate slices no longer need the copy, which they still get. A batch
@@ -104,6 +119,7 @@ use datafusion::{
     common::{
         ColumnStatistics, Statistics,
         config::ConfigOptions,
+        stats::Precision,
         tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
     },
     error::{DataFusionError, Result as DfResult},
@@ -114,12 +130,13 @@ use datafusion::{
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
-        SendableRecordBatchStream, StatisticsArgs,
+        SendableRecordBatchStream,
         execution_plan::CardinalityEffect,
         joins::HashJoinExec,
         metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet},
         replace_children_if_necessary,
         sorts::sort::SortExec,
+        statistics::{StatisticsArgs, StatisticsContext},
         stream::RecordBatchStreamAdapter,
     },
 };
@@ -150,6 +167,16 @@ const UNCHARGED_BYTES: &str = "uncharged_bytes";
 /// of a few rows can pass 2 from 64-byte allocation rounding alone and is
 /// copied for nothing, at negligible cost.
 const OVERCOUNT_FACTOR: u64 = 2;
+
+/// A view sort key is cast only where its column is estimated to have at
+/// least one distinct value per this many non-null rows. Cast, a row costs
+/// its text and an 8-byte offset; a view costs 16 bytes and its share of the
+/// buffers. Where values are mostly unique, the buffers already hold each
+/// row's text, so the cast only drops the sort's second count of it; where
+/// they repeat, the views share one copy, and the cast would copy it per
+/// row. The sketch behind the estimate is within a few percent, so a column
+/// of unique values passes.
+const MOST_ROWS_PER_CAST_VALUE: usize = 2;
 
 /// Puts a [`RightSizeBuildExec`] under every hash join's build side; see the
 /// module docs.
@@ -199,6 +226,9 @@ impl PhysicalOptimizerRule for RightSizeSortInput {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        // One context for the pass, so sorts over the same input share its
+        // statistics.
+        let statistics = StatisticsContext::new();
         plan.transform_up(|node| {
             let Some(sort) = node.downcast_ref::<SortExec>() else {
                 return Ok(Transformed::no(node));
@@ -213,7 +243,15 @@ impl PhysicalOptimizerRule for RightSizeSortInput {
                 return Ok(Transformed::no(node));
             }
             let schema = sort.input().schema();
-            let keys = view_sort_keys(sort, &schema);
+            let mut keys = view_sort_keys(sort, &schema);
+            if !keys.is_empty() {
+                // Statistics only steer the cast: an input that can't give
+                // them gets no estimate, and its keys stay views.
+                let stats = statistics
+                    .compute_arc(sort.input(), &StatisticsArgs::new())
+                    .ok();
+                keys.retain(|&key| stats.as_deref().is_some_and(|s| mostly_distinct(s, key)));
+            }
             if keys.is_empty() {
                 let input = Arc::new(RightSizeBuildExec::new(Arc::clone(sort.input())));
                 return Ok(Transformed::yes(replace_children_if_necessary(
@@ -277,6 +315,29 @@ fn view_sort_keys(sort: &SortExec, schema: &SchemaRef) -> Vec<usize> {
     keys.sort_unstable();
     keys.dedup();
     keys
+}
+
+/// Whether `stats` estimate that `column` has at least one distinct value
+/// per [`MOST_ROWS_PER_CAST_VALUE`] non-null rows. The distinct count leaves
+/// nulls out, so an exact null count is left out of the rows too. An
+/// estimated one isn't: a filter scales the rows down but only caps the
+/// nulls at them, so a column that is partly null could read as all null.
+/// A missing row or distinct count answers no.
+fn mostly_distinct(stats: &Statistics, column: usize) -> bool {
+    let Some(column) = stats.column_statistics.get(column) else {
+        return false;
+    };
+    let (Some(&rows), Some(&distinct)) = (
+        stats.num_rows.get_value(),
+        column.distinct_count.get_value(),
+    ) else {
+        return false;
+    };
+    let values = match column.null_count {
+        Precision::Exact(nulls) => rows.saturating_sub(nulls),
+        _ => rows,
+    };
+    distinct.saturating_mul(MOST_ROWS_PER_CAST_VALUE) >= values
 }
 
 /// The type with offsets a view type's values cast to: `LargeUtf8` for
@@ -442,8 +503,10 @@ impl ExecutionPlan for SortKeyCastExec {
         )))
     }
 
-    /// Passes its input's row counts through; the cast columns' value
-    /// statistics are of the view type, so they become unknown.
+    /// Passes its input's row counts through. A cast column keeps its null and
+    /// distinct counts, which a cast doesn't change, so a sort above can still
+    /// decide on them; its values' statistics are of the other type, and its
+    /// bytes differ, so those become unknown.
     fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
         vec![ChildStats::At(partition)]
     }
@@ -456,7 +519,11 @@ impl ExecutionPlan for SortKeyCastExec {
         let mut stats = input_stats[0].as_ref().clone();
         for &i in &self.keys {
             if let Some(column) = stats.column_statistics.get_mut(i) {
-                *column = ColumnStatistics::new_unknown();
+                *column = ColumnStatistics {
+                    null_count: column.null_count,
+                    distinct_count: column.distinct_count,
+                    ..ColumnStatistics::new_unknown()
+                };
             }
         }
         Ok(Arc::new(stats))
@@ -816,8 +883,13 @@ mod tests {
     };
     use arrow_schema::{Field, Fields, Schema, UnionFields, UnionMode};
     use datafusion::common::utils::memory::get_record_batch_memory_size;
+    use tempfile::TempDir;
 
     use super::*;
+    use crate::{
+        storage::{LocalFsStorageProvider, StorageProvider},
+        supertable::{Supertable, SupertableOptions},
+    };
 
     /// A sort is wrapped exactly when DataFusion's external sort charges a
     /// column's shared buffers to every batch: a view, dictionary or list
@@ -1337,5 +1409,141 @@ mod tests {
         }
         assert_eq!(sizer.right_sized.value(), 0);
         assert_eq!(sizer.uncharged.value(), 0);
+    }
+
+    /// A key is cast from one distinct value per two non-null rows: at
+    /// exactly half, not one below, and not when the row or distinct count is
+    /// missing. Nulls are left out of the rows only when their count is
+    /// exact.
+    #[test]
+    fn a_key_is_mostly_distinct_from_one_value_per_two_set_rows() {
+        let schema = Schema::new(vec![Field::new("v", DataType::Utf8View, true)]);
+        let stats = |rows: Option<usize>, distinct: Option<usize>, nulls: Precision<usize>| {
+            let mut stats = Statistics::new_unknown(&schema);
+            stats.num_rows = rows.map_or(Precision::Absent, Precision::Exact);
+            let column = &mut stats.column_statistics[0];
+            column.distinct_count = distinct.map_or(Precision::Absent, Precision::Inexact);
+            column.null_count = nulls;
+            stats
+        };
+        let unknown = Precision::Absent;
+        for (rows, distinct, nulls, cast) in [
+            (Some(100), Some(50), unknown, true),
+            (Some(100), Some(49), unknown, false),
+            (Some(100), Some(100), unknown, true),
+            (None, Some(50), unknown, false),
+            (Some(100), None, unknown, false),
+            (Some(100), Some(20), Precision::Exact(60), true),
+            (Some(100), Some(19), Precision::Exact(60), false),
+            (Some(100), Some(0), Precision::Exact(100), true),
+            // A filter's null count, capped at its rows: all rows count.
+            (Some(100), Some(20), Precision::Inexact(100), false),
+        ] {
+            assert_eq!(
+                mostly_distinct(&stats(rows, distinct, nulls), 0),
+                cast,
+                "rows {rows:?}, distinct {distinct:?}, nulls {nulls:?}"
+            );
+        }
+    }
+
+    /// Files of [`sketched_table`].
+    const SKETCHED_FILES: usize = 2;
+    /// Rows of each of them.
+    const SKETCHED_ROWS_PER_FILE: usize = 2_000;
+    /// Distinct values of [`sketched_table`]'s `few` column.
+    const SKETCHED_FEW_VALUES: usize = 10;
+    /// [`sketched_table`]'s `sparse` column is set on one row in this many:
+    /// fewer than one distinct value per two rows, counting its nulls.
+    const SKETCHED_SPARSE_EVERY: usize = 3;
+
+    /// A table of `k`, unique, and three text columns long enough to sit out
+    /// of line in a view: `many`, unique; `few`, one of
+    /// [`SKETCHED_FEW_VALUES`] values; and `sparse`, unique where set, set on
+    /// one row in [`SKETCHED_SPARSE_EVERY`]. Its files carry each column's
+    /// distinct-count sketch and null count, as every table's do.
+    fn sketched_table(dir: &TempDir) -> Supertable {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("few", DataType::Utf8, false),
+            Field::new("many", DataType::Utf8, false),
+            Field::new("sparse", DataType::Utf8, true),
+        ]));
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_storage(storage);
+        let st = Supertable::create(options).expect("create");
+        for file in 0..SKETCHED_FILES {
+            let rows = file * SKETCHED_ROWS_PER_FILE..(file + 1) * SKETCHED_ROWS_PER_FILE;
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.clone().map(|i| i as i64))),
+                    Arc::new(StringArray::from_iter_values(
+                        rows.clone()
+                            .map(|i| format!("a value of few {}", i % SKETCHED_FEW_VALUES)),
+                    )),
+                    Arc::new(StringArray::from_iter_values(
+                        rows.clone().map(|i| format!("a value of its own {i:08}")),
+                    )),
+                    Arc::new(StringArray::from_iter(rows.map(|i| {
+                        (i % SKETCHED_SPARSE_EVERY == 0).then(|| format!("a sparse value {i:08}"))
+                    }))),
+                ],
+            )
+            .expect("batch");
+            let mut writer = st.writer().expect("writer");
+            writer.append(&batch).expect("append");
+            writer.commit().expect("commit");
+        }
+        st
+    }
+
+    /// Over a table's own scan, a sort casts a text key only where the
+    /// table's sketches put its set values at mostly distinct, through a
+    /// filter as well, and gives the rows in order either way.
+    #[test]
+    fn a_tables_sketches_decide_which_text_keys_are_cast() {
+        let dir = TempDir::new().expect("tempdir");
+        let reader = sketched_table(&dir).reader().expect("reader");
+        for (sql, casts) in [
+            ("SELECT k, many FROM supertable ORDER BY many", true),
+            (
+                "SELECT k, many FROM supertable WHERE k % 3 = 0 ORDER BY many",
+                true,
+            ),
+            ("SELECT k, few FROM supertable ORDER BY few, k", false),
+            // The sorted check reads a null as "", so it passes only with
+            // the nulls first.
+            (
+                "SELECT k, sparse FROM supertable ORDER BY sparse NULLS FIRST",
+                true,
+            ),
+        ] {
+            let plan = reader
+                .query_sql(&format!("EXPLAIN {sql}"))
+                .expect("explain")
+                .iter()
+                .flat_map(|batch| {
+                    let lines = batch.column(1).as_string::<i32>().clone();
+                    (0..lines.len()).map(move |i| lines.value(i).to_owned())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(plan.contains("SortKeyCastExec"), casts, "{sql}:\n{plan}");
+            let out = reader.query_sql(sql).expect("query");
+            let keys: Vec<String> = out
+                .iter()
+                .flat_map(|batch| {
+                    let key = cast(batch.column(1), &DataType::Utf8).expect("text");
+                    let key = key.as_string::<i32>().clone();
+                    (0..key.len()).map(move |i| key.value(i).to_owned())
+                })
+                .collect();
+            assert!(!keys.is_empty(), "{sql}: rows");
+            assert!(keys.is_sorted(), "{sql}: rows in key order");
+        }
     }
 }
