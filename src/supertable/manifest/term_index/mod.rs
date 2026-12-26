@@ -55,7 +55,7 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -1541,6 +1541,25 @@ pub(crate) struct ReservedLayer {
     checked_at: Instant,
 }
 
+/// How long a layer's own uploads are trusted before [`ReservedLayer::refresh`] checks them. Longer
+/// than [`writer::REUSABLE_COPY_AGE`], so a commit that waits its turn does not upload its layer
+/// twice. Short enough to leave the commit about half of the reclaim grace to land.
+const LAYER_RECHECK_AGE: Duration = Duration::from_secs(2 * 60);
+
+/// Upload the object at `uri` again from its stored copy when that copy is old. An error when the
+/// copy is gone, or is not the bytes `hash` names.
+async fn refresh_old_copy(
+    storage: &dyn StorageProvider,
+    uri: &str,
+    hash: &ContentHash,
+) -> Result<(), TermIndexError> {
+    if writer::is_old_copy(&storage.head(uri).await?) {
+        let bytes = fetch_verified(storage, None, uri, hash).await?;
+        writer::overwrite_content(storage, uri, bytes).await?;
+    }
+    Ok(())
+}
+
 /// The slice and tier objects of a layer, by content hash.
 struct LayerBytes {
     slices: Vec<(ContentHash, BuiltBytes)>,
@@ -1558,29 +1577,32 @@ impl ReservedLayer {
     }
 
     /// Upload again the layer's stored objects that are old enough for another process's sweep to
-    /// delete before a commit names them. `false` when one is gone already, and the layer has to be
-    /// built again. A layer checked within [`writer::REUSABLE_COPY_AGE`] is not checked again, so
-    /// a commit that retries at once does not wait on it.
+    /// delete before a commit names them. `false` when one is gone or its bytes are wrong, and the
+    /// layer has to be built again. A layer checked within [`LAYER_RECHECK_AGE`] is not checked
+    /// again.
     async fn refresh(
         &mut self,
         storage: &Arc<dyn StorageProvider>,
     ) -> Result<bool, TermIndexError> {
-        if self.checked_at.elapsed() < writer::REUSABLE_COPY_AGE {
+        if self.checked_at.elapsed() < LAYER_RECHECK_AGE {
             return Ok(true);
         }
         let checked_at = Instant::now();
-        let slices = self.bytes.slices.iter().map(|(hash, _)| slice_uri(hash));
-        let tiers = self.bytes.tiers.iter().map(|(hash, _)| tier_uri(hash));
-        let jobs = slices.chain(tiers).map(|uri| {
+        let slices = self.bytes.slices.iter().map(|(h, _)| (slice_uri(h), *h));
+        let tiers = self.bytes.tiers.iter().map(|(h, _)| (tier_uri(h), *h));
+        let jobs = slices.chain(tiers).map(|(uri, hash)| {
             let storage = Arc::clone(storage);
-            async move { Ok(writer::refresh_old_copy(storage.as_ref(), &uri).await?) }
+            async move { refresh_old_copy(storage.as_ref(), &uri, &hash).await }
         });
         match run_bounded(SLICE_WRITE_CONCURRENCY, "object refresh", jobs).await {
             Ok(()) => {
                 self.checked_at = checked_at;
                 Ok(true)
             }
-            Err(TermIndexError::Storage(StorageError::NotFound { .. })) => Ok(false),
+            Err(
+                TermIndexError::Storage(StorageError::NotFound { .. })
+                | TermIndexError::HashMismatch,
+            ) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -16583,8 +16605,8 @@ mod tests {
     }
 
     /// A commit that retries with the layer it kept uploads the layer's objects again once they are
-    /// old, and builds the layer again when a sweep already deleted one. A layer checked a moment
-    /// ago is not checked again.
+    /// old, and builds the layer again when one is gone or damaged. A layer uploaded lately is not
+    /// checked.
     #[tokio::test]
     async fn a_retry_refreshes_the_old_objects_of_its_kept_layer() {
         let dir = TempDir::new().expect("tempdir");
@@ -16597,18 +16619,26 @@ mod tests {
                 .await
                 .expect("attempt")
         };
-        let long_ago = Instant::now()
-            .checked_sub(OLD_COPY_AGE)
-            .expect("the clock goes back an hour");
+        let ago = |age| {
+            Instant::now()
+                .checked_sub(age)
+                .expect("the clock goes back")
+        };
+        let long_ago = ago(OLD_COPY_AGE);
         attempt(&mut reserved).await;
         let uris = layer_uris(reserved.as_ref().expect("kept"));
         assert!(!uris.is_empty(), "the layer has objects");
 
+        // The commit waited its turn for longer than a found copy may be old.
         let old: Vec<SystemTime> = uris.iter().map(|uri| age_copy(&store_dir, uri)).collect();
+        reserved.as_mut().expect("kept").checked_at = ago(writer::REUSABLE_COPY_AGE * 2);
         attempt(&mut reserved).await;
         for (uri, old) in uris.iter().zip(old) {
             let stored = local.head(uri).await.expect("stored");
-            assert_eq!(stored.last_modified, old, "{uri} was checked a moment ago");
+            assert_eq!(
+                stored.last_modified, old,
+                "{uri} was uploaded for this layer lately"
+            );
         }
 
         reserved.as_mut().expect("kept").checked_at = long_ago;
@@ -16627,6 +16657,17 @@ mod tests {
         for uri in &uris {
             local.head(uri).await.expect("built and written again");
         }
+
+        fs::write(store_dir.path().join(&uris[0]), b"damaged").expect("damage the copy");
+        age_copy(&store_dir, &uris[0]);
+        reserved.as_mut().expect("kept").checked_at = long_ago;
+        attempt(&mut reserved).await;
+        let (bytes, _) = local.get(&uris[0]).await.expect("stored");
+        let hash = ContentHash::of(&bytes);
+        assert!(
+            [slice_uri(&hash), tier_uri(&hash)].contains(&uris[0]),
+            "a damaged copy is replaced, not uploaded again"
+        );
     }
 
     /// A root whose list grew since the layer was built places the layer

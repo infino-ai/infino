@@ -19129,37 +19129,30 @@ pub(in crate::supertable) async fn put_content_fresh(
     Ok(reference)
 }
 
-/// Upload the object at `uri` again from its stored copy when that copy is older than
-/// [`REUSABLE_COPY_AGE`]. `NotFound` when it is gone.
-pub(in crate::supertable) async fn refresh_old_copy(
-    storage: &dyn StorageProvider,
-    uri: &str,
-) -> Result<(), StorageError> {
-    if is_old_copy(&storage.head(uri).await?) {
-        let (bytes, _) = storage.get(uri).await?;
-        overwrite_content(storage, uri, bytes).await?;
-    }
-    Ok(())
-}
-
 /// Whether a stored copy is older than [`REUSABLE_COPY_AGE`]. One dated ahead of this clock was
 /// uploaded just now.
-fn is_old_copy(stored: &ObjectMeta) -> bool {
+pub(in crate::supertable) fn is_old_copy(stored: &ObjectMeta) -> bool {
     stored
         .last_modified
         .elapsed()
         .is_ok_and(|age| age > REUSABLE_COPY_AGE)
 }
 
-/// Write content-named `bytes` at `uri` whether or not a copy is there.
-async fn overwrite_content(
+/// Write content-named `bytes` at `uri` whether or not a copy is there. A stuck PUT is hedged as
+/// in [`put_new_hedged`]; both attempts write the same bytes.
+pub(in crate::supertable) async fn overwrite_content(
     storage: &dyn StorageProvider,
     uri: &str,
     bytes: Bytes,
 ) -> Result<(), StorageError> {
     match bytes.len() as u64 >= CONTENT_ADDRESSED_MULTIPART_THRESHOLD_BYTES {
         true => put_superfile_multipart(storage, uri, bytes).await,
-        false => storage.put_overwrite(uri, bytes).await,
+        false => {
+            hedged(bytes.len() as u64, None, || {
+                storage.put_overwrite(uri, bytes.clone())
+            })
+            .await
+        }
     }
 }
 
@@ -20657,6 +20650,12 @@ mod tests {
             self.inner.put_atomic(uri, bytes).await
         }
         async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+            if uri.contains(self.held) {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                if self.first.swap(false, Ordering::SeqCst) {
+                    pending::<()>().await;
+                }
+            }
             self.inner.put_overwrite(uri, bytes).await
         }
         async fn put_if_match(
@@ -20673,6 +20672,22 @@ mod tests {
         async fn delete(&self, uri: &str) -> Result<(), StorageError> {
             self.inner.delete(uri).await
         }
+    }
+
+    /// Uploading an old copy again is hedged like its first upload.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_overwrite_is_answered_by_its_hedge() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = HeldFirstPutStorage::new(&dir, "hedged");
+        overwrite_content(&storage, "hedged/copy", Bytes::from_static(b"bytes"))
+            .await
+            .expect("the hedge answers");
+        assert_eq!(
+            storage.puts.load(Ordering::SeqCst),
+            2,
+            "one attempt held, one hedge"
+        );
+        storage.inner.head("hedged/copy").await.expect("stored");
     }
 
     /// A content-addressed PUT the store never answers is answered by its
