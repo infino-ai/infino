@@ -19,14 +19,16 @@
 //!
 //! A statement whose columns the cache neither keeps nor has seen read
 //! reads through the Parquet scan, which prunes pages and stops early under a
-//! `LIMIT`, and the cache notes the columns as seen ([`note_seen`]); the next
-//! statement reading them reads through the cache, and keeps them.
+//! `LIMIT`, and the scan notes the columns as seen when it runs
+//! ([`ReadNote`]); the next statement reading them reads through the cache,
+//! and keeps them.
 //!
 //! A column is kept the second time a scan decodes it, not the first: one
 //! statement that reads a large table once, or a column no other statement
 //! reads, leaves the columns statements keep reading in place. The cache
-//! remembers the columns it has seen decoded in a small table of their keys'
-//! fingerprints ([`SeenColumns`]).
+//! remembers each superfile's columns it has seen read, and each `WHERE` it
+//! has seen checked, in small tables of their keys' fingerprints
+//! ([`Seen`]).
 //!
 //! A scan that uses a few rows of a row group reads just those rows and keeps
 //! nothing the first time, so one selective statement doesn't push out the
@@ -34,11 +36,10 @@
 //! later scan of it decodes and keeps its columns.
 //!
 //! [`CachedScanExec`]: super::exec::cached_scan_exec::CachedScanExec
-//! [`note_seen`]: DecodedColumnCache::note_seen
 
 use std::{
     fmt,
-    hash::BuildHasher,
+    hash::{BuildHasher, Hash},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -55,7 +56,7 @@ use crate::{
     supertable::{
         manifest::SuperfileUri,
         query::{
-            predicate_matches::{BoundsKey, MatchKey, MatchedBounds, Matches},
+            predicate_matches::{BoundsKey, MatchKey, MatchedBounds, Matches, PredicateKey},
             scalar_cache::ByteLru,
         },
     },
@@ -71,6 +72,36 @@ pub(crate) struct ColumnKey {
     /// The table's name for the column.
     pub(crate) column: String,
     pub(crate) row_group: usize,
+}
+
+/// One column of one superfile, under one schema generation: what the cache
+/// notes as seen read ([`ReadNote`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct FileColumnKey {
+    pub(crate) uri: SuperfileUri,
+    pub(crate) schema_id: u32,
+    pub(crate) column: String,
+}
+
+impl FileColumnKey {
+    /// The superfile's column `key` is a row group of.
+    fn of(key: &ColumnKey) -> Self {
+        Self {
+            uri: key.uri,
+            schema_id: key.schema_id,
+            column: key.column.clone(),
+        }
+    }
+}
+
+/// A `WHERE` checked over a table's rows under one schema generation: what
+/// the cache notes as seen checked ([`ReadNote`]). Two tables that share a
+/// schema generation's number share these; a mix-up costs a choice of scan,
+/// never an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct WhereKey {
+    pub(crate) schema_id: u32,
+    pub(crate) predicate: PredicateKey,
 }
 
 /// One row group of one superfile, under one schema generation.
@@ -95,21 +126,23 @@ const BOUNDS_SHARE_DIVISOR: usize = 256;
 /// recently read leave first.
 const READ_IN_PART_REMEMBERED: usize = 1 << 16;
 
-/// How many columns' fingerprints [`SeenColumns`] holds: 4 MiB of them, more
-/// row groups' columns than a table of billions of rows has in the columns a
-/// workload reads.
+/// How many superfile columns' fingerprints the cache holds as seen read:
+/// 4 MiB of them, more superfiles' columns than a workload reads.
 const SEEN_COLUMNS_SLOTS: usize = 1 << 19;
 
-/// The columns decoded once and not kept: each key's 64-bit fingerprint in a
-/// slot its fingerprint picks. A key whose slot another key took since is
-/// forgotten, and kept the next time it is decoded after this one, so a
-/// collision costs a decode, never a wrong answer: the table decides only
-/// what to keep, and a kept column is found by its whole key.
-struct SeenColumns {
+/// How many `WHERE`s' fingerprints the cache holds as seen checked.
+const SEEN_WHERES_SLOTS: usize = 1 << 16;
+
+/// Keys seen once: each key's 64-bit fingerprint in a slot its fingerprint
+/// picks. A key whose slot another key took since is forgotten, and seen
+/// again the next time, so a collision costs a choice of scan or a decode,
+/// never a wrong answer: the table decides only how to read and what to
+/// keep, and a kept column is found by its whole key.
+struct Seen {
     slots: Box<[AtomicU64]>,
 }
 
-impl SeenColumns {
+impl Seen {
     fn new(slots: usize) -> Self {
         Self {
             slots: (0..slots).map(|_| AtomicU64::new(0)).collect(),
@@ -117,28 +150,28 @@ impl SeenColumns {
     }
 
     /// `key`'s fingerprint, never 0 (which marks an empty slot), and its slot.
-    fn slot(&self, key: &ColumnKey) -> (u64, &AtomicU64) {
+    fn slot(&self, key: &impl Hash) -> (u64, &AtomicU64) {
         let fingerprint = FxBuildHasher.hash_one(key) | 1;
         let slot = &self.slots[(fingerprint >> 1) as usize % self.slots.len()];
         (fingerprint, slot)
     }
 
-    /// Whether `key` was seen before; seen from now on either way.
-    fn seen_again(&self, key: &ColumnKey) -> bool {
+    /// Note `key` as seen.
+    fn note(&self, key: &impl Hash) {
         let (fingerprint, slot) = self.slot(key);
-        slot.swap(fingerprint, Ordering::Relaxed) == fingerprint
+        slot.store(fingerprint, Ordering::Relaxed);
     }
 
-    /// Whether `key` was seen before, leaving it as it is.
-    fn seen(&self, key: &ColumnKey) -> bool {
+    /// Whether `key` was seen before.
+    fn seen(&self, key: &impl Hash) -> bool {
         let (fingerprint, slot) = self.slot(key);
         slot.load(Ordering::Relaxed) == fingerprint
     }
 }
 
-impl fmt::Debug for SeenColumns {
+impl fmt::Debug for Seen {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SeenColumns")
+        f.debug_struct("Seen")
             .field("slots", &self.slots.len())
             .finish()
     }
@@ -150,7 +183,10 @@ impl fmt::Debug for SeenColumns {
 #[derive(Debug)]
 pub(crate) struct DecodedColumnCache {
     columns: Arc<ByteLru<ColumnKey, ArrayRef>>,
-    seen: SeenColumns,
+    /// Superfile columns a scan read ([`FileColumnKey`]).
+    seen: Seen,
+    /// `WHERE`s a scan checked ([`WhereKey`]).
+    seen_wheres: Seen,
     /// Keeps a column the first time it is decoded, and reads every scan
     /// through the cache: for tests of the scan of kept columns that start
     /// from an empty cache, before any statement read their columns.
@@ -170,7 +206,8 @@ impl DecodedColumnCache {
     pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             columns: Arc::new(ByteLru::new(max_bytes)),
-            seen: SeenColumns::new(SEEN_COLUMNS_SLOTS),
+            seen: Seen::new(SEEN_COLUMNS_SLOTS),
+            seen_wheres: Seen::new(SEEN_WHERES_SLOTS),
             eager: false,
             read_in_part: ByteLru::new(READ_IN_PART_REMEMBERED),
             matches: Arc::new(ByteLru::new(max_bytes / MATCHES_SHARE_DIVISOR)),
@@ -198,18 +235,20 @@ impl DecodedColumnCache {
         self.columns.get(key)
     }
 
-    /// Keep `column`, which holds `bytes`, under `key`, when a scan decoded
-    /// it before or read its row group in part before: a column decoded the
-    /// first time is only remembered. Returns whether it was kept.
+    /// Keep `column`, which holds `bytes`, under `key`, when a scan read its
+    /// superfile's column before or read its row group in part before: a
+    /// column read the first time is only noted. Returns whether it was
+    /// kept.
     pub(crate) fn insert(&self, key: ColumnKey, column: ArrayRef, bytes: usize) -> bool {
         let row_group = RowGroupKey {
             uri: key.uri,
             schema_id: key.schema_id,
             row_group: key.row_group,
         };
-        // Both are asked, so the column is remembered either way.
-        let seen = self.seen.seen_again(&key);
+        let file_column = FileColumnKey::of(&key);
+        let seen = self.seen.seen(&file_column);
         if !self.eager && !seen && !self.read_in_part_before(&row_group) {
+            self.seen.note(&file_column);
             return false;
         }
         self.columns.insert(key, column, bytes);
@@ -238,22 +277,22 @@ impl DecodedColumnCache {
         self.bounds.insert(key, Arc::new(bounds), bytes);
     }
 
-    /// Whether the column under `key` is kept, or was read before and not
-    /// kept: a scan reading it again decodes and keeps it.
-    pub(crate) fn kept_or_seen(&self, key: &ColumnKey) -> bool {
-        self.seen.seen(key) || self.kept(key)
+    /// Whether a scan read the superfile's column under `key` before: a scan
+    /// reading it again decodes and keeps it. Always, for an eager cache.
+    pub(crate) fn seen_before(&self, key: &FileColumnKey) -> bool {
+        self.eager || self.seen.seen(key)
+    }
+
+    /// Whether a scan checked the `WHERE` under `key` before. Always, for an
+    /// eager cache.
+    pub(crate) fn where_seen_before(&self, key: &WhereKey) -> bool {
+        self.eager || self.seen_wheres.seen(key)
     }
 
     /// Whether the column under `key` is kept. Always, for an eager cache,
     /// which reads every scan through itself whatever it holds.
     pub(crate) fn kept(&self, key: &ColumnKey) -> bool {
         self.eager || self.columns.get(key).is_some()
-    }
-
-    /// Remember that a scan read the column under `key` without the cache,
-    /// so the next scan of it reads through the cache and keeps it.
-    pub(crate) fn note_seen(&self, key: &ColumnKey) {
-        self.seen.seen_again(key);
     }
 
     /// Whether a scan read some rows of `row_group` before without keeping
@@ -357,11 +396,56 @@ pub fn set_decoded_column_cache_bytes(bytes: u64) -> bool {
     took
 }
 
+/// What a scan that reads without the cache notes in it when it runs, not
+/// when it is planned: a statement planned and not run (`EXPLAIN`), or two
+/// scans of one table in one statement, must not have the cache take columns
+/// as read before any scan read them.
+#[derive(Debug)]
+pub(crate) struct ReadNote {
+    cache: Arc<DecodedColumnCache>,
+    /// The superfile columns the scan reads.
+    columns: Vec<FileColumnKey>,
+    /// The scan's `WHERE`, when it can be keyed.
+    filter: Option<WhereKey>,
+}
+
+impl ReadNote {
+    /// A note of `columns` and `filter` as read, in `cache`.
+    pub(crate) fn new(
+        cache: Arc<DecodedColumnCache>,
+        columns: Vec<FileColumnKey>,
+        filter: Option<WhereKey>,
+    ) -> Self {
+        Self {
+            cache,
+            columns,
+            filter,
+        }
+    }
+
+    /// Note the scan's columns and `WHERE` as read.
+    pub(crate) fn note(&self) {
+        for column in &self.columns {
+            self.cache.seen.note(column);
+        }
+        if let Some(filter) = &self.filter {
+            self.cache.seen_wheres.note(filter);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use arrow_array::Int64Array;
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::{
+        common::ScalarValue,
+        logical_expr::Operator,
+        physical_expr::expressions::{binary, col, lit},
+    };
 
     use super::*;
+    use crate::supertable::query::predicate_matches::predicate_key;
 
     /// A gibibyte.
     const GIB: u64 = 1 << 30;
@@ -439,7 +523,49 @@ mod tests {
             column: "b".to_string(),
             ..key
         };
-        assert!(!cache.insert(other_key, other, bytes));
+        assert!(!cache.insert(other_key.clone(), other, bytes));
+        // Another row group of a superfile column read before is kept the
+        // first time it is decoded.
+        let (later, bytes) = column();
+        let later_key = ColumnKey {
+            row_group: 1,
+            column: "a".to_string(),
+            ..other_key
+        };
+        assert!(cache.insert(later_key, later, bytes));
+    }
+
+    /// A scan that reads without the cache notes its columns and its `WHERE`
+    /// only when it runs: the next decode of a noted column keeps it.
+    #[test]
+    fn a_read_note_takes_effect_when_noted() {
+        let cache = Arc::new(DecodedColumnCache::new(usize::MAX));
+        let key = key(0, "a");
+        let file_column = FileColumnKey::of(&key);
+        let schema = Schema::new(vec![Field::new("a", DataType::Int64, true)]);
+        let predicate = binary(
+            col("a", &schema).expect("column"),
+            Operator::Gt,
+            lit(ScalarValue::Int64(Some(1))),
+            &schema,
+        )
+        .expect("a > 1");
+        let filter = WhereKey {
+            schema_id: 0,
+            predicate: predicate_key(&predicate).expect("a key"),
+        };
+        let note = ReadNote::new(
+            Arc::clone(&cache),
+            vec![file_column.clone()],
+            Some(filter.clone()),
+        );
+        assert!(!cache.seen_before(&file_column));
+        assert!(!cache.where_seen_before(&filter));
+        note.note();
+        assert!(cache.seen_before(&file_column));
+        assert!(cache.where_seen_before(&filter));
+        let (array, bytes) = column();
+        assert!(cache.insert(key, array, bytes), "kept on its first decode");
     }
 
     /// A row group a scan read in part before keeps its columns the first

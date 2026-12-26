@@ -1325,6 +1325,12 @@ impl CachedScanExec {
         })
     }
 
+    /// Whether the scan keeps the columns it decodes, rather than only the
+    /// rows its `WHERE` matched ([`Self::try_new`]).
+    pub(crate) fn keeps_columns(&self) -> bool {
+        self.context.keeps_columns
+    }
+
     /// Whether every file this scan reads gives only the rows an index chose
     /// in it, as for a top-k the range index or its walk answered.
     pub(crate) fn reads_chosen_rows(&self) -> bool {

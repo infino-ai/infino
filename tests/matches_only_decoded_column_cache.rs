@@ -51,6 +51,9 @@ const DELETED_EVERY: i64 = 5;
 /// See [`DELETED_EVERY`].
 const DELETED_REMAINDER: i64 = 0;
 
+/// Ids whose page is searched for once each, over columns read before.
+const LOOKUPS: [i64; 3] = [7, 12_346, 31_999];
+
 /// The statement.
 const SELECT: &str = "SELECT id FROM t WHERE url LIKE '%google%' ORDER BY id";
 
@@ -122,13 +125,16 @@ fn a_scan_too_large_to_keep_keeps_what_its_where_matched() {
         .expect("append");
     }
 
-    // The first statement over the columns plans the Parquet scan.
-    let first = explain_text(&conn, "EXPLAIN", SELECT);
-    assert!(
-        first.contains("DataSourceExec") && !first.contains("CachedScanExec"),
-        "{first}"
-    );
-    for run in ["keeping the matches", "from the matches", "again"] {
+    // The first statement over the columns plans the Parquet scan, and a
+    // plan that doesn't run takes nothing as read: the next plans it too.
+    for _ in 0..2 {
+        let first = explain_text(&conn, "EXPLAIN", SELECT);
+        assert!(
+            first.contains("DataSourceExec") && !first.contains("CachedScanExec"),
+            "{first}"
+        );
+    }
+    for run in ["Parquet scan", "keeping the matches", "from the matches"] {
         let got = int64_column(
             &conn
                 .query_sql(SELECT)
@@ -188,5 +194,19 @@ fn a_scan_too_large_to_keep_keeps_what_its_where_matched() {
             .expect("a count")
             .value(0);
         assert_eq!(n, live, "{run}");
+    }
+
+    // A search for a new value each time, over columns read before and too
+    // large to keep: a `WHERE` no scan checked before stays on the Parquet
+    // scan, which prunes by its bloom filters and pages, where the scan of
+    // kept matches would read every row group whole to learn matches no
+    // later statement asks for.
+    for id in LOOKUPS {
+        let sql = format!("SELECT id FROM t WHERE url LIKE '%/page/{id}?%'");
+        let analyzed = explain_text(&conn, "EXPLAIN ANALYZE", &sql);
+        assert!(
+            analyzed.contains("DataSourceExec") && !analyzed.contains("CachedScanExec"),
+            "{sql}: {analyzed}"
+        );
     }
 }

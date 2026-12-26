@@ -60,12 +60,13 @@ use crate::supertable::manifest::SuperfileUri;
 /// copies about as many rows as the filter above copies again.
 const SELECTS_SHARE_DIVISOR: usize = 4;
 
-/// Bytes an entry takes beside its rows and its `WHERE`'s literals: the
-/// rest of its key and the list's own.
+/// Bytes an entry takes beside its rows: its key and the list's own, for a
+/// `WHERE` of a few nodes. A larger `WHERE` (a long `IN` list) is charged
+/// its own bytes instead.
 const ENTRY_OVERHEAD_BYTES: usize = 128;
 
 /// Bytes charged for each node of a keyed `WHERE`, beside its literals' own.
-const KEY_NODE_BYTES: usize = 64;
+const KEY_NODE_BYTES: usize = 16;
 
 /// A `WHERE` as a key among kept matches: the expression itself, compared and
 /// hashed by its nodes, literals and types, with its columns named rather
@@ -147,8 +148,7 @@ impl Matches {
 
     /// About the bytes the entry keeps under `key`.
     pub(crate) fn bytes(&self, key: &MatchKey) -> usize {
-        ENTRY_OVERHEAD_BYTES
-            + key.predicate.bytes()
+        ENTRY_OVERHEAD_BYTES.max(key.predicate.bytes())
             + match self {
                 Self::None | Self::All => 0,
                 Self::Some(rows) => rows.inner().len(),
@@ -218,8 +218,7 @@ impl MatchedBounds {
 
     /// About the bytes the entry keeps under `key`.
     pub(crate) fn bytes(&self, key: &BoundsKey) -> usize {
-        ENTRY_OVERHEAD_BYTES
-            + key.matches.predicate.bytes()
+        ENTRY_OVERHEAD_BYTES.max(key.matches.predicate.bytes())
             + key.column.len()
             + self.min.size()
             + self.max.size()

@@ -176,7 +176,7 @@ use crate::{
                 exact_range, like_prune_leaves, lowercased_column, negation_covered, range_covers,
                 scalar_str, single_range,
             },
-            column_cache::{ColumnKey, DecodedColumnCache},
+            column_cache::{ColumnKey, DecodedColumnCache, FileColumnKey, ReadNote, WhereKey},
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
             df_object_store::{StreamedSource, SuperfileObjectStore},
@@ -200,6 +200,7 @@ use crate::{
             group_counts::GroupCounts,
             json_index::{json_prune_leaves, reads_path_value, spells_position},
             nan_bounds::{float_columns, without_nan_blind_bounds},
+            predicate_matches::predicate_key,
             prune::{PruneLeaf, select_superfiles_with},
             range_counts::{RangeBucket, RangeCounts},
             read_ahead::{ReadAhead, ScanReadAhead},
@@ -2095,8 +2096,8 @@ impl SupertableProvider {
     /// where the Parquet scan reads a file's row groups one after another. The rows come out in
     /// `projection`'s schema, each file's in file order, under the scan's meter with `note`.
     /// `None`, leaving them to the Parquet scan, when they are more than
-    /// [`HANDED_TAKE_MAX_ROWS`], the scan reads no column, or decoded columns are kept across
-    /// statements (whose scan serves them).
+    /// [`HANDED_TAKE_MAX_ROWS`], the scan reads no column, or a scan read every file's columns
+    /// before, so the scan of decoded columns kept across statements serves them.
     async fn handed_rows_exec(
         &self,
         projection: Option<&[usize]>,
@@ -2105,7 +2106,7 @@ impl SupertableProvider {
         note: Option<Arc<str>>,
     ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
         let handed: u64 = rows.values().map(RoaringBitmap::len).sum();
-        if handed > HANDED_TAKE_MAX_ROWS || self.manifest.options.decoded_columns.is_some() {
+        if handed > HANDED_TAKE_MAX_ROWS {
             return Ok(None);
         }
         let schema = match projection {
@@ -2113,6 +2114,26 @@ impl SupertableProvider {
             None => Arc::clone(&self.schema),
         };
         if schema.fields().is_empty() {
+            return Ok(None);
+        }
+        let schema_id = self.manifest.table_schema().schema_id();
+        let cache_serves = self
+            .manifest
+            .options
+            .decoded_columns
+            .as_ref()
+            .is_some_and(|cache| {
+                files.iter().all(|entry| {
+                    schema.fields().iter().all(|field| {
+                        cache.seen_before(&FileColumnKey {
+                            uri: entry.uri,
+                            schema_id,
+                            column: field.name().to_owned(),
+                        })
+                    })
+                })
+            });
+        if cache_serves {
             return Ok(None);
         }
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
@@ -7695,8 +7716,9 @@ impl TableProvider for SupertableProvider {
         let selects_rows = top_k_rows.is_some() || partly_narrowed;
         // The first statement to read the columns reads them through the Parquet scan, which
         // prunes pages, checks a filter inside the scan and stops early under a `LIMIT`, where the
-        // scan of kept columns decodes whole row groups; the cache notes them as read. A statement
-        // reading them again reads through the cache, which decodes and keeps them for the next.
+        // scan of kept columns decodes whole row groups; the scan notes them as read when it runs.
+        // A statement reading them again reads through the cache, which decodes and keeps them
+        // for the next.
         let row_groups = || {
             superfiles
                 .iter()
@@ -7712,65 +7734,115 @@ impl TableProvider for SupertableProvider {
             column: column.to_owned(),
             row_group,
         };
-        // A plain `LIMIT` reads through the cache only once its columns are kept: read again
-        // through the Parquet scan, it still stops at the first rows it needs.
-        let plain_limit = limit.is_some() && top_k_rows.is_none() && self.top_k.is_none();
-        let read_before = |cache: &DecodedColumnCache| {
-            row_groups().next().is_some_and(|first| {
-                output.fields().iter().all(|field| {
-                    let key = column_key(first, field.name());
-                    match plain_limit {
-                        true => cache.kept(&key),
-                        false => cache.kept_or_seen(&key),
-                    }
+        let file_columns = || {
+            survivor_entries.iter().flat_map(|entry| {
+                output.fields().iter().map(|field| FileColumnKey {
+                    uri: entry.uri,
+                    schema_id,
+                    column: field.name().to_owned(),
                 })
             })
         };
-        let cached_files = (self
+        // A plain `LIMIT` reads through the cache only once its columns are kept: read again
+        // through the Parquet scan, it still stops at the first rows it needs.
+        let plain_limit = limit.is_some() && top_k_rows.is_none() && self.top_k.is_none();
+        let typed_json: Arc<[String]> = self
             .manifest
-            .options
-            .decoded_columns
-            .as_ref()
-            .is_some_and(|cache| {
-                let usable =
-                    !defers_opens && has_columns(&output) && (selects_rows || narrowed == 0);
-                let again = usable && read_before(cache);
-                // A plain `LIMIT` read through the Parquet scan stops at the
-                // first rows it needs, so it notes nothing: noting every row
-                // group would have the next statement keep columns read for
-                // the first time.
-                if usable && !again && !plain_limit {
-                    for row_group in row_groups() {
-                        for field in output.fields() {
-                            cache.note_seen(&column_key(row_group, field.name()));
-                        }
-                    }
-                }
-                again
-            }))
-        .then(|| {
-            superfiles
-                .iter()
-                .zip(survivor_entries.iter())
-                .map(|(seg, entry)| CachedFile {
-                    uri: entry.uri,
-                    reader: Arc::clone(&seg.prepared.reader),
-                    footer: Arc::clone(&seg.prepared.footer),
-                    row_counts: Arc::clone(&seg.prepared.shape.row_counts),
-                    tombstones: Arc::clone(&seg.tombstones),
-                    // The live candidates only: a row group holding
-                    // none of them reads nothing, and the scan checks
-                    // them against no tombstone again.
-                    selected: selects_rows
-                        .then(|| {
-                            seg.candidates
-                                .as_ref()
-                                .map(|keep| keep - seg.tombstones.as_ref())
-                        })
-                        .flatten(),
-                })
-                .collect::<Vec<_>>()
+            .table_schema()
+            .json_paths_columns()
+            .into_iter()
+            .map(|(column, _)| column)
+            .collect();
+        // A column whose JSON paths are stored typed stays on the Parquet scan, where
+        // `JsonPathsIntoScan` reads a typed path's own column rather than the whole JSON.
+        let reads_typed_json = output
+            .fields()
+            .iter()
+            .any(|field| typed_json.contains(field.name()));
+        let decoded_columns = self.manifest.options.decoded_columns.as_ref().filter(|_| {
+            !defers_opens
+                && has_columns(&output)
+                && (selects_rows || narrowed == 0)
+                && !reads_typed_json
         });
+        // The `WHERE`, planned against the scan schema and mapped onto each file by the same
+        // adapter the Parquet scan uses, so the cached scan skips the row groups the Parquet scan
+        // would. A `WHERE` that doesn't plan here skips nothing; the filter above still checks
+        // every row.
+        let row_group_filter = decoded_columns
+            .and(conjunction(filters.iter().cloned()))
+            .zip(DFSchema::try_from(Arc::clone(&self.schema)).ok())
+            .and_then(|(conjunction, schema)| {
+                create_physical_expr(
+                    &conjunction,
+                    &schema,
+                    state.execution_props(),
+                    &PhysicalPlanningContext::default(),
+                )
+                .ok()
+            })
+            .map(|predicate| RowGroupFilter {
+                predicate,
+                table: Arc::clone(&self.schema),
+                adapter: Arc::new(TableExprAdapterFactory::new(&self.manifest)),
+            });
+        let where_key = row_group_filter
+            .as_ref()
+            .and_then(|filter| predicate_key(&filter.predicate))
+            .map(|predicate| WhereKey {
+                schema_id,
+                predicate,
+            });
+        let read_before = |cache: &DecodedColumnCache| match plain_limit {
+            true => {
+                row_groups().next().is_some()
+                    && row_groups().all(|row_group| {
+                        output
+                            .fields()
+                            .iter()
+                            .all(|field| cache.kept(&column_key(row_group, field.name())))
+                    })
+            }
+            false => {
+                !survivor_entries.is_empty()
+                    && file_columns().all(|column| cache.seen_before(&column))
+            }
+        };
+        // A plain `LIMIT` read through the Parquet scan stops at the first rows it needs, so it
+        // notes nothing: noting every column would have the next statement keep columns read for
+        // the first time.
+        let read_note = decoded_columns.filter(|_| !plain_limit).map(|cache| {
+            Arc::new(ReadNote::new(
+                Arc::clone(cache),
+                file_columns().collect(),
+                where_key.clone(),
+            ))
+        });
+        let cached_files = decoded_columns
+            .is_some_and(|cache| read_before(cache))
+            .then(|| {
+                superfiles
+                    .iter()
+                    .zip(survivor_entries.iter())
+                    .map(|(seg, entry)| CachedFile {
+                        uri: entry.uri,
+                        reader: Arc::clone(&seg.prepared.reader),
+                        footer: Arc::clone(&seg.prepared.footer),
+                        row_counts: Arc::clone(&seg.prepared.shape.row_counts),
+                        tombstones: Arc::clone(&seg.tombstones),
+                        // The live candidates only: a row group holding
+                        // none of them reads nothing, and the scan checks
+                        // them against no tombstone again.
+                        selected: selects_rows
+                            .then(|| {
+                                seg.candidates
+                                    .as_ref()
+                                    .map(|keep| keep - seg.tombstones.as_ref())
+                            })
+                            .flatten(),
+                    })
+                    .collect::<Vec<_>>()
+            });
         let cached_stats = cached_files
             .is_some()
             .then(|| scan_stats.clone().project(projection.as_ref()));
@@ -7815,55 +7887,31 @@ impl TableProvider for SupertableProvider {
             };
             meter.with_note(walk_note.clone().or_else(|| self.scan_note.clone()))
         };
-        let typed_json: Arc<[String]> = self
-            .manifest
-            .table_schema()
-            .json_paths_columns()
-            .into_iter()
-            .map(|(column, _)| column)
-            .collect();
         let parquet: Arc<dyn ExecutionPlan> = Arc::new(
             meter(scan)
                 .with_footers(Arc::clone(&self.scan_footers))
                 .with_read_ahead(read_ahead)
-                .with_typed_json(typed_json),
+                .with_typed_json(typed_json)
+                .with_read_note(read_note),
         );
 
         // With decoded columns kept across statements, the scan reads them
         // rather than the files' pages, and keeps the Parquet scan above as
-        // the one a plan can take back. The `WHERE` is planned against the
-        // scan schema and mapped onto each file by the same adapter the
-        // Parquet scan uses, so the cached scan skips the row groups the
-        // Parquet scan would. A `WHERE` that doesn't plan here skips
-        // nothing; the filter above still checks every row.
-        if let (Some(cache), Some(files), Some(stats)) = (
-            self.manifest.options.decoded_columns.as_ref(),
-            cached_files,
-            cached_stats,
-        ) {
-            let filter = conjunction(filters.iter().cloned())
-                .zip(DFSchema::try_from(Arc::clone(&self.schema)).ok())
-                .and_then(|(conjunction, schema)| {
-                    create_physical_expr(
-                        &conjunction,
-                        &schema,
-                        state.execution_props(),
-                        &PhysicalPlanningContext::default(),
-                    )
-                    .ok()
-                })
-                .map(|predicate| RowGroupFilter {
-                    predicate,
-                    table: Arc::clone(&self.schema),
-                    adapter: Arc::new(TableExprAdapterFactory::new(&self.manifest)),
-                });
+        // the one a plan can take back.
+        if let (Some(cache), Some(files), Some(stats)) =
+            (decoded_columns, cached_files, cached_stats)
+        {
             // A scan whose columns don't fit may still keep what its `WHERE`
-            // matches; without one it has nothing to keep.
-            let matches_only = !filters.is_empty();
+            // matches, once a scan checked that `WHERE` before: a `WHERE` seen
+            // once, such as a lookup of a new value, stays on the Parquet
+            // scan, which prunes by its bloom filters and pages.
+            let matches_only = where_key
+                .as_ref()
+                .is_some_and(|key| cache.where_seen_before(key));
             if let Some(cached) = CachedScanExec::try_new(
                 output,
                 files,
-                filter,
+                row_group_filter,
                 Arc::clone(&self.manifest),
                 self.scan_store.op_stats(),
                 Arc::clone(cache),
