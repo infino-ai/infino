@@ -410,7 +410,7 @@ fn right_size_column(column: &ArrayRef) -> DfResult<ArrayRef> {
 
 /// Whether a hash join would charge `column` more than [`OVERCOUNT_FACTOR`]
 /// times the bytes its rows use.
-fn is_overcounted(column: &dyn Array) -> bool {
+pub(crate) fn is_overcounted(column: &dyn Array) -> bool {
     column.get_array_memory_size() as u64 > visible_array_bytes(column) * OVERCOUNT_FACTOR
 }
 

@@ -3131,7 +3131,7 @@ mod tests {
     use arrow::{compute::cast, util::pretty::pretty_format_batches};
     use arrow_array::{
         Array, Decimal128Array, DictionaryArray, Int16Array, Int64Array, LargeStringArray,
-        StringArray, StructArray,
+        StringArray, StringViewArray, StructArray,
     };
     use arrow_schema::{DataType, Field, Fields};
     use bytes::Bytes;
@@ -3148,7 +3148,9 @@ mod tests {
     use crate::{
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::builder::{FtsConfig, with_raw_id_sidecar_from_self},
-        supertable::{Supertable, SupertableOptions, SupertableReader},
+        supertable::{
+            Supertable, SupertableOptions, SupertableReader, query::join_build_size::is_overcounted,
+        },
     };
 
     /// Superfiles the dictionary test's table is written as.
@@ -3813,6 +3815,68 @@ mod tests {
     /// narrowed row group's few rows are read from its pages and kept only
     /// on its second read, so the first statement keeps the columns of the
     /// superfile read whole alone.
+    /// Rows of the view-column table, in one row group.
+    const VIEW_ROWS: i64 = 4_000;
+
+    /// One row in this many matches the view-column table's `WHERE`.
+    const VIEW_MATCH_EVERY: i64 = 100;
+
+    /// A scan that answers a selective `WHERE` hands on string views in
+    /// buffers sized to the rows it keeps, with no filter above to pack them:
+    /// not views into every buffer of the row group's.
+    #[test]
+    fn an_answering_scan_hands_on_views_sized_to_their_rows() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("msg", DataType::Utf8View, false),
+        ]));
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let mut options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_storage(storage);
+        options.decoded_columns = Some(Arc::new(DecodedColumnCache::eager(KEPT_BYTES)));
+        let st = Supertable::create(options).expect("create");
+        let msgs: Vec<String> = (0..VIEW_ROWS)
+            .map(|seq| format!("a message long enough to sit out of line, number {seq}"))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..VIEW_ROWS)),
+                Arc::new(StringViewArray::from_iter_values(msgs)),
+            ],
+        )
+        .expect("batch");
+        let mut writer = st.writer().expect("writer");
+        writer.append(&batch).expect("append");
+        writer.commit().expect("commit");
+        in_partitions(&st, 1);
+        let sql = format!("SELECT msg FROM supertable WHERE seq % {VIEW_MATCH_EVERY} = 1");
+        let reader = st.reader().expect("reader");
+        for pass in ["decoded", "kept"] {
+            let plan = explained(&reader, &sql);
+            assert!(
+                !plan.contains("FilterExec"),
+                "{pass}: the scan answers: {plan}"
+            );
+            let batches = reader.query_sql(&sql).expect("rows");
+            let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+            assert_eq!(rows as i64, VIEW_ROWS / VIEW_MATCH_EVERY, "{pass}");
+            for batch in &batches {
+                for column in batch.columns() {
+                    assert!(
+                        !is_overcounted(column.as_ref()),
+                        "{pass}: {} rows hold {} bytes",
+                        column.len(),
+                        column.get_array_memory_size()
+                    );
+                }
+            }
+        }
+    }
+
     /// Rows of the struct-column table.
     const STRUCT_ROWS: usize = 1_000;
 
