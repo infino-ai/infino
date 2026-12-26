@@ -243,14 +243,25 @@ impl WalStore {
     /// silently skipped. `.arrow` sidecars live under the same
     /// prefix and are excluded the same way.
     pub async fn list_wal_ids(&self) -> Result<Vec<WalId>, WalStoreError> {
-        let uris = self
-            .storage
+        Ok(Self::wal_ids_in(&self.list().await?))
+    }
+
+    /// Every object in `wal/mutations/`: the state docs and the `.arrow`
+    /// sidecars beside them, in one LIST, for callers that read both shapes
+    /// ([`Self::wal_ids_in`]).
+    pub async fn list(&self) -> Result<Vec<String>, WalStoreError> {
+        self.storage
             .list_with_prefix(WAL_DIR)
             .await
             .map_err(|source| WalStoreError::Storage {
                 path: WAL_DIR.into(),
                 source,
-            })?;
+            })
+    }
+
+    /// The [`WalId`]s of the state docs among `uris`, a [`Self::list`],
+    /// sorted ascending as [`Self::list_wal_ids`] returns them.
+    pub fn wal_ids_in(uris: &[String]) -> Vec<WalId> {
         let suffix = format!(".{STATE_EXT}");
         let mut out: Vec<WalId> = Vec::new();
         for uri in uris {
@@ -267,7 +278,7 @@ impl WalStore {
             out.push(id);
         }
         out.sort_unstable_by_key(|w| w.0);
-        Ok(out)
+        out
     }
 
     /// Return the [`uuid::Uuid`]s of every superfile that currently

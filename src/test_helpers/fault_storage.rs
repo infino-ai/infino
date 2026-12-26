@@ -153,6 +153,8 @@ pub struct FaultStorage {
     most_deletes_in_flight: AtomicUsize,
     /// Set to answer reads with no etag, as a backend that omits them does.
     drop_etags: AtomicBool,
+    /// The prefix of every listing made through the wrapper, in order.
+    lists: Mutex<Vec<String>>,
 }
 
 /// What the wrapper answers for [`StorageProvider::local_path`]. Unset,
@@ -179,7 +181,18 @@ impl FaultStorage {
             deletes_in_flight: AtomicUsize::new(0),
             most_deletes_in_flight: AtomicUsize::new(0),
             drop_etags: AtomicBool::new(false),
+            lists: Mutex::new(Vec::new()),
         })
+    }
+
+    /// How many listings made through the wrapper had a prefix holding `fragment`.
+    pub fn lists_of(&self, fragment: &str) -> usize {
+        self.lists
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|prefix| prefix.contains(fragment))
+            .count()
     }
 
     /// Answer [`StorageProvider::head`] and [`StorageProvider::get`] with no etag from now on, as
@@ -423,6 +436,10 @@ impl StorageProvider for FaultStorage {
         &self,
         prefix: &str,
     ) -> Result<Vec<(String, ObjectMeta)>, StorageError> {
+        self.lists
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(prefix.to_string());
         self.inner.list_with_prefix_metadata(prefix).await
     }
     fn object_store_handle(
