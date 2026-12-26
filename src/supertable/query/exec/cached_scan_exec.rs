@@ -155,7 +155,7 @@ use tokio::{
 use tracing::Instrument;
 
 use crate::{
-    runtime_metrics::op_stats::OpStatsCollector,
+    runtime_metrics::op_stats::{OpStatsCollector, timed_future},
     superfile::{SuperfileReader, ids::BLOCK_DOCS, reader::IdBlocks},
     supertable::{
         error::QueryError,
@@ -2021,11 +2021,20 @@ impl ScanContext {
             // The decode runs as its own task: a `LIMIT` above drops this
             // partition's stream once it has its rows, and a decode dropped
             // halfway would have spent its CPU without keeping the columns.
-            // Run to the end, it keeps them for the next statement.
+            // Run to the end, it keeps them for the next statement. Its CPU,
+            // outside every poll of the scan's meter, is billed to the
+            // statement as the scan's own.
             let decoded = spawn(
-                Arc::clone(self)
-                    .decode_and_keep(unit.clone(), missing.clone(), decoded_groups, id_read)
-                    .in_current_span(),
+                timed_future(
+                    self.op_stats.clone(),
+                    Arc::clone(self).decode_and_keep(
+                        unit.clone(),
+                        missing.clone(),
+                        decoded_groups,
+                        id_read,
+                    ),
+                )
+                .in_current_span(),
             )
             .await
             .map_err(QueryError::internal)??;
@@ -2188,9 +2197,16 @@ impl ScanContext {
                 }
                 _ => {
                     let decoded = spawn(
-                        Arc::clone(self)
-                            .decode_and_keep(unit.clone(), missing.clone(), decoded_groups, None)
-                            .in_current_span(),
+                        timed_future(
+                            self.op_stats.clone(),
+                            Arc::clone(self).decode_and_keep(
+                                unit.clone(),
+                                missing.clone(),
+                                decoded_groups,
+                                None,
+                            ),
+                        )
+                        .in_current_span(),
                     )
                     .await
                     .map_err(QueryError::internal)??;
