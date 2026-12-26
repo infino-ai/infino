@@ -230,7 +230,12 @@ pub fn fts_summary_agg(superfiles: &[Arc<SuperfileEntry>]) -> BTreeMap<FieldId, 
         for (col, summary) in &seg.fts_summary {
             out.entry(*col)
                 .and_modify(|acc| acc.merge_with(summary))
-                .or_insert_with(|| summary.clone());
+                // The average one file was built at says nothing about a
+                // part, and the list does not store it.
+                .or_insert_with(|| FtsSummaryAgg {
+                    baked_avgdl: None,
+                    ..summary.clone()
+                });
         }
     }
     out
