@@ -266,6 +266,26 @@ struct RangeFilter {
     listed: Option<Vec<ScalarValue>>,
 }
 
+impl RangeFilter {
+    /// Whether each of the filter's values casts to the column's type in
+    /// `schema`, as each value count is compared with it: a filter one of
+    /// whose values doesn't is left to the scan before any file's statistics
+    /// are read, where it would be declined on the first value count.
+    fn compares_with(&self, schema: &Schema) -> bool {
+        let Ok(field) = schema.field_with_name(&self.column) else {
+            return false;
+        };
+        let data_type = field.data_type();
+        self.lo
+            .iter()
+            .chain(&self.hi)
+            .map(|bound| &bound.value)
+            .chain(&self.excluded)
+            .chain(self.listed.iter().flatten())
+            .all(|value| value.cast_to(data_type).is_ok())
+    }
+}
+
 /// Segment classification against the range.
 enum Class {
     Disjoint,
@@ -998,7 +1018,9 @@ fn try_rewrite_wanting(
         return Ok(None);
     };
     let predicate = without_implied_not_null(&predicate);
-    let Some(range) = extract_range(&predicate) else {
+    let Some(range) =
+        extract_range(&predicate).filter(|range| range.compares_with(&provider.schema()))
+    else {
         return Ok(None);
     };
     let provider = &provider.reading_tombstones_once();
@@ -2062,6 +2084,11 @@ fn rewrite_grouped_count_from_value_counts(
     let Some(provider) = provider_of(scan) else {
         return Ok(None);
     };
+    if let Some((_, range)) = &kept
+        && !range.compares_with(&provider.schema())
+    {
+        return Ok(None);
+    }
     // One read of each superfile's deleted rows for the statement: the
     // counts and the residual scan see the same ones.
     let provider = &provider.reading_tombstones_once();
@@ -4028,6 +4055,20 @@ mod tests {
     /// `<>`, `NOT IN`, `IN` and an `OR` of equalities of one column are
     /// value filters; an `OR` across columns, or of other comparisons, or a
     /// list holding a null, is not.
+    /// A filter whose values cast to the column's type compares with its
+    /// value counts; one whose value doesn't is declined before any file is
+    /// read.
+    #[test]
+    fn a_range_compares_with_its_column_only_when_its_values_cast() {
+        let schema = Schema::new(vec![Field::new("fare", DataType::Int16, true)]);
+        let fits = extract_range(&col("fare").not_eq(lit(3i64))).expect("<>");
+        assert!(fits.compares_with(&schema));
+        let word = extract_range(&col("fare").not_eq(lit("three"))).expect("<>");
+        assert!(!word.compares_with(&schema));
+        let elsewhere = extract_range(&col("tips").not_eq(lit(3i64))).expect("<>");
+        assert!(!elsewhere.compares_with(&schema));
+    }
+
     #[test]
     fn extract_range_reads_rejected_and_listed_values() {
         let range = extract_range(&col("fare").not_eq(lit(0i16))).expect("<>");
