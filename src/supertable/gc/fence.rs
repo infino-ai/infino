@@ -31,6 +31,11 @@
 //! is not fenced; a read that finds a term-index object gone answers without the index until
 //! maintenance rebuilds it (see `ManifestSnapshot::term_index`). A publish naming a term-index root
 //! such a sweep deleted lands as it would without the fence, for the same reads to answer around.
+//!
+//! A sweep does keep a copy another process uploaded after the sweep's own handle dropped the name
+//! (see [`delete_dropped`](super::delete_dropped)). Two orders between processes are left: an
+//! upload that lands between that check and the DELETE, and a publish that names an old copy it
+//! found stored, without uploading it.
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque, btree_map::Entry},
@@ -169,8 +174,9 @@ impl Sweeping<'_> {
 
 impl Drop for Sweeping<'_> {
     /// End the sweep while the gate is still held: a ticket taken from here on reads the new count,
-    /// and its publish can find stored only what the batch left. A batch cancelled mid-delete is
-    /// the exception: a DELETE it had already sent can still land after the gate goes.
+    /// and its publish can find stored only what the batch left. A batch cancelled mid-delete, or
+    /// one that gave up a slow DELETE, is the exception: a DELETE it had already sent can still land
+    /// after the gate goes.
     fn drop(&mut self) {
         if self.recorded {
             let mut log = self.fence.log();
