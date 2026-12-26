@@ -477,6 +477,22 @@ fn drain_index_mode_for_test(epoch_id: &str) -> Option<config::VectorSearchMode>
         .and_then(|modes| modes.remove(epoch_id))
 }
 
+/// Most uploaded shards one checkpoint save covers: all `n_shards` of them.
+/// A drain told to stop after some shard saves one at a time, so it stops there.
+fn drain_save_group(_epoch_id: &str, n_shards: usize) -> usize {
+    #[cfg(test)]
+    if DRAIN_TEST_FAILURES
+        .lock()
+        .expect("drain test failure lock")
+        .as_ref()
+        .and_then(|map| map.get(_epoch_id))
+        .is_some_and(|failure| failure.phase == DrainTestFailurePhase::AfterShard)
+    {
+        return 1;
+    }
+    n_shards.max(1)
+}
+
 #[cfg(test)]
 fn maybe_fail_drain_for_test(
     epoch_id: &str,
@@ -10086,35 +10102,48 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             });
         let upload_t0 = time::Instant::now();
         let upload_span = detail_span!("drain.upload", superfiles = entry_by_key.len());
-        let mut uploads =
-            stream::iter(put_futures).buffer_unordered(commit_write_concurrency().get());
+        // A save writes every finished shard's entry again, centroids included,
+        // so each save covers all the uploads finished by then.
+        let mut uploads = stream::iter(put_futures)
+            .buffer_unordered(commit_write_concurrency().get())
+            .ready_chunks(drain_save_group(
+                &remote_state.checkpoint.epoch_id,
+                entry_by_key.len(),
+            ));
         while let Some(uploaded) = uploads.next().instrument(upload_span.clone()).await {
-            let storage_key = uploaded?;
-            let entry = entry_by_key.get(&storage_key).cloned().ok_or_else(|| {
-                BuildError::Store(format!("uploaded drain shard {storage_key} has no entry"))
-            })?;
-            let shard_id = entry.partition_hint.ok_or_else(|| {
-                BuildError::Store(format!(
-                    "uploaded drain shard {storage_key} has no partition hint"
-                ))
-            })?;
-            let cell_counts = cell_counts_by_shard
-                .get(&shard_id)
-                .cloned()
-                .ok_or_else(|| {
+            let mut uploaded_cells: Vec<u32> = Vec::new();
+            for storage_key in uploaded {
+                let storage_key = storage_key?;
+                let entry = entry_by_key.get(&storage_key).cloned().ok_or_else(|| {
+                    BuildError::Store(format!("uploaded drain shard {storage_key} has no entry"))
+                })?;
+                let shard_id = entry.partition_hint.ok_or_else(|| {
                     BuildError::Store(format!(
-                        "uploaded drain shard {shard_id} has no cell counts"
+                        "uploaded drain shard {storage_key} has no partition hint"
                     ))
                 })?;
-            remote_state.entries.push(Arc::clone(&entry));
-            remote_state
-                .checkpoint
-                .completed_shards
-                .push(DrainRemoteShard {
-                    shard_id,
-                    superfile_id: entry.superfile_id.to_string(),
-                    cell_counts: cell_counts.clone(),
-                });
+                let cell_counts =
+                    cell_counts_by_shard
+                        .get(&shard_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            BuildError::Store(format!(
+                                "uploaded drain shard {shard_id} has no cell counts"
+                            ))
+                        })?;
+                uploaded_cells.extend(cell_counts.iter().map(|&(cell, _)| cell));
+                remote_state.entries.push(Arc::clone(&entry));
+                remote_state
+                    .checkpoint
+                    .completed_shards
+                    .push(DrainRemoteShard {
+                        shard_id,
+                        superfile_id: entry.superfile_id.to_string(),
+                        cell_counts,
+                    });
+                completed_shards.insert(shard_id);
+                new_entries.push(entry);
+            }
             remote_state
                 .checkpoint
                 .completed_shards
@@ -10126,10 +10155,8 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 DrainTestFailurePhase::AfterShard,
                 remote_state.checkpoint.completed_shards.len(),
             )?;
-            completed_shards.insert(shard_id);
-            new_entries.push(entry);
 
-            for (cell, _) in cell_counts {
+            for cell in uploaded_cells {
                 local_checkpoint.spills.remove(&cell);
                 if let Some(state) = local_checkpoint.built_cells.remove(&cell)
                     && let Ok(packed) = restore_spilled_packed_cell(&drain_folder, cell, &state)
@@ -24091,6 +24118,41 @@ mod tests {
                 "drain shard {lost} has cell counts but no cell build sources"
             )),
             "the drain names the superfile that lost its rows: {error}"
+        );
+    }
+
+    /// How many versions of the vector index's manifest one drain into `superfiles` superfiles
+    /// writes.
+    async fn manifest_versions_of_a_drain(superfiles: usize) -> u64 {
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let table = Supertable::create(
+            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(storage)
+                .with_writer_pool(writer_pool_with(superfiles))
+                .with_drain_batch_superfiles(1),
+        )
+        .expect("create");
+        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        let (hidden, _) = current_drain_epoch(&table).await;
+        let before = hidden.manifest_id();
+        drain_once(&table).await.expect("drain");
+        assert_eq!(
+            hidden.reader().expect("reader").n_superfiles(),
+            superfiles,
+            "one drain fills every superfile"
+        );
+        hidden.manifest_id() - before
+    }
+
+    /// Superfiles whose uploads finish together are recorded in the drain's checkpoint by one
+    /// save, so a drain into three writes as many manifest versions as a drain into one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uploads_finished_together_share_one_checkpoint_save() {
+        assert_eq!(
+            manifest_versions_of_a_drain(3).await,
+            manifest_versions_of_a_drain(1).await
         );
     }
 
