@@ -1103,8 +1103,7 @@ fn a_prefix_scores_as_the_disjunction_of_its_completions() {
 /// A pair of common terms whose best documents for one term sit past the
 /// other term's head: the heads bound every unread document under the
 /// threshold, and the candidates' missing frequencies are probed from the
-/// covering posting blocks, so the answer is the ceiling path's with no
-/// superfile opened.
+/// covering posting blocks, so the answer is the ceiling path's.
 #[test]
 fn probes_settle_candidates_the_heads_leave_open() {
     /// Superfiles, one commit each.
@@ -1160,86 +1159,144 @@ fn probes_settle_candidates_the_heads_leave_open() {
             let (a, stats, _) = run(&with, "alpha beta", mode, k);
             let (b, _, _) = run(&without, "alpha beta", mode, k);
             assert_eq!(a, b, "{mode:?} k={k}: the probed answer is the ceilings'");
-            // Probes run beside the opens: the first open window (one
-            // superfile here) is under way before they report, and they
-            // settle the rest unopened.
+            // Probes run beside the opens, unwaited, so how many superfiles open before they
+            // report is a race; what holds is that none is both opened and settled. That the
+            // index serves is pinned by `a_rare_conjunction_opens_only_its_holders` and
+            // `a_table_indexed_by_the_layout_before_tiers_serves_as_before_and_rebuilds`.
             assert!(
-                opened(&stats) <= OPEN_WINDOW as u64,
-                "{mode:?} k={k}: probes settle all but the first window: {}",
-                opened(&stats)
+                opened(&stats) + stats.superfiles_resolved <= PROBE_SUPERFILES as u64,
+                "{mode:?} k={k}: {} opened, {} settled by the index",
+                opened(&stats),
+                stats.superfiles_resolved
             );
         }
     }
 }
 
+/// Documents per superfile of [`phrase_table`]: past the whole-list size.
+const PHRASE_DOCS: usize = 5_000;
+
+/// The documents, late in each superfile of [`phrase_table`], holding the phrase.
+const PHRASE_HOT: Range<usize> = 4_500..4_520;
+
+/// A table in `dir` of `superfiles` commits, read one open at a time, where `"alpha beta"` sits
+/// in [`PHRASE_HOT`] of each and both words, never adjacent in order, in every other document.
+/// Without `heads` it has no level heads, so a query of it takes the ceiling path.
+fn phrase_table(dir: &TempDir, heads: bool, superfiles: usize) -> Supertable {
+    let storage: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let mut fts = FtsConfig::new("body");
+    fts.positions = true;
+    let mut options = SupertableOptions::new(schema(), vec![fts], vec![])
+        .expect("options")
+        .with_storage(storage)
+        .with_bound_ordered_open_window(1)
+        // Unpriced rounds: what the heads and probes read follows the bounds alone, not the
+        // open and entry costs the table measures, which vary with the machine's load.
+        .with_tier_merge_gate(false);
+    if !heads {
+        options = options.with_term_tier_entries_per_term(0);
+    }
+    let st = Supertable::create(options).expect("create");
+    for s in 0..superfiles {
+        let docs: Vec<String> = (0..PHRASE_DOCS)
+            .map(|i| match PHRASE_HOT.contains(&i) {
+                // The phrase once to four times, shifted by superfile, so superfiles four
+                // apart hold the same counts and tie.
+                true => {
+                    let mut words = Vec::new();
+                    for _ in 0..(1 + (i - PHRASE_HOT.start + s) % 4) {
+                        words.extend(["alpha", "beta"]);
+                    }
+                    words.resize(40, "filler");
+                    words.join(" ")
+                }
+                // Both words, never adjacent in order.
+                false => {
+                    let mut words = vec!["beta", "filler", "alpha"];
+                    words.resize(40, "filler");
+                    words.join(" ")
+                }
+            })
+            .collect();
+        let col: ArrayRef = Arc::new(LargeStringArray::from(
+            docs.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+        let mut w = st.writer().expect("writer");
+        w.append(&RecordBatch::try_new(schema(), vec![col]).expect("batch"))
+            .expect("append");
+        w.commit().expect("commit");
+    }
+    st
+}
+
 /// A phrase of two common words whose occurrences sit in a few late
 /// documents of each superfile: the heads bound the rest, the candidates'
 /// occurrences are probed from the members' covering blocks and position
-/// groups, and the answer is the ceiling path's with no superfile opened.
+/// groups, and the answer is the ceiling path's. That the probes settle what
+/// the opens have not reached is pinned on a longer table, by
+/// [`phrase_probes_settle_what_a_long_table_has_not_opened`].
 #[test]
 fn phrase_probes_settle_a_phrase_of_common_words() {
     /// Superfiles, one commit each.
     const PHRASE_SUPERFILES: usize = 3;
-    /// Documents per superfile: past the whole-list size.
-    const PHRASE_DOCS: usize = 5_000;
-    /// The documents, late in each superfile, holding the phrase.
-    const HOT: std::ops::Range<usize> = 4_500..4_520;
-    let build = |dir: &TempDir, heads: bool| {
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let mut fts = FtsConfig::new("body");
-        fts.positions = true;
-        let mut options = SupertableOptions::new(schema(), vec![fts], vec![])
-            .expect("options")
-            .with_storage(storage)
-            .with_bound_ordered_open_window(1);
-        if !heads {
-            options = options.with_term_tier_entries_per_term(0);
-        }
-        let st = Supertable::create(options).expect("create");
-        for s in 0..PHRASE_SUPERFILES {
-            let docs: Vec<String> = (0..PHRASE_DOCS)
-                .map(|i| match HOT.contains(&i) {
-                    // The phrase once or more, tied nowhere across superfiles.
-                    true => {
-                        let mut words = Vec::new();
-                        for _ in 0..(1 + (i - HOT.start + s) % 4) {
-                            words.extend(["alpha", "beta"]);
-                        }
-                        words.resize(40, "filler");
-                        words.join(" ")
-                    }
-                    // Both words, never adjacent in order.
-                    false => {
-                        let mut words = vec!["beta", "filler", "alpha"];
-                        words.resize(40, "filler");
-                        words.join(" ")
-                    }
-                })
-                .collect();
-            let col: ArrayRef = Arc::new(LargeStringArray::from(
-                docs.iter().map(String::as_str).collect::<Vec<_>>(),
-            ));
-            let mut w = st.writer().expect("writer");
-            w.append(&RecordBatch::try_new(schema(), vec![col]).expect("batch"))
-                .expect("append");
-            w.commit().expect("commit");
-        }
-        st
-    };
     let (with_dir, without_dir) = (
         TempDir::new().expect("tempdir"),
         TempDir::new().expect("tempdir"),
     );
-    let (with, without) = (build(&with_dir, true), build(&without_dir, false));
+    let with = phrase_table(&with_dir, true, PHRASE_SUPERFILES);
+    let without = phrase_table(&without_dir, false, PHRASE_SUPERFILES);
     for k in [1usize, 10] {
         let (a, stats, _) = run(&with, "\"alpha beta\"", BoolMode::Or, k);
         let (b, _, _) = run(&without, "\"alpha beta\"", BoolMode::Or, k);
         assert!(!a.is_empty(), "k={k}: the phrase matches");
         assert_eq!(a, b, "k={k}: the probed answer is the ceilings'");
+        // As in `probes_settle_candidates_the_heads_leave_open`: how many open first is a race.
         assert!(
-            opened(&stats) <= OPEN_WINDOW as u64,
-            "k={k}: phrase probes settle all but the first window: {}",
+            opened(&stats) + stats.superfiles_resolved <= PHRASE_SUPERFILES as u64,
+            "k={k}: {} opened, {} settled by the index",
+            opened(&stats),
+            stats.superfiles_resolved
+        );
+    }
+}
+
+/// The phrase of [`phrase_probes_settle_a_phrase_of_common_words`] on a table too long for the
+/// opens to outrun the probes: the fan-out stops issuing and waits for the probes' plan, which
+/// settles every superfile not yet opened, and the scores are the ceiling path's. Without the
+/// probes all but one open, so the bound fails.
+#[test]
+fn phrase_probes_settle_what_a_long_table_has_not_opened() {
+    /// The most opens the fan-out issues ahead of a pending plan once more than
+    /// `PENDING_PLAN_MIN_WINDOWS` (4) windows wait: its `PENDING_PLAN_WINDOW`.
+    const OPENS_AHEAD_OF_PLAN: u64 = 8;
+    /// Superfiles: twice the opens issued ahead of the plan, so the plan is always awaited.
+    const LONG_SUPERFILES: usize = 2 * OPENS_AHEAD_OF_PLAN as usize;
+    let (with_dir, without_dir) = (
+        TempDir::new().expect("tempdir"),
+        TempDir::new().expect("tempdir"),
+    );
+    let with = phrase_table(&with_dir, true, LONG_SUPERFILES);
+    let without = phrase_table(&without_dir, false, LONG_SUPERFILES);
+    for k in [1usize, 10] {
+        let (a, stats, _) = run(&with, "\"alpha beta\"", BoolMode::Or, k);
+        let (b, _, _) = run(&without, "\"alpha beta\"", BoolMode::Or, k);
+        assert!(!a.is_empty(), "k={k}: the phrase matches");
+        // Superfiles four apart tie exactly, and with heads on which of them fills the last
+        // places varies from run to run, so only the scores and their count are compared.
+        let scores = |hits: &[(usize, u32, f32)]| hits.iter().map(|h| h.2).collect::<Vec<_>>();
+        assert_eq!(
+            scores(&a),
+            scores(&b),
+            "k={k}: the probed scores are the ceilings'"
+        );
+        assert!(
+            a.iter().all(|h| PHRASE_HOT.contains(&(h.1 as usize))),
+            "k={k}: every hit holds the phrase: {a:?}"
+        );
+        assert!(
+            opened(&stats) <= OPENS_AHEAD_OF_PLAN,
+            "k={k}: {} of {LONG_SUPERFILES} opened past the probes' plan",
             opened(&stats)
         );
     }
