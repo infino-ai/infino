@@ -174,8 +174,9 @@ impl Sweeping<'_> {
 
 impl Drop for Sweeping<'_> {
     /// End the sweep while the gate is still held: a ticket taken from here on reads the new count,
-    /// and its publish can find stored only what the batch left. A batch cancelled mid-delete is
-    /// the exception: a DELETE it had already sent can still land after the gate goes.
+    /// and its publish can find stored only what the batch left. A batch cancelled mid-delete, or
+    /// one that gave up a slow DELETE, is the exception: a DELETE it had already sent can still land
+    /// after the gate goes.
     fn drop(&mut self) {
         if self.recorded {
             let mut log = self.fence.log();

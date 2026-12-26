@@ -470,7 +470,7 @@ mod tests {
             Supertable,
             error::{BuildError, CommitError},
             gc::{
-                BATCH_CHECKS_OUTSIDE_THE_FENCE, GcReport, fence::ReclaimFence,
+                BATCH_CHECKS_OUTSIDE_THE_FENCE, GcReport, delete_dropped, fence::ReclaimFence,
                 gc_storage_sweep_for_inner, term_index_slices,
             },
             manifest::{
@@ -1116,6 +1116,29 @@ mod tests {
 
         assert!(report.failed > 0, "{report:?}");
         assert!(exists(&dir, &replaced.uri), "{report:?}");
+    }
+
+    /// A delete that gets no answer is given up, so it cannot land minutes after the check that
+    /// allowed it.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_without_an_answer_is_given_up() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let key = "term-index/slice-old.bin";
+        storage
+            .put_atomic(key, Bytes::from_static(b"old"))
+            .await
+            .expect("put");
+        backdate(&dir, key);
+        storage.stall_deletes_after(0);
+
+        let removed = delete_dropped(storage.as_ref(), key, SystemTime::now()).await;
+
+        assert_eq!(storage.delete_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(removed, Err(StorageError::TransientExhausted { .. })),
+            "{removed:?}"
+        );
     }
 
     /// A name dropped twice was named again in between, so its copy may be newer than the first

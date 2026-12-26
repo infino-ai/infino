@@ -71,9 +71,11 @@ const RECLAIM_GATE_BATCH: usize = RECLAIM_CONCURRENCY;
 /// for new by mistake only waits for the listing sweep.
 const UPLOADED_AGAIN_MARGIN: Duration = Duration::from_secs(5);
 
-/// How long the check before a delete may take. The reclaim fence is held meanwhile, which commits
-/// on the handle wait for; an object not checked in time is left to the listing sweep.
-const UPLOAD_TIME_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the check before a delete may take, and then the delete. The store client retries a
+/// failed request for minutes: a delete that late could remove a copy uploaded since the check, and
+/// commits on the handle wait for the reclaim fence meanwhile. An object not done in time is left to
+/// the listing sweep.
+const DROPPED_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Times a batch of deletes is checked against new commits outside the fence before it is checked
 /// once under it. A check outside costs commits nothing, so this only bounds how long a sweep
@@ -245,28 +247,40 @@ enum Removed {
 /// was uploaded after that. Another process, which the fence does not hold off, may have uploaded
 /// it for a commit that has not landed, so no manifest names it yet.
 ///
-/// The DELETE is not issued again if it fails: the first may have landed, and a copy uploaded
-/// since would go with the second.
+/// The DELETE is not issued again if it fails, and is given up after [`DROPPED_REQUEST_TIMEOUT`]:
+/// the first may have landed, and a copy uploaded since would go with the second. One already sent
+/// when it is given up can still land.
 async fn delete_dropped(
     storage: &dyn StorageProvider,
     key: &str,
     dropped_at: SystemTime,
 ) -> Result<Removed, StorageError> {
-    let stored = match timeout(UPLOAD_TIME_TIMEOUT, storage.head(key)).await {
-        Ok(Ok(stored)) => stored,
-        Ok(Err(StorageError::NotFound { .. })) => return Ok(Removed::Deleted),
-        Ok(Err(error)) => return Err(error),
-        Err(elapsed) => {
-            return Err(StorageError::TransientExhausted {
-                uri: key.into(),
-                source: Box::new(elapsed),
-            });
-        }
+    let stored = match in_time(key, storage.head(key)).await {
+        Ok(stored) => stored,
+        Err(StorageError::NotFound { .. }) => return Ok(Removed::Deleted),
+        Err(error) => return Err(error),
     };
     if stored.last_modified > dropped_at + UPLOADED_AGAIN_MARGIN {
         return Ok(Removed::UploadedAgain);
     }
-    storage.delete_once(key).await.map(|()| Removed::Deleted)
+    in_time(key, storage.delete_once(key))
+        .await
+        .map(|()| Removed::Deleted)
+}
+
+/// `request` on `key`, given up after [`DROPPED_REQUEST_TIMEOUT`].
+async fn in_time<T>(
+    key: &str,
+    request: impl Future<Output = Result<T, StorageError>>,
+) -> Result<T, StorageError> {
+    timeout(DROPPED_REQUEST_TIMEOUT, request)
+        .await
+        .unwrap_or_else(|elapsed| {
+            Err(StorageError::TransientExhausted {
+                uri: key.into(),
+                source: Box::new(elapsed),
+            })
+        })
 }
 
 /// Delete `keys`, the batch `sweeping` holds the fence for, each one's cached local copy first, at
@@ -1033,7 +1047,8 @@ pub(super) async fn gc_storage_sweep_for_inner(
             &storage,
             sweeping,
             keys,
-            // Older than the safety gap, so none was uploaded lately.
+            // Older than the safety gap when listed. A copy another process uploaded again since
+            // the listing is not checked for, and is deleted.
             &HashMap::new(),
             |key, result| match result {
                 Ok(_) => {
