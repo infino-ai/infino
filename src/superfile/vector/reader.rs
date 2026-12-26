@@ -2121,68 +2121,11 @@ impl VectorReader {
     }
 
     /// Emit the fp32 centroid VECTORS of every fine cluster in this superfile,
-    /// tagged with their per-superfile `flat` cluster ids, from the resident
-    /// centroid `section` (zero superfile opens). Feeds the in-memory centroid
-    /// router (an HNSW over the pooled fine centroids): building the graph from
-    /// these guarantees a graph node maps back to the same `flat` the stamped
-    /// per-cell read plan expects, so the downstream read is identical.
-    /// Cluster-major fp32-LE bytes, `n_cent × dim` per cell.
-    pub(crate) fn global_fine_cluster_vectors(
-        &self,
-        column: &str,
-        column_id: FieldId,
-        section: &crate::supertable::slow_vector_state::CentroidSection,
-        superfile_id: uuid::Uuid,
-        superseded: Option<&BTreeSet<u32>>,
-    ) -> Result<Vec<(u32, Vec<f32>)>, VectorError> {
-        if !self.is_multi_cell() || !self.column_id_by_name.contains_key(column) {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for (ci, col) in self.columns.iter().enumerate() {
-            if col.n_docs == 0 || col.n_cent == 0 {
-                continue;
-            }
-            let cell_id = self.cell_ids.get(ci).copied();
-            // A cell superseded by an in-place split carries dead on-disk blocks
-            // whose live rows now sit in the split's child cells. Its fine
-            // centroids must not seed centroid-router graph nodes: the scan path
-            // already skips these cells, so a node pointing at one is a dead pick
-            // that spends fanout and returns nothing.
-            if superseded.is_some_and(|ss| cell_id.is_some_and(|c| ss.contains(&c))) {
-                continue;
-            }
-            // A read of the local spill file, not of the superfile's source.
-            let Some(bytes) = section
-                .read_cell_bytes(superfile_id, column_id, cell_id)
-                .map_err(ReadError::Io)?
-            else {
-                continue;
-            };
-            let base = self.flat_cluster_base.get(ci).copied().unwrap_or(0);
-            let dim = col.dim;
-            let stride = dim * 4;
-            for local in 0..col.n_cent as usize {
-                let off = local * stride;
-                let Some(slab) = bytes.get(off..off + stride) else {
-                    break;
-                };
-                let vec: Vec<f32> = slab
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
-                out.push((base + local as u32, vec));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Emit the fp32 centroid VECTORS of every fine cluster in this superfile,
     /// tagged with their per-superfile `flat` cluster ids, from the superfile's
     /// OWN resident centroid region (no [`CentroidSection`] fetch) — the
     /// recalibration-side source for the centroid router. Iterates cells and
     /// per-cell fine clusters in the exact same order as
-    /// [`Self::global_fine_cluster_vectors`] (the section-backed walk), so a
+    /// [`CentroidSection`]'s `fine_cluster_vectors` (the section-backed walk), so a
     /// router built from these nodes matches the settle-published one node for
     /// node (byte-identical fp32 fine centroids in identical `flat` order).
     /// Resident-only (`try_get_range_sync`); `None` on any non-resident or
@@ -5448,7 +5391,7 @@ async fn scan_shortlist(
         // the compute. Cluster scoring is order-independent — the partition
         // below and every caller re-sort survivors — so chunked-parallel
         // and serial shortlists rank identically.
-        let n_tasks = parallel_chunks(cluster_meta.len());
+        let n_tasks = scan_tasks(cluster_meta.len(), total_candidates);
         let chunk = cluster_meta.len().div_ceil(n_tasks).max(1);
         let quant = col.quant.clone();
         let transposed_cache = Arc::clone(&col.transposed_codes);
@@ -5954,6 +5897,10 @@ fn score_centroids(
 /// supertable's `nprobe × superfiles` fan-out goes parallel.
 const PARALLEL_SCAN_MIN: usize = 2048;
 
+/// Candidate rows each task of a parallel 1-bit scan covers, so handing the
+/// task to a pool thread costs little next to its scoring.
+const SCAN_ROWS_PER_TASK: usize = 16_384;
+
 /// Amortized shortlist-truncation slack: scan accumulators may grow to
 /// this multiple of `coarse_limit` before being partitioned back down.
 /// At real cell shapes (~9K rows vs a 6.4K cap) the guard never fires;
@@ -5973,6 +5920,13 @@ fn parallel_chunks(n_items: usize) -> usize {
         .unwrap_or(1)
         .min(n_items)
         .max(1)
+}
+
+/// Number of tasks to split a 1-bit scan of `n_rows` rows in `n_clusters`
+/// clusters into: one per [`SCAN_ROWS_PER_TASK`] rows, at most one per
+/// cluster or logical core.
+fn scan_tasks(n_clusters: usize, n_rows: usize) -> usize {
+    parallel_chunks(n_clusters).min(n_rows.div_ceil(SCAN_ROWS_PER_TASK).max(1))
 }
 
 /// Map `f` over `items` on the configured rayon pool, preserving input
@@ -13145,6 +13099,18 @@ pub(crate) mod tests {
     // -----------------------------------------------------------------
     // parallel_chunks
     // -----------------------------------------------------------------
+
+    /// A scan gets one task per `SCAN_ROWS_PER_TASK` rows, never more than
+    /// its clusters or the cores.
+    #[test]
+    fn scan_tasks_follow_the_rows_scanned() {
+        const MANY: usize = 1_000_000;
+        assert_eq!(scan_tasks(MANY, 0), 1);
+        assert_eq!(scan_tasks(MANY, SCAN_ROWS_PER_TASK), 1);
+        assert_eq!(scan_tasks(MANY, SCAN_ROWS_PER_TASK + 1), parallel_chunks(2));
+        assert_eq!(scan_tasks(1, usize::MAX), 1);
+        assert_eq!(scan_tasks(MANY, usize::MAX), parallel_chunks(MANY));
+    }
 
     /// `parallel_chunks` is clamped to `[1, available_parallelism]` and
     /// never exceeds the item count.

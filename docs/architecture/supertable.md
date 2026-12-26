@@ -362,8 +362,9 @@ top-level manifest list names the parts and their per-part aggregate
 summaries used for pruning, so a query can discard whole parts before
 touching any per-superfile entry.
 
-A part's scalar rollups (each column's bounds and null count over the
-part) grow with the table's columns, and the list is rewritten whole at
+A part's rollups (each column's bounds and null count over the part, and
+each full-text column's term range and token totals) grow with the
+table's columns, and the list is rewritten whole at
 every commit and read whole again by a writer that lost a commit race.
 So rollups past a small inline cap live in an object of their own beside
 the part, content-addressed and written once with it, and the list
@@ -373,7 +374,11 @@ only the rollups of the part it rebuilds. On a narrow table the rollups
 stay inline, where they cost less than a request of their own. A
 rollups object that cannot be read leaves its part kept by every prune,
 and a commit never rewrites that part, since the rollups it would fold
-from what it sees would leave out the part's earlier superfiles.
+from what it sees would leave out the part's earlier superfiles. A
+full-text query then takes the token totals it scores with from the part
+itself, so its scores do not change. An engine that knows only the earlier
+object layout, which held the bounds alone, treats the newer object the
+same way, so it can still open and write the table.
 
 Parts load on one of two paths, selected by a threshold on part count:
 

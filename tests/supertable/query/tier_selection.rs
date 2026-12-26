@@ -10,7 +10,7 @@
 //! documents that carry both terms before any superfile is read.
 #![deny(clippy::unwrap_used)]
 
-use std::{fs, iter::repeat_n, ops::Range, path::Path, sync::Arc};
+use std::{collections::HashMap, fs, iter::repeat_n, ops::Range, path::Path, sync::Arc};
 
 use arrow_array::{ArrayRef, LargeStringArray, RecordBatch};
 use datafusion::prelude::{col, lit};
@@ -445,6 +445,104 @@ fn a_heads_off_segment_merged_with_a_tiered_one_keeps_its_documents() {
         hits.iter().any(|&(sf, row, _)| sf == 0 && row == 0),
         "the heads-off superfile's document is among the hits: {hits:?}"
     );
+}
+
+/// Superfiles that index the same words alike but rank different documents
+/// best, their index segments folded into one at commit: each keeps its
+/// own best documents. Their term-index slices come out byte
+/// for byte the same, so a fold that found a slice's best documents by the
+/// slice alone read the first superfile's for all of them, and a query
+/// answered from them named the wrong rows at the right scores.
+#[test]
+fn a_fold_keeps_each_superfiles_best_documents_when_their_slices_match() {
+    /// Superfiles, one commit each: one more than a commit folds into one
+    /// segment, so all but the last are folded.
+    const SUPERFILES: usize = 9;
+    /// Documents per superfile: past the whole-list size, so the best
+    /// documents of `alpha` sit in a head read from the tier.
+    const DOCS: usize = 5_000;
+    /// The documents holding `alpha` most often, late in each superfile.
+    const BEST: Range<usize> = 4_500..4_520;
+    /// `alpha` in the least of [`BEST`]: above every other document's one.
+    const BEST_ALPHA: usize = 6;
+    /// Levels the documents of [`BEST`] cycle through, shifted by one per
+    /// superfile: each superfile holds every level equally often, so their
+    /// slices match while the rows at each level differ.
+    const LEVELS: usize = 4;
+    /// Tokens per document, so every document has the same length.
+    const TOKENS: usize = 60;
+    let table = |dir: &TempDir, tiers: bool| {
+        let options = options_for(
+            dir,
+            Build {
+                tiers,
+                gate: false,
+                // Positions would differ with the documents that repeat
+                // `alpha`, and the slices with them.
+                without_positions: true,
+                ..Build::default()
+            },
+        );
+        let st = Supertable::create(options).expect("create");
+        for s in 0..SUPERFILES {
+            let docs: Vec<String> = (0..DOCS)
+                .map(|i| {
+                    let alpha = match BEST.contains(&i) {
+                        true => BEST_ALPHA + (i - BEST.start + s) % LEVELS,
+                        false => 1,
+                    };
+                    let mut words = vec!["alpha"; alpha];
+                    words.push("beta");
+                    words.resize(TOKENS, "filler");
+                    words.join(" ")
+                })
+                .collect();
+            let col: ArrayRef = Arc::new(LargeStringArray::from(
+                docs.iter().map(String::as_str).collect::<Vec<_>>(),
+            ));
+            let mut w = st.writer().expect("writer");
+            w.append(&RecordBatch::try_new(schema(), vec![col]).expect("batch"))
+                .expect("append");
+            w.commit().expect("commit");
+        }
+        st
+    };
+    let scores = |hits: &[(usize, u32, f32)]| hits.iter().map(|h| h.2).collect::<Vec<_>>();
+    let (with_dir, without_dir) = (
+        TempDir::new().expect("tempdir"),
+        TempDir::new().expect("tempdir"),
+    );
+    let (with, without) = (table(&with_dir, true), table(&without_dir, false));
+    for (query, mode) in [
+        ("alpha", BoolMode::Or),
+        ("alpha beta", BoolMode::Or),
+        ("alpha beta", BoolMode::And),
+    ] {
+        let what = |k: usize| format!("{query:?} {mode:?} k={k}");
+        // Every document of `BEST`, at the score its own superfile gives it.
+        let (every, _, _) = run(&without, query, mode, SUPERFILES * BEST.len());
+        let score_of: HashMap<(usize, u32), f32> =
+            every.iter().map(|h| ((h.0, h.1), h.2)).collect();
+        for k in [1usize, 10] {
+            let (a, _, _) = run(&with, query, mode, k);
+            let (b, _, _) = run(&without, query, mode, k);
+            assert!(!b.is_empty(), "{}: hits", what(k));
+            assert_eq!(scores(&a), scores(&b), "{}: same scores", what(k));
+            // The best documents tie across the superfiles, so which of
+            // them fill the last places may differ; each must still be
+            // scored as its own superfile scores it.
+            for hit in &a {
+                assert_eq!(
+                    score_of.get(&(hit.0, hit.1)),
+                    Some(&hit.2),
+                    "{}: superfile {} row {} scores as its superfile scores it",
+                    what(k),
+                    hit.0,
+                    hit.1
+                );
+            }
+        }
+    }
 }
 
 /// A tombstone sidecar that cannot be read leaves the query to its

@@ -480,6 +480,43 @@ pub struct ColumnPaths {
     pub unindexed_rows: u64,
 }
 
+/// A string one `json_path` column holds at one path in one superfile, as
+/// its string term holds it ([`string_head`]), with the rows holding it.
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathString {
+    /// The string, or its head when [`Self::whole`] is false.
+    pub head: String,
+    /// Rows holding, at the path, a string with this head.
+    pub rows: u64,
+    /// Whether no longer string has this head ([`string_is_its_head`]), so
+    /// `rows` counts the rows holding exactly this string.
+    pub whole: bool,
+}
+
+/// The strings one `json_path` column holds at some of its paths in one
+/// superfile ([`FtsReader::json_path_strings`]).
+///
+/// [`FtsReader::json_path_strings`]: crate::superfile::fts::reader::FtsReader::json_path_strings
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathStrings {
+    /// Each path's strings, in the order the paths were asked for, each
+    /// list in lex order of the heads.
+    pub paths: Vec<Vec<PathString>>,
+    /// Rows the index left partly unread (see [`UNINDEXED_TERM`]): a string
+    /// of theirs may be missing from `paths`, so the lists count every
+    /// string only when this is 0.
+    pub unindexed_rows: u64,
+}
+
+/// The start of every string term at `path`, which the strings' heads
+/// follow.
+#[cfg(any(test, feature = "test-helpers"))]
+pub(crate) fn string_terms_start(path: &str) -> String {
+    term_head(path, KIND_STRING)
+}
+
 /// Every distinct path `column` holds in the term dictionary `dict`, in lex
 /// order: one dictionary step per path, then a seek past its other terms.
 #[cfg(any(test, feature = "test-helpers"))]

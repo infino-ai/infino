@@ -771,6 +771,17 @@ impl HeapBudget {
             })
     }
 
+    /// Whether the process is known to have memory to spare for cached metadata. `false` when it is
+    /// short of memory (see [`Self::short_of_memory`]), and when its limit or its resident bytes
+    /// cannot be read.
+    pub(crate) fn has_room_to_spare(&self) -> bool {
+        #[cfg(test)]
+        if let Some(budget) = self.fixed {
+            return budget.is_some() && !self.short.load(Ordering::Acquire);
+        }
+        recent_anon_rss_bytes().is_some() && self.budget().is_some() && !self.short_of_memory()
+    }
+
     /// The bytes reserved now.
     #[cfg(test)]
     pub(crate) fn charged(&self) -> u64 {
@@ -1947,6 +1958,29 @@ mod tests {
         store.heap_budget().release_over_budget();
         let kept = files.iter().filter(|uri| store.is_cached(uri)).count();
         assert_eq!(kept, 1, "only the cap's worth stays");
+    }
+
+    #[test]
+    fn lazy_files_past_the_cap_stay_while_memory_is_to_spare() {
+        // Three unheld lazy files and a lazy cap of one.
+        //  - with memory to spare, a cold open's release keeps all three;
+        //  - short of memory, it keeps the cap's worth.
+        // This test pins that the next query finds its files open however many the table has.
+        const FILES: u128 = 3;
+        let (_dir, store) = store_with_budget(Some(100 * ENTRY_BYTES));
+        store.set_lazy_entry_cap(1);
+        let files: Vec<_> = (1..=FILES)
+            .map(|at| charged_entry(&store, at as _))
+            .collect();
+        let kept = || files.iter().filter(|uri| store.is_cached(uri)).count();
+
+        store.heap_budget().set_short_of_memory(false);
+        drop(store.release_unheld_lazy_entries_over_cap());
+        assert_eq!(kept(), files.len(), "memory to spare: every file stays");
+
+        store.heap_budget().set_short_of_memory(true);
+        drop(store.release_unheld_lazy_entries_over_cap());
+        assert_eq!(kept(), 1, "short of memory: only the cap's worth stays");
     }
 
     #[test]

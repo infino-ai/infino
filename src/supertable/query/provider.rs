@@ -51,7 +51,7 @@
 
 use std::{
     cmp,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     future::Future,
     mem,
@@ -171,9 +171,9 @@ use crate::{
             SuperfileHit,
             candidate::{
                 BranchesByWord, CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind,
-                PoolFile, RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos, exact_filter,
-                exact_range, like_prune_leaves, lowercased_column, negation_covered, range_covers,
-                scalar_str, single_range,
+                PoolFile, RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos,
+                distinct_by_key, exact_filter, exact_range, like_prune_leaves, lowercased_column,
+                negation_covered, range_covers, scalar_str, single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -1211,6 +1211,13 @@ impl SupertableProvider {
         self
     }
 
+    /// A copy of this provider [narrowed](Self::narrowed) to `columns`, for one statement of a
+    /// session that outlives it. It scans through this provider's store registration, since a
+    /// session never gives one back.
+    pub(crate) fn narrowed_copy(&self, columns: &NamedColumns) -> Self {
+        self.sibling_in_place().narrowed(columns)
+    }
+
     /// This provider merging value counts through the table's `carry`, so
     /// each snapshot adds only the superfiles that changed.
     pub(crate) fn with_value_count_carry(mut self, carry: Arc<ValueCountCarry>) -> Self {
@@ -1494,6 +1501,18 @@ impl SupertableProvider {
     /// object-store registry key so the clone's scan registration cannot
     /// collide with the parent's.
     pub(crate) fn sibling(&self) -> Self {
+        self.sibling_at(unique_store_url())
+    }
+
+    /// A [`Self::sibling`] that scans through this provider's own object-store
+    /// registration, for a scan that runs in this one's place.
+    fn sibling_in_place(&self) -> Self {
+        self.sibling_at(self.store_url.clone())
+    }
+
+    /// A clone sharing this provider's snapshot and caches, whose scans
+    /// register their object store under `store_url`.
+    fn sibling_at(&self, store_url: ObjectStoreUrl) -> Self {
         Self {
             schema: Arc::clone(&self.schema),
             manifest: Arc::clone(&self.manifest),
@@ -1503,7 +1522,7 @@ impl SupertableProvider {
             statement: Arc::clone(&self.statement),
             tombstone_cache: self.tombstone_cache.clone(),
             tombstones_read: self.tombstones_read.clone(),
-            store_url: unique_store_url(),
+            store_url,
             segment_filter: self.segment_filter.clone(),
             scan_note: self.scan_note.clone(),
             prepared_scan_files: Arc::clone(&self.prepared_scan_files),
@@ -2424,24 +2443,22 @@ impl SupertableProvider {
     ) {
         let manifest = &self.manifest;
         let fts_cols = self.fts_cols_set();
-        let mut wanted: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let exact: Vec<ExactFilter> = filters
             .iter()
             .filter_map(|filter| exact_filter_on(manifest, &self.flags_indexed, filter, &fts_cols))
             .collect();
-        for leaf in exact.iter().flat_map(ExactFilter::leaves) {
-            let key = (leaf.column.clone(), leaf.needle.clone());
-            if !leaf.whole()
-                || !is_keyword_column(manifest, &leaf.column)
-                || self.value_frequencies.contains_key(&key)
-            {
-                continue;
-            }
-            let needles = wanted.entry(leaf.column.as_str()).or_default();
-            if !needles.contains(&leaf.needle.as_str()) {
-                needles.push(&leaf.needle);
-            }
-        }
+        let wanted = distinct_by_key(
+            exact
+                .iter()
+                .flat_map(ExactFilter::leaves)
+                .filter(|leaf| {
+                    let key = (leaf.column.clone(), leaf.needle.clone());
+                    leaf.whole()
+                        && is_keyword_column(manifest, &leaf.column)
+                        && !self.value_frequencies.contains_key(&key)
+                })
+                .map(|leaf| (leaf.column.as_str(), leaf.needle.as_str())),
+        );
         if wanted.is_empty() {
             return;
         }
@@ -2802,18 +2819,10 @@ impl SupertableProvider {
             self.count_rows_checked(candidates.len(), verified.len());
             return Ok((Selected::rows(verified), work));
         }
-        // Each column's distinct needles of each kind, in first-seen order: those that must be an
-        // indexed term (`text_match`, first), those an indexed term must contain (`ILIKE`,
-        // `lower(col) LIKE`), and the word patterns an indexed term must match (`regexp_like`).
-        let mut by_column: BTreeMap<(LeafKind, &str), Vec<&str>> = BTreeMap::new();
-        for leaf in check.filter.leaves() {
-            let needles = by_column
-                .entry((leaf.kind, leaf.column.as_str()))
-                .or_default();
-            if !needles.contains(&leaf.needle.as_str()) {
-                needles.push(&leaf.needle);
-            }
-        }
+        // By kind: those that must be an indexed term (`text_match`, first), those an indexed term
+        // must contain (`ILIKE`, `lower(col) LIKE`), and the word patterns an indexed term must
+        // match (`regexp_like`).
+        let by_column = check.filter.needles_by_column();
         let budget = &self.manifest.options.connection_memory_budget;
         let mut leaf_rows: HashMap<(&str, &str, LeafKind), ContainsRows> = HashMap::new();
         for ((kind, column), needles) in by_column {
@@ -6219,30 +6228,47 @@ impl Selected {
 /// Add to `out`, by column, the whole terms `filter` looks up: its whole-term leaves' values and
 /// its texts' tokens, each once.
 fn whole_terms_of(filter: &ExactFilter, out: &mut Vec<(String, Vec<String>)>) {
+    // Grouped by column first, so a long `IN` list or `OR` of texts is one batch, not one call a
+    // value. A text with no token, a fuzzy word alone, still names its column.
+    let mut by_column: Vec<(&str, Vec<String>)> = Vec::new();
     for leaf in filter.leaves().into_iter().filter(|leaf| leaf.whole()) {
-        add_terms(out, &leaf.column, [leaf.needle.clone()]);
+        list_of(&mut by_column, &leaf.column).push(leaf.needle.clone());
     }
     for text in filter.texts() {
-        add_terms(out, &text.column, text.query.tokens().iter().cloned());
+        list_of(&mut by_column, &text.column).extend(text.query.tokens().iter().cloned());
+    }
+    for (column, terms) in by_column {
+        add_terms(out, column, terms);
     }
 }
 
-/// Add `terms` to `column`'s list in `out`, each once.
+/// `column`'s list in `lists`, added empty at the end when it has none.
+fn list_of<'l, 'c, K: AsRef<str> + From<&'c str>>(
+    lists: &'l mut Vec<(K, Vec<String>)>,
+    column: &'c str,
+) -> &'l mut Vec<String> {
+    let at = match lists.iter().position(|(seen, _)| seen.as_ref() == column) {
+        Some(at) => at,
+        None => {
+            lists.push((K::from(column), Vec::new()));
+            lists.len() - 1
+        }
+    };
+    &mut lists[at].1
+}
+
+/// Add `terms` to `column`'s list in `out`, each once. Builds a set of the list on each call, so
+/// pass a column's terms in one call, not one call a term.
 fn add_terms(
     out: &mut Vec<(String, Vec<String>)>,
     column: &str,
     terms: impl IntoIterator<Item = String>,
 ) {
-    let at = match out.iter().position(|(seen, _)| seen == column) {
-        Some(at) => at,
-        None => {
-            out.push((column.to_owned(), Vec::new()));
-            out.len() - 1
-        }
-    };
+    let list = list_of(out, column);
+    let mut seen: HashSet<String> = list.iter().cloned().collect();
     for term in terms {
-        if !out[at].1.contains(&term) {
-            out[at].1.push(term);
+        if seen.insert(term.clone()) {
+            list.push(term);
         }
     }
 }
@@ -6644,8 +6670,7 @@ impl TableProvider for SupertableProvider {
             // The same provider with deletes read once, keeping this scan's store registration.
             let once = Self {
                 tombstones_read: Some(Arc::default()),
-                store_url: self.store_url.clone(),
-                ..self.sibling()
+                ..self.sibling_in_place()
             };
             return once.scan(state, projection, filters, limit).await;
         }
@@ -9264,7 +9289,7 @@ pub(crate) mod walk_probe {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{
-        collections::HashMap,
+        collections::{BTreeMap, HashMap},
         hash::{DefaultHasher, Hash, Hasher},
         ops::Range,
         slice::from_ref,
@@ -9345,6 +9370,7 @@ pub(crate) mod tests {
                     statistics_pruned,
                 },
                 sql::sql_session_context,
+                text_match::TextQuery,
             },
             reader_cache::disk::{
                 HeapBudget,
@@ -17367,6 +17393,78 @@ pub(crate) mod tests {
             copied
                 .iter()
                 .all(|columns| columns.len() == 1 && columns.contains_key(&field))
+        );
+    }
+
+    /// Values in a long `IN` list: gathering them with a pass over the terms kept so far takes
+    /// minutes, one lookup a term milliseconds.
+    const LONG_IN_LIST: usize = 200_000;
+
+    /// Texts in a long `OR`, fewer than [`LONG_IN_LIST`]: one gather a text clones the column's
+    /// list each time, which at this count runs well past [`GATHER_WITHIN`] yet still finishes.
+    const LONG_OR_OF_TEXTS: usize = 30_000;
+
+    /// How long gathering [`LONG_IN_LIST`] terms may take, far over one lookup a term in any build.
+    const GATHER_WITHIN: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_long_in_list_gathers_each_whole_term_once_in_first_seen_order() {
+        let leaf = |column: &str, needle: String| {
+            ExactFilter::Contains(ExactContains {
+                column: column.into(),
+                needle,
+                kind: LeafKind::Term,
+                flag: None,
+            })
+        };
+        let id = |at: usize| format!("id{at:08}");
+        let mut leaves: Vec<ExactFilter> = (0..LONG_IN_LIST)
+            .map(|at| leaf("trace_id", id(at)))
+            .collect();
+        leaves.push(leaf("service", "api".into()));
+        leaves.push(leaf("trace_id", id(1)));
+        // A long `OR` of texts on one column, one token each, with a repeat.
+        let text = |token: String| {
+            ExactFilter::Text(ExactText {
+                column: "body".into(),
+                query: TextQuery::of_parts(vec![token], Vec::new(), Vec::new()),
+                mode: BoolMode::Or,
+            })
+        };
+        let word = |at: usize| format!("w{at:08}");
+        leaves.extend((0..LONG_OR_OF_TEXTS).map(|at| text(word(at))));
+        leaves.push(text(word(1)));
+        // A text with no token, as a fuzzy word alone is, still names its column.
+        leaves.push(ExactFilter::Text(ExactText {
+            column: "note".into(),
+            query: TextQuery::of_parts(Vec::new(), Vec::new(), Vec::new()),
+            mode: BoolMode::Or,
+        }));
+        let filter = ExactFilter::Or(leaves);
+        // Terms an earlier filter already asked for are not added again.
+        let mut terms = vec![("trace_id".to_owned(), vec![id(7)])];
+
+        let started = Instant::now();
+        whole_terms_of(&filter, &mut terms);
+        let took = started.elapsed();
+
+        assert!(
+            took < GATHER_WITHIN,
+            "{} terms took {took:?} to gather",
+            LONG_IN_LIST + LONG_OR_OF_TEXTS
+        );
+        let expected: Vec<String> = [id(7)]
+            .into_iter()
+            .chain((0..LONG_IN_LIST).filter(|&at| at != 7).map(id))
+            .collect();
+        assert_eq!(
+            terms,
+            [
+                ("trace_id".to_owned(), expected),
+                ("service".to_owned(), vec!["api".to_owned()]),
+                ("body".to_owned(), (0..LONG_OR_OF_TEXTS).map(word).collect()),
+                ("note".to_owned(), Vec::new()),
+            ]
         );
     }
 }

@@ -56,19 +56,18 @@ use datafusion::prelude::{Expr, col, lit};
 use futures::future::join_all;
 use infino::{
     Bm25SearchOptions, VectorSearchOptions,
-    storage::{LocalFsStorageProvider, StorageProvider},
+    storage::StorageProvider,
     superfile::{
         builder::{FtsConfig, VectorConfig},
         vector::{distance::Metric, rerank_codec::RerankCodec},
     },
     supertable::{Supertable, SupertableOptions},
 };
-use tempfile::TempDir;
 
 use crate::{
     markdown::fmt_time,
     report::{Better, Block, Cell, Report, Section, metric, text},
-    tiers::{self, StorageFixture, cleanup_prefix},
+    tiers::{FixtureStore, fixture_store},
 };
 
 const DEFAULT_DOCS: usize = 200_000;
@@ -252,42 +251,6 @@ struct Fixture {
     /// The table's storage, for the extra writer handles.
     storage: Arc<dyn StorageProvider>,
     _store: FixtureStore,
-}
-
-/// Where a fixture's table lives.
-enum FixtureStore {
-    /// A temporary directory, removed when the fixture goes.
-    Local { _dir: TempDir },
-    /// The object store `INFINO_BENCH_STORE` names, its prefix deleted when
-    /// the fixture goes.
-    Selected(StorageFixture),
-}
-
-impl Drop for FixtureStore {
-    fn drop(&mut self) {
-        if let Self::Selected(fixture) = self
-            && let Some(cleanup) = &fixture.cleanup
-        {
-            cleanup_prefix(cleanup);
-        }
-    }
-}
-
-/// Storage for one table: the object store `INFINO_BENCH_STORE` names when
-/// set, a temporary directory otherwise.
-fn fixture_store() -> (Arc<dyn StorageProvider>, FixtureStore) {
-    if env::var_os("INFINO_BENCH_STORE").is_some() {
-        let fixture = tiers::block_on(tiers::supertable_storage_fixture());
-        (
-            Arc::clone(&fixture.storage),
-            FixtureStore::Selected(fixture),
-        )
-    } else {
-        let dir = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("localfs"));
-        (storage, FixtureStore::Local { _dir: dir })
-    }
 }
 
 impl Fixture {

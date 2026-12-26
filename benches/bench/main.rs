@@ -36,13 +36,13 @@
 //!   `all`       : explicit "every tier × modality × phase" (the default).
 //!                 Matrix only — diagnostics are NEVER implied by `all` or
 //!                 by a bare `cargo bench`.
-//!   diagnostic  : `scale` | `tombstone` | `update` | `sql-diag` | `fts-diag` | `fts-merge` | `object-store` | `concurrent` | `disk-warm` | `write-diag` | `filtered-vector` | `wide-sparse` | `null-prune` | `hybrid-optimize` | `stats-deletes` | `fts-fields`,
+//!   diagnostic  : `scale` | `tombstone` | `update` | `sql-diag` | `fts-diag` | `fts-merge` | `object-store` | `concurrent` | `disk-warm` | `write-diag` | `filtered-vector` | `wide-sparse` | `wide-statements` | `null-prune` | `hybrid-optimize` | `stats-deletes` | `fts-fields` | `commit-contention` | `commit-latency`,
 //!                 by name, or grouped under the `diagnostic` keyword —
 //!                 `cargo bench -- diagnostic` runs all ten,
 //!                 `cargo bench -- diagnostic scale tombstone` a subset.
 //!                 `filtered-vector` (builds 1M-row tables), `wide-sparse`
-//!                 (a 2 500-column table), `null-prune`, `hybrid-optimize`, `stats-deletes` and
-//!                 `fts-fields`
+//!                 (a 2 500-column table), `wide-statements`, `null-prune`, `hybrid-optimize`, `stats-deletes`,
+//!                 `fts-fields`, `commit-contention` and `commit-latency`
 //!                 run by name only.
 //!
 //! The matrix tests run = (selected tiers) × (selected modalities).
@@ -77,12 +77,14 @@ enum Diagnostic {
     FtsMerge,
     ObjectStore,
     Concurrent,
+    CommitContention,
     CommitLatency,
     DiskWarm,
     RecallWhileIngest,
     WriteDiag,
     FilteredVector,
     WideSparse,
+    WideStatements,
     NullPrune,
     HybridOptimize,
     StatsDeletes,
@@ -102,12 +104,14 @@ impl Diagnostic {
             Diagnostic::FtsMerge => "fts-merge",
             Diagnostic::ObjectStore => "object-store",
             Diagnostic::Concurrent => "concurrent",
+            Diagnostic::CommitContention => "commit-contention",
             Diagnostic::CommitLatency => "commit-latency",
             Diagnostic::DiskWarm => "disk-warm",
             Diagnostic::RecallWhileIngest => "recall_while_ingest",
             Diagnostic::WriteDiag => "write-diag",
             Diagnostic::FilteredVector => "filtered-vector",
             Diagnostic::WideSparse => "wide-sparse",
+            Diagnostic::WideStatements => "wide-statements",
             Diagnostic::NullPrune => "null-prune",
             Diagnostic::HybridOptimize => "hybrid-optimize",
             Diagnostic::StatsDeletes => "stats-deletes",
@@ -127,6 +131,7 @@ impl Diagnostic {
             Diagnostic::FtsMerge => infino_bench_utils::fts_merge::run(),
             Diagnostic::ObjectStore => infino_bench_utils::unified_object_store::run(),
             Diagnostic::Concurrent => infino_bench_utils::concurrent::run(),
+            Diagnostic::CommitContention => infino_bench_utils::commit_contention::run(),
             Diagnostic::CommitLatency => infino_bench_utils::commit_latency::run(),
             Diagnostic::DiskWarm => {
                 #[cfg(target_os = "linux")]
@@ -141,6 +146,7 @@ impl Diagnostic {
             Diagnostic::WriteDiag => infino_bench_utils::write_diag::run(),
             Diagnostic::FilteredVector => infino_bench_utils::filtered_vector::run(),
             Diagnostic::WideSparse => infino_bench_utils::wide_sparse::run(),
+            Diagnostic::WideStatements => infino_bench_utils::wide_statements::run(),
             Diagnostic::NullPrune => infino_bench_utils::null_prune::run(),
             Diagnostic::HybridOptimize => infino_bench_utils::hybrid_optimize::run(),
             Diagnostic::StatsDeletes => infino_bench_utils::stats_deletes::run(),
@@ -371,7 +377,7 @@ fn print_usage_and_exit(code: i32) -> ! {
          \x20           quality = FTS BM25 parity vs a textbook oracle, the two fts cells only)\n\
          all       : every tier x modality x phase (the default for a bare\n\
          \x20           `cargo bench`); matrix only — never implies diagnostics\n\
-         Diagnostic: scale | tombstone | update | sql-diag | fts-diag | fts-merge | object-store | concurrent | disk-warm | recall_while_ingest | filtered-vector | wide-sparse | null-prune | hybrid-optimize | stats-deletes | fts-fields,\n\
+         Diagnostic: scale | tombstone | update | sql-diag | fts-diag | fts-merge | object-store | concurrent | disk-warm | recall_while_ingest | filtered-vector | wide-sparse | wide-statements | null-prune | hybrid-optimize | stats-deletes | fts-fields | commit-contention | commit-latency,\n\
          \x20           or `diagnostic` for the grouped set / `diagnostic <names>` for a subset\n\
          \n\
          corpus=<spec>     : corpus source. Default: `realistic` for the two fts\n\
@@ -488,12 +494,16 @@ fn parse_args() -> Selection {
             "fts-merge" | "fts_merge" => diagnostics.push(Diagnostic::FtsMerge),
             "object-store" | "object_store" => diagnostics.push(Diagnostic::ObjectStore),
             "concurrent" => diagnostics.push(Diagnostic::Concurrent),
+            "commit-contention" | "commit_contention" => {
+                diagnostics.push(Diagnostic::CommitContention)
+            }
             "commit-latency" | "commit_latency" => diagnostics.push(Diagnostic::CommitLatency),
             "disk-warm" | "disk_warm" => diagnostics.push(Diagnostic::DiskWarm),
             "recall_while_ingest" => diagnostics.push(Diagnostic::RecallWhileIngest),
             "write-diag" | "write_diag" => diagnostics.push(Diagnostic::WriteDiag),
             "filtered-vector" | "filtered_vector" => diagnostics.push(Diagnostic::FilteredVector),
             "wide-sparse" | "wide_sparse" => diagnostics.push(Diagnostic::WideSparse),
+            "wide-statements" | "wide_statements" => diagnostics.push(Diagnostic::WideStatements),
             "null-prune" | "null_prune" => diagnostics.push(Diagnostic::NullPrune),
             "hybrid-optimize" | "hybrid_optimize" => diagnostics.push(Diagnostic::HybridOptimize),
             "stats-deletes" | "stats_deletes" => diagnostics.push(Diagnostic::StatsDeletes),
