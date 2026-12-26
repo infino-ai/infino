@@ -29,7 +29,7 @@ use crate::{
     supertable::{
         ManifestLoadError,
         idempotency::{TokenRefused, TokenReused},
-        manifest::{encoding::BoundRowsError, part, summaries, term_index::TermIndexError},
+        manifest::{part, rollups::RollupsEncodeError, summaries, term_index::TermIndexError},
         schema::error::SchemaError,
     },
 };
@@ -578,7 +578,7 @@ pub enum ManifestError {
     /// A part's rollups hold a bound that is not one row. The commit is
     /// refused before the part or its rollups object is written.
     #[error("rollups: {0}")]
-    Rollups(#[from] BoundRowsError),
+    Rollups(#[from] RollupsEncodeError),
     /// A commit would write a superfile's statistics from a section this
     /// handle could not read, and so would record it as having none. The
     /// commit is refused instead; a fresh handle reads the section again.

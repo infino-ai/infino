@@ -57,7 +57,7 @@ use crate::{
             hll::{HLL_REGISTERS, HllSketch},
             merge_min_max_arrays,
             part::{BLAKE3_DIGEST_BYTES, BLAKE3_HEX_LEN, ContentHash, PartId},
-            rollups::{RollupsAt, RollupsRef},
+            rollups::{RollupsAt, RollupsRef, TextFacts},
             scale_sum,
             summaries::{SummariesRef, table_sketch},
             term_range::prefix_overlaps_range,
@@ -93,6 +93,9 @@ use crate::{
 /// folds the latest part's rollups from its own appends alone and rewrites
 /// the list without the rollups references: the list-level pruner then
 /// drops parts that match. So a major 3 engine must refuse the list too.
+/// The object holds the part's full-text facts too, which did not move the
+/// major: a major 4 engine from before that refuses the object itself, and
+/// answers right without it ([`super::rollups`]).
 ///
 /// A list holding idempotency tokens is written at
 /// [`FORMAT_VERSION_TOKENS`] instead; one holding none is written at this
@@ -2097,13 +2100,16 @@ impl FtsSummaryAgg {
     ///
     /// Column **union**: a column present only in `other` is inserted; a
     /// column present in both is merged per-column via
-    /// [`FtsSummaryAgg::merge`]. Folding this over a set of per-part
-    /// tables yields the table-level aggregate.
+    /// [`FtsSummaryAgg::merge_with`], the fold
+    /// [`crate::supertable::manifest::aggregates`] runs over a part's
+    /// superfiles. Folding this over a set of per-part tables yields the
+    /// table-level aggregate.
     ///
-    /// If a shared column's bloom shapes are incompatible (merge yields `None`),
-    /// the column is **dropped** from `into` rather than kept with a `None`
-    /// bloom — an absent column is "no info" to the pruner (always keep), which
-    /// is conservative and equivalent.
+    /// A merged column whose bloom is absent stays, as `merge_with` leaves
+    /// it: the pruner reads the absent bloom as no information and still
+    /// prunes on the term range. A storage-backed table writes no blooms, so
+    /// dropping such a column took every term range out of a part the moment
+    /// a commit added a superfile to it.
     pub fn merge(
         into: &mut BTreeMap<FieldId, FtsSummaryAgg>,
         other: &BTreeMap<FieldId, FtsSummaryAgg>,
@@ -2111,9 +2117,6 @@ impl FtsSummaryAgg {
         for (col, other_agg) in other {
             if let Some(existing) = into.get_mut(col) {
                 existing.merge_with(other_agg);
-                if existing.term_bloom.is_none() {
-                    into.remove(col);
-                }
             } else {
                 into.insert(*col, other_agg.clone());
             }
@@ -2464,6 +2467,8 @@ struct ManifestPartEntryDto {
     rollups_content_hash: Option<String>, // "blake3:<hex>"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rollups_size_bytes: Option<u64>,
+    /// Empty when the part's rollups object holds the full-text facts, as is
+    /// `fts_length_totals`.
     fts_summary_agg: BTreeMap<String, FtsSummaryAggDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fts_length_totals: Option<BTreeMap<String, ColumnLengthStatsDto>>,
@@ -2514,6 +2519,15 @@ struct FtsSummaryAggDto {
     length_stats: Option<ColumnLengthStatsDto>,
 }
 
+/// A part's full-text facts in its rollups object: the list entry's two
+/// fields under their own names.
+#[derive(Serialize, Deserialize)]
+struct TextFactsDto {
+    fts_summary_agg: BTreeMap<String, FtsSummaryAggDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fts_length_totals: Option<BTreeMap<String, ColumnLengthStatsDto>>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct ColumnLengthStatsDto {
     total_tokens: u64,
@@ -2558,6 +2572,137 @@ fn decode_b64(s: &str, field: &'static str) -> Result<Vec<u8>, ListParseError> {
         .map_err(|source| ListParseError::Base64 { field, source })
 }
 
+/// A part's per-column full-text summaries in their wire form, by field id.
+fn fts_summaries_to_dto(
+    summaries: &BTreeMap<FieldId, FtsSummaryAgg>,
+) -> BTreeMap<String, FtsSummaryAggDto> {
+    summaries
+        .iter()
+        .map(|(k, v)| {
+            (
+                wire_key(*k),
+                FtsSummaryAggDto {
+                    term_bloom_union: v
+                        .term_bloom
+                        .as_ref()
+                        .map(|b| encode_b64(&b.to_bytes()))
+                        .unwrap_or_default(),
+                    n_terms_distinct: v.n_terms_distinct,
+                    term_range_union: v.term_range.as_ref().map(|(mn, mx)| TermRangeUnionDto {
+                        min: encode_b64(mn),
+                        max: encode_b64(mx),
+                    }),
+                    length_stats: v.length_stats.as_ref().map(length_stats_to_dto),
+                },
+            )
+        })
+        .collect()
+}
+
+/// The reverse of [`fts_summaries_to_dto`]; a key that names no column is
+/// left out.
+fn fts_summaries_from_dto(
+    dto: BTreeMap<String, FtsSummaryAggDto>,
+    legacy: Option<&LegacyNames>,
+) -> Result<BTreeMap<FieldId, FtsSummaryAgg>, ListParseError> {
+    let mut fts_summary_agg = BTreeMap::new();
+    for (k, v) in dto {
+        let Some(id) = parse_wire_key(&k, legacy) else {
+            continue;
+        };
+        fts_summary_agg.insert(
+            id,
+            FtsSummaryAgg {
+                term_bloom: {
+                    let bytes = decode_b64(&v.term_bloom_union, "term_bloom_union")?;
+                    // Empty ⇒ no bloom (the pruner conservatively keeps the
+                    // part). Non-empty but malformed ⇒ on-disk corruption,
+                    // surfaced as a parse error rather than masked as a valid
+                    // "always-keep" summary.
+                    if bytes.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            Bloom::from_bytes(&bytes)
+                                .ok_or(ListParseError::InvalidBloom(bytes.len()))?,
+                        )
+                    }
+                },
+                n_terms_distinct: v.n_terms_distinct,
+                term_range: match v.term_range_union {
+                    None => None,
+                    Some(tr) => Some((
+                        decode_b64(&tr.min, "term_range_union.min")?,
+                        decode_b64(&tr.max, "term_range_union.max")?,
+                    )),
+                },
+                length_stats: v.length_stats.map(length_stats_from_dto),
+                baked_avgdl: None,
+            },
+        );
+    }
+    Ok(fts_summary_agg)
+}
+
+/// A part's per-column token totals in their wire form, by field id.
+fn length_totals_to_dto(
+    totals: &BTreeMap<FieldId, ColumnLengthStats>,
+) -> BTreeMap<String, ColumnLengthStatsDto> {
+    totals
+        .iter()
+        .map(|(k, ls)| (wire_key(*k), length_stats_to_dto(ls)))
+        .collect()
+}
+
+/// The reverse of [`length_totals_to_dto`]; a key that names no column is
+/// left out.
+fn length_totals_from_dto(
+    dto: BTreeMap<String, ColumnLengthStatsDto>,
+    legacy: Option<&LegacyNames>,
+) -> BTreeMap<FieldId, ColumnLengthStats> {
+    dto.into_iter()
+        .filter_map(|(k, ls)| Some((parse_wire_key(&k, legacy)?, length_stats_from_dto(ls))))
+        .collect()
+}
+
+fn length_stats_to_dto(stats: &ColumnLengthStats) -> ColumnLengthStatsDto {
+    ColumnLengthStatsDto {
+        total_tokens: stats.total_tokens,
+        n_scored_docs: stats.n_scored_docs,
+    }
+}
+
+fn length_stats_from_dto(dto: ColumnLengthStatsDto) -> ColumnLengthStats {
+    ColumnLengthStats {
+        total_tokens: dto.total_tokens,
+        n_scored_docs: dto.n_scored_docs,
+    }
+}
+
+/// A part's full-text facts as they lie in its rollups object
+/// ([`super::rollups`]): the two maps the list carries inline, one JSON
+/// value. The same facts encode to the same bytes.
+pub(super) fn encode_text_facts(
+    summaries: &BTreeMap<FieldId, FtsSummaryAgg>,
+    length_totals: Option<&BTreeMap<FieldId, ColumnLengthStats>>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&TextFactsDto {
+        fts_summary_agg: fts_summaries_to_dto(summaries),
+        fts_length_totals: length_totals.map(length_totals_to_dto),
+    })
+}
+
+/// The reverse of [`encode_text_facts`].
+pub(super) fn decode_text_facts(bytes: &[u8]) -> Result<TextFacts, ListParseError> {
+    let dto: TextFactsDto = serde_json::from_slice(bytes)?;
+    Ok(TextFacts {
+        summaries: Arc::new(fts_summaries_from_dto(dto.fts_summary_agg, None)?),
+        length_totals: dto
+            .fts_length_totals
+            .map(|totals| Arc::new(length_totals_from_dto(totals, None))),
+    })
+}
+
 fn entry_to_dto(e: &ManifestPartEntry) -> Result<ManifestPartEntryDto, ListEncodeError> {
     // Rollups that live in their own object are named, not carried: the
     // object was written with the part, and a handle that could not read
@@ -2594,45 +2739,17 @@ fn entry_to_dto(e: &ManifestPartEntry) -> Result<ManifestPartEntryDto, ListEncod
         rollups_uri: stored.map(|r| r.uri.clone()),
         rollups_content_hash: stored.map(|r| encode_hash(&r.content_hash)),
         rollups_size_bytes: stored.map(|r| r.size_bytes),
-        fts_summary_agg: e
-            .fts_summary_agg
-            .iter()
-            .map(|(k, v)| {
-                (
-                    wire_key(*k),
-                    FtsSummaryAggDto {
-                        term_bloom_union: v
-                            .term_bloom
-                            .as_ref()
-                            .map(|b| encode_b64(&b.to_bytes()))
-                            .unwrap_or_default(),
-                        n_terms_distinct: v.n_terms_distinct,
-                        term_range_union: v.term_range.as_ref().map(|(mn, mx)| TermRangeUnionDto {
-                            min: encode_b64(mn),
-                            max: encode_b64(mx),
-                        }),
-                        length_stats: v.length_stats.map(|ls| ColumnLengthStatsDto {
-                            total_tokens: ls.total_tokens,
-                            n_scored_docs: ls.n_scored_docs,
-                        }),
-                    },
-                )
-            })
-            .collect(),
-        fts_length_totals: e.fts_length_totals.as_ref().map(|totals| {
-            totals
-                .iter()
-                .map(|(k, ls)| {
-                    (
-                        wire_key(*k),
-                        ColumnLengthStatsDto {
-                            total_tokens: ls.total_tokens,
-                            n_scored_docs: ls.n_scored_docs,
-                        },
-                    )
-                })
-                .collect()
-        }),
+        // Full-text facts in the part's rollups object are named with it.
+        fts_summary_agg: if e.rollups.holds_text() {
+            BTreeMap::new()
+        } else {
+            fts_summaries_to_dto(&e.fts_summary_agg)
+        },
+        fts_length_totals: if e.rollups.holds_text() {
+            None
+        } else {
+            e.fts_length_totals.as_deref().map(length_totals_to_dto)
+        },
     })
 }
 
@@ -2738,45 +2855,6 @@ fn entry_from_dto(
             },
         );
     }
-    let mut fts_summary_agg = BTreeMap::new();
-    for (k, v) in d.fts_summary_agg {
-        let Some(id) = parse_wire_key(&k, legacy) else {
-            continue;
-        };
-        fts_summary_agg.insert(
-            id,
-            FtsSummaryAgg {
-                term_bloom: {
-                    let bytes = decode_b64(&v.term_bloom_union, "term_bloom_union")?;
-                    // Empty ⇒ no bloom (the pruner conservatively keeps the
-                    // part). Non-empty but malformed ⇒ on-disk corruption,
-                    // surfaced as a parse error rather than masked as a valid
-                    // "always-keep" summary.
-                    if bytes.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            Bloom::from_bytes(&bytes)
-                                .ok_or(ListParseError::InvalidBloom(bytes.len()))?,
-                        )
-                    }
-                },
-                n_terms_distinct: v.n_terms_distinct,
-                term_range: match v.term_range_union {
-                    None => None,
-                    Some(tr) => Some((
-                        decode_b64(&tr.min, "term_range_union.min")?,
-                        decode_b64(&tr.max, "term_range_union.max")?,
-                    )),
-                },
-                length_stats: v.length_stats.map(|ls| ColumnLengthStats {
-                    total_tokens: ls.total_tokens,
-                    n_scored_docs: ls.n_scored_docs,
-                }),
-                baked_avgdl: None,
-            },
-        );
-    }
     Ok(ManifestPartEntry {
         part_id,
         uri: d.uri,
@@ -2833,22 +2911,10 @@ fn entry_from_dto(
             (lo, hi)
         },
         scalar_stats_agg: Arc::new(scalar_stats_agg),
-        fts_summary_agg: Arc::new(fts_summary_agg),
-        fts_length_totals: d.fts_length_totals.map(|totals| {
-            totals
-                .into_iter()
-                .filter_map(|(k, ls)| {
-                    Some((
-                        parse_wire_key(&k, legacy)?,
-                        ColumnLengthStats {
-                            total_tokens: ls.total_tokens,
-                            n_scored_docs: ls.n_scored_docs,
-                        },
-                    ))
-                })
-                .collect::<BTreeMap<_, _>>()
-                .into()
-        }),
+        fts_summary_agg: Arc::new(fts_summaries_from_dto(d.fts_summary_agg, legacy)?),
+        fts_length_totals: d
+            .fts_length_totals
+            .map(|totals| Arc::new(length_totals_from_dto(totals, legacy))),
     })
 }
 
@@ -6152,6 +6218,29 @@ mod tests {
         let decoded = decode(&bytes, &LegacyNames::none()).expect("decode");
         assert_eq!(decoded.parts[0].rollups, RollupsAt::Unread(rollups_ref()));
         assert!(decoded.parts[0].scalar_stats_agg.is_empty());
+        assert!(!list.parts[0].fts_summary_agg.is_empty());
+        assert!(
+            decoded.parts[0].fts_summary_agg.is_empty()
+                && decoded.parts[0].fts_length_totals.is_none(),
+            "no full-text facts carried"
+        );
+    }
+
+    /// A part whose object holds its bounds alone keeps its full-text facts
+    /// in the list, whether or not this handle could read the object.
+    #[test]
+    fn full_text_facts_outside_the_object_stay_in_the_list() {
+        for at in [RollupsAt::StoredBounds, RollupsAt::Unread] {
+            let mut list = rich_list(1);
+            list.parts[0].rollups = at(rollups_ref());
+            let bytes = encode(&list).expect("encode");
+            let decoded = decode(&bytes, &LegacyNames::none()).expect("decode");
+            assert_eq!(decoded.parts[0].rollups, RollupsAt::Unread(rollups_ref()));
+            assert_eq!(
+                decoded.parts[0].fts_summary_agg,
+                list.parts[0].fts_summary_agg
+            );
+        }
     }
 
     /// A part naming a rollups object by some of its three fields, or one
@@ -6706,8 +6795,36 @@ mod tests {
         into.insert(fid("col"), summary1);
         other.insert(fid("col"), summary2);
         FtsSummaryAgg::merge(&mut into, &other);
-        // Both had None blooms, result should be None (dropped)
-        assert!(into.is_empty());
+        let merged = into.get(&fid("col")).expect("the column stays");
+        assert!(merged.term_bloom.is_none(), "no bloom on either side");
+    }
+
+    /// Two bloom-less summaries, as a storage-backed table writes them, merge
+    /// into one that keeps the widened term range and the summed totals.
+    #[test]
+    fn fts_merge_without_blooms_keeps_the_term_range() {
+        let summary = |min: &[u8], max: &[u8], tokens: u64| FtsSummaryAgg {
+            term_bloom: None,
+            n_terms_distinct: 2,
+            term_range: Some((min.to_vec(), max.to_vec())),
+            length_stats: Some(ColumnLengthStats {
+                total_tokens: tokens,
+                n_scored_docs: 1,
+            }),
+            baked_avgdl: None,
+        };
+        let mut into = BTreeMap::from([(fid("col"), summary(b"b", b"d", 3))]);
+        let other = BTreeMap::from([(fid("col"), summary(b"a", b"c", 4))]);
+        FtsSummaryAgg::merge(&mut into, &other);
+        let merged = into.get(&fid("col")).expect("the column stays");
+        assert_eq!(merged.term_range, Some((b"a".to_vec(), b"d".to_vec())));
+        assert_eq!(
+            merged.length_stats,
+            Some(ColumnLengthStats {
+                total_tokens: 7,
+                n_scored_docs: 2,
+            })
+        );
     }
 
     /// The same columns counted two ways: on the native type, and with one
