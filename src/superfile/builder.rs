@@ -154,7 +154,7 @@ use crate::{
     },
     supertable::schema::{FieldId, field_id_of, map::FileSchemaMap, with_field_id},
     utils::{
-        names::positions_by_name,
+        names::{first_positions, positions_by_name},
         nulls::{null_row_bytes, share_null_columns},
         terms::validate_column_name,
         trace::{detail_span, record},
@@ -6263,23 +6263,17 @@ type RangeRegion = RangeStream<Box<dyn Read>>;
 /// the old column's values.
 fn range_specs_in(specs: Vec<RangeColumnSpec>, schema: &Schema) -> Vec<RangeColumnSpec> {
     // Per wanted id, the first field carrying it: one walk of `schema`, not one per spec.
-    let mut at: FxHashMap<u32, Option<usize>> = specs.iter().map(|s| (s.field_id, None)).collect();
-    let mut missing = at.len();
-    for (i, f) in schema.fields().iter().enumerate() {
-        if missing == 0 {
-            break;
-        }
-        if let Some(slot) = field_id_of(f).and_then(|id| at.get_mut(&id.0))
-            && slot.is_none()
-        {
-            *slot = Some(i);
-            missing -= 1;
-        }
-    }
+    let at = first_positions(
+        specs.iter().map(|spec| spec.field_id),
+        schema
+            .fields()
+            .iter()
+            .map(|f| field_id_of(f).map(|id| id.0)),
+    );
     specs
         .into_iter()
         .filter_map(|spec| {
-            let field = schema.field(at[&spec.field_id]?);
+            let field = schema.field(at[&spec.field_id]? as usize);
             (KeyKind::of(field.data_type()) == Some(spec.kind)).then(|| RangeColumnSpec {
                 name: field.name().clone(),
                 ..spec

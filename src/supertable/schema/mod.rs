@@ -36,7 +36,6 @@ use std::{
 };
 
 use arrow_schema::{DataType, Field, Schema};
-use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 use types::{data_type_from_keys, type_keys};
 
@@ -103,6 +102,11 @@ pub(crate) const DECIMAL128_PRECISION: u8 = 38;
 /// precision 38 and scale 0 the column behaves as a signed 128-bit
 /// integer for Arrow's comparison kernels and Parquet's statistics alike.
 pub(crate) const DECIMAL128_SCALE: i8 = 0;
+
+/// Columns from which a [`PhysicalSchema`] looks ids up through an index.
+/// A scan and the index tie at about this width and the index wins above
+/// it, so a narrower schema scans and holds no index.
+const INDEX_FROM_COLUMNS: usize = 64;
 
 /// Arrow field-metadata key parquet-rs maps to the Parquet `field_id`.
 /// Equal to `parquet::arrow::PARQUET_FIELD_ID_META_KEY`; spelled out so
@@ -1591,7 +1595,8 @@ mod tests {
 /// never needs the file's footer.
 #[derive(Clone, PartialEq)]
 pub struct PhysicalSchema {
-    /// Never changed once built: `by_id` indexes them on the first lookup.
+    /// Their ids never change once built: `by_id` indexes them on the first
+    /// lookup.
     columns: Vec<PhysicalColumn>,
     by_id: IdIndex,
 }
@@ -1604,15 +1609,27 @@ impl fmt::Debug for PhysicalSchema {
     }
 }
 
-/// Each field id's first position in a [`PhysicalSchema`]'s columns, built
-/// on the first lookup. Derived state: two schemas with the same columns
-/// are equal whatever each has built, and a clone builds its own.
-#[derive(Default)]
-struct IdIndex(OnceLock<FxHashMap<FieldId, u32>>);
+/// Each field id's first position in a [`PhysicalSchema`]'s columns, sorted
+/// by id, built on the first lookup of a schema of at least
+/// [`INDEX_FROM_COLUMNS`] columns: 8 bytes a column carrying an id, kept
+/// with the schema on its manifest entry. A narrower schema holds no cell,
+/// so it pays one word, not a cell it never fills: a table's files can
+/// carry thousands of distinct schemas. Derived state: two schemas with
+/// the same columns are equal whatever each has built, and a clone builds
+/// its own.
+struct IdIndex(Option<Box<OnceLock<Box<[(FieldId, u32)]>>>>);
+
+impl IdIndex {
+    /// The cell a schema of `n_columns` looks ids up through, none below
+    /// [`INDEX_FROM_COLUMNS`].
+    fn for_columns(n_columns: usize) -> Self {
+        Self((n_columns >= INDEX_FROM_COLUMNS).then(Box::default))
+    }
+}
 
 impl Clone for IdIndex {
     fn clone(&self) -> Self {
-        Self::default()
+        Self(self.0.as_ref().map(|_| Box::default()))
     }
 }
 
@@ -1655,8 +1672,8 @@ impl PhysicalSchema {
     /// A physical schema of exactly `columns`, in file order.
     pub fn new(columns: Vec<PhysicalColumn>) -> Self {
         Self {
+            by_id: IdIndex::for_columns(columns.len()),
             columns,
-            by_id: IdIndex::default(),
         }
     }
 
@@ -1679,18 +1696,22 @@ impl PhysicalSchema {
 
     /// The column with field id `id`, if the file holds one.
     pub fn column_by_id(&self, id: FieldId) -> Option<&PhysicalColumn> {
-        let by_id = self.by_id.0.get_or_init(|| {
+        let Some(cell) = &self.by_id.0 else {
+            return self.columns.iter().find(|c| c.id == Some(id));
+        };
+        let by_id = cell.get_or_init(|| {
             // Positions are kept as u32: no schema reaches 4 billion columns.
             debug_assert!(u32::try_from(self.columns.len()).is_ok());
-            let mut at = FxHashMap::default();
-            for (i, c) in self.columns.iter().enumerate() {
-                if let Some(id) = c.id {
-                    at.entry(id).or_insert(i as u32);
-                }
-            }
-            at
+            let mut at: Vec<(FieldId, u32)> = (self.columns.iter().enumerate())
+                .filter_map(|(i, c)| Some((c.id?, i as u32)))
+                .collect();
+            // A stable sort keeps each id's first column ahead of its repeats.
+            at.sort_by_key(|&(id, _)| id);
+            at.dedup_by_key(|&mut (id, _)| id);
+            at.into_boxed_slice()
         });
-        by_id.get(&id).map(|&i| &self.columns[i as usize])
+        let i = by_id.binary_search_by_key(&id, |&(id, _)| id).ok()?;
+        Some(&self.columns[by_id[i].1 as usize])
     }
 
     /// The column named `name`, if the file holds one.
@@ -2022,6 +2043,10 @@ mod physical_tests {
 
     use super::*;
 
+    /// Ids of the columns that pad a schema past [`INDEX_FROM_COLUMNS`], clear
+    /// of the ids the tests look up.
+    const FILLER_IDS_FROM: u32 = 1_000;
+
     fn column(name: &str, id: Option<u32>) -> PhysicalColumn {
         PhysicalColumn {
             name: name.to_string(),
@@ -2031,11 +2056,12 @@ mod physical_tests {
         }
     }
 
-    /// Looking a column up by id finds what a scan of the columns finds:
-    /// the first column carrying the id, none for an id no column carries,
-    /// in a clone of a schema already looked up, and after `resolved` the
-    /// ids it gave, even when the schema was looked up before. Building the
-    /// index changes neither equality nor the bytes.
+    /// Looking a column up by id finds what a scan of the columns finds, on
+    /// a narrow schema and on one wide enough to be indexed: the first column
+    /// carrying the id, none for an id no column carries, in a clone of a
+    /// schema already looked up, and after `resolved` the ids it gave, even
+    /// when the schema was looked up before. Building the index changes
+    /// neither equality nor the bytes.
     #[test]
     fn column_by_id_finds_what_a_scan_finds() {
         let ts = Arc::new(TableSchema::from_user_schema(&Schema::new(vec![
@@ -2043,37 +2069,48 @@ mod physical_tests {
             Field::new("b", DataType::Int64, true),
         ])));
         let legacy = LegacyNames::new(ts, "_id");
-        let physical = PhysicalSchema::new(vec![
+        let narrow = vec![
             column("x", Some(7)),
             column("a", None),
             column("y", Some(7)),
             column("_id", None),
             column("z", Some(3)),
-        ]);
-        let fresh = physical.clone();
+        ];
+        let filler = (narrow.len()..INDEX_FROM_COLUMNS).map(|i| {
+            let id = u32::try_from(i).expect("small") + FILLER_IDS_FROM;
+            column(&format!("f{i}"), Some(id))
+        });
+        let wide = narrow.iter().cloned().chain(filler).collect();
         let scan = |p: &PhysicalSchema, id: FieldId| {
             p.columns().iter().find(|c| c.id == Some(id)).map(from_ref)
         };
         let at = |p: &PhysicalSchema, id: FieldId| p.column_by_id(id).map(from_ref);
-        let ids = [0, 1, 2, 3, 7, 8, FieldId::ID_COLUMN.0].map(FieldId);
-        for id in ids {
-            assert_eq!(at(&physical, id), scan(&physical, id), "{id:?}");
-        }
-        assert_eq!(physical, fresh);
-        assert_eq!(physical.to_ipc(), fresh.to_ipc());
-        let cloned = physical.clone();
-        for id in ids {
-            assert_eq!(at(&cloned, id), scan(&cloned, id), "{id:?}");
-        }
+        let ids = [0, 1, 2, 3, 7, 8, FILLER_IDS_FROM + 10, FieldId::ID_COLUMN.0].map(FieldId);
+        for columns in [narrow, wide] {
+            let physical = PhysicalSchema::new(columns);
+            let fresh = physical.clone();
+            for id in ids {
+                assert_eq!(at(&physical, id), scan(&physical, id), "{id:?}");
+            }
+            let wide_enough = physical.columns().len() >= INDEX_FROM_COLUMNS;
+            let built = physical.by_id.0.as_ref().and_then(|cell| cell.get());
+            assert_eq!(built.is_some(), wide_enough);
+            assert_eq!(physical, fresh);
+            assert_eq!(physical.to_ipc(), fresh.to_ipc());
+            let cloned = physical.clone();
+            for id in ids {
+                assert_eq!(at(&cloned, id), scan(&cloned, id), "{id:?}");
+            }
 
-        let resolved = physical.resolved(&legacy);
-        assert_eq!(
-            resolved.column_by_id(FieldId(1)).map(|c| c.name.as_str()),
-            Some("a")
-        );
-        for id in ids {
-            assert_eq!(at(&resolved, id), scan(&resolved, id), "{id:?}");
+            let resolved = physical.resolved(&legacy);
+            assert_eq!(
+                resolved.column_by_id(FieldId(1)).map(|c| c.name.as_str()),
+                Some("a")
+            );
+            for id in ids {
+                assert_eq!(at(&resolved, id), scan(&resolved, id), "{id:?}");
+            }
+            assert_eq!(resolved, fresh.resolved(&legacy));
         }
-        assert_eq!(resolved, fresh.resolved(&legacy));
     }
 }
