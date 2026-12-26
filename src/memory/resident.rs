@@ -48,8 +48,8 @@ use crate::{
     config,
     runtime_bridge::collect_on_query_workers,
     runtime_metrics::rss::{
-        cgroup_memory_limit_bytes, purge_allocator, purge_at_once, status_anon_rss_bytes,
-        total_memory_bytes,
+        cgroup_memory_limit_bytes, cgroup_v1_memory_limit_bytes, purge_allocator, purge_at_once,
+        status_anon_rss_bytes, total_memory_bytes,
     },
 };
 
@@ -166,12 +166,21 @@ pub(crate) fn process_limit() -> Option<u64> {
     (limit != NO_LIMIT).then_some(limit)
 }
 
-/// The process's SQL memory limit, else the host's memory (read once);
-/// `None` when neither is known. What a cache sized from memory takes its
-/// share of.
+/// The process's SQL memory limit, else the host's memory, or a cgroup v1
+/// container's ceiling where it is lower (read once); `None` when none is
+/// known. What a cache sized from memory takes its share of: a container
+/// whose ceiling the host's figures don't show must not size a cache past it.
 pub(crate) fn memory_limit() -> Option<u64> {
     static HOST: OnceLock<Option<u64>> = OnceLock::new();
-    process_limit().or_else(|| *HOST.get_or_init(total_memory_bytes))
+    process_limit().or_else(|| {
+        *HOST.get_or_init(|| {
+            let v1 = cgroup_v1_memory_limit_bytes();
+            match (total_memory_bytes(), v1) {
+                (Some(host), Some(v1)) => Some(host.min(v1)),
+                (host, v1) => host.or(v1),
+            }
+        })
+    })
 }
 
 /// `percent` of `bytes`, computed wide so it neither overflows nor rounds
