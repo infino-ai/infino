@@ -4,7 +4,9 @@
 //! cache, but not together, reads one of them through the cache and the
 //! other through the Parquet scan: kept together, each scan would push out
 //! the columns the other kept, and every run would decode them all again.
-//! Read alone, each table reads through the cache. Its own binary, because
+//! Read alone, each table reads through the cache, and so do both sides of
+//! a table joined with itself, whose columns are one copy in the cache.
+//! Its own binary, because
 //! the host configuration (and with it the process's decoded-column cache)
 //! is read once per process.
 #![deny(clippy::unwrap_used)]
@@ -112,5 +114,17 @@ fn a_join_whose_columns_fit_the_cache_only_apart_keeps_one_side() {
         let joined = explain_text(&conn, "EXPLAIN", &join());
         assert_eq!(joined.matches(CACHED_SCAN).count(), 1, "{run}: {joined}");
         assert_eq!(joined.matches(PARQUET_SCAN).count(), 1, "{run}: {joined}");
+    }
+
+    // A table joined with itself: both sides keep the same columns, one copy
+    // of which fits, so both read through the cache.
+    let self_join = format!(
+        "SELECT count(*) AS n FROM a x JOIN a y ON x.k = y.k \
+         WHERE x.v % {A_EVERY} = 0 AND y.v % {B_EVERY} = 0"
+    );
+    for run in ["first", "second"] {
+        assert_eq!(count_of(&conn, &self_join), expected(), "{run} run");
+        let joined = explain_text(&conn, "EXPLAIN", &self_join);
+        assert_eq!(joined.matches(CACHED_SCAN).count(), 2, "{run}: {joined}");
     }
 }

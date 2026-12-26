@@ -19,8 +19,10 @@
 //! ```
 //!
 //! While they don't fit together, the scan keeping the most hands its place
-//! back to the Parquet scan it stands in for. The rule runs before every
-//! other, so DataFusion's own rules and ours see the scan the statement runs.
+//! back to the Parquet scan it stands in for. A column two scans of one
+//! table both keep (a self-join's) is one copy in the cache, and counts
+//! once. The rule runs before every other, so DataFusion's own rules and
+//! ours see the scan the statement runs.
 
 use std::{cmp::Reverse, collections::HashMap, sync::Arc};
 
@@ -58,20 +60,38 @@ fn cache_id(cache: &Arc<DecodedColumnCache>) -> usize {
     Arc::as_ptr(cache) as usize
 }
 
+/// The bytes `scans` keep together, a column several keep counted once at
+/// the most any of them takes.
+fn kept_once<'a>(scans: impl Iterator<Item = &'a HashMap<(usize, String), usize>>) -> usize {
+    let mut columns: HashMap<&(usize, String), usize> = HashMap::new();
+    for scan in scans {
+        for (column, &bytes) in scan {
+            let most = columns.entry(column).or_default();
+            *most = (*most).max(bytes);
+        }
+    }
+    columns.values().copied().fold(0, usize::saturating_add)
+}
+
 impl PhysicalOptimizerRule for CachedScansWithinBudget {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        // Each scan of kept columns, in plan order, with its cache and bytes.
-        let mut scans: Vec<(usize, usize, usize)> = Vec::new();
+        // Each scan of kept columns, in plan order: its cache, its bytes, and
+        // what each column it keeps takes.
+        let mut scans: Vec<(usize, usize, HashMap<(usize, String), usize>)> = Vec::new();
         let mut budgets: HashMap<usize, usize> = HashMap::new();
         plan.apply(|node| {
             if let Some(cached) = cached_scan(node) {
                 let cache = cache_id(cached.cache());
                 budgets.insert(cache, cached.cache().max_bytes());
-                scans.push((scans.len(), cache, cached.kept_bytes()));
+                let columns = cached
+                    .kept_columns()
+                    .map(|((table, column), bytes)| ((table, column.to_owned()), bytes))
+                    .collect();
+                scans.push((cache, cached.kept_bytes(), columns));
                 return Ok(TreeNodeRecursion::Jump);
             }
             Ok(TreeNodeRecursion::Continue)
@@ -79,19 +99,19 @@ impl PhysicalOptimizerRule for CachedScansWithinBudget {
         if scans.len() < 2 {
             return Ok(plan);
         }
-        // Per cache, give back the largest scans until the rest fit.
+        // Per cache, give back the largest scans until the columns the rest
+        // keep, each counted once, fit.
         let mut given_back = vec![false; scans.len()];
         for (&cache, &budget) in &budgets {
-            let mut kept: Vec<&(usize, usize, usize)> =
-                scans.iter().filter(|(_, c, _)| *c == cache).collect();
-            let mut total: usize = kept.iter().map(|(_, _, bytes)| bytes).sum();
-            kept.sort_by_key(|(_, _, bytes)| Reverse(*bytes));
-            for &&(index, _, bytes) in &kept {
-                if total <= budget {
+            let mut kept: Vec<usize> = (0..scans.len())
+                .filter(|&index| scans[index].0 == cache)
+                .collect();
+            kept.sort_by_key(|&index| Reverse(scans[index].1));
+            for at in 0..kept.len() {
+                if kept_once(kept[at..].iter().map(|&index| &scans[index].2)) <= budget {
                     break;
                 }
-                given_back[index] = true;
-                total -= bytes;
+                given_back[kept[at]] = true;
             }
         }
         if !given_back.contains(&true) {

@@ -91,7 +91,7 @@
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
-    fmt,
+    fmt, iter,
     ops::Range,
     option::IntoIter,
     sync::{Arc, Mutex, PoisonError},
@@ -360,9 +360,9 @@ struct ScanContext {
 pub(crate) struct CachedScanExec {
     context: Arc<ScanContext>,
     units: Arc<[RowGroupUnit]>,
-    /// About how many bytes the columns this scan keeps take decoded
-    /// ([`decoded_bytes`]).
-    kept_bytes: usize,
+    /// About how many bytes each column this scan keeps takes decoded, in
+    /// its schema's order ([`decoded_bytes`]); none when it keeps none.
+    kept_bytes: Vec<usize>,
     /// Row groups the `WHERE` ruled out by their statistics.
     pruned: usize,
     partitions: usize,
@@ -1271,23 +1271,24 @@ impl CachedScanExec {
                 &dictionaries,
             )
         };
+        let total = |bytes: &[usize]| bytes.iter().copied().fold(0, usize::saturating_add);
         let mut kept_bytes = kept(&units);
         let mut keeps_columns = true;
         // Row groups a scan read some rows of before don't need keeping:
         // their chosen rows are read from the pages again, as the first time.
-        if kept_bytes > cache.max_bytes() {
+        if total(&kept_bytes) > cache.max_bytes() {
             for &i in &promoted {
                 units[i].keep = false;
             }
             kept_bytes = kept(&units);
-            if kept_bytes > cache.max_bytes() {
+            if total(&kept_bytes) > cache.max_bytes() {
                 if !matches_only {
                     return None;
                 }
                 for unit in &mut units {
                     unit.keep = false;
                 }
-                kept_bytes = 0;
+                kept_bytes = Vec::new();
                 keeps_columns = false;
             }
         }
@@ -1346,6 +1347,22 @@ impl CachedScanExec {
     /// About how many bytes the columns this scan keeps take decoded.
     pub(crate) fn kept_bytes(&self) -> usize {
         self.kept_bytes
+            .iter()
+            .copied()
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Each column this scan keeps, named by its table's snapshot and its
+    /// name, and about how many bytes it takes decoded: two scans of one
+    /// table in a statement keep one copy of a column they both read.
+    pub(crate) fn kept_columns(&self) -> impl Iterator<Item = ((usize, &str), usize)> {
+        let table = Arc::as_ptr(&self.context.manifest) as usize;
+        self.context
+            .schema
+            .fields()
+            .iter()
+            .zip(&self.kept_bytes)
+            .map(move |(field, &bytes)| ((table, field.name().as_str()), bytes))
     }
 
     /// The cache this scan reads and keeps its columns in.
@@ -1371,13 +1388,14 @@ impl CachedScanExec {
     }
 }
 
-/// About how many bytes the columns of `schema` take decoded over `units`'
-/// row groups (those a scan would keep), from the footers:
+/// About how many bytes each column of `schema` takes decoded over `units`'
+/// row groups (those a scan would keep), in the schema's order, from the
+/// footers:
 /// - a fixed-width column, its width per row;
 /// - any other, [`VIEW_BYTES_PER_ROW`] per row plus its values' bytes, which
 ///   the footer records unencoded (a dictionary-encoded column stores far
 ///   fewer bytes than it decodes to), or failing that its chunk's
-///   uncompressed size.
+///   uncompressed size, for each leaf under it (every field of a struct).
 ///
 /// A column a file holds under another name, after a rename, isn't found by
 /// this name and counts as nothing; the estimate decides only which scan
@@ -1386,56 +1404,58 @@ fn decoded_bytes<'a>(
     units: impl Iterator<Item = &'a RowGroupUnit>,
     schema: &Schema,
     dictionaries: &HashMap<SuperfileUri, Arc<[bool]>>,
-) -> usize {
-    units
-        .map(|unit| {
-            let dictionary = dictionaries.get(&unit.file.uri);
-            let meta = unit.file.reader.parquet_metadata();
-            let Some(row_group) = meta.row_groups().get(unit.row_group) else {
+) -> Vec<usize> {
+    let mut bytes = vec![0usize; schema.fields().len()];
+    for unit in units {
+        let dictionary = dictionaries.get(&unit.file.uri);
+        let meta = unit.file.reader.parquet_metadata();
+        let Some(row_group) = meta.row_groups().get(unit.row_group) else {
+            continue;
+        };
+        let rows = usize::try_from(row_group.num_rows()).unwrap_or(0);
+        let per_column = schema.fields().iter().enumerate().map(|(i, field)| {
+            let mut leaves = row_group.columns().iter().filter(|chunk| {
+                chunk
+                    .column_descr()
+                    .path()
+                    .parts()
+                    .first()
+                    .is_some_and(|root| root == field.name())
+            });
+            let Some(chunk) = leaves.next() else {
                 return 0;
             };
-            let rows = usize::try_from(row_group.num_rows()).unwrap_or(0);
-            schema
-                .fields()
-                .iter()
-                .enumerate()
-                .map(|(i, field)| {
-                    let Some(chunk) = row_group.columns().iter().find(|chunk| {
-                        chunk
-                            .column_descr()
-                            .path()
-                            .parts()
-                            .first()
-                            .is_some_and(|root| root == field.name())
-                    }) else {
-                        return 0;
-                    };
-                    if dictionary.is_some_and(|kept| kept[i]) {
-                        // The keys, and at most one value in
-                        // `DICTIONARY_ROWS_PER_VALUE` rows.
-                        let values = chunk
+            if dictionary.is_some_and(|kept| kept[i]) {
+                // The keys, and at most one value in
+                // `DICTIONARY_ROWS_PER_VALUE` rows.
+                let values = chunk
+                    .unencoded_byte_array_data_bytes()
+                    .unwrap_or_else(|| chunk.uncompressed_size());
+                return rows
+                    .saturating_mul(DICTIONARY_KEY_BYTES_PER_ROW)
+                    .saturating_add(
+                        usize::try_from(values).unwrap_or(0) / DICTIONARY_ROWS_PER_VALUE,
+                    );
+            }
+            match field.data_type().primitive_width() {
+                Some(width) => rows.saturating_mul(width),
+                None => iter::once(chunk)
+                    .chain(leaves)
+                    .map(|leaf| {
+                        let values = leaf
                             .unencoded_byte_array_data_bytes()
-                            .unwrap_or_else(|| chunk.uncompressed_size());
-                        return rows
-                            .saturating_mul(DICTIONARY_KEY_BYTES_PER_ROW)
-                            .saturating_add(
-                                usize::try_from(values).unwrap_or(0) / DICTIONARY_ROWS_PER_VALUE,
-                            );
-                    }
-                    match field.data_type().primitive_width() {
-                        Some(width) => rows.saturating_mul(width),
-                        None => {
-                            let values = chunk
-                                .unencoded_byte_array_data_bytes()
-                                .unwrap_or_else(|| chunk.uncompressed_size());
-                            rows.saturating_mul(VIEW_BYTES_PER_ROW)
-                                .saturating_add(usize::try_from(values).unwrap_or(0))
-                        }
-                    }
-                })
-                .sum::<usize>()
-        })
-        .sum()
+                            .unwrap_or_else(|| leaf.uncompressed_size());
+                        rows.saturating_mul(VIEW_BYTES_PER_ROW)
+                            .saturating_add(usize::try_from(values).unwrap_or(0))
+                    })
+                    .fold(0, usize::saturating_add),
+            }
+        });
+        for (total, column) in bytes.iter_mut().zip(per_column) {
+            *total = total.saturating_add(column);
+        }
+    }
+    bytes
 }
 
 /// For each file `units` read, which of `schema`'s columns the cache keeps as
@@ -3095,9 +3115,9 @@ mod tests {
     use arrow::{compute::cast, util::pretty::pretty_format_batches};
     use arrow_array::{
         Array, Decimal128Array, DictionaryArray, Int16Array, Int64Array, LargeStringArray,
-        StringArray,
+        StringArray, StructArray,
     };
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::{DataType, Field, Fields};
     use bytes::Bytes;
     use datafusion::{
         common::DFSchema,
@@ -3777,6 +3797,57 @@ mod tests {
     /// narrowed row group's few rows are read from its pages and kept only
     /// on its second read, so the first statement keeps the columns of the
     /// superfile read whole alone.
+    /// Rows of the struct-column table.
+    const STRUCT_ROWS: usize = 1_000;
+
+    /// Bytes of each row's long field.
+    const LONG_FIELD_BYTES: usize = 2_000;
+
+    /// A cache that holds the struct's short field over every row, and not
+    /// its long one.
+    const SHORT_FIELD_CACHE_BYTES: usize = 512 << 10;
+
+    /// A struct column counts every field against the cache, not only its
+    /// first: one whose later field doesn't fit is read by the Parquet scan.
+    #[test]
+    fn a_struct_column_counts_every_field_against_the_cache() {
+        let fields = Fields::from(vec![
+            Field::new("short", DataType::Utf8, false),
+            Field::new("long", DataType::Utf8, false),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("s", DataType::Struct(fields.clone()), false),
+        ]));
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let mut options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_storage(storage);
+        options.decoded_columns =
+            Some(Arc::new(DecodedColumnCache::eager(SHORT_FIELD_CACHE_BYTES)));
+        let st = Supertable::create(options).expect("create");
+        let short: ArrayRef = Arc::new(StringArray::from(vec!["x"; STRUCT_ROWS]));
+        let long: ArrayRef = Arc::new(StringArray::from(vec![
+            "y".repeat(LONG_FIELD_BYTES);
+            STRUCT_ROWS
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..STRUCT_ROWS as i64)),
+                Arc::new(StructArray::new(fields, vec![short, long], None)),
+            ],
+        )
+        .expect("batch");
+        let mut writer = st.writer().expect("writer");
+        writer.append(&batch).expect("append");
+        writer.commit().expect("commit");
+        let plan = explained(&st.reader().expect("reader"), "SELECT s FROM supertable");
+        assert!(!plan.contains("CachedScanExec"), "{plan}");
+    }
+
     /// A join's or aggregate's filter keeps checking rows through its trial
     /// whatever it keeps, then stops only if it kept nearly all of them; one
     /// that rules rows out keeps checking.
