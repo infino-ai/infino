@@ -66,6 +66,11 @@ const KEYS_ALIAS: &str = "__limited_group_keys";
 /// input a second time.
 const MANY_GROUPS: usize = 1 << 16;
 
+/// The rows a statement keeps must be at most this fraction of the groups
+/// estimated: the rule reads the input a second time to save aggregating
+/// the groups past the limit, which saves little when most groups are kept.
+const GROUPS_PER_ANSWER: usize = 16;
+
 /// Plans a `GROUP BY ... LIMIT k` with no `ORDER BY` as the aggregate of the
 /// first `k` groups' rows; see the module docs.
 #[derive(Debug, Default)]
@@ -119,7 +124,8 @@ fn limited_groups(limit: &Limit) -> DfResult<Option<LogicalPlan>> {
     }
     let answers = skip.saturating_add(fetch);
     match estimated_groups(&aggregate.input, &keys) {
-        Some(groups) if groups >= MANY_GROUPS && groups > answers => {}
+        Some(groups)
+            if groups >= MANY_GROUPS && answers.saturating_mul(GROUPS_PER_ANSWER) <= groups => {}
         _ => return Ok(None),
     }
     let first_keys = LogicalPlanBuilder::from(aggregate.input.as_ref().clone())
@@ -182,14 +188,21 @@ fn key_columns(aggregate: &Aggregate) -> Option<Vec<Column>> {
 
 /// How many groups `keys` form over `input`, estimated as the product of
 /// each key's distinct count in the one table `input` scans; `None` when
-/// `input` scans anything but one of our tables, or a key has no estimate
-/// (one a projection renamed, say).
+/// `input` scans anything but one of our tables, a key has no estimate (one
+/// a projection renamed, say), or a `WHERE` filters the rows: the counts are
+/// the whole table's, and a selective `WHERE` leaves far fewer groups.
 fn estimated_groups(input: &LogicalPlan, keys: &[Column]) -> Option<usize> {
     let mut scans = Vec::new();
+    let mut filtered = false;
     input
         .apply(|node| {
-            if let LogicalPlan::TableScan(scan) = node {
-                scans.push(scan);
+            match node {
+                LogicalPlan::TableScan(scan) => {
+                    filtered |= !scan.filters.is_empty();
+                    scans.push(scan);
+                }
+                LogicalPlan::Filter(_) => filtered = true,
+                _ => {}
             }
             Ok(TreeNodeRecursion::Continue)
         })
@@ -197,6 +210,9 @@ fn estimated_groups(input: &LogicalPlan, keys: &[Column]) -> Option<usize> {
     let [scan] = scans.as_slice() else {
         return None;
     };
+    if filtered {
+        return None;
+    }
     let provider = supertable_provider(&scan.source)?;
     keys.iter().try_fold(1usize, |groups, key| {
         Some(groups.saturating_mul(provider.distinct_estimate(&key.name)?))

@@ -4,11 +4,12 @@
 //! there are fewer), each with the aggregate a full `GROUP BY` gives it:
 //! over keys that recur in other files, null keys, a `WHERE`, an `OFFSET`,
 //! and a projection that reorders the output. Over keys estimated to form
-//! many groups it is planned over the rows of the first keys found; over
-//! few groups, under a volatile `WHERE` (which would not read the same rows
-//! twice), an `ORDER BY`, a `HAVING` or a key computed from a column, it is
-//! planned as written, and a count the manifest's statistics answer stays
-//! so answered.
+//! many groups, with no `WHERE` and a limit of a small share of them, it is
+//! planned over the rows of the first keys found; over few groups, under a
+//! `WHERE` (which may leave far fewer groups than the table holds), with a
+//! limit near the groups' number, under an `ORDER BY`, a `HAVING` or a key
+//! computed from a column, it is planned as written, and a count the
+//! manifest's statistics answer stays so answered.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -97,7 +98,7 @@ fn a_group_by_under_a_limit_returns_whole_groups() {
     // how many groups the limit allows, whether it reads the first keys'
     // rows)
     let nulls = format!("SELECT COUNT(*) AS n, a FROM t WHERE a IS NULL OR v < {FEW_V} GROUP BY a");
-    let cases: [(&str, &str, Vec<usize>, usize, bool); 7] = [
+    let cases: [(&str, &str, Vec<usize>, usize, bool); 8] = [
         (
             "SELECT a, b, COUNT(*) AS n FROM t GROUP BY a, b LIMIT 10",
             "SELECT a, b, COUNT(*) AS n FROM t GROUP BY a, b",
@@ -117,7 +118,7 @@ fn a_group_by_under_a_limit_returns_whole_groups() {
             "SELECT a, COUNT(*) AS n FROM t WHERE v % 3 = 0 GROUP BY a",
             vec![0],
             6,
-            true,
+            false,
         ),
         (
             "SELECT a, b, COUNT(*) AS n FROM t GROUP BY a, b LIMIT 5 OFFSET 3",
@@ -128,7 +129,15 @@ fn a_group_by_under_a_limit_returns_whole_groups() {
         ),
         // The null key's group among the few the `WHERE` keeps, all of
         // them under the limit.
-        (&format!("{nulls} LIMIT 50"), &nulls, vec![1], 50, true),
+        (&format!("{nulls} LIMIT 50"), &nulls, vec![1], 50, false),
+        // A limit near the groups' number: most groups are kept anyway.
+        (
+            "SELECT a, COUNT(*) AS n FROM t GROUP BY a LIMIT 20000",
+            "SELECT a, COUNT(*) AS n FROM t GROUP BY a",
+            vec![0],
+            20_000,
+            false,
+        ),
         // Few groups: the first keys would not stop the input.
         (
             "SELECT b, COUNT(*) AS n FROM t WHERE v % 2 = 0 GROUP BY b LIMIT 3",
