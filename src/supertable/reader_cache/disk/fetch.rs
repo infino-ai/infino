@@ -1846,6 +1846,12 @@ async fn lazy_background_fill(
     } else {
         store.cache_path(uri)
     };
+    // Without its vector blob a copy can't take a whole copy's landing check below: give it the
+    // same checks, the vector blob aside.
+    if holed && store.config.crc_verification.verifies_on_landing() {
+        let (_, mapped) = mmap_readonly_with_handle(tmp)?;
+        SuperfileReader::check_without_vectors(mapped)?;
+    }
 
     // No entry holds the file: leave the download on disk, and the next read opens it from there.
     // The lazy entry's footer is already decoded: the swapped-in reader shares it.
@@ -2129,6 +2135,7 @@ mod tests {
     use tracing::Level;
 
     use crate::{
+        config::CrcVerification,
         memory::{ConnectionMemoryBudget, Reservation},
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
@@ -3141,6 +3148,65 @@ mod tests {
         assert!(fill.failed_at_us.get().is_some(), "it failed");
         assert_eq!(leftover_tempfiles(&store), 0);
         store.assert_budget_consistent();
+    }
+
+    /// A copy missing its vector blob gets a whole copy's landing checks, the vector blob aside: a
+    /// clean one lands with its hole and one with a corrupt full-text byte does not, while with the
+    /// checks off the corrupt one lands unchecked.
+    #[tokio::test]
+    async fn a_holed_copy_gets_a_whole_copys_landing_checks() {
+        let clean = tiny_text_vector_superfile_bytes();
+        let corrupt = flip_a_byte_only_crcs_notice(&clean);
+        for (policy, bytes, lands) in [
+            (CrcVerification::Auto, corrupt.clone(), false),
+            (CrcVerification::Auto, clean, true),
+            (CrcVerification::Never, corrupt, true),
+        ] {
+            let (_dir, store, _storage) = recording_store_with(None, |cfg| {
+                cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
+                cfg.crc_verification = policy;
+            });
+            let uri = SuperfileUri::new_v4();
+            put_superfile(&store, &uri, bytes).await;
+            drop(
+                store
+                    .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Warm)
+                    .await
+                    .expect("warm open"),
+            );
+            store
+                .wait_until_fills_settled(PROMOTE_TIMEOUT)
+                .await
+                .expect("the download ends");
+            assert_eq!(
+                store.hole_path(&uri).exists(),
+                lands,
+                "{policy:?}: lands {lands}"
+            );
+            assert!(!store.cache_path(&uri).exists(), "never as a whole copy");
+            assert_eq!(leftover_tempfiles(&store), 0);
+            store.assert_budget_consistent();
+        }
+    }
+
+    /// `bytes` with one byte of its full-text blob flipped that an open without checks reads
+    /// clean: damage only the section CRCs notice.
+    fn flip_a_byte_only_crcs_notice(bytes: &Bytes) -> Bytes {
+        let kv_map = footer::read_kv_metadata(bytes).expect("key-value metadata");
+        let at = |key: &str| kv_map[key].parse::<usize>().expect("an offset");
+        let fts = at(kv::FTS_OFFSET)..at(kv::FTS_OFFSET) + at(kv::FTS_LENGTH);
+        fts.into_iter()
+            .map(|at| {
+                let mut flipped = bytes.to_vec();
+                flipped[at] ^= 0xff;
+                Bytes::from(flipped)
+            })
+            .find(|flipped| {
+                SuperfileReader::open_with(flipped.clone(), OpenOptions { verify_crc: false })
+                    .is_ok()
+                    && SuperfileReader::check_without_vectors(flipped.clone()).is_err()
+            })
+            .expect("a byte only the CRCs notice")
     }
 
     /// A download landing on disk replaces an older copy under the other name, so no file is left
