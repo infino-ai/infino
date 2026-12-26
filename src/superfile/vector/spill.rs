@@ -29,7 +29,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{BufReader, BufWriter, Error, ErrorKind, Read, Write},
+    io::{BufReader, BufWriter, Error, ErrorKind, Read, Seek, SeekFrom, Write},
     mem::size_of,
     path::{Path, PathBuf},
     sync::Arc,
@@ -394,6 +394,40 @@ impl SpilledCellRows {
 
     pub(crate) fn reader(&self) -> Result<MaterializedRowSpillReader, BuildError> {
         MaterializedRowSpillReader::open(self)
+    }
+
+    /// The cell's quantizer table, which [`Self::read_rows`] decodes rows
+    /// with: read once and shared by every read of the cell.
+    pub(crate) fn quantizers(&self) -> Result<Vec<(Arc<[f32]>, Arc<[f32]>)>, BuildError> {
+        read_spilled_quantizers(self)
+    }
+
+    /// Up to `max_rows` rows from row `start` on, decoded with `quants` from
+    /// [`Self::quantizers`]. Every record has the same length, so the read
+    /// seeks straight to it, on a handle of its own: reads of one cell can
+    /// run at once.
+    pub(crate) fn read_rows(
+        &self,
+        quants: &[(Arc<[f32]>, Arc<[f32]>)],
+        start: usize,
+        max_rows: usize,
+    ) -> Result<Vec<MaterializedIvfRow>, BuildError> {
+        let take = self.n_rows().saturating_sub(start).min(max_rows);
+        let record = record_bytes(self.dim, self.rabitq_len, self.rerank_codec) as u64;
+        let mut file = File::open(&self.rows_path)?;
+        file.seek(SeekFrom::Start(start as u64 * record))?;
+        let mut reader = BufReader::new(file);
+        (0..take)
+            .map(|_| {
+                read_spilled_row(
+                    &mut reader,
+                    quants,
+                    self.dim,
+                    self.rabitq_len,
+                    self.rerank_codec,
+                )
+            })
+            .collect()
     }
 
     /// Delete both backing files. Called after the cell superfile is built
