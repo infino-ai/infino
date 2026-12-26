@@ -47,7 +47,10 @@ use datafusion::{
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
         session_state::SessionStateBuilder,
     },
-    physical_optimizer::optimizer::PhysicalOptimizer,
+    physical_optimizer::{
+        PhysicalOptimizerRule, optimizer::PhysicalOptimizer,
+        projection_pushdown::ProjectionPushdown,
+    },
     prelude::{SessionConfig, SessionContext},
 };
 use tracing::warn;
@@ -63,6 +66,7 @@ use crate::{
             json_paths_scan::JsonPathsIntoScan,
             limit_stage::StageLimitGathers,
             read_ahead_rule::ReadAheadUnderLimit,
+            requirements_hold::RestoreRequirements,
             scan_order::ScanOrderUnderLimit,
             sorted_root::KeepSortedRoot,
             topk_row_filter::RowFilterUnderTopK,
@@ -312,12 +316,14 @@ pub(crate) fn budgeted_session_context(
     // reflects exactly the tables registered into the session.
     config.options_mut().catalog.information_schema = true;
 
-    // DataFusion's rules, with ours at both ends:
+    // DataFusion's rules, with ours before, between and after them:
     //  - `RowFilterUnderTopK` first, so DataFusion's filter pushdown sees the
     //    marked scans and drops their `FilterExec`.
     //  - `IdOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
     //    scans of kept columns, so the filter pushdown that hands a top-k's
     //    bound to the scan finds it already reading in id order.
+    //  - `RestoreRequirements` right after DataFusion's first projection
+    //    pushdown, which can leave a sort without a column it needs.
     //  - `RightSizeJoinBuild` after DataFusion's, for two reasons: its node
     //    passes no filter or projection down, so it must not be in the plan
     //    while DataFusion pushes those into a join's build side, and
@@ -349,6 +355,10 @@ pub(crate) fn budgeted_session_context(
     //    to mark the scans a `LIMIT` or top-k can stop early, so their
     //    read-ahead holds to what they read.
     let mut rules = PhysicalOptimizer::new().rules;
+    let pushdown = ProjectionPushdown::new();
+    if let Some(first) = rules.iter().position(|rule| rule.name() == pushdown.name()) {
+        rules.insert(first + 1, Arc::new(RestoreRequirements));
+    }
     rules.insert(0, Arc::new(RowFilterUnderTopK));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
     rules.push(Arc::new(RightSizeJoinBuild));

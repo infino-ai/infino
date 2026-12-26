@@ -55,6 +55,7 @@ pub(crate) mod range_counts;
 pub(crate) mod range_top_k;
 pub(crate) mod read_ahead;
 pub(crate) mod read_ahead_rule;
+pub(crate) mod requirements_hold;
 pub(crate) mod scalar_cache;
 pub(crate) mod scan_order;
 pub(crate) mod schema_adapter;
