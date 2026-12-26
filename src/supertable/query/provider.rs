@@ -5312,20 +5312,34 @@ impl SupertableProvider {
     /// `recorded` holds what this call's footer derives copied of some files' statistics. Those
     /// are folded from the copies, at each file's turn, so the fold reads the same values in the
     /// same order as a walk would; the other columns are walked.
-    /// An estimate of how many distinct values `column` holds across the
-    /// table, from the statistics the manifest keeps of each superfile;
+    /// An estimate of how many distinct values each of `columns` holds
+    /// across the table, from the distinct sketches the manifest keeps of
+    /// each superfile, folded in one walk of the superfiles for them all and
+    /// reading no deleted rows (an estimate counts the values written);
     /// `None` when the manifest is only partly loaded, the table has no such
-    /// column, or its statistics give no estimate.
-    pub(crate) fn distinct_estimate(&self, column: &str) -> Option<usize> {
+    /// column, a column was retyped since some file's statistics were
+    /// written, or the statistics give no estimate.
+    pub(crate) fn distinct_estimates(&self, columns: &[&str]) -> Option<Vec<usize>> {
         let entries = self.manifest.complete_flat_superfiles()?;
-        let at = self.schema.index_of(column).ok()?;
-        let statistics = self.statistics_for(entries, &|name| name == column, None);
-        statistics
-            .column_statistics
-            .get(at)?
-            .distinct_count
-            .get_value()
-            .copied()
+        let ids = columns
+            .iter()
+            .map(|name| {
+                let column = self.manifest.field_id(name)?;
+                let guard = ColumnTypeGuard::new(&self.manifest, column);
+                let stale = guard.aggregates_mix_types()
+                    || entries.iter().any(|entry| guard.stats_are_stale(entry));
+                (!stale).then_some(column)
+            })
+            .collect::<Option<Vec<FieldId>>>()?;
+        let mut folds: Vec<DistinctFold> = ids.iter().map(|_| DistinctFold::default()).collect();
+        let mut walk = SectionWalkHold::default();
+        for entry in entries {
+            walk.enter(entry, &ids);
+            for (fold, &column) in folds.iter_mut().zip(&ids) {
+                fold.add(entry.scalar_stats.column(column).as_ref());
+            }
+        }
+        folds.into_iter().map(DistinctFold::finish).collect()
     }
 
     fn statistics_for(

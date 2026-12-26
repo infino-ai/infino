@@ -214,9 +214,9 @@ fn estimated_groups(input: &LogicalPlan, keys: &[Column]) -> Option<usize> {
         return None;
     }
     let provider = supertable_provider(&scan.source)?;
-    keys.iter().try_fold(1usize, |groups, key| {
-        Some(groups.saturating_mul(provider.distinct_estimate(&key.name)?))
-    })
+    let names: Vec<&str> = keys.iter().map(|key| key.name.as_str()).collect();
+    let estimates = provider.distinct_estimates(&names)?;
+    Some(estimates.into_iter().fold(1usize, usize::saturating_mul))
 }
 
 /// Whether `plan` gives the same rows each time it runs: built only of
