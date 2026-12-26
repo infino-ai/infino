@@ -711,6 +711,16 @@ struct Node {
     path: Range<usize>,
     values: Values<Range<usize>>,
     value_type: ValueType,
+    /// The words of the node's field text ([`field_texts`]).
+    words: u64,
+}
+
+/// An array at a key path, while the walk reads its elements: the node it
+/// is, and whether an element so far is an object or an array, which makes
+/// the field's text the array as written.
+struct OpenArray {
+    node: usize,
+    nested: bool,
 }
 
 /// One document's key-path nodes, as the walk reports them.
@@ -721,6 +731,11 @@ struct Row {
     nodes: Vec<Node>,
     irregular: bool,
     broken: bool,
+    /// The array at a key path whose elements the walk is reading.
+    array: Option<OpenArray>,
+    /// Whether the text holds the document alone, nothing after it: only
+    /// then does it have field texts.
+    alone: bool,
 }
 
 impl Row {
@@ -730,8 +745,27 @@ impl Row {
         self.nodes.clear();
         self.irregular = false;
         self.broken = false;
+        self.array = None;
+        self.alone = false;
         if let Some(text) = text {
             flatten(text, self);
+        }
+    }
+
+    /// Count the element `node` at `path` into the words of the open array
+    /// it is an element of, if any.
+    fn element(&mut self, path: &str, node: JsonNode<'_>) {
+        let Some(open) = self.array.as_mut() else {
+            return;
+        };
+        let array = &self.nodes[open.node];
+        let of_open = path.strip_prefix(&self.paths[array.path.clone()]) == Some("[]");
+        if !of_open || open.nested {
+            return;
+        }
+        match node {
+            JsonNode::Object | JsonNode::Array => open.nested = true,
+            _ => self.nodes[open.node].words += node_words(node),
         }
     }
 
@@ -765,9 +799,21 @@ impl Row {
     }
 }
 
+/// The words of a node's text, for a node that is a field or an element
+/// of one: a string unescaped, a number as written, a bool by name.
+fn node_words(node: JsonNode<'_>) -> u64 {
+    match node {
+        JsonNode::String { value, .. } => word_count(value),
+        JsonNode::Number(written) => std::str::from_utf8(written).map_or(0, word_count),
+        JsonNode::Bool(value) => word_count(if value { "true" } else { "false" }),
+        JsonNode::Object | JsonNode::Array | JsonNode::Null => 0,
+    }
+}
+
 impl FlattenVisitor for Row {
     fn node(&mut self, path: &str, node: JsonNode<'_>, _ordinal: usize) {
         if !is_key_path(path) {
+            self.element(path, node);
             return;
         }
         let start = self.paths.len();
@@ -788,7 +834,31 @@ impl FlattenVisitor for Row {
                 str,
             },
             value_type,
+            words: node_words(node),
         });
+        if node == JsonNode::Array {
+            self.array = Some(OpenArray {
+                node: self.nodes.len() - 1,
+                nested: false,
+            });
+        }
+    }
+
+    fn array_end(&mut self, path: &str, written: &[u8]) {
+        if !is_key_path(path) {
+            return;
+        }
+        // An array at a key path holds no other: the one ending is the
+        // open one.
+        if let Some(open) = self.array.take()
+            && open.nested
+        {
+            self.nodes[open.node].words = std::str::from_utf8(written).map_or(0, word_count);
+        }
+    }
+
+    fn root_end(&mut self, alone: bool) {
+        self.alone = alone;
     }
 
     fn too_deep(&mut self, _path: &str) {
@@ -938,6 +1008,10 @@ impl ColumnPass {
                 stats.rows_present += 1;
                 stats.add(&values);
                 stats.types.add(Some(node.value_type));
+                if row.alone && node.words > 0 {
+                    stats.text.rows += 1;
+                    stats.text.words += node.words;
+                }
             }
         } else {
             self.irregular_rows += 1;
@@ -949,17 +1023,15 @@ impl ColumnPass {
                 stats.add(&values);
                 stats.types.add(find_type(text, path));
             }
+            self.add_words(text, row);
         }
-        self.add_words(text, row);
     }
 
-    /// Count the words of each field of `text` ([`field_texts`]) at a path
-    /// the walk reported in `row`, so every path counted is one the
-    /// dictionary lists.
-    fn add_words(&mut self, text: Option<&str>, row: &Row) {
-        let Some(text) = text else {
-            return;
-        };
+    /// Count the words of each field of an irregular row's `text`
+    /// ([`field_texts`]) at a path the walk reported in `row`, so every path
+    /// counted is one the dictionary lists. A regular row's words are its
+    /// walk's nodes' own ([`Node::words`]).
+    fn add_words(&mut self, text: &str, row: &Row) {
         if row.nodes.is_empty() {
             return;
         }

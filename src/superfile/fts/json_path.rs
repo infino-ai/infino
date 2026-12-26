@@ -684,6 +684,14 @@ pub(crate) trait FlattenVisitor {
     /// [`Self::positions`] asks for it.
     fn positioned(&mut self, _path: &str, _node: JsonNode<'_>, _ordinal: usize) {}
 
+    /// The array [`Self::node`] was given at `path` ends, after its
+    /// elements: `written` is the array as the text writes it.
+    fn array_end(&mut self, _path: &str, _written: &[u8]) {}
+
+    /// The walk read the whole root without a break; `alone` says whether
+    /// only whitespace follows it, as a well-formed document has.
+    fn root_end(&mut self, _alone: bool) {}
+
     /// A node at `path` nested past [`MAX_DEPTH`]: the walk does not enter
     /// it, so neither it nor anything below it is reported as a node.
     fn too_deep(&mut self, path: &str);
@@ -721,6 +729,8 @@ pub(crate) fn flatten<V: FlattenVisitor>(text: &str, visitor: &mut V) {
     };
     if walk.children(&mut jiter, root, 0).is_err() {
         walk.visitor.broken();
+    } else {
+        walk.visitor.root_end(jiter.finish().is_ok());
     }
 }
 
@@ -863,8 +873,12 @@ impl<V: FlattenVisitor> Walk<'_, V> {
                 self.children(jiter, peek, depth)
             }
             Peek::Array => {
+                let start = jiter.current_index();
                 self.report(JsonNode::Array, ordinal);
-                self.children(jiter, peek, depth)
+                self.children(jiter, peek, depth)?;
+                self.visitor
+                    .array_end(&self.path, jiter.slice_to_current(start));
+                Ok(())
             }
             Peek::String => {
                 let start = jiter.current_index();

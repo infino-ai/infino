@@ -945,6 +945,59 @@ fn a_path_counts_the_rows_and_words_of_its_text() {
     assert_eq!(built.entry(".n").text, TextCounts { rows: 1, words: 1 });
 }
 
+/// Every path's word counts are those of its documents' field texts
+/// ([`field_texts`]): over random documents, and over the texts a walk reads
+/// apart from them, an array holding an array or an object, escapes, a
+/// document with text after it, and rows the walk finds irregular.
+#[test]
+fn a_path_counts_the_words_of_its_field_texts() {
+    let nested_at_bound = format!(
+        r#"{}{{"a":["p q","r"]}}{}"#,
+        r#"{"d":"#.repeat(MAX_DEPTH - 1),
+        "}".repeat(MAX_DEPTH - 1)
+    );
+    let mut docs: Vec<Option<String>> = [
+        r#"{"a":"two words","b":["x y",[1,"z"],"w"]}"#,
+        r#"{"a":[{"k":"p q","n":null},3,true]}"#,
+        r#"{"a":[["\"q\" r"],"s\nt"],"c":"after"}"#,
+        r#"{"a":[1.5e3,-0.0,true,false,null,"m n"]}"#,
+        r#"{"a":"line\nbreak \"quoted\" \u00e9t\u00e9 x.y"}"#,
+        r#"{"a":{"b":["deep","er"],"c":{"d":"deeper still"}}}"#,
+        r#"{"k[0]":"bracket key","x.y":["dot key"],"a\\b":"slash"}"#,
+        r#"{"a":[],"b":[null],"c":[[]],"d":{}}"#,
+        r#"{"a":"x"} trailing"#,
+        r#"{"a":"x y"}   "#,
+        r#"{"a":"x","a":"y z","b":"w"}"#,
+        r#"{"a":"x","b":tr"#,
+        r#"["a b",{"a":"c"}]"#,
+        r#""a b""#,
+        nested_at_bound.as_str(),
+    ]
+    .into_iter()
+    .map(|doc| Some(doc.to_string()))
+    .collect();
+    let mut rng = StdRng::seed_from_u64(0x776f_7264);
+    docs.extend((0..3_000).map(|_| document(&mut rng, true)));
+
+    let mut expected: BTreeMap<String, TextCounts> = BTreeMap::new();
+    for doc in docs.iter().flatten() {
+        for (keys, text) in field_texts(doc).unwrap_or_default() {
+            let words = word_count(&text);
+            if words > 0 {
+                let counts = expected.entry(key_path(keys.as_slice())).or_default();
+                counts.rows += 1;
+                counts.words += words;
+            }
+        }
+    }
+    let built = build(&docs, &[docs.len()], 16).expect("a region");
+    for entry in &built.entries {
+        let want = expected.remove(&entry.path).unwrap_or_default();
+        assert_eq!(entry.text, want, "{}", entry.path);
+    }
+    assert!(expected.is_empty(), "paths not listed: {expected:?}");
+}
+
 /// Each path counts its rows by the type of the value they hold there: an
 /// integer apart from any other number, a numeric string as a string, an
 /// object and a null not at all.
