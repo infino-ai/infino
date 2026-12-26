@@ -16904,8 +16904,13 @@ mod tests {
     fn assert_text_facts_kept(back: &ManifestPartEntry, entry: &ManifestPartEntry) {
         assert!(
             !entry.fts_summary_agg.is_empty() && entry.fts_length_totals.is_some(),
-            "part {}: the fixture records full-text facts",
-            entry.part_id
+            "part {}: the fixture records full-text facts: {} superfiles, {} term summaries, \
+             token totals {:?}, rollups {:?}",
+            entry.part_id,
+            entry.n_superfiles,
+            entry.fts_summary_agg.len(),
+            entry.fts_length_totals,
+            entry.rollups
         );
         assert_eq!(back.fts_summary_agg, entry.fts_summary_agg);
         assert_eq!(back.fts_length_totals, entry.fts_length_totals);
