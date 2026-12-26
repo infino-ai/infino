@@ -7536,11 +7536,18 @@ impl TableProvider for SupertableProvider {
         // reader parsed at open — never re-read per query.
         let mut files: Vec<PartitionedFile> = Vec::with_capacity(all_survivors.len());
         let mut deferred_files: HashMap<ObjPath, Arc<SuperfileEntry>> = HashMap::new();
+        // The live rows the scan hands on: a file's candidates where the index narrowed it, its
+        // live rows elsewhere. The row count its statistics give the planner (see `scan_stats`).
+        let mut emitted_rows: u64 = 0;
         let mut planned = superfiles.iter();
         for (entry, scan_opens) in all_survivors.iter().zip(&scan_opens) {
             // A file the scan opens is handed whole, sized from the manifest, with the row
             // selection that skips its deleted rows when it has some.
             if let Some(deletes) = scan_opens {
+                let deleted = deletes
+                    .as_ref()
+                    .map_or(0, |deletes| deletes.tombstones.len());
+                emitted_rows += entry.n_docs.saturating_sub(deleted);
                 let Some(offsets) = entry.subsection_offsets.as_ref() else {
                     return Err(DataFusionError::Internal(
                         "a scan was left a file whose size the manifest does not record".into(),
@@ -7571,6 +7578,10 @@ impl TableProvider for SupertableProvider {
                 )
             } else {
                 None
+            };
+            emitted_rows += match &seg.candidates {
+                Some(candidates) => candidates.len() - candidates.intersection_len(&seg.tombstones),
+                None => entry.n_docs.saturating_sub(seg.tombstones.len()),
             };
             // A range-indexed superfile's range is its row groups (see
             // `rows_end`); any other is handed whole.
@@ -7646,19 +7657,27 @@ impl TableProvider for SupertableProvider {
         // ManifestSnapshot-derived statistics for the scan node. Exact only
         // when the scan emits exactly the survivor rows minus
         // tombstones — i.e. no filters (no index candidate bounding,
-        // no FilterExec re-verification above). With filters the scan
-        // may emit fewer rows than the manifest totals, so everything
-        // degrades to inexact estimates.
+        // no FilterExec re-verification above). With filters, or rows a
+        // top-k handed it, the scan emits fewer rows than the manifest
+        // totals: the estimate is then the rows it hands on, so a join or
+        // aggregate above sizes itself on what the index kept, not on the
+        // whole table. A conjunct the index only bounds (a text equality
+        // its tokens narrow) is checked again by the FilterExec above, whose
+        // own selectivity then cuts this count once more: the estimate there
+        // runs low by that one factor, where the table's count ran high by
+        // all the index's narrowing.
         let scan_stats = {
             let wanted = |name: &str| projected.as_ref().is_none_or(|set| set.contains(name));
             // Taken here, so what the derives copied goes with the fold.
             let recorded = derived.as_ref().map(|derived| derived.take());
             let stats = self.statistics_for(&all_survivors, &wanted, recorded.as_ref());
-            // A top-k scan emits only the rows it was handed.
             if filters.is_empty() && self.read_rows.is_none() && self.top_k.is_none() {
                 stats
             } else {
-                stats.to_inexact()
+                Statistics {
+                    num_rows: Precision::Inexact(emitted_rows as usize),
+                    ..stats.to_inexact()
+                }
             }
         };
 
@@ -9325,7 +9344,9 @@ pub(crate) mod tests {
             PhysicalExpr, create_physical_expr, expressions::DynamicFilterPhysicalExpr,
         },
         physical_expr_adapter::PhysicalExprAdapterFactory,
-        physical_plan::{collect, execute_stream},
+        physical_plan::{
+            StatisticsArgs, StatisticsContext, collect, execute_stream, joins::HashJoinExec,
+        },
         prelude::{Expr, SessionContext, cast, col, lit, lower},
         scalar::ScalarValue,
     };
@@ -13499,6 +13520,98 @@ pub(crate) mod tests {
             count_and_filtered(&st.reader().expect("reader"), sql),
             (expected(&kept), false)
         );
+    }
+
+    /// The row estimate DataFusion plans `sql` with, read off its physical plan's root.
+    fn planned_rows(reader: &SupertableReader, sql: &str) -> Precision<usize> {
+        let ctx = reader.sql_session_context().expect("context");
+        let rt = query_runtime();
+        let plan = rt
+            .block_on(async { ctx.sql(sql).await?.create_physical_plan().await })
+            .expect("plan");
+        estimated_rows(plan.as_ref())
+    }
+
+    /// The rows DataFusion estimates `plan` produces, over all its partitions.
+    fn estimated_rows(plan: &dyn ExecutionPlan) -> Precision<usize> {
+        StatisticsContext::new()
+            .compute(plan, &StatisticsArgs::new())
+            .expect("statistics")
+            .num_rows
+    }
+
+    /// The hash join in `plan`, searched depth first.
+    fn hash_join(plan: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
+        plan.downcast_ref::<HashJoinExec>()
+            .or_else(|| plan.children().into_iter().find_map(hash_join))
+    }
+
+    #[test]
+    fn a_text_filtered_scan_estimates_the_rows_the_index_keeps() {
+        // A scan the index narrows tells the planner the rows it hands on, its
+        // candidates less the deleted ones, not the table's rows; an unfiltered
+        // scan's count stays exact, so `COUNT(*)` still folds.
+        let dir = TempDir::new().expect("tempdir");
+        let st = negation_table(&dir);
+        let filtered = "SELECT title FROM supertable WHERE text_match(title, 'error')";
+        let whole = "SELECT title FROM supertable";
+        let holding = |rows: &[(Option<&str>, Option<&str>)]| {
+            rows.iter()
+                .filter(|(title, _)| title.is_some_and(|t| t.contains("error")))
+                .count()
+        };
+        let reader = st.reader().expect("reader");
+        assert_eq!(
+            planned_rows(&reader, filtered),
+            Precision::Inexact(holding(&NEGATION_ROWS))
+        );
+        assert_eq!(
+            planned_rows(&reader, whole),
+            Precision::Exact(NEGATION_ROWS.len())
+        );
+        st.delete(col("title").eq(lit("error late")))
+            .expect("delete");
+        let kept: Vec<_> = NEGATION_ROWS
+            .into_iter()
+            .filter(|(title, _)| *title != Some("error late"))
+            .collect();
+        let reader = st.reader().expect("reader");
+        assert_eq!(
+            planned_rows(&reader, filtered),
+            Precision::Inexact(holding(&kept))
+        );
+        assert_eq!(planned_rows(&reader, whole), Precision::Exact(kept.len()));
+    }
+
+    #[test]
+    fn a_join_builds_on_the_side_its_text_match_narrows() {
+        // The text-matched side is written second, so only its estimate can make
+        // DataFusion build on it: the side it builds on is its join's left child.
+        let dir = TempDir::new().expect("tempdir");
+        let st = negation_table(&dir);
+        let reader = st.reader().expect("reader");
+        let sql = "SELECT count(*) FROM supertable b JOIN supertable a ON b.title = a.title \
+                   WHERE text_match(a.title, 'error')";
+        let ctx = reader.sql_session_context().expect("context");
+        let rt = query_runtime();
+        let plan = rt
+            .block_on(async { ctx.sql(sql).await?.create_physical_plan().await })
+            .expect("plan");
+        let join = hash_join(&plan).expect("a hash join");
+        let built = estimated_rows(join.left().as_ref());
+        let narrowed = NEGATION_ROWS
+            .iter()
+            .filter(|(title, _)| title.is_some_and(|t| t.contains("error")))
+            .count();
+        assert_eq!(built, Precision::Inexact(narrowed));
+        // The answer is the plain join's: each matched title pairs with its copies.
+        let count = reader.query_sql(sql).expect("count")[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        assert_eq!(count, narrowed as i64);
     }
 
     #[test]
