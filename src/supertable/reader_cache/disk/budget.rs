@@ -262,8 +262,8 @@ impl DiskCacheStore {
         }
     }
 
-    /// Set how many unheld lazy entries a cold open keeps: the table's
-    /// `superfiles_in_flight`.
+    /// Set how many unheld lazy entries a cold open keeps when memory is
+    /// short: the table's `superfiles_in_flight`.
     pub(crate) fn set_lazy_entry_cap(&self, cap: usize) {
         self.lazy_entry_cap.store(cap.max(1), Ordering::Relaxed);
     }
@@ -271,7 +271,8 @@ impl DiskCacheStore {
     /// Drop the oldest lazy entries no query holds while there are more than
     /// the table's queries work on at once (its `superfiles_in_flight`, by
     /// default sized from the host's memory), without waiting for the idle
-    /// sweep.
+    /// sweep. Drops nothing while the process has memory to spare, so a later
+    /// query finds its files open however many the table has.
     ///
     /// A query that touches thousands of superfiles opens a lazy reader for
     /// each, and each finished one stays in the map until the next sweep
@@ -281,7 +282,7 @@ impl DiskCacheStore {
     /// caller to free where it chooses.
     pub(crate) fn release_unheld_lazy_entries_over_cap(&self) -> Vec<Arc<SuperfileReader>> {
         let cap = self.lazy_entry_cap.load(Ordering::Relaxed);
-        if self.cached.len() <= cap {
+        if self.cached.len() <= cap || self.heap_budget().has_room_to_spare() {
             return Vec::new();
         }
         let mut unheld: Vec<(u64, SuperfileUri)> = self

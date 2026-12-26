@@ -31,6 +31,7 @@ pub mod supertable;
 
 pub mod analyzers;
 pub mod catalog_sql;
+pub mod commit_contention;
 pub mod commit_latency;
 pub mod concurrent;
 pub mod diag_common;
@@ -53,4 +54,5 @@ pub mod supertable_update;
 pub mod tombstone_overhead;
 pub mod unified_object_store;
 pub mod wide_sparse;
+pub mod wide_statements;
 pub mod write_diag;

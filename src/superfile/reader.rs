@@ -184,6 +184,14 @@ impl Default for OpenOptions {
     }
 }
 
+/// Whether an eager open opens the vector blob. A copy saved without it is checked with the blob
+/// skipped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Vectors {
+    Open,
+    Skip,
+}
+
 /// A [`ScoringView`] owned, as the scored-view memo keys on it.
 #[derive(Debug)]
 struct ScoringKey {
@@ -1157,9 +1165,24 @@ impl SuperfileReader {
     /// the underlying storage is trusted or CRC verification is
     /// performed elsewhere.
     pub fn open_with(bytes: Bytes, opts: OpenOptions) -> Result<Self, ReadError> {
+        Self::open_parsing_footer(bytes, opts, Vectors::Open)
+    }
+
+    /// Check a copy saved without its vector blob as a whole file is checked as it lands, by
+    /// [`Self::open_with`] with `verify_crc`: the same checks, the vector blob aside.
+    pub(crate) fn check_without_vectors(bytes: Bytes) -> Result<(), ReadError> {
+        Self::open_parsing_footer(bytes, OpenOptions { verify_crc: true }, Vectors::Skip).map(drop)
+    }
+
+    /// [`Self::open_with`], opening the vector blob as `vectors` says.
+    fn open_parsing_footer(
+        bytes: Bytes,
+        opts: OpenOptions,
+        vectors: Vectors,
+    ) -> Result<Self, ReadError> {
         // 1. Read all KV metadata via the footer module.
         let kv_map = footer::read_kv_metadata(&bytes)?;
-        Self::open_resident(bytes, kv_map, opts, |bytes| {
+        Self::open_resident(bytes, kv_map, opts, vectors, |bytes| {
             ArrowReaderMetadata::load(bytes, ArrowReaderOptions::new())
                 .map_err(|e| ReadError::Footer(footer::FooterError::Parquet(e)))
         })
@@ -1176,15 +1199,18 @@ impl SuperfileReader {
     ) -> Result<Self, ReadError> {
         footer::footer_range(&bytes).map_err(ReadError::Footer)?;
         let kv_map = footer::extract_kv_map(&parquet).map_err(ReadError::Footer)?;
-        Self::open_resident(bytes, kv_map, opts, |_| resolve_arrow(parquet))
+        Self::open_resident(bytes, kv_map, opts, Vectors::Open, |_| {
+            resolve_arrow(parquet)
+        })
     }
 
     /// The eager open after its key-value metadata is read; `parse_footer` gives the parsed footer
-    /// once the keys check out.
+    /// once the keys check out. The vector blob is opened as `vectors` says.
     fn open_resident(
         bytes: Bytes,
         kv_map: footer::KvMap,
         opts: OpenOptions,
+        vectors: Vectors,
         parse_footer: impl FnOnce(&Bytes) -> Result<ArrowReaderMetadata, ReadError>,
     ) -> Result<Self, ReadError> {
         // 2. Validate required keys + format version.
@@ -1267,13 +1293,18 @@ impl SuperfileReader {
                 let len = parse_u64(&kv_map, kv::VEC_LENGTH)?;
                 let cols_json = kv_map.get(kv::VEC_COLUMNS).expect("checked");
                 let blob = slice_or_err(&bytes, off, len, "vector")?;
-                Some(VectorReader::open_with(
-                    blob,
-                    cols_json,
-                    vector_reader::OpenOptions {
-                        verify_crc: opts.verify_crc,
-                    },
-                )?)
+                // The footer's keys and bounds are checked either way; only the blob is skipped.
+                (vectors == Vectors::Open)
+                    .then(|| {
+                        VectorReader::open_with(
+                            blob,
+                            cols_json,
+                            vector_reader::OpenOptions {
+                                verify_crc: opts.verify_crc,
+                            },
+                        )
+                    })
+                    .transpose()?
             }
         } else if any_present(&kv_map, kv::VEC_KEYS) && !packed_without_vectors(&kv_map) {
             return Err(ReadError::MalformedKv(
@@ -7557,6 +7588,41 @@ mod tests {
             .await
             .expect_err("partial fts");
         assert!(matches!(err, ReadError::MalformedKv(_)));
+    }
+
+    /// A copy checked without its vector blob still has the footer's vector keys checked: partial
+    /// keys, or a blob past the end, are refused as a whole-file open refuses them.
+    #[test]
+    fn a_check_without_vectors_still_checks_the_vector_keys() {
+        for (extra, case) in [
+            (vec![(kv::VEC_OFFSET, "0")], "partial keys"),
+            (
+                vec![
+                    (kv::VEC_OFFSET, "0"),
+                    (kv::VEC_LENGTH, "1000000000"),
+                    (kv::VEC_COLUMNS, "[]"),
+                ],
+                "blob past the end",
+            ),
+        ] {
+            let mut kvs = required_kv();
+            kvs.extend(extra.into_iter().map(|(k, v)| (k.into(), v.into())));
+            let bytes = superfile_with_kv(&kvs);
+            assert!(
+                matches!(
+                    SuperfileReader::open(bytes.clone()),
+                    Err(ReadError::MalformedKv(_))
+                ),
+                "{case}: a whole-file open refuses it"
+            );
+            assert!(
+                matches!(
+                    SuperfileReader::check_without_vectors(bytes),
+                    Err(ReadError::MalformedKv(_))
+                ),
+                "{case}"
+            );
+        }
     }
 
     #[tokio::test]

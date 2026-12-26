@@ -10588,6 +10588,80 @@ mod tests {
         assert_eq!(before_docs, st.reader().expect("reader").n_docs_total());
     }
 
+    /// A delete that waits on a merge another process runs lands on the merged
+    /// superfile. The merge moves only the pointer in storage, so the delete's
+    /// own handle, which waits through it, learns of it by reading the
+    /// manifest again: from memory it would meet the replaced superfile's
+    /// seal until its budget ran out, or until the seal went stale, and then
+    /// land its bit where no reader looks. The test above cannot tell, since
+    /// its delete and its merges share one handle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_waiting_on_another_process_s_merge_lands_on_its_output() {
+        /// Fewer attempts than would outlast the seal, so a delete that never
+        /// sees the merge fails here rather than after two minutes.
+        const SEALED_RETRY_BUDGET: u32 = 4;
+
+        let dir = TempDir::new().expect("tempdir");
+        let compactor = make_st(&dir);
+        let doomed = "alpha first";
+        for term in ["alpha", "bravo"] {
+            commit_titles(
+                &compactor,
+                &[&format!("{term} first"), &format!("{term} second")],
+            );
+        }
+        let live = listed_ids(&compactor);
+        let storage = ParkedDeleteStorage::new(&dir);
+        let deleter = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage) as Arc<dyn StorageProvider>)
+                .with_max_sealed_retries(SEALED_RETRY_BUDGET),
+        )
+        .expect("open the deleter");
+        let prepared = compactor
+            .prepare_compaction_job(
+                CompactionJob {
+                    partition_key: Vec::new(),
+                    inputs: live.clone(),
+                    ..CompactionJob::default()
+                },
+                DEFAULT_STALE_SEAL_TIMEOUT,
+            )
+            .await
+            .expect("prepare");
+
+        storage.hold_after_reads_of(&live);
+        let delete = task::spawn_blocking(move || {
+            deleter
+                .delete(col("title").eq(lit(doomed)))
+                .map(|s| (s.matched(), s.n_tombstoned()))
+        });
+        storage
+            .parked
+            .acquire()
+            .await
+            .expect("parked never closes")
+            .forget();
+        let committed = compactor.commit_compaction_batch(vec![prepared]).await;
+        storage.release();
+        let deleted = delete.await.expect("delete task");
+        committed.expect("the merge commits");
+        assert_eq!(
+            deleted.expect("the delete follows the merge"),
+            (1, 1),
+            "one row matched and one deleted"
+        );
+
+        let checker =
+            Supertable::open(default_supertable_options().with_storage(local_storage(&dir)))
+                .expect("open checker");
+        let again = task::spawn_blocking(move || checker.delete(col("title").eq(lit(doomed))))
+            .await
+            .expect("delete task")
+            .expect("delete");
+        assert_eq!(again.matched(), 0, "the row is gone for every later open");
+    }
+
     /// A batch that loses the manifest CAS retries as a batch: the merges are
     /// already done and their outputs already staged, so the second attempt
     /// re-resolves the inputs against the refreshed manifest and commits the

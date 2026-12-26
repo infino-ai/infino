@@ -218,7 +218,8 @@ fn scalar_stats_agg(superfiles: &[Arc<SuperfileEntry>]) -> ScalarRollup {
 // FTS summary aggregate: fold the superfiles' summaries.
 // ---------------------------------------------------------
 
-fn fts_summary_agg(superfiles: &[Arc<SuperfileEntry>]) -> BTreeMap<FieldId, FtsSummaryAgg> {
+/// The per-column full-text summaries of a part holding `superfiles`.
+pub fn fts_summary_agg(superfiles: &[Arc<SuperfileEntry>]) -> BTreeMap<FieldId, FtsSummaryAgg> {
     // Fold each superfile's per-column summary together via
     // `FtsSummaryAgg::merge` — bloom bit-OR union (exact for the "any
     // superfile contained this term" semantic, since the block-and-mask
@@ -229,7 +230,12 @@ fn fts_summary_agg(superfiles: &[Arc<SuperfileEntry>]) -> BTreeMap<FieldId, FtsS
         for (col, summary) in &seg.fts_summary {
             out.entry(*col)
                 .and_modify(|acc| acc.merge_with(summary))
-                .or_insert_with(|| summary.clone());
+                // The average one file was built at says nothing about a
+                // part, and the list does not store it.
+                .or_insert_with(|| FtsSummaryAgg {
+                    baked_avgdl: None,
+                    ..summary.clone()
+                });
         }
     }
     out

@@ -2121,68 +2121,11 @@ impl VectorReader {
     }
 
     /// Emit the fp32 centroid VECTORS of every fine cluster in this superfile,
-    /// tagged with their per-superfile `flat` cluster ids, from the resident
-    /// centroid `section` (zero superfile opens). Feeds the in-memory centroid
-    /// router (an HNSW over the pooled fine centroids): building the graph from
-    /// these guarantees a graph node maps back to the same `flat` the stamped
-    /// per-cell read plan expects, so the downstream read is identical.
-    /// Cluster-major fp32-LE bytes, `n_cent × dim` per cell.
-    pub(crate) fn global_fine_cluster_vectors(
-        &self,
-        column: &str,
-        column_id: FieldId,
-        section: &crate::supertable::slow_vector_state::CentroidSection,
-        superfile_id: uuid::Uuid,
-        superseded: Option<&BTreeSet<u32>>,
-    ) -> Result<Vec<(u32, Vec<f32>)>, VectorError> {
-        if !self.is_multi_cell() || !self.column_id_by_name.contains_key(column) {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for (ci, col) in self.columns.iter().enumerate() {
-            if col.n_docs == 0 || col.n_cent == 0 {
-                continue;
-            }
-            let cell_id = self.cell_ids.get(ci).copied();
-            // A cell superseded by an in-place split carries dead on-disk blocks
-            // whose live rows now sit in the split's child cells. Its fine
-            // centroids must not seed centroid-router graph nodes: the scan path
-            // already skips these cells, so a node pointing at one is a dead pick
-            // that spends fanout and returns nothing.
-            if superseded.is_some_and(|ss| cell_id.is_some_and(|c| ss.contains(&c))) {
-                continue;
-            }
-            // A read of the local spill file, not of the superfile's source.
-            let Some(bytes) = section
-                .read_cell_bytes(superfile_id, column_id, cell_id)
-                .map_err(ReadError::Io)?
-            else {
-                continue;
-            };
-            let base = self.flat_cluster_base.get(ci).copied().unwrap_or(0);
-            let dim = col.dim;
-            let stride = dim * 4;
-            for local in 0..col.n_cent as usize {
-                let off = local * stride;
-                let Some(slab) = bytes.get(off..off + stride) else {
-                    break;
-                };
-                let vec: Vec<f32> = slab
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
-                out.push((base + local as u32, vec));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Emit the fp32 centroid VECTORS of every fine cluster in this superfile,
     /// tagged with their per-superfile `flat` cluster ids, from the superfile's
     /// OWN resident centroid region (no [`CentroidSection`] fetch) — the
     /// recalibration-side source for the centroid router. Iterates cells and
     /// per-cell fine clusters in the exact same order as
-    /// [`Self::global_fine_cluster_vectors`] (the section-backed walk), so a
+    /// [`CentroidSection`]'s `fine_cluster_vectors` (the section-backed walk), so a
     /// router built from these nodes matches the settle-published one node for
     /// node (byte-identical fp32 fine centroids in identical `flat` order).
     /// Resident-only (`try_get_range_sync`); `None` on any non-resident or
@@ -5231,23 +5174,26 @@ fn pool_wave_cap(pool: Option<&ThreadPool>) -> usize {
         .max(1)
 }
 
+/// Most of the connection's memory budget, in percent, that may be in use when
+/// a transposed copy is kept. The copies live as long as their reader and
+/// nothing takes them back, so the rest stays free for the reads of queries.
+const TRANSPOSED_CODES_SHARE_PERCENT: usize = 50;
+
 /// Per-cell cache of cluster codes in transposed (position-major)
 /// layout for the FastScan LUT scan — the codes counterpart of the
 /// routing layer's transposed centroid cache. Built lazily per cluster
 /// on the first scan that touches it (every later query reuses the
 /// blocks) and dropped with the reader, so its lifetime and footprint
 /// ride the reader cache. Each entry holds the RAII budget reservation
-/// that admitted it; a denied reservation keeps that cluster on the
-/// row-major estimator instead of evicting anything.
+/// that admitted it; a reservation past [`TRANSPOSED_CODES_SHARE_PERCENT`]
+/// is denied, which keeps that cluster on the row-major estimator instead of
+/// evicting anything.
 #[derive(Default)]
 pub(super) struct TransposedCodeCache {
     clusters: Mutex<HashMap<u32, TransposedCluster>>,
-    /// Sticky once the budget declines a build: warm queries must not
-    /// keep knocking on the gate (the budget's denial counter is an
-    /// operator diagnostic, and warm search's contract is to reserve
-    /// nothing at steady state). Already-built entries keep serving;
-    /// a reader-cache reopen retries naturally.
-    budget_denied: AtomicBool,
+    /// Set once the budget declines a build, so a reader logs it once. Later
+    /// scans still ask, and keep copies again once the budget has room.
+    decline_logged: AtomicBool,
 }
 
 impl fmt::Debug for TransposedCodeCache {
@@ -5297,28 +5243,28 @@ impl TransposedCodeCache {
                 return Some(Arc::clone(&hit.bytes));
             }
         }
-        if self.budget_denied.load(AtomicOrdering::Relaxed) {
-            return None;
-        }
         // Build outside the lock: concurrent chunks of one cell may race
         // to build the same cluster; the first insert wins and the
         // loser's work (and reservation) is discarded — bounded waste,
         // no lock held across the transpose.
         let transposed_len = cnt.div_ceil(LUT_BLOCK_ROWS) * cb * LUT_BLOCK_ROWS;
         let reservation = match budget {
-            Some(b) => match b.try_reserve(transposed_len) {
-                Ok(r) => Some(r),
-                Err(_) => {
-                    self.budget_denied.store(true, AtomicOrdering::Relaxed);
-                    tracing::warn!(
-                        transposed_len,
-                        "vector scan: connection memory budget declined the \
-                         transposed-code cache; this reader keeps the exact \
-                         row-major estimator"
-                    );
-                    return None;
+            Some(b) => {
+                match b.try_reserve_within_share(transposed_len, TRANSPOSED_CODES_SHARE_PERCENT) {
+                    Some(r) => Some(r),
+                    None => {
+                        if !self.decline_logged.swap(true, AtomicOrdering::Relaxed) {
+                            tracing::warn!(
+                                transposed_len,
+                                "vector scan: connection memory budget declined a \
+                                 transposed-code copy; its cluster is scored from \
+                                 the row-major codes"
+                            );
+                        }
+                        return None;
+                    }
                 }
-            },
+            }
             // No budget attached: measure-only, same as the cold path.
             None => None,
         };
@@ -5448,7 +5394,7 @@ async fn scan_shortlist(
         // the compute. Cluster scoring is order-independent — the partition
         // below and every caller re-sort survivors — so chunked-parallel
         // and serial shortlists rank identically.
-        let n_tasks = parallel_chunks(cluster_meta.len());
+        let n_tasks = scan_tasks(cluster_meta.len(), total_candidates);
         let chunk = cluster_meta.len().div_ceil(n_tasks).max(1);
         let quant = col.quant.clone();
         let transposed_cache = Arc::clone(&col.transposed_codes);
@@ -5954,6 +5900,10 @@ fn score_centroids(
 /// supertable's `nprobe × superfiles` fan-out goes parallel.
 const PARALLEL_SCAN_MIN: usize = 2048;
 
+/// Candidate rows each task of a parallel 1-bit scan covers, so handing the
+/// task to a pool thread costs little next to its scoring.
+const SCAN_ROWS_PER_TASK: usize = 16_384;
+
 /// Amortized shortlist-truncation slack: scan accumulators may grow to
 /// this multiple of `coarse_limit` before being partitioned back down.
 /// At real cell shapes (~9K rows vs a 6.4K cap) the guard never fires;
@@ -5973,6 +5923,13 @@ fn parallel_chunks(n_items: usize) -> usize {
         .unwrap_or(1)
         .min(n_items)
         .max(1)
+}
+
+/// Number of tasks to split a 1-bit scan of `n_rows` rows in `n_clusters`
+/// clusters into: one per [`SCAN_ROWS_PER_TASK`] rows, at most one per
+/// cluster or logical core.
+fn scan_tasks(n_clusters: usize, n_rows: usize) -> usize {
+    parallel_chunks(n_clusters).min(n_rows.div_ceil(SCAN_ROWS_PER_TASK).max(1))
 }
 
 /// Map `f` over `items` on the configured rayon pool, preserving input
@@ -12722,16 +12679,10 @@ pub(crate) mod tests {
             "warm search returns hits under a tiny budget"
         );
 
-        // Resident slices reserve nothing for the scan itself. The one
-        // permitted knock on the gate is the transposed-code cache's
-        // single opportunistic reservation attempt: denied here (sticky
-        // per reader), after which warm search reserves nothing again —
-        // peak stays 0 under the tiny gate either way.
-        assert!(
-            budget.denials() <= 1,
-            "at most the cache's one sticky attempt, got {}",
-            budget.denials()
-        );
+        // Resident slices reserve nothing for the scan itself, and the
+        // transposed-code cache checks its share before it reserves, so a
+        // copy that does not fit is not a denial.
+        assert_eq!(budget.denials(), 0, "warm search is never refused");
         assert_eq!(budget.peak(), 0, "warm search commits no bytes");
         let denials_after_first = budget.denials();
         let (hits, _) = r_eager
@@ -12752,7 +12703,7 @@ pub(crate) mod tests {
         assert_eq!(
             budget.denials(),
             denials_after_first,
-            "denied cache stays off the gate on later queries"
+            "later queries are not refused either"
         );
         assert_eq!(budget.peak(), 0);
     }
@@ -13146,6 +13097,18 @@ pub(crate) mod tests {
     // parallel_chunks
     // -----------------------------------------------------------------
 
+    /// A scan gets one task per `SCAN_ROWS_PER_TASK` rows, never more than
+    /// its clusters or the cores.
+    #[test]
+    fn scan_tasks_follow_the_rows_scanned() {
+        const MANY: usize = 1_000_000;
+        assert_eq!(scan_tasks(MANY, 0), 1);
+        assert_eq!(scan_tasks(MANY, SCAN_ROWS_PER_TASK), 1);
+        assert_eq!(scan_tasks(MANY, SCAN_ROWS_PER_TASK + 1), parallel_chunks(2));
+        assert_eq!(scan_tasks(1, usize::MAX), 1);
+        assert_eq!(scan_tasks(MANY, usize::MAX), parallel_chunks(MANY));
+    }
+
     /// `parallel_chunks` is clamped to `[1, available_parallelism]` and
     /// never exceeds the item count.
     #[test]
@@ -13254,11 +13217,8 @@ pub(crate) mod tests {
         );
 
         // A budget too small for the transposed buffer declines the
-        // build — and the denial is sticky for the cache's lifetime:
-        // even a roomier budget on a later query is not consulted (a
-        // reader keeps one budget in production; the reopen cycle is
-        // the retry). A separate cache with room admits the build and
-        // holds the reservation for the entry's lifetime.
+        // build, and the same cache admits it once there is room,
+        // holding the reservation for the entry's lifetime.
         let denied = TransposedCodeCache::default();
         let tiny = ConnectionMemoryBudget::with_limit(64);
         assert!(
@@ -13266,26 +13226,43 @@ pub(crate) mod tests {
                 .get_or_build(9, &codes, cnt, cb, Some(&tiny))
                 .is_none()
         );
-        assert_eq!(tiny.denials(), 1);
+        assert_eq!(tiny.used(), 0, "a declined build holds nothing");
         let roomy = ConnectionMemoryBudget::with_limit(1 << 20);
         assert!(
             denied
                 .get_or_build(9, &codes, cnt, cb, Some(&roomy))
-                .is_none(),
-            "denial is sticky per cache"
-        );
-        assert_eq!(roomy.denials(), 0, "sticky path never touches the gate");
-
-        let admitted = TransposedCodeCache::default();
-        assert!(
-            admitted
-                .get_or_build(9, &codes, cnt, cb, Some(&roomy))
-                .is_some()
+                .is_some(),
+            "a declined cluster is built once the budget has room"
         );
         assert!(
             roomy.used() > 0,
             "admitted bytes stay reserved by the entry"
         );
+    }
+
+    /// Copies of more codes than the budget holds stop at their share, and a
+    /// query's cold read still fits next to them.
+    #[tokio::test]
+    async fn transposed_codes_leave_room_for_a_cold_read() {
+        const LIMIT: u64 = 1 << 20;
+        const ROWS: usize = 1024;
+        const CODE_BYTES: usize = 96;
+        const CELLS: usize = 32;
+        let budget = ConnectionMemoryBudget::with_limit(LIMIT);
+        let codes = vec![0u8; ROWS * CODE_BYTES];
+        let cells: Vec<TransposedCodeCache> = (0..CELLS).map(|_| Default::default()).collect();
+        let kept = cells
+            .iter()
+            .filter(|cell| {
+                cell.get_or_build(0, &codes, ROWS, CODE_BYTES, Some(&budget))
+                    .is_some()
+            })
+            .count();
+        assert!(kept > 0 && kept < CELLS, "the share fills: {kept} kept");
+        budget
+            .admit_cold_read(LIMIT as usize * 2 / 5)
+            .await
+            .expect("a cold read fits next to the kept copies");
     }
 
     /// Keeps the `limit` highest-estimate rows; the survivor set matches

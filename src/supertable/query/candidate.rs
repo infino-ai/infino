@@ -113,7 +113,8 @@
 //! NULL` is unknown, `NOT false` is true).
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    hash::Hash,
     mem,
     sync::Arc,
 };
@@ -2670,6 +2671,21 @@ pub(crate) enum ExactFilter {
     Not(Box<ExactFilter>),
 }
 
+/// Each key's distinct values, in first-seen order. A set beside the lists makes a long `IN` list
+/// cost one lookup a value, not a pass over the values kept so far.
+pub(crate) fn distinct_by_key<K: Ord + Hash + Copy, V: Hash + Eq + Copy>(
+    pairs: impl IntoIterator<Item = (K, V)>,
+) -> BTreeMap<K, Vec<V>> {
+    let mut by_key: BTreeMap<K, Vec<V>> = BTreeMap::new();
+    let mut seen = HashSet::new();
+    for (key, value) in pairs {
+        if seen.insert((key, value)) {
+            by_key.entry(key).or_default().push(value);
+        }
+    }
+    by_key
+}
+
 impl ExactFilter {
     /// Every [`ExactContains`] leaf of the tree, in order, repeats included.
     pub(crate) fn leaves(&self) -> Vec<&ExactContains> {
@@ -2680,6 +2696,15 @@ impl ExactFilter {
             }
         });
         out
+    }
+
+    /// Each column's distinct needles of each kind, in first-seen order.
+    pub(crate) fn needles_by_column(&self) -> BTreeMap<(LeafKind, &str), Vec<&str>> {
+        distinct_by_key(
+            self.leaves()
+                .into_iter()
+                .map(|leaf| ((leaf.kind, leaf.column.as_str()), leaf.needle.as_str())),
+        )
     }
 
     /// Every [`ExactText`] leaf of the tree, in order, repeats included.
@@ -3290,7 +3315,10 @@ fn collect_like_leaves(
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Mutex, time::Duration};
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
 
     use arrow_array::{Int32Array, LargeStringArray, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
@@ -3325,6 +3353,10 @@ mod tests {
 
     /// How long a test waits for a match that must finish.
     const MUST_FINISH: Duration = Duration::from_secs(10);
+
+    /// Values in a long `IN` list: collecting them with a pass over the needles kept so far takes
+    /// minutes, one lookup a needle milliseconds.
+    const LONG_IN_LIST: usize = 200_000;
 
     fn fts_cols() -> HashSet<&'static str> {
         let mut s = HashSet::new();
@@ -5421,5 +5453,43 @@ mod tests {
         for (plan, want) in cases {
             assert_eq!(plan.has_range(), want, "{plan:?}");
         }
+    }
+
+    #[test]
+    fn a_long_in_list_collects_each_needle_once_in_first_seen_order() {
+        let leaf = |column: &str, needle: String, kind| {
+            ExactFilter::Contains(ExactContains {
+                column: column.into(),
+                needle,
+                kind,
+                flag: None,
+            })
+        };
+        let id = |at: usize| format!("id{at:08}");
+        let mut leaves: Vec<ExactFilter> = (0..LONG_IN_LIST)
+            .map(|at| leaf("trace_id", id(at), LeafKind::Term))
+            .collect();
+        leaves.push(leaf("trace_id", id(1), LeafKind::Term));
+        leaves.push(leaf("service", "api".into(), LeafKind::Term));
+        leaves.push(leaf("trace_id", id(1), LeafKind::Contains));
+        let filter = ExactFilter::Or(leaves);
+
+        let started = Instant::now();
+        let by_column = filter.needles_by_column();
+        let took = started.elapsed();
+
+        assert!(
+            took < MUST_FINISH,
+            "{LONG_IN_LIST} needles took {took:?} to collect"
+        );
+        let ids = &by_column[&(LeafKind::Term, "trace_id")];
+        let expected: Vec<String> = (0..LONG_IN_LIST).map(id).collect();
+        assert_eq!(
+            *ids, expected,
+            "each value once, in the order the list names it"
+        );
+        assert_eq!(by_column[&(LeafKind::Term, "service")], ["api"]);
+        assert_eq!(by_column[&(LeafKind::Contains, "trace_id")], [id(1)]);
+        assert_eq!(by_column.len(), 3);
     }
 }

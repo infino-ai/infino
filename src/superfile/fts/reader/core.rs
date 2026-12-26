@@ -3262,16 +3262,25 @@ pub(super) fn collect_terms_with_prefix(
     column: &str,
     term_prefix: &[u8],
 ) -> Result<Vec<Vec<u8>>, FtsError> {
+    let dict = FtsReader::open_dict(dict_bytes)?;
+    Ok(collect_terms_with_prefix_from(&dict, column, term_prefix))
+}
+
+/// [`collect_terms_with_prefix`] over a dictionary the caller has already
+/// opened, so a caller walking several prefixes opens it once.
+pub(super) fn collect_terms_with_prefix_from(
+    dict: &TermBlocks<'_>,
+    column: &str,
+    term_prefix: &[u8],
+) -> Vec<Vec<u8>> {
     let mut full_prefix = column.as_bytes().to_vec();
     full_prefix.push(KEY_SEPARATOR);
     let column_prefix_len = full_prefix.len();
     full_prefix.extend_from_slice(term_prefix);
-    let dict = FtsReader::open_dict(dict_bytes)?;
-    let pairs = dict.iter_prefix(&full_prefix);
-    Ok(pairs
+    dict.iter_prefix(&full_prefix)
         .into_iter()
         .map(|(key, _)| key[column_prefix_len..].to_vec())
-        .collect())
+        .collect()
 }
 
 /// One query's built OR cursors for one superfile: the postings fetch

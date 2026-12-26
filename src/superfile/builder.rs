@@ -138,7 +138,8 @@ use crate::{
         vector::{
             builder::{
                 MultiCellSubsectionSource, VectorBuilder,
-                build_merged_subsection_from_materialized_in, finish_multi_cell_blob_to,
+                build_merged_subsection_from_materialized_in, finish_merged_cells_to,
+                finish_multi_cell_blob_to,
             },
             cell_posting::{CellPostingBuilder, MaterializedIvfRow},
             distance::Metric,
@@ -6495,8 +6496,7 @@ fn finish_index_blobs_streamed<Wf: Write + Send, Wv: Write + Send>(
                 "mixed ivf, cell_posting, and multi-cell builders".into(),
             ));
         }
-        let vec_blob = crate::superfile::vector::builder::finish_multi_cell_blob(&cells)?;
-        vec_out.write_all(&vec_blob).map_err(BuildError::Io)?;
+        finish_merged_cells_to(&cells, vec_out)?;
         if let Some(fb) = fts_builder {
             fb.finish_to(fts_out)?;
         }
@@ -7373,7 +7373,7 @@ mod tests {
                 sorted_merge::TERMS_PER_CHUNK,
             },
             vector::{
-                builder::build_merged_subsection_from_materialized,
+                builder::{build_merged_subsection_from_materialized, finish_multi_cell_blob},
                 cell_posting::EncodedCellRow,
                 rerank_codec::{RerankCodec, SQ8_FIXED_OFFSET, SQ8_FIXED_SCALE},
             },
@@ -8429,6 +8429,66 @@ mod tests {
         b.set_prebuilt_multi_cell_ivfs(packed).expect("pack");
         let bytes = b.finish().expect("finish");
         Arc::new(SuperfileReader::open(Bytes::from(bytes)).expect("open"))
+    }
+
+    /// Keeps what is written and the size of the largest single write.
+    #[derive(Default)]
+    struct LargestWrite {
+        bytes: Vec<u8>,
+        largest: usize,
+    }
+
+    impl Write for LargestWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.largest = self.largest.max(buf.len());
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn merged_cells_reach_the_vector_blob_one_at_a_time() {
+        const DIM: usize = 16;
+        const CELL_ROWS: usize = 64;
+        let cfg = VectorConfig {
+            column: "emb".into(),
+            dim: DIM,
+            rot_seed: 1,
+            metric: Metric::L2Sq,
+            rerank_codec: RerankCodec::Sq8Residual,
+            provided_centroids: None,
+        };
+        let cells: Vec<(u32, MergedIvfSubsection)> = (0..4)
+            .map(|cell_id| {
+                let rows = sq8_cell_rows(0, cell_id, CELL_ROWS, RerankCodec::Sq8Residual, DIM);
+                let cell = build_merged_subsection_from_materialized(cfg.clone(), 2, rows)
+                    .expect("cell subsection");
+                (cell_id, cell)
+            })
+            .collect();
+        let largest_cell = cells
+            .iter()
+            .map(|(_, c)| c.bytes.len())
+            .max()
+            .expect("cells");
+        let whole = finish_multi_cell_blob(&cells).expect("pack");
+        let mut written = LargestWrite::default();
+        finish_index_blobs_streamed(
+            None,
+            None,
+            None,
+            Some(cells),
+            &mut Vec::new(),
+            &mut written,
+            true,
+        )
+        .expect("stream");
+        assert_eq!(written.bytes, whole);
+        assert_eq!(written.largest, largest_cell);
     }
 
     #[test]

@@ -255,13 +255,14 @@ fn place(
                 .1
                 .read()
                 .expect("object bytes");
-            fs::write(tier_path(dir, &slice.content_hash), bytes).expect("place object");
+            fs::write(tier_path(dir, &object), bytes).expect("place object");
         }
         files.push(SliceFile {
             source: SliceSource::Local(path),
             first_key: slice.first_key.clone(),
             last_key: slice.last_key.clone(),
             base: layer.base,
+            tier: slice.tier,
         });
     }
     files
