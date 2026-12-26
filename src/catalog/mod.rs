@@ -12666,6 +12666,90 @@ mod tests {
         assert_eq!(again.rewritten, 0, "{shape}: nothing is left to repair");
     }
 
+    /// A reader made before a rename knows a column by the name it had then: the later name is an
+    /// error to every call, never a column of nulls.
+    #[test]
+    fn a_reader_does_not_know_a_name_given_after_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema = Arc::new(Schema::new(vec![Field::new("old", DataType::Int64, false)]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let twos: ArrayRef = Arc::new(Int64Array::from(vec![2, 2, 2]));
+        let batch = RecordBatch::try_new(schema, vec![twos]).expect("batch");
+        table.append(&batch, None).expect("append");
+        let reader = table.local_handle().reader().expect("reader");
+        let known = table
+            .apply_schema(&SchemaPatch::new(vec![]), None)
+            .expect("schema");
+        table
+            .apply_schema(
+                &SchemaPatch::new(vec![FieldPatch::named("new").with_id(known.fields()[0].id)]),
+                None,
+            )
+            .expect("rename");
+
+        let is_two = |name: &str| col(name).eq(lit(2_i64));
+        assert!(reader.count_where(&[is_two("new")]).is_err());
+        assert!(reader.may_match(&is_two("new")).is_err());
+        assert!(reader.value_counts("new").is_err());
+        assert!(
+            reader
+                .query_sql("SELECT COUNT(new) FROM supertable")
+                .is_err()
+        );
+        assert_eq!(reader.count_where(&[is_two("old")]).expect("count"), [3]);
+        assert!(reader.may_match(&is_two("old")).expect("may_match"));
+        assert_eq!(reader.value_counts("old").expect("counts").num_rows(), 1);
+
+        let newest = table.local_handle().reader().expect("reader");
+        assert_eq!(newest.count_where(&[is_two("new")]).expect("count"), [3]);
+    }
+
+    /// A reader made before a change of schema plans with the columns it sees, though the table's
+    /// handle has moved on.
+    #[test]
+    fn a_reader_plans_with_the_columns_it_sees() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        ];
+        let batch = RecordBatch::try_new(schema, columns).expect("batch");
+        table.append(&batch, None).expect("append");
+        // One reader for each statement: a reader keeps its first statement's context.
+        let statements = [
+            ("SELECT b FROM supertable ORDER BY b LIMIT 1", 10),
+            ("SELECT a FROM supertable WHERE b = 20", 2),
+            ("SELECT SUM(b) FROM supertable WHERE a > 1", 50),
+            ("SELECT MAX(a) FROM supertable", 3),
+        ]
+        .map(|(sql, want)| (sql, want, table.local_handle().reader().expect("reader")));
+        table
+            .apply_schema(
+                &SchemaPatch::new(vec![FieldPatch::named("a").dropped()]),
+                None,
+            )
+            .expect("drop a");
+        for (sql, want, reader) in statements {
+            let rows = reader.query_sql(sql).expect(sql);
+            let got: Vec<i64> = rows
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+                .collect();
+            assert_eq!(got, [want], "{sql}");
+        }
+    }
+
     /// A repair derives a file's flag index by column id, not name: after a rename the flag
     /// keeps the rows the file holds under its old name, and a column re-added under a dropped
     /// one's name holds none of the old file's rows. Checked for a reindex and for a merge, with
