@@ -7776,11 +7776,12 @@ impl TableProvider for SupertableProvider {
             .fields()
             .iter()
             .any(|field| typed_json.contains(field.name()));
+        // The cache this scan's columns could be kept in. A scan that leaves
+        // file opens to the Parquet scan still notes what it reads, but reads
+        // through the Parquet scan: the scan of kept columns reads files
+        // through the readers planning holds.
         let decoded_columns = self.manifest.options.decoded_columns.as_ref().filter(|_| {
-            !defers_opens
-                && has_columns(&output)
-                && (selects_rows || narrowed == 0)
-                && !reads_typed_json
+            has_columns(&output) && (selects_rows || narrowed == 0) && !reads_typed_json
         });
         // The `WHERE`, planned against the scan schema and mapped onto each file by the same
         // adapter the Parquet scan uses, so the cached scan skips the row groups the Parquet scan
@@ -7836,7 +7837,7 @@ impl TableProvider for SupertableProvider {
             ))
         });
         let cached_files = decoded_columns
-            .is_some_and(|cache| read_before(cache))
+            .is_some_and(|cache| !defers_opens && read_before(cache))
             .then(|| {
                 superfiles
                     .iter()
