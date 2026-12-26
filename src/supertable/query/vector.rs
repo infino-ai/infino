@@ -9297,6 +9297,7 @@ impl Supertable {
 mod tests {
     use std::{
         borrow::Cow,
+        cmp::Reverse,
         collections::{BTreeMap, BTreeSet, HashMap, HashSet},
         fs, mem,
         ops::Range,
@@ -14503,39 +14504,34 @@ mod tests {
         );
     }
 
-    /// A split the budget then refuses to recalibrate after must not leave
-    /// queries on the coarser grid's laws: a default search over the split
-    /// grid still finds what an exhaustive one does, as it does once the laws
-    /// are re-measured.
-    #[test]
-    fn a_refused_recalibration_after_a_split_keeps_recall() {
-        /// Cells the drain builds.
-        const CELLS: usize = 16;
+    /// A connection memory limit with room for every step of the split tests.
+    const ROOMY_BUDGET_BYTES: u64 = 1 << 30;
+
+    /// A table of random vectors drained into `cells` cells, under a memory
+    /// limit of [`ROOMY_BUDGET_BYTES`], with its laws measured once so the
+    /// growth baseline is set and only a split can owe the next
+    /// recalibration. Returns the folder holding it, the table, its hidden
+    /// index, its budget, and the generator, for the caller's queries.
+    fn recalibrated_random_table(
+        cells: usize,
+        seed: u64,
+    ) -> (
+        TempDir,
+        Supertable,
+        Arc<Supertable>,
+        Arc<ConnectionMemoryBudget>,
+        StdRng,
+    ) {
         /// Rows per commit, and commits.
         const ROWS: usize = 500;
         const COMMITS: u64 = 4;
-        /// Rounds of splitting every live cell.
-        const SPLIT_ROUNDS: usize = 4;
-        /// Queries, and neighbors per query.
-        const QUERIES: usize = 50;
-        const K: usize = 10;
-        /// The connection's memory limit: room for every step but the refused
-        /// recalibration.
-        const BUDGET_BYTES: u64 = 1 << 30;
-        /// Bytes left free while the budget is held, too few for any reservation.
-        const BYTES_LEFT_FREE: usize = 64;
-        /// How far recall on the widened widths may fall under the re-measured ones.
-        const RECALL_TOLERANCE: f64 = 0.02;
-        const SEED: u64 = 0x5EED;
         let dim = FIXTURE_DIM;
         let schema = schema_with_vector(dim);
-        let mut rng = StdRng::seed_from_u64(SEED);
-        let mut random_vector =
-            || -> Vec<f32> { (0..dim).map(|_| rng.random::<f32>() * 2.0 - 1.0).collect() };
-        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let budget = ConnectionMemoryBudget::with_limit(ROOMY_BUDGET_BYTES);
         let mut opts = options_one_superfile_per_commit(dim);
         opts.connection_memory_budget = Arc::clone(&budget);
-        opts.hidden_cell_count = Some(CELLS);
+        opts.hidden_cell_count = Some(cells);
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
@@ -14543,7 +14539,7 @@ mod tests {
         for _ in 0..COMMITS {
             let titles =
                 LargeStringArray::from((0..ROWS).map(|i| format!("doc {i}")).collect::<Vec<_>>());
-            let flat: Vec<f32> = (0..ROWS).flat_map(|_| random_vector()).collect();
+            let flat: Vec<f32> = (0..ROWS).flat_map(|_| random_vector(&mut rng)).collect();
             let item = Arc::new(Field::new("item", DataType::Float32, true));
             let vectors =
                 FixedSizeListArray::new(item, dim as i32, Arc::new(Float32Array::from(flat)), None);
@@ -14555,13 +14551,21 @@ mod tests {
             w.commit().expect("commit");
         }
         st.drain_vectors_to_cells_sync().expect("drain");
-        let hidden = st
-            .reader()
-            .expect("reader")
-            .vector_index_table()
-            .expect("hidden index")
-            .clone();
-        let n_cent = || match hidden
+        let hidden = hidden_index_of(&st);
+        hidden
+            .block_on_query(recalibrate_probe_laws(hidden.inner()))
+            .expect("recalibrate with room");
+        assert_ne!(
+            hidden_routing(&hidden).last_recal_rows,
+            0,
+            "the recalibration sets the baseline"
+        );
+        (dir, st, hidden, budget, rng)
+    }
+
+    /// The cells in `hidden`'s grid.
+    fn hidden_cells(hidden: &Supertable) -> usize {
+        match hidden
             .reader()
             .expect("hidden reader")
             .manifest()
@@ -14569,30 +14573,64 @@ mod tests {
         {
             PartitionStrategy::VectorCell { clusters, .. } => clusters.n_cent as usize,
             _ => panic!("hidden index must be VectorCell"),
-        };
-        let width = || {
-            hidden
-                .reader()
-                .expect("hidden reader")
-                .manifest()
-                .vector_cell_routing()
-                .map(|routing| routing.width_for_k)
-        };
-        // Measured once with room, so the growth baseline is set and only a
-        // split can owe the next recalibration.
+        }
+    }
+
+    /// The hidden index's stamped routing.
+    fn hidden_routing(hidden: &Supertable) -> CellRoutingParams {
         hidden
-            .block_on_query(recalibrate_probe_laws(hidden.inner()))
-            .expect("recalibrate with room");
-        let baseline = || {
-            hidden
-                .reader()
-                .expect("hidden reader")
-                .manifest()
-                .vector_cell_routing()
-                .map(|routing| routing.last_recal_rows)
-        };
-        assert_ne!(baseline(), Some(0), "the recalibration sets the baseline");
-        let measured = width().expect("a width law");
+            .reader()
+            .expect("hidden reader")
+            .manifest()
+            .vector_cell_routing()
+            .expect("a routing")
+    }
+
+    /// The stable ids of the `k` nearest rows `st` returns for `q`.
+    fn hit_ids(
+        st: &Supertable,
+        q: &[f32],
+        k: usize,
+        options: VectorSearchOptions,
+    ) -> HashSet<i128> {
+        st.reader()
+            .expect("reader")
+            .vector_hits("emb", q, k, options, None)
+            .expect("search")
+            .iter()
+            .filter_map(|h| h.stable_id)
+            .collect()
+    }
+
+    /// A random vector in the fixture's dimensions.
+    fn random_vector(rng: &mut StdRng) -> Vec<f32> {
+        (0..FIXTURE_DIM)
+            .map(|_| rng.random::<f32>() * 2.0 - 1.0)
+            .collect()
+    }
+
+    /// A split the budget then refuses to recalibrate after must not leave
+    /// queries on the coarser grid's laws: a default search over the split
+    /// grid still finds what an exhaustive one does, as it does once the laws
+    /// are re-measured.
+    #[test]
+    fn a_refused_recalibration_after_a_split_keeps_recall() {
+        /// Cells the drain builds.
+        const CELLS: usize = 16;
+        /// Rounds of splitting every live cell.
+        const SPLIT_ROUNDS: usize = 4;
+        /// Queries, and neighbors per query.
+        const QUERIES: usize = 50;
+        const K: usize = 10;
+        /// Bytes left free while the budget is held, too few for any reservation.
+        const BYTES_LEFT_FREE: usize = 64;
+        /// How far recall on the widened widths may fall under the re-measured ones.
+        const RECALL_TOLERANCE: f64 = 0.02;
+        const SEED: u64 = 0x5EED;
+        let (_dir, st, hidden, budget, mut rng) = recalibrated_random_table(CELLS, SEED);
+        let n_cent = || hidden_cells(&hidden);
+        let width = || hidden_routing(&hidden).width_for_k;
+        let measured = width();
         assert!(
             measured.iter().any(|&w| w > 0 && (w as usize) < CELLS),
             "some width narrower than the grid, so the widening shows: {measured:?}"
@@ -14600,15 +14638,7 @@ mod tests {
         // Split every live cell, one commit each, as one optimize pass over
         // cells that grew far past the cap does under a tight budget.
         let cells_before = n_cent();
-        let pass_start = SplitPassStart::new(
-            cells_before as u32,
-            &hidden
-                .reader()
-                .expect("hidden reader")
-                .manifest()
-                .vector_cell_routing()
-                .expect("a routing"),
-        );
+        let pass_start = SplitPassStart::new(cells_before as u32, &hidden_routing(&hidden));
         let split_every_cell = || {
             for cell in 0..n_cent() as u32 {
                 let _ = hidden
@@ -14625,16 +14655,8 @@ mod tests {
             split_every_cell();
         }
         let cells_after = n_cent();
-        let queries: Vec<Vec<f32>> = (0..QUERIES).map(|_| random_vector()).collect();
-        let ids = |q: &[f32], options: VectorSearchOptions| -> HashSet<i128> {
-            st.reader()
-                .expect("reader")
-                .vector_hits("emb", q, K, options, None)
-                .expect("search")
-                .iter()
-                .filter_map(|h| h.stable_id)
-                .collect()
-        };
+        let queries: Vec<Vec<f32>> = (0..QUERIES).map(|_| random_vector(&mut rng)).collect();
+        let ids = |q: &[f32], options| hit_ids(&st, q, K, options);
         let exact: Vec<HashSet<i128>> = queries
             .iter()
             .map(|q| ids(q, VectorSearchOptions::new().with_nprobe(cells_after)))
@@ -14671,8 +14693,12 @@ mod tests {
         // Each commit widened the laws by the pass's growth so far, so the
         // pass rounded once: the width measured on the coarser grid, scaled by
         // the whole growth, rounded up and capped at the grid.
-        let widened = width().expect("a width law");
-        assert_eq!(baseline(), Some(0), "a split owes the next recalibration");
+        let widened = width();
+        assert_eq!(
+            hidden_routing(&hidden).last_recal_rows,
+            0,
+            "a split owes the next recalibration"
+        );
         let expected = measured.map(|law| {
             (law as usize * cells_after)
                 .div_ceil(cells_before)
@@ -14695,7 +14721,7 @@ mod tests {
         drop(held);
         assert!(!stamped);
         assert_eq!(hidden.recalibrations_refused(), 1, "the budget refused it");
-        assert_eq!(width(), Some(widened));
+        assert_eq!(width(), widened);
         let recall_widened = measure("widened, recalibration refused");
 
         // A process that opens the table later knows of no refusal, yet its
@@ -14710,12 +14736,12 @@ mod tests {
         // The pass replaces the widened width with what it measured: no wider,
         // narrower somewhere, and no narrower than the coarser grid needed.
         assert!(
-            fresh.is_some_and(|fresh| fresh != widened
+            fresh != widened
                 && fresh
                     .iter()
                     .zip(&widened)
                     .zip(&measured)
-                    .all(|((&fresh, &wide), &law)| law <= fresh && fresh <= wide)),
+                    .all(|((&fresh, &wide), &law)| law <= fresh && fresh <= wide),
             "recalibrated {fresh:?}, widened {widened:?}, measured on {cells_before} cells {measured:?}"
         );
         assert!(
@@ -14723,6 +14749,111 @@ mod tests {
             "after a split whose recalibration was refused, recall@{K} is \
              {recall_widened:.3} against {recall_fresh:.3} under fresh laws \
              (cells {cells_before} -> {cells_after})"
+        );
+    }
+
+    /// A split lands on the largest cells, so queries near them need more
+    /// than the grid's average growth. Widening by that growth still finds
+    /// more of their neighbors than the coarser grid's width does.
+    #[test]
+    fn a_split_of_the_largest_cells_widens_past_the_coarser_width() {
+        /// Cells the drain builds.
+        const CELLS: usize = 16;
+        /// Cells split, largest first, and rounds of splitting what they became.
+        const SPLIT_CELLS: usize = 2;
+        const SPLIT_ROUNDS: usize = 3;
+        /// Queries, and neighbors per query.
+        const QUERIES: usize = 400;
+        const K: usize = 10;
+        /// How much more of the neighbors near a split cell the widened width
+        /// must find.
+        const MIN_GAIN_NEAR_SPLIT: f64 = 0.08;
+        const SEED: u64 = 0x5EED;
+        let (_dir, st, hidden, _budget, mut rng) = recalibrated_random_table(CELLS, SEED);
+        let width_before = hidden_routing(&hidden)
+            .width_for_k_at(K)
+            .expect("a width law at k");
+        let cells_before = hidden_cells(&hidden);
+        let queries: Vec<Vec<f32>> = (0..QUERIES).map(|_| random_vector(&mut rng)).collect();
+        // The largest cells, and which queries rank one of them first.
+        let (largest, near_split): (Vec<u32>, Vec<bool>) = {
+            let reader = hidden.reader().expect("hidden reader");
+            let PartitionStrategy::VectorCell { clusters, .. } =
+                reader.manifest().get_partition_strategy()
+            else {
+                panic!("hidden index must be VectorCell");
+            };
+            let mut by_size: Vec<u32> = (0..clusters.n_cent).collect();
+            by_size.sort_by_key(|&cell| Reverse(clusters.counts[cell as usize]));
+            by_size.truncate(SPLIT_CELLS);
+            let near = queries
+                .iter()
+                .map(|q| by_size.contains(&clusters.rank_cells(Metric::Cosine, q)[0].0))
+                .collect();
+            (by_size, near)
+        };
+        let pass_start = SplitPassStart::new(cells_before as u32, &hidden_routing(&hidden));
+        let mut splitting = largest;
+        for _ in 0..SPLIT_ROUNDS {
+            let mut children = Vec::new();
+            for cell in splitting {
+                let made = hidden
+                    .block_on_query(split_overflow_cell_in_pass(
+                        hidden.inner().clone(),
+                        cell,
+                        0.0,
+                        pass_start,
+                    ))
+                    .expect("split");
+                children.extend(made.into_iter().flatten().map(|(child, _)| child));
+            }
+            splitting = children;
+        }
+        let cells_after = hidden_cells(&hidden);
+        let width_after = hidden_routing(&hidden)
+            .width_for_k_at(K)
+            .expect("a width law at k");
+        assert!(
+            width_after > width_before,
+            "{cells_before} -> {cells_after} cells left the width at {width_before}"
+        );
+        let exact: Vec<HashSet<i128>> = queries
+            .iter()
+            .map(|q| {
+                hit_ids(
+                    &st,
+                    q,
+                    K,
+                    VectorSearchOptions::new().with_nprobe(cells_after),
+                )
+            })
+            .collect();
+        // Recall@K against `exact`, over every query and over those near a
+        // split cell.
+        let n_near = near_split.iter().filter(|&&n| n).count();
+        assert!(n_near > 0, "some query ranks a split cell first");
+        let recall = |options: VectorSearchOptions| {
+            let (mut all, mut near) = (0, 0);
+            for ((q, exact), &near_split) in queries.iter().zip(&exact).zip(&near_split) {
+                let found = hit_ids(&st, q, K, options).intersection(exact).count();
+                all += found;
+                near += if near_split { found } else { 0 };
+            }
+            (
+                all as f64 / (QUERIES * K) as f64,
+                near as f64 / (n_near * K) as f64,
+            )
+        };
+        let coarser = recall(VectorSearchOptions::new().with_nprobe(width_before));
+        let widened = recall(VectorSearchOptions::new().with_nprobe(width_after));
+        eprintln!(
+            "cells {cells_before} -> {cells_after}, width {width_before} -> {width_after}: \
+             recall@{K} overall {:.3} -> {:.3}, near a split cell {:.3} -> {:.3} ({} queries)",
+            coarser.0, widened.0, coarser.1, widened.1, n_near,
+        );
+        assert!(
+            widened.0 >= coarser.0 && widened.1 >= coarser.1 + MIN_GAIN_NEAR_SPLIT,
+            "widened {widened:?} against the coarser width's {coarser:?}"
         );
     }
 
