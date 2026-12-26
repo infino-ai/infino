@@ -118,7 +118,10 @@ use crate::{
                 Metric, dequantize_sq16_adaptive_into, distance, normalize, relative_score_window,
             },
             flat::Sq4FlatIndex,
-            hnsw::{self, Fp32Scorer, Hnsw, HnswParams, Plane, Sq4Scorer, Sq16Scorer, encode_hnsw},
+            hnsw::{
+                self, Fp32Scorer, Hnsw, HnswParams, NodeScorer, Plane, SignScorer, Sq4Scorer,
+                Sq16Scorer, encode_hnsw,
+            },
             layout::VectorLayout,
             reader::{
                 EMPTY_FILTER_SELECTIVITY_MULT, ProbeTally, ScanCandidate, ScanOutcome,
@@ -162,6 +165,7 @@ use crate::{
             write_resident_index_blob,
         },
         tombstones::SidecarCache,
+        writer::places_replicas,
     },
     utils::{
         join::try_join_bounded,
@@ -1377,6 +1381,9 @@ pub(crate) struct FineAssignRouter {
     /// Where each live cell's stored centroids sit, `None` for a router built
     /// without its section.
     existing: Option<CellCentroidBlocks>,
+    /// Sign codes of the graph's centroids, held when rows are placed through
+    /// them (see [`placement_signs`]).
+    signs: Option<SignScorer>,
 }
 
 /// The section a placement router was built from, and per live cell the
@@ -1388,7 +1395,43 @@ struct CellCentroidBlocks {
     blocks: HashMap<u32, Vec<(Uuid, Option<u32>)>>,
 }
 
+/// Smallest dimension placed through sign codes: one bit per coordinate of a
+/// shorter vector is too coarse to find its nearest centroid.
+const SIGN_PLACEMENT_MIN_DIM: usize = 512;
+
+/// Beam of the sign-code placement walk.
+const SIGN_PLACEMENT_EF: usize = 128;
+
+/// Nearest centroids by sign code that placement scores exactly.
+const SIGN_PLACEMENT_RESCORE: usize = 32;
+
+/// The sign codes to place rows with, or `None` to walk on the exact
+/// centroids: sign codes serve cosine columns of at least
+/// [`SIGN_PLACEMENT_MIN_DIM`], and find only a row's own cell, not the cells
+/// its replicas would go to.
+fn placement_signs(exact: &Fp32Scorer, metric: Metric, replicas: bool) -> Option<SignScorer> {
+    (metric == Metric::Cosine && exact.dim() >= SIGN_PLACEMENT_MIN_DIM && !replicas)
+        .then(|| SignScorer::from_fp32(exact))
+}
+
 impl FineAssignRouter {
+    /// The live cell holding the centroid nearest `q` (metric-prepared): the
+    /// graph is walked on `signs` and the best candidates are scored exactly.
+    fn nearest_cell(&self, signs: &SignScorer, q: &[f32], n_cent: usize) -> Option<u32> {
+        let graph = &self.router.graph;
+        let exact = graph.scorer.prepare(q);
+        graph
+            .graph
+            .search(signs, q, SIGN_PLACEMENT_RESCORE, SIGN_PLACEMENT_EF)
+            .into_iter()
+            .filter_map(|(node, _)| {
+                let cell = *self.node_to_cell.get(node as usize)?;
+                ((cell as usize) < n_cent).then(|| (graph.scorer.score(&exact, node), cell))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, cell)| cell)
+    }
+
     /// The fine centroids cell `cell` already holds, as stored (not
     /// metric-prepared), each distinct centroid once; `None` when it holds none.
     pub(crate) fn existing_cell_centroids(&self, cell: u32) -> Option<Vec<f32>> {
@@ -1433,7 +1476,7 @@ impl FineAssignRouter {
     /// `None` when no walked node resolves to a valid cell, so the caller falls
     /// back to the coarse cell grid. Thread-safe: the HNSW search and the
     /// `clusters` reads are read-only per call, so this runs under the writer
-    /// pool.
+    /// pool. With [`signs`](Self::signs) only the primary is found.
     pub(crate) fn assign_row_to_cells(
         &self,
         clusters: &crate::supertable::manifest::ClusterCentroids,
@@ -1444,6 +1487,11 @@ impl FineAssignRouter {
         let graph = &self.router.graph;
         let mut q = vector.to_vec();
         gfc_prepare_for_metric(graph.metric, &mut q);
+        if let Some(signs) = &self.signs {
+            let cell = self.nearest_cell(signs, &q, clusters.n_cent as usize)?;
+            let ranked = [(cell, clusters.score_one(metric, cell as usize, vector))];
+            return Some(boundary_from_ranked(clusters, metric, &ranked));
+        }
         // Over-fetch graph nodes so the primary + replica CELLS survive the
         // dedup when several fine centroids share a cell.
         let n_place = ((REPLICA_CLOSURE_MAX_REPLICAS + 1) * 8).min(graph.live_nodes.max(1));
@@ -5922,6 +5970,7 @@ impl SupertableReader {
         if node_to_cell.iter().all(|&c| c == u32::MAX) {
             return None;
         }
+        let signs = placement_signs(&scorer, metric, places_replicas());
         let stamped = Arc::new(StampedCentroidRouter {
             generation: manifest.manifest_id,
             column: column.to_string(),
@@ -5953,6 +6002,7 @@ impl SupertableReader {
                 dim,
                 blocks: cell_blocks,
             }),
+            signs,
         })
     }
 
@@ -9464,6 +9514,7 @@ mod tests {
     use std::{
         borrow::Cow,
         collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+        f32::consts::FRAC_PI_2,
         fs, mem,
         ops::Range,
         path::Path,
@@ -12542,6 +12593,7 @@ mod tests {
             }),
             node_to_cell: vec![0, 1],
             existing: None,
+            signs: None,
         };
         let placed = fine
             .assign_row_to_cells(&grid, Metric::L2Sq, &row)
@@ -12607,6 +12659,65 @@ mod tests {
         );
     }
 
+    /// Placement through sign codes picks the cell of the nearest centroid the
+    /// exact scan finds, skips a node with no live cell, and names no replica.
+    #[test]
+    fn sign_code_placement_matches_the_exact_nearest_centroid() {
+        const CENTROIDS: usize = 64;
+        const DEAD_NODE: usize = 0;
+        let dim = super::SIGN_PLACEMENT_MIN_DIM;
+        // Centroids along a quarter turn between two directions, so each has
+        // near ones on both sides for the walk to follow.
+        let on_arc = |c: usize| -> Vec<f32> {
+            let (sin, cos) = (FRAC_PI_2 * c as f32 / CENTROIDS as f32).sin_cos();
+            (0..dim)
+                .map(|d| {
+                    let (u, w) = ((d as f32 * 0.7).sin(), (d as f32 * 1.9).cos());
+                    cos * u + sin * w
+                })
+                .collect()
+        };
+        let centroids = (0..CENTROIDS).map(|c| (0, c as u32, on_arc(c))).collect();
+        let graph =
+            super::build_centroid_router_from_cluster_vectors(centroids, dim, Metric::Cosine)
+                .expect("router builds");
+        let signs = super::placement_signs(&graph.scorer, Metric::Cosine, false);
+        assert!(signs.is_some());
+        assert!(super::placement_signs(&graph.scorer, Metric::Cosine, true).is_none());
+        assert!(super::placement_signs(&graph.scorer, Metric::L2Sq, false).is_none());
+        let cells: Vec<f32> = [on_arc(0), on_arc(CENTROIDS - 1)].concat();
+        let grid = crate::supertable::manifest::ClusterCentroids::from_fp32(
+            2,
+            dim as u32,
+            &cells,
+            vec![1, 1],
+        );
+        let mut node_to_cell: Vec<u32> = (0..CENTROIDS as u32).map(|c| c % 2).collect();
+        node_to_cell[DEAD_NODE] = u32::MAX;
+        let fine = super::FineAssignRouter {
+            router: Arc::new(super::StampedCentroidRouter {
+                generation: 0,
+                column: "emb".into(),
+                graph,
+            }),
+            node_to_cell,
+            existing: None,
+            signs,
+        };
+        for c in 1..CENTROIDS {
+            let placed = fine
+                .assign_row_to_cells(&grid, Metric::Cosine, &on_arc(c))
+                .expect("row places");
+            assert_eq!(placed.primary, c as u32 % 2, "centroid {c}");
+            assert!(placed.replicas.iter().all(Option::is_none));
+        }
+        assert!(
+            fine.assign_row_to_cells(&grid, Metric::Cosine, &on_arc(DEAD_NODE))
+                .is_some(),
+            "a row whose nearest centroid has no live cell takes the next one"
+        );
+    }
+
     /// Bounds check: a node resolving to a cell id past the live grid's
     /// `n_cent` (a split landed on a manifest newer than the router's) is
     /// dropped, never emitted as a primary or replica. Here node 0 (the row's
@@ -12642,6 +12753,7 @@ mod tests {
             }),
             node_to_cell: vec![9, 1],
             existing: None,
+            signs: None,
         };
         let placed = fine
             .assign_row_to_cells(&grid, Metric::L2Sq, &row)
@@ -12688,6 +12800,7 @@ mod tests {
             // Both nodes map past the grid, and one is the unresolved sentinel.
             node_to_cell: vec![9, u32::MAX],
             existing: None,
+            signs: None,
         };
         assert!(
             fine.assign_row_to_cells(&grid, Metric::L2Sq, &row)
@@ -12731,6 +12844,7 @@ mod tests {
             }),
             node_to_cell: vec![u32::MAX, 1],
             existing: None,
+            signs: None,
         };
         let placed = fine
             .assign_row_to_cells(&grid, Metric::L2Sq, &row)

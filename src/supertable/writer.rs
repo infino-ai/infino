@@ -8461,6 +8461,11 @@ fn drain_batch_layout(batches: &[(Vec<u64>, Vec<Arc<SuperfileEntry>>)]) -> Vec<V
 /// Drain replica factor at or below which no boundary replicas are added.
 const DEFAULT_DRAIN_REPLICA_TARGET_FACTOR: f32 = 1.0;
 
+/// Whether rows are also placed in cells other than their own.
+pub(crate) fn places_replicas() -> bool {
+    drain_replica_target_factor() > DEFAULT_DRAIN_REPLICA_TARGET_FACTOR
+}
+
 /// Target storage amplification for boundary-only drain replication. For
 /// example, `1.2` means the drain may add at most `0.2 * rows` extra row copies,
 /// selected from rows closest to a Voronoi boundary. Values `<= 1.0` disable
@@ -8485,7 +8490,7 @@ fn refuse_rows_without_a_vector_under_replicas(split: &SplitBatch<'_>) -> Result
         .nulls
         .iter()
         .any(|nulls| nulls.as_ref().is_some_and(|n| n.null_count() > 0));
-    if any_null && drain_replica_target_factor() > DEFAULT_DRAIN_REPLICA_TARGET_FACTOR {
+    if any_null && places_replicas() {
         return Err(BuildError::Unsupported(
             "a row without a vector is refused while vector.drain_replica_target_factor is \
              above 1"

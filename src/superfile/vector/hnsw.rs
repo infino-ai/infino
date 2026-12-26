@@ -56,11 +56,12 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::superfile::vector::{
     distance::{
-        Metric, SQ4_CODE_MAX, SQ4_LOADING_SIGMAS, SQ4_RESIDUAL_CENTER, SQ4_RESIDUAL_DIVISOR,
-        SQ4_ROW_BLOCK, Sq4Kernel, Sq16Kernel, dequantize_sq16_adaptive_into, dequantize_sq16_into,
-        distance, encode_sq16_adaptive_row, encode_sq16_row, quantize_query_i8, sq8_walk_dot,
-        sq16_adaptive_norm_sq,
+        COSINE_DISTANCE_BASE, Metric, SQ4_CODE_MAX, SQ4_LOADING_SIGMAS, SQ4_RESIDUAL_CENTER,
+        SQ4_RESIDUAL_DIVISOR, SQ4_ROW_BLOCK, Sq4Kernel, Sq16Kernel, dequantize_sq16_adaptive_into,
+        dequantize_sq16_into, distance, encode_sq16_adaptive_row, encode_sq16_row,
+        quantize_query_i8, sq8_walk_dot, sq16_adaptive_norm_sq,
     },
+    quant::BitQuantizer,
     rerank_codec::SQ16_CODE_MAX,
     rotation::RandomRotation,
 };
@@ -434,6 +435,116 @@ impl NodeScorer for Sq16Scorer {
             .then(|| self.adaptive.as_ref().map(|a| a.norms[node as usize]))
             .flatten();
         q.distance_with_norm(self.row(node), norm)
+    }
+}
+
+/// Seed of the rotation [`SignScorer`] applies to nodes and queries.
+const SIGN_ROTATION_SEED: u64 = 0x_1B17_CE27_0A9D_51CE;
+
+/// Scorer over one sign bit per rotated coordinate of each node. The query
+/// keeps its full values, so a score is an estimate of the cosine distance
+/// that reads `dim / 8` bytes per node. For unit-length nodes and queries.
+pub(crate) struct SignScorer {
+    rotation: RandomRotation,
+    quant: BitQuantizer,
+    /// `len × code_bytes` sign codes, in node order.
+    codes: Vec<u8>,
+    /// Per node, what turns a query's dot with the node's signs into an
+    /// estimate of its dot with the node.
+    scale: Vec<f32>,
+}
+
+/// A query prepared for [`SignScorer`]: its rotated values and their sum.
+pub(crate) struct SignQuery {
+    rotated: Box<[f32]>,
+    total: f32,
+}
+
+impl SignScorer {
+    /// The sign codes of the nodes `exact` holds.
+    pub(crate) fn from_fp32(exact: &Fp32Scorer) -> Self {
+        let dim = exact.dim();
+        let rotation = RandomRotation::new(dim, SIGN_ROTATION_SEED);
+        let quant = BitQuantizer::new(dim);
+        let code_bytes = quant.code_bytes();
+        // The rotation spreads a vector over `padded_dim` coordinates and
+        // returns `dim` of them, so a dot over those is short by this factor.
+        let kept = rotation.padded_dim() as f32 / dim as f32;
+        let mut codes = vec![0u8; exact.len() * code_bytes];
+        let scale = codes
+            .par_chunks_mut(code_bytes)
+            .enumerate()
+            .map_init(
+                || vec![0.0f32; dim],
+                |rotated, (node, code)| {
+                    rotation.apply(exact.row(node as u32), rotated);
+                    quant.encode_rotated_into(rotated, code);
+                    let abs_sum: f32 = rotated.iter().map(|x| x.abs()).sum();
+                    let sq_sum: f32 = rotated.iter().map(|x| x * x).sum();
+                    if abs_sum > 0.0 {
+                        kept * sq_sum / abs_sum
+                    } else {
+                        0.0
+                    }
+                },
+            )
+            .collect();
+        Self {
+            rotation,
+            quant,
+            codes,
+            scale,
+        }
+    }
+
+    #[inline]
+    fn code(&self, node: u32) -> &[u8] {
+        let code_bytes = self.quant.code_bytes();
+        &self.codes[node as usize * code_bytes..][..code_bytes]
+    }
+}
+
+impl NodeScorer for SignScorer {
+    type Prepared = SignQuery;
+
+    fn len(&self) -> usize {
+        self.scale.len()
+    }
+
+    fn dim(&self) -> usize {
+        self.quant.dim
+    }
+
+    fn prepare(&self, query: &[f32]) -> SignQuery {
+        let mut rotated = vec![0.0f32; self.quant.dim].into_boxed_slice();
+        self.rotation.apply(query, &mut rotated);
+        SignQuery {
+            total: rotated.iter().sum(),
+            rotated,
+        }
+    }
+
+    /// The node's own signs stand in for its values.
+    fn prepare_node(&self, node: u32) -> SignQuery {
+        let code = self.code(node);
+        let rotated: Box<[f32]> = (0..self.quant.dim)
+            .map(|d| match code[d / 8] >> (d % 8) & 1 {
+                1 => self.scale[node as usize],
+                _ => -self.scale[node as usize],
+            })
+            .collect();
+        SignQuery {
+            total: rotated.iter().sum(),
+            rotated,
+        }
+    }
+
+    #[inline]
+    fn score(&self, q: &SignQuery, node: u32) -> f32 {
+        let dot = self
+            .quant
+            .estimate_dot_rotated_with_total(&q.rotated, self.code(node), q.total);
+        COSINE_DISTANCE_BASE - self.scale[node as usize] * dot
     }
 }
 
@@ -4681,6 +4792,59 @@ mod tests {
                 v
             })
             .collect()
+    }
+
+    /// Dimension, nodes, clusters and noise of the sign-code test data.
+    const SIGN_DIM: usize = 768;
+    const SIGN_NODES: usize = 3_000;
+    const SIGN_CLUSTERS: usize = 60;
+    const SIGN_NOISE: f32 = 0.03;
+
+    #[test]
+    fn sign_code_walk_finds_the_nearest_node() {
+        let queries = 200usize;
+        let mut nodes = clustered_unit_vectors(
+            SIGN_NODES + queries,
+            SIGN_CLUSTERS,
+            SIGN_DIM,
+            SIGN_NOISE,
+            0x51617,
+        );
+        let queries = nodes.split_off(SIGN_NODES);
+        let exact = Fp32Scorer::from_vectors(&nodes, SIGN_DIM, Metric::Cosine);
+        let signs = SignScorer::from_fp32(&exact);
+        let graph = Hnsw::build_serial(&exact, HnswParams::default());
+        let found = queries
+            .iter()
+            .filter(|q| {
+                let nearest = brute_force(&exact, q, 1)[0];
+                graph
+                    .search(&signs, q, 32, 128)
+                    .iter()
+                    .any(|&(node, _)| node == nearest)
+            })
+            .count();
+        assert!(
+            found * 100 >= queries.len() * 95,
+            "{found} of {}",
+            queries.len()
+        );
+    }
+
+    #[test]
+    fn sign_codes_estimate_the_cosine_distance() {
+        // 200 keeps 200 of the 256 coordinates its rotation works in.
+        for dim in [SIGN_DIM, 200] {
+            let nodes = clustered_unit_vectors(500, 10, dim, SIGN_NOISE, 0xE57);
+            let exact = Fp32Scorer::from_vectors(&nodes, dim, Metric::Cosine);
+            let signs = SignScorer::from_fp32(&exact);
+            let (real, near) = (exact.prepare(&nodes[0]), signs.prepare(&nodes[0]));
+            let error: f32 = (0..500)
+                .map(|n| (exact.score(&real, n) - signs.score(&near, n)).abs())
+                .sum::<f32>()
+                / 500.0;
+            assert!(error < 0.1, "dim {dim}: mean error {error}");
+        }
     }
 
     /// Exhaustive nearest-`k` node ids under a scorer, for recall truth.
