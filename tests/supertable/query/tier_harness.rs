@@ -104,6 +104,8 @@ pub struct Build {
     /// Whether the table keeps no term index at all (`tiers` and `depth`
     /// then have nothing to shape).
     pub without_index: bool,
+    /// Whether the body keeps no positions, so no phrase can be asked.
+    pub without_positions: bool,
 }
 
 /// The options a test table is created and reopened with.
@@ -112,7 +114,7 @@ pub fn options_for(dir: &TempDir, build: Build) -> SupertableOptions {
         Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
     // Positions, so a phrase query is among the shapes compared.
     let mut fts = FtsConfig::new("body");
-    fts.positions = true;
+    fts.positions = !build.without_positions;
     // Opens one at a time, so how many superfiles a query opens is a
     // property of the bounds and not of the race between the opens in a
     // window.

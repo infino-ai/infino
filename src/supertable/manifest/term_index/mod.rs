@@ -1794,6 +1794,7 @@ async fn fold_runs(
             &ordinals,
             policy,
             &FoldIo::default(),
+            &HashSet::new(),
             pool,
         )
         .await?;
@@ -2290,15 +2291,17 @@ pub(crate) fn output_reread(
     false
 }
 
-/// Delete each object in `dir` whose slice no layer of `root` names any
-/// more, with its tier object: read by a fold already, or fetched for a fold
-/// the plan dropped. The bytes of the objects it keeps.
+/// Delete each slice or tier object in `dir` that no layer of `root` names
+/// any more: read by a fold already, or fetched for a fold the plan
+/// dropped. The bytes of the objects it keeps.
 pub(crate) fn retain_kept(dir: &Path, root: &Root) -> u64 {
     let named: HashSet<String> = root
         .layers
         .iter()
         .flat_map(|layer| &layer.slices)
-        .map(|slice| slice.content_hash.to_hex())
+        .flat_map(|slice| [Some(slice.content_hash), slice.tier])
+        .flatten()
+        .map(|hash| hash.to_hex())
         .collect();
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -2348,25 +2351,21 @@ pub(crate) async fn prefetch_layers(
     let Ok(staging) = TempDir::new_in(&reuse) else {
         return;
     };
-    let mut unique: HashSet<ContentHash> = HashSet::new();
-    let objects: Vec<(ContentHash, Option<ContentHash>)> = layers
-        .iter()
-        .flat_map(|layer| &layer.slices)
-        .filter(|slice| unique.insert(slice.content_hash))
-        .map(|slice| (slice.content_hash, slice.tier))
-        .collect();
     let dir = staging.path().to_path_buf();
-    let jobs = objects.into_iter().map(|(hash, tier)| {
+    let jobs = objects_once(&layers).into_iter().map(|(hash, tier)| {
         let (storage, dir, reuse) = (Arc::clone(&storage), dir.clone(), reuse.clone());
         async move {
-            // An earlier fold's output is kept here already.
-            if async_fs::try_exists(slice_file_path(&reuse, &hash))
-                .await
-                .unwrap_or(false)
-            {
-                return Ok(());
-            }
-            fetch_slice_and_tier(storage.as_ref(), &dir, &hash, tier.as_ref()).await
+            // An earlier fold's output may be kept here already.
+            let kept = async |path: PathBuf| async_fs::try_exists(path).await.unwrap_or(false);
+            let hash = match hash {
+                Some(hash) if !kept(slice_file_path(&reuse, &hash)).await => Some(hash),
+                _ => None,
+            };
+            let tier = match tier {
+                Some(tier) if !kept(tier_path(&reuse, &tier)).await => Some(tier),
+                _ => None,
+            };
+            fetch_slice_and_tier(storage.as_ref(), &dir, hash.as_ref(), tier.as_ref()).await
         }
     });
     if run_bounded(LAYER_FETCH_CONCURRENCY, "layer prefetch", jobs)
@@ -2488,7 +2487,28 @@ pub(crate) async fn fold_at_optimize(
             .iter()
             .any(|layer| layer_keeps_postings(layer, &fold.ordinals))
     {
-        folded.push(fold_layers(storage, &merging, &fold.ordinals, policy, io, pool).await?);
+        // One tier object can serve slices of several layers, so what the
+        // layers left in place name stays kept when the merged ones go.
+        let in_place: HashSet<ContentHash> = root.layers[..fold.run.start]
+            .iter()
+            .chain(&root.layers[fold.run.end..])
+            .chain(&folded)
+            .flat_map(|layer| &layer.slices)
+            .flat_map(|slice| [Some(slice.content_hash), slice.tier])
+            .flatten()
+            .collect();
+        folded.push(
+            fold_layers(
+                storage,
+                &merging,
+                &fold.ordinals,
+                policy,
+                io,
+                &in_place,
+                pool,
+            )
+            .await?,
+        );
     }
     let mut layers = root.layers.clone();
     layers.splice(fold.run.clone(), folded);
@@ -2503,13 +2523,15 @@ pub(crate) async fn fold_at_optimize(
 /// `ordinals` (by its ordinal in the root the layers belong to; `None`
 /// drops it), write the merged slices and tier objects, and return the
 /// merged layer. The layers are downloaded to a scratch directory and
-/// merged from there.
+/// merged from there. The copies kept of their objects go after, except
+/// those named in `in_place`, by layers the fold leaves as they are.
 async fn fold_layers(
     storage: &Arc<dyn StorageProvider>,
     layers: &[Layer],
     ordinals: &[Option<u32>],
     policy: &BuildPolicy,
     io: &FoldIo,
+    in_place: &HashSet<ContentHash>,
     pool: Option<&ThreadPool>,
 ) -> Result<Layer, TermIndexError> {
     // A layer whose every ordinal the fold drops holds nothing the merged
@@ -2598,20 +2620,15 @@ async fn fold_layers(
         Arc::clone(&io.tier_lens),
     ));
     // The kept layers are merged away, so the copies kept of them can go.
-    let consumed: Vec<((ContentHash, Option<ContentHash>), PathBuf, PathBuf)> = match reuse {
-        Some(reuse) => kept
+    let consumed: Vec<(ContentHash, Option<ContentHash>)> = match reuse {
+        Some(_) => kept
             .iter()
             .flat_map(|layer| &layer.slices)
-            .map(|slice| {
-                (
-                    (slice.content_hash, slice.tier),
-                    slice_file_path(reuse, &slice.content_hash),
-                    tier_path(reuse, &slice.content_hash),
-                )
-            })
+            .map(|slice| (slice.content_hash, slice.tier))
             .collect(),
         None => Vec::new(),
     };
+    let reuse = reuse.map(Path::to_path_buf);
     let merged = run_on_pool(pool, "term-index fold", move || {
         let merged = merge_layers_into(&sources, &ordinals, &policy, Some(&sink));
         // The slice files are read; the scratch directory can go with the
@@ -2626,30 +2643,35 @@ async fn fold_layers(
     uploaded.map_err(|e| TermIndexError::Build(format!("term-index upload: {e}")))??;
     let merged = merged.map_err(|e| TermIndexError::Build(e.to_string()))??;
     debug_assert!(merged.tiers.is_empty() && merged.slices.is_empty());
-    // An output whose slice and tier are byte for byte an input's is the
-    // same pair of objects, and when this fold keeps its uploads the copy
-    // kept is its output now. A slice's hash does not cover its tier, so
-    // an equal slice over a different tier still drops the stale pair.
-    let outputs: HashSet<(ContentHash, Option<ContentHash>)> = match io.keep_uploads {
-        true => merged
-            .layer
-            .slices
-            .iter()
-            .map(|slice| (slice.content_hash, slice.tier))
-            .collect(),
-        false => HashSet::new(),
-    };
+    // An output slice or tier byte for byte an input's is the same object,
+    // and when this fold keeps its uploads the copy kept is its output now.
+    // Each is named by its own hash, so each is kept or dropped on its own.
+    let mut stays = in_place.clone();
+    if io.keep_uploads {
+        stays.extend(
+            merged
+                .layer
+                .slices
+                .iter()
+                .flat_map(|slice| [Some(slice.content_hash), slice.tier])
+                .flatten(),
+        );
+    }
     // One blocking task for all removals: a round trip to the blocking pool
     // per file costs tens of seconds on a fold of tens of thousands of slices.
-    let _ = task::spawn_blocking(move || {
-        for (pair, slice, tier) in consumed {
-            if !outputs.contains(&pair) {
-                let _ = fs::remove_file(slice);
-                let _ = fs::remove_file(tier);
+    if let Some(reuse) = reuse {
+        let _ = task::spawn_blocking(move || {
+            for (slice, tier) in consumed {
+                if !stays.contains(&slice) {
+                    let _ = fs::remove_file(slice_file_path(&reuse, &slice));
+                }
+                if let Some(tier) = tier.filter(|tier| !stays.contains(tier)) {
+                    let _ = fs::remove_file(tier_path(&reuse, &tier));
+                }
             }
-        }
-    })
-    .await;
+        })
+        .await;
+    }
     let mut layer = merged.layer;
     layer.ordinals = merged_ordinals;
     Ok(layer)
@@ -2996,9 +3018,9 @@ fn layer_level(layer: &Layer) -> f64 {
 
 /// Download every slice of `layers` into `dir`, verified against its
 /// hash, [`LAYER_FETCH_CONCURRENCY`] at a time, and return each layer's
-/// slice files in key order. A slice two layers share is fetched once.
-/// Each slice's tier object lands in `dir` too, named by [`tier_path`],
-/// so a merge finds it beside the slice. The bytes skip the manifest
+/// slice files in key order. A slice or tier object two layers share is
+/// fetched once. Each slice's tier object lands in `dir` too, named by
+/// [`tier_path`], so a merge finds it beside the slice. The bytes skip the manifest
 /// disk cache: a merge reads each object once, and filling the cache with
 /// the whole index would evict what queries use.
 pub(crate) async fn download_layers(
@@ -3007,67 +3029,86 @@ pub(crate) async fn download_layers(
     dir: &Path,
     reuse: Option<&Path>,
 ) -> Result<Vec<Vec<SliceFile>>, TermIndexError> {
-    let mut unique: HashSet<ContentHash> = HashSet::new();
-    let jobs = layers
-        .iter()
-        .flat_map(|layer| &layer.slices)
-        .filter(|slice| unique.insert(slice.content_hash))
-        .map(|slice| {
-            let storage = Arc::clone(storage);
-            let path = slice_file_path(dir, &slice.content_hash);
-            let tier_file = tier_path(dir, &slice.content_hash);
-            let (hash, tier) = (slice.content_hash, slice.tier);
-            let (dir, reuse) = (dir.to_path_buf(), reuse.map(Path::to_path_buf));
-            async move {
-                if let Some(reuse) = reuse
-                    && link_reused(&reuse, &hash, tier.is_some(), &path, &tier_file).await
-                {
-                    return Ok(());
-                }
-                fetch_slice_and_tier(storage.as_ref(), &dir, &hash, tier.as_ref()).await
+    let jobs = objects_once(layers).into_iter().map(|(hash, tier)| {
+        let storage = Arc::clone(storage);
+        let (dir, reuse) = (dir.to_path_buf(), reuse.map(Path::to_path_buf));
+        async move {
+            if let Some(reuse) = reuse
+                && link_reused(&reuse, &dir, hash.as_ref(), tier.as_ref()).await
+            {
+                return Ok(());
             }
-        });
+            fetch_slice_and_tier(storage.as_ref(), &dir, hash.as_ref(), tier.as_ref()).await
+        }
+    });
     run_bounded(LAYER_FETCH_CONCURRENCY, "layer fetch", jobs).await?;
     Ok(slice_files(dir, layers))
 }
 
-/// Link the slice named by `hash`, and its tier object when it has one,
-/// from `reuse` to `path` and `tier_file`; false, leaving neither, when
-/// `reuse` lacks either.
+/// The slices and tier objects `layers` name, each once, as `(slice, tier)`
+/// pairs with an object already listed left out. A slice's hash does not
+/// cover its tier, so two layers can name one slice over different tiers;
+/// each object is listed by its own hash.
+fn objects_once(layers: &[Layer]) -> Vec<(Option<ContentHash>, Option<ContentHash>)> {
+    let (mut slices, mut tiers) = (HashSet::new(), HashSet::new());
+    layers
+        .iter()
+        .flat_map(|layer| &layer.slices)
+        .map(|slice| {
+            (
+                slices
+                    .insert(slice.content_hash)
+                    .then_some(slice.content_hash),
+                slice.tier.filter(|tier| tiers.insert(*tier)),
+            )
+        })
+        .filter(|(hash, tier)| hash.is_some() || tier.is_some())
+        .collect()
+}
+
+/// Link the slice named by `hash` and the tier object `tier`, each when
+/// given, from `reuse` into `dir`; false, leaving neither, when `reuse`
+/// lacks either.
 async fn link_reused(
     reuse: &Path,
-    hash: &ContentHash,
-    has_tier: bool,
-    path: &Path,
-    tier_file: &Path,
+    dir: &Path,
+    hash: Option<&ContentHash>,
+    tier: Option<&ContentHash>,
 ) -> bool {
-    let linked = async_fs::hard_link(slice_file_path(reuse, hash), path)
-        .await
-        .is_ok()
-        && (!has_tier
-            || async_fs::hard_link(tier_path(reuse, hash), tier_file)
-                .await
-                .is_ok());
-    if !linked {
+    let path = hash.map(|hash| slice_file_path(dir, hash));
+    let linked = match (hash, &path) {
+        (Some(hash), Some(path)) => async_fs::hard_link(slice_file_path(reuse, hash), path)
+            .await
+            .is_ok(),
+        _ => true,
+    } && match tier {
+        Some(tier) => async_fs::hard_link(tier_path(reuse, tier), tier_path(dir, tier))
+            .await
+            .is_ok(),
+        None => true,
+    };
+    if !linked && let Some(path) = path {
         let _ = async_fs::remove_file(path).await;
     }
     linked
 }
 
-/// Fetch the slice named by `hash`, and its tier object when it has one,
-/// into `dir`, each verified against its hash. One object is resident at a
-/// time: the slice is on disk before its tier object is fetched.
+/// Fetch the slice named by `hash` and the tier object `tier`, each when
+/// given, into `dir`, each verified against its hash. One object is
+/// resident at a time: the slice is on disk before the tier is fetched.
 async fn fetch_slice_and_tier(
     storage: &dyn StorageProvider,
     dir: &Path,
-    hash: &ContentHash,
+    hash: Option<&ContentHash>,
     tier: Option<&ContentHash>,
 ) -> Result<(), TermIndexError> {
-    let bytes = fetch_verified(storage, None, &slice_uri(hash), hash).await?;
-    write_object(slice_file_path(dir, hash), bytes).await?;
+    if let Some(hash) = hash {
+        let bytes = fetch_verified(storage, None, &slice_uri(hash), hash).await?;
+        write_object(slice_file_path(dir, hash), bytes).await?;
+    }
     if let Some(tier) = tier {
         let bytes = fetch_verified(storage, None, &tier_uri(tier), tier).await?;
-        write_object(tier_path(dir, hash), bytes).await?;
+        write_object(tier_path(dir, tier), bytes).await?;
     }
     Ok(())
 }
@@ -3177,21 +3218,21 @@ async fn stream_sources(
     // beside it; a kept slice whose tier is gone is streamed whole. One
     // blocking task checks them all: a round trip to the blocking pool per
     // file costs tens of seconds on a fold of tens of thousands of slices.
-    let kept: HashMap<ContentHash, PathBuf> = match reuse {
+    let kept: HashMap<(ContentHash, Option<ContentHash>), PathBuf> = match reuse {
         Some(reuse) => {
             let (reuse, wanted) = (
                 reuse.to_path_buf(),
                 layers
                     .iter()
                     .flat_map(|layer| &layer.slices)
-                    .map(|slice| (slice.content_hash, slice.tier.is_some()))
+                    .map(|slice| (slice.content_hash, slice.tier))
                     .collect::<Vec<_>>(),
             );
             task::spawn_blocking(move || {
                 wanted
                     .into_iter()
-                    .filter(|(hash, tiered)| !tiered || tier_path(&reuse, hash).exists())
-                    .map(|(hash, _)| (hash, slice_file_path(&reuse, &hash)))
+                    .filter(|(_, tier)| tier.is_none_or(|tier| tier_path(&reuse, &tier).exists()))
+                    .map(|pair| (pair, slice_file_path(&reuse, &pair.0)))
                     .filter(|(_, path)| path.exists())
                     .collect()
             })
@@ -3205,7 +3246,7 @@ async fn stream_sources(
         layers
             .iter()
             .flat_map(|layer| &layer.slices)
-            .filter(|slice| !kept.contains_key(&slice.content_hash))
+            .filter(|slice| !kept.contains_key(&(slice.content_hash, slice.tier)))
             .filter_map(|slice| slice.tier)
             .filter(|tier| !known.contains_key(tier))
             .collect::<HashSet<_>>()
@@ -3264,7 +3305,7 @@ async fn stream_sources(
                 .slices
                 .iter()
                 .map(|slice| {
-                    let kept = kept.get(&slice.content_hash).cloned();
+                    let kept = kept.get(&(slice.content_hash, slice.tier)).cloned();
                     SliceFile {
                         source: match kept {
                             Some(path) => SliceSource::Local(path),
@@ -3283,6 +3324,7 @@ async fn stream_sources(
                         first_key: slice.first_key.clone(),
                         last_key: slice.last_key.clone(),
                         base: layer.base,
+                        tier: slice.tier,
                     }
                 })
                 .collect()
@@ -3304,6 +3346,7 @@ pub(crate) fn slice_files(dir: &Path, layers: &[Layer]) -> Vec<Vec<SliceFile>> {
                     first_key: slice.first_key.clone(),
                     last_key: slice.last_key.clone(),
                     base: layer.base,
+                    tier: slice.tier,
                 })
                 .collect()
         })
@@ -3319,20 +3362,12 @@ pub(crate) fn spill_slices(
     layer: &Layer,
     slices: Vec<(ContentHash, BuiltBytes)>,
 ) -> Result<Vec<SliceFile>, TermIndexError> {
-    let keys_of: HashMap<ContentHash, (&[u8], &[u8])> = layer
-        .slices
-        .iter()
-        .map(|r| {
-            (
-                r.content_hash,
-                (r.first_key.as_slice(), r.last_key.as_slice()),
-            )
-        })
-        .collect();
+    let refs: HashMap<ContentHash, &SliceRef> =
+        layer.slices.iter().map(|r| (r.content_hash, r)).collect();
     slices
         .into_iter()
         .map(|(hash, built)| {
-            let (first_key, last_key) = keys_of.get(&hash).ok_or_else(|| {
+            let r = refs.get(&hash).ok_or_else(|| {
                 TermIndexError::Build("a built slice its layer does not list".into())
             })?;
             let path = dir.join(format!("{}.slice", hash.to_hex()));
@@ -3340,8 +3375,9 @@ pub(crate) fn spill_slices(
             Ok(SliceFile {
                 source: SliceSource::Local(path),
                 base: layer.base,
-                first_key: first_key.to_vec(),
-                last_key: last_key.to_vec(),
+                first_key: r.first_key.clone(),
+                last_key: r.last_key.clone(),
+                tier: r.tier,
             })
         })
         .collect()
@@ -3405,24 +3441,23 @@ async fn read_span(
     Ok((fetched, chunks))
 }
 
-/// Write freshly built tier objects into `dir`, each beside the spilled
-/// slice of `slices` that names it, so a merge finds them where
-/// [`download_layers`] would have put them.
+/// Write freshly built tier objects into `dir`, each named by its own hash
+/// beside the spilled slices of `slices` that name it, so a merge finds
+/// them where [`download_layers`] would have put them.
 #[cfg(test)]
 pub(crate) fn spill_tiers(
     dir: &Path,
     slices: &[format::SliceRef],
     tiers: Vec<(ContentHash, BuiltBytes)>,
 ) -> Result<(), TermIndexError> {
-    let slice_of: HashMap<ContentHash, ContentHash> = slices
-        .iter()
-        .filter_map(|s| Some((s.tier?, s.content_hash)))
-        .collect();
+    let named: HashSet<ContentHash> = slices.iter().filter_map(|s| s.tier).collect();
     for (hash, built) in tiers {
-        let slice = slice_of
-            .get(&hash)
-            .ok_or_else(|| TermIndexError::Build("a built tier object no slice names".into()))?;
-        place_built(&tier_path(dir, slice), built)?;
+        if !named.contains(&hash) {
+            return Err(TermIndexError::Build(
+                "a built tier object no slice names".into(),
+            ));
+        }
+        place_built(&tier_path(dir, &hash), built)?;
     }
     Ok(())
 }
@@ -6649,6 +6684,59 @@ mod tests {
         );
     }
 
+    /// Two slices whose terms keep the same entries cut the same tier
+    /// bytes, one object under one name: a spilling build hands it over
+    /// once, so storing it neither reads a file another store removed nor
+    /// stores it twice.
+    #[tokio::test]
+    async fn slices_cutting_the_same_tier_hand_it_over_once() {
+        /// Documents each of the two terms is in, the same ones for both.
+        const DOCS: u32 = 60;
+        /// Small enough that each term gets a slice of its own.
+        const ONE_TERM_PER_SLICE: usize = 48;
+        /// Large enough that no term's tier is cut shallower.
+        const ALL_ENTRIES_TIERED: u64 = 1_000;
+        /// Past every term's document count, so each head is complete.
+        const COMPLETE_UP_TO: usize = 1_000;
+        let dir = TempDir::new().expect("tempdir");
+        let docs: Vec<(u32, f32)> = (0..DOCS).map(|i| (i * 3, 1.0 + i as f32 * 0.01)).collect();
+        let contribution = contribution_with_heads(
+            &dir,
+            1,
+            &[("body", "alpha", docs.clone()), ("body", "gamma", docs)],
+            COMPLETE_UP_TO,
+        );
+        let policy = BuildPolicy {
+            slice_target_bytes: ONE_TERM_PER_SLICE,
+            tier_entries_per_term: ALL_ENTRIES_TIERED,
+            spill_to_disk: true,
+            ..BuildPolicy::default()
+        };
+        let built = build(&[contribution], &policy).expect("build");
+        let named: Vec<ContentHash> = built.root.layers[0]
+            .slices
+            .iter()
+            .filter_map(|slice| slice.tier)
+            .collect();
+        assert!(
+            named.len() > 1 && named.iter().all(|tier| *tier == named[0]),
+            "every slice names one tier: {named:?}"
+        );
+        assert_eq!(
+            built
+                .tiers
+                .iter()
+                .map(|(hash, _)| *hash)
+                .collect::<Vec<_>>(),
+            vec![named[0]],
+            "the tier is handed over once"
+        );
+        let store = TempDir::new().expect("store");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(store.path()).expect("local"));
+        write_built(&storage, built).await.expect("write");
+    }
+
     #[test]
     fn merging_layers_with_tiers_writes_what_a_fresh_build_writes() {
         let dir = TempDir::new().expect("tempdir");
@@ -7476,6 +7564,7 @@ mod tests {
                     first_key: slice.first_key.clone(),
                     last_key: slice.last_key.clone(),
                     base: 0,
+                    tier: slice.tier,
                 }
             })
             .collect();
@@ -7510,6 +7599,7 @@ mod tests {
             base: 0,
             first_key: key.clone(),
             last_key: key.clone(),
+            tier: None,
         }]];
         let scoring = |n: u64| {
             std::collections::BTreeMap::from([(
@@ -17606,6 +17696,7 @@ mod tests {
             &ordinals,
             &ranged,
             &FoldIo::default(),
+            &HashSet::new(),
             None,
         ));
         assert!(folded.is_err(), "a failed put fails the fold");
@@ -17616,6 +17707,7 @@ mod tests {
             &ordinals,
             &ranged,
             &FoldIo::default(),
+            &HashSet::new(),
             None,
         ));
         assert!(folded.is_ok(), "the same fold succeeds without the fault");
@@ -17669,6 +17761,7 @@ mod tests {
                 &ordinals,
                 &ranged,
                 io,
+                &HashSet::new(),
                 None,
             ))
             .expect("fold")
@@ -17802,6 +17895,7 @@ mod tests {
                 &ordinals,
                 &ranged,
                 io,
+                &HashSet::new(),
                 None,
             ))
             .expect("fold")
@@ -17849,6 +17943,7 @@ mod tests {
                 &ordinals,
                 &policy,
                 io,
+                &HashSet::new(),
                 None,
             ))
         };
@@ -18263,6 +18358,71 @@ mod tests {
         assert!(layers_after(&root, &whole, &live, u64::MAX, wide, false).is_empty());
     }
 
+    /// Two layers can name one slice over different tier objects: a slice's
+    /// hash does not cover its tier. A download and a prefetch each place
+    /// both tiers, and each slice file finds its own beside it, so a fold
+    /// never reads one layer's best documents for another's.
+    #[tokio::test]
+    async fn one_slice_over_two_tiers_lands_both_tiers() {
+        let store = TempDir::new().expect("store");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(store.path()).expect("local"));
+        let put = async |kind: &str, bytes: &[u8]| {
+            put_content_addressed(local.as_ref(), kind, bytes.to_vec())
+                .await
+                .expect("put")
+                .content_hash
+        };
+        let slice = put("slice", b"one slice").await;
+        let tiers = [
+            put("tier", b"first tier").await,
+            put("tier", b"second tier").await,
+        ];
+        let layers: Vec<Layer> = tiers
+            .iter()
+            .map(|&tier| Layer {
+                slices: vec![SliceRef {
+                    first_key: Vec::new(),
+                    last_key: Vec::new(),
+                    content_hash: slice,
+                    tier: Some(tier),
+                    len: 0,
+                    index_end: 0,
+                }],
+                ordinals: None,
+                base: 0,
+            })
+            .collect();
+        let dir = TempDir::new().expect("dir");
+        let files = download_layers(&local, &layers, dir.path(), None)
+            .await
+            .expect("download");
+        let read: Vec<Vec<u8>> = files
+            .iter()
+            .flatten()
+            .map(|file| fs::read(tier_path(dir.path(), &file.tier.expect("tiered"))).expect("tier"))
+            .collect();
+        assert_eq!(read, [b"first tier".to_vec(), b"second tier".to_vec()]);
+        let reuse = Arc::new(TempDir::new().expect("reuse"));
+        let downloaded = Arc::new(Notify::new());
+        downloaded.notify_one();
+        prefetch_layers(
+            Arc::clone(&local),
+            layers,
+            Arc::clone(&reuse),
+            downloaded,
+            Arc::new(AtomicU64::new(0)),
+            0,
+        )
+        .await;
+        for tier in &tiers {
+            assert!(
+                tier_path(reuse.path(), tier).exists(),
+                "prefetched {tier:?}"
+            );
+        }
+    }
+
     /// A prefetch fetches its layers into the reuse directory once the fold
     /// has downloaded, and nothing when the disk would not hold them beside
     /// what the fold keeps.
@@ -18288,8 +18448,8 @@ mod tests {
             for slice in root.layers.iter().flat_map(|layer| &layer.slices) {
                 let hash = &slice.content_hash;
                 assert_eq!(slice_file_path(reuse.path(), hash).exists(), fetched);
-                if slice.tier.is_some() {
-                    assert_eq!(tier_path(reuse.path(), hash).exists(), fetched);
+                if let Some(tier) = &slice.tier {
+                    assert_eq!(tier_path(reuse.path(), tier).exists(), fetched);
                 }
             }
         }
@@ -18300,7 +18460,7 @@ mod tests {
     /// layer never; the sweep deletes what the root no longer names.
     #[test]
     fn only_an_output_a_later_fold_reads_is_kept() {
-        let root = Root {
+        let mut root = Root {
             superfiles: Vec::new(),
             id_mins: Vec::new(),
             layers: (0..FOLD_FAN_OUT * FOLD_FAN_OUT)
@@ -18320,9 +18480,11 @@ mod tests {
         assert!(!output_reread(&root, &whole, &live, u64::MAX, wide, false));
 
         let dir = TempDir::new().expect("dir");
+        let tier = ContentHash::of(b"tier 0");
+        root.layers[0].slices[0].tier = Some(tier);
         let named = root.layers[0].slices[0].content_hash.to_hex();
         fs::write(dir.path().join(format!("{named}.slice")), b"kept").expect("write");
-        fs::write(dir.path().join(format!("{named}.tier")), b"kept").expect("write");
+        fs::write(tier_path(dir.path(), &tier), b"kept").expect("write");
         fs::write(dir.path().join("00.slice"), b"read").expect("write");
         assert_eq!(retain_kept(dir.path(), &root), 8, "the named objects stay");
         assert_eq!(fs::read_dir(dir.path()).expect("read").count(), 2);
@@ -18368,6 +18530,7 @@ mod tests {
                 &ordinals,
                 &policy,
                 &io,
+                &HashSet::new(),
                 None,
             ))
             .expect("first fold");
@@ -18386,12 +18549,22 @@ mod tests {
             .iter()
             .map(|slice| slice.content_hash)
             .collect();
+        let kept_tiers: Vec<ContentHash> =
+            first.slices.iter().filter_map(|slice| slice.tier).collect();
+        assert!(!kept_tiers.is_empty(), "the folded layer has tier objects");
+        assert!(
+            kept_tiers
+                .iter()
+                .all(|tier| tier_path(reuse.path(), tier).exists()),
+            "the first fold kept its tier objects"
+        );
         let again = rt.block_on(fold_layers(
             &local,
             &[first],
             &ordinals,
             &policy,
             &linking_only,
+            &HashSet::new(),
             None,
         ));
         assert!(
@@ -18402,6 +18575,12 @@ mod tests {
             kept.iter()
                 .all(|hash| !slice_file_path(reuse.path(), hash).exists()),
             "a fold that keeps nothing still clears what it consumed"
+        );
+        assert!(
+            kept_tiers
+                .iter()
+                .all(|tier| !tier_path(reuse.path(), tier).exists()),
+            "a fold that keeps nothing still clears the tier objects it consumed"
         );
     }
 
@@ -18434,8 +18613,16 @@ mod tests {
         };
         let ordinals: Vec<Option<u32>> = (0..root.superfiles.len() as u32).map(Some).collect();
         let fold = |layers: &[Layer]| {
-            rt.block_on(fold_layers(&local, layers, &ordinals, &policy, &io, None))
-                .expect("fold")
+            rt.block_on(fold_layers(
+                &local,
+                layers,
+                &ordinals,
+                &policy,
+                &io,
+                &HashSet::new(),
+                None,
+            ))
+            .expect("fold")
         };
         let first = fold(&root.layers);
         let again = fold(std::slice::from_ref(&first));
@@ -18457,32 +18644,71 @@ mod tests {
                 .all(|hash| slice_file_path(reuse.path(), hash).exists()),
             "the kept copy of an output equal to its input stays"
         );
-        // An input naming another tier under the same slice holds a pair
-        // the output does not match: its kept copies go, whatever the slice.
-        let tiered: Vec<ContentHash> = first
-            .slices
-            .iter()
-            .filter(|slice| slice.tier.is_some())
-            .map(|slice| slice.content_hash)
-            .collect();
-        assert!(!tiered.is_empty(), "the layer has tier objects");
-        let other_tier = Layer {
-            slices: first
-                .slices
-                .iter()
-                .map(|slice| SliceRef {
-                    tier: slice.tier.map(|_| ContentHash::of(b"another tier")),
-                    ..slice.clone()
-                })
-                .collect(),
-            ..first.clone()
-        };
-        fold(std::slice::from_ref(&other_tier));
+        let tiers: Vec<ContentHash> = again.slices.iter().filter_map(|slice| slice.tier).collect();
+        assert!(!tiers.is_empty(), "the layer has tier objects");
         assert!(
-            tiered
+            tiers
                 .iter()
-                .all(|hash| !slice_file_path(reuse.path(), hash).exists()),
-            "a kept pair whose tier differs from the output's goes"
+                .all(|tier| tier_path(reuse.path(), tier).exists()),
+            "the kept copy of a tier object equal to its input's stays"
+        );
+    }
+
+    /// A tier object a folded layer and a layer the fold leaves in place
+    /// both name keeps its kept copy: the layer left in place reads it.
+    #[test]
+    fn a_fold_keeps_a_tier_a_layer_left_in_place_names() {
+        let dir = TempDir::new().expect("tempdir");
+        let built = build(&[range_contribution(&dir, 1)], &BuildPolicy::default()).expect("build");
+        let store_dir = TempDir::new().expect("store");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(store_dir.path()).expect("local"));
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let reference = rt.block_on(write_built(&local, built)).expect("write");
+        let mut root = rt
+            .block_on(load_root(local.as_ref(), &reference))
+            .expect("root");
+        let first = root.layers[0].slices[0].clone();
+        let shared = first.tier.expect("the layer has tier objects");
+        root.layers.push(Layer {
+            slices: vec![SliceRef {
+                content_hash: ContentHash::of(b"another slice"),
+                ..first
+            }],
+            ordinals: None,
+            base: 0,
+        });
+        let scratch = TempDir::new().expect("scratch");
+        let reuse = TempDir::new_in(scratch.path()).expect("reuse");
+        fs::copy(
+            store_dir.path().join(tier_uri(&shared)),
+            tier_path(reuse.path(), &shared),
+        )
+        .expect("keep the tier");
+        let policy = BuildPolicy {
+            spill_to_disk: true,
+            scratch_root: Some(scratch.path().to_path_buf()),
+            slice_target_bytes: usize::MAX,
+            ..BuildPolicy::default()
+        };
+        let io = FoldIo {
+            reuse_dir: Some(reuse.path().to_path_buf()),
+            keep_uploads: false,
+            ..FoldIo::default()
+        };
+        let fold = OptimizeFold {
+            run: 0..1,
+            ordinals: (0..root.superfiles.len() as u32).map(Some).collect(),
+            superfiles: root.superfiles.clone(),
+            id_mins: root.id_mins.clone(),
+            renumbers: false,
+            ranges: 1,
+        };
+        rt.block_on(fold_at_optimize(&local, &root, fold, &policy, &io, None))
+            .expect("fold");
+        assert!(
+            tier_path(reuse.path(), &shared).exists(),
+            "the tier the layer left in place names stays kept"
         );
     }
 }
