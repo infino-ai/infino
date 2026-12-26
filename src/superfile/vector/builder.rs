@@ -1116,10 +1116,11 @@ where
     Ok(())
 }
 
-/// In-memory convenience wrapper used by normal commit builds.
-pub(crate) fn finish_multi_cell_blob(
+/// Stream finished cells to `output` as one multi-cell vector blob, a cell at a time.
+pub(crate) fn finish_merged_cells_to<W: Write>(
     cells: &[(u32, MergedIvfSubsection)],
-) -> Result<Vec<u8>, BuildError> {
+    output: W,
+) -> Result<(), BuildError> {
     let sources: Vec<BorrowedMultiCellSubsection<'_>> = cells
         .iter()
         .map(|(cell_id, subsection)| BorrowedMultiCellSubsection {
@@ -1127,6 +1128,14 @@ pub(crate) fn finish_multi_cell_blob(
             subsection,
         })
         .collect();
+    finish_multi_cell_blob_to(&sources, output)
+}
+
+/// [`finish_merged_cells_to`] into memory.
+#[cfg(test)]
+pub(crate) fn finish_multi_cell_blob(
+    cells: &[(u32, MergedIvfSubsection)],
+) -> Result<Vec<u8>, BuildError> {
     let capacity = OUTER_HEADER_SIZE
         + cells.len() * CELL_DIR_ENTRY_SIZE
         + 2 * format::CRC_BYTES
@@ -1135,7 +1144,7 @@ pub(crate) fn finish_multi_cell_blob(
             .map(|(_, subsection)| subsection.bytes.len())
             .sum::<usize>();
     let mut output = Vec::with_capacity(capacity);
-    finish_multi_cell_blob_to(&sources, &mut output)?;
+    finish_merged_cells_to(cells, &mut output)?;
     Ok(output)
 }
 
