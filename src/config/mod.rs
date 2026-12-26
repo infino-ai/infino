@@ -108,9 +108,17 @@ const RENAMED_CONFIG_KEYS: &[(&str, &str)] =
 /// letting the config field distinguish "unset" from an explicit `0`.
 pub(crate) const DEFAULT_CONNECTION_BUDGET_BYTES: u64 = 0;
 
-/// Default `memory.decoded_column_cache_bytes`: `0`, no decoded columns kept.
-/// How much memory a host gives the scan's decoded columns is its choice.
-pub(crate) const DEFAULT_DECODED_COLUMN_CACHE_BYTES: u64 = 0;
+/// Share, in percent, of the process's SQL memory limit (`process_limit_bytes`,
+/// as resolved) the decoded-column cache keeps when
+/// `memory.decoded_column_cache_bytes` is unset; of the host's memory where
+/// the process has no limit. The kept columns count toward that limit, which
+/// lets the least recently used go under pressure; a quarter leaves the rest
+/// to statements' sorts, joins and aggregates.
+pub(crate) const DECODED_COLUMN_CACHE_LIMIT_PERCENT: u64 = 25;
+
+/// The decoded-column cache's size, unset, where neither a process limit nor
+/// the host's memory can be read: 1 GiB.
+pub(crate) const FALLBACK_DECODED_COLUMN_CACHE_BYTES: u64 = 1 << 30;
 
 /// Errors from config load + validation.
 ///
@@ -188,10 +196,15 @@ pub struct MemorySettings {
     /// Bytes of decoded columns the SQL scan keeps across statements, for
     /// the whole process: a scan of a column it has kept reads the arrays
     /// instead of decoding the file's pages again. Least recently used
-    /// columns leave first. `0` (the default) keeps none. Read once per
-    /// process, and not at all when the embedder sized the cache first
+    /// columns leave first. Unset (the default) keeps
+    /// [`DECODED_COLUMN_CACHE_LIMIT_PERCENT`] of the process's SQL memory
+    /// limit ([`Self::process_limit_bytes`], as resolved), of the host's
+    /// memory where the process has no limit, and
+    /// [`FALLBACK_DECODED_COLUMN_CACHE_BYTES`] where neither can be read; `0`
+    /// keeps none; a positive value is the size. Read once per process, and
+    /// not at all when the embedder sized the cache first
     /// ([`crate::set_decoded_column_cache_bytes`]).
-    pub decoded_column_cache_bytes: u64,
+    pub decoded_column_cache_bytes: Option<u64>,
 }
 
 impl Default for MemorySettings {
@@ -199,7 +212,7 @@ impl Default for MemorySettings {
         Self {
             connection_budget_bytes: DEFAULT_CONNECTION_BUDGET_BYTES,
             process_limit_bytes: None,
-            decoded_column_cache_bytes: DEFAULT_DECODED_COLUMN_CACHE_BYTES,
+            decoded_column_cache_bytes: None,
         }
     }
 }
@@ -289,6 +302,35 @@ pub struct SupertableSettings {
     /// [`CrcVerification`]. Takes precedence over
     /// [`Self::verify_crc_on_open`] when both are set.
     pub crc_verification: Option<CrcVerification>,
+
+    /// How the Parquet body of a table with no full-text or vector index is
+    /// written. See [`SqlLayoutSettings`].
+    pub sql_layout: SqlLayoutSettings,
+}
+
+/// How the Parquet body of a table with no full-text or vector index is
+/// written: its row-group size, the codec of its numeric and of its string
+/// columns, and whether it writes bloom filters. Each unset field keeps the
+/// engine's default (65,536-row row groups, zstd level 3, no bloom filters).
+/// A table with an index keeps the defaults, which its index sections are
+/// laid out against.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SqlLayoutSettings {
+    /// Rows per row group, from 1,024 to 4,194,304.
+    pub row_group_rows: Option<usize>,
+    /// Codec of every column that is not a string or binary column, as
+    /// Parquet names it: `lz4_raw`, `snappy`, `zstd(1)`, `uncompressed`.
+    pub numeric_compression: Option<String>,
+    /// Codec of every string and binary column, named the same way.
+    pub string_compression: Option<String>,
+    /// Whether every non-float column written without a dictionary gets a
+    /// Parquet bloom filter per row group, at a 1% false-positive rate. A
+    /// filter lets an equality or `IN` lookup of a value skip the row groups
+    /// that don't hold it, which their min/max can't rule out for scattered
+    /// values such as ids; it costs about two bytes per row of such a
+    /// column. Off unless set.
+    pub bloom_filters: Option<bool>,
 }
 
 /// When the engine verifies a superfile's stored checksums.
@@ -378,6 +420,7 @@ impl Default for SupertableSettings {
             superfile_buffer_split_mb: DEFAULT_SUPERFILE_BUFFER_SPLIT_MB,
             verify_crc_on_open: None,
             crc_verification: None,
+            sql_layout: SqlLayoutSettings::default(),
         }
     }
 }
@@ -2531,13 +2574,18 @@ storage:
     }
 
     #[test]
-    fn decoded_column_cache_defaults_to_none_and_parses_a_value() {
+    fn decoded_column_cache_defaults_to_unset_and_parses_a_value() {
+        // Unset means "derive it from memory", not "keep none".
         let cfg = Config::defaults().expect("embedded default must parse");
-        assert_eq!(cfg.memory.decoded_column_cache_bytes, 0);
-        let yaml = "memory:\n  decoded_column_cache_bytes: 1000\n";
-        let cfg =
-            Config::from_figment(Figment::new().merge(Yaml::string(yaml))).expect("parse config");
-        assert_eq!(cfg.memory.decoded_column_cache_bytes, 1000);
+        assert_eq!(cfg.memory.decoded_column_cache_bytes, None);
+        for (yaml, bytes) in [
+            ("memory:\n  decoded_column_cache_bytes: 1000\n", Some(1000)),
+            ("memory:\n  decoded_column_cache_bytes: 0\n", Some(0)),
+        ] {
+            let cfg = Config::from_figment(Figment::new().merge(Yaml::string(yaml)))
+                .expect("parse config");
+            assert_eq!(cfg.memory.decoded_column_cache_bytes, bytes, "{yaml}");
+        }
     }
 
     #[test]

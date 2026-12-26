@@ -70,7 +70,8 @@ use crate::{
     memory::StatementMemory,
     runtime_metrics::op_stats::{OpStatsCollector, timed_poll},
     supertable::query::{
-        provider::ScanFooters, read_ahead::ScanReadAhead, scan_order::can_read_in_file_order,
+        column_cache::ReadNote, provider::ScanFooters, read_ahead::ScanReadAhead,
+        scan_order::can_read_in_file_order,
     },
 };
 
@@ -109,6 +110,9 @@ pub(crate) struct MeteredExec {
     /// `JsonPathsIntoScan` moves a JSON function call on one of them into
     /// the scan, where each file reads it from its typed column.
     typed_json: Option<Arc<[String]>>,
+    /// What the table scan below notes in the decoded-column cache when it
+    /// runs: the columns it reads, and its `WHERE`.
+    read_note: Option<Arc<ReadNote>>,
 }
 
 impl MeteredExec {
@@ -128,6 +132,7 @@ impl MeteredExec {
             limits: Limits::Pass,
             note: None,
             typed_json: None,
+            read_note: None,
         }
     }
 
@@ -155,6 +160,7 @@ impl MeteredExec {
             limits: Limits::Refuse,
             note: None,
             typed_json: None,
+            read_note: None,
         }
     }
 
@@ -174,6 +180,13 @@ impl MeteredExec {
     /// paths typed.
     pub(crate) fn with_typed_json(mut self, columns: Arc<[String]>) -> Self {
         self.typed_json = (!columns.is_empty()).then_some(columns);
+        self
+    }
+
+    /// This meter, noting `note` in the decoded-column cache when its scan
+    /// runs.
+    pub(crate) fn with_read_note(mut self, note: Option<Arc<ReadNote>>) -> Self {
+        self.read_note = note;
         self
     }
 
@@ -258,6 +271,7 @@ impl MeteredExec {
             limits: self.limits,
             note: self.note.clone(),
             typed_json: self.typed_json.clone(),
+            read_note: self.read_note.clone(),
         }
     }
 }
@@ -453,6 +467,9 @@ impl ExecutionPlan for MeteredExec {
             && let Some((predicate, adapter)) = scan_predicate(&self.input)
         {
             read_ahead.set_predicate(predicate, adapter);
+        }
+        if let Some(note) = &self.read_note {
+            note.note();
         }
         let statement = context.session_config().get_extension::<StatementMemory>();
         let inner = self.input.execute(partition, context)?;

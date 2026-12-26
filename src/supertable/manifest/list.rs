@@ -3347,6 +3347,7 @@ mod tests {
         BinaryArray, BooleanArray, Decimal128Array, Float64Array, Int8Array, Int16Array,
         Int32Array, Int64Array, LargeStringArray, StringArray, StructArray,
         TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        cast::AsArray, types::Decimal128Type,
     };
     use arrow_schema::{DataType, Field, Fields};
     use uuid::Uuid;
@@ -3465,7 +3466,7 @@ mod tests {
         }
         // One value whose sum the rebuild cannot hold: no rebuilt statistics.
         assert_eq!(
-            ScalarStatsAgg::constant(&ScalarValue::Int64(Some(i64::MAX)), 2),
+            ScalarStatsAgg::constant(&ScalarValue::UInt64(Some(u64::MAX)), 2),
             None
         );
     }
@@ -3506,8 +3507,12 @@ mod tests {
         ScalarStatsAgg::from_column(&arr).expect("i64 is orderable")
     }
 
-    /// Read the single value out of a length-1 `Int64` aggregate array.
+    /// Read the single value out of a length-1 `Int64` aggregate array, or
+    /// out of a signed sum, which is kept as an `i128` decimal.
     fn i64_at0(arr: &ArrayRef) -> i64 {
+        if let Some(sum) = arr.as_primitive_opt::<Decimal128Type>() {
+            return i64::try_from(sum.value(0)).expect("a sum within i64");
+        }
         arr.as_any()
             .downcast_ref::<Int64Array>()
             .expect("int64 array")
@@ -4668,11 +4673,15 @@ mod tests {
     }
 
     #[test]
-    fn scalar_agg_merge_sum_overflow_drops_sum() {
+    fn scalar_agg_merge_sum_past_i64_stays_exact() {
         let mut a = agg_i64(vec![i64::MAX]); // sum = i64::MAX
         let b = agg_i64(vec![1]); // sum = 1
         a.merge_with(&b).expect("same type merges");
-        assert!(a.sum.is_none(), "i64 sum overflow → None");
+        let sum = a.sum.as_ref().expect("a signed sum is kept in i128");
+        assert_eq!(
+            sum.as_primitive::<Decimal128Type>().value(0),
+            i128::from(i64::MAX) + 1
+        );
         // min/max still merge correctly.
         assert_eq!(i64_at0(&a.min), 1);
         assert_eq!(i64_at0(&a.max), i64::MAX);

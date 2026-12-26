@@ -125,6 +125,7 @@ use crate::{
             json_aggregate_presence::AggregatePathPresence,
             json_functions::register_json_functions,
             levenshtein::Levenshtein,
+            limited_groups::LimitedGroupsByKeys,
             provider::{SupertableProvider, TABLE_NAME, view_string_schema},
             range_counts::RangeBucket,
             range_top_k::RangeTopK,
@@ -700,6 +701,10 @@ pub(crate) fn sql_session_context(
     ctx.add_optimizer_rule(Arc::new(AggregatePathPresence));
     ctx.add_optimizer_rule(Arc::new(RangeTopK));
     ctx.add_optimizer_rule(Arc::new(MatchTopK));
+    // A `GROUP BY ... LIMIT` with no `ORDER BY` aggregates only the rows of
+    // the first groups it finds (see the rule's module): after the rules
+    // above, so an aggregate they answer from statistics stays so answered.
+    ctx.add_optimizer_rule(Arc::new(LimitedGroupsByKeys));
     // Each `text_match` call split by the analyzer of the column it reads,
     // before the optimizer pushes it into a scan.
     ctx.add_analyzer_rule(Arc::new(BindTextMatch));

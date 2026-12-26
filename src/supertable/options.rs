@@ -54,11 +54,13 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     path::PathBuf,
+    str::FromStr,
     sync::{Arc, Mutex, OnceLock, PoisonError},
     time::Duration,
 };
 
 use arrow_schema::{DataType, Schema};
+use parquet::basic::Compression;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use tokio::sync::{Mutex as TokioMutex, OnceCell};
 
@@ -72,8 +74,8 @@ use super::{
 };
 use crate::{
     config::{
-        Config, CrcVerification, DrainConsolidate, StorageBackend, StorageColdFetchMode,
-        ThreadCount, scratch_root,
+        Config, CrcVerification, DrainConsolidate, SqlLayoutSettings, StorageBackend,
+        StorageColdFetchMode, ThreadCount, scratch_root,
     },
     memory::{ConnectionMemoryBudget, SqlSpill},
     runtime_metrics::rss::total_memory_bytes,
@@ -153,6 +155,14 @@ pub(crate) struct GappedIdPlacementCache {
 
 /// Vector column dim must be in this inclusive range. Mirrors
 /// `superfile::error::BuildError::VectorDimOutOfRange`.
+/// The fewest rows a `sql_layout` row group may hold: fewer, and a row
+/// group's footer metadata outweighs its data.
+const SQL_LAYOUT_MIN_ROW_GROUP_ROWS: usize = 1_024;
+
+/// The most rows a `sql_layout` row group may hold: a writer holds a row
+/// group's rows, and sizes each bloom filter, by it.
+const SQL_LAYOUT_MAX_ROW_GROUP_ROWS: usize = 1 << 22;
+
 const VECTOR_DIM_MIN: usize = 16;
 const VECTOR_DIM_MAX: usize = 4096;
 
@@ -169,6 +179,10 @@ const RESERVED_PREFIX: &str = "inf.";
 /// than this many, so queries that arrive during an ingest still have CPU
 /// to run on.
 const WRITER_POOL_CORES_LEFT_FOR_QUERIES: usize = 2;
+
+/// The codecs a `sql_layout` names, as its errors list them.
+const SQL_LAYOUT_CODECS: &str =
+    "uncompressed, snappy, gzip(level), brotli(level), lz4, lz4_raw, zstd(level)";
 
 /// Default writer-pool size: every logical core on a host of up to
 /// [`WRITER_POOL_CORES_LEFT_FOR_QUERIES`] cores, otherwise all but that
@@ -680,6 +694,9 @@ pub struct SupertableOptions {
     /// with a few thousand rows.
     #[cfg(test)]
     pub(crate) row_group_size: Option<usize>,
+    /// How the Parquet body is written when the table has no full-text or
+    /// vector index (`supertable.sql_layout`).
+    pub(crate) sql_layout: SqlLayout,
     /// Split every cell of a bulk repack streamed (`stream_split_cell`),
     /// as one whose whole split the memory budget refuses is, so a test
     /// reaches that path with a few rows.
@@ -1091,6 +1108,7 @@ impl SupertableOptions {
             block_scoring_min_rows: DEFAULT_BLOCK_SCORING_MIN_ROWS,
             #[cfg(test)]
             row_group_size: None,
+            sql_layout: SqlLayout::default(),
             #[cfg(test)]
             streams_cell_splits: Arc::default(),
             #[cfg(test)]
@@ -1199,6 +1217,25 @@ impl SupertableOptions {
             self.decoded_columns = None;
         }
         self
+    }
+
+    /// These options with their SQL scan reading no decoded-column cache when
+    /// `keep` is false, as [`Self::without_decoded_columns`] gives.
+    pub(crate) fn with_decoded_columns(self, keep: bool) -> Self {
+        match keep {
+            true => self,
+            false => self.without_decoded_columns(),
+        }
+    }
+
+    test_visible! {
+        /// Test-only: the SQL scan reads no decoded-column cache, so every
+        /// statement reads through the Parquet scan however often its columns
+        /// were read before. For tests that pin what that scan reads.
+        fn without_decoded_columns(mut self) -> Self {
+            self.decoded_columns = None;
+            self
+        }
     }
 
     /// Open without the per-column statistics ([`Self::load_statistics`]).
@@ -1656,6 +1693,7 @@ impl SupertableOptions {
             ThreadCount::Fixed(n) => fixed_pool("writer", n)?,
         };
         self.commit_threshold_size_mb = cfg.supertable.commit_threshold_size_mb;
+        self.sql_layout = SqlLayout::from_settings(&cfg.supertable.sql_layout)?;
         self.superfile_buffer_split_mb = cfg.supertable.superfile_buffer_split_mb;
         self.crc_verification = cfg.supertable.crc_policy();
         self.drain_batch_superfiles = cfg.vector.drain_batch_superfiles;
@@ -1803,6 +1841,8 @@ pub(crate) fn builder_options_for(
 ) -> BuilderOptions {
     let vector_configs = schema.vector_configs();
     let mut fts_configs = schema.fts_configs();
+    let (fts_configs_empty, vector_configs_empty) =
+        (fts_configs.is_empty(), vector_configs.is_empty());
     // Vector columns live in the vector blob and index-only FTS columns in
     // no body at all, so the builder's schema does not carry their ids.
     let mut outside_schema: Vec<(String, FieldId)> = vector_configs
@@ -1856,12 +1896,99 @@ pub(crate) fn builder_options_for(
         Some(_) => builder.with_scratch(options.scratch_dir()),
         None => builder,
     };
+    // A table with an index keeps the default layout, which its index
+    // sections are laid out against.
+    let builder = match fts_configs_empty && vector_configs_empty {
+        true => options.sql_layout.apply(builder),
+        false => builder,
+    };
     #[cfg(test)]
     let builder = BuilderOptions {
         row_group_size: options.row_group_size.unwrap_or(builder.row_group_size),
         ..builder
     };
     builder
+}
+
+/// How a table with no full-text or vector index writes its Parquet body
+/// ([`SqlLayoutSettings`]), its codecs parsed. Each unset field keeps the
+/// builder's default.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SqlLayout {
+    pub(crate) row_group_rows: Option<usize>,
+    pub(crate) numeric: Option<Compression>,
+    pub(crate) string: Option<Compression>,
+    pub(crate) bloom_filters: bool,
+}
+
+impl SqlLayout {
+    /// The layout `settings` names; an error for a codec Parquet doesn't
+    /// name, or a row group outside its bounds.
+    pub(crate) fn from_settings(settings: &SqlLayoutSettings) -> Result<Self, BuildError> {
+        // LZO parses as a Parquet codec but has no writer: every write of
+        // the table would fail.
+        let codec = |name: &Option<String>| -> Result<Option<Compression>, BuildError> {
+            name.as_deref()
+                .map(|name| match Compression::from_str(name) {
+                    Ok(Compression::LZO) | Err(_) => Err(BuildError::SqlLayout(format!(
+                        "codec {name:?} is not one of {SQL_LAYOUT_CODECS}"
+                    ))),
+                    Ok(codec) => Ok(codec),
+                })
+                .transpose()
+        };
+        if let Some(rows) = settings.row_group_rows
+            && !(SQL_LAYOUT_MIN_ROW_GROUP_ROWS..=SQL_LAYOUT_MAX_ROW_GROUP_ROWS).contains(&rows)
+        {
+            return Err(BuildError::SqlLayout(format!(
+                "row_group_rows must be between {SQL_LAYOUT_MIN_ROW_GROUP_ROWS} and \
+                 {SQL_LAYOUT_MAX_ROW_GROUP_ROWS}; found {rows}"
+            )));
+        }
+        Ok(Self {
+            row_group_rows: settings.row_group_rows,
+            numeric: codec(&settings.numeric_compression)?,
+            string: codec(&settings.string_compression)?,
+            bloom_filters: settings.bloom_filters.unwrap_or(false),
+        })
+    }
+
+    /// `builder` with this layout: its row-group size, its bloom filters, and
+    /// each column of its schema in the codec of its kind (string and binary
+    /// columns, or the rest).
+    fn apply(&self, mut builder: BuilderOptions) -> BuilderOptions {
+        if let Some(rows) = self.row_group_rows {
+            builder.row_group_size = rows;
+        }
+        builder.bloom_filters = self.bloom_filters;
+        builder.column_compression = builder
+            .schema
+            .fields()
+            .iter()
+            .filter_map(|field| {
+                let codec = match is_string_or_binary(field.data_type()) {
+                    true => self.string,
+                    false => self.numeric,
+                }?;
+                Some((field.name().clone(), codec))
+            })
+            .collect();
+        builder
+    }
+}
+
+/// Whether `data_type` holds strings or bytes.
+pub(crate) fn is_string_or_binary(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_)
+    )
 }
 
 impl SupertableOptions {
@@ -1943,10 +2070,19 @@ mod tests {
     use std::{env, fs, sync::Arc};
 
     use arrow_schema::{DataType, Field};
+    use figment::{
+        Figment,
+        providers::{Format, Yaml},
+    };
+    use parquet::basic::ZstdLevel;
     use tempfile::TempDir;
     use uuid::Uuid;
 
     use super::*;
+    use crate::error::InfinoError;
+
+    /// The row groups of the layout the layout test sets.
+    const LAYOUT_ROW_GROUP_ROWS: usize = 4_096;
 
     /// The default superfiles in flight follow the host's memory: a quarter
     /// of it at 64 MB each, never below the floor or past the ceiling.
@@ -2647,6 +2783,85 @@ supertable:
         assert_eq!(bo.id_column, "_id");
         assert_eq!(bo.fts_columns.len(), 1);
         assert_eq!(bo.vector_columns.len(), 1);
+    }
+
+    /// `supertable.sql_layout` sets a table with no index's row groups and
+    /// each column's codec by its kind; a table with an index keeps the
+    /// defaults; a codec Parquet doesn't name, or a row group outside its
+    /// bounds, is
+    /// refused.
+    #[test]
+    fn a_sql_layout_lays_out_tables_with_no_index_only() {
+        let settings = SqlLayoutSettings {
+            row_group_rows: Some(LAYOUT_ROW_GROUP_ROWS),
+            numeric_compression: Some("lz4_raw".to_owned()),
+            string_compression: Some("zstd(1)".to_owned()),
+            bloom_filters: Some(true),
+        };
+        let layout = SqlLayout::from_settings(&settings).expect("layout");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, true),
+            Field::new("n", DataType::Int64, true),
+        ]));
+
+        let mut plain =
+            SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options");
+        plain.sql_layout = layout.clone();
+        let bo = builder_options_for(&plain.table_schema, &plain);
+        assert_eq!(bo.row_group_size, LAYOUT_ROW_GROUP_ROWS);
+        assert!(bo.bloom_filters);
+        let codecs: HashMap<String, Compression> = bo.column_compression.into_iter().collect();
+        assert_eq!(codecs.get("n"), Some(&Compression::LZ4_RAW));
+        assert_eq!(
+            codecs.get("title"),
+            Some(&Compression::ZSTD(ZstdLevel::try_new(1).expect("level")))
+        );
+
+        let mut indexed =
+            SupertableOptions::new(schema, vec![fc("title")], vec![]).expect("options");
+        indexed.sql_layout = layout;
+        let bo = builder_options_for(&indexed.table_schema, &indexed);
+        assert_ne!(bo.row_group_size, LAYOUT_ROW_GROUP_ROWS);
+        assert!(bo.column_compression.is_empty());
+        assert!(!bo.bloom_filters);
+
+        for bad in [
+            SqlLayoutSettings {
+                numeric_compression: Some("gzip-ish".to_owned()),
+                ..SqlLayoutSettings::default()
+            },
+            SqlLayoutSettings {
+                string_compression: Some("lzo".to_owned()),
+                ..SqlLayoutSettings::default()
+            },
+            SqlLayoutSettings {
+                row_group_rows: Some(0),
+                ..SqlLayoutSettings::default()
+            },
+            SqlLayoutSettings {
+                row_group_rows: Some(SQL_LAYOUT_MAX_ROW_GROUP_ROWS + 1),
+                ..SqlLayoutSettings::default()
+            },
+        ] {
+            let error = SqlLayout::from_settings(&bad).expect_err("a bad layout");
+            assert!(!error.to_string().contains("Parquet"), "{error}");
+        }
+    }
+
+    /// A layout the configuration names that no table could be written in
+    /// fails the table's options, as a configuration error.
+    #[test]
+    fn apply_config_refuses_a_codec_no_table_is_written_in() {
+        let yaml = r#"
+supertable:
+  sql_layout:
+    numeric_compression: lzo
+"#;
+        let cfg =
+            Config::from_figment(Figment::new().merge(Yaml::string(yaml))).expect("parse config");
+        let error = plain_opts().apply_config(&cfg).expect_err("lzo");
+        assert!(matches!(error, BuildError::SqlLayout(_)), "{error}");
+        assert!(matches!(InfinoError::from(error), InfinoError::Config(_)));
     }
 
     #[test]

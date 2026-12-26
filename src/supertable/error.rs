@@ -169,6 +169,11 @@ pub enum BuildError {
     #[error("superfile store: {0}")]
     Store(String),
 
+    /// `supertable.sql_layout` names a codec Parquet doesn't, or a row group
+    /// of no rows.
+    #[error("supertable.sql_layout: {0}")]
+    SqlLayout(String),
+
     /// The build's temp files have no room right now in the table's disk
     /// budget, or, for a merge, on the scratch disk. Nothing is wrong with
     /// the table, so maintenance skips the step for now rather than failing;

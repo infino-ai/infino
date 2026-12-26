@@ -1286,6 +1286,12 @@ pub struct BuilderOptions {
     pub row_group_size: usize,
     /// Parquet column-chunk compression.
     pub compression: Compression,
+    /// Columns written in a codec of their own instead of
+    /// [`Self::compression`] (see `supertable.sql_layout`). Empty by default.
+    pub(crate) column_compression: Vec<(String, Compression)>,
+    /// Whether columns written without a dictionary get a Parquet bloom
+    /// filter (see `supertable.sql_layout`). Off by default.
+    pub(crate) bloom_filters: bool,
     /// Per-column Parquet data-page size limit (uncompressed bytes)
     /// applied to the `id_column` only. Small pages let a point
     /// lookup (`take_by_local_doc_ids`) decompress just the tiny
@@ -1530,6 +1536,8 @@ impl BuilderOptions {
             compression: Compression::ZSTD(
                 ZstdLevel::try_new(3).expect("zstd level 3 is in the valid 1..=22 range"),
             ),
+            column_compression: Vec::new(),
+            bloom_filters: false,
             id_page_size_limit: DEFAULT_ID_PAGE_SIZE_LIMIT,
             vector_layout: VectorLayout::Ivf,
             fts_corpus_stats: HashMap::new(),
@@ -1627,6 +1635,8 @@ impl BuilderOptions {
             .collect();
         BodyPlan {
             compression: self.compression,
+            column_compression: self.column_compression.clone(),
+            bloom_filters: self.bloom_filters,
             row_group_size: self.row_group_size,
             dictionary_candidates,
             column_page_size_limits: vec![(self.id_column.clone(), self.id_page_size_limit)],

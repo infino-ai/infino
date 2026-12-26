@@ -254,6 +254,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("which files' id sidecars failed their checks"),
     ),
     c("SupertableOptions", "row_group_size", NotACache),
+    c("SupertableOptions", "sql_layout", NotACache),
     c("SupertableOptions", "streams_cell_splits", NotACache),
     c(
         "SupertableOptions",
@@ -533,6 +534,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     // A kept superfile reader.
     c("SuperfileReader", "bytes", NotACache),
+    c("SuperfileReader", "range_hint", NotACache),
     c(
         "SuperfileReader",
         "footer",

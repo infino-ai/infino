@@ -40,8 +40,9 @@ use tokio::sync::Notify;
 use tracing::debug;
 
 use crate::{
-    memory::{hand_back_freed, process_limit, recent_anon_rss_bytes, recent_anon_rss_reading},
-    runtime_metrics::rss::total_memory_bytes,
+    memory::{
+        hand_back_freed, memory_limit, percent_of, recent_anon_rss_bytes, recent_anon_rss_reading,
+    },
     superfile::SuperfileReader,
     supertable::{
         manifest::SuperfileUri,
@@ -194,13 +195,7 @@ static PROCESS: HeapBudget = HeapBudget::new();
 /// [`HEAP_BUDGET_PERCENT`] of the process memory limit, else of the machine's memory. `None` when
 /// neither is known: then nothing is dropped.
 fn heap_budget_bytes() -> Option<u64> {
-    memory_limit().map(|bytes| bytes / 100 * HEAP_BUDGET_PERCENT)
-}
-
-/// The process memory limit, else the machine's memory.
-fn memory_limit() -> Option<u64> {
-    static HOST: OnceLock<Option<u64>> = OnceLock::new();
-    process_limit().or_else(|| *HOST.get_or_init(total_memory_bytes))
+    memory_limit().map(|bytes| percent_of(bytes, HEAP_BUDGET_PERCENT))
 }
 
 /// Whether `anon` resident bytes leave cached metadata less room than its `budget`: above `limit`

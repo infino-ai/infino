@@ -31,6 +31,7 @@ pub(crate) mod child_process;
 pub mod fault_storage;
 #[cfg(unix)]
 pub mod links;
+pub mod plans;
 pub mod slow_storage;
 #[cfg(test)]
 pub(crate) mod stall;

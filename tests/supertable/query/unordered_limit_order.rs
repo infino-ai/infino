@@ -23,6 +23,10 @@ use tempfile::TempDir;
 const COMMITS: i64 = 12;
 /// Rows in each commit: commit `c` holds `seq` `c * ROWS .. (c + 1) * ROWS`.
 const ROWS: i64 = 1_000;
+/// How `EXPLAIN` shows the deep page's gather started in stages, in order.
+const STAGED_IN_ORDER: &str = "StagedCoalesceExec: fetch=3010, ordered";
+/// How it shows a scan of kept columns on one partition.
+const CACHED_ON_ONE_PARTITION: &str = "CachedScanExec: row_groups=12, pruned=0, partitions=1,";
 /// Rows per page.
 const PAGE: usize = 700;
 /// Times each statement runs, to catch a run that reads in another order.
@@ -138,12 +142,14 @@ fn filtered_pages_return_each_row_once() {
     pages_cover_each_row_once(&conn, "SELECT seq FROM t WHERE seq % 3 <> 0", |seq| {
         seq % 3 != 0
     });
-    // A small page deep in the table: the staged gather, still in order.
+    // A small page deep in the table: the staged gather, still in order, or
+    // a scan of kept columns on one partition, which gathers nothing and
+    // reads in file order without being asked to.
     let sql = "SELECT seq FROM t WHERE seq % 3 <> 0 LIMIT 20 OFFSET 2990";
+    let shown = plan(&conn, sql);
     assert!(
-        plan(&conn, sql).contains("StagedCoalesceExec: fetch=3010, ordered"),
-        "{sql} not staged in order:\n{}",
-        plan(&conn, sql)
+        shown.contains(STAGED_IN_ORDER) || shown.contains(CACHED_ON_ONE_PARTITION),
+        "{sql} not staged in order:\n{shown}"
     );
     let want: Vec<i64> = (0..COMMITS * ROWS)
         .filter(|seq| seq % 3 != 0)

@@ -177,6 +177,13 @@ const CGROUP_MEMORY_CURRENT: &str = "memory.current";
 const CGROUP_MEMORY_STAT: &str = "memory.stat";
 /// `memory.max` or `memory.high` for a cgroup with no limit of its own.
 const CGROUP_UNLIMITED: &str = "max";
+/// Where a cgroup v1 memory controller is mounted.
+const CGROUP_V1_MEMORY_MOUNT: &str = "/sys/fs/cgroup/memory";
+/// cgroup v1 memory ceiling.
+const CGROUP_V1_MEMORY_LIMIT: &str = "memory.limit_in_bytes";
+/// cgroup v1 writes no limit as the largest page-aligned `i64`; a ceiling at
+/// or past this is none.
+const CGROUP_V1_UNLIMITED_FROM: u64 = 1 << 62;
 
 /// One-shot read of the calling process's current VmRSS in bytes.
 pub fn current_rss_bytes() -> Option<u64> {
@@ -294,6 +301,51 @@ fn lowest_cgroup_limit(root: &Path, leaf: &Path) -> Option<u64> {
         .flat_map(|dir| [CGROUP_MEMORY_HIGH, CGROUP_MEMORY_MAX].map(|file| dir.join(file)))
         .filter_map(|file| parse_cgroup_limit(&fs::read_to_string(file).ok()?))
         .min()
+}
+
+/// The tightest cgroup v1 memory ceiling set on this process's memory cgroup
+/// or any ancestor: the lowest `memory.limit_in_bytes` from its directory up
+/// to the controller's mount. `None` without a v1 memory controller, or
+/// where no level sets one.
+pub(crate) fn cgroup_v1_memory_limit_bytes() -> Option<u64> {
+    let root = Path::new(CGROUP_V1_MEMORY_MOUNT);
+    let leaf = fs::read_to_string(PROC_SELF_CGROUP)
+        .ok()
+        .as_deref()
+        .and_then(parse_cgroup_v1_memory_path)
+        .map(|relative| root.join(relative))
+        .filter(|nested| nested.join(CGROUP_V1_MEMORY_LIMIT).exists())
+        .unwrap_or_else(|| root.to_path_buf());
+    lowest_cgroup_v1_limit(root, &leaf)
+}
+
+/// [`cgroup_v1_memory_limit_bytes`] over the memory controller mounted at
+/// `root`, from `leaf` up.
+fn lowest_cgroup_v1_limit(root: &Path, leaf: &Path) -> Option<u64> {
+    cgroup_levels(root, leaf)
+        .filter_map(|dir| {
+            fs::read_to_string(dir.join(CGROUP_V1_MEMORY_LIMIT))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .filter(|limit| *limit < CGROUP_V1_UNLIMITED_FROM)
+        .min()
+}
+
+/// This process's cgroup v1 memory controller path, relative to its mount:
+/// the line `<id>:<controllers>:<path>` whose comma-separated controllers
+/// name `memory`.
+fn parse_cgroup_v1_memory_path(raw: &str) -> Option<&str> {
+    raw.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ':');
+        let (_, controllers, path) = (fields.next()?, fields.next()?, fields.next()?);
+        controllers
+            .split(',')
+            .any(|controller| controller == "memory")
+            .then(|| path.trim().trim_start_matches('/'))
+    })
 }
 
 /// Headroom and ceiling for one cgroup directory. `None` when it sets no
@@ -852,6 +904,36 @@ mod tests {
         ]);
         let leaf = root.path().join(WORKER_CGROUP);
         assert_eq!(lowest_cgroup_limit(root.path(), &leaf), None);
+    }
+
+    /// A cgroup v1 ceiling is the lowest set on the path; the value v1 writes
+    /// for none is none.
+    #[test]
+    fn the_cgroup_v1_memory_limit_is_the_lowest_set_on_the_path() {
+        let unlimited = (CGROUP_V1_UNLIMITED_FROM + 1).to_string();
+        let root = hierarchy(&[
+            ("memory.limit_in_bytes", unlimited.clone()),
+            ("system.slice/memory.limit_in_bytes", PARENT_MAX.to_string()),
+            (
+                "system.slice/worker.service/memory.limit_in_bytes",
+                unlimited.clone(),
+            ),
+        ]);
+        let leaf = root.path().join(WORKER_CGROUP);
+        assert_eq!(lowest_cgroup_v1_limit(root.path(), &leaf), Some(PARENT_MAX));
+        let none = hierarchy(&[("memory.limit_in_bytes", unlimited)]);
+        assert_eq!(lowest_cgroup_v1_limit(none.path(), none.path()), None);
+    }
+
+    /// The memory controller's path is read from its own line, whichever
+    /// controllers share it; v2's line names none.
+    #[test]
+    fn the_cgroup_v1_memory_path_is_read_from_its_controllers_line() {
+        let raw = "12:cpu,cpuacct:/a\n4:memory:/docker/abc\n0::/\n";
+        assert_eq!(parse_cgroup_v1_memory_path(raw), Some("docker/abc"));
+        let shared = "3:blkio,memory:/kubepods/pod1\n";
+        assert_eq!(parse_cgroup_v1_memory_path(shared), Some("kubepods/pod1"));
+        assert_eq!(parse_cgroup_v1_memory_path("0::/user.slice\n"), None);
     }
 
     /// The walk reads the leaf, every ancestor and the mount root, and

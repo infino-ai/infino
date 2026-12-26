@@ -519,7 +519,7 @@ fn sql_reads_every_generation_from_kept_columns() {
     // the kept columns, which still hold the deleted rows: the scan must
     // leave them out.
     let dir = TempDir::new().expect("tempdir");
-    let kept = Arc::new(DecodedColumnCache::new(KEPT_COLUMN_BYTES));
+    let kept = Arc::new(DecodedColumnCache::eager(KEPT_COLUMN_BYTES));
     let (st, all) = mixed_table_with(&dir, Some(Arc::clone(&kept)));
     let scans: [(&str, Box<dyn Fn(&Row) -> bool>); 3] = [
         (
@@ -578,7 +578,7 @@ fn a_plain_limit_gathers_kept_columns_in_stages() {
     // and the others start only if its first batch falls short. Every row
     // returned passes the filter.
     let dir = TempDir::new().expect("tempdir");
-    let kept = Arc::new(DecodedColumnCache::new(KEPT_COLUMN_BYTES));
+    let kept = Arc::new(DecodedColumnCache::eager(KEPT_COLUMN_BYTES));
     let (st, expected) = mixed_table_with(&dir, Some(kept));
     let reader = st.reader().expect("reader");
     let sql = format!(
@@ -628,20 +628,31 @@ fn kept_columns_skip_the_row_groups_a_where_rules_out() {
     }
 }
 
-/// A scan whose columns would not fit the kept bytes is read from the files:
+/// A scan whose columns would not fit the kept bytes keeps none of them:
 /// kept, its row groups would push each other out, and every run would
-/// decode them all again.
+/// decode them all again. Under a `WHERE` it reads whole row groups, as the
+/// Parquet scan does, and answers the same on every run.
 #[test]
-fn a_scan_whose_columns_dont_fit_the_kept_bytes_reads_the_files() {
+fn a_scan_whose_columns_dont_fit_the_kept_bytes_keeps_none_of_them() {
     let dir = TempDir::new().expect("tempdir");
     let st = sorted_table(&dir, TOO_FEW_KEPT_BYTES);
     let reader = st.reader().expect("reader");
     let sql = "SELECT title, score FROM supertable WHERE score >= 0 ORDER BY score";
-    let plan = explained(&reader, sql);
-    assert!(!plan.contains("CachedScanExec"), "{plan}");
-    assert!(plan.contains("DataSourceExec"), "{plan}");
     let want: Vec<i64> = (0..SORTED_ROWS).collect();
-    assert_eq!(scores_of(&reader.query_sql(sql).expect("sql")), want);
+    for pass in ["first", "second", "third"] {
+        assert_eq!(
+            scores_of(&reader.query_sql(sql).expect("sql")),
+            want,
+            "{pass} pass"
+        );
+    }
+    let cache = reader
+        .manifest()
+        .options
+        .decoded_columns
+        .clone()
+        .expect("a cache");
+    assert_eq!(cache.len(), 0, "no column is kept");
 }
 
 /// A filtered `ORDER BY ... LIMIT` whose other columns are wide is read
@@ -674,7 +685,7 @@ fn sorted_table(dir: &TempDir, kept_bytes: usize) -> Supertable {
     let mut options = SupertableOptions::new(table_schema(), vec![], vec![])
         .expect("options")
         .with_storage(storage);
-    options.decoded_columns = Some(Arc::new(DecodedColumnCache::new(kept_bytes)));
+    options.decoded_columns = Some(Arc::new(DecodedColumnCache::eager(kept_bytes)));
     options.row_group_size = Some(SORTED_ROW_GROUP_ROWS);
     let st = Supertable::create(options).expect("create");
     let scores: Vec<i64> = (0..SORTED_ROWS).collect();
@@ -760,7 +771,7 @@ fn a_read_dropped_halfway_still_keeps_its_columns() {
     // row group's decode still in flight. That decode must run to the end and
     // keep its columns, or every such statement decodes them again.
     let dir = TempDir::new().expect("tempdir");
-    let kept = Arc::new(DecodedColumnCache::new(KEPT_COLUMN_BYTES));
+    let kept = Arc::new(DecodedColumnCache::eager(KEPT_COLUMN_BYTES));
     let (st, _) = mixed_table_with(&dir, Some(Arc::clone(&kept)));
     let reader = st.reader().expect("reader");
     let ctx = reader.sql_session_context().expect("session");
