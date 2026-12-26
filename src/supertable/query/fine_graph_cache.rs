@@ -7,10 +7,9 @@
 //!
 //! A drain adds fine clusters (its own k-means output) and a merge or split
 //! removes some, but most clusters survive from one drain to the next.
-//! Superfiles never change, so a fine centroid is fully named by its
-//! superfile, cell and position in the cell, and the centroid behind that key
-//! never moves. The cached graph is updated by turning the nodes whose keys
-//! are gone into holes ([`Hnsw::unlink_nodes`]) and appending the new keys in
+//! A key is made from the centroid's bytes, so it names a centroid for good.
+//! The cached graph is updated by turning the nodes whose keys are gone into
+//! holes ([`Hnsw::unlink_nodes`]) and appending the new keys in
 //! key order ([`Hnsw::extend_serial`]), so the work grows with what changed
 //! rather than with the table, and a centroid keeps its node id from one
 //! generation to the next until the graph is rebuilt.
@@ -18,8 +17,8 @@
 //! The cache lives in the process rather than on a table handle because a
 //! long-running process may open a new connection for each drain. An entry is
 //! matched to a table by sharing a superfile with it: superfile ids are
-//! unique, so a shared superfile means the cached nodes describe the same
-//! centroids. A process restart costs one full build.
+//! unique, while two tables can hold equal centroids. A process restart costs
+//! one full build.
 
 use std::{
     collections::HashSet,
@@ -36,9 +35,8 @@ use crate::{
     supertable::schema::FieldId,
 };
 
-/// One fine centroid. A placement graph keys it by superfile, cell and
-/// position within the cell; a router graph by superfile and flat cluster id,
-/// with no cell.
+/// One fine centroid: an id of its bytes, its cell in a placement graph (a
+/// router graph has none), and 0.
 pub(crate) type FineNodeKey = (Uuid, Option<u32>, u32);
 
 /// What a cached graph is for. The two cover different node sets (a router
@@ -121,7 +119,8 @@ pub(crate) enum GraphSource {
 /// nodes have changed since its last full build; otherwise the graph is built
 /// over every key. Returns the graph, its scorer, `order` (`order[node]` is
 /// the index into `keys` of graph node `node`, or `None` for a hole) and how
-/// the graph was produced. `make_scorer` receives `order` and must score the
+/// the graph was produced. `superfiles` are the table's, which the cached graph
+/// is matched by. `make_scorer` receives `order` and must score the
 /// centroids of `keys` in that order, with any vector of the right dimension
 /// in a hole's place (a hole is never scored). `parallel` inserts over the
 /// rayon pool; serial gives the same graph for the same inputs. The result is
@@ -131,6 +130,7 @@ pub(crate) fn cached_graph<S, F>(
     column: FieldId,
     dim: usize,
     metric: Metric,
+    superfiles: HashSet<Uuid>,
     keys: &[FineNodeKey],
     parallel: bool,
     make_scorer: F,
@@ -145,7 +145,7 @@ where
     );
     let params = HnswParams::default();
     let (graph, scorer, order, source, changed_since_build) =
-        match take_cached(role, column, dim, metric, keys).map(without_most_holes) {
+        match take_cached(role, column, dim, metric, &superfiles).map(without_most_holes) {
             Some(cached) => match update_plan(&cached.keys, cached.changed_since_build, keys) {
                 Some((gone, order, added)) => {
                     let scorer = make_scorer(&order);
@@ -156,7 +156,8 @@ where
                         kept.extend(&scorer, params)
                     } else {
                         kept.extend_serial(&scorer, params)
-                    };
+                    }
+                    .link_unreached(&scorer);
                     (
                         graph,
                         scorer,
@@ -175,7 +176,7 @@ where
         dim,
         metric,
         keys: order.iter().map(|i| i.map(|i| keys[i])).collect(),
-        superfiles: keys.iter().map(|k| k.0).collect(),
+        superfiles,
         graph: graph.clone(),
         changed_since_build,
     });
@@ -198,7 +199,8 @@ where
         Hnsw::build(&scorer, params)
     } else {
         Hnsw::build_serial(&scorer, params)
-    };
+    }
+    .link_unreached(&scorer);
     (graph, scorer, order, GraphSource::Built, 0)
 }
 
@@ -267,12 +269,12 @@ fn take_cached(
     column: FieldId,
     dim: usize,
     metric: Metric,
-    keys: &[FineNodeKey],
+    superfiles: &HashSet<Uuid>,
 ) -> Option<CachedGraph> {
     let mut cache = lock_cache();
     let at = cache
         .iter()
-        .position(|c| c.covers(role, column, dim, metric, keys.iter().map(|k| &k.0)))?;
+        .position(|c| c.covers(role, column, dim, metric, superfiles.iter()))?;
     Some(cache.remove(at))
 }
 
@@ -345,11 +347,21 @@ mod tests {
         column: FieldId,
         keys: &[FineNodeKey],
     ) -> (Hnsw, Fp32Scorer, Vec<Option<usize>>, GraphSource) {
+        // A test key's first part stands for its superfile.
+        graph_of(column, keys.iter().map(|key| key.0).collect(), keys)
+    }
+
+    fn graph_of(
+        column: FieldId,
+        superfiles: HashSet<Uuid>,
+        keys: &[FineNodeKey],
+    ) -> (Hnsw, Fp32Scorer, Vec<Option<usize>>, GraphSource) {
         cached_graph(
             GraphRole::Placement,
             column,
             DIM,
             Metric::L2Sq,
+            superfiles,
             keys,
             false,
             |order| {
@@ -398,6 +410,23 @@ mod tests {
             let found = graph.search(&scorer, &centroid(&next[*i]), 1, 64);
             assert_eq!(found[0].0, node as u32, "node {node} unreachable");
         }
+    }
+
+    #[test]
+    fn tables_with_equal_centroids_keep_their_own_graphs() {
+        // Superfile and key ids no other test uses.
+        let base = 0xF9_0000_0000u128;
+        let column = FieldId(19);
+        let keys = cell_keys(base, 0);
+        let table = |n: u128| HashSet::from([Uuid::from_u128(base + n)]);
+        assert_eq!(graph_of(column, table(1), &keys).3, GraphSource::Built);
+        assert_eq!(graph_of(column, table(2), &keys).3, GraphSource::Built);
+        let unchanged = GraphSource::Updated {
+            removed: 0,
+            added: 0,
+        };
+        assert_eq!(graph_of(column, table(1), &keys).3, unchanged);
+        assert_eq!(graph_of(column, table(2), &keys).3, unchanged);
     }
 
     #[test]

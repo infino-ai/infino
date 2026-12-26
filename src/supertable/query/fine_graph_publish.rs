@@ -8,10 +8,14 @@
 //! written as a step from it. With none kept, or when a fresh base is due, a
 //! base is written.
 
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::{
+    collections::HashSet,
+    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+};
 
 use tokio::task::spawn_blocking;
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::{
     storage::StorageProvider,
@@ -32,6 +36,8 @@ struct Written {
     head: GraphHead,
     reference: RoutingRef,
     graph: KeyedGraph,
+    /// The table's superfiles at that write.
+    superfiles: HashSet<Uuid>,
 }
 
 static WRITTEN: LazyLock<Mutex<Vec<Written>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -62,13 +68,16 @@ pub(crate) fn wrote(reference: &RoutingRef) -> bool {
     lock_written().iter().any(|w| w.reference == *reference)
 }
 
-/// Write `graph` and return the ref of its head. `None` if it could not be
+/// Write `graph` and return the ref of its head. `superfiles` are the table's:
+/// the last graph written is this table's only if it shares one, since two
+/// tables can hold equal graphs in different storage. `None` if it could not be
 /// written in this form; the caller then writes the graph whole.
 pub(crate) async fn write(
     storage: &dyn StorageProvider,
     role: GraphRole,
     column: FieldId,
     dim: u32,
+    superfiles: HashSet<Uuid>,
     graph: KeyedGraph,
 ) -> Option<RoutingRef> {
     let last = {
@@ -76,7 +85,10 @@ pub(crate) async fn write(
         written
             .iter()
             .position(|w| {
-                w.head.role == role && w.head.column == column && continues(&w.graph, &graph)
+                w.head.role == role
+                    && w.head.column == column
+                    && !w.superfiles.is_disjoint(&superfiles)
+                    && continues(&w.graph, &graph)
             })
             .map(|at| written.remove(at))
     };
@@ -86,7 +98,7 @@ pub(crate) async fn write(
     {
         let last = last?;
         let reference = last.reference.clone();
-        lock_written().push(last);
+        lock_written().push(Written { superfiles, ..last });
         return Some(reference);
     }
     let (graph, object) = spawn_blocking(move || {
@@ -117,6 +129,7 @@ pub(crate) async fn write(
         head,
         reference: reference.clone(),
         graph,
+        superfiles,
     });
     if written.len() > MAX_CACHED_GRAPHS {
         written.remove(0);
@@ -139,14 +152,14 @@ async fn put(storage: &dyn StorageProvider, bytes: Vec<u8>) -> Option<RoutingRef
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use uuid::Uuid;
 
     use super::*;
     use crate::{
         storage::LocalFsStorageProvider,
         superfile::vector::hnsw::{HnswParams, Sq16Scorer},
         supertable::{
-            query::fine_graph_cache::FineNodeKey, slow_vector_state::fetch_resident_index_blob,
+            query::fine_graph_cache::FineNodeKey,
+            slow_vector_state::{fetch_resident_index_blob, storage_path},
         },
     };
 
@@ -194,8 +207,22 @@ mod tests {
         )
     }
 
+    /// The superfiles of a test table: the first part of its keys.
+    fn files_of(graph: &KeyedGraph) -> HashSet<Uuid> {
+        graph.keys.iter().flatten().map(|key| key.0).collect()
+    }
+
     async fn head(storage: &dyn StorageProvider, graph: KeyedGraph) -> Option<GraphHead> {
-        let reference = write(storage, GraphRole::Router, FieldId(1), DIM as u32, graph).await?;
+        let files = files_of(&graph);
+        let reference = write(
+            storage,
+            GraphRole::Router,
+            FieldId(1),
+            DIM as u32,
+            files,
+            graph,
+        )
+        .await?;
         let (bytes, _) = fetch_resident_index_blob(storage, &reference)
             .await
             .expect("fetch");
@@ -234,6 +261,7 @@ mod tests {
             GraphRole::Router,
             FieldId(1),
             DIM as u32,
+            files_of(&graph),
             graph.clone(),
         )
         .await
@@ -244,9 +272,16 @@ mod tests {
             .expect("sweep the head");
 
         forget(&reference);
-        let again = write(&storage, GraphRole::Router, FieldId(1), DIM as u32, graph)
-            .await
-            .expect("second write");
+        let again = write(
+            &storage,
+            GraphRole::Router,
+            FieldId(1),
+            DIM as u32,
+            files_of(&graph),
+            graph,
+        )
+        .await
+        .expect("second write");
 
         assert_eq!(again, reference, "the same graph has the same head");
         fetch_resident_index_blob(&storage, &again)
@@ -263,5 +298,34 @@ mod tests {
         let base = head(&storage, graph.clone()).await.expect("base");
         assert!(base.steps.is_empty());
         assert!(base.describes(&graph));
+    }
+
+    /// Two tables in different storage with equal graphs each store their own.
+    #[tokio::test]
+    async fn an_equal_graph_of_another_table_is_written_to_its_own_storage() {
+        let graph = first(0xA4_0000);
+        for file in 0..2u128 {
+            let dir = TempDir::new().expect("tempdir");
+            let storage = LocalFsStorageProvider::new(dir.path()).expect("storage");
+            let files = HashSet::from([Uuid::from_u128(0xA5_0000 + file)]);
+            let reference = write(
+                &storage,
+                GraphRole::Router,
+                FieldId(1),
+                DIM as u32,
+                files,
+                graph.clone(),
+            )
+            .await
+            .expect("write");
+            let (bytes, _) = fetch_resident_index_blob(&storage, &reference)
+                .await
+                .expect("the head is in this table's storage");
+            let head = GraphHead::from_bytes(&bytes).expect("a head");
+            storage
+                .head(&storage_path(&head.base.0))
+                .await
+                .expect("the base is in this table's storage");
+        }
     }
 }

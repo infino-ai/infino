@@ -264,8 +264,11 @@ use crate::{
     },
 };
 
-/// Multipart chunk size for large superfile uploads.
+/// Smallest multipart chunk of a large superfile upload.
 const SUPERFILE_MULTIPART_PART_BYTES: usize = 8 * (1 << 20);
+
+/// Most parts one multipart upload may have: the limit S3 and GCS set.
+const SUPERFILE_MULTIPART_MAX_PARTS: usize = 10_000;
 
 /// Stable IDs fed to the streamed shard Parquet builder per Arrow batch.
 const DRAIN_ID_BATCH_ROWS: usize = 64 * 1024;
@@ -8458,6 +8461,11 @@ fn drain_batch_layout(batches: &[(Vec<u64>, Vec<Arc<SuperfileEntry>>)]) -> Vec<V
 /// Drain replica factor at or below which no boundary replicas are added.
 const DEFAULT_DRAIN_REPLICA_TARGET_FACTOR: f32 = 1.0;
 
+/// Whether rows are also placed in cells other than their own.
+pub(crate) fn places_replicas() -> bool {
+    drain_replica_target_factor() > DEFAULT_DRAIN_REPLICA_TARGET_FACTOR
+}
+
 /// Target storage amplification for boundary-only drain replication. For
 /// example, `1.2` means the drain may add at most `0.2 * rows` extra row copies,
 /// selected from rows closest to a Voronoi boundary. Values `<= 1.0` disable
@@ -8482,7 +8490,7 @@ fn refuse_rows_without_a_vector_under_replicas(split: &SplitBatch<'_>) -> Result
         .nulls
         .iter()
         .any(|nulls| nulls.as_ref().is_some_and(|n| n.null_count() > 0));
-    if any_null && drain_replica_target_factor() > DEFAULT_DRAIN_REPLICA_TARGET_FACTOR {
+    if any_null && places_replicas() {
         return Err(BuildError::Unsupported(
             "a row without a vector is refused while vector.drain_replica_target_factor is \
              above 1"
@@ -9931,11 +9939,15 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                         record("score_trim_ms", profile.trim.as_millis() as u64);
                         record("score_merge_ms", profile.merge.as_millis() as u64);
                     }
+                    let existing = fine_router
+                        .as_ref()
+                        .and_then(|router| router.existing_cell_centroids(*cell_id));
                     let cell = build_spilled_packed_cell_from_rows(
                         scratch,
                         *cell_id,
                         spill,
                         &vector_config,
+                        existing.as_deref(),
                     )?;
                     // The checkpoint below reopens these files on
                     // resume, so they must reach disk first. Its
@@ -10854,11 +10866,15 @@ fn spill_packed_cell(
     })
 }
 
+/// Pack one cell's spilled rows. `existing` holds the fine centroids the cell
+/// already has in the hidden index, when it has any: the rows join those
+/// clusters instead of a set trained on this drain's rows alone.
 fn build_spilled_packed_cell_from_rows(
     scratch: &Path,
     cell_id: u32,
     spill: &SpilledCellRows,
     vector_config: &VectorConfig,
+    existing: Option<&[f32]>,
 ) -> Result<SpilledPackedCell, BuildError> {
     let subsection_path = scratch.join(format!("cell-{cell_id}.ivf"));
     let subsection_temp = scratch.join(format!("cell-{cell_id}.ivf.tmp"));
@@ -10872,6 +10888,7 @@ fn build_spilled_packed_cell_from_rows(
         &subsection_temp,
         &stable_ids_temp,
         scratch,
+        existing,
     )?;
     fs::rename(&subsection_temp, &subsection_path)
         .map_err(|error| BuildError::Store(format!("cell subsection rename: {error}")))?;
@@ -10985,7 +11002,7 @@ fn load_merged_from_spilled(
     let ids = read_spilled_stable_ids(cell)?;
     Ok((
         MergedIvfSubsection {
-            bytes,
+            bytes: bytes.into(),
             n_cent,
             n_docs: cell.n_docs,
             rerank_codec: cell.rerank_codec,
@@ -13275,7 +13292,7 @@ async fn stream_split_cell(
                 };
                 let spill = writer.finish()?;
                 let packed_cell =
-                    build_spilled_packed_cell_from_rows(&scratch, child_id, &spill, &vector_config)?;
+                    build_spilled_packed_cell_from_rows(&scratch, child_id, &spill, &vector_config, None)?;
                 spill.remove_files();
                 packed.push((child_id, packed_cell));
             }
@@ -14143,6 +14160,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
                                 child_id,
                                 &spill,
                                 &wave_cfg,
+                                None,
                             )?;
                             spill.remove_files();
                             packed.push((child_id, packed_cell));
@@ -19152,6 +19170,14 @@ async fn is_stored(storage: &dyn StorageProvider, uri: &str, len: u64) -> bool {
     storage.head(uri).await.is_ok_and(|meta| meta.size == len)
 }
 
+/// The multipart chunk size for a superfile of `total` bytes: larger for one
+/// that would otherwise need more than [`SUPERFILE_MULTIPART_MAX_PARTS`].
+fn superfile_multipart_part_bytes(total: usize) -> usize {
+    total
+        .div_ceil(SUPERFILE_MULTIPART_MAX_PARTS)
+        .max(SUPERFILE_MULTIPART_PART_BYTES)
+}
+
 async fn put_superfile_multipart(
     storage: &dyn StorageProvider,
     path: &str,
@@ -19163,11 +19189,12 @@ async fn put_superfile_multipart(
     // superseded attempt that nothing references.
     let mut upload = storage.put_multipart(path).await?;
     let total = bytes.len();
+    let part_bytes = superfile_multipart_part_bytes(total);
     let part_concurrency = commit_write_concurrency().get();
     let mut parts: Vec<UploadPart> = Vec::with_capacity(part_concurrency);
     let mut offset = 0;
     while offset < total {
-        let end = cmp::min(offset + SUPERFILE_MULTIPART_PART_BYTES, total);
+        let end = cmp::min(offset + part_bytes, total);
         let chunk = bytes.slice(offset..end);
         parts.push(upload.put_part(PutPayload::from_bytes(chunk)));
         offset = end;
@@ -19326,6 +19353,21 @@ pub(crate) fn read_vector_layout_from_bytes(bytes: &Bytes) -> VectorLayout {
 #[cfg(test)]
 mod tests {
     use crate::supertable::manifest::ScalarStats;
+    #[test]
+    fn a_large_superfile_uploads_within_the_part_limit() {
+        let smallest = SUPERFILE_MULTIPART_PART_BYTES;
+        let max_parts = SUPERFILE_MULTIPART_MAX_PARTS;
+        let full = smallest * max_parts;
+        for total in [1, smallest + 1, full] {
+            assert_eq!(superfile_multipart_part_bytes(total), smallest);
+        }
+        for total in [full + 1, full * 3 + 7] {
+            let part = superfile_multipart_part_bytes(total);
+            assert!(part > smallest);
+            assert!(total.div_ceil(part) <= max_parts);
+        }
+    }
+
     #[test]
     fn open_blob_inlines_each_open_range_only_while_it_is_small() {
         // A 16 MiB "superfile": the parquet tail is the last 64 KiB; an

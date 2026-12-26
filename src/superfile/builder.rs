@@ -67,7 +67,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    fmt,
+    fmt, fs,
     io::{self, BufReader, BufWriter, Cursor, Error, Read, Seek, SeekFrom, Write},
     iter,
     ops::Range,
@@ -97,7 +97,7 @@ use rayon::{join, prelude::*};
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
 use tempfile::NamedTempFile;
-use tracing::{info, warn};
+use tracing::{Span, info, warn};
 
 pub use crate::superfile::vector::builder::VectorConfig;
 use crate::{
@@ -113,6 +113,7 @@ use crate::{
                 splice_index_streams_to,
             },
             kv,
+            vec::STABLE_ID_BYTES,
         },
         fts::{
             analysis::{
@@ -138,7 +139,7 @@ use crate::{
         vector::{
             builder::{
                 MultiCellSubsectionSource, VectorBuilder,
-                build_merged_subsection_from_materialized_in, finish_merged_cells_to,
+                build_merged_subsection_from_spilled_materialized, finish_merged_cells_to,
                 finish_multi_cell_blob_to,
             },
             cell_posting::{CellPostingBuilder, MaterializedIvfRow},
@@ -146,14 +147,19 @@ use crate::{
             ivf_merge::{
                 MergedIvfSubsection, Sq8IvfMergeInput, effective_fine_n_cent,
                 merge_sq8_ivf_subsections, merge_sq8_ivf_subsections_from_parsed,
-                stable_ids_in_merged_local_order,
+                splice_compatible, splice_shared_clusters, stable_ids_in_merged_local_order,
             },
             layout::VectorLayout,
+            quant::BitQuantizer,
             reader::{ColumnReader, VectorReader},
             rerank_codec::RerankCodec,
+            spill::MaterializedRowSpillWriter,
         },
     },
-    supertable::schema::{FieldId, field_id_of, map::FileSchemaMap, with_field_id},
+    supertable::{
+        reader_cache::disk::mmap_temp_file_bytes,
+        schema::{FieldId, field_id_of, map::FileSchemaMap, with_field_id},
+    },
     utils::{
         names::positions_by_name,
         nulls::{null_row_bytes, share_null_columns},
@@ -161,6 +167,13 @@ use crate::{
         trace::{detail_span, record},
     },
 };
+
+/// Rows of a cell decoded at once while it is read to be reclustered.
+const RECLUSTER_PIECE_ROWS: usize = 16_384;
+
+/// Live rows of the cells one merge works on at once. A cell holds memory for
+/// each of its rows while it merges, so this bounds what the group holds.
+pub(crate) const PARALLEL_MERGE_MAX_ROWS: usize = 16_000_000;
 
 /// Merges below this many surviving documents keep arrival order: a
 /// corpus this small has short gaps already and nothing to regroup.
@@ -3190,152 +3203,79 @@ impl SuperfileBuilder {
         let mut packed_cells: Vec<(u32, MergedIvfSubsection)> = Vec::new();
         let mut all_stable_ids: Vec<i128> = Vec::new();
 
-        if any_tombstones {
-            // Materialize → filter by file-local tombstone id → rebuild per cell.
-            // The fine-cluster count is re-derived from the surviving row count at
-            // rebuild time (see the build loop) so a merged cell is re-clustered
-            // to the fine-run byte target rather than inheriting a source width.
-            // Per cell: how many fragments fed it, and its surviving rows.
-            let mut by_cell: HashMap<u32, (usize, Vec<MaterializedIvfRow>)> = HashMap::new();
-            let materialize_span = detail_span!("multi_cell_merge.materialize").entered();
-            for (reader_idx, input) in inputs.iter().enumerate() {
-                let deleted = &input.deleted;
-                let Some(v) = packed[reader_idx] else {
+        // Each cell's fragments. A cell's bytes are read when its turn comes, so
+        // the merge holds one cell at a time.
+        let mut by_cell: HashMap<u32, Vec<CellFragment<'_>>> = HashMap::new();
+        for (reader_idx, input) in inputs.iter().enumerate() {
+            let Some(reader) = packed[reader_idx] else {
+                continue;
+            };
+            let superseded = superseded_per_reader.get(reader_idx);
+            let columns: Vec<&ColumnReader> = reader.vector_columns_config().collect();
+            let mut next_doc = 0u32;
+            for (slot, &cell_id) in reader.packed_cell_ids().iter().enumerate() {
+                let n_docs = columns.get(slot).ok_or(BuildError::VectorReadError)?.n_docs;
+                let first_doc = next_doc;
+                next_doc = next_doc.saturating_add(n_docs);
+                // A superseded cell's rows live in its replacement's file.
+                if superseded.is_some_and(|s| s.contains(&cell_id)) {
                     continue;
+                }
+                let deleted = input.deleted.as_deref();
+                let n_deleted =
+                    deleted.map_or(0, |d| d.range_cardinality(first_doc..next_doc)) as usize;
+                let fragment = CellFragment {
+                    reader,
+                    slot,
+                    first_doc,
+                    deleted: deleted.filter(|_| n_deleted > 0),
+                    n_live: n_docs as usize - n_deleted,
                 };
-                let superseded = superseded_per_reader.get(reader_idx);
-                let mut file_doc_base = 0u32;
-                let cell_cols: Vec<&ColumnReader> = v.vector_columns_config().collect();
-                for (ci, &cell_id) in v.packed_cell_ids().iter().enumerate() {
-                    let col = cell_cols.get(ci).ok_or(BuildError::VectorReadError)?;
-                    // A superseded cell's rows live in replacement children in
-                    // another superfile; skip them here but still advance the
-                    // file-local doc base so the tombstone bitmap stays aligned.
-                    if superseded.is_some_and(|s| s.contains(&cell_id)) {
-                        file_doc_base = file_doc_base.saturating_add(col.n_docs);
-                        continue;
-                    }
-                    let mut rows = v.materialized_cell_rows_at(ci)?;
-                    if let Some(deny) = deleted.as_ref() {
-                        rows.retain(|r| !deny.contains(file_doc_base + r.local_doc_id));
-                    }
-                    file_doc_base = file_doc_base.saturating_add(col.n_docs);
-                    if rows.is_empty() {
-                        continue;
-                    }
-                    let (fragments, cell_rows) = by_cell.entry(cell_id).or_default();
-                    *fragments += 1;
-                    cell_rows.extend(rows);
+                if fragment.n_live > 0 {
+                    by_cell.entry(cell_id).or_default().push(fragment);
                 }
             }
-            drop(materialize_span);
+        }
 
-            let mut cell_ids: Vec<u32> = by_cell.keys().copied().collect();
-            cell_ids.sort_unstable();
-            record("splice_cells", 0);
-            record("rebuild_cells", cell_ids.len());
-            for cell_id in cell_ids {
-                let (fragments, mut rows) = by_cell.remove(&cell_id).expect("cell present");
-                let _span = cell_span(cell_id, fragments, rows.len()).entered();
-                record("path", "rebuild");
-                for (i, row) in rows.iter_mut().enumerate() {
-                    row.local_doc_id = i as u32;
-                }
-                let stable_ids: Vec<i128> = rows.iter().map(|r| r.stable_id).collect();
-                let n_cent = effective_fine_n_cent(vec_cfg.dim, vec_cfg.rerank_codec, rows.len());
-                let merged = build_merged_subsection_from_materialized_in(
-                    vec_cfg.clone(),
-                    n_cent.max(1),
-                    rows,
-                    &scratch,
-                )?;
-                if stable_ids.len() != merged.n_docs as usize {
-                    return Err(BuildError::VectorSchemaMismatch(format!(
-                        "cell {cell_id}: stable_ids len {} != merged n_docs {}",
-                        stable_ids.len(),
-                        merged.n_docs
-                    )));
-                }
-                all_stable_ids.extend_from_slice(&stable_ids);
-                packed_cells.push((cell_id, merged));
-            }
-        } else {
-            // Track each cell fragment's source `(reader, column-slot)` next to
-            // its parsed merge input: fragments that agree on fine `n_cent`
-            // byte-splice, disagreeing ones re-materialize from those sources.
-            let mut by_cell: HashMap<u32, Vec<(usize, usize, Sq8IvfMergeInput)>> = HashMap::new();
-            for (reader_idx, v) in packed.iter().enumerate() {
-                let Some(v) = v else {
-                    continue;
-                };
-                let superseded = superseded_per_reader.get(reader_idx);
-                for (ci, &cell_id) in v.packed_cell_ids().iter().enumerate() {
-                    if superseded.is_some_and(|s| s.contains(&cell_id)) {
-                        continue;
-                    }
-                    let inp = v.sq8_ivf_merge_input_at(ci, 0)?;
-                    by_cell
-                        .entry(cell_id)
-                        .or_default()
-                        .push((reader_idx, ci, inp));
-                }
-            }
-
-            let mut cell_ids: Vec<u32> = by_cell.keys().copied().collect();
-            cell_ids.sort_unstable();
-            // [optmerge] per-phase split: cells taking the cheap byte-splice
-            // (I/O + memcpy) vs the full decode/re-cluster/re-encode rebuild, and
-            // the wall in each. Gated, off by default.
-            let __merge_timers = global().diagnostics.optimize_phase_timers;
-            let mut __splice_cells = 0usize;
-            let mut __rebuild_cells = 0usize;
-            let mut __splice_ns: u128 = 0;
-            let mut __rebuild_ns: u128 = 0;
-            for cell_id in cell_ids {
-                let sources = by_cell.remove(&cell_id).expect("cell present");
-                let merged_docs: usize =
-                    sources.iter().map(|(_, _, inp)| inp.n_docs as usize).sum();
-                let _span = cell_span(cell_id, sources.len(), merged_docs).entered();
+        // [optmerge] per-phase split: cells taking the cheap byte-splice
+        // (I/O + memcpy) vs the full decode/re-cluster/re-encode rebuild, and
+        // the wall in each. Gated, off by default.
+        let __merge_timers = global().diagnostics.optimize_phase_timers;
+        let mut __splice_cells = 0usize;
+        let mut __rebuild_cells = 0usize;
+        let mut __splice_ns: u128 = 0;
+        let mut __rebuild_ns: u128 = 0;
+        let merge_span = Span::current();
+        let merge_cell =
+            |cell_id: u32, sources: &[CellFragment<'_>]| -> Result<MergedCell, BuildError> {
+                let mut fragments = sources
+                    .iter()
+                    .map(|f| f.reader.sq8_ivf_merge_input_at(f.slot, 0))
+                    .collect::<Result<Vec<Sq8IvfMergeInput>, BuildError>>()?;
+                let merged_docs: usize = sources.iter().map(|f| f.n_live).sum();
+                // A cell that lost rows is reclustered: joining clusters copies every row.
+                let any_deleted = sources.iter().any(|f| f.deleted.is_some());
+                let _span = merge_span
+                    .in_scope(|| cell_span(cell_id, sources.len(), merged_docs))
+                    .entered();
                 let __mt = std::time::Instant::now();
-                let same_shape = sources
-                    .windows(2)
-                    .all(|pair| pair[0].2.n_cent == pair[1].2.n_cent);
-                // Byte-splice concatenates cluster-i with cluster-i positionally,
-                // so it emits the SOURCE fine-cluster count. That stays near the
-                // fine-run byte target only while the merged union still fits that
-                // many clusters; once the union crosses the target the spliced
-                // clusters fatten, their summary centroids drift to the blob's
-                // center of mass, and cell routing misranks (recall caps, cold
-                // reads balloon). Take the fast splice only when the union still
-                // fits the source width; otherwise fall through to the rebuild
-                // path, which re-clusters to the re-derived width. Compare
-                // against the EFFECTIVE count the build would store (byte target
-                // passed through the small-cell cap), not the raw byte target —
-                // a sub-threshold cell whose byte target exceeds the cap stores
-                // the capped count, so a raw-target gate would reject the splice
-                // and rebuild it on every compaction only to re-derive that same
-                // capped count.
-                let fits_target =
-                    effective_fine_n_cent(sources[0].2.dim, sources[0].2.rerank_codec, merged_docs)
-                        <= sources[0].2.n_cent;
-                record(
-                    "path",
-                    if same_shape && fits_target {
-                        "splice"
-                    } else {
-                        "rebuild"
-                    },
-                );
-                if same_shape && fits_target {
-                    let mut inputs: Vec<Sq8IvfMergeInput> =
-                        sources.into_iter().map(|(_, _, inp)| inp).collect();
+                let parsed: Vec<&Sq8IvfMergeInput> = fragments.iter().collect();
+                let splice = !any_deleted && splice_compatible(&parsed, merged_docs);
+                // A rebuilt cell keeps its fragments' codec: the table's own codec may
+                // be one the cell build cannot write (fp32), which hidden cells never hold.
+                let rebuild_cfg = VectorConfig {
+                    rerank_codec: parsed[0].rerank_codec,
+                    ..vec_cfg.clone()
+                };
+                record("path", if splice { "splice" } else { "rebuild" });
+                if splice {
                     let mut doc_base = 0u32;
-                    for inp in &mut inputs {
+                    for inp in &mut fragments {
                         inp.doc_id_offset = doc_base;
                         doc_base = doc_base.saturating_add(inp.n_docs);
                     }
-                    let merged = merge_sq8_ivf_subsections_from_parsed(&inputs)?;
-                    let cell_ids_col = stable_ids_in_merged_local_order(&inputs)?;
+                    let merged = merge_sq8_ivf_subsections_from_parsed(&fragments, Some(&scratch))?;
+                    let cell_ids_col = stable_ids_in_merged_local_order(&fragments)?;
                     if cell_ids_col.len() != merged.n_docs as usize {
                         return Err(BuildError::VectorSchemaMismatch(format!(
                             "cell {cell_id}: stable_ids len {} != merged n_docs {}",
@@ -3343,60 +3283,79 @@ impl SuperfileBuilder {
                             merged.n_docs
                         )));
                     }
-                    all_stable_ids.extend_from_slice(&cell_ids_col);
-                    packed_cells.push((cell_id, merged));
-                    __splice_ns += __mt.elapsed().as_nanos();
-                    __splice_cells += 1;
-                    continue;
+                    return Ok(MergedCell {
+                        merged,
+                        stable_ids: cell_ids_col,
+                        reclustered: false,
+                        took: __mt.elapsed(),
+                    });
                 }
-                // Reached when the sources disagree on fine `n_cent` (a small
-                // delta drain merging into a larger base) OR agree but their
-                // union no longer fits that width. Byte-splice is positional per
-                // cluster, so rebuild this cell from materialized rows and
-                // re-cluster to the fine-run byte target re-derived from the
-                // merged row count — same path the tombstone branch uses.
-                let mut rows: Vec<MaterializedIvfRow> = Vec::new();
-                for (reader_idx, ci, _) in sources {
-                    let v = inputs[reader_idx]
-                        .reader
-                        .vec()
-                        .ok_or(BuildError::VectorReadError)?;
-                    rows.extend(v.materialized_cell_rows_at(ci)?);
+                let joined = match any_deleted {
+                    true => None,
+                    false => splice_shared_clusters(&parsed, Some(&scratch))?,
+                };
+                if let Some((merged, cell_ids_col)) = joined {
+                    record("path", "join");
+                    return Ok(MergedCell {
+                        merged,
+                        stable_ids: cell_ids_col,
+                        reclustered: false,
+                        took: __mt.elapsed(),
+                    });
                 }
-                for (i, row) in rows.iter_mut().enumerate() {
-                    row.local_doc_id = i as u32;
+                // Reached when the sources do not share their centroids (a small
+                // delta drain merging into a larger base, or fragments trained
+                // apart) OR share them but their union no longer fits that width.
+                // Byte-splice is positional per cluster, so recluster this cell to the
+                // fine-run byte target re-derived from the merged row count.
+                let (merged, stable_ids) =
+                    recluster_cell_on_disk(rebuild_cfg, cell_id, sources, merged_docs, &scratch)?;
+                Ok(MergedCell {
+                    merged,
+                    stable_ids,
+                    reclustered: true,
+                    took: __mt.elapsed(),
+                })
+            };
+        // Cells merge in parallel, a group at a time, and are kept in cell order.
+        let mut cells: Vec<(u32, Vec<CellFragment<'_>>)> = by_cell.into_iter().collect();
+        cells.sort_unstable_by_key(|(cell_id, _)| *cell_id);
+        let live_rows = |(_, sources): &(u32, Vec<CellFragment<'_>>)| {
+            sources.iter().map(|f| f.n_live).sum::<usize>()
+        };
+        let mut rest = cells.as_slice();
+        while !rest.is_empty() {
+            let (group, after) = rest.split_at(parallel_cells(rest.iter().map(live_rows)));
+            let merged = group
+                .par_iter()
+                .map(|(cell_id, sources)| merge_cell(*cell_id, sources))
+                .collect::<Result<Vec<_>, _>>()?;
+            for ((cell_id, _), cell) in group.iter().zip(merged) {
+                all_stable_ids.extend_from_slice(&cell.stable_ids);
+                packed_cells.push((*cell_id, cell.merged));
+                match cell.reclustered {
+                    true => {
+                        __rebuild_ns += cell.took.as_nanos();
+                        __rebuild_cells += 1;
+                    }
+                    false => {
+                        __splice_ns += cell.took.as_nanos();
+                        __splice_cells += 1;
+                    }
                 }
-                let stable_ids: Vec<i128> = rows.iter().map(|r| r.stable_id).collect();
-                let n_cent = effective_fine_n_cent(vec_cfg.dim, vec_cfg.rerank_codec, rows.len());
-                let merged = build_merged_subsection_from_materialized_in(
-                    vec_cfg.clone(),
-                    n_cent.max(1),
-                    rows,
-                    &scratch,
-                )?;
-                if stable_ids.len() != merged.n_docs as usize {
-                    return Err(BuildError::VectorSchemaMismatch(format!(
-                        "cell {cell_id}: stable_ids len {} != merged n_docs {}",
-                        stable_ids.len(),
-                        merged.n_docs
-                    )));
-                }
-                all_stable_ids.extend_from_slice(&stable_ids);
-                packed_cells.push((cell_id, merged));
-                __rebuild_ns += __mt.elapsed().as_nanos();
-                __rebuild_cells += 1;
             }
-            record("splice_cells", __splice_cells);
-            record("rebuild_cells", __rebuild_cells);
-            if __merge_timers {
-                eprintln!(
-                    "[optmerge] cells splice {} ({:.1}s)  rebuild {} ({:.1}s)",
-                    __splice_cells,
-                    __splice_ns as f64 / 1e9,
-                    __rebuild_cells,
-                    __rebuild_ns as f64 / 1e9,
-                );
-            }
+            rest = after;
+        }
+        record("splice_cells", __splice_cells);
+        record("rebuild_cells", __rebuild_cells);
+        if __merge_timers {
+            eprintln!(
+                "[optmerge] cells splice {} ({:.1}s)  rebuild {} ({:.1}s)",
+                __splice_cells,
+                __splice_ns as f64 / 1e9,
+                __rebuild_cells,
+                __rebuild_ns as f64 / 1e9,
+            );
         }
 
         // Each output row's input and file row, in the packed-cell order. A
@@ -5711,6 +5670,127 @@ impl StableIdLocations {
             .filter(|(_, claimed)| !**claimed)
             .map(|(&(_, _, input, row), _)| (input, row))
     }
+}
+
+/// One merge input's rows of a cell.
+struct CellFragment<'a> {
+    reader: &'a VectorReader,
+    /// The cell's column in `reader`.
+    slot: usize,
+    /// The file row of the cell's first row.
+    first_doc: u32,
+    /// The input's deleted file rows, `None` when none are in this cell.
+    deleted: Option<&'a RoaringBitmap>,
+    /// Rows of the cell that are not deleted.
+    n_live: usize,
+}
+
+/// One output cell of a merge.
+struct MergedCell {
+    merged: MergedIvfSubsection,
+    /// Its rows' stable ids, by local row.
+    stable_ids: Vec<i128>,
+    /// Whether its rows were clustered again rather than joined.
+    reclustered: bool,
+    took: Duration,
+}
+
+/// How many cells to merge at once, given the live rows of each cell still to
+/// merge: as many from the front as hold [`PARALLEL_MERGE_MAX_ROWS`] between
+/// them, and at least one.
+fn parallel_cells(cell_rows: impl Iterator<Item = usize>) -> usize {
+    let mut rows = 0usize;
+    let fit = cell_rows
+        .take_while(|&n| {
+            rows += n;
+            rows <= PARALLEL_MERGE_MAX_ROWS
+        })
+        .count();
+    fit.max(1)
+}
+
+/// Recluster one cell from its fragments' live rows: the cell and its rows'
+/// stable ids, by local row. Rows pass through a file a
+/// piece at a time and the finished cell stays in one, so memory does not grow
+/// with the cell.
+fn recluster_cell_on_disk(
+    cfg: VectorConfig,
+    cell_id: u32,
+    fragments: &[CellFragment<'_>],
+    n_rows: usize,
+    scratch: &Path,
+) -> Result<(MergedIvfSubsection, Vec<i128>), BuildError> {
+    let dir = tempfile::Builder::new()
+        .prefix("recluster-")
+        .tempdir_in(scratch)?;
+    let rabitq_len = BitQuantizer::new(cfg.dim).code_bytes();
+    let mut spill = MaterializedRowSpillWriter::create(dir.path(), cell_id, cfg.dim, rabitq_len)?;
+    for fragment in fragments {
+        let is_live = |row: &&MaterializedIvfRow| {
+            fragment
+                .deleted
+                .is_none_or(|d| !d.contains(fragment.first_doc + row.local_doc_id))
+        };
+        let mut at = 0;
+        loop {
+            let rows = fragment
+                .reader
+                .materialized_cell_rows_range_at(fragment.slot, at..at + RECLUSTER_PIECE_ROWS)?;
+            if rows.is_empty() {
+                break;
+            }
+            // The spill knows a quantizer by its address, which the next piece may reuse.
+            spill.begin_batch();
+            for row in rows.iter().filter(is_live) {
+                spill.append(row)?;
+            }
+            at += rows.len();
+        }
+    }
+    let spill = spill.finish()?;
+    if spill.n_rows() != n_rows {
+        return Err(BuildError::VectorSchemaMismatch(format!(
+            "cell {cell_id}: read {} of its {n_rows} rows",
+            spill.n_rows()
+        )));
+    }
+    let n_cent = effective_fine_n_cent(cfg.dim, cfg.rerank_codec, n_rows).max(1);
+    let output = NamedTempFile::new_in(scratch)?;
+    let ids_path = dir.path().join("cell.ids");
+    let built = build_merged_subsection_from_spilled_materialized(
+        cfg,
+        n_cent,
+        &spill,
+        output.path(),
+        &ids_path,
+        dir.path(),
+        None,
+    )?;
+    let stable_ids = fs::read(&ids_path)?
+        .as_chunks::<STABLE_ID_BYTES>()
+        .0
+        .iter()
+        .map(|id| i128::from_le_bytes(*id))
+        .collect::<Vec<_>>();
+    let bytes = mmap_temp_file_bytes(output)?;
+    if stable_ids.len() != n_rows || bytes.len() as u64 != built.subsection_len {
+        return Err(BuildError::VectorSchemaMismatch(format!(
+            "cell {cell_id}: reclustered into {} rows and {} bytes, expected {n_rows} and {}",
+            stable_ids.len(),
+            bytes.len(),
+            built.subsection_len
+        )));
+    }
+    let merged = MergedIvfSubsection {
+        bytes,
+        n_cent: built.n_cent,
+        n_docs: built.n_docs,
+        rerank_codec: built.rerank_codec,
+        summary_offset_in_sub: built.summary_offset_in_sub,
+        codec_meta_offset_in_sub: built.codec_meta_offset_in_sub,
+        codec_meta_size: built.codec_meta_size,
+    };
+    Ok((merged, stable_ids))
 }
 
 /// A multi-cell merge input's packed cells: its vector reader, or `None` for
@@ -14758,7 +14838,8 @@ mod tests {
     /// fine-run byte target) instead of inheriting the source's 4.
     #[test]
     fn multi_cell_merge_rebuilds_cells_with_mismatched_fine_width() {
-        // Cell 0 disagrees on width (4 vs 1); cell 1 agrees (splice path).
+        // Cell 0 disagrees on width (4 vs 1). Cell 1 agrees on width, but its
+        // fragments were trained apart, so their clusters differ and it rebuilds too.
         let a = pack_cells_superfile(1_000, &[(0, 6, 4), (1, 2, 2)]);
         let b = pack_cells_superfile(2_000, &[(0, 2, 1), (1, 3, 2)]);
 
@@ -14774,8 +14855,82 @@ mod tests {
         let cols: Vec<_> = v.vector_columns_config().collect();
         assert_eq!(cols[0].n_docs, 8); // 6 + 2 rebuilt from materialized rows
         assert_eq!(cols[0].n_cent, 1); // re-derived to the byte target, not max(4,1)
-        assert_eq!(cols[1].n_docs, 5); // 2 + 3 byte-spliced (union fits width 2)
-        assert_eq!(cols[1].n_cent, 2);
+        assert_eq!(cols[1].n_docs, 5); // 2 + 3 rebuilt: same width, different clusters
+        assert_eq!(cols[1].n_cent, 1); // re-derived to the byte target
+    }
+
+    /// Cells merge together up to the row limit, and one past it merges alone.
+    #[test]
+    fn parallel_cells_stop_at_the_row_limit() {
+        const HALF: usize = PARALLEL_MERGE_MAX_ROWS / 2;
+        assert_eq!(parallel_cells([HALF, HALF, 1].into_iter()), 2);
+        assert_eq!(parallel_cells([1, 2, 3].into_iter()), 3);
+        assert_eq!(
+            parallel_cells([PARALLEL_MERGE_MAX_ROWS + 1, 1].into_iter()),
+            1
+        );
+    }
+
+    /// Rows deleted from one cell, on both sides of a read piece's end, are
+    /// gone after the merge; every other row of every cell keeps its bytes.
+    #[test]
+    fn multi_cell_merge_drops_deleted_rows_read_in_pieces() {
+        const OTHER_CELL_ROWS: usize = 300;
+        let codec = RerankCodec::Sq8FixedResidual;
+        let big_rows = RECLUSTER_PIECE_ROWS + OTHER_CELL_ROWS;
+        let a = pack_cells_superfile_with_codec(
+            1_000_000,
+            &[(0, OTHER_CELL_ROWS, 1), (300, big_rows, 4)],
+            codec,
+        );
+        let b = pack_cells_superfile_with_codec(
+            2_000_000,
+            &[(0, OTHER_CELL_ROWS, 1), (300, OTHER_CELL_ROWS, 1)],
+            codec,
+        );
+        let first_big = OTHER_CELL_ROWS as u32;
+        let gone = [
+            first_big,
+            first_big + RECLUSTER_PIECE_ROWS as u32 - 1,
+            first_big + RECLUSTER_PIECE_ROWS as u32,
+        ];
+        let mut want = rerank_payloads(&a);
+        for file_row in gone {
+            let id = 1_000_000 + 300 * 100 + i128::from(file_row - first_big);
+            assert!(want.remove(&id).is_some(), "row {id} is in the input");
+        }
+        want.extend(rerank_payloads(&b));
+
+        let deleted = Arc::new(RoaringBitmap::from_iter(gone));
+        let (merged_bytes, stats) = SuperfileBuilder::build_from_multi_cell_sq8_ivf_readers(
+            &[(a, Some(deleted)), (b, None)],
+            &[],
+        )
+        .expect("merge");
+        assert_eq!(stats.n_docs as usize, want.len());
+        let merged = SuperfileReader::open(Bytes::from(merged_bytes)).expect("open merged");
+        assert_eq!(rerank_payloads(&merged), want);
+    }
+
+    /// A cell read in more than one piece is reclustered with every row kept
+    /// once, under its own id and with its stored bytes unchanged.
+    #[test]
+    fn multi_cell_merge_reclusters_a_cell_read_in_pieces() {
+        const SECOND_FRAGMENT_ROWS: usize = 300;
+        let codec = RerankCodec::Sq8FixedResidual;
+        let first_rows = RECLUSTER_PIECE_ROWS + SECOND_FRAGMENT_ROWS;
+        let a = pack_cells_superfile_with_codec(1_000_000, &[(0, first_rows, 4)], codec);
+        let b = pack_cells_superfile_with_codec(2_000_000, &[(0, SECOND_FRAGMENT_ROWS, 1)], codec);
+        let mut want = rerank_payloads(&a);
+        want.extend(rerank_payloads(&b));
+        assert_eq!(want.len(), first_rows + SECOND_FRAGMENT_ROWS);
+
+        let (merged_bytes, stats) =
+            SuperfileBuilder::build_from_multi_cell_sq8_ivf_readers(&[(a, None), (b, None)], &[])
+                .expect("merge");
+        assert_eq!(stats.n_docs as usize, want.len());
+        let merged = SuperfileReader::open(Bytes::from(merged_bytes)).expect("open merged");
+        assert_eq!(rerank_payloads(&merged), want);
     }
 
     /// Regression: two fragments of the SAME cell that agree on fine `n_cent`
