@@ -137,7 +137,7 @@ use crate::{
             },
             part::{ContentHash, ManifestPart, OpenBlobBudget, PartId, share_physical_schemas},
             partition::{assign_partition, encode_partition_key},
-            rollups::{RollupsAt, RollupsError, RollupsRef, rollups_uri},
+            rollups::{Rollups, RollupsAt, RollupsError, RollupsRef, rollups_uri},
             summaries::{
                 HEADER_BYTES, HeldGroups, SummariesError, SummariesRef, SummariesSection,
                 head_length, rows_from_entries, summaries_uri,
@@ -2221,6 +2221,10 @@ impl ManifestSnapshot {
     /// carried, so it costs no more than the commit before it did, and every
     /// list after it is smaller.
     ///
+    /// A part whose object holds its bounds alone moves too, once: its
+    /// full-text facts, still in the list, go with the bounds into a new
+    /// object, and the earlier one is left for the sweep.
+    ///
     /// The objects are content-addressed and a part's rollups encode the same
     /// way every time, so a retried commit names the same objects. A hidden
     /// manifest's rollups stay inline, as its parts' do.
@@ -2241,12 +2245,21 @@ impl ManifestSnapshot {
         };
         let mut objects = Vec::new();
         for entry in &mut list.parts {
-            if entry.rollups != RollupsAt::Inline
-                || self.inline_rollups_fit.contains(&entry.part_id)
-            {
+            let in_list = match &entry.rollups {
+                RollupsAt::Inline => !self.inline_rollups_fit.contains(&entry.part_id),
+                RollupsAt::StoredBounds(_) => true,
+                RollupsAt::Stored(_) | RollupsAt::Unread(_) => false,
+            };
+            if !in_list {
                 continue;
             }
-            let Some(bytes) = rollups::encode(entry.part_id, &entry.scalar_stats_agg)? else {
+            let Some(bytes) = rollups::encode(
+                entry.part_id,
+                &entry.scalar_stats_agg,
+                &entry.fts_summary_agg,
+                entry.fts_length_totals.as_deref(),
+            )?
+            else {
                 self.inline_rollups_fit.insert(entry.part_id);
                 continue;
             };
@@ -3914,8 +3927,17 @@ impl ManifestSnapshot {
             parts: out_list_entries_after_removal
                 .into_iter()
                 .map(|mut entry| {
-                    if entry.fts_length_totals.is_none() {
-                        entry.fts_length_totals = self.part_length_totals(&entry);
+                    if entry.fts_length_totals.is_none()
+                        && let Some(totals) = self.part_length_totals(&entry)
+                    {
+                        entry.fts_length_totals = Some(totals);
+                        // What was stored, or measured against the cap, did
+                        // not have them: the commit encodes the part's
+                        // rollups again.
+                        self.inline_rollups_fit.remove(&entry.part_id);
+                        if entry.rollups.holds_text() {
+                            entry.rollups = RollupsAt::Inline;
+                        }
                     }
                     entry
                 })
@@ -4181,10 +4203,17 @@ fn rebuild_part_and_entry(
     // Rollups past the inline cap go to an object of their own, written
     // with the part, so the list a commit rewrites names them instead of
     // carrying them. The hidden index keeps few scalar columns, inline.
+    let fts_length_totals = aggregates::fts_length_totals(&superfiles).map(Arc::new);
     let rollups_object = if hidden {
         None
     } else {
-        rollups::encode(part_id, &aggregates.scalar_stats_agg)?.map(|bytes| {
+        rollups::encode(
+            part_id,
+            &aggregates.scalar_stats_agg,
+            &aggregates.fts_summary_agg,
+            fts_length_totals.as_deref(),
+        )?
+        .map(|bytes| {
             let hash = ContentHash::of(&bytes);
             (Bytes::from(bytes), hash)
         })
@@ -4233,7 +4262,7 @@ fn rebuild_part_and_entry(
         scalar_stats_agg: aggregates.scalar_stats_agg,
         rollups,
         fts_summary_agg: aggregates.fts_summary_agg,
-        fts_length_totals: aggregates::fts_length_totals(&part.superfiles).map(Arc::new),
+        fts_length_totals,
         summaries: summaries.as_ref().map(|(bytes, hash)| SummariesRef {
             uri: summaries_uri(hash),
             content_hash: *hash,
@@ -5190,10 +5219,11 @@ async fn release_section(
 /// rollups of parts the handle has not seen.
 ///
 /// An object that cannot be read, or is not its part's, leaves the part
-/// unread after a warning: its rollups only prune, and a reader that keeps
-/// the part is still right, while a commit will not rewrite the part (see
-/// [`RollupsAt::Unread`]). A credential refusal is not about the object and
-/// fails the load.
+/// unread after a warning: its bounds and term ranges only prune, a reader
+/// that keeps the part is still right, and the token totals a query scores
+/// with come from the part itself (`ManifestSnapshot::derive_length_totals`),
+/// while a commit will not rewrite the part (see [`RollupsAt::Unread`]). A
+/// credential refusal is not about the object and fails the load.
 async fn fill_rollups(
     list: &mut Manifest,
     current: Option<&Manifest>,
@@ -5205,7 +5235,7 @@ async fn fill_rollups(
             current
                 .parts
                 .iter()
-                .filter(|entry| matches!(entry.rollups, RollupsAt::Stored(_)))
+                .filter(|entry| !entry.rollups.is_unread())
                 .map(|entry| (entry.part_id, entry))
                 .collect()
         })
@@ -5218,7 +5248,11 @@ async fn fill_rollups(
         match held.get(&entry.part_id) {
             Some(held) if held.rollups.reference() == Some(reference) => {
                 entry.scalar_stats_agg = held.scalar_stats_agg.clone();
-                entry.rollups = RollupsAt::Stored(reference.clone());
+                if held.rollups.holds_text() {
+                    entry.fts_summary_agg = held.fts_summary_agg.clone();
+                    entry.fts_length_totals = held.fts_length_totals.clone();
+                }
+                entry.rollups = held.rollups.clone();
             }
             _ => to_read.push((at, entry.part_id, reference.clone())),
         }
@@ -5234,9 +5268,16 @@ async fn fill_rollups(
     for ((at, part_id, reference), result) in to_read.into_iter().zip(read) {
         let entry = &mut list.parts[at];
         match result {
-            Ok(rollups) => {
-                entry.scalar_stats_agg = Arc::new(rollups);
-                entry.rollups = RollupsAt::Stored(reference);
+            Ok(Rollups { bounds, text }) => {
+                entry.scalar_stats_agg = Arc::new(bounds);
+                entry.rollups = match text {
+                    Some(text) => {
+                        entry.fts_summary_agg = text.summaries;
+                        entry.fts_length_totals = text.length_totals;
+                        RollupsAt::Stored(reference)
+                    }
+                    None => RollupsAt::StoredBounds(reference),
+                };
             }
             Err(error) if error.is_permission_denied() => return Err(error),
             Err(error) => warn!(
@@ -5280,7 +5321,7 @@ async fn read_rollups(
     cache: Option<&Arc<MetadataDiskCache>>,
     reference: &RollupsRef,
     part_id: PartId,
-) -> Result<HashMap<FieldId, ScalarStatsAgg>, ManifestLoadError> {
+) -> Result<Rollups, ManifestLoadError> {
     if let Some(cache) = cache
         && let Some(bytes) = cache.get(&reference.content_hash).await
     {
@@ -5305,7 +5346,7 @@ async fn parse_rollups_off_thread(
     bytes: Bytes,
     expected_hash: Option<ContentHash>,
     part_id: PartId,
-) -> Result<HashMap<FieldId, ScalarStatsAgg>, ManifestLoadError> {
+) -> Result<Rollups, ManifestLoadError> {
     let verify_then_parse = move || {
         if let Some(expected) = expected_hash {
             let actual = ContentHash::of(&bytes);
@@ -16838,6 +16879,10 @@ mod tests {
         }
         let list = newest_manifest_list(dir.path());
         assert!(!list.contains("scalar_stats_agg_ipc"), "no rollups inline");
+        assert!(
+            !list.contains("term_range_union") && !list.contains("fts_length_totals"),
+            "no full-text facts inline"
+        );
 
         drop(st);
         let fresh = Supertable::open(rollups_wide_options(&storage)).expect("open");
@@ -16846,7 +16891,24 @@ mod tests {
         for (back, entry) in read.get_all_list_entries().iter().zip(entries) {
             assert_eq!(back.rollups, entry.rollups);
             assert_eq!(back.scalar_stats_agg, entry.scalar_stats_agg);
+            assert_text_facts_kept(back, entry);
         }
+        assert_eq!(
+            read.fts_length_stats("title"),
+            written.fts_length_stats("title"),
+            "the table's token totals, without reading a part"
+        );
+    }
+
+    /// `back` holds the full-text facts `entry` was written with.
+    fn assert_text_facts_kept(back: &ManifestPartEntry, entry: &ManifestPartEntry) {
+        assert!(
+            !entry.fts_summary_agg.is_empty() && entry.fts_length_totals.is_some(),
+            "part {}: the fixture records full-text facts",
+            entry.part_id
+        );
+        assert_eq!(back.fts_summary_agg, entry.fts_summary_agg);
+        assert_eq!(back.fts_length_totals, entry.fts_length_totals);
     }
 
     /// A wide table opened without statistics reads none of its rollups
@@ -16937,6 +16999,7 @@ mod tests {
                 .find(|seen| seen.part_id == entry.part_id)
             {
                 assert_eq!(entry.scalar_stats_agg, seen.scalar_stats_agg);
+                assert_text_facts_kept(entry, seen);
                 kept += 1;
             }
         }
@@ -16947,17 +17010,20 @@ mod tests {
     /// table opens, the part carries no rollups, so every prune keeps it,
     /// and the next commit puts its superfiles in a part of their own rather
     /// than fold rollups that would leave out the part's earlier superfiles.
+    /// The token totals queries score with come from the part itself, so they
+    /// are what they were.
     #[test]
     fn an_unreadable_rollups_object_leaves_its_part_unread_and_unrewritten() {
         let (dir, storage, st) = wide_rollups_table();
-        let latest = st
-            .inner()
-            .manifest
-            .load()
+        let rt = Runtime::new().expect("runtime");
+        let written = st.inner().manifest.load_full();
+        let latest = written
             .get_all_list_entries()
             .last()
             .expect("a part")
             .clone();
+        let totals = written.fts_length_stats("title");
+        assert!(totals.is_some(), "the fixture knows its token totals");
         drop(st);
         let reference = latest.rollups.reference().expect("stored rollups").clone();
         remove_file(dir.path().join(&reference.uri)).expect("remove");
@@ -16971,7 +17037,13 @@ mod tests {
             .clone();
         assert_eq!(unread.part_id, latest.part_id);
         assert_eq!(unread.rollups, RollupsAt::Unread(reference.clone()));
-        assert!(unread.scalar_stats_agg.is_empty(), "kept by every prune");
+        assert!(
+            unread.scalar_stats_agg.is_empty() && unread.fts_summary_agg.is_empty(),
+            "kept by every prune"
+        );
+        rt.block_on(opened.derive_length_totals())
+            .expect("the part's own totals");
+        assert_eq!(opened.fts_length_stats("title"), totals);
 
         commit_wide(&reopened, COMMITS);
         let committed = reopened.inner().manifest.load_full();
@@ -17001,13 +17073,165 @@ mod tests {
                 entry.rollups = RollupsAt::Inline;
             }
         });
+        publish(rt, storage, &inline, &[]);
+    }
+
+    /// Publish `manifest` as each part's rollups object held the bounds
+    /// alone and its list carried the full-text facts, over the pointer
+    /// `storage` holds now.
+    fn publish_with_bounds_only_rollups(
+        rt: &Runtime,
+        storage: &Arc<dyn StorageProvider>,
+        manifest: &ManifestSnapshot,
+    ) {
+        let mut objects = Vec::new();
+        let earlier = manifest.with_list_edited(true, |list| {
+            for entry in &mut list.parts {
+                let bytes = rollups::encode_bounds_only(entry.part_id, &entry.scalar_stats_agg);
+                let content_hash = ContentHash::of(&bytes);
+                let uri = rollups_uri(&content_hash);
+                entry.rollups = RollupsAt::StoredBounds(RollupsRef {
+                    uri: uri.clone(),
+                    content_hash,
+                    size_bytes: bytes.len() as u64,
+                });
+                objects.push((uri, Bytes::from(bytes)));
+            }
+        });
+        publish(rt, storage, &earlier, &objects);
+    }
+
+    /// Publish `manifest` and `objects` over the pointer `storage` holds now.
+    fn publish(
+        rt: &Runtime,
+        storage: &Arc<dyn StorageProvider>,
+        manifest: &ManifestSnapshot,
+        objects: &[(String, Bytes)],
+    ) {
         let (_, meta) = rt
             .block_on(read_pointer(storage.as_ref()))
             .expect("read pointer")
             .expect("pointer present");
         let etag = meta.etag.expect("localfs pointer etag");
-        rt.block_on(inline.write(storage.as_ref(), Some(etag.as_str()), &[]))
-            .expect("publish the inline list");
+        rt.block_on(manifest.write(storage.as_ref(), Some(etag.as_str()), objects))
+            .expect("publish the list");
+    }
+
+    /// A table whose rollups objects hold the bounds alone, its full-text
+    /// facts in the list: it opens with both, and the next commit moves each
+    /// part's into one object, after which the list carries neither, a second
+    /// move finds nothing, and a fresh handle reads back what the parts had.
+    #[test]
+    fn a_commit_moves_full_text_facts_an_earlier_list_carried_into_objects() {
+        let (dir, storage, st) = wide_rollups_table();
+        let rt = Runtime::new().expect("runtime");
+        let written = st.inner().manifest.load_full();
+        drop(st);
+        publish_with_bounds_only_rollups(&rt, &storage, &written);
+        assert!(
+            newest_manifest_list(dir.path()).contains("term_range_union"),
+            "the fixture's list carries its full-text facts"
+        );
+
+        let reopened = Supertable::open(rollups_wide_options(&storage)).expect("open");
+        let earlier = reopened.inner().manifest.load_full();
+        for (back, entry) in earlier
+            .get_all_list_entries()
+            .iter()
+            .zip(written.get_all_list_entries())
+        {
+            assert!(
+                matches!(back.rollups, RollupsAt::StoredBounds(_)),
+                "part {}: {:?}",
+                back.part_id,
+                back.rollups
+            );
+            assert_eq!(back.scalar_stats_agg, entry.scalar_stats_agg);
+            assert_text_facts_kept(back, entry);
+        }
+
+        commit_wide(&reopened, COMMITS);
+        let list = newest_manifest_list(dir.path());
+        assert!(
+            !list.contains("term_range_union") && !list.contains("fts_length_totals"),
+            "no full-text facts inline after the commit"
+        );
+        let committed = reopened.inner().manifest.load_full();
+        assert!(
+            committed
+                .with_list_edited(false, |_| {})
+                .store_inline_rollups()
+                .expect("move")
+                .is_empty(),
+            "a second move finds nothing inline"
+        );
+
+        drop(reopened);
+        let fresh = Supertable::open(rollups_wide_options(&storage)).expect("open");
+        let read = fresh.inner().manifest.load_full();
+        let mut untouched = 0;
+        for back in read.get_all_list_entries() {
+            assert!(
+                matches!(back.rollups, RollupsAt::Stored(_)),
+                "part {}: {:?}",
+                back.part_id,
+                back.rollups
+            );
+            if let Some(was) = written
+                .get_all_list_entries()
+                .iter()
+                .find(|was| was.part_id == back.part_id)
+            {
+                assert_eq!(back.scalar_stats_agg, was.scalar_stats_agg);
+                assert_text_facts_kept(back, was);
+                untouched += 1;
+            }
+        }
+        assert!(untouched > 0, "the commit left some parts as they were");
+    }
+
+    /// A rollups object written while its part's token totals were unknown
+    /// is replaced by the first commit that derives them, so later handles
+    /// read them instead of the part.
+    #[test]
+    fn a_commit_stores_the_length_totals_an_object_lacked() {
+        let (_dir, storage, st) = wide_rollups_table();
+        let rt = Runtime::new().expect("runtime");
+        let written = st.inner().manifest.load_full();
+        drop(st);
+        let mut without = written.with_list_edited(true, |list| {
+            for entry in &mut list.parts {
+                entry.fts_length_totals = None;
+                entry.rollups = RollupsAt::Inline;
+            }
+        });
+        let objects = without.store_inline_rollups().expect("move");
+        assert!(!objects.is_empty(), "the fixture stores its rollups");
+        publish(&rt, &storage, &without, &objects);
+
+        let reopened = Supertable::open(rollups_wide_options(&storage)).expect("open");
+        assert!(
+            reopened
+                .inner()
+                .manifest
+                .load_full()
+                .get_all_list_entries()
+                .iter()
+                .all(|entry| entry.rollups.holds_text() && entry.fts_length_totals.is_none()),
+            "stored, and without totals"
+        );
+        commit_wide(&reopened, COMMITS);
+        drop(reopened);
+
+        let fresh = Supertable::open(rollups_wide_options(&storage)).expect("open");
+        for entry in fresh.inner().manifest.load_full().get_all_list_entries() {
+            assert!(entry.rollups.holds_text(), "part {}", entry.part_id);
+            assert!(
+                entry.fts_length_totals.is_some(),
+                "part {}: totals stored",
+                entry.part_id
+            );
+        }
     }
 
     /// A wide table whose list carries its parts' rollups inline, as a list
@@ -17050,9 +17274,14 @@ mod tests {
                 .iter()
                 .find(|was| was.part_id == entry.part_id)
             {
-                let fresh = rollups::encode(was.part_id, &was.scalar_stats_agg)
-                    .expect("one-row bounds")
-                    .expect("past the inline cap");
+                let fresh = rollups::encode(
+                    was.part_id,
+                    &was.scalar_stats_agg,
+                    &was.fts_summary_agg,
+                    was.fts_length_totals.as_deref(),
+                )
+                .expect("one-row bounds")
+                .expect("past the inline cap");
                 assert_eq!(
                     bytes, fresh,
                     "part {}: the object a fresh encode of its inline rollups writes",
