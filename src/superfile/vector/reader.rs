@@ -5266,9 +5266,8 @@ impl TransposedCodeCache {
         // no lock held across the transpose.
         let transposed_len = cnt.div_ceil(LUT_BLOCK_ROWS) * cb * LUT_BLOCK_ROWS;
         let reservation = match budget {
-            // What merges are charged is left out: copies are kept as if no merge ran.
             Some(b) => {
-                match b.try_reserve_beside_charges(transposed_len, TRANSPOSED_CODES_SHARE_PERCENT) {
+                match b.try_reserve_within_share(transposed_len, TRANSPOSED_CODES_SHARE_PERCENT) {
                     Some(r) => Some(r),
                     None => {
                         if !self.decline_logged.swap(true, AtomicOrdering::Relaxed) {
@@ -13271,41 +13270,42 @@ pub(crate) mod tests {
             .expect("a cold read fits next to the kept copies");
     }
 
-    /// A merge's charge leaves the transposed-code copies' decision as without a merge: built
-    /// while the merge holds the whole budget, and declined only past their share of the rest.
+    /// While a merge holds part of the budget, copies take their share of the room it leaves,
+    /// not of the whole limit, so queries keep the rest; built again once the merge ends.
     #[test]
-    fn transposed_builds_leave_merges_out() {
+    fn transposed_copies_share_the_room_a_merge_leaves() {
         let (cnt, cb) = (70usize, 12usize);
         let codes: Vec<u8> = (0..cnt * cb).map(|i| i as u8).collect();
         let n = cnt.div_ceil(LUT_BLOCK_ROWS) * cb * LUT_BLOCK_ROWS;
         let budget = ConnectionMemoryBudget::with_limit(1 << 20);
-        let share = budget.limit().expect("a limit") * TRANSPOSED_CODES_SHARE_PERCENT / 100;
-        let _merge = budget.charge(budget.remaining().expect("a limit"));
+        let limit = budget.limit().expect("a limit");
+        let merge = budget.charge(limit * 3 / 5);
+        let share = (limit - budget.charged()) * TRANSPOSED_CODES_SHARE_PERCENT / 100;
+        // One byte short of a copy's room in that share; the ceiling still has room for it.
+        let others = budget.try_reserve(share - n + 1).expect("fits");
         let cache = TransposedCodeCache::default();
         assert!(
             cache
                 .get_or_build(9, &codes, cnt, cb, Some(&budget))
-                .is_some(),
-            "built while the merge holds the whole budget"
-        );
-
-        // The rest at one byte short of a second copy's share: declined, not refused.
-        let others = budget
-            .try_reserve_beside_charges(share - 2 * n + 1, 100)
-            .expect("fits beside the merge");
-        assert!(
-            cache
-                .get_or_build(10, &codes, cnt, cb, Some(&budget))
                 .is_none(),
-            "declined past the share"
+            "declined past the share of the room the merge leaves"
         );
-        assert_eq!(budget.denials(), 0, "a copy that does not fit is not a denial");
-        drop(others);
+        assert_eq!(
+            budget.used(),
+            budget.charged() + others.size(),
+            "nothing kept"
+        );
+        assert_eq!(
+            budget.denials(),
+            0,
+            "a copy that does not fit is not a denial"
+        );
+        drop(merge);
         assert!(
             cache
-                .get_or_build(10, &codes, cnt, cb, Some(&budget))
+                .get_or_build(9, &codes, cnt, cb, Some(&budget))
                 .is_some(),
-            "built again once the rest gives memory back"
+            "built again once the merge ends"
         );
     }
 
