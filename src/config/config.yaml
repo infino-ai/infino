@@ -567,6 +567,10 @@ vector:
   compaction_target_mb: 2048
   compaction_min_superfiles_for_merge: 2
   compaction_max_memory_mb: 4096
+  # Size-tiered merging: 0 = off (pack up to compaction_target_mb, then
+  # freeze). n >= 2 merges n shards of a cell once n share a size tier, with
+  # no size target, so a cell's clusters keep being retrained as it grows.
+  compaction_size_tiers: 0
 
 # Diagnostic and hardware-capability toggles. Each gates
 # instrumentation or forces a slower code path for A/B measurement;

@@ -32,7 +32,7 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 
 use crate::superfile::vector::distance::{
-    CENTROID_ASSIGN_ROWS_PER_TASK, Metric, add_f32_to_f64_acc, f64_acc_mean_into_f32,
+    self, CENTROID_ASSIGN_ROWS_PER_TASK, Metric, add_f32_to_f64_acc, f64_acc_mean_into_f32,
     nearest_centroid_transposed_rows, transpose_centroids_cluster_major,
 };
 
@@ -46,6 +46,20 @@ const KMEANS_SEED_OFFSET: u64 = 7;
 /// mean. The crate's default keeps a small cluster when moving it would raise
 /// the error, which leaves sizes less even.
 const EMEANS_REVIVE_BELOW_MEAN_FRACTION: f32 = 0.1;
+
+/// Centroid count from which [`CentroidAssigner`] groups the centroids. Below
+/// it, comparing a row with every centroid is as fast.
+const GROUPED_ASSIGN_MIN_CENTROIDS: usize = 2048;
+
+/// Groups of centroids a row is compared with, nearest first.
+const GROUPED_ASSIGN_PROBE: usize = 8;
+
+/// Lloyd passes that group the centroids.
+const GROUPED_ASSIGN_ITERS: usize = 5;
+
+/// Rows per rayon task of a grouped assignment. Each task gathers its rows by
+/// group, so it holds enough rows to fill the multi-row kernel's tiles.
+const GROUPED_ASSIGN_ROWS_PER_TASK: usize = 1024;
 
 /// Run 5-iteration Lloyd k-means and return `k * dim` centroids,
 /// row-major. `vectors` is `n_docs * dim`, also row-major. Drops
@@ -451,6 +465,152 @@ pub(crate) fn assign_to_transposed_centroids(
         });
 }
 
+/// Finds each row's nearest centroid, for callers that assign many chunks of
+/// rows against the same centroids. A small set compares every row with every
+/// centroid. A large one is split into about `sqrt(k)` groups and a row is
+/// compared only with the centroids of its [`GROUPED_ASSIGN_PROBE`] nearest
+/// groups, so the work per row grows with `sqrt(k)`; a few rows then get their
+/// second-nearest centroid.
+pub(crate) enum CentroidAssigner {
+    All { transposed: Vec<f32>, k: usize },
+    Grouped(CentroidGroups),
+}
+
+/// Centroids split into groups of near neighbours.
+pub(crate) struct CentroidGroups {
+    /// The groups' own centroids, row-major.
+    heads: Vec<f32>,
+    groups: Vec<CentroidGroup>,
+}
+
+/// One group's centroids: their positions in the full set, their rows, and the
+/// block-transposed table the multi-row kernel reads.
+struct CentroidGroup {
+    members: Vec<u32>,
+    centroids: Vec<f32>,
+    transposed: Vec<f32>,
+}
+
+impl CentroidAssigner {
+    pub(crate) fn new(centroids: &[f32], dim: usize, k: usize) -> Self {
+        if k < GROUPED_ASSIGN_MIN_CENTROIDS {
+            return Self::All {
+                transposed: transpose_centroids_cluster_major(centroids, k, dim),
+                k,
+            };
+        }
+        Self::Grouped(CentroidGroups::new(centroids, dim, k))
+    }
+
+    /// Write the centroid each row of `rows` is assigned to into `assignments`.
+    /// A row's answer does not depend on the rows beside it.
+    pub(crate) fn assign(&self, rows: &[f32], dim: usize, assignments: &mut [u32]) {
+        match self {
+            Self::All { transposed, k } => {
+                assign_to_transposed_centroids(rows, transposed, dim, *k, assignments)
+            }
+            Self::Grouped(groups) => groups.assign(rows, dim, assignments),
+        }
+    }
+}
+
+impl CentroidGroups {
+    fn new(centroids: &[f32], dim: usize, k: usize) -> Self {
+        let n_groups = k.isqrt().max(1);
+        let (heads, group_of) =
+            kmeans_with_assignments(centroids, dim, n_groups, GROUPED_ASSIGN_ITERS, 0);
+        let mut members = vec![Vec::new(); n_groups];
+        for (c, &g) in group_of.iter().enumerate() {
+            members[g as usize].push(c as u32);
+        }
+        let mut kept_heads = Vec::with_capacity(heads.len());
+        let mut groups = Vec::with_capacity(n_groups);
+        for (head, members) in heads.chunks_exact(dim).zip(members) {
+            if members.is_empty() {
+                continue;
+            }
+            let own = gather_rows(centroids, dim, &members);
+            kept_heads.extend_from_slice(head);
+            groups.push(CentroidGroup {
+                transposed: transpose_centroids_cluster_major(&own, members.len(), dim),
+                centroids: own,
+                members,
+            });
+        }
+        Self {
+            heads: kept_heads,
+            groups,
+        }
+    }
+
+    fn assign(&self, rows: &[f32], dim: usize, assignments: &mut [u32]) {
+        assert_eq!(
+            assignments.len(),
+            rows.len() / dim,
+            "CentroidGroups::assign: one assignment per row"
+        );
+        assignments
+            .par_chunks_mut(GROUPED_ASSIGN_ROWS_PER_TASK)
+            .zip(rows.par_chunks(GROUPED_ASSIGN_ROWS_PER_TASK * dim))
+            .for_each(|(slots, rows)| self.assign_task(rows, dim, slots));
+    }
+
+    /// Assign one task's rows: list the rows that reach each group, then
+    /// compare each list with its group's centroids.
+    fn assign_task(&self, rows: &[f32], dim: usize, slots: &mut [u32]) {
+        let probe = GROUPED_ASSIGN_PROBE.min(self.groups.len());
+        let mut reached_by = vec![Vec::new(); self.groups.len()];
+        let mut near: Vec<(f32, usize)> = Vec::with_capacity(self.groups.len());
+        for (r, row) in rows.chunks_exact(dim).enumerate() {
+            near.clear();
+            near.extend(
+                self.heads
+                    .chunks_exact(dim)
+                    .enumerate()
+                    .map(|(g, head)| (distance::l2_sq(row, head), g)),
+            );
+            near.select_nth_unstable_by(probe - 1, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            for &(_, g) in &near[..probe] {
+                reached_by[g].push(r as u32);
+            }
+        }
+        let mut best = vec![f32::INFINITY; slots.len()];
+        let mut nearest = Vec::new();
+        for (group, reached) in self.groups.iter().zip(&reached_by) {
+            if reached.is_empty() {
+                continue;
+            }
+            let picked = gather_rows(rows, dim, reached);
+            nearest.resize(reached.len(), 0u32);
+            nearest_centroid_transposed_rows(
+                Metric::L2Sq,
+                &picked,
+                &group.transposed,
+                group.members.len(),
+                dim,
+                &mut nearest,
+            );
+            for ((row, &r), &own) in picked.chunks_exact(dim).zip(reached).zip(&nearest) {
+                let (r, own) = (r as usize, own as usize);
+                let gap = distance::l2_sq(row, &group.centroids[own * dim..(own + 1) * dim]);
+                if gap < best[r] {
+                    best[r] = gap;
+                    slots[r] = group.members[own];
+                }
+            }
+        }
+    }
+}
+
+/// The rows of row-major `rows` at `at`, in that order.
+fn gather_rows(rows: &[f32], dim: usize, at: &[u32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(at.len() * dim);
+    for &r in at {
+        out.extend_from_slice(&rows[r as usize * dim..(r as usize + 1) * dim]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +788,89 @@ mod tests {
     #[should_panic(expected = "not multiple of dim")]
     fn panics_on_unaligned_input() {
         kmeans(&[1.0; 7], 8, 1, 5, 0);
+    }
+
+    /// `n` rows of `dim` values around `centers` seeded points.
+    fn clustered_rows(n: usize, dim: usize, centers: usize, seed: u64) -> Vec<f32> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let points: Vec<f32> = (0..centers * dim)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        (0..n)
+            .flat_map(|_| {
+                let c = rng.random_range(0..centers);
+                points[c * dim..(c + 1) * dim]
+                    .iter()
+                    .map(|x| x + rng.random_range(-0.3..0.3))
+                    .collect::<Vec<f32>>()
+            })
+            .collect()
+    }
+
+    /// The grouped search finds the nearest centroid for nearly every row, and
+    /// a row it places elsewhere is not much farther from its centroid.
+    #[test]
+    fn grouped_assignment_stays_close_to_exact() {
+        const DIM: usize = 16;
+        const K: usize = GROUPED_ASSIGN_MIN_CENTROIDS;
+        const N: usize = 20_000;
+        const MIN_SAME: f64 = 0.95;
+        const MAX_DISTANCE_RATIO: f64 = 1.01;
+        let rows = clustered_rows(N, DIM, 300, 3);
+        let centroids = clustered_rows(K, DIM, 300, 3);
+        let assigner = CentroidAssigner::new(&centroids, DIM, K);
+        assert!(matches!(assigner, CentroidAssigner::Grouped(_)));
+        let mut grouped = vec![0u32; N];
+        assigner.assign(&rows, DIM, &mut grouped);
+        let mut exact = vec![0u32; N];
+        assign_to_centroids(&rows, &centroids, DIM, K, &mut exact);
+        let total = |labels: &[u32]| -> f64 {
+            rows.chunks_exact(DIM)
+                .zip(labels)
+                .map(|(row, &c)| {
+                    let c = c as usize;
+                    f64::from(distance::l2_sq(row, &centroids[c * DIM..(c + 1) * DIM]))
+                })
+                .sum()
+        };
+        let same = grouped.iter().zip(&exact).filter(|(a, b)| a == b).count();
+        assert!(same as f64 >= MIN_SAME * N as f64, "{same} of {N} agree");
+        let ratio = total(&grouped) / total(&exact);
+        assert!(ratio <= MAX_DISTANCE_RATIO, "distance ratio {ratio}");
+    }
+
+    /// A row gets the same centroid however the rows are cut into chunks.
+    #[test]
+    fn grouped_assignment_does_not_depend_on_chunks() {
+        const DIM: usize = 8;
+        const K: usize = GROUPED_ASSIGN_MIN_CENTROIDS;
+        const N: usize = 5_000;
+        const CHUNK: usize = 777;
+        let rows = clustered_rows(N, DIM, 100, 5);
+        let centroids = clustered_rows(K, DIM, 100, 5);
+        let assigner = CentroidAssigner::new(&centroids, DIM, K);
+        let mut whole = vec![0u32; N];
+        assigner.assign(&rows, DIM, &mut whole);
+        let mut chunked = vec![0u32; N];
+        for (slots, rows) in chunked.chunks_mut(CHUNK).zip(rows.chunks(CHUNK * DIM)) {
+            assigner.assign(rows, DIM, slots);
+        }
+        assert_eq!(whole, chunked);
+    }
+
+    /// A set below the grouping threshold gets the exact nearest centroid.
+    #[test]
+    fn small_centroid_sets_are_assigned_exactly() {
+        const DIM: usize = 8;
+        const K: usize = 100;
+        const N: usize = 3_000;
+        let rows = clustered_rows(N, DIM, 50, 9);
+        let centroids = clustered_rows(K, DIM, 50, 9);
+        let mut assigned = vec![0u32; N];
+        CentroidAssigner::new(&centroids, DIM, K).assign(&rows, DIM, &mut assigned);
+        let mut exact = vec![0u32; N];
+        assign_to_centroids(&rows, &centroids, DIM, K, &mut exact);
+        assert_eq!(assigned, exact);
     }
 
     /// Chunked assignment against one shared transposed table gives the

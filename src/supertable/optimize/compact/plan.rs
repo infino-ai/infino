@@ -20,6 +20,7 @@
 //! same superfile, which [`prop_jobs_never_share_an_input`] pins.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashSet},
     mem,
 };
@@ -28,9 +29,12 @@ use uuid::Uuid;
 
 use crate::{
     config::CompactionSettings,
-    superfile::builder::{
-        DEFAULT_ROW_GROUP_ROWS, MERGE_COLUMN_BYTES, MERGE_DECODED_WINDOW_BYTES,
-        MERGE_GATHERED_READ_BYTES, PASS_FIELDS,
+    superfile::{
+        builder::{
+            DEFAULT_ROW_GROUP_ROWS, MERGE_COLUMN_BYTES, MERGE_DECODED_WINDOW_BYTES,
+            MERGE_GATHERED_READ_BYTES, PARALLEL_MERGE_MAX_ROWS, PASS_FIELDS,
+        },
+        vector::reservoir::training_rows_at_most,
     },
     supertable::manifest::{list::DrainedVersionRanges, listed_once},
 };
@@ -75,7 +79,8 @@ pub(crate) const OFFSET_INDEXED_CHUNK_BYTES: u64 = 512;
 /// may give one merge.
 ///
 /// A merge maps its inputs, and stages its output in a scratch file it maps
-/// back for the commit; those pages are charged from start to finish.
+/// back for the commit; those pages are charged from start to finish, unless
+/// the merge is [`Self::reclaimable`].
 ///
 /// Its rows pass through decoded, a window at a time bounded by bytes:
 /// however many rows it has and however large they decode, it holds at
@@ -112,6 +117,13 @@ pub(crate) struct MergeMemory {
     /// Whether merges write their rows in an order of their own, the one
     /// the cells of a vector index give: the table has a vector index.
     pub(crate) gathered: bool,
+    /// Bytes of one full-precision vector of the table's widest vector
+    /// column, 0 with none: what each row a cell trains on takes.
+    pub(crate) training_row_bytes: u64,
+    /// Whether a merge's inputs and output are read and written through
+    /// mapped files, a cell at a time: the host takes those pages back when
+    /// it needs them, so they are not charged.
+    pub(crate) reclaimable: bool,
     /// The most one planned merge may be expected to hold: what the host
     /// can give a merge. `None` where it cannot be read, which never
     /// bounds a job.
@@ -164,13 +176,25 @@ impl MergeMemory {
                 .min(PASS_FIELDS as u64)
                 .saturating_mul(MERGE_COLUMN_BYTES),
         };
-        input_bytes
-            .saturating_add(output_bytes)
+        let files = match self.reclaimable {
+            true => 0,
+            false => input_bytes.saturating_add(output_bytes),
+        };
+        files
             .saturating_add(bookkeeping)
             .saturating_add(gathered)
             .saturating_add(decoded)
             .saturating_add(columns)
+            .saturating_add(self.training(live_docs))
             .saturating_add(self.input_footers(inputs))
+    }
+
+    /// What the rows a merge of `live_docs` rows trains its cells on take.
+    /// Its cells train together, up to [`PARALLEL_MERGE_MAX_ROWS`] rows of
+    /// them at once.
+    fn training(&self, live_docs: u64) -> u64 {
+        let rows = live_docs.min(PARALLEL_MERGE_MAX_ROWS as u64) as usize;
+        (training_rows_at_most(rows) as u64).saturating_mul(self.training_row_bytes)
     }
 
     /// What the footers of `inputs` input files take while a merge holds
@@ -478,6 +502,197 @@ fn pack_partition(
     );
 }
 
+/// Size of the smallest size tier in [`select_size_tiered`]: shards below it
+/// all share tier 0.
+const SIZE_TIER_BASE_BYTES: u64 = MIB;
+
+/// How much a partition's other superfiles must hold, as a percentage of its
+/// largest one, before [`select_size_tiered`] merges the whole partition.
+const WHOLE_PARTITION_GROWTH_PERCENT: u64 = 50;
+
+/// The most of the superfiles it is given, as a percentage of their bytes,
+/// that one [`select_size_tiered`] merges as whole partitions. Partitions grow
+/// at about the same rate and come due together; the rest wait for the next
+/// pass, so no pass rewrites the table.
+const WHOLE_PARTITIONS_PASS_PERCENT: u64 = 25;
+
+/// Bytes of whole partitions one [`select_size_tiered`] may merge however
+/// small the table: a table of this size is quick to rewrite.
+const WHOLE_PARTITIONS_PASS_MIN_BYTES: u64 = 32 * 1024 * MIB;
+
+/// The size tier of a shard of `size_bytes` when each tier is `fanout` times
+/// the size of the one below it.
+fn size_tier(size_bytes: u64, fanout: u64) -> u32 {
+    let mut tier = 0;
+    let mut ceiling = SIZE_TIER_BASE_BYTES.saturating_mul(fanout);
+    while size_bytes >= ceiling && ceiling < u64::MAX {
+        tier += 1;
+        ceiling = ceiling.saturating_mul(fanout);
+    }
+    tier
+}
+
+/// What the superfiles beside a partition's largest one hold, as a percentage
+/// of it.
+fn growth_percent(shards: &[&SuperfileStats]) -> u64 {
+    let sizes = shards.iter().map(|s| s.size_bytes);
+    let largest = sizes.clone().max().unwrap_or(0);
+    let beside = sizes.fold(0u64, u64::saturating_add) - largest;
+    beside.saturating_mul(100) / largest.max(1)
+}
+
+/// One merge of all of `shards`, or `None` when it is more than one merge can
+/// take.
+fn whole_merge(
+    shards: &[&SuperfileStats],
+    max_input_bytes: u64,
+    memory: &MergeMemory,
+) -> Option<PendingJob> {
+    let mut whole = PendingJob::default();
+    for s in shards {
+        if !whole.admits(s, max_input_bytes, memory) {
+            return None;
+        }
+        whole.push(s, u64::MAX);
+    }
+    Some(whole)
+}
+
+/// The partitions to merge whole in this pass, each with its merge: those
+/// grown by [`WHOLE_PARTITION_GROWTH_PERCENT`] that one merge can take, most
+/// grown first, until the pass has its share of the bytes. The first is taken
+/// whatever its size.
+fn whole_partitions<'a>(
+    by_partition: &BTreeMap<&'a [u8], Vec<&'a SuperfileStats>>,
+    max_input_bytes: u64,
+    memory: &MergeMemory,
+) -> BTreeMap<&'a [u8], PendingJob> {
+    let table_bytes: u64 = by_partition.values().flatten().map(|s| s.size_bytes).sum();
+    let share = (table_bytes / 100)
+        .saturating_mul(WHOLE_PARTITIONS_PASS_PERCENT)
+        .max(WHOLE_PARTITIONS_PASS_MIN_BYTES);
+    let mut due: Vec<(u64, &[u8], PendingJob)> = by_partition
+        .iter()
+        .filter(|(_, shards)| shards.len() > 1)
+        .map(|(key, shards)| (growth_percent(shards), *key, shards))
+        .filter(|(growth, _, _)| *growth >= WHOLE_PARTITION_GROWTH_PERCENT)
+        .filter_map(|(growth, key, shards)| {
+            Some((growth, key, whole_merge(shards, max_input_bytes, memory)?))
+        })
+        .collect();
+    due.sort_by_key(|&(growth, key, _)| (Reverse(growth), key));
+    let mut taken = 0u64;
+    due.into_iter()
+        .take_while(|(_, _, job)| {
+            let fits = taken == 0 || taken.saturating_add(job.raw_bytes) <= share;
+            taken = taken.saturating_add(job.raw_bytes);
+            fits
+        })
+        .map(|(_, key, job)| (key, job))
+        .collect()
+}
+
+/// Plan size-tiered compaction. A partition whose newer superfiles have grown
+/// enough beside its largest one is merged whole, when one merge can take it,
+/// so its overfull clusters are trained again over all their rows; a pass takes
+/// a share of the partitions due (see [`whole_partitions`]). Otherwise,
+/// within each partition, merge `fanout` superfiles once that many share a
+/// size tier (see [`size_tier`]), oldest ids first, with no target size. A merge's output lands a tier or two up
+/// and merges again only once `fanout` peers join it there, so each row is
+/// rewritten about once per tier. A superfile one merge cannot take is left
+/// as it is; one holding a column of a type the table has moved on from is
+/// rewritten alone when no tier job takes it. The input cap does not apply to
+/// merges that work through mapped files ([`MergeMemory::reclaimable`]): only
+/// the memory a merge is given bounds them. Jobs come largest first, so that
+/// no large merge starts last and runs alone on its share of the threads.
+pub(crate) fn select_size_tiered(
+    superfiles: &[SuperfileStats],
+    cfg: &CompactionSettings,
+    memory: &MergeMemory,
+    fanout: u64,
+) -> Vec<CompactionJob> {
+    let fanout = fanout.max(2);
+    let merge_input_mb = Some(cfg.max_merge_input_mb);
+    let max_input_bytes = match memory.reclaimable {
+        true => u64::MAX,
+        false => max_merge_input_bytes(cfg),
+    };
+    let mut by_partition: BTreeMap<&[u8], Vec<&SuperfileStats>> = BTreeMap::new();
+    for s in superfiles.iter().filter(|s| !s.sealed_by_other) {
+        by_partition.entry(&s.partition_key).or_default().push(s);
+    }
+
+    let mut jobs = Vec::new();
+    let mut by_tier: BTreeMap<(&[u8], u32), Vec<&SuperfileStats>> = BTreeMap::new();
+    for shards in by_partition.values_mut() {
+        shards.sort_by_key(|s| (s.id_min, s.superfile_id));
+    }
+    let mut whole_now = whole_partitions(&by_partition, max_input_bytes, memory);
+    for (key, shards) in by_partition {
+        if let Some(mut whole) = whole_now.remove(key) {
+            push_job(key, &mut whole, merge_input_mb, &mut jobs);
+            continue;
+        }
+        for s in shards {
+            if PendingJob::default().admits(s, max_input_bytes, memory) {
+                by_tier
+                    .entry((key, size_tier(s.size_bytes, fanout)))
+                    .or_default()
+                    .push(s);
+            }
+        }
+    }
+
+    for ((key, _), segs) in by_tier {
+        let mut pending = PendingJob::default();
+        let mut left: Vec<&SuperfileStats> = Vec::new();
+        for s in segs {
+            if !pending.admits(s, max_input_bytes, memory) {
+                left.push(s);
+                continue;
+            }
+            pending.push(s, u64::MAX);
+            if pending.members.len() as u64 == fanout {
+                push_job(key, &mut pending, merge_input_mb, &mut jobs);
+            }
+        }
+        // The tier's remainder waits for peers, except a stale-typed superfile,
+        // which is rewritten alone so its type converges.
+        let waiting: HashSet<Uuid> = pending.members.iter().copied().collect();
+        for s in left.into_iter().chain(
+            superfiles
+                .iter()
+                .filter(|s| waiting.contains(&s.superfile_id)),
+        ) {
+            if s.stale_type {
+                let mut alone = PendingJob::default();
+                alone.push(s, u64::MAX);
+                push_job(key, &mut alone, merge_input_mb, &mut jobs);
+            }
+        }
+    }
+    jobs.sort_by_key(|job| Reverse(job.live_docs));
+    jobs
+}
+
+/// Turn `pending`'s inputs into one job and reset it.
+fn push_job(
+    key: &[u8],
+    pending: &mut PendingJob,
+    merge_input_mb: Option<u64>,
+    jobs: &mut Vec<CompactionJob>,
+) {
+    jobs.push(CompactionJob {
+        partition_key: key.to_vec(),
+        inputs: mem::take(&mut pending.members),
+        estimated_output_bytes: pending.live_bytes,
+        input_bytes: pending.raw_bytes,
+        live_docs: pending.live_docs,
+        merge_input_mb,
+    });
+    *pending = PendingJob::default();
+}
+
 #[derive(Default)]
 struct PendingJob {
     /// The job's inputs, in the id order they were gathered in.
@@ -739,6 +954,182 @@ pub(in crate::supertable::optimize::compact) mod tests {
             })
             .collect();
         assert_eq!(kept, vec![first, other]);
+    }
+
+    /// Shards per size-tiered merge in the tier tests.
+    const TIER_FANOUT: u64 = 4;
+
+    /// Size of a shard large enough that the tier tests' small ones do not
+    /// make their partition due for a whole merge.
+    const LARGE_SHARD_MIB: u64 = 1000;
+
+    #[test]
+    fn size_tier_grows_by_the_fanout() {
+        assert_eq!(size_tier(0, TIER_FANOUT), 0);
+        assert_eq!(size_tier(mib(3), TIER_FANOUT), 0);
+        assert_eq!(size_tier(mib(4), TIER_FANOUT), 1);
+        assert_eq!(size_tier(mib(15), TIER_FANOUT), 1);
+        assert_eq!(size_tier(mib(16), TIER_FANOUT), 2);
+        assert_eq!(size_tier(u64::MAX, TIER_FANOUT), 21);
+    }
+
+    #[test]
+    fn size_tiered_merges_only_full_tiers() {
+        // Five small shards and three mid-sized ones: one job of the four
+        // oldest small shards; the fifth and the mid tier wait for peers.
+        let mut segs: Vec<SuperfileStats> = (0..5).map(|i| seg(i, 2, 100, 0)).collect();
+        segs.extend((5..8).map(|i| seg(i, 8, 400, 0)));
+        segs.push(seg(8, LARGE_SHARD_MIB, 10_000, 0));
+        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default(), TIER_FANOUT);
+        assert_eq!(jobs.len(), 1);
+        let want: Vec<Uuid> = (0..4).map(Uuid::from_u128).collect();
+        assert_eq!(jobs[0].inputs, want);
+    }
+
+    #[test]
+    fn size_tiered_merges_shards_past_the_target() {
+        // Four shards each over a 64 MiB target still merge beside a larger one:
+        // tiers have no target size.
+        let cfg = CompactionSettings {
+            target_superfile_size_mb: 64,
+            ..default_cfg()
+        };
+        let mut segs: Vec<SuperfileStats> = (0..4).map(|i| seg(i, 100, 1000, 0)).collect();
+        segs.push(seg(4, LARGE_SHARD_MIB, 10_000, 0));
+        let jobs = select_size_tiered(&segs, &cfg, &MergeMemory::default(), TIER_FANOUT);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].inputs.len(), 4);
+    }
+
+    #[test]
+    fn size_tiered_keeps_partitions_apart() {
+        // Three small shards beside a large one, and a fourth in another
+        // partition: no tier is full and neither partition has grown.
+        let mut segs: Vec<SuperfileStats> = (0..4).map(|i| seg(i, 2, 100, 0)).collect();
+        segs[3].partition_key = vec![1];
+        segs.push(seg(4, LARGE_SHARD_MIB, 10_000, 0));
+        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default(), TIER_FANOUT);
+        assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn a_partition_is_merged_whole_once_it_has_grown_by_half() {
+        let plan = |added_mib: u64, cfg: &CompactionSettings| {
+            let segs = [
+                seg(0, LARGE_SHARD_MIB, 10_000, 0),
+                seg(1, added_mib, 1_000, 0),
+            ];
+            select_size_tiered(&segs, cfg, &MergeMemory::default(), TIER_FANOUT)
+        };
+        assert!(plan(LARGE_SHARD_MIB / 2 - 1, &default_cfg()).is_empty());
+        let jobs = plan(LARGE_SHARD_MIB / 2, &default_cfg());
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].inputs, vec![Uuid::from_u128(0), Uuid::from_u128(1)]);
+
+        // More than one merge can take: nothing to do until a tier fills.
+        let small_merges = CompactionSettings {
+            max_merge_input_mb: LARGE_SHARD_MIB,
+            ..default_cfg()
+        };
+        assert!(plan(LARGE_SHARD_MIB / 2, &small_merges).is_empty());
+    }
+
+    /// When every partition of a large table is due at once, a pass merges its
+    /// share of them whole, most grown first, and later passes the rest. A
+    /// partition no merge can take does not hold the others up.
+    #[test]
+    fn whole_partitions_are_spread_over_passes() {
+        const PARTITIONS: u64 = 16;
+        const LARGEST_MIB: u64 = 40 * 1024;
+        let stats: Vec<SuperfileStats> = (0..PARTITIONS)
+            .flat_map(|p| {
+                // Each partition has grown a little more than the one before.
+                let beside = LARGEST_MIB / 2 + p * 1024;
+                [LARGEST_MIB, beside].map(|size_mib| SuperfileStats {
+                    partition_key: vec![p as u8],
+                    ..seg(u128::from(p), size_mib, 1_000, 0)
+                })
+            })
+            .collect();
+        let whole = |merged: &[u8], max_input_bytes: u64| -> Vec<u8> {
+            let mut by_partition: BTreeMap<&[u8], Vec<&SuperfileStats>> = BTreeMap::new();
+            for s in &stats {
+                if !merged.contains(&s.partition_key[0]) {
+                    by_partition.entry(&s.partition_key).or_default().push(s);
+                }
+            }
+            whole_partitions(&by_partition, max_input_bytes, &MergeMemory::default())
+                .into_keys()
+                .map(|key| key[0])
+                .collect()
+        };
+        assert_eq!(whole(&[], u64::MAX), [13, 14, 15], "a quarter of the bytes");
+        assert_eq!(
+            whole(&[13, 14, 15], u64::MAX),
+            [10, 11, 12],
+            "the rest follow"
+        );
+        // One merge can take the partitions up to the tenth.
+        let most = mib(LARGEST_MIB + LARGEST_MIB / 2 + 9 * 1024);
+        assert_eq!(whole(&[], most), [7, 8, 9]);
+    }
+
+    #[test]
+    fn size_tiered_plans_the_largest_merges_first() {
+        // One partition per entry, each due for a whole merge of two shards.
+        const SHARD_ROWS: [u64; 4] = [2_000, 9_000, 500, 4_000];
+        let segs: Vec<SuperfileStats> = SHARD_ROWS
+            .iter()
+            .enumerate()
+            .flat_map(|(partition, &rows)| {
+                [0, 1].map(|shard| SuperfileStats {
+                    partition_key: vec![partition as u8],
+                    ..seg((2 * partition + shard) as u128, 100, rows, 0)
+                })
+            })
+            .collect();
+        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default(), TIER_FANOUT);
+        let partitions: Vec<u8> = jobs.iter().map(|job| job.partition_key[0]).collect();
+        assert_eq!(partitions, [1, 3, 0, 2]);
+    }
+
+    /// Merges that work through mapped files are bounded by the memory their
+    /// rows take, not by the size of their files.
+    #[test]
+    fn a_partition_past_the_input_cap_is_merged_whole_through_mapped_files() {
+        const ROWS: u64 = 10_000;
+        let segs = [
+            seg(0, LARGE_SHARD_MIB, ROWS, 0),
+            seg(1, LARGE_SHARD_MIB, ROWS, 0),
+        ];
+        let cfg = CompactionSettings {
+            max_merge_input_mb: LARGE_SHARD_MIB,
+            ..default_cfg()
+        };
+        let plan = |limit: u64| {
+            let memory = MergeMemory {
+                indexed: true,
+                reclaimable: true,
+                limit: Some(limit),
+                ..MergeMemory::default()
+            };
+            select_size_tiered(&segs, &cfg, &memory, TIER_FANOUT)
+        };
+        let rows_take = 2 * ROWS * INDEXED_MERGE_ROW_BYTES;
+        let jobs = plan(rows_take);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].inputs, vec![Uuid::from_u128(0), Uuid::from_u128(1)]);
+        assert!(plan(rows_take - 1).is_empty(), "the rows alone do not fit");
+    }
+
+    #[test]
+    fn size_tiered_rewrites_a_waiting_stale_typed_shard_alone() {
+        let mut segs: Vec<SuperfileStats> = (0..2).map(|i| seg(i, 2, 100, 0)).collect();
+        segs.push(seg(2, LARGE_SHARD_MIB, 10_000, 0));
+        segs[1].stale_type = true;
+        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default(), TIER_FANOUT);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].inputs, vec![Uuid::from_u128(1)]);
     }
 
     #[test]
@@ -1060,6 +1451,8 @@ pub(in crate::supertable::optimize::compact) mod tests {
             fields: WIDE_FIELDS,
             indexed: false,
             gathered: false,
+            training_row_bytes: 0,
+            reclaimable: false,
             limit: Some(1),
         };
         let jobs = select_within(&segs, &cfg, &memory);

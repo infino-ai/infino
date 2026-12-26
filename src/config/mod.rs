@@ -697,6 +697,9 @@ const DEFAULT_VECTOR_COMPACTION_MIN_SUPERFILES_FOR_MERGE: u64 = 2;
 /// Default hidden vector-index compaction per-pass memory ceiling (MiB). Must
 /// stay >= the target or it caps the packed inputs below a full output.
 const DEFAULT_VECTOR_COMPACTION_MAX_MEMORY_MB: u64 = DEFAULT_VECTOR_COMPACTION_TARGET_MB + 2048;
+/// Default [`VectorSettings::compaction_size_tiers`]: `0`, so the hidden index
+/// packs cells up to `compaction_target_mb` as it always has.
+const DEFAULT_VECTOR_COMPACTION_SIZE_TIERS: u64 = 0;
 
 /// How the writer aligns user-superfile vector clusters to the global
 /// cell grid. Selected by `vector.user_centroids`.
@@ -1136,6 +1139,13 @@ pub struct VectorSettings {
     /// the input bytes packed into one merge, so it must stay >=
     /// `compaction_target_mb` or the target is never reached.
     pub compaction_max_memory_mb: u64,
+    /// Size-tiered merging for the hidden vector index. `0` packs a cell's
+    /// shards up to `compaction_target_mb`, after which they are never merged
+    /// again. A value `n >= 2` merges `n` shards of a cell once that many sit
+    /// in the same size tier (each tier `n` times the size of the one below),
+    /// with no size target: a merge retrains the cell's clusters over all its
+    /// rows, and each row is rewritten about `log_n(cell size)` times.
+    pub compaction_size_tiers: u64,
 }
 
 impl Default for VectorSettings {
@@ -1189,6 +1199,7 @@ impl Default for VectorSettings {
             compaction_target_mb: DEFAULT_VECTOR_COMPACTION_TARGET_MB,
             compaction_min_superfiles_for_merge: DEFAULT_VECTOR_COMPACTION_MIN_SUPERFILES_FOR_MERGE,
             compaction_max_memory_mb: DEFAULT_VECTOR_COMPACTION_MAX_MEMORY_MB,
+            compaction_size_tiers: DEFAULT_VECTOR_COMPACTION_SIZE_TIERS,
         }
     }
 }

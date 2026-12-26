@@ -86,12 +86,13 @@ use arrow_array::{Array, Decimal128Array};
 use arrow_schema::Schema;
 use datafusion::logical_expr::Expr;
 use futures::{StreamExt, TryStreamExt, stream};
-use rayon::ThreadPool;
+use rayon::{ThreadPool, prelude::*};
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
 use tokio::{join, sync::OnceCell};
 use tracing::{Instrument, debug, warn};
 use uuid::Uuid;
+use xxhash_rust::xxh3::xxh3_128;
 
 pub use crate::superfile::reader::VectorSearchOptions;
 #[cfg(test)]
@@ -1252,18 +1253,16 @@ fn union_cell_selection(grid: &[u32], fine: &[u32]) -> Vec<u32> {
 /// used by `ivf_router = centroid_graph` to select the top-`fanout` clusters
 /// globally, bypassing the grid. Experimental, validation-grade — built from
 /// the resident centroid section and cached per manifest generation (see
-/// [`StampedCentroidRouter`]). A graph node maps back to the `(superfile
-/// index, flat cluster id)` the stamped per-cell read plan expects, so the
-/// downstream read is byte-identical.
+/// [`StampedCentroidRouter`]). Each distinct centroid is one graph node, which
+/// maps to every `(superfile index, flat cluster id)` holding rows of it: a
+/// cluster that grows over several superfiles is one node to the search.
 pub(crate) struct CentroidRouterGraph {
     scorer: crate::superfile::vector::hnsw::Fp32Scorer,
     graph: Arc<crate::superfile::vector::hnsw::Hnsw>,
-    /// `node_map[i] = (superfile index, per-superfile flat cluster)` for graph
-    /// node `i`, or [`HOLE_NODE`] for a hole (a node no search returns).
-    /// Resolves each selected node to its superfile + flat cluster.
-    pub(crate) node_map: Vec<(usize, u32)>,
-    /// Graph nodes that are not holes: the total selectable fine clusters,
-    /// which sizes the fanout ladder and caps a query's fanout.
+    /// The clusters each selected node is read from.
+    pub(crate) clusters: NodeClusters,
+    /// Graph nodes that are not holes: the total selectable centroids, which
+    /// sizes the fanout ladder and caps a query's fanout.
     pub(crate) live_nodes: usize,
     /// The column metric the scorer ranks by — set at build and reproduced on
     /// load. The query is transformed into the same space before the walk
@@ -1272,10 +1271,79 @@ pub(crate) struct CentroidRouterGraph {
     /// Set when the graph came from its stored base and steps, so the next
     /// version can start from this one.
     stored: Option<fine_graph_follow::Loaded>,
+    /// The centroid id of each cluster, by superfile, when the graph was
+    /// loaded: the next load reads only superfiles missing here.
+    centroid_ids: HashMap<Uuid, SuperfileCentroidIds>,
 }
 
-/// The [`CentroidRouterGraph::node_map`] entry of a hole.
-const HOLE_NODE: (usize, u32) = (usize::MAX, u32::MAX);
+/// Each flat cluster of a superfile with its [`centroid_content_id`].
+type SuperfileCentroidIds = Arc<Vec<(u32, Uuid)>>;
+
+/// The `(superfile index, per-superfile flat cluster)` entries behind each node
+/// of a router graph. A hole has none.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct NodeClusters {
+    /// Where each node's entries end in `entries`; they start where the node
+    /// before ends.
+    ends: Vec<usize>,
+    entries: Vec<(usize, u32)>,
+}
+
+impl NodeClusters {
+    /// Add the next node's entries.
+    fn push(&mut self, clusters: &[(usize, u32)]) {
+        self.entries.extend_from_slice(clusters);
+        self.ends.push(self.entries.len());
+    }
+
+    /// The entries of `node`, none for a node past the last.
+    pub(crate) fn of(&self, node: u32) -> &[(usize, u32)] {
+        let node = node as usize;
+        let Some(&end) = self.ends.get(node) else {
+            return &[];
+        };
+        let start = node.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.entries[start..end]
+    }
+}
+
+/// Distinct centroids in the order they were first added, each with the
+/// clusters that hold it.
+#[derive(Default)]
+struct DistinctCentroids {
+    index: HashMap<Uuid, usize>,
+    ids: Vec<Uuid>,
+    /// Prepared for the column's metric.
+    vecs: Vec<Vec<f32>>,
+    clusters: Vec<Vec<(usize, u32)>>,
+}
+
+impl DistinctCentroids {
+    /// Add the clusters of superfile `si`, as `(flat cluster, centroid)`.
+    fn add(&mut self, si: usize, metric: Metric, mut clusters: Vec<(u32, Vec<f32>)>) {
+        let ids = prepare_centroids(metric, &mut clusters);
+        for ((flat, vec), id) in clusters.into_iter().zip(ids) {
+            let at = *self.index.entry(id).or_insert(self.ids.len());
+            if at == self.ids.len() {
+                self.ids.push(id);
+                self.vecs.push(vec);
+                self.clusters.push(Vec::new());
+            }
+            self.clusters[at].push((si, flat));
+        }
+    }
+}
+
+/// Prepare each centroid for `metric` and return its id.
+fn prepare_centroids(metric: Metric, clusters: &mut [(u32, Vec<f32>)]) -> Vec<Uuid> {
+    clusters
+        .par_iter_mut()
+        .map(|(_, vec)| {
+            gfc_prepare_for_metric(metric, vec);
+            centroid_content_id(vec)
+        })
+        .collect()
+}
 
 /// A [`CentroidRouterGraph`] stamped with the `(generation, column)` its nodes
 /// were built for: the hidden manifest generation (`manifest_id`) and the
@@ -1306,9 +1374,49 @@ pub(crate) struct FineAssignRouter {
     /// `node_to_cell[node]` = global cell owning graph node `node`; `u32::MAX`
     /// for a node whose cell could not be resolved (skipped at assign time).
     node_to_cell: Vec<u32>,
+    /// Where each live cell's stored centroids sit, `None` for a router built
+    /// without its section.
+    existing: Option<CellCentroidBlocks>,
+}
+
+/// The section a placement router was built from, and per live cell the
+/// `(superfile, cell)` blocks holding that cell's fine centroids.
+struct CellCentroidBlocks {
+    section: Arc<CentroidSection>,
+    column_id: FieldId,
+    dim: usize,
+    blocks: HashMap<u32, Vec<(Uuid, Option<u32>)>>,
 }
 
 impl FineAssignRouter {
+    /// The fine centroids cell `cell` already holds, as stored (not
+    /// metric-prepared), each distinct centroid once; `None` when it holds none.
+    pub(crate) fn existing_cell_centroids(&self, cell: u32) -> Option<Vec<f32>> {
+        let existing = self.existing.as_ref()?;
+        let mut seen: HashSet<Vec<u32>> = HashSet::new();
+        let mut out = Vec::new();
+        for &(superfile_id, cell_id) in existing.blocks.get(&cell)? {
+            let Ok(Some(bytes)) =
+                existing
+                    .section
+                    .read_cell_bytes(superfile_id, existing.column_id, cell_id)
+            else {
+                continue;
+            };
+            for centroid in bytes.chunks_exact(existing.dim * size_of::<f32>()) {
+                let bits: Vec<u32> = centroid
+                    .chunks_exact(size_of::<f32>())
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+                if bits.iter().all(|&b| b & 0x7fff_ffff == 0) || !seen.insert(bits.clone()) {
+                    continue;
+                }
+                out.extend(bits.into_iter().map(f32::from_bits));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// Place one row: walk the centroid-router HNSW to the nearest fine
     /// centroids, resolve each to its owning cell, dedup (several fine centroids
     /// collapse into one cell), and BOUNDS-CHECK every resolved cell against the
@@ -1665,39 +1773,83 @@ fn gfc_prepare_for_metric(metric: Metric, v: &mut [f32]) {
     }
 }
 
-/// Walk the resident centroid section, pulling each superfile's fp32 fine
-/// centroids (unit-normalized) in the deterministic `superfiles × flat` order the
-/// router's graph nodes follow. Returns `(vecs, node_map)` where `vecs[i]` is
-/// the fp32 centroid for graph node `i` and `node_map[i] = (superfile index,
-/// flat cluster id)`. Both the in-memory build and the persisted-section load
-/// share this walk, so their node order is identical by construction (the
-/// invariant the persisted section relies on). The section lists each
-/// superfile's cells as the file does, so the flat ids match the scan path and
-/// no superfile is opened.
+/// The nodes of a placement graph, in key order.
+struct PlacementNodes {
+    keys: Vec<FineNodeKey>,
+    /// Whether a cell that is not superseded holds the node's centroid.
+    lives: Vec<bool>,
+    /// The centroids, prepared for the column's metric.
+    vecs: Vec<Vec<f32>>,
+    /// The `(superfile, cell)` blocks that are not superseded.
+    owners: BTreeSet<(Uuid, Option<u32>)>,
+}
+
+/// One node per distinct centroid of a cell, keyed by the centroid's own bytes:
+/// a merge that carries it unchanged into a new superfile, or a new superfile
+/// that repeats it, leaves its node as it is.
+fn placement_nodes(
+    centroids: Vec<(Uuid, Option<u32>, Vec<f32>)>,
+    metric: Metric,
+    superseded: &BTreeMap<Uuid, BTreeSet<u32>>,
+) -> PlacementNodes {
+    let mut owners = BTreeSet::new();
+    let mut distinct: BTreeMap<FineNodeKey, (Vec<f32>, bool)> = BTreeMap::new();
+    for (superfile_id, cell_id, mut v) in centroids {
+        gfc_prepare_for_metric(metric, &mut v);
+        let live = cell_id.is_some_and(|c| {
+            !superseded
+                .get(&superfile_id)
+                .is_some_and(|cells| cells.contains(&c))
+        });
+        if live {
+            owners.insert((superfile_id, cell_id));
+        }
+        let key = (centroid_content_id(&v), cell_id, 0);
+        distinct.entry(key).or_insert((v, false)).1 |= live;
+    }
+    let mut nodes = PlacementNodes {
+        keys: Vec::with_capacity(distinct.len()),
+        lives: Vec::with_capacity(distinct.len()),
+        vecs: Vec::with_capacity(distinct.len()),
+        owners,
+    };
+    for (key, (v, live)) in distinct {
+        nodes.keys.push(key);
+        nodes.lives.push(live);
+        nodes.vecs.push(v);
+    }
+    nodes
+}
+
+/// An id for a centroid's exact bytes: equal centroids share it.
+fn centroid_content_id(centroid: &[f32]) -> Uuid {
+    let bytes: Vec<u8> = centroid.iter().flat_map(|x| x.to_le_bytes()).collect();
+    Uuid::from_u128(xxh3_128(&bytes))
+}
+
+/// Walk the resident centroid section and collect the distinct fp32 fine
+/// centroids of every superfile, prepared for `metric`, with the clusters that
+/// hold each. The section lists each superfile's cells as the file does, so the
+/// flat ids match the scan path and no superfile is opened.
 fn centroid_router_walk(
     superfiles: &[Arc<SuperfileEntry>],
     column_id: FieldId,
     section: &crate::supertable::slow_vector_state::CentroidSection,
     metric: Metric,
     superseded: Option<&BTreeMap<Uuid, BTreeSet<u32>>>,
-) -> Result<(Vec<Vec<f32>>, Vec<(usize, u32)>), QueryError> {
-    let mut vecs: Vec<Vec<f32>> = Vec::new();
-    let mut node_map: Vec<(usize, u32)> = Vec::new();
+) -> Result<DistinctCentroids, QueryError> {
+    let mut distinct = DistinctCentroids::default();
     for (si, sf) in superfiles.iter().enumerate() {
         let sfid = sf.superfile_id;
         // Exclude this superfile's split-superseded cells, matching the scan
         // path — their fine centroids are dead and must not seed graph nodes.
         let cell_superseded = superseded.and_then(|m| m.get(&sfid));
-        for (flat, mut vec) in section
+        let clusters = section
             .fine_cluster_vectors(sfid, column_id, cell_superseded)
-            .map_err(|error| VectorError::Read(ReadError::Io(error)))?
-        {
-            gfc_prepare_for_metric(metric, &mut vec);
-            vecs.push(vec);
-            node_map.push((si, flat));
-        }
+            .map_err(|error| VectorError::Read(ReadError::Io(error)))?;
+        distinct.add(si, metric, clusters);
     }
-    Ok((vecs, node_map))
+    Ok(distinct)
 }
 
 /// Build the in-memory centroid router from the resident centroid section — the
@@ -1720,23 +1872,27 @@ fn build_centroid_router(
     serial: bool,
     superseded: Option<&BTreeMap<Uuid, BTreeSet<u32>>>,
 ) -> Result<CentroidRouterGraph, QueryError> {
-    let (vecs, walk_map) =
-        centroid_router_walk(superfiles, column_id, section, metric, superseded)?;
-    // Key each node by (superfile id, flat cluster) so the previous build of
-    // this table's graph can be updated rather than rebuilt.
-    let mut keyed: Vec<(FineNodeKey, usize)> = walk_map
-        .iter()
+    let DistinctCentroids {
+        ids,
+        mut vecs,
+        clusters,
+        ..
+    } = centroid_router_walk(superfiles, column_id, section, metric, superseded)?;
+    // Key each node by its centroid's bytes, so the previous build of this
+    // table's graph is updated only where centroids came or went.
+    let mut keyed: Vec<(FineNodeKey, usize)> = ids
+        .into_iter()
         .enumerate()
-        .map(|(i, &(si, flat))| ((superfiles[si].superfile_id, None, flat), i))
+        .map(|(i, id)| (router_key(id), i))
         .collect();
     keyed.sort_unstable_by_key(|(key, _)| *key);
     let (keys, walk_index): (Vec<FineNodeKey>, Vec<usize>) = keyed.into_iter().unzip();
-    let mut vecs = vecs;
     let (graph, scorer, order, source) = fine_graph_cache::cached_graph(
         GraphRole::Router,
         column_id,
         dim,
         metric,
+        superfiles.iter().map(|sf| sf.superfile_id).collect(),
         &keys,
         !serial,
         |order| {
@@ -1753,18 +1909,35 @@ fn build_centroid_router(
         nodes = order.len(),
         "centroid router graph"
     );
-    let node_map = order
-        .iter()
-        .map(|i| i.map_or(HOLE_NODE, |i| walk_map[walk_index[i]]))
-        .collect();
+    let mut node_clusters = NodeClusters::default();
+    for i in &order {
+        node_clusters.push(i.map_or(&[], |i| &clusters[walk_index[i]]));
+    }
     Ok(CentroidRouterGraph {
         scorer,
         graph: Arc::new(graph),
-        node_map,
+        clusters: node_clusters,
         live_nodes: keys.len(),
         metric,
         stored: None,
+        centroid_ids: HashMap::new(),
     })
+}
+
+/// The key of the router node for the centroid with id `id`.
+fn router_key(id: Uuid) -> FineNodeKey {
+    (id, None, 0)
+}
+
+/// The key of each node of `router`, `None` for a hole.
+fn router_keys(router: &CentroidRouterGraph) -> Vec<Option<FineNodeKey>> {
+    (0..router.graph.len() as u32)
+        .into_par_iter()
+        .map(|node| {
+            (!router.graph.is_hole(node))
+                .then(|| router_key(centroid_content_id(router.scorer.row(node))))
+        })
+        .collect()
 }
 
 /// Magic + version for the persisted centroid-router section. A new field is
@@ -1773,19 +1946,14 @@ fn build_centroid_router(
 const CENTROID_ROUTER_SECTION_MAGIC: &[u8; 8] = b"INFCGR01";
 
 /// Serialize the centroid router to a versioned, self-describing section: magic
-/// + `dim`, the node map as `(superfile_id, flat cluster)` per graph node, then
-/// the graph topology ([`Hnsw::to_bytes`]). The node map is keyed by the STABLE
-/// `superfile_id`, not a bare array index, so the load path never depends on the
-/// settle-time and query-time superfile arrays having the same order — it
-/// resolves each id to the current index. The fp32 centroids are NOT stored —
+/// + `dim`, the key of each graph node, then the graph topology
+/// ([`Hnsw::to_bytes`]). A key names a centroid by its bytes, so the load path
+/// finds the clusters that hold it whatever order the settle-time and
+/// query-time superfile arrays have. The fp32 centroids are NOT stored —
 /// they already live in the mmap'd centroid section and are re-derived on load
 /// — so the section stays small (topology + node map, KBs at typical cluster
 /// counts) regardless of corpus size, even at ~500 MB of centroids.
-fn encode_centroid_router_section(
-    router: &CentroidRouterGraph,
-    superfiles: &[Arc<SuperfileEntry>],
-    dim: usize,
-) -> Vec<u8> {
+fn encode_centroid_router_section(router: &CentroidRouterGraph, dim: usize) -> Vec<u8> {
     // The section holds live nodes only: a hole has no centroid to name, and
     // no list names a hole, so dropping them renumbers the graph unchanged.
     let (graph, kept) = router.graph.without_holes();
@@ -1795,8 +1963,8 @@ fn encode_centroid_router_section(
     out.extend_from_slice(&(dim as u32).to_le_bytes());
     out.extend_from_slice(&(kept.len() as u64).to_le_bytes());
     for &node in &kept {
-        let (si, flat) = router.node_map[node as usize];
-        out.extend_from_slice(superfiles[si].superfile_id.as_bytes());
+        let (id, _, flat) = router_key(centroid_content_id(router.scorer.row(node)));
+        out.extend_from_slice(id.as_bytes());
         out.extend_from_slice(&flat.to_le_bytes());
     }
     out.extend_from_slice(&(topology.len() as u64).to_le_bytes());
@@ -1811,8 +1979,8 @@ fn encode_centroid_router_section(
 /// topology node `i` by construction, independent of how the current superfile
 /// array is ordered). Returns `None` — so the caller falls back to a full
 /// in-memory build — on a bad/absent frame, a `dim` mismatch, an
-/// `n`/topology-node-count disagreement, or a persisted `(superfile_id, flat)`
-/// the current membership no longer covers, never a panic.
+/// `n`/topology-node-count disagreement, or a persisted centroid no cluster of
+/// the current membership holds, never a panic.
 ///
 /// The membership guarantee is the clearing invariant: `ManifestSnapshot::update`
 /// clears the centroid-graph ref on EVERY membership commit and the settle
@@ -1840,14 +2008,14 @@ fn decode_centroid_router_section(
     pos += 8;
     // Bound the node-map allocation by the bytes actually present before
     // reserving, so a corrupt count can't drive a huge `Vec`. Each entry is a
-    // 16-byte `superfile_id` + a 4-byte flat cluster.
+    // 16-byte centroid id + 4 bytes the router key leaves at zero.
     let node_map_bytes = n.checked_mul(20)?;
     let end = pos.checked_add(node_map_bytes)?;
-    let mut persisted: Vec<(Uuid, u32)> = Vec::with_capacity(n);
+    let mut nodes: Vec<Option<FineNodeKey>> = Vec::with_capacity(n);
     for _ in 0..n {
-        let sfid = Uuid::from_slice(bytes.get(pos..pos + 16)?).ok()?;
+        let id = Uuid::from_slice(bytes.get(pos..pos + 16)?).ok()?;
         let flat = u32::from_le_bytes(bytes.get(pos + 16..pos + 20)?.try_into().ok()?);
-        persisted.push((sfid, flat));
+        nodes.push(Some((id, None, flat)));
         pos += 20;
     }
     debug_assert_eq!(pos, end);
@@ -1855,7 +2023,6 @@ fn decode_centroid_router_section(
     pos += 8;
     let topology = bytes.get(pos..pos.checked_add(topo_len)?)?;
     let graph = Hnsw::from_bytes(topology)?;
-    let nodes: Vec<Option<(Uuid, u32)>> = persisted.into_iter().map(Some).collect();
     assemble_centroid_router(
         Arc::new(graph),
         &nodes,
@@ -1868,26 +2035,14 @@ fn decode_centroid_router_section(
     )
 }
 
-/// The `(superfile_id, flat cluster)` of each node, `None` for a hole. Fails on
-/// a key with a cell, which a router graph never has.
-fn router_nodes(keys: &[Option<FineNodeKey>]) -> Option<Vec<Option<(Uuid, u32)>>> {
-    keys.iter()
-        .map(|key| match key {
-            Some((superfile, None, flat)) => Some(Some((*superfile, *flat))),
-            Some((_, Some(_), _)) => None,
-            None => Some(None),
-        })
-        .collect()
-}
-
-/// Build the router from a stored graph and the cluster behind each node
-/// (`None` for a hole). A node with the same cluster as in `previous` takes its
-/// centroid from there, so only superfiles with new clusters are read. `None`
-/// if the graph and `nodes` disagree or a cluster is not in the current
-/// superfiles.
+/// Build the router from a stored graph and the key of each node (`None` for a
+/// hole). A node with the same key as in `previous` takes its centroid from
+/// there, so only superfiles `previous` did not cover, or that hold a centroid
+/// it lacks, are read. `None` if the graph and `nodes` disagree or no cluster
+/// of the current superfiles holds a node's centroid.
 fn assemble_centroid_router(
     graph: Arc<Hnsw>,
-    nodes: &[Option<(Uuid, u32)>],
+    nodes: &[Option<FineNodeKey>],
     superfiles: &[Arc<SuperfileEntry>],
     column_id: FieldId,
     section: &crate::supertable::slow_vector_state::CentroidSection,
@@ -1901,64 +2056,81 @@ fn assemble_centroid_router(
     let previous = previous
         .filter(|previous| previous.metric == metric)
         .and_then(|previous| Some((previous, &previous.stored.as_ref()?.graph.keys)));
-    let kept = |node: usize, (superfile, flat): (Uuid, u32)| -> Option<&[f32]> {
+    let kept = |node: usize, key: FineNodeKey| -> Option<&[f32]> {
         let (previous, keys) = previous?;
-        (*keys.get(node)? == Some((superfile, None, flat)))
-            .then(|| previous.scorer.row(node as u32))
+        (*keys.get(node)? == Some(key)).then(|| previous.scorer.row(node as u32))
     };
-    let id_to_si: HashMap<Uuid, usize> = superfiles
-        .iter()
-        .enumerate()
-        .map(|(si, sf)| (sf.superfile_id, si))
-        .collect();
     let to_read: HashSet<Uuid> = nodes
         .iter()
         .enumerate()
         .filter_map(|(node, key)| key.filter(|&key| kept(node, key).is_none()))
-        .map(|(superfile, _)| superfile)
+        .map(|(id, _, _)| id)
         .collect();
-    // No superseded filter here: only the stored nodes are looked up, and the
-    // settle composed those with superseded cells already excluded.
-    let mut cluster_vecs: HashMap<(Uuid, u32), Vec<f32>> = HashMap::new();
-    for &sfid in &to_read {
-        // A failed read only rejects the stored router: the caller rebuilds it
-        // through `centroid_router_walk`, which fails on that read instead.
-        for (flat, mut vec) in section.fine_cluster_vectors(sfid, column_id, None).ok()? {
-            gfc_prepare_for_metric(metric, &mut vec);
-            cluster_vecs.insert((sfid, flat), vec);
+    // No superseded filter here: only the stored nodes are looked up, the
+    // settle composed those with superseded cells already excluded, and a
+    // query drops a superseded cell's clusters before it reads them.
+    let mut found: HashMap<Uuid, Vec<f32>> = HashMap::new();
+    let mut centroid_ids: HashMap<Uuid, SuperfileCentroidIds> = HashMap::new();
+    let mut holders: HashMap<Uuid, Vec<(usize, u32)>> = HashMap::new();
+    for (si, sf) in superfiles.iter().enumerate() {
+        let sfid = sf.superfile_id;
+        let known = previous
+            .and_then(|(previous, _)| previous.centroid_ids.get(&sfid))
+            .filter(|ids| ids.iter().all(|(_, id)| !to_read.contains(id)));
+        let ids = match known {
+            Some(ids) => Arc::clone(ids),
+            None => {
+                // A failed read only rejects the stored router: the caller
+                // rebuilds it through `centroid_router_walk`, which fails on
+                // that read instead.
+                let mut clusters = section.fine_cluster_vectors(sfid, column_id, None).ok()?;
+                let ids = prepare_centroids(metric, &mut clusters);
+                let mut named = Vec::with_capacity(ids.len());
+                for ((flat, vec), id) in clusters.into_iter().zip(ids) {
+                    named.push((flat, id));
+                    if to_read.contains(&id) {
+                        found.entry(id).or_insert(vec);
+                    }
+                }
+                Arc::new(named)
+            }
+        };
+        for &(flat, id) in ids.iter() {
+            holders.entry(id).or_default().push((si, flat));
         }
+        centroid_ids.insert(sfid, ids);
     }
     let mut rows: Vec<f32> = Vec::with_capacity(nodes.len() * dim);
-    let mut node_map: Vec<(usize, u32)> = Vec::with_capacity(nodes.len());
+    let mut clusters = NodeClusters::default();
     for (node, key) in nodes.iter().enumerate() {
         if graph.is_hole(node as u32) != key.is_none() {
             return None;
         }
         let Some(key) = *key else {
             rows.resize(rows.len() + dim, 0.0);
-            node_map.push(HOLE_NODE);
+            clusters.push(&[]);
             continue;
         };
-        let si = *id_to_si.get(&key.0)?;
         let row = match kept(node, key) {
             Some(row) => row,
-            None => cluster_vecs.get(&key)?.as_slice(),
+            None => found.get(&key.0)?.as_slice(),
         };
         if row.len() != dim {
             return None;
         }
         rows.extend_from_slice(row);
-        node_map.push((si, key.1));
+        clusters.push(holders.get(&key.0)?);
     }
     let scorer = Fp32Scorer::from_rows(rows, dim, metric);
     let live_nodes = graph.live_len();
     Some(CentroidRouterGraph {
         scorer,
         graph,
-        node_map,
+        clusters,
         live_nodes,
         metric,
         stored: None,
+        centroid_ids,
     })
 }
 
@@ -1983,10 +2155,9 @@ async fn centroid_router_from_stored(
     }
     let last = previous.and_then(|previous| previous.stored.as_ref());
     let loaded = fine_graph_follow::load(storage, &head, last).await?;
-    let nodes = router_nodes(&loaded.graph.keys)?;
     let mut router = assemble_centroid_router(
         Arc::clone(&loaded.graph.graph),
-        &nodes,
+        &loaded.graph.keys,
         superfiles,
         column_id,
         section,
@@ -2021,7 +2192,6 @@ pub(crate) async fn publish_centroid_router_section(
     // the parallel build's non-determinism does not reach placement (which loads
     // these fixed bytes). Parallel keeps the one-time publish cheap.
     let column_id = manifest.field_id(column)?;
-    let superfile_ids = || entries.iter().map(|entry| &entry.superfile_id);
     let router = match build_centroid_router(
         entries,
         column,
@@ -2039,37 +2209,35 @@ pub(crate) async fn publish_centroid_router_section(
         }
     };
     if as_steps {
-        let keys = router
-            .node_map
-            .iter()
-            .map(|&node| (node != HOLE_NODE).then(|| (entries[node.0].superfile_id, None, node.1)))
-            .collect();
+        let keys = router_keys(&router);
+        let superfiles: HashSet<Uuid> = entries.iter().map(|entry| entry.superfile_id).collect();
         let graph = KeyedGraph::shared(keys, Arc::clone(&router.graph));
-        let written =
-            fine_graph_publish::write(storage, GraphRole::Router, column_id, dim as u32, graph)
-                .await;
+        let written = fine_graph_publish::write(
+            storage,
+            GraphRole::Router,
+            column_id,
+            dim as u32,
+            superfiles.clone(),
+            graph,
+        )
+        .await;
         if written.is_some() {
             return written;
         }
-        fine_graph_cache::forget(GraphRole::Router, column_id, superfile_ids());
+        fine_graph_cache::forget(GraphRole::Router, column_id, superfiles.iter());
     }
-    write_resident_index_blob(
-        storage,
-        encode_centroid_router_section(&router, entries, dim),
-    )
-    .await
-    .map_err(|error| warn!(%error, "centroid-router publish: section write failed"))
-    .ok()
+    write_resident_index_blob(storage, encode_centroid_router_section(&router, dim))
+        .await
+        .map_err(|error| warn!(%error, "centroid-router publish: section write failed"))
+        .ok()
 }
 
 /// Build the in-memory centroid router from superfiles' OWN resident fine
 /// centroids — no [`CentroidSection`] fetch. This is the recalibration-side
 /// build (the settle path uses [`build_centroid_router`] from the published
-/// section). It mirrors [`centroid_router_walk`] node for node: superfiles in
-/// the given order, each superfile's fine clusters in `flat` order, the fp32
-/// centroids metric-prepared and indexed by [`HnswParams::default`] — so the
-/// router built here is byte-identical to the settle-published one for the same
-/// membership, the parity the carried-forward fanout stamp relies on.
+/// section). It holds the same nodes as [`centroid_router_walk`] finds, one per
+/// distinct centroid, metric-prepared and indexed by [`HnswParams::default`],
+/// the parity the carried-forward fanout stamp relies on.
 ///
 /// Takes the centroids as already-extracted `(si, flat, centroid)` tuples in
 /// node order rather than opening readers itself, so the caller can stream the
@@ -2086,23 +2254,25 @@ pub(crate) fn build_centroid_router_from_cluster_vectors(
     metric: Metric,
 ) -> Result<CentroidRouterGraph, QueryError> {
     use crate::superfile::vector::hnsw::{Fp32Scorer, Hnsw, HnswParams};
-    let mut vecs: Vec<Vec<f32>> = Vec::with_capacity(cluster_vectors.len());
-    let mut node_map: Vec<(usize, u32)> = Vec::with_capacity(cluster_vectors.len());
-    for (si, flat, mut vec) in cluster_vectors {
-        gfc_prepare_for_metric(metric, &mut vec);
-        vecs.push(vec);
-        node_map.push((si, flat));
+    let mut distinct = DistinctCentroids::default();
+    for (si, flat, vec) in cluster_vectors {
+        distinct.add(si, metric, vec![(flat, vec)]);
     }
-    let scorer = Fp32Scorer::from_vectors(&vecs, dim, metric);
+    let scorer = Fp32Scorer::from_vectors(&distinct.vecs, dim, metric);
     let graph = Hnsw::build(&scorer, HnswParams::default());
-    let live_nodes = node_map.len();
+    let live_nodes = distinct.ids.len();
+    let mut clusters = NodeClusters::default();
+    for holders in &distinct.clusters {
+        clusters.push(holders);
+    }
     Ok(CentroidRouterGraph {
         scorer,
         graph: Arc::new(graph),
-        node_map,
+        clusters,
         live_nodes,
         metric,
         stored: None,
+        centroid_ids: HashMap::new(),
     })
 }
 
@@ -2189,10 +2359,10 @@ pub(crate) fn build_router_fanout_selection(
         // Nearest first — assign the selection rank by ascending distance.
         hits.sort_by(|a, b| a.1.total_cmp(&b.1));
         for (rank, (node, _)) in hits.iter().enumerate() {
-            if let Some(&(si, flat)) = router.node_map.get(*node as usize)
-                && si < selected_by_si.len()
-            {
-                selected_by_si[si][qi].insert(flat, rank as u32);
+            for &(si, flat) in router.clusters.of(*node) {
+                if si < selected_by_si.len() {
+                    selected_by_si[si][qi].insert(flat, rank as u32);
+                }
             }
         }
     }
@@ -5232,8 +5402,8 @@ impl SupertableReader {
     /// when present, else the `vector.global_fine_fanout` constant — clamped to
     /// the table's cluster total). Phase 1: walk the centroid-HNSW over the resident fp32
     /// fine centroids (a RAM op — no superfile opens for the selection) and
-    /// keep the global top-`fanout` `(superfile, flat cluster)`. Phase 2: scan
-    /// only those clusters per superfile, pool the warm survivors across all
+    /// keep the global top-`fanout` centroids. Phase 2: scan only the clusters
+    /// that hold them, per superfile, pool the warm survivors across all
     /// cells, take one global shortlist cut, and exact-rerank where the winners
     /// live. The router overrides only cluster SELECTION; the byte fetch, 1-bit
     /// shortlist, rerank, and id remap are the stamped path's own code.
@@ -5313,7 +5483,7 @@ impl SupertableReader {
             let hits = router.graph.search(&router.scorer, &q, fc, ef);
             let mut m: HashMap<usize, Vec<u32>> = HashMap::new();
             for (node, _) in hits {
-                if let Some(&(si, flat)) = router.node_map.get(node as usize) {
+                for &(si, flat) in router.clusters.of(node) {
                     m.entry(si).or_default().push(flat);
                 }
             }
@@ -5710,28 +5880,21 @@ impl SupertableReader {
         }
         let empty_superseded = BTreeMap::new();
         let superseded = manifest.get_superseded_cells().unwrap_or(&empty_superseded);
-        // Key every centroid by (superfile, cell, position in the cell). A
-        // cell's centroids arrive together, so the position is a running count.
-        let mut keyed: Vec<(FineNodeKey, Vec<f32>)> = Vec::with_capacity(centroids.len());
-        let mut last: Option<(Uuid, Option<u32>)> = None;
-        let mut pos = 0u32;
-        for (superfile_id, cell_id, mut v) in centroids {
-            if last == Some((superfile_id, cell_id)) {
-                pos += 1;
-            } else {
-                last = Some((superfile_id, cell_id));
-                pos = 0;
-            }
-            gfc_prepare_for_metric(metric, &mut v);
-            keyed.push(((superfile_id, cell_id, pos), v));
-        }
-        keyed.sort_unstable_by_key(|(key, _)| *key);
-        let (keys, mut vecs): (Vec<FineNodeKey>, Vec<Vec<f32>>) = keyed.into_iter().unzip();
+        let PlacementNodes {
+            keys,
+            lives,
+            mut vecs,
+            owners,
+        } = placement_nodes(centroids, metric, superseded);
         let (graph, scorer, order, source) = fine_graph_cache::cached_graph(
             GraphRole::Placement,
             column_id,
             dim,
             metric,
+            owners
+                .iter()
+                .map(|&(superfile_id, _)| superfile_id)
+                .collect(),
             &keys,
             false,
             |order| {
@@ -5744,49 +5907,52 @@ impl SupertableReader {
         );
         debug!(column, ?source, nodes = order.len(), "fine placement graph");
         // `node_to_cell[node]` is the owning cell straight from the section. A
-        // node whose cell has been SUPERSEDED by an in-place split is left as the
-        // `u32::MAX` sentinel and skipped at assign time, so a row is never
-        // placed into a superseded parent (which every query path filters out);
-        // it falls back to a live cell instead.
-        // A hole has no cell and is never returned by a search; it takes the
-        // same sentinel.
+        // centroid only superseded cells hold is left as the `u32::MAX`
+        // sentinel and skipped at assign time, so a row is never placed into a
+        // superseded parent (which every query path filters out); it falls back
+        // to a live cell instead. A hole has no cell and is never returned by a
+        // search; it takes the same sentinel.
         let node_to_cell: Vec<u32> = order
             .iter()
-            .map(|i| {
-                let Some(i) = *i else { return u32::MAX };
-                let (superfile_id, cell_id, _) = keys[i];
-                match cell_id {
-                    Some(c)
-                        if !superseded
-                            .get(&superfile_id)
-                            .is_some_and(|s| s.contains(&c)) =>
-                    {
-                        c
-                    }
-                    _ => u32::MAX,
-                }
+            .map(|i| match *i {
+                Some(i) if lives[i] => keys[i].1.unwrap_or(u32::MAX),
+                _ => u32::MAX,
             })
             .collect();
         if node_to_cell.iter().all(|&c| c == u32::MAX) {
             return None;
         }
-        let node_map: Vec<(usize, u32)> =
-            (0..order.len()).map(|node| (node, node as u32)).collect();
         let stamped = Arc::new(StampedCentroidRouter {
             generation: manifest.manifest_id,
             column: column.to_string(),
             graph: CentroidRouterGraph {
                 scorer,
                 graph: Arc::new(graph),
-                node_map,
+                // Placement reads `node_to_cell` instead.
+                clusters: NodeClusters::default(),
                 live_nodes: keys.len(),
                 metric,
                 stored: None,
+                centroid_ids: HashMap::new(),
             },
         });
+        let mut cell_blocks: HashMap<u32, Vec<(Uuid, Option<u32>)>> = HashMap::new();
+        for (superfile_id, cell_id) in owners {
+            let Some(c) = cell_id else { continue };
+            cell_blocks
+                .entry(c)
+                .or_default()
+                .push((superfile_id, cell_id));
+        }
         Some(FineAssignRouter {
             router: stamped,
             node_to_cell,
+            existing: Some(CellCentroidBlocks {
+                section,
+                column_id,
+                dim,
+                blocks: cell_blocks,
+            }),
         })
     }
 
@@ -9316,7 +9482,7 @@ mod tests {
 
     use super::{
         IndexOutcome, graph_rerank_mult, graph_rerank_rows_per_cluster, graph_rerank_shortlist,
-        publish_centroid_router_section,
+        publish_centroid_router_section, router_key,
     };
     use crate::{
         superfile::{
@@ -9353,16 +9519,16 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     use super::{
-        CellLayout, CentroidRouterGraph, IndexUnavailable, RABITQ_ADMIT_CELL_SHORTLIST_MIN,
-        REFILL_REQUESTS, ReadIntent, SCORE_COLUMN, ScanCandidate, VectorFilter,
-        VectorSearchOptions, admit_extension_round, admit_shortlist_window, allowed_cells,
-        apply_width_pin, assemble_flat_sections, assemble_hnsw_sections, build_centroid_router,
-        calibrated_query_for, cell_layout, cell_passes, cell_row_ranges,
-        cells_ranked_by_fine_score, centroid_router_from_stored, centroid_router_walk,
-        decode_centroid_router_section, dispatch, encode_centroid_router_section, filtered_k,
-        filtered_route_k, free_column_slot, free_columns_unambiguous,
-        gate_fine_candidates_by_fragment, gfc_prepare_for_metric, gfc_unit_normalize,
-        hidden_hits_user_ids, hits_for_pass_rate, id_score_projection_indices,
+        CellLayout, CentroidRouterGraph, IndexUnavailable, NodeClusters,
+        RABITQ_ADMIT_CELL_SHORTLIST_MIN, REFILL_REQUESTS, ReadIntent, SCORE_COLUMN, ScanCandidate,
+        VectorFilter, VectorSearchOptions, admit_extension_round, admit_shortlist_window,
+        allowed_cells, apply_width_pin, assemble_flat_sections, assemble_hnsw_sections,
+        build_centroid_router, calibrated_query_for, cell_layout, cell_passes, cell_row_ranges,
+        cells_ranked_by_fine_score, centroid_content_id, centroid_router_from_stored,
+        centroid_router_walk, decode_centroid_router_section, dispatch,
+        encode_centroid_router_section, filtered_k, filtered_route_k, free_column_slot,
+        free_columns_unambiguous, gate_fine_candidates_by_fragment, gfc_prepare_for_metric,
+        gfc_unit_normalize, hidden_hits_user_ids, hits_for_pass_rate, id_score_projection_indices,
         id_values_from_batch, indexed_rows_outside, is_hidden_vector_manifest,
         law_floor_serve_selection, law_read_rows, lookup_user_placements_by_id,
         lookup_user_placements_in, matching_cell_clusters, matching_rows_by_cell, next_check_want,
@@ -10383,12 +10549,30 @@ mod tests {
     /// distance from a query targeting a specific dim has only
     /// one cluster of close neighbors.
     fn build_vector_batch(start: u64, n: usize, dim: usize, schema: Arc<Schema>) -> RecordBatch {
+        build_tilted_vector_batch(start, n, dim, 0.0, schema)
+    }
+
+    /// [`build_vector_batch`] with `tilt` in the component after each row's
+    /// active one, so batches of different tilts share no vector.
+    fn build_tilted_vector_batch(
+        start: u64,
+        n: usize,
+        dim: usize,
+        tilt: f32,
+        schema: Arc<Schema>,
+    ) -> RecordBatch {
         let titles = LargeStringArray::from((0..n).map(|i| format!("doc {i}")).collect::<Vec<_>>());
         let mut flat = Vec::<f32>::with_capacity(n * dim);
         for i in 0..n {
             let global = (start as usize) + i;
             for d in 0..dim {
-                flat.push(if d == global % dim { 1.0 } else { 0.0 });
+                flat.push(if d == global % dim {
+                    1.0
+                } else if d == (global + 1) % dim {
+                    tilt
+                } else {
+                    0.0
+                });
             }
         }
         let item_field = Arc::new(Field::new("item", DataType::Float32, true));
@@ -12284,6 +12468,48 @@ mod tests {
     /// cell 1. A row at 0.45 is nearest fine centroid node 1 (exact) so fine
     /// placement -> cell 1, whereas the coarse cell grid (cell 0 at 0.4, cell 1
     /// at 0.6) would place it in cell 0. That divergence is the bite.
+    /// Clusters that share a centroid (rows appended to a cluster keep its
+    /// centroid) are one node: a fanout of two reaches two distinct centroids
+    /// and every cluster that holds them.
+    #[test]
+    fn route_counts_copies_of_a_centroid_once() {
+        let dim = 8usize;
+        let graph = super::build_centroid_router_from_cluster_vectors(
+            vec![
+                (0, 0, vec![0.1f32; dim]),
+                (1, 0, vec![0.1f32; dim]),
+                (2, 0, vec![0.1f32; dim]),
+                (0, 1, vec![0.5f32; dim]),
+                (0, 2, vec![0.9f32; dim]),
+            ],
+            dim,
+            Metric::L2Sq,
+        )
+        .expect("router builds");
+        let query = vec![0.0f32; dim];
+        assert_eq!(graph.live_nodes, 3, "one node per distinct centroid");
+        let picked: Vec<Vec<(usize, u32)>> = graph
+            .graph
+            .search(&graph.scorer, &query, 2, 16)
+            .into_iter()
+            .map(|(node, _)| graph.clusters.of(node).to_vec())
+            .collect();
+        assert_eq!(picked, [vec![(0, 0), (1, 0), (2, 0)], vec![(0, 1)]]);
+    }
+
+    /// Clusters of a hole and of a node past the last are none.
+    #[test]
+    fn node_clusters_keep_each_nodes_entries_apart() {
+        let mut clusters = NodeClusters::default();
+        clusters.push(&[(0, 4), (2, 1)]);
+        clusters.push(&[]);
+        clusters.push(&[(1, 7)]);
+        assert_eq!(clusters.of(0), [(0, 4), (2, 1)]);
+        assert!(clusters.of(1).is_empty());
+        assert_eq!(clusters.of(2), [(1, 7)]);
+        assert!(clusters.of(3).is_empty());
+    }
+
     #[test]
     fn fine_assign_router_places_row_in_nearest_fine_centroids_cell() {
         let dim = 8usize;
@@ -12315,6 +12541,7 @@ mod tests {
                 graph,
             }),
             node_to_cell: vec![0, 1],
+            existing: None,
         };
         let placed = fine
             .assign_row_to_cells(&grid, Metric::L2Sq, &row)
@@ -12336,6 +12563,47 @@ mod tests {
         assert_eq!(
             coarse.primary, 0,
             "coarse cell grid places the same row in cell 0 — the divergence fine placement fixes"
+        );
+    }
+
+    /// Centroids carried into a new superfile keep their placement keys, a
+    /// repeated one adds no node, and one only a superseded cell holds is dead.
+    #[test]
+    fn placement_nodes_follow_the_centroid_not_the_superfile() {
+        let (old, new) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (a, b, c) = (vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 1.0]);
+        let none = BTreeMap::new();
+        let before = super::placement_nodes(
+            vec![(old, Some(3), a.clone()), (old, Some(3), b.clone())],
+            Metric::L2Sq,
+            &none,
+        );
+        let after = super::placement_nodes(
+            vec![(new, Some(3), b.clone()), (new, Some(3), a.clone())],
+            Metric::L2Sq,
+            &none,
+        );
+        assert_eq!(before.keys, after.keys);
+        assert_eq!(before.vecs, after.vecs);
+
+        let superseded = BTreeMap::from([(old, BTreeSet::from([3]))]);
+        let both = super::placement_nodes(
+            vec![
+                (old, Some(3), a.clone()),
+                (old, Some(3), c.clone()),
+                (new, Some(3), a.clone()),
+                (new, Some(4), a.clone()),
+            ],
+            Metric::L2Sq,
+            &superseded,
+        );
+        assert_eq!(both.keys.len(), 3, "one node per centroid and cell");
+        for ((key, v), live) in both.keys.iter().zip(&both.vecs).zip(&both.lives) {
+            assert_eq!(*live, *v == a, "node {key:?}");
+        }
+        assert_eq!(
+            both.owners,
+            BTreeSet::from([(new, Some(3)), (new, Some(4))])
         );
     }
 
@@ -12373,6 +12641,7 @@ mod tests {
                 graph,
             }),
             node_to_cell: vec![9, 1],
+            existing: None,
         };
         let placed = fine
             .assign_row_to_cells(&grid, Metric::L2Sq, &row)
@@ -12418,6 +12687,7 @@ mod tests {
             }),
             // Both nodes map past the grid, and one is the unresolved sentinel.
             node_to_cell: vec![9, u32::MAX],
+            existing: None,
         };
         assert!(
             fine.assign_row_to_cells(&grid, Metric::L2Sq, &row)
@@ -12460,6 +12730,7 @@ mod tests {
                 graph,
             }),
             node_to_cell: vec![u32::MAX, 1],
+            existing: None,
         };
         let placed = fine
             .assign_row_to_cells(&grid, Metric::L2Sq, &row)
@@ -12581,7 +12852,7 @@ mod tests {
                     .graph
                     .search(&router.scorer, q, fanout, ef)
                     .into_iter()
-                    .filter_map(|(node, _)| router.node_map.get(node as usize).copied())
+                    .flat_map(|(node, _)| router.clusters.of(node).iter().copied())
                     .collect();
                 sel.sort_unstable();
                 sel
@@ -12603,10 +12874,10 @@ mod tests {
                     None,
                 )
                 .expect("build_centroid_router");
-                assert!(!built.node_map.is_empty(), "fixture must produce a router");
+                assert!(built.live_nodes > 0, "fixture must produce a router");
 
                 // Real storage round trip: serialize -> PUT -> fetch+mmap -> decode.
-                let bytes = encode_centroid_router_section(&built, &entries, dim);
+                let bytes = encode_centroid_router_section(&built, dim);
                 let reference = crate::supertable::slow_vector_state::write_resident_index_blob(
                     storage.as_ref(),
                     bytes,
@@ -12631,8 +12902,8 @@ mod tests {
                 .expect("decode section");
 
                 assert_eq!(
-                    built.node_map, loaded.node_map,
-                    "{metric:?}: the persisted node map must reload identically"
+                    built.clusters, loaded.clusters,
+                    "{metric:?}: each node must reload with the same clusters"
                 );
                 for seed in 0..8usize {
                     let mut q = vec![0.0f32; dim];
@@ -12765,6 +13036,9 @@ mod tests {
     const STORED_GRAPH_ROWS_PER_COMMIT: usize = 32;
     const STORED_GRAPH_DIM: usize = 16;
     const STORED_GRAPH_FANOUT: usize = 3;
+    /// The tilt of rows committed after the first drain: their centroids are
+    /// new to the graph, while the first drain's files repeat theirs.
+    const STORED_GRAPH_NEXT_TILT: f32 = 0.5;
 
     /// The centroids of one drain of the stored-graph test table.
     struct StoredGraphFixture {
@@ -12772,6 +13046,8 @@ mod tests {
         section: Arc<CentroidSection>,
         emb: FieldId,
         centroids: HashMap<FineNodeKey, Vec<f32>>,
+        /// The clusters that hold each centroid.
+        clusters: HashMap<Uuid, Vec<(usize, u32)>>,
         manifest: Arc<ManifestSnapshot>,
     }
 
@@ -12787,19 +13063,21 @@ mod tests {
                 .await
                 .expect("entries");
             let emb = hr.manifest().field_id("emb").expect("emb id");
-            let (vecs, walk) =
-                centroid_router_walk(&entries, emb, section.as_ref(), Metric::Cosine, None)
-                    .expect("walk");
+            let walk = centroid_router_walk(&entries, emb, section.as_ref(), Metric::Cosine, None)
+                .expect("walk");
             let centroids = walk
+                .ids
                 .iter()
-                .zip(vecs)
-                .map(|(&(si, flat), vec)| ((entries[si].superfile_id, None, flat), vec))
+                .zip(walk.vecs)
+                .map(|(&id, vec)| (router_key(id), vec))
                 .collect();
+            let clusters = walk.ids.into_iter().zip(walk.clusters).collect();
             Self {
                 entries,
                 section,
                 emb,
                 centroids,
+                clusters,
                 manifest: Arc::clone(hr.manifest()),
             }
         }
@@ -12854,11 +13132,13 @@ mod tests {
             .await
         }
 
-        /// What each test query selects from `router`, by cluster name.
-        fn picks(&self, router: &CentroidRouterGraph) -> Vec<Vec<(Uuid, u32)>> {
+        /// What each test query selects from `router`, by centroid id. Each
+        /// node must name every cluster that holds its centroid.
+        fn picks(&self, router: &CentroidRouterGraph) -> Vec<Vec<Uuid>> {
             stored_graph_picks(&router.graph, &router.scorer, |node| {
-                let (si, flat) = router.node_map[node as usize];
-                (self.entries[si].superfile_id, flat)
+                let id = centroid_content_id(router.scorer.row(node));
+                assert_eq!(router.clusters.of(node), self.clusters[&id]);
+                id
             })
         }
     }
@@ -12866,13 +13146,13 @@ mod tests {
     fn stored_graph_picks(
         graph: &Hnsw,
         scorer: &Fp32Scorer,
-        name: impl Fn(u32) -> (Uuid, u32),
-    ) -> Vec<Vec<(Uuid, u32)>> {
+        name: impl Fn(u32) -> Uuid,
+    ) -> Vec<Vec<Uuid>> {
         (0..STORED_GRAPH_DIM)
             .map(|at| {
                 let mut q = vec![0.0f32; STORED_GRAPH_DIM];
                 q[at] = 1.0;
-                let mut picks: Vec<(Uuid, u32)> = graph
+                let mut picks: Vec<Uuid> = graph
                     .search(scorer, &q, STORED_GRAPH_FANOUT, STORED_GRAPH_FANOUT * 2)
                     .into_iter()
                     .map(|(node, _)| name(node))
@@ -12886,12 +13166,18 @@ mod tests {
     /// Commit `commits` batches to the stored-graph test table, then drain.
     fn stored_graph_commits(st: &Supertable, from: u64, commits: u64) {
         let schema = schema_with_vector(STORED_GRAPH_DIM);
+        let tilt = if from < STORED_GRAPH_FIRST_COMMITS {
+            0.0
+        } else {
+            STORED_GRAPH_NEXT_TILT
+        };
         for c in from..from + commits {
             let mut w = st.writer().expect("writer");
-            w.append(&build_vector_batch(
+            w.append(&build_tilted_vector_batch(
                 c * STORED_GRAPH_ROWS_PER_COMMIT as u64,
                 STORED_GRAPH_ROWS_PER_COMMIT,
                 STORED_GRAPH_DIM,
+                tilt,
                 schema.clone(),
             ))
             .expect("append");
@@ -13006,8 +13292,7 @@ mod tests {
             assert_eq!(
                 first.picks(&first_router),
                 stored_graph_picks(&first_graph, &first_scorer, |node| {
-                    let (superfile, _, flat) = first_keys[node as usize];
-                    (superfile, flat)
+                    first_keys[node as usize].0
                 }),
             );
 
@@ -13045,8 +13330,7 @@ mod tests {
             let (step_hash, step_len) = publish(step.to_bytes()).await;
             let head = first_head.with_step(step_hash, step_len, &step).to_bytes();
             let expected = stored_graph_picks(&second_graph, &second_scorer, |node| {
-                let (superfile, _, flat) = second_nodes[node as usize].expect("a live node");
-                (superfile, flat)
+                second_nodes[node as usize].expect("a live node").0
             });
             let from_base = second
                 .load(storage.as_ref(), &head, None)
@@ -13081,13 +13365,13 @@ mod tests {
                 None,
             )
             .expect("build");
-            let whole = encode_centroid_router_section(&built, &second.entries, dim);
+            let whole = encode_centroid_router_section(&built, dim);
             assert!(second.load(storage.as_ref(), &whole, None).await.is_some());
         });
     }
 
-    /// Cross-path ordering robustness: the node map is keyed by the stable
-    /// `superfile_id`, so a section built against one superfile ordering must
+    /// Cross-path ordering robustness: nodes are keyed by their centroid's
+    /// bytes, so a section built against one superfile ordering must
     /// load + route correctly against a DIFFERENT ordering of the same
     /// superfiles (the guard against settle-order and query-order silently
     /// differing and disengaging the feature). Build in one order, decode in the
@@ -13135,7 +13419,7 @@ mod tests {
                 None,
             )
             .expect("build_centroid_router");
-            let bytes = encode_centroid_router_section(&built, &entries, dim);
+            let bytes = encode_centroid_router_section(&built, dim);
 
             // Decode against the REVERSED superfile array,
             // simulating a query path that enumerates superfiles differently.
@@ -13163,12 +13447,8 @@ mod tests {
                     .graph
                     .search(&router.scorer, q, fanout, ef)
                     .into_iter()
-                    .filter_map(|(node, _)| {
-                        router
-                            .node_map
-                            .get(node as usize)
-                            .map(|&(si, flat)| (sfs[si].superfile_id, flat))
-                    })
+                    .flat_map(|(node, _)| router.clusters.of(node))
+                    .map(|&(si, flat)| (sfs[si].superfile_id, flat))
                     .collect();
                 sel.sort_unstable();
                 sel
@@ -13253,7 +13533,7 @@ mod tests {
                 .expect("resident router");
             assert_eq!(entry.generation, generation);
             assert!(
-                !entry.graph.node_map.is_empty(),
+                entry.graph.live_nodes > 0,
                 "the in-memory fallback must build a non-empty router"
             );
         });
@@ -13268,6 +13548,8 @@ mod tests {
         const ROWS_PER_DRAIN: usize = 32;
         const K: usize = 2;
         const ONE_CLUSTER: usize = 1;
+        /// Added to the tilt of each drain's rows, so no two superfiles share a centroid.
+        const TILT_STEP: f32 = 0.5;
         let schema = schema_with_vector(DIM);
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
@@ -13276,10 +13558,11 @@ mod tests {
             .expect("create");
         for drain in 0..DRAINS {
             let mut w = st.writer().expect("writer");
-            w.append(&build_vector_batch(
+            w.append(&build_tilted_vector_batch(
                 drain * ROWS_PER_DRAIN as u64,
                 ROWS_PER_DRAIN,
                 DIM,
+                drain as f32 * TILT_STEP,
                 schema.clone(),
             ))
             .expect("append");

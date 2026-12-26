@@ -21,7 +21,7 @@
 //! `crc-fast` exposes this as `CrcAlgorithm::Crc32Iscsi` /
 //! `crc32_iscsi(...)`.
 
-use crc_fast::{CrcAlgorithm, Digest};
+use crc_fast::{CrcAlgorithm, Digest, checksum_combine};
 
 /// Compute CRC32C over `bytes`. Hardware-accelerated when the crate's
 /// runtime feature detection finds SSE4.2 (x86) or v8.1 CRC (ARM); falls
@@ -45,6 +45,18 @@ pub fn crc32c_append(prev: u32, bytes: &[u8]) -> u32 {
     let mut digest = Digest::new_with_init_state(CrcAlgorithm::Crc32Iscsi, u64::from(!prev));
     digest.update(bytes);
     digest.finalize() as u32
+}
+
+/// CRC32C of two byte runs joined, from the CRC of each and the length of the
+/// second.
+#[inline]
+pub fn crc32c_combine(first: u32, second: u32, second_len: u64) -> u32 {
+    checksum_combine(
+        CrcAlgorithm::Crc32Iscsi,
+        u64::from(first),
+        u64::from(second),
+        second_len,
+    ) as u32
 }
 
 #[cfg(test)]
@@ -99,14 +111,8 @@ mod tests {
         // What `crc32c_append` computed before resuming the register: a CRC
         // of the suffix combined into the prefix's. Every split of a buffer,
         // across lengths that cross the crate's small-input and folding paths.
-        let combine = |prev: u32, bytes: &[u8]| {
-            crc_fast::checksum_combine(
-                CrcAlgorithm::Crc32Iscsi,
-                u64::from(prev),
-                u64::from(crc32c(bytes)),
-                bytes.len() as u64,
-            ) as u32
-        };
+        let combine =
+            |prev: u32, bytes: &[u8]| crc32c_combine(prev, crc32c(bytes), bytes.len() as u64);
         let buf: Vec<u8> = (0..4096u32)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
             .collect();
