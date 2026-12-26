@@ -30,7 +30,7 @@ use futures::{
 use memmap2::Mmap;
 use tokio::{
     io::{AsyncSeekExt, AsyncWriteExt},
-    sync::oneshot,
+    sync::{AcquireError, OwnedSemaphorePermit, oneshot},
     task::{JoinHandle, JoinSet, spawn_blocking},
     time::sleep,
 };
@@ -1601,6 +1601,8 @@ fn reserve_fill_chunk(
 
 /// Whether a download chunk of `bytes` has memory now, as [`reserve_fill_chunk`] would find it.
 fn fill_chunk_fits(store: &DiskCacheStore, bytes: u64) -> bool {
+    #[cfg(test)]
+    store.fill_memory_checks.fetch_add(1, Ordering::Relaxed);
     fill_budget_allows(store, bytes, ConnectionMemoryBudget::fits_background)
 }
 
@@ -1703,9 +1705,61 @@ impl Drop for FillExit {
     }
 }
 
+/// Wait for memory for the first chunk, then a download slot, so a download a merge holds back
+/// takes no slot. One waiter per slot polls; the rest queue in order. `None` once unwanted.
+async fn wait_for_memory_then_slot(
+    weak_store: &Weak<DiskCacheStore>,
+    uri: &SuperfileUri,
+    fill: &BackgroundFill,
+    bytes: u64,
+) -> Result<Option<(Arc<DiskCacheStore>, OwnedSemaphorePermit)>, DiskCacheError> {
+    let wanted = || {
+        weak_store
+            .upgrade()
+            .filter(|store| store.fill_can_install(uri, fill))
+    };
+    let Some((waiters, slots)) = wanted().map(|store| {
+        (
+            Arc::clone(&store.fill_memory_waiters),
+            Arc::clone(&store.prefetch_semaphore),
+        )
+    }) else {
+        return Ok(None);
+    };
+    // A download nobody wants any more leaves this queue only at its front, costing its task's
+    // memory until then.
+    let _waiting = waiters.acquire_owned().await.map_err(semaphore_closed)?;
+    loop {
+        let Some(store) = wanted() else {
+            return Ok(None);
+        };
+        if !fill_chunk_fits(&store, bytes) {
+            drop(store);
+            sleep(FILL_MEMORY_RETRY_INTERVAL).await;
+            continue;
+        }
+        drop(store);
+        let slot = Arc::clone(&slots)
+            .acquire_owned()
+            .await
+            .map_err(semaphore_closed)?;
+        let Some(store) = wanted() else {
+            return Ok(None);
+        };
+        // Memory taken while the slot was waited for: give the slot back and wait again.
+        if fill_chunk_fits(&store, bytes) {
+            return Ok(Some((store, slot)));
+        }
+    }
+}
+
+fn semaphore_closed(error: AcquireError) -> DiskCacheError {
+    DiskCacheError::SuperfileOpen(format!("prefetch semaphore closed: {error}"))
+}
+
 /// The background download of a file (see [`BackgroundFill`]), step by step:
 /// 1. wait until no query holds the file, or `defer` runs out;
-/// 2. wait for a download slot, then for memory for its first chunk;
+/// 2. wait for memory for its first chunk, then for a download slot;
 /// 3. reserve what the file's entry has not reserved already: the file minus its vector blob when
 ///    `skip_vec` leaves the blob in the block cache (see [`HoleFallbackSource`]);
 /// 4. download, pausing while a query reads the file inside `defer`;
@@ -1734,35 +1788,19 @@ async fn lazy_background_fill(
     if !store.fill_can_install(uri, fill) {
         return Ok(());
     }
-    let semaphore = Arc::clone(&store.prefetch_semaphore);
-    drop(store);
-    let _prefetch_permit = semaphore.acquire_owned().await.map_err(|error| {
-        DiskCacheError::SuperfileOpen(format!("prefetch semaphore closed: {error}"))
-    })?;
-    let Some(store) = weak_store.upgrade() else {
-        return Ok(());
-    };
-    // Cancelled while it waited, or a whole copy landed: reserve nothing.
-    if !store.fill_can_install(uri, fill) {
-        return Ok(());
-    }
     let chunk_bytes = store.config.cold_fetch_chunk_bytes.max(1);
     let first_chunk = first_fetch_bytes(size, chunk_bytes, skip_vec);
     if !fill_chunk_could_fit(&store, first_chunk) {
         return Err(DiskCacheError::FillOverMemoryBudget);
     }
-    // Wait for memory before reserving disk, since reserving disk can evict other files. Hold the
-    // store weakly while waiting, so dropping the table ends the download. Failing instead would
-    // leave the file to range reads until a later read restarts the download.
-    let mut store = store;
-    while !fill_chunk_fits(&store, first_chunk) {
-        drop(store);
-        sleep(FILL_MEMORY_RETRY_INTERVAL).await;
-        store = match weak_store.upgrade() {
-            Some(store) if store.fill_can_install(uri, fill) => store,
-            _ => return Ok(()),
-        };
-    }
+    drop(store);
+    // Wait for memory before reserving disk, since reserving disk can evict other files. Failing
+    // instead would leave the file to range reads until a later read restarts the download.
+    let Some((store, _prefetch_permit)) =
+        wait_for_memory_then_slot(weak_store, uri, fill, first_chunk).await?
+    else {
+        return Ok(());
+    };
     // From here the idle cap keeps the file's entry, so the entry's Warm reservation covers the
     // download (see `reclaimable_lazy_entry`). With no entry, nobody has the file open: the
     // download reserves the whole file it will leave on disk, from free space only.
@@ -1823,9 +1861,8 @@ async fn lazy_background_fill(
             // first unwritten chunk. The store is dropped here, so it is not held while parked.
             BackgroundFillOutcome::Paused => {}
             BackgroundFillOutcome::Abandoned => return Ok(()),
-            // Wait without holding the store, so dropping the table ends the download. No
-            // deadline: queries give memory back when they finish, and giving up would throw
-            // away the chunks already written.
+            // Wait without the store, so dropping the table ends it; keep the slot to bound partial
+            // files. No deadline: memory comes back, and giving up would discard written chunks.
             BackgroundFillOutcome::ShortOfMemory => {
                 drop(store);
                 sleep(FILL_MEMORY_RETRY_INTERVAL).await;
@@ -2194,6 +2231,12 @@ mod tests {
 
     /// Memory retries a waiting download makes before a test checks it is still waiting.
     const MEMORY_RETRIES_WATCHED: u32 = 3;
+
+    /// Downloads waiting to start behind one slot in the polling test.
+    const QUEUED_DOWNLOADS: usize = 3;
+
+    /// Retry intervals over which the polling test counts memory checks.
+    const POLL_WINDOW_RETRIES: u32 = 6;
 
     /// Bytes a fill test reserves, and the size of the file it pretends to fill.
     const RESERVED_BYTES: u64 = 4096;
@@ -2665,8 +2708,20 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0, "nothing stays charged");
     }
 
+    /// Wait until a download waiting to start has checked for memory.
+    async fn until_a_download_waits_for_memory(store: &DiskCacheStore) {
+        timeout(READ_DEADLINE, async {
+            while store.fill_memory_checks.load(Ordering::Relaxed) == 0 {
+                sleep(FILL_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("the download waits for memory");
+    }
+
     /// A query holds the memory a download needs to start. The file still opens Warm, the
-    /// download waits without reserving disk or fetching, and finishes once the query lets go.
+    /// download waits without its download slot, reserving disk or fetching, and finishes once
+    /// the query lets go.
     #[tokio::test]
     async fn a_download_waits_for_memory_to_start_and_then_finishes() {
         let budget = ConnectionMemoryBudget::with_limit(BUDGET_FOR_ONE_CHUNK);
@@ -2682,21 +2737,57 @@ mod tests {
             "a busy budget still opens Warm: the download runs later"
         );
         drop(entry);
-        // It waits holding the store's only download slot.
-        timeout(READ_DEADLINE, async {
-            while store.prefetch_semaphore.available_permits() > 0 {
-                sleep(FILL_POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .expect("the download takes its slot");
+        until_a_download_waits_for_memory(&store).await;
         sleep(FILL_MEMORY_RETRY_INTERVAL * MEMORY_RETRIES_WATCHED).await;
+        assert_eq!(
+            store.prefetch_semaphore.available_permits(),
+            1,
+            "it waits without the store's only download slot, so downloads that fit can start"
+        );
         let fill = fill_of(&store, &uri);
         assert!(fill.failed_at_us.get().is_none(), "it waits, not fails");
         assert_eq!(fill.reserved.load(Ordering::Acquire), 0, "no disk reserved");
         assert_eq!(first_chunks_since(&recording, from), 0, "no download GET");
 
         drop(query);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download finishes");
+        assert!(store.is_mmap_promoted(&uri), "the download lands");
+        assert_eq!(budget.used_bytes(), 0, "every chunk is given back");
+    }
+
+    /// A merge holds the whole memory budget. The file still opens Warm, and the download waits
+    /// for the merge, without its download slot, instead of being dropped, then lands once the
+    /// merge lets go.
+    #[tokio::test]
+    async fn a_download_waits_for_a_merge_and_then_finishes() {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_FOR_ONE_CHUNK);
+        let (_dir, store, recording) = memory_budgeted_store(&budget);
+        let (uri, _) = put_tiny_superfile(&recording).await;
+        let merge = budget.charge(budget.limit().expect("bounded"));
+
+        warm_open(&store, &uri).await;
+        let entry = store.cached.get(&uri).expect("the file is cached");
+        assert!(
+            matches!(entry.accounting, EntryAccounting::Eager),
+            "a merge running still opens Warm: the download runs after it"
+        );
+        drop(entry);
+        until_a_download_waits_for_memory(&store).await;
+        sleep(FILL_MEMORY_RETRY_INTERVAL * MEMORY_RETRIES_WATCHED).await;
+        assert!(
+            fill_of(&store, &uri).failed_at_us.get().is_none(),
+            "it waits, not fails"
+        );
+        assert_eq!(
+            store.prefetch_semaphore.available_permits(),
+            1,
+            "it waits without its download slot, which the merge may hold up for its whole run"
+        );
+
+        drop(merge);
         store
             .wait_until_fills_settled(PROMOTE_TIMEOUT)
             .await
@@ -2781,6 +2872,11 @@ mod tests {
         .expect("the download waits for memory without holding the store");
         // Let it retry a few times while the query still holds the memory.
         sleep(FILL_MEMORY_RETRY_INTERVAL * MEMORY_RETRIES_WATCHED).await;
+        assert_eq!(
+            store.prefetch_semaphore.available_permits(),
+            0,
+            "it keeps its slot, so partly written files stay bounded by the slots"
+        );
         assert!(
             fill_of(&store, &uri).failed_at_us.get().is_none(),
             "the download keeps waiting instead of failing"
@@ -2801,6 +2897,123 @@ mod tests {
             "no chunk downloaded twice: {fetched:?}"
         );
         assert_eq!(fetched.len() as u64, size.div_ceil(DOWNLOAD_CHUNK_BYTES));
+        assert_eq!(budget.used_bytes(), 0, "every chunk is given back");
+    }
+
+    /// One slot, memory held, three downloads waiting: only one polls memory, and all three land
+    /// in queue order once memory comes back.
+    #[tokio::test]
+    async fn downloads_waiting_to_start_poll_one_per_slot_and_start_in_order() {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_FOR_ONE_CHUNK);
+        let (_dir, store, recording) = memory_budgeted_store(&budget);
+        let mut files = Vec::new();
+        for _ in 0..QUEUED_DOWNLOADS {
+            files.push(put_tiny_superfile(&recording).await.0);
+        }
+        let query = query_holding_its_share(&budget);
+        for uri in &files {
+            warm_open(&store, uri).await;
+            // Let this download take its place in the queue before the next one opens.
+            sleep(FILL_MEMORY_RETRY_INTERVAL).await;
+        }
+        until_a_download_waits_for_memory(&store).await;
+
+        let checks_before = store.fill_memory_checks.load(Ordering::Relaxed);
+        sleep(FILL_MEMORY_RETRY_INTERVAL * POLL_WINDOW_RETRIES).await;
+        let checks = store.fill_memory_checks.load(Ordering::Relaxed) - checks_before;
+        assert!(
+            (1..2 * POLL_WINDOW_RETRIES as usize).contains(&checks),
+            "one download per slot checks memory: {checks} checks in {POLL_WINDOW_RETRIES} retries"
+        );
+
+        drop(query);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("every download finishes");
+        let first_gets: Vec<usize> = files
+            .iter()
+            .map(|uri| {
+                recording
+                    .ranges_containing("")
+                    .iter()
+                    .position(|(key, range)| {
+                        key.ends_with(&uri.storage_path())
+                            && range.start == 0
+                            && range.end == DOWNLOAD_CHUNK_BYTES
+                    })
+                    .expect("each download fetches its first chunk")
+            })
+            .collect();
+        assert!(
+            first_gets.is_sorted(),
+            "downloads start in the order they queued: {first_gets:?}"
+        );
+        assert!(files.iter().all(|uri| store.is_mmap_promoted(uri)));
+        assert_eq!(budget.used_bytes(), 0, "every chunk is given back");
+    }
+
+    /// One slot: a download parked on memory keeps it, so a second file waits instead of starting
+    /// another partial file. Once memory comes back, both finish in order.
+    #[tokio::test]
+    async fn a_download_parked_midway_holds_the_next_one_back_and_finishes_first() {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_FOR_ONE_CHUNK);
+        let (_dir, store, recording) = memory_budgeted_store(&budget);
+        let (first, _) = put_tiny_superfile(&recording).await;
+        let (second, _) = put_tiny_superfile(&recording).await;
+        let permit = hold_fill_slot(&store).await;
+        warm_open(&store, &first).await;
+        // Hold the first download's second chunk in flight, past its first one.
+        recording.pause_read_after(1);
+        drop(permit);
+        until_a_read_is_paused(&recording).await;
+        let query = query_holding_its_share(&budget);
+        recording.resume();
+        timeout(READ_DEADLINE, async {
+            while Arc::strong_count(&store) > 1 {
+                sleep(FILL_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("the first download parks on memory");
+
+        warm_open(&store, &second).await;
+        sleep(FILL_MEMORY_RETRY_INTERVAL * MEMORY_RETRIES_WATCHED).await;
+        assert_eq!(
+            store.prefetch_semaphore.available_permits(),
+            0,
+            "the parked download keeps the only slot"
+        );
+        // Where in the order of all GETs each of a file's reads came; `first_chunk` keeps only
+        // its download's first chunk, which no open reads.
+        let reads = |uri: &SuperfileUri, first_chunk: bool| {
+            recording
+                .ranges_containing("")
+                .iter()
+                .enumerate()
+                .filter(|(_, (key, range))| {
+                    key.ends_with(&uri.storage_path())
+                        && (!first_chunk || (range.start == 0 && range.end == DOWNLOAD_CHUNK_BYTES))
+                })
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            reads(&second, true).is_empty(),
+            "the second has not started"
+        );
+
+        drop(query);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("both downloads finish");
+        assert!(store.is_mmap_promoted(&first) && store.is_mmap_promoted(&second));
+        let (first_at, second_at) = (reads(&first, false), reads(&second, true));
+        assert!(
+            first_at.last() < second_at.first(),
+            "the parked download finishes before the next starts: {first_at:?} {second_at:?}"
+        );
         assert_eq!(budget.used_bytes(), 0, "every chunk is given back");
     }
 

@@ -599,16 +599,13 @@ pub(crate) struct ForwardIndex {
 }
 
 impl ForwardIndex {
-    /// Build from a per-document term-id iterator. Ids need not be
-    /// sorted or unique within a document; duplicates only weight a
-    /// term more heavily, which is harmless here.
-    pub(crate) fn from_docs<I, T>(docs: I) -> Self
-    where
-        I: IntoIterator<Item = T>,
-        T: AsRef<[u32]>,
-    {
-        let mut terms = Vec::new();
-        let mut starts = vec![0u32];
+    /// Build from each document's term ids, sized exactly so callers can count it from the docs.
+    /// Ids need not be sorted or unique; a duplicate only weights its term more.
+    pub(crate) fn from_docs<T: AsRef<[u32]>>(docs: &[T]) -> Self {
+        let postings = docs.iter().map(|doc| doc.as_ref().len()).sum();
+        let mut terms = Vec::with_capacity(postings);
+        let mut starts = Vec::with_capacity(docs.len() + 1);
+        starts.push(0u32);
         let mut n_terms = 0usize;
         for doc in docs {
             for &t in doc.as_ref() {
@@ -645,6 +642,11 @@ impl ForwardIndex {
         }
         self.n_terms = next as usize;
         self
+    }
+
+    /// Bytes the index holds, plus the table [`Self::renumbered`] takes, as wide as its term ids.
+    pub(crate) fn bytes_with_renumbering(&self) -> usize {
+        (self.terms.capacity() + self.starts.capacity() + self.n_terms) * size_of::<u32>()
     }
 
     /// Documents in the index.
@@ -2041,6 +2043,22 @@ mod tests {
     const LANE_TEST_TERMS: u32 = 1000;
     /// The longest document in the lane-gain test, in terms.
     const LANE_TEST_MAX_LEN: usize = 23;
+    /// A term id far above the others, so the renumbering table outweighs the postings.
+    const SPARSE_TERM_ID: u32 = 999;
+
+    /// A forward index reports exactly what it holds counted by hand: every posting, one start
+    /// per document plus one, one renumbering slot per id up to the largest.
+    #[test]
+    fn forward_index_bytes_count_postings_starts_and_renumbering() {
+        let docs: [&[u32]; 3] = [&[0, SPARSE_TERM_ID], &[7], &[7, 7, 3]];
+        let postings: usize = docs.iter().map(|d| d.len()).sum();
+        let counted = (postings + docs.len() + 1 + SPARSE_TERM_ID as usize + 1) * size_of::<u32>();
+        let bytes = ForwardIndex::from_docs(&docs).bytes_with_renumbering();
+        assert_eq!(
+            bytes, counted,
+            "{bytes} bytes for {counted} counted by hand"
+        );
+    }
 
     /// Summed side by side, each document's gain is the one a
     /// document-at-a-time loop adds up, bit for bit, whatever the lengths

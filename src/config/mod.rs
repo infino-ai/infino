@@ -167,8 +167,8 @@ pub struct MemorySettings {
     /// Per-connection memory (heap) budget in bytes. `0` (the default) is
     /// measure-only: usage is tracked but never refused. A positive value
     /// enforces a ceiling on what this connection's search and ingest work may
-    /// hold. Compaction is not charged to it — see
-    /// [`ConnectOptions::with_connection_memory_budget_bytes`] — so this is not
+    /// hold. Compaction merges are partly counted and never refused (see
+    /// [`ConnectOptions::with_connection_memory_budget_bytes`]), so this is not
     /// a ceiling on the process.
     ///
     /// Applies to connections built from a config file (`apply_config`). Code

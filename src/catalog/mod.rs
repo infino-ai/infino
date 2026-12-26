@@ -14589,6 +14589,42 @@ mod tests {
         assert_eq!(n_rows(&out), n);
     }
 
+    /// A connection budget roomy enough for the scan below, which a merge's charge then passes.
+    const PAST_LIMIT_BUDGET_BYTES: u64 = 64 << 20;
+
+    /// A merge charged past the limit leaves queries working: a scan answers, an aggregate is
+    /// refused as `OverBudget`, and neither panics.
+    #[test]
+    fn a_merge_charged_past_the_limit_leaves_queries_working() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        let n = append_titles(&connect(&uri).expect("writer connect"));
+        let conn = connect_with(
+            &uri,
+            ConnectOptions::new().with_connection_memory_budget_bytes(PAST_LIMIT_BUDGET_BYTES),
+        )
+        .expect("query connect");
+        let budget = &conn.inner.connection_memory_budget;
+        let merge = budget.charge(budget.limit().expect("bounded") + 1);
+
+        let rows = conn
+            .query_sql("SELECT title FROM docs")
+            .expect("a scan answers");
+        assert_eq!(n_rows(&rows), n);
+        let err = conn
+            .query_sql(HEAVY_GROUP_BY)
+            .expect_err("no room for the aggregate");
+        assert!(
+            matches!(err, InfinoError::OverBudget(_)),
+            "expected OverBudget, got {err:?}"
+        );
+        drop(merge);
+        assert_eq!(
+            n_rows(&conn.query_sql(HEAVY_GROUP_BY).expect("room again")),
+            n
+        );
+    }
+
     #[test]
     fn query_sql_over_a_tiny_budget_is_refused_as_over_budget() {
         // 0-byte gate: the aggregate can't reserve its first byte, and spilling

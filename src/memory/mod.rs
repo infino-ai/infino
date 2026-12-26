@@ -20,7 +20,14 @@
 //!   - the working state of the SQL operators that buffer — sorts, aggregates,
 //!     joins, repartitions — which DataFusion reserves through the pool in
 //!     `datafusion_pool`,
-//!   - ingest buffers.
+//!   - ingest buffers,
+//!   - the buffers a compaction merge holds: its decoded rows, its column
+//!     writers, its postings and its document order. These are charged as
+//!     they are held and never refused ([`ConnectionMemoryBudget::charge`]):
+//!     the merge runs anyway, and the foreground is refused sooner while it
+//!     does. Not yet its input dictionaries, per-term encode state, the
+//!     document lengths its full-text index builds, its vector-index buffers,
+//!     or a full-text index it rebuilds from rows.
 //!
 //! # What we don't
 //!
@@ -210,6 +217,14 @@ pub struct ConnectionMemoryBudget {
     cold_read_waiters: AtomicUsize,
     // Bytes background downloads hold. Also counted in `used` and `cold_read_bytes`.
     background_bytes: AtomicUsize,
+    // Bytes background work holds through [`Self::charge`], such as a merge's buffers. Also
+    // counted in `used`. Never refused and never given back on request, so shares and reclaim
+    // look at the room left beside them (see [`Self::fits_share`] and [`Self::try_grow`]).
+    charged: AtomicUsize,
+    // Held across each change to a charge, which moves `used` and `charged` in two steps, and
+    // across the reads that leave charges out ([`Self::fits_beside_charges`],
+    // [`Self::grow_beside_charges`]), so they never see one half-done.
+    charge_change: Mutex<()>,
     // Sent on every release while a cold read is waiting, to all of them.
     released: Notify,
 }
@@ -236,6 +251,7 @@ impl ConnectionMemoryBudget {
         let mut held = Reservation {
             budget: Arc::clone(self),
             size: 0,
+            background: false,
         };
         // A request past the room asks those holders first.
         while held
@@ -257,6 +273,8 @@ impl ConnectionMemoryBudget {
             cold_read_bytes: Mutex::new(0),
             cold_read_waiters: AtomicUsize::new(0),
             background_bytes: AtomicUsize::new(0),
+            charged: AtomicUsize::new(0),
+            charge_change: Mutex::new(()),
             released: Notify::new(),
         })
     }
@@ -287,6 +305,8 @@ impl ConnectionMemoryBudget {
             cold_read_bytes: Mutex::new(0),
             cold_read_waiters: AtomicUsize::new(0),
             background_bytes: AtomicUsize::new(0),
+            charged: AtomicUsize::new(0),
+            charge_change: Mutex::new(()),
             released: Notify::new(),
         })
     }
@@ -313,21 +333,110 @@ impl ConnectionMemoryBudget {
         Ok(Reservation {
             budget: Arc::clone(self),
             size: n,
+            background: false,
         })
     }
 
+    /// Charge `n` bytes held by background work, such as a merge, returning a
+    /// guard that frees them on drop. Never refuses, waits or asks anyone to
+    /// give memory back: the work runs as it would anyway, and the
+    /// foreground sees the bytes in [`Self::used`]. Shares are measured
+    /// beside them ([`Self::fits_share`]), so caches keep their room while
+    /// the work runs.
+    pub(crate) fn charge(self: &Arc<Self>, n: usize) -> Reservation {
+        self.grow_charged(n);
+        Reservation {
+            budget: Arc::clone(self),
+            size: n,
+            background: true,
+        }
+    }
+
     /// Charge `n` bytes to the counter. If that would cross the ceiling, ask
-    /// every [`Reclaim`] holder to give its memory back and try once more; on
-    /// refusal the counter is left unchanged. Backs [`Self::try_reserve`],
-    /// [`Reservation::try_grow`], and the DataFusion pool adapter's `try_grow`.
+    /// every [`Reclaim`] holder to give its memory back and try once more,
+    /// unless background charges alone leave no room for `n`: giving back
+    /// can't help then. On refusal the counter is left unchanged. Backs
+    /// [`Self::try_reserve`], [`Reservation::try_grow`], and the DataFusion
+    /// pool adapter's `try_grow`.
     pub(crate) fn try_grow(&self, n: usize) -> Result<(), OverBudget> {
         self.grow_within_limit(n)
-            .or_else(|_| {
+            .or_else(|over| {
+                if !self.reclaim_can_make_room(n) {
+                    return Err(over);
+                }
                 self.reclaim();
                 self.grow_within_limit(n)
             })
             .inspect_err(|_| {
                 self.denials.fetch_add(1, Ordering::Relaxed);
+            })
+    }
+
+    /// [`Self::try_reserve`] for a cache merges should not turn away: what merges are charged is
+    /// left out, so it is admitted, asks the [`Reclaim`] holders to give memory back and is
+    /// refused exactly as if no merge ran. While merges run this can take the budget past its
+    /// ceiling, as a merge's own charge can.
+    pub(crate) fn try_reserve_beside_charges(
+        self: &Arc<Self>,
+        n: usize,
+    ) -> Result<Reservation, OverBudget> {
+        self.grow_beside_charges(n)
+            .or_else(|_| {
+                self.reclaim();
+                self.grow_beside_charges(n)
+            })
+            .inspect_err(|_| {
+                self.denials.fetch_add(1, Ordering::Relaxed);
+            })?;
+        Ok(Reservation {
+            budget: Arc::clone(self),
+            size: n,
+            background: false,
+        })
+    }
+
+    /// Whether `n` more bytes fit under the ceiling with what merges are charged left out.
+    /// Always true for a measure-only budget.
+    pub(crate) fn fits_beside_charges(&self, n: usize) -> bool {
+        let _settled = self
+            .charge_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (used, charged) = (self.used(), self.charged());
+        self.limit
+            .is_none_or(|limit| used.saturating_sub(charged).saturating_add(n) <= limit)
+    }
+
+    /// Run one change to what merges are charged, which moves `used` and `charged` in two steps,
+    /// under the lock the reads that leave charges out take.
+    fn change_charge(&self, change: impl FnOnce()) {
+        let _changing = self
+            .charge_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        change();
+    }
+
+    /// [`Self::grow_within_limit`] less merge charges, read under the charge lock so a half-done
+    /// charge never inflates the foreground.
+    fn grow_beside_charges(&self, n: usize) -> Result<(), OverBudget> {
+        let Some(limit) = self.limit else {
+            return self.grow_within_limit(n);
+        };
+        let _settled = self
+            .charge_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                let next = used.checked_add(n)?;
+                (next.saturating_sub(self.charged()) <= limit).then_some(next)
+            })
+            .map(|prev| self.record_peak(prev.saturating_add(n)))
+            .map_err(|used| OverBudget {
+                requested: n,
+                used,
+                limit,
             })
     }
 
@@ -344,11 +453,15 @@ impl ConnectionMemoryBudget {
 
     /// Reserve `n` bytes if they fit under the ceiling as things stand: no
     /// reclaim, and a refusal is not counted as a denial.
-    fn reserve_within_limit(self: &Arc<Self>, n: usize) -> Result<Reservation, OverBudget> {
+    pub(crate) fn reserve_within_limit(
+        self: &Arc<Self>,
+        n: usize,
+    ) -> Result<Reservation, OverBudget> {
         self.grow_within_limit(n)?;
         Ok(Reservation {
             budget: Arc::clone(self),
             size: n,
+            background: false,
         })
     }
 
@@ -416,8 +529,10 @@ impl ConnectionMemoryBudget {
             }
             // First refusal, waiting can't make room, or the wait ran out:
             // ask the reclaim holders to give memory back (outside the lock)
-            // and try again.
-            self.reclaim();
+            // and try again, unless background charges leave no room anyway.
+            if self.reclaim_can_make_room(n) {
+                self.reclaim();
+            }
             let mut held = self.lock_cold_read_bytes();
             let over = match self.reserve_within_limit(n) {
                 Ok(reservation) => return Ok(self.hold(&mut held, reservation)),
@@ -470,6 +585,14 @@ impl ConnectionMemoryBudget {
         reclaimers.push(holder);
     }
 
+    /// Whether asking the [`Reclaim`] holders to give memory back could make
+    /// room for `n`: not while background charges, which are never given
+    /// back, leave less than `n` under the ceiling.
+    fn reclaim_can_make_room(&self, n: usize) -> bool {
+        self.limit
+            .is_none_or(|limit| self.charged().saturating_add(n) <= limit)
+    }
+
     /// Ask every live holder to give its memory back. Called outside the
     /// registry's lock, since giving memory back drops reservations.
     fn reclaim(&self) {
@@ -517,6 +640,28 @@ impl ConnectionMemoryBudget {
         self.record_peak(prev.saturating_add(n));
     }
 
+    /// [`Self::grow_unchecked`] for background work, counted in `charged`
+    /// too. `used` grows first, so a share measured between the two sees
+    /// less room, never more.
+    fn grow_charged(&self, n: usize) {
+        self.change_charge(|| {
+            self.grow_unchecked(n);
+            self.charged.fetch_add(n, Ordering::Relaxed);
+        });
+    }
+
+    /// Give back `n` bytes of background work without waking waiting cold
+    /// reads: a merge's buffers move down and up as it runs, and only its
+    /// end ([`Reservation`]'s drop) frees room worth waking them for.
+    /// `charged` shrinks first, for the same reason as in
+    /// [`Self::grow_charged`].
+    fn release_charged_quietly(&self, n: usize) {
+        self.change_charge(|| {
+            self.charged.fetch_sub(n, Ordering::Relaxed);
+            self.used.fetch_sub(n, Ordering::Relaxed);
+        });
+    }
+
     /// Raise the recorded peak to `used_now` if it's a new maximum.
     fn record_peak(&self, used_now: usize) {
         self.peak_used.fetch_max(used_now, Ordering::Relaxed);
@@ -525,8 +670,8 @@ impl ConnectionMemoryBudget {
     /// Return `n` bytes to the budget.
     ///
     /// Never underflows: a [`Reservation`] only releases the exact bytes it
-    /// added (its `size` grows solely through a successful [`Self::try_grow`]),
-    /// so `used` is always at least `n` when this runs.
+    /// added (its `size` grows only by what it adds to `used`), so `used` is
+    /// always at least `n` when this runs.
     pub(crate) fn release(&self, n: usize) {
         self.used.fetch_sub(n, Ordering::Relaxed);
         // Room came back, whoever held it: let waiting cold reads try again.
@@ -594,22 +739,40 @@ impl ConnectionMemoryBudget {
         ) && self.fits_share(n, 100usize.saturating_sub(percent))
     }
 
-    /// Whether `n` bytes fit in a download share of `percent` at all, with nothing else held.
-    /// Always true for a measure-only budget.
+    /// Whether `n` bytes fit in a download share of `percent` at all, with nothing else held, a
+    /// merge included: a download that waits for a merge still runs once it ends. Always true for
+    /// a measure-only budget.
     pub(crate) fn share_holds(&self, n: usize, percent: usize) -> bool {
-        self.within(n, percent)
+        self.limit
+            .is_none_or(|limit| n.saturating_mul(100) <= limit.saturating_mul(percent))
     }
 
     /// Whether `n` more bytes keep the budget within `percent` of its limit, as things stand.
+    /// Measured beside background charges: what the foreground holds against the room they leave,
+    /// so a merge running does not switch caches off. The ceiling itself still counts them.
     /// Always true for a measure-only budget.
     pub(crate) fn fits_share(&self, n: usize, percent: usize) -> bool {
-        self.within(self.used().saturating_add(n), percent)
+        // `charged` before `used`: a charge growing between the reads then shows less room, not
+        // more. One given back between them can show up to what it gave back as room, briefly.
+        let charged = self.charged();
+        self.within(
+            self.used().saturating_sub(charged).saturating_add(n),
+            percent,
+        )
     }
 
-    /// Whether `bytes` are at most `percent` of the limit. Always true for a measure-only budget.
+    /// Whether `bytes` are at most `percent` of the room background charges leave under the
+    /// limit. Always true for a measure-only budget.
     fn within(&self, bytes: usize, percent: usize) -> bool {
-        self.limit
-            .is_none_or(|limit| bytes.saturating_mul(100) <= limit.saturating_mul(percent))
+        self.limit.is_none_or(|limit| {
+            bytes.saturating_mul(100)
+                <= limit.saturating_sub(self.charged()).saturating_mul(percent)
+        })
+    }
+
+    /// Bytes background work holds now ([`Self::charge`]).
+    pub(crate) fn charged(&self) -> usize {
+        self.charged.load(Ordering::Relaxed)
     }
 
     /// Bytes currently reserved.
@@ -688,12 +851,16 @@ pub(crate) struct Reservation {
     budget: Arc<ConnectionMemoryBudget>,
     // memory in bytes, which is to be reserved
     size: usize,
+    // Held by background work ([`ConnectionMemoryBudget::charge`]): counted in `charged` too.
+    background: bool,
 }
 
 impl Reservation {
     // Grow the reservation as a buffer accumulates. On failure the reservation
     // keeps its current size.
     pub(crate) fn try_grow(&mut self, extra: usize) -> Result<(), OverBudget> {
+        // A charge grows only through `charge_to`, which keeps `charged` in step.
+        debug_assert!(!self.background, "a charge grows through charge_to");
         self.budget.try_grow(extra)?;
 
         self.size += extra;
@@ -705,6 +872,8 @@ impl Reservation {
     /// to give memory back, so one holder can't take another's (nor ask
     /// itself while it is changing what it holds).
     pub(crate) fn try_grow_without_reclaim(&mut self, extra: usize) -> Result<(), OverBudget> {
+        // A charge grows only through `charge_to`, which keeps `charged` in step.
+        debug_assert!(!self.background, "a charge grows through charge_to");
         self.budget.grow_within_limit(extra).inspect_err(|_| {
             self.budget.denials.fetch_add(1, Ordering::Relaxed);
         })?;
@@ -717,18 +886,88 @@ impl Reservation {
     pub(crate) fn shrink(&mut self, by: usize) {
         let by = by.min(self.size);
         self.size -= by;
-        self.budget.release(by);
+        if self.background {
+            self.budget.release_charged_quietly(by);
+        } else {
+            self.budget.release(by);
+        }
     }
 
     /// Bytes currently held.
     pub(crate) fn size(&self) -> usize {
         self.size
     }
+
+    /// Hold exactly `n` bytes, growing without a check or shrinking, so a
+    /// [`ConnectionMemoryBudget::charge`] follows a buffer as it changes.
+    pub(crate) fn charge_to(&mut self, n: usize) {
+        if n > self.size {
+            let more = n - self.size;
+            if self.background {
+                self.budget.grow_charged(more);
+            } else {
+                self.budget.grow_unchecked(more);
+            }
+            self.size = n;
+        } else if n < self.size {
+            self.shrink(self.size - n);
+        }
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget.release(self.size);
+        if self.background {
+            self.budget.change_charge(|| {
+                self.budget.charged.fetch_sub(self.size, Ordering::Relaxed);
+                self.budget.release(self.size);
+            });
+        } else {
+            self.budget.release(self.size);
+        }
+    }
+}
+
+/// Bytes some work holds, charged to a budget when it has one: a merge
+/// charges its buffers, the same code outside a merge charges nothing.
+/// Never refused (see [`ConnectionMemoryBudget::charge`]); the bytes are
+/// given back on drop.
+#[derive(Debug, Default)]
+pub(crate) struct Charge(Option<Reservation>);
+
+impl Charge {
+    /// Charged to `budget`, from 0 bytes, or uncharged without one.
+    pub(crate) fn on(budget: Option<&Arc<ConnectionMemoryBudget>>) -> Self {
+        Self(budget.map(|budget| budget.charge(0)))
+    }
+
+    /// Hold exactly `n` bytes.
+    pub(crate) fn to(&mut self, n: usize) {
+        if let Some(held) = &mut self.0 {
+            held.charge_to(n);
+        }
+    }
+
+    /// Hold the bytes `size` returns, called only when charged, so work
+    /// outside a merge does not pay to measure them.
+    pub(crate) fn set_with(&mut self, size: impl FnOnce() -> usize) {
+        if let Some(held) = &mut self.0 {
+            held.charge_to(size());
+        }
+    }
+
+    /// Hold at least `n` bytes: a high-water, raised only when it covers
+    /// less, so it moves with a buffer's growth rather than with each use.
+    pub(crate) fn at_least(&mut self, n: usize) {
+        if let Some(held) = self.0.as_mut().filter(|held| held.size() < n) {
+            held.charge_to(n);
+        }
+    }
+
+    /// Bytes held; 0 when uncharged.
+    #[cfg(test)]
+    pub(crate) fn size(&self) -> usize {
+        self.0.as_ref().map_or(0, Reservation::size)
     }
 }
 
@@ -806,7 +1045,11 @@ impl Drop for ColdReadPermit {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, thread};
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{Arc, Barrier},
+        thread,
+    };
 
     use futures::FutureExt;
     use tokio::time::timeout;
@@ -931,6 +1174,104 @@ mod tests {
         assert_eq!(budget.denials(), 0); // not a refusal path
         budget.release(5000);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_charge_is_never_refused_and_refuses_the_foreground_until_dropped() {
+        let budget = ConnectionMemoryBudget::with_limit(1000); // gate = 900
+        let mut held = budget.charge(2000);
+        assert_eq!(
+            (budget.used(), budget.peak(), budget.denials()),
+            (2000, 2000, 0)
+        );
+        budget.try_reserve(1).expect_err("a charge holds the room");
+        held.charge_to(3000);
+        held.charge_to(100);
+        assert_eq!(
+            (held.size(), budget.used(), budget.peak()),
+            (100, 100, 3000)
+        );
+        let _foreground = budget.try_reserve(800).expect("800 + 100 = 900 fits");
+        drop(held);
+        assert_eq!(budget.used(), 800);
+    }
+
+    #[test]
+    fn a_charge_without_a_budget_holds_and_measures_nothing_and_one_with_follows_its_buffer() {
+        let mut none = Charge::default();
+        none.to(1 << 20);
+        none.at_least(1 << 21);
+        none.set_with(|| unreachable!("an uncharged size is never measured"));
+        assert_eq!(none.size(), 0);
+        let budget = ConnectionMemoryBudget::measured();
+        let mut held = Charge::on(Some(&budget));
+        held.to(300);
+        held.at_least(200);
+        assert_eq!(
+            (held.size(), budget.used()),
+            (300, 300),
+            "a high-water never lowers"
+        );
+        held.at_least(500);
+        held.to(100);
+        assert_eq!((held.size(), budget.used(), budget.peak()), (100, 100, 500));
+        held.set_with(|| 150);
+        assert_eq!(held.size(), 150);
+        drop(held);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_charge_is_given_back_when_its_holder_panics() {
+        let budget = ConnectionMemoryBudget::measured();
+        let held = catch_unwind(AssertUnwindSafe(|| {
+            let _held = budget.charge(4096);
+            panic!("the work failed");
+        }));
+        assert!(held.is_err());
+        assert_eq!((budget.used(), budget.peak()), (0, 4096));
+    }
+
+    /// A share is measured against the room a background charge leaves, so a
+    /// merge running does not switch the caches off; the ceiling still counts
+    /// the merge.
+    #[test]
+    fn a_charge_leaves_the_shares_the_room_beside_it() {
+        let budget = ConnectionMemoryBudget::with_limit(1000); // gate = 900
+        let _merge = budget.charge(600); // leaves 300 beside it
+        assert!(budget.fits_share(50, 25), "a quarter of the 300 left is 75");
+        assert!(
+            !budget.fits_share(100, 25),
+            "past a quarter of the room left"
+        );
+        let _cache = budget
+            .try_reserve_within_share(50, 25)
+            .expect("a cache keeps its share during a merge");
+        assert!(budget.fits_background(50, 50), "and so does a cache fill");
+        assert_eq!(budget.used(), 650);
+        budget
+            .try_reserve(251)
+            .expect_err("the ceiling counts the merge");
+    }
+
+    /// A charge that shrinks as its buffers move wakes no waiting cold read:
+    /// only its end, when the work gives its memory back, does.
+    #[test]
+    fn a_charge_shrinking_wakes_no_waiting_read_and_its_end_does() {
+        let budget = ConnectionMemoryBudget::with_limit(1000);
+        let _waiting = ColdReadWaiting::new(&budget.cold_read_waiters);
+        let mut merge = budget.charge(800);
+        let mut woken = Box::pin(budget.released.notified());
+        woken.as_mut().enable();
+        merge.charge_to(10);
+        assert!(
+            woken.as_mut().now_or_never().is_none(),
+            "a shrink wakes nobody"
+        );
+        assert_eq!((budget.used(), budget.charged()), (10, 10));
+        drop(merge);
+        assert!(woken.now_or_never().is_some(), "the charge's end does");
+        assert_eq!((budget.used(), budget.charged()), (0, 0));
     }
 
     #[test]
@@ -1077,8 +1418,10 @@ mod tests {
         assert_eq!(budget.used(), RECLAIM_GATE);
     }
 
+    /// A reservation bigger than the whole gate can't fit whatever is given
+    /// back, so it is refused without asking any holder to give memory back.
     #[test]
-    fn a_reservation_too_big_even_after_giving_back_is_refused_as_before() {
+    fn a_reservation_too_big_for_the_gate_is_refused_and_asks_nobody() {
         let budget = ConnectionMemoryBudget::with_limit(RECLAIM_BUDGET);
         let holder = Holder::holding(&budget, HELD);
         let err = budget
@@ -1088,13 +1431,143 @@ mod tests {
             err,
             OverBudget {
                 requested: RECLAIM_GATE + 1,
-                used: 0,
+                used: HELD,
                 limit: RECLAIM_GATE
             }
         );
-        assert_eq!(holder.asked(), 1);
-        assert_eq!(budget.denials(), 1, "counted once, not once per try");
-        assert_eq!(budget.used(), 0);
+        assert_eq!(holder.asked(), 0, "giving back could not make room");
+        assert_eq!(budget.denials(), 1, "counted once");
+        assert_eq!(budget.used(), HELD, "the holder keeps what it holds");
+    }
+
+    /// Background charges are never given back, so when they alone leave no
+    /// room a refused reservation asks no holder to give memory back: that
+    /// would empty every cache and still be refused. While giving back can
+    /// make room, it asks as before.
+    #[test]
+    fn a_reservation_behind_a_charge_asks_back_only_when_that_makes_room() {
+        let budget = ConnectionMemoryBudget::with_limit(RECLAIM_BUDGET);
+        let holder = Holder::holding(&budget, HELD);
+        let merge = budget.charge(RECLAIM_GATE);
+        budget
+            .try_reserve(1)
+            .expect_err("the merge holds the whole ceiling");
+        assert_eq!(holder.asked(), 0, "giving back could not make room");
+        assert_eq!(
+            budget.used(),
+            RECLAIM_GATE + HELD,
+            "the holder keeps what it holds"
+        );
+        drop(merge);
+
+        let _merge = budget.charge(RECLAIM_GATE - HELD);
+        let _fits = budget
+            .try_reserve(HELD)
+            .expect("fits once the holder gives back");
+        assert_eq!(holder.asked(), 1, "giving back made room, so it was asked");
+    }
+
+    /// How long a read that doesn't wait is given to finish against a half-done charge.
+    const HALF_DONE_READ_POLLS: usize = 40;
+    const HALF_DONE_READ_POLL: Duration = Duration::from_millis(5);
+    /// What the half-done change adds to a merge's charge.
+    const HALF_DONE_GROWTH: usize = 50;
+
+    /// Run `read` on another thread while a merge's growth is stopped after `used` and
+    /// before `charged`, then finish the change and return what `read` saw.
+    fn read_during_a_half_done_charge(
+        budget: &Arc<ConnectionMemoryBudget>,
+        read: impl FnOnce(&Arc<ConnectionMemoryBudget>) -> bool + Send + 'static,
+    ) -> bool {
+        let changing = budget.charge_change.lock().expect("lock");
+        budget.used.fetch_add(HALF_DONE_GROWTH, Ordering::Relaxed);
+        let started = Arc::new(Barrier::new(2));
+        let reader = {
+            let (budget, started) = (Arc::clone(budget), Arc::clone(&started));
+            thread::spawn(move || {
+                started.wait();
+                read(&budget)
+            })
+        };
+        // The read has started before the change can finish.
+        started.wait();
+        for _ in 0..HALF_DONE_READ_POLLS {
+            if reader.is_finished() {
+                break;
+            }
+            thread::sleep(HALF_DONE_READ_POLL);
+        }
+        budget
+            .charged
+            .fetch_add(HALF_DONE_GROWTH, Ordering::Relaxed);
+        drop(changing);
+        reader.join().expect("reader")
+    }
+
+    /// A charge caught between its two updates would make the foreground look bigger than it
+    /// is: the read waits for the change to finish and stays exact.
+    #[test]
+    fn fits_beside_charges_waits_out_a_half_done_charge() {
+        let budget = ConnectionMemoryBudget::with_limit(1 << 20);
+        let limit = budget.limit.expect("bounded");
+        let _foreground = budget.try_reserve(limit - 100).expect("fits");
+        let merge = budget.charge(1000);
+        assert!(budget.fits_beside_charges(100), "the merge is left out");
+        assert!(
+            !budget.fits_beside_charges(101),
+            "one byte more does not fit"
+        );
+
+        assert!(
+            read_during_a_half_done_charge(&budget, |budget| budget.fits_beside_charges(100)),
+            "read after the change: exact, a fit"
+        );
+        assert!(!budget.fits_beside_charges(101));
+        drop(merge);
+    }
+
+    /// A reservation that leaves charges out, made while a charge is between its two updates,
+    /// waits for the change to finish: it is granted, and nobody is asked to give memory back.
+    #[test]
+    fn a_reservation_beside_charges_waits_out_a_half_done_charge() {
+        let budget = ConnectionMemoryBudget::with_limit(RECLAIM_BUDGET);
+        let limit = budget.limit.expect("bounded");
+        let holder = Holder::holding(&budget, HELD);
+        let _foreground = budget.try_reserve(limit - HELD - 100).expect("fits");
+        let merge = budget.charge(1000);
+
+        assert!(
+            read_during_a_half_done_charge(&budget, |budget| {
+                budget.try_reserve_beside_charges(100).is_ok()
+            }),
+            "granted once the change is done"
+        );
+        assert_eq!(holder.asked(), 0, "nobody was asked to give memory back");
+        assert_eq!(budget.denials(), 0, "and no denial was counted");
+        drop(merge);
+    }
+
+    /// A cold read behind a charge that fills the ceiling is refused without
+    /// asking the holders to give memory back: emptying them could not make
+    /// room.
+    #[tokio::test]
+    async fn a_cold_read_behind_a_charge_asks_back_only_when_that_makes_room() {
+        let budget = ConnectionMemoryBudget::with_limit(RECLAIM_BUDGET);
+        let holder = Holder::holding(&budget, HELD);
+        let merge = budget.charge(RECLAIM_GATE);
+        budget
+            .admit_cold_read(1)
+            .await
+            .expect_err("the merge holds the whole ceiling");
+        assert_eq!(holder.asked(), 0, "giving back could not make room");
+        drop(merge);
+
+        let _merge = budget.charge(RECLAIM_GATE - HELD);
+        let _fits = budget
+            .admit_cold_read(HELD)
+            .await
+            .expect("fits once the holder gives back");
+        assert_eq!(holder.asked(), 1, "giving back made room, so it was asked");
     }
 
     #[test]

@@ -63,6 +63,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     config::scratch_root,
+    memory::{Charge, ConnectionMemoryBudget},
     runtime_metrics::ingest::offset_window,
     superfile::{LazyByteSource, LazyByteSourceError, format::kv, json_paths::PathsRegion},
     utils::names::positions_by_name,
@@ -337,6 +338,8 @@ pub(crate) struct ParquetBodyEncoder {
     /// Whether held groups are encoded side by side on the pool, or one at
     /// a time on this thread (see [`BodyPlan::encode_groups_together`]).
     together: bool,
+    /// The held rows and open writers, charged to a merge's budget.
+    held_charge: Charge,
 }
 
 /// Full row groups the encoder holds before encoding them side by side,
@@ -429,7 +432,15 @@ impl ParquetBodyEncoder {
             opens_groups: true,
             leaves_per_field,
             together,
+            held_charge: Charge::default(),
         })
+    }
+
+    /// The encoder charging what it holds to `held`, which it keeps at the
+    /// held rows and open writers.
+    fn charging(mut self, held: Charge) -> Self {
+        self.held_charge = held;
+        self
     }
 
     /// The encoder with `bytes` as its bound on what it holds.
@@ -492,6 +503,8 @@ impl ParquetBodyEncoder {
                 }
             }
         }
+        self.held_charge
+            .set_with(|| self.held_bytes + writers_bytes(self.open.iter().flatten()));
         Ok(())
     }
 
@@ -959,6 +972,9 @@ pub(crate) struct BodyPlan {
     pub(crate) held_group_bytes: usize,
     /// The directory the body's scratch file is created in.
     pub(crate) scratch: PathBuf,
+    /// The budget a merge charges the rows the encoder holds and its open
+    /// writers' buffers to. `None` outside a merge.
+    pub(crate) budget: Option<Arc<ConnectionMemoryBudget>>,
 }
 
 impl BodyPlan {
@@ -1149,10 +1165,13 @@ pub(crate) struct PlannedBodyEncoder {
     /// [`ParquetBodyEncoder::with_rows_held_by_caller`]).
     rows_held_by_caller: bool,
     encoder: Option<ParquetBodyEncoder>,
+    /// `held_bytes`, charged to the plan's budget until the encoder starts.
+    held_charge: Charge,
 }
 
 impl PlannedBodyEncoder {
     pub(crate) fn new(schema: &Arc<Schema>, plan: BodyPlan) -> Self {
+        let held_charge = Charge::on(plan.budget.as_ref());
         Self {
             schema: Arc::clone(schema),
             plan,
@@ -1161,12 +1180,16 @@ impl PlannedBodyEncoder {
             held_bytes: 0,
             rows_held_by_caller: false,
             encoder: None,
+            held_charge,
         }
     }
 
-    /// The encoder for rows its caller keeps until the encode finishes.
+    /// The encoder for rows its caller keeps until the encode finishes. The
+    /// caller charges those rows, so the encoder charges nothing: the rows
+    /// it holds are the caller's, and it never opens a group's writers.
     pub(crate) fn with_rows_held_by_caller(mut self) -> Self {
         self.rows_held_by_caller = true;
+        self.held_charge = Charge::default();
         self
     }
 
@@ -1177,6 +1200,7 @@ impl PlannedBodyEncoder {
         self.held_rows += batch.num_rows();
         self.held_bytes += decoded_bytes(batch);
         self.held.push(batch.clone());
+        self.held_charge.to(self.held_bytes);
         // The bytes bound holds whoever keeps the rows.
         if self.held_rows >= self.plan.row_group_size
             || self.held_bytes >= self.plan.held_group_bytes
@@ -1214,7 +1238,8 @@ impl PlannedBodyEncoder {
             self.plan.encode_groups_together,
             &self.plan.scratch,
         )?
-        .holding_at_most(self.plan.held_group_bytes);
+        .holding_at_most(self.plan.held_group_bytes)
+        .charging(mem::take(&mut self.held_charge));
         if self.rows_held_by_caller {
             encoder = encoder.with_rows_held_by_caller();
         }
@@ -1390,6 +1415,7 @@ impl PassBodyEncoder {
                 held_bytes: 0,
                 open: None,
                 rows: 0,
+                held_charge: Charge::on(plan.budget.as_ref()),
             };
             fill(pass.clone(), &mut pass_writer)?;
             let (pass_rows, chunks) = pass_writer.close()?;
@@ -1437,6 +1463,8 @@ pub(crate) struct PassWriter<'a> {
     /// Each field's column writers, in field order, once made.
     open: Option<Vec<Vec<ArrowColumnWriter>>>,
     rows: usize,
+    /// The held rows and open writers, charged to the plan's budget.
+    held_charge: Charge,
 }
 
 impl PassWriter<'_> {
@@ -1455,12 +1483,15 @@ impl PassWriter<'_> {
             if self.held_bytes >= self.plan.held_group_bytes {
                 self.open_writers()?;
             }
-            return Ok(());
+        } else {
+            if self.open.is_none() {
+                self.open_writers()?;
+            }
+            self.write_open(batch)?;
         }
-        if self.open.is_none() {
-            self.open_writers()?;
-        }
-        self.write_open(batch)
+        self.held_charge
+            .set_with(|| self.held_bytes + writers_bytes(self.open.iter().flatten().flatten()));
+        Ok(())
     }
 
     /// Choose the dictionaries of the fields that have none chosen from the
@@ -1541,6 +1572,20 @@ impl PassWriter<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         Ok((self.rows, chunks))
     }
+}
+
+/// The bytes `writers` buffer: their pages and what their encoders hold.
+///
+/// In parquet 58, `memory_size` leaves out the data pages a dictionary
+/// column keeps until it closes, which `get_estimated_total_bytes` counts,
+/// so a writer is charged the larger of the two. Parquet 59 counts them in
+/// `memory_size` ([apache/arrow-rs#10020](https://github.com/apache/arrow-rs/pull/10020)):
+/// with arrow and parquet at 59, `memory_size` alone is the charge.
+fn writers_bytes<'a>(writers: impl IntoIterator<Item = &'a ArrowColumnWriter>) -> usize {
+    writers
+        .into_iter()
+        .map(|writer| writer.memory_size().max(writer.get_estimated_total_bytes()))
+        .sum()
 }
 
 /// Read back the just-written Parquet footer from `body_file`, decode its
@@ -2701,6 +2746,7 @@ mod tests {
             encode_groups_together: true,
             held_group_bytes: HELD_GROUP_BYTES,
             scratch: scratch_root(),
+            budget: None,
         }
     }
 
@@ -3694,6 +3740,141 @@ mod tests {
             Ok::<(), FooterError>(())
         });
         assert!(gap.is_err(), "passes that skip a field fail");
+    }
+
+    /// A merge's encoder charges the rows it holds to choose the
+    /// dictionaries, then its open writers' buffers, and gives them back
+    /// when it is done.
+    #[test]
+    fn a_merge_body_charges_what_it_holds_until_it_finishes() {
+        let (schema, batch) = mixed(3 * TEST_GROUP_ROWS + 123);
+        let budget = ConnectionMemoryBudget::measured();
+        let plan = BodyPlan {
+            budget: Some(Arc::clone(&budget)),
+            ..plan(&schema)
+        };
+        let mut encoder = PlannedBodyEncoder::new(&schema, plan);
+        let first = batch.slice(0, MIXED_WRITE_ROWS);
+        encoder.write_batch(&first).expect("write");
+        assert_eq!(budget.used(), decoded_bytes(&first), "the held rows");
+        for start in (MIXED_WRITE_ROWS..batch.num_rows()).step_by(MIXED_WRITE_ROWS) {
+            let len = MIXED_WRITE_ROWS.min(batch.num_rows() - start);
+            encoder
+                .write_batch(&batch.slice(start, len))
+                .expect("write");
+        }
+        assert!(budget.used() > 0, "a row group is held or being written");
+        encoder.finish().expect("finish");
+        assert_eq!(budget.used(), 0, "all given back");
+        assert!(budget.peak() >= decoded_bytes(&first));
+    }
+
+    /// After every write the encoder's charge is exactly the rows it holds
+    /// and its open writers' buffers, so it moves as groups open and close.
+    #[test]
+    fn a_merge_body_charge_is_its_held_rows_and_writers_after_each_write() {
+        let (schema, batch) = mixed(3 * TEST_GROUP_ROWS + 123);
+        let budget = ConnectionMemoryBudget::measured();
+        let plan = BodyPlan {
+            budget: Some(Arc::clone(&budget)),
+            // Each group's first rows open its writers, so they are open at
+            // the checks below.
+            held_group_bytes: 1,
+            ..plan(&schema)
+        };
+        let mut encoder = PlannedBodyEncoder::new(&schema, plan);
+        let mut charges = Vec::new();
+        let mut writers_seen = false;
+        for start in (0..batch.num_rows()).step_by(MIXED_WRITE_ROWS) {
+            let len = MIXED_WRITE_ROWS.min(batch.num_rows() - start);
+            encoder
+                .write_batch(&batch.slice(start, len))
+                .expect("write");
+            if let Some(body) = encoder.encoder.as_ref() {
+                let writers = writers_bytes(body.open.iter().flatten());
+                writers_seen |= writers > 0;
+                let holds = body.held_bytes + writers;
+                assert_eq!(budget.used(), holds, "after writing rows from {start}");
+                charges.push(holds);
+            }
+        }
+        assert!(writers_seen, "premise: writers were open at some check");
+        assert!(
+            charges.iter().any(|&charge| charge != charges[0]),
+            "premise: the charge moved while the encoder ran: {charges:?}"
+        );
+        encoder.finish().expect("finish");
+        assert_eq!(budget.used(), 0, "all given back");
+    }
+
+    /// A pass whose dictionaries are chosen on its first rows charges exactly
+    /// its open writers' buffers and the rows it still holds.
+    #[test]
+    fn a_pass_charges_exactly_its_writers_and_held_rows() {
+        let (schema, batch) = mixed(TEST_GROUP_ROWS);
+        let budget = ConnectionMemoryBudget::measured();
+        let plan = BodyPlan {
+            budget: Some(Arc::clone(&budget)),
+            // The first rows choose the dictionaries and open the writers.
+            held_group_bytes: 1,
+            ..plan(&schema)
+        };
+        let fields = schema.fields().len();
+        let mut encoder = PassBodyEncoder::new(&schema, plan).expect("encoder");
+        encoder
+            .write_row_group(
+                slice::from_ref(&(0..fields)),
+                |_, writer| -> Result<(), FooterError> {
+                    writer.write(&batch)?;
+                    let writers = writers_bytes(writer.open.iter().flatten().flatten());
+                    assert!(writers > 0, "premise: the pass's writers are open");
+                    assert_eq!(budget.used(), writer.held_bytes + writers);
+                    Ok(())
+                },
+            )
+            .expect("row group");
+        assert_eq!(budget.used(), 0, "all given back");
+        encoder.finish().expect("finish");
+    }
+
+    /// Rows the caller keeps for the whole encode are its to charge: the
+    /// encoder charges none of them.
+    #[test]
+    fn a_body_of_rows_its_caller_holds_charges_none_of_them() {
+        let (schema, batch) = mixed(3 * TEST_GROUP_ROWS + 123);
+        let budget = ConnectionMemoryBudget::measured();
+        let plan = BodyPlan {
+            budget: Some(Arc::clone(&budget)),
+            ..plan(&schema)
+        };
+        encode_parquet_body_planned(&schema, slice::from_ref(&batch), plan).expect("encode");
+        assert_eq!(budget.peak(), 0);
+    }
+
+    /// A pass charges the rows it holds and its writers' buffers while its
+    /// row group is written, and gives them back once the group closes.
+    #[test]
+    fn a_pass_charges_its_writers_until_its_row_group_closes() {
+        let (schema, batch) = mixed(TEST_GROUP_ROWS);
+        let budget = ConnectionMemoryBudget::measured();
+        let plan = BodyPlan {
+            budget: Some(Arc::clone(&budget)),
+            ..plan(&schema)
+        };
+        let fields = schema.fields().len();
+        let mut encoder = PassBodyEncoder::new(&schema, plan).expect("encoder");
+        encoder
+            .write_row_group(
+                slice::from_ref(&(0..fields)),
+                |_, writer| -> Result<(), FooterError> {
+                    writer.write(&batch)?;
+                    assert!(budget.used() > 0, "the pass holds what it wrote");
+                    Ok(())
+                },
+            )
+            .expect("row group");
+        assert_eq!(budget.used(), 0, "all given back");
+        encoder.finish().expect("finish");
     }
 
     /// The sizes the dictionary choice is made on, each candidate encoded on
