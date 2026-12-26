@@ -755,6 +755,28 @@ mod tests {
         );
     }
 
+    /// A superfile whose column holds no terms still summarizes it: folded
+    /// first or last, the part keeps the column and its range widens by
+    /// nothing.
+    #[test]
+    fn a_superfile_with_no_terms_keeps_the_column_and_widens_nothing() {
+        let mut empty = (*titled("x", "x")).clone();
+        let summary = empty.fts_summary.get_mut(&fid("title")).expect("titled");
+        summary.term_range = None;
+        let (empty, ranged) = (Arc::new(empty), titled("echo", "golf"));
+
+        for superfiles in [
+            [Arc::clone(&empty), Arc::clone(&ranged)],
+            [Arc::clone(&ranged), Arc::clone(&empty)],
+        ] {
+            let rollup = compute(&superfiles, &[], None).fts_summary_agg;
+            assert_eq!(
+                rollup.get(&fid("title")).map(|s| s.term_range.clone()),
+                Some(Some(("echo".into(), "golf".into())))
+            );
+        }
+    }
+
     /// A column some superfile of the part has no summary for (it was written
     /// before the column was indexed) has no rollup: the others' range would
     /// bound only their own terms.
