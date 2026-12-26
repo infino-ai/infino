@@ -132,7 +132,7 @@ use crate::{
         op_stats::{self, OpStatsCollector, timed_kernel},
         rss::{available_memory_bytes, status_anon_rss_bytes, total_memory_bytes},
     },
-    storage::{ContentPut, StorageError, StorageProvider, hedged},
+    storage::{ContentPut, ObjectMeta, StorageError, StorageProvider, hedged},
     superfile::{
         BuildError as SuperfileBuildError, FtsError, ReadError, SuperfileReader,
         builder::{
@@ -19058,7 +19058,7 @@ async fn put_new_hedged(
     storage: &dyn StorageProvider,
     uri: &str,
     bytes: Bytes,
-) -> Result<(), StorageError> {
+) -> Result<ContentPut, StorageError> {
     let len = bytes.len() as u64;
     let attempts = AtomicUsize::new(0);
     let hedge_sent = || attempts.load(Ordering::Relaxed) > 1;
@@ -19069,11 +19069,13 @@ async fn put_new_hedged(
         let (held, hedge_sent) = (&held, &hedge_sent);
         async move {
             match storage.put_content(uri, bytes).await? {
-                ContentPut::Created => Ok(()),
+                ContentPut::Created => Ok(ContentPut::Created),
                 // Once a hedge is out, a held answer is checked at once: an
                 // object that is there ends the race, rather than waiting out
                 // a stuck attempt whose PUT landed.
-                ContentPut::Held if hedge_sent() && is_stored(storage, uri, len).await => Ok(()),
+                ContentPut::Held if hedge_sent() && is_stored(storage, uri, len).await => {
+                    Ok(ContentPut::Held)
+                }
                 ContentPut::Held => {
                     held.store(true, Ordering::Relaxed);
                     Err(StorageError::PreconditionFailed { uri: uri.into() })
@@ -19082,19 +19084,20 @@ async fn put_new_hedged(
         }
     })
     .await;
-    let Err(error) = raced else {
-        return Ok(());
+    let error = match raced {
+        Ok(found) => return Ok(found),
+        Err(error) => error,
     };
     if !held.load(Ordering::Relaxed) {
         return Err(error);
     }
     if !hedge_sent() || is_stored(storage, uri, len).await {
-        return Ok(());
+        return Ok(ContentPut::Held);
     }
     // The key was just seen empty, so a held answer here is checked too.
     match storage.put_content(uri, bytes).await? {
-        ContentPut::Created => Ok(()),
-        ContentPut::Held if is_stored(storage, uri, len).await => Ok(()),
+        ContentPut::Created => Ok(ContentPut::Created),
+        ContentPut::Held if is_stored(storage, uri, len).await => Ok(ContentPut::Held),
         ContentPut::Held => Err(StorageError::PreconditionFailed { uri: uri.into() }),
     }
 }
@@ -19122,6 +19125,70 @@ pub(in crate::supertable) async fn put_content_at(
     reference: RoutingRef,
     bytes: Bytes,
 ) -> Result<RoutingRef, StorageError> {
+    let (reference, _) = put_or_find(storage, reference, bytes).await?;
+    Ok(reference)
+}
+
+/// Oldest a stored copy may be for a commit to name it without uploading it again. An object no
+/// manifest names can be deleted once the reclaim grace has passed since it was dropped, so the
+/// rest of that grace is what the commit has left to land. Not zero, so writers that keep cutting
+/// the same small object do not all upload it on every commit.
+pub(in crate::supertable) const REUSABLE_COPY_AGE: time::Duration = time::Duration::from_secs(30);
+
+/// [`put_content_at`] for an object no manifest may name. A copy found stored may be one another
+/// process dropped and is about to delete, so one older than [`REUSABLE_COPY_AGE`] is uploaded
+/// again: a sweep keeps a copy uploaded after its drop.
+pub(in crate::supertable) async fn put_content_fresh(
+    storage: &dyn StorageProvider,
+    reference: RoutingRef,
+    bytes: Bytes,
+) -> Result<RoutingRef, StorageError> {
+    let (reference, found) = put_or_find(storage, reference, bytes.clone()).await?;
+    // A copy that cannot be checked is uploaded again too.
+    if found == ContentPut::Held
+        && storage
+            .head(&reference.uri)
+            .await
+            .map_or(true, |stored| is_old_copy(&stored))
+    {
+        overwrite_content(storage, &reference.uri, bytes).await?;
+    }
+    Ok(reference)
+}
+
+/// Whether a stored copy is older than [`REUSABLE_COPY_AGE`]. One dated ahead of this clock was
+/// uploaded just now.
+pub(in crate::supertable) fn is_old_copy(stored: &ObjectMeta) -> bool {
+    stored
+        .last_modified
+        .elapsed()
+        .is_ok_and(|age| age > REUSABLE_COPY_AGE)
+}
+
+/// Write content-named `bytes` at `uri` whether or not a copy is there. A stuck PUT is hedged as
+/// in [`put_new_hedged`]; both attempts write the same bytes.
+pub(in crate::supertable) async fn overwrite_content(
+    storage: &dyn StorageProvider,
+    uri: &str,
+    bytes: Bytes,
+) -> Result<(), StorageError> {
+    match bytes.len() as u64 >= CONTENT_ADDRESSED_MULTIPART_THRESHOLD_BYTES {
+        true => put_superfile_multipart(storage, uri, bytes).await,
+        false => {
+            hedged(bytes.len() as u64, None, || {
+                storage.put_overwrite(uri, bytes.clone())
+            })
+            .await
+        }
+    }
+}
+
+/// Store `bytes` at `reference`, or find them stored there, and say which.
+async fn put_or_find(
+    storage: &dyn StorageProvider,
+    reference: RoutingRef,
+    bytes: Bytes,
+) -> Result<(RoutingRef, ContentPut), StorageError> {
     let RoutingRef { uri, content_hash } = reference;
     let len = bytes.len() as u64;
     let span = detail_span!("put_content_addressed", len = len);
@@ -19131,17 +19198,20 @@ pub(in crate::supertable) async fn put_content_at(
                 // A multipart upload overwrites unconditionally, so skip it when
                 // the hash-named object is already there.
                 if is_stored(storage, &uri, len).await {
-                    return Ok(());
+                    return Ok(ContentPut::Held);
                 }
-                put_superfile_multipart(storage, &uri, bytes).await
+                put_superfile_multipart(storage, &uri, bytes)
+                    .await
+                    .map(|()| ContentPut::Created)
             }
             false => put_new_hedged(storage, &uri, bytes).await,
         }
     };
     match put.instrument(span).await {
-        Ok(()) => Ok(RoutingRef { uri, content_hash }),
+        Ok(found) => Ok((RoutingRef { uri, content_hash }, found)),
+        // Perhaps by the PUT that failed, perhaps before it.
         Err(StorageError::TransientExhausted { .. }) if is_stored(storage, &uri, len).await => {
-            Ok(RoutingRef { uri, content_hash })
+            Ok((RoutingRef { uri, content_hash }, ContentPut::Held))
         }
         Err(e) => Err(e),
     }
@@ -20607,6 +20677,12 @@ mod tests {
             self.inner.put_atomic(uri, bytes).await
         }
         async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+            if uri.contains(self.held) {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                if self.first.swap(false, Ordering::SeqCst) {
+                    pending::<()>().await;
+                }
+            }
             self.inner.put_overwrite(uri, bytes).await
         }
         async fn put_if_match(
@@ -20623,6 +20699,22 @@ mod tests {
         async fn delete(&self, uri: &str) -> Result<(), StorageError> {
             self.inner.delete(uri).await
         }
+    }
+
+    /// Uploading an old copy again is hedged like its first upload.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_overwrite_is_answered_by_its_hedge() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = HeldFirstPutStorage::new(&dir, "hedged");
+        overwrite_content(&storage, "hedged/copy", Bytes::from_static(b"bytes"))
+            .await
+            .expect("the hedge answers");
+        assert_eq!(
+            storage.puts.load(Ordering::SeqCst),
+            2,
+            "one attempt held, one hedge"
+        );
+        storage.inner.head("hedged/copy").await.expect("stored");
     }
 
     /// A content-addressed PUT the store never answers is answered by its
