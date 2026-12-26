@@ -78,12 +78,16 @@ supertable:
 
   # How the Parquet body of a table with no full-text or vector index is
   # written. Unset keeps the defaults: 65536-row row groups, zstd(3) for
-  # every column. Codecs are named as Parquet names them: lz4_raw, snappy,
-  # zstd(1), uncompressed. A table with an index keeps the defaults.
+  # every column, no bloom filters. Codecs are named as Parquet names them:
+  # lz4_raw, snappy, zstd(1), uncompressed. `bloom_filters` writes a filter
+  # per row group for each non-float column without a dictionary, about two
+  # bytes a row, so an equality or IN lookup of a scattered value skips the
+  # row groups that don't hold it. A table with an index keeps the defaults.
   # sql_layout:
   #   row_group_rows: 262144
   #   numeric_compression: lz4_raw
   #   string_compression: zstd(3)
+  #   bloom_filters: true
 
 # Persistent storage wiring. Defaults to in-memory-only. Set
 # `backend: s3` plus `bucket` / `prefix` to make

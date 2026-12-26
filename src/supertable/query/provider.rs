@@ -7639,11 +7639,14 @@ impl TableProvider for SupertableProvider {
         // object storage, a round trip. In a file of one row group it can
         // save no more than that row group's reads of the same file, small
         // for the small files of small commits, so the filters are read only
-        // when some file of the scan holds more than one row group. The
+        // when some file of the scan holds more than one row group, and only
+        // for a `WHERE` they can answer: one holding an equality or an `IN`
+        // list (`<>` and `NOT IN` keep every row group a filter weighs). The
         // source reads them for every file of the scan or for none.
-        let bloom_filters = superfiles
-            .iter()
-            .any(|seg| seg.prepared.shape.row_counts.len() > 1);
+        let bloom_filters = filters.iter().any(asks_for_values)
+            && superfiles
+                .iter()
+                .any(|seg| seg.prepared.shape.row_counts.len() > 1);
         let mut source =
             ParquetSource::new(Arc::clone(&self.schema)).with_bloom_filter_on_read(bloom_filters);
         // Serve DataFusion's opener the index-complete footers the
@@ -7925,6 +7928,20 @@ impl TableProvider for SupertableProvider {
         }
         Ok(parquet)
     }
+}
+
+/// Whether `filter` holds an equality or an `IN` list, the comparisons a
+/// bloom filter can rule a row group out by.
+fn asks_for_values(filter: &Expr) -> bool {
+    filter
+        .exists(|node| {
+            Ok(match node {
+                Expr::BinaryExpr(binary) => binary.op == Operator::Eq,
+                Expr::InList(list) => !list.negated,
+                _ => false,
+            })
+        })
+        .unwrap_or(true)
 }
 
 /// Build a [`ParquetAccessPlan`] that skips this superfile's

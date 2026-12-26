@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
-//! A column of too many values for a dictionary is written with a bloom
-//! filter per row group, and an equality the filter rules out skips the row
-//! group: a probe for a value one row group of a superfile holds reads that
+//! With `supertable.sql_layout.bloom_filters` set, a column of too many
+//! values for a dictionary is written with a bloom filter per row group, and
+//! an equality the filter rules out skips the row group: a probe for a value one row group of a superfile holds reads that
 //! row group and hardly any of the superfile's others, and every probe, for
 //! a present value or an absent one, answers what the rows hold. (A
 //! superfile none of whose rows holds the value is ruled out whole by the
 //! table's own statistics, before its row groups are weighed.) Pinned to the
 //! Parquet scan, which reads the filters; a scan of kept decoded columns
-//! keeps the rows a `WHERE` matched instead.
+//! keeps the rows a `WHERE` matched instead. A `WHERE` the filters can't
+//! answer (`<>`) reads none of them.
 
 use std::{collections::HashSet, iter, sync::Arc};
 
@@ -18,7 +19,7 @@ use infino::{
     arrow_schema::{DataType, Field, Schema},
     connect_with,
     test_helpers::{
-        plans::{count_of, explain_text, plan_count},
+        plans::{count_of, explain_text, host_config, plan_count},
         xorshift,
     },
 };
@@ -38,6 +39,9 @@ const SEED: u64 = 0x5EED_B100_F11E;
 
 /// Probes for values rows hold, and for values none holds.
 const PROBES: usize = 12;
+
+/// The host config that has tables with no index write bloom filters.
+const BLOOM_FILTERS_ON: &str = "supertable:\n  sql_layout:\n    bloom_filters: true\n";
 
 /// How an analyzed plan counts the row groups bloom filters weighed, and how
 /// many they kept: `16 total → 1 matched`.
@@ -62,6 +66,14 @@ fn bloom_matched(plan: &str) -> usize {
 
 #[test]
 fn an_equality_a_bloom_filter_rules_out_skips_the_row_group() {
+    let config = host_config(BLOOM_FILTERS_ON);
+    // SAFETY: this is the only test in the binary and nothing else has
+    // started yet, so no other thread reads the environment.
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
+    assert_eq!(
+        infino::config::global().supertable.sql_layout.bloom_filters,
+        Some(true)
+    );
     let dir = TempDir::new().expect("tempdir");
     let conn = connect_with(
         dir.path().to_str().expect("utf-8 path"),
@@ -111,8 +123,15 @@ fn an_equality_a_bloom_filter_rules_out_skips_the_row_group() {
         .filter(|id| !present.contains(id))
         .take(PROBES)
         .collect();
-    for id in absent {
+    for &id in &absent {
         let sql = format!("SELECT count(*) AS n FROM t WHERE id = {id}");
         assert_eq!(count_of(&conn, &sql), 0, "{sql}");
     }
+    // `<>` keeps every row group a filter weighs: none is read.
+    let sql = format!("SELECT count(*) AS n FROM t WHERE id <> {}", absent[0]);
+    let plan = explain_text(&conn, "EXPLAIN ANALYZE", &sql);
+    assert!(
+        !plan.contains(BLOOM_PRUNED) || bloom_total(&plan) == 0,
+        "{sql}: {plan}"
+    );
 }

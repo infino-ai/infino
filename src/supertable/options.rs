@@ -1910,6 +1910,7 @@ pub(crate) struct SqlLayout {
     pub(crate) row_group_rows: Option<usize>,
     pub(crate) numeric: Option<Compression>,
     pub(crate) string: Option<Compression>,
+    pub(crate) bloom_filters: bool,
 }
 
 impl SqlLayout {
@@ -1937,16 +1938,18 @@ impl SqlLayout {
             row_group_rows: settings.row_group_rows,
             numeric: codec(&settings.numeric_compression)?,
             string: codec(&settings.string_compression)?,
+            bloom_filters: settings.bloom_filters.unwrap_or(false),
         })
     }
 
-    /// `builder` with this layout: its row-group size, and each column of
-    /// its schema in the codec of its kind (string and binary columns, or
-    /// the rest).
+    /// `builder` with this layout: its row-group size, its bloom filters, and
+    /// each column of its schema in the codec of its kind (string and binary
+    /// columns, or the rest).
     fn apply(&self, mut builder: BuilderOptions) -> BuilderOptions {
         if let Some(rows) = self.row_group_rows {
             builder.row_group_size = rows;
         }
+        builder.bloom_filters = self.bloom_filters;
         builder.column_compression = builder
             .schema
             .fields()
@@ -2781,6 +2784,7 @@ supertable:
             row_group_rows: Some(LAYOUT_ROW_GROUP_ROWS),
             numeric_compression: Some("lz4_raw".to_owned()),
             string_compression: Some("zstd(1)".to_owned()),
+            bloom_filters: Some(true),
         };
         let layout = SqlLayout::from_settings(&settings).expect("layout");
         let schema = Arc::new(Schema::new(vec![
@@ -2793,6 +2797,7 @@ supertable:
         plain.sql_layout = layout.clone();
         let bo = builder_options_for(&plain.table_schema, &plain);
         assert_eq!(bo.row_group_size, LAYOUT_ROW_GROUP_ROWS);
+        assert!(bo.bloom_filters);
         let codecs: HashMap<String, Compression> = bo.column_compression.into_iter().collect();
         assert_eq!(codecs.get("n"), Some(&Compression::LZ4_RAW));
         assert_eq!(
@@ -2806,6 +2811,7 @@ supertable:
         let bo = builder_options_for(&indexed.table_schema, &indexed);
         assert_ne!(bo.row_group_size, LAYOUT_ROW_GROUP_ROWS);
         assert!(bo.column_compression.is_empty());
+        assert!(!bo.bloom_filters);
 
         for bad in [
             SqlLayoutSettings {

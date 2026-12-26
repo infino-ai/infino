@@ -985,6 +985,9 @@ pub(crate) struct BodyPlan {
     pub(crate) compression: Compression,
     /// Columns written in a codec of their own instead of [`Self::compression`].
     pub(crate) column_compression: Vec<(String, Compression)>,
+    /// Whether the columns written without a dictionary get bloom filters
+    /// ([`bloom_columns`]).
+    pub(crate) bloom_filters: bool,
     /// Rows per row group; also the rows the choice is measured on.
     pub(crate) row_group_size: usize,
     /// Flat top-level columns whose dictionary may be dropped.
@@ -1007,6 +1010,15 @@ pub(crate) struct BodyPlan {
 }
 
 impl BodyPlan {
+    /// The columns of `plain` this plan writes bloom filters for: none
+    /// unless the plan writes them ([`bloom_columns`]).
+    fn bloom_columns(&self, schema: &Schema, plain: &[String]) -> Vec<String> {
+        match self.bloom_filters {
+            true => bloom_columns(schema, plain),
+            false => Vec::new(),
+        }
+    }
+
     /// The candidates written without a dictionary, for a body whose first
     /// rows are the batches of `sample`, in order.
     fn choose(
@@ -1073,7 +1085,7 @@ impl BodyPlan {
                 self.row_group_size,
                 &limits,
                 plain,
-                &bloom_columns(schema, plain),
+                &self.bloom_columns(schema, plain),
                 &self.column_compression,
             ))
         };
@@ -1260,7 +1272,7 @@ impl PlannedBodyEncoder {
             self.plan.row_group_size,
             &self.plan.page_size_limits(),
             &plain_columns,
-            &bloom_columns(&self.schema, &plain_columns),
+            &self.plan.bloom_columns(&self.schema, &plain_columns),
             &self.plan.column_compression,
             self.plan.encode_groups_together,
             &self.plan.scratch,
@@ -2749,6 +2761,7 @@ mod tests {
         BodyPlan {
             compression: Compression::ZSTD(ZstdLevel::try_new(3).expect("valid zstd level")),
             column_compression: Vec::new(),
+            bloom_filters: true,
             row_group_size: TEST_GROUP_ROWS,
             dictionary_candidates: schema.fields().iter().map(|f| f.name().clone()).collect(),
             column_page_size_limits: Vec::new(),

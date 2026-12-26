@@ -309,10 +309,11 @@ pub struct SupertableSettings {
 }
 
 /// How the Parquet body of a table with no full-text or vector index is
-/// written: its row-group size, and the codec of its numeric and of its
-/// string columns. Each unset field keeps the engine's default (65,536-row
-/// row groups, zstd level 3). A table with an index keeps the defaults,
-/// which its index sections are laid out against.
+/// written: its row-group size, the codec of its numeric and of its string
+/// columns, and whether it writes bloom filters. Each unset field keeps the
+/// engine's default (65,536-row row groups, zstd level 3, no bloom filters).
+/// A table with an index keeps the defaults, which its index sections are
+/// laid out against.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SqlLayoutSettings {
@@ -323,6 +324,13 @@ pub struct SqlLayoutSettings {
     pub numeric_compression: Option<String>,
     /// Codec of every string and binary column, named the same way.
     pub string_compression: Option<String>,
+    /// Whether every non-float column written without a dictionary gets a
+    /// Parquet bloom filter per row group, at a 1% false-positive rate. A
+    /// filter lets an equality or `IN` lookup of a value skip the row groups
+    /// that don't hold it, which their min/max can't rule out for scattered
+    /// values such as ids; it costs about two bytes per row of such a
+    /// column. Off unless set.
+    pub bloom_filters: Option<bool>,
 }
 
 /// When the engine verifies a superfile's stored checksums.

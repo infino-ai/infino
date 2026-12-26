@@ -100,12 +100,15 @@ pub fn plan_count(plan: &str, metric: &str) -> usize {
 /// anything reads the configuration (read, with the cache, once per
 /// process), and keeps it for the whole test.
 pub fn decoded_columns_config(bytes: u64) -> TempDir {
+    host_config(&format!("memory:\n  decoded_column_cache_bytes: {bytes}\n"))
+}
+
+/// A new directory holding the host config `yaml`. A test binary points
+/// `XDG_CONFIG_HOME` at it first, before anything reads the configuration
+/// (read once per process), and keeps it for the whole test.
+pub fn host_config(yaml: &str) -> TempDir {
     let dir = TempDir::new().expect("config dir");
     fs::create_dir_all(dir.path().join("infino")).expect("config dir");
-    fs::write(
-        dir.path().join("infino/config.yaml"),
-        format!("memory:\n  decoded_column_cache_bytes: {bytes}\n"),
-    )
-    .expect("config file");
+    fs::write(dir.path().join("infino/config.yaml"), yaml).expect("config file");
     dir
 }
