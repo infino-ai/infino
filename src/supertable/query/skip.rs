@@ -55,7 +55,10 @@ use crate::{
         vector::distance::{Metric, distance},
     },
     supertable::{
-        manifest::{ManifestSnapshot, ScalarStatsAgg, SuperfileEntry, summaries::ExactLiterals},
+        manifest::{
+            ManifestSnapshot, ScalarStatsAgg, SuperfileEntry, summaries::ExactLiterals,
+            term_range::prefix_upper_bound,
+        },
         query::candidate::{integer_literal, scalar_str},
         schema::{FieldId, map::Resolution},
     },
@@ -115,7 +118,8 @@ pub fn fts_bloom_skip(
 /// against the term dictionary.
 ///
 /// An empty `prefix` (every term matches) short-circuits to
-/// all-keep.
+/// all-keep. The prefix's upper bound is computed once for every
+/// superfile.
 ///
 /// [`FtsSummaryAgg::may_match_prefix`]: crate::supertable::manifest::FtsSummaryAgg::may_match_prefix
 pub fn fts_prefix_skip(
@@ -126,13 +130,14 @@ pub fn fts_prefix_skip(
     if prefix.is_empty() {
         return vec![true; superfiles.len()];
     }
+    let upper = prefix_upper_bound(prefix);
     superfiles
         .iter()
         .map(|entry| match entry.fts_summary.get(&column) {
             None => true,
             // `may_match_prefix` returns false for a `None` range (0-term
             // superfile — nothing matches, prune).
-            Some(summary) => summary.may_match_prefix(prefix),
+            Some(summary) => summary.may_match_prefix(prefix, upper.as_deref()),
         })
         .collect()
 }

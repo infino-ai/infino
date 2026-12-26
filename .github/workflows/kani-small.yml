@@ -1,10 +1,10 @@
 name: Kani proofs (small sets)
 
-# Bounded proofs (`make kani`) of small decoders and order keys: for every
-# input inside each proof's bounds, the code matches its reference and never
-# panics, overflows or indexes out of bounds. The bit-stream proofs have
-# their own workflow (kani.yml): they take hours, and a change here should
-# not start them.
+# Bounded proofs (`make kani`) of small decoders, order keys and skip
+# decisions: for every input inside each proof's bounds, the code matches its
+# reference and never panics, overflows or indexes out of bounds. The
+# bit-stream proofs have their own workflow (kani.yml): they take hours, and a
+# change here should not start them.
 #
 # One matrix entry per set of proofs, so a heavy set never slows a light one.
 # Adding a set: add the files its proofs read to the paths below, and give
@@ -19,6 +19,11 @@ on:
       - "src/utils/varint/**"
       - "src/superfile/range.rs"
       - "src/superfile/range/**"
+      - "src/supertable/manifest/term_range.rs"
+      - "src/supertable/manifest/term_range/**"
+      - "src/supertable/manifest/term_index/level_head.rs"
+      - "src/supertable/manifest/term_index/level_head/**"
+      - "src/supertable/manifest/term_index/tier.rs"
       - ".github/workflows/kani-small.yml"
   workflow_dispatch:
 
@@ -48,6 +53,9 @@ jobs:
           - name: varint and range keys
             harnesses: "--harness utils::varint::proofs:: --harness superfile::range::proofs::"
             count: 10
+          - name: prefix pruning and head cut
+            harnesses: "--harness supertable::manifest::term_range::proofs:: --harness supertable::manifest::term_index::level_head::proofs::"
+            count: 8
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

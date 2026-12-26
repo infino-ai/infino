@@ -106,11 +106,13 @@ is merged. The individual targets:
 | `make bench` / `make bench-quick` | custom harness benches (`bench-quick` for a fast pass) |
 | `make miri` | language-level UB detection on the FTS surface (nightly) |
 | `make asan` | LLVM AddressSanitizer on the FTS surface (nightly) |
-| `make kani` | Kani proofs that the bit-stream readers and writers in `src/superfile/bits.rs`, the varint codec and the range keys match their references |
+| `make kani` | Kani proofs that the bit-stream readers and writers in `src/superfile/bits.rs`, the varint codec and the range keys match their references, that prefix pruning never skips a match, and that a term's head cut keeps its best documents with a floor none of the dropped ones pass |
 
 If your change touches any `unsafe` code, also run `make miri` and
-`make asan`. If it touches `src/superfile/bits.rs`, `src/utils/varint.rs`
-or `src/superfile/range.rs`, a Kani workflow runs their proofs on your PR.
+`make asan`. If it touches `src/superfile/bits.rs`, `src/utils/varint.rs`,
+`src/superfile/range.rs`, `src/supertable/manifest/term_range.rs` or
+`src/supertable/manifest/term_index/level_head.rs`, a Kani workflow runs
+their proofs on your PR.
 The bit-stream proofs take about 10 CPU-hours locally and one needs up to
 13 GB, so pick proofs with
 `make kani KANI_ARGS="--harness superfile::bits::proofs::w63::"`.

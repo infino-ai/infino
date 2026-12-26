@@ -11,11 +11,12 @@
 //!
 //! A prefix `p` matches some term in the superfile iff the half-open
 //! lex interval `[p, prefix_upper_bound(p))` overlaps the
-//! superfile's `[min_term, max_term]`. The two helpers below — one
-//! to compute `prefix_upper_bound` and one to check overlap — are
-//! the entire skip operation; the manifest's superfile list scan
-//! does this comparison once per superfile, before any byte of
-//! payload is touched.
+//! superfile's `[min_term, max_term]`. The helpers below, one to
+//! compute `prefix_upper_bound` and one to check overlap, are the
+//! entire skip operation. The superfile skip runs the check once per
+//! superfile and the part skip once per part, both before any byte
+//! of payload is touched, and both through one overlap check,
+//! [`prefix_overlaps_range`], with the bound computed once per query.
 //!
 //! # Edge cases
 //!
@@ -25,8 +26,8 @@
 //!   (you can't increment past `0xFF`); only terms that are
 //!   exactly `prefix` or are lex-greater starting with all-`0xFF`
 //!   bytes can match. The helper returns `None` to signal "no
-//!   upper bound exists" and the overlap predicate falls back to
-//!   `min_term <= prefix <= max_term`.
+//!   upper bound exists", and a range overlaps when it does not
+//!   end before the prefix: `prefix <= max_term`.
 //! - **Trailing `0xFF` bytes** in the prefix: stripped before
 //!   incrementing the last non-`0xFF` byte. Example:
 //!   `prefix_upper_bound([0xFE, 0xFF, 0xFF]) == Some([0xFF])`.
@@ -68,45 +69,42 @@ pub fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Whether some term in `[min_term, max_term]` could start with
-/// `prefix`.
+/// `prefix`, given `upper`, the prefix's [`prefix_upper_bound`]. A caller
+/// checks many ranges against one prefix, so it computes the bound once
+/// and passes it to each check.
 ///
-/// Concretely: the half-open interval `[prefix,
-/// prefix_upper_bound(prefix))` overlaps the superfile's closed
-/// interval `[min_term, max_term]`.
+/// The strings starting with `prefix` run from `prefix` up to `upper`, or
+/// on without end when there is no upper bound. They overlap `[min_term,
+/// max_term]` when the range does not end before `prefix` and does not
+/// start at or past `upper`. An empty prefix has no upper bound and every
+/// string is at or past it, so every range overlaps.
 ///
-/// Used by the prefix-query skip helper to decide whether to fan
-/// out into a superfile. False positives over-fetch (superfile is
-/// scanned but no term matches) — acceptable. False negatives
-/// under-fetch — never allowed; would silently drop matching
-/// terms.
-pub fn prefix_overlaps_range(prefix: &[u8], min_term: &[u8], max_term: &[u8]) -> bool {
-    // Empty prefix matches every term.
-    if prefix.is_empty() {
-        return true;
-    }
-    // The superfile's max term must be ≥ the prefix itself, OR
-    // start with the prefix. Equivalently: max_term must be ≥ prefix
-    // when compared lex.
-    if max_term < prefix {
-        return false;
-    }
-    // Now check the upper-bound side.
-    match prefix_upper_bound(prefix) {
-        // No upper bound exists (all-0xFF prefix). Then the only
-        // terms that could match are ones lex-≥ prefix and made up
-        // of bytes ≤ 0xFF — every byte is ≤ 0xFF, so any term ≥
-        // prefix could match. Combined with the max ≥ prefix check
-        // above, this means: overlap iff max_term ≥ prefix, which
-        // we just confirmed.
-        None => true,
-        // Standard case: overlap iff min_term < upper.
-        Some(upper) => min_term < upper.as_slice(),
-    }
+/// False positives over-fetch (a superfile is scanned but no term
+/// matches), which is acceptable. False negatives would silently drop
+/// matching terms, so they are never allowed.
+pub(crate) fn prefix_overlaps_range(
+    prefix: &[u8],
+    upper: Option<&[u8]>,
+    min_term: &[u8],
+    max_term: &[u8],
+) -> bool {
+    prefix <= max_term && upper.is_none_or(|upper| min_term < upper)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`prefix_overlaps_range`] with the prefix's own upper bound, as the
+    /// skips call it.
+    fn overlaps(prefix: &[u8], min_term: &[u8], max_term: &[u8]) -> bool {
+        prefix_overlaps_range(
+            prefix,
+            prefix_upper_bound(prefix).as_deref(),
+            min_term,
+            max_term,
+        )
+    }
 
     // ---- prefix_upper_bound ---------------------------------------
 
@@ -213,53 +211,53 @@ mod tests {
 
     #[test]
     fn empty_prefix_overlaps_any_range() {
-        assert!(prefix_overlaps_range(b"", b"alpha", b"omega"));
-        assert!(prefix_overlaps_range(b"", b"\x00", b"\xFF"));
-        assert!(prefix_overlaps_range(b"", b"x", b"x"));
+        assert!(overlaps(b"", b"alpha", b"omega"));
+        assert!(overlaps(b"", b"\x00", b"\xFF"));
+        assert!(overlaps(b"", b"x", b"x"));
     }
 
     #[test]
     fn prefix_inside_range_overlaps() {
         // superfile's terms are in [b"checkin", b"checkout"], prefix
         // "check" should overlap.
-        assert!(prefix_overlaps_range(b"check", b"checkin", b"checkout"));
+        assert!(overlaps(b"check", b"checkin", b"checkout"));
         // Single-term superfile matching the prefix.
-        assert!(prefix_overlaps_range(b"err", b"errand", b"errand"));
+        assert!(overlaps(b"err", b"errand", b"errand"));
     }
 
     #[test]
     fn prefix_above_max_term_does_not_overlap() {
         // superfile terms ≤ "alpha", prefix "beta" can't appear.
-        assert!(!prefix_overlaps_range(b"beta", b"a", b"alpha"));
-        assert!(!prefix_overlaps_range(b"zzz", b"a", b"y"));
+        assert!(!overlaps(b"beta", b"a", b"alpha"));
+        assert!(!overlaps(b"zzz", b"a", b"y"));
     }
 
     #[test]
     fn prefix_below_min_term_does_not_overlap() {
         // superfile terms ≥ "g", prefix "a" can't appear (since
         // every "a..." is < "g").
-        assert!(!prefix_overlaps_range(b"a", b"g", b"z"));
-        assert!(!prefix_overlaps_range(b"abc", b"def", b"xyz"));
+        assert!(!overlaps(b"a", b"g", b"z"));
+        assert!(!overlaps(b"abc", b"def", b"xyz"));
     }
 
     #[test]
     fn prefix_equals_min_term_overlaps() {
         // Superfile min is exactly the prefix.
-        assert!(prefix_overlaps_range(b"err", b"err", b"erz"));
+        assert!(overlaps(b"err", b"err", b"erz"));
     }
 
     #[test]
     fn prefix_equals_max_term_overlaps() {
         // Superfile max is exactly the prefix.
-        assert!(prefix_overlaps_range(b"err", b"a", b"err"));
+        assert!(overlaps(b"err", b"a", b"err"));
     }
 
     #[test]
     fn all_ff_prefix_overlaps_when_max_is_at_least_prefix() {
         // No upper bound exists; overlap iff max ≥ prefix.
-        assert!(prefix_overlaps_range(&[0xFF], &[0xFF], &[0xFF]));
-        assert!(prefix_overlaps_range(&[0xFF], &[0x80], &[0xFF, 0xFF]));
-        assert!(!prefix_overlaps_range(&[0xFF], &[0x00], &[0xFE]));
+        assert!(overlaps(&[0xFF], &[0xFF], &[0xFF]));
+        assert!(overlaps(&[0xFF], &[0x80], &[0xFF, 0xFF]));
+        assert!(!overlaps(&[0xFF], &[0x00], &[0xFE]));
     }
 
     #[test]
@@ -296,7 +294,7 @@ mod tests {
                 max,
             );
             assert!(
-                prefix_overlaps_range(prefix, min, max),
+                overlaps(prefix, min, max),
                 "false negative for [{:?}, {:?}], planted {:?}",
                 min,
                 max,
@@ -310,19 +308,14 @@ mod tests {
         // prefix [0xFE, 0xFF, 0xFF] → upper [0xFF]. Superfiles whose
         // min is < [0xFF] and max ≥ [0xFE, 0xFF, 0xFF] overlap.
         let p = &[0xFE, 0xFF, 0xFF];
-        assert!(prefix_overlaps_range(
-            p,
-            &[0xFE, 0xFF, 0xFF],
-            &[0xFE, 0xFF, 0xFF],
-        ));
-        assert!(prefix_overlaps_range(p, &[0xFE, 0x00], &[0xFE, 0xFF, 0xFF]));
+        assert!(overlaps(p, &[0xFE, 0xFF, 0xFF], &[0xFE, 0xFF, 0xFF],));
+        assert!(overlaps(p, &[0xFE, 0x00], &[0xFE, 0xFF, 0xFF]));
         // max below prefix → no overlap.
-        assert!(!prefix_overlaps_range(
-            p,
-            &[0xFE, 0x00],
-            &[0xFE, 0xFE, 0xFF]
-        ));
+        assert!(!overlaps(p, &[0xFE, 0x00], &[0xFE, 0xFE, 0xFF]));
         // min ≥ upper bound [0xFF] → no overlap.
-        assert!(!prefix_overlaps_range(p, &[0xFF], &[0xFF, 0xFF]));
+        assert!(!overlaps(p, &[0xFF], &[0xFF, 0xFF]));
     }
 }
+
+#[cfg(kani)]
+mod proofs;
