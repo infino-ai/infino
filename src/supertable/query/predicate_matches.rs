@@ -281,7 +281,11 @@ pub(crate) fn predicate_key(predicate: &Arc<dyn PhysicalExpr>) -> Option<Predica
 #[cfg(test)]
 mod tests {
     use datafusion::{
-        arrow::datatypes::{DataType, Field, Schema},
+        arrow::{
+            array::{ListArray, StringArray},
+            buffer::OffsetBuffer,
+            datatypes::{DataType, Field, Schema},
+        },
         common::{ScalarValue, config::ConfigOptions},
         functions::string,
         logical_expr::Operator,
@@ -289,11 +293,6 @@ mod tests {
             ScalarFunctionExpr,
             expressions::{binary, col, in_list, lit},
         },
-    };
-
-    use datafusion::arrow::{
-        array::{ListArray, StringArray},
-        buffer::OffsetBuffer,
     };
 
     use super::*;
