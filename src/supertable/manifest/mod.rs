@@ -4187,11 +4187,18 @@ fn rebuild_part_and_entry(
     // count while the section written for it keeps them; the list-level
     // pruner would then skip the part for a value only that row holds.
     let _held = ensure_statistics_readable(&new_superfiles)?;
-    let aggregates = aggregates::compute(&new_superfiles, base_part);
+    let mut aggregates = aggregates::compute(&new_superfiles, base_part);
     let superfiles = old_superfiles
         .into_iter()
         .chain(new_superfiles)
         .collect::<Vec<_>>();
+    // From every superfile the part holds, not from the entry it replaces:
+    // a list may record a term range that leaves out the part's earlier
+    // superfiles, or none, and folding onto that would keep it. The pruner
+    // would then skip the part for a prefix only those superfiles hold.
+    if base_part.is_some() {
+        aggregates.fts_summary_agg = Arc::new(aggregates::fts_summary_agg(&superfiles));
+    }
     // The part's id goes into its section too, so no rebuild writes a
     // section byte-identical to one an earlier rebuild wrote.
     let part_id = PartId::new_v4();
@@ -11938,6 +11945,49 @@ mod tests {
         let distinct: HashSet<&String> = keys.iter().collect();
         assert_eq!(distinct.len(), keys.len(), "each object PUT once: {keys:?}");
         assert!(keys.contains(&entry.uri));
+    }
+
+    /// Adding a superfile to a part records the term range of every
+    /// superfile in it, whatever the entry it replaces recorded: the whole
+    /// range, one that leaves out an earlier superfile, or none.
+    #[test]
+    fn a_rebuilt_part_s_term_range_covers_every_superfile() {
+        let with_title_terms = |min: &[u8], max: &[u8]| {
+            let mut entry = (*make_new_entry(10)).clone();
+            entry.fts_summary.insert(
+                fid("title"),
+                FtsSummaryAgg {
+                    term_range: Some((min.to_vec(), max.to_vec())),
+                    ..FtsSummaryAgg::default()
+                },
+            );
+            Arc::new(entry)
+        };
+        let old = vec![
+            with_title_terms(b"apple", b"fig"),
+            with_title_terms(b"kiwi", b"mango"),
+        ];
+        let (written, _) =
+            rebuild_part_and_entry(vec![], old.clone(), None, false).expect("first part");
+        let whole = Arc::clone(&written.fts_summary_agg);
+        let narrow = Arc::new(old[1].fts_summary.clone().into_iter().collect());
+        for recorded in [whole, narrow, Arc::default()] {
+            let mut base = written.clone();
+            base.fts_summary_agg = recorded;
+            let (rebuilt, _) = rebuild_part_and_entry(
+                old.clone(),
+                vec![with_title_terms(b"quince", b"zebra")],
+                Some(&base),
+                false,
+            )
+            .expect("rebuild");
+            assert_eq!(
+                rebuilt.fts_summary_agg[&fid("title")].term_range,
+                Some((b"apple".to_vec(), b"zebra".to_vec())),
+                "recorded before: {:?}",
+                base.fts_summary_agg
+            );
+        }
     }
 
     /// A part with vector summaries encodes a slimmer routing form, so its

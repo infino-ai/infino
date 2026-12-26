@@ -218,7 +218,8 @@ fn scalar_stats_agg(superfiles: &[Arc<SuperfileEntry>]) -> ScalarRollup {
 // FTS summary aggregate: fold the superfiles' summaries.
 // ---------------------------------------------------------
 
-fn fts_summary_agg(superfiles: &[Arc<SuperfileEntry>]) -> BTreeMap<FieldId, FtsSummaryAgg> {
+/// The per-column full-text summaries of a part holding `superfiles`.
+pub fn fts_summary_agg(superfiles: &[Arc<SuperfileEntry>]) -> BTreeMap<FieldId, FtsSummaryAgg> {
     // Fold each superfile's per-column summary together via
     // `FtsSummaryAgg::merge` — bloom bit-OR union (exact for the "any
     // superfile contained this term" semantic, since the block-and-mask
