@@ -47,7 +47,10 @@ use datafusion::{
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
         session_state::SessionStateBuilder,
     },
-    physical_optimizer::optimizer::PhysicalOptimizer,
+    physical_optimizer::{
+        PhysicalOptimizerRule, aggregate_statistics::AggregateStatistics,
+        optimizer::PhysicalOptimizer,
+    },
     prelude::{SessionConfig, SessionContext},
 };
 use tracing::warn;
@@ -57,6 +60,7 @@ use crate::{
     storage::error_chain,
     supertable::{
         query::{
+            aggregate_statistics::AggregateStatisticsWithoutJoins,
             filter_in_scan::FilterIntoCachedScan,
             id_order::IdOrderUnderTopK,
             join_build_size::{RightSizeJoinBuild, RightSizeSortInput},
@@ -348,7 +352,14 @@ pub(crate) fn budgeted_session_context(
     //  - `ReadAheadUnderLimit` last, once DataFusion has placed every limit,
     //    to mark the scans a `LIMIT` or top-k can stop early, so their
     //    read-ahead holds to what they read.
+    // And one of DataFusion's replaced in its place: `AggregateStatistics` by
+    // `AggregateStatisticsWithoutJoins`, which keeps it from answering an
+    // aggregate over a join from statistics the join copied from its inputs.
     let mut rules = PhysicalOptimizer::new().rules;
+    let replaced = AggregateStatistics::new();
+    if let Some(rule) = rules.iter_mut().find(|rule| rule.name() == replaced.name()) {
+        *rule = Arc::new(AggregateStatisticsWithoutJoins);
+    }
     rules.insert(0, Arc::new(RowFilterUnderTopK));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
     rules.push(Arc::new(RightSizeJoinBuild));

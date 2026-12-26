@@ -19,6 +19,7 @@
 //! [`skip`] holds the manifest-only skip helpers (bloom +
 //! term-range + centroid) shared across the query paths.
 
+pub(crate) mod aggregate_statistics;
 pub mod candidate;
 pub(crate) mod column_cache;
 pub mod covered_agg;
