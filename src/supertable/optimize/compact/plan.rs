@@ -31,9 +31,12 @@ use crate::{
     config::CompactionSettings,
     superfile::{
         builder::{
-            DEFAULT_ROW_GROUP_ROWS, MERGE_COLUMN_BYTES, MERGE_DECODED_WINDOW_BYTES,
-            MERGE_GATHERED_READ_BYTES, PARALLEL_MERGE_MAX_ROWS, PASS_FIELDS,
+            DECODE_BATCH_BYTES, DECODED_AHEAD_BYTES, DEFAULT_ROW_GROUP_ROWS, MERGE_COLUMN_BYTES,
+            MERGE_DECODED_WINDOW_BYTES, MERGE_GATHERED_READ_BYTES, PARALLEL_MERGE_MAX_ROWS,
+            PASS_FIELDS, REORDER_TERMS_PER_DOC, reorder_choice_bytes,
         },
+        format::footer::ROW_GROUPS_ENCODED_TOGETHER,
+        fts::sorted_merge::column_merge_bytes,
         vector::reservoir::training_rows_at_most,
     },
     supertable::manifest::{list::DrainedVersionRanges, listed_once},
@@ -47,6 +50,11 @@ pub(super) const MIB: u64 = 1024 * 1024;
 pub(crate) fn max_merge_input_bytes(cfg: &CompactionSettings) -> u64 {
     cfg.max_merge_input_mb.saturating_mul(MIB)
 }
+
+/// Bytes a full-text term is taken to hold, as no summary records term
+/// lengths: a word of natural-language text. A table of longer tokens
+/// holds more than its estimate counts for them.
+const ASSUMED_TERM_BYTES: u64 = 8;
 
 /// Bytes an indexed merge keeps per row of its output while it runs: the
 /// survivor numbering of every input row, the document order it chooses,
@@ -82,28 +90,29 @@ pub(crate) const OFFSET_INDEXED_CHUNK_BYTES: u64 = 512;
 /// back for the commit; those pages are charged from start to finish, unless
 /// the merge is [`Self::reclaimable`].
 ///
-/// Its rows pass through decoded, a window at a time bounded by bytes:
-/// however many rows it has and however large they decode, it holds at
-/// most [`MERGE_DECODED_WINDOW_BYTES`] of them. A merge with fewer holds
-/// them all, charged at what a row of the table decodes to at the least: a
-/// null string is still an offset, so a row of a table thousands of
-/// columns wide decodes to tens of kilobytes however few of them it fills,
-/// which its stored bytes, a bit per null, say nothing of. The floor says
-/// nothing of the values a row holds either (a repeated value is a few bits
-/// stored and its whole length decoded), so a small merge of large rows can
-/// hold more than it is charged, by the window at the most; the host
-/// reading, as the merge's allocations land, covers the difference.
+/// What it charges the connection budget is [`Self::charge`]. Its rows pass
+/// through decoded, held in the row groups the body encoder encodes
+/// together and in the batches decoded ahead of it, never more than
+/// [`MERGE_DECODED_WINDOW_BYTES`] of them. A row is what its inputs' footers
+/// say it decodes to ([`InputWidths::decoded_row`]), else the table's null
+/// row plus its share of the stored bytes; a wide table's rows pass
+/// [`PASS_FIELDS`] columns at a time, so only that share of a row is held.
+/// Once its rows are written, a full-text merge merges its postings
+/// ([`Self::postings_merge_bytes`]). Beside either, an indexed merge keeps
+/// its reorder maps, and a full-text one chooses its document order first,
+/// the larger of the two counted.
 ///
 /// Beside its rows, a merge keeps a writer and a decoder for each column it
 /// writes at once: every column of a narrow table, [`PASS_FIELDS`] of a
-/// wide one however wide, [`MERGE_COLUMN_BYTES`] each.
+/// wide one however wide, [`MERGE_COLUMN_BYTES`] each. These and its
+/// inputs' footers it holds uncharged.
 ///
 /// A merge writing its rows in an order of its own, a vector-indexed
-/// table's, keeps more. It holds a pass's input rows as it reads them
-/// beside the window ([`MERGE_GATHERED_READ_BYTES`]), and the order and
-/// each row's place in its input ([`GATHERED_MERGE_ROW_BYTES`] a row). It
-/// reads every input through a footer with an offset index, one
-/// [`OFFSET_INDEXED_CHUNK_BYTES`] for each column of each input row group.
+/// table's, keeps more. It holds a pass's input rows as it reads them, up
+/// to [`MERGE_GATHERED_READ_BYTES`], and the order and each row's place in
+/// its input ([`GATHERED_MERGE_ROW_BYTES`] a row). It reads every input
+/// through a footer with an offset index, one [`OFFSET_INDEXED_CHUNK_BYTES`]
+/// for each column of each input row group, uncharged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct MergeMemory {
     /// What one row of the table decodes to at the least
@@ -114,6 +123,9 @@ pub(crate) struct MergeMemory {
     pub(crate) fields: u64,
     /// Whether merges keep per-row bookkeeping: the table has an index.
     pub(crate) indexed: bool,
+    /// Whether merges choose a document order for the table's full-text
+    /// columns: the table has one.
+    pub(crate) fts: bool,
     /// Whether merges write their rows in an order of their own, the one
     /// the cells of a vector index give: the table has a vector index.
     pub(crate) gathered: bool,
@@ -130,12 +142,29 @@ pub(crate) struct MergeMemory {
     pub(crate) limit: Option<u64>,
 }
 
+/// What the inputs of one merge tell its estimate beyond the manifest's
+/// sizes, read at admission from their footers and summaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InputWidths {
+    /// The most a row of any input decodes to, as the merge sizes its
+    /// decoded batches by it. `None` where no footer was read.
+    pub(crate) decoded_row: Option<u64>,
+    /// Tokens the inputs' full-text columns hold. `None` where unknown.
+    pub(crate) fts_tokens: Option<u64>,
+    /// Distinct terms the inputs' full-text columns hold, a term counted
+    /// once for each input holding it. `None` where unknown.
+    pub(crate) fts_terms: Option<u64>,
+    /// Rows the inputs hold, deleted ones among them, as the merge maps
+    /// each of them. `None` where unknown, taken as the merge's live rows.
+    pub(crate) input_rows: Option<u64>,
+}
+
 impl MergeMemory {
     /// What a merge of `inputs` input files, `input_bytes` stored, writing
     /// `output_bytes`, over `live_docs` rows is expected to hold once it is
-    /// running, its inputs' footers ([`Self::input_footers`]) among it.
-    /// Not a model of everything a merge allocates: term cardinality and
-    /// posting density add to an indexed one. The host reading, not this,
+    /// running: its mapped inputs and output, what it charges to the
+    /// connection budget ([`Self::charge`]), and its column writers and
+    /// input footers, which it holds uncharged. The host reading, not this,
     /// is what finally bounds how many run at once.
     pub(crate) fn footprint(
         &self,
@@ -144,31 +173,6 @@ impl MergeMemory {
         live_docs: u64,
         inputs: usize,
     ) -> u64 {
-        let bookkeeping = match self.indexed {
-            true => live_docs.saturating_mul(INDEXED_MERGE_ROW_BYTES),
-            false => 0,
-        };
-        let gathered = match (self.gathered, live_docs) {
-            (false, _) | (_, 0) => 0,
-            (true, _) => {
-                // Each input holds at most a row group more than its rows
-                // fill.
-                let row_groups = live_docs
-                    .div_ceil(DEFAULT_ROW_GROUP_ROWS as u64)
-                    .saturating_add(inputs as u64);
-                live_docs
-                    .saturating_mul(GATHERED_MERGE_ROW_BYTES)
-                    .saturating_add(MERGE_GATHERED_READ_BYTES)
-                    .saturating_add(
-                        row_groups
-                            .saturating_mul(self.fields)
-                            .saturating_mul(OFFSET_INDEXED_CHUNK_BYTES),
-                    )
-            }
-        };
-        let decoded = live_docs
-            .saturating_mul(self.row_bytes)
-            .min(MERGE_DECODED_WINDOW_BYTES);
         let columns = match live_docs {
             0 => 0,
             _ => self
@@ -181,12 +185,204 @@ impl MergeMemory {
             false => input_bytes.saturating_add(output_bytes),
         };
         files
-            .saturating_add(bookkeeping)
-            .saturating_add(gathered)
-            .saturating_add(decoded)
+            .saturating_add(self.charge(
+                live_docs,
+                inputs,
+                input_bytes,
+                None,
+                InputWidths::default(),
+            ))
             .saturating_add(columns)
             .saturating_add(self.training(live_docs))
             .saturating_add(self.input_footers(inputs))
+            .saturating_add(self.offset_indexed_footers(live_docs, inputs))
+    }
+
+    /// What `job`'s merge is expected to charge to the connection budget
+    /// at its peak ([`Self::charge`]).
+    pub(crate) fn admission_charge(&self, job: &CompactionJob, widths: InputWidths) -> u64 {
+        self.charge(
+            job.live_docs,
+            job.inputs.len(),
+            job.input_bytes,
+            job.merge_input_mb,
+            widths,
+        )
+    }
+
+    /// The part of `job`'s [`Self::admission_charge`] for the batches the
+    /// decoder may hold ahead ([`Self::decoded_ahead`]): it holds them only
+    /// as far as the encoder lags, so a merge may peak short of its estimate
+    /// by up to this much.
+    #[cfg(test)]
+    pub(crate) fn admission_ahead(&self, job: &CompactionJob, widths: InputWidths) -> u64 {
+        let row = self.pass_row(job.live_docs, job.input_bytes, widths.decoded_row);
+        self.decoded_ahead(job.live_docs, row)
+    }
+
+    /// What a merge of `live_docs` rows from `inputs` files, `input_bytes`
+    /// stored, given `merge_input_mb`, charges at its peak: the rows it
+    /// holds decoded ([`Self::decoded_rows_held`]), or once they are
+    /// written what merging its postings holds
+    /// ([`Self::postings_merge_bytes`]), beside what it keeps per row
+    /// ([`Self::kept_beside_rows`]). Built from the sites that charge,
+    /// with no factor fitted to a measurement. Posting density adds to a
+    /// full-text merge as it encodes its postings, in its encoded batches
+    /// and its workers' buffers, which this does not model, and its terms'
+    /// lengths are assumed.
+    pub(crate) fn charge(
+        &self,
+        live_docs: u64,
+        inputs: usize,
+        input_bytes: u64,
+        merge_input_mb: Option<u64>,
+        widths: InputWidths,
+    ) -> u64 {
+        if live_docs == 0 {
+            return 0;
+        }
+        let row = self.pass_row(live_docs, input_bytes, widths.decoded_row);
+        // The decoded rows are given back once written, before the
+        // postings are merged.
+        self.decoded_rows_held(live_docs, row)
+            .max(self.postings_merge_bytes(live_docs, widths))
+            .saturating_add(self.kept_beside_rows(live_docs, inputs, row, merge_input_mb, widths))
+    }
+
+    /// What a row of `stored` bytes over `rows` rows decodes to, as the
+    /// manifest guesses it without a footer: the table's null row plus the
+    /// row's share of the stored bytes.
+    pub(crate) fn manifest_row(&self, stored: u64, rows: u64) -> u64 {
+        self.row_bytes.saturating_add(stored / rows.max(1))
+    }
+
+    /// What a merge holds of a row at once. A row decodes to `decoded_row`,
+    /// else to the table's null row plus its share of the stored bytes; a
+    /// wide table's rows pass [`PASS_FIELDS`] columns at a time, so only
+    /// that share of one is held.
+    fn pass_row(&self, live_docs: u64, input_bytes: u64, decoded_row: Option<u64>) -> u64 {
+        let row = decoded_row.unwrap_or_else(|| self.manifest_row(input_bytes, live_docs));
+        let fields = self.fields.max(1);
+        (u128::from(row) * u128::from(fields.min(PASS_FIELDS as u64)) / u128::from(fields)) as u64
+    }
+
+    /// The rows a merge holds decoded, `row` bytes each, within the decoded
+    /// window: the row groups the body encoder holds to encode together,
+    /// and the batches decoded ahead of it. The decoder runs ahead across
+    /// inputs until it holds [`DECODED_AHEAD_BYTES`], and one batch past it,
+    /// so how much it holds depends on how far the encoder lags: up to every
+    /// row of the merge, however many inputs they come from.
+    fn decoded_rows_held(&self, live_docs: u64, row: u64) -> u64 {
+        // Charged by `PlannedBodyEncoder` and `ParquetBodyEncoder`.
+        let encoding = live_docs
+            .min((ROW_GROUPS_ENCODED_TOGETHER * DEFAULT_ROW_GROUP_ROWS) as u64)
+            .saturating_mul(row);
+        encoding
+            .saturating_add(self.decoded_ahead(live_docs, row))
+            .min(MERGE_DECODED_WINDOW_BYTES)
+    }
+
+    /// The batches of `live_docs` rows, `row` bytes each, the decoder may
+    /// hold ahead of the encoder, charged by `DecodedBytes` at the most it
+    /// has held: every row, up to its bound and one batch past it.
+    fn decoded_ahead(&self, live_docs: u64, row: u64) -> u64 {
+        live_docs
+            .saturating_mul(row)
+            .min(DECODED_AHEAD_BYTES.saturating_add(DECODE_BATCH_BYTES))
+    }
+
+    /// What a merge of `live_docs` rows from `inputs` files keeps beside its
+    /// decoded rows, `row` bytes each. An indexed merge keeps its reorder
+    /// maps, and a full-text one chooses its document order first; the two
+    /// are never held at once, so the larger counts. The order maps every
+    /// input row ([`InputWidths::input_rows`]), and `widths.fts_tokens`
+    /// stands in for the postings it groups by, [`REORDER_TERMS_PER_DOC`] a
+    /// row where unknown. A merge writing its rows in its vector index's
+    /// order keeps that order and its reads besides.
+    fn kept_beside_rows(
+        &self,
+        live_docs: u64,
+        inputs: usize,
+        row: u64,
+        merge_input_mb: Option<u64>,
+        widths: InputWidths,
+    ) -> u64 {
+        // The maps `SuperfileBuilder::merge_rows_to` charges once the order
+        // is chosen.
+        let bookkeeping = match self.indexed {
+            true => live_docs.saturating_mul(INDEXED_MERGE_ROW_BYTES),
+            false => 0,
+        };
+        // `merge_doc_order`'s maps held throughout and one run's slots.
+        let order = match self.fts {
+            true => reorder_choice_bytes(
+                live_docs,
+                widths.input_rows.unwrap_or(live_docs),
+                inputs,
+                widths
+                    .fts_tokens
+                    .unwrap_or_else(|| live_docs.saturating_mul(REORDER_TERMS_PER_DOC as u64)),
+                merge_input_mb,
+            ),
+            false => 0,
+        };
+        bookkeeping
+            .max(order)
+            .saturating_add(self.gathered_bytes(live_docs, row))
+    }
+
+    /// What a full-text merge holds as it merges its inputs' postings, the
+    /// order it chose still held beside it ([`column_merge_bytes`]): a
+    /// remap of its input rows and every term walked off the inputs'
+    /// dictionaries, their tokens standing in where their terms are
+    /// unknown, [`ASSUMED_TERM_BYTES`] each. With neither known, as when
+    /// planning from the manifest's sizes alone, it counts nothing: a
+    /// guess per row would count every token as a distinct term, far past
+    /// what inputs of many rows hold, and the decoded rows stand instead.
+    fn postings_merge_bytes(&self, live_docs: u64, widths: InputWidths) -> u64 {
+        if !self.fts {
+            return 0;
+        }
+        let Some(terms) = widths.fts_terms.or(widths.fts_tokens) else {
+            return 0;
+        };
+        column_merge_bytes(
+            widths.input_rows.unwrap_or(live_docs),
+            terms,
+            ASSUMED_TERM_BYTES,
+        )
+    }
+
+    /// What a merge writing its rows in its vector index's order keeps:
+    /// the order and each row's place ([`GATHERED_MERGE_ROW_BYTES`] a row),
+    /// and a pass's input rows as it reads them, `row` bytes each, up to
+    /// [`MERGE_GATHERED_READ_BYTES`].
+    fn gathered_bytes(&self, live_docs: u64, row: u64) -> u64 {
+        if !self.gathered {
+            return 0;
+        }
+        // The order, and the rows `SuperfileBuilder::copy_gathered_pass`
+        // charges.
+        live_docs
+            .saturating_mul(GATHERED_MERGE_ROW_BYTES)
+            .saturating_add(live_docs.saturating_mul(row).min(MERGE_GATHERED_READ_BYTES))
+    }
+
+    /// What a merge writing its rows in its vector index's order holds,
+    /// uncharged, of its inputs' footers: a column chunk of offset index
+    /// ([`OFFSET_INDEXED_CHUNK_BYTES`]) for each column of each input row
+    /// group.
+    fn offset_indexed_footers(&self, live_docs: u64, inputs: usize) -> u64 {
+        if !self.gathered || live_docs == 0 {
+            return 0;
+        }
+        // Each input holds at most a row group more than its rows fill.
+        let row_groups = live_docs
+            .div_ceil(DEFAULT_ROW_GROUP_ROWS as u64)
+            .saturating_add(inputs as u64);
+        row_groups
+            .saturating_mul(self.fields)
+            .saturating_mul(OFFSET_INDEXED_CHUNK_BYTES)
     }
 
     /// What the rows a merge of `live_docs` rows trains its cells on take.
@@ -312,6 +508,10 @@ pub struct CompactionJob {
     /// Rows the output will carry: the inputs' rows less their tombstones.
     /// An indexed merge keeps per-row bookkeeping for them.
     pub live_docs: u64,
+    /// Each input's rows less its tombstones, in `inputs`' order, so a job
+    /// cut to some of its inputs carries theirs. Empty for a job no
+    /// compaction run planned, whose inputs share `live_docs` by their rows.
+    pub input_live_docs: Vec<u64>,
     /// Memory this job may use, in MiB, from the settings the run was given.
     /// Carried on the job because the planner is where those settings are in
     /// scope; the merge reads it rather than the global configuration, so a
@@ -688,6 +888,7 @@ fn push_job(
     jobs.push(CompactionJob {
         partition_key: key.to_vec(),
         inputs: mem::take(&mut pending.members),
+        input_live_docs: mem::take(&mut pending.member_live_docs),
         estimated_output_bytes: pending.live_bytes,
         input_bytes: pending.raw_bytes,
         live_docs: pending.live_docs,
@@ -700,6 +901,8 @@ fn push_job(
 struct PendingJob {
     /// The job's inputs, in the id order they were gathered in.
     members: Vec<Uuid>,
+    /// Each input's live rows, in `members`' order.
+    member_live_docs: Vec<u64>,
     live_bytes: u64,
     raw_bytes: u64,
     live_docs: u64,
@@ -741,6 +944,7 @@ impl PendingJob {
     fn push(&mut self, s: &SuperfileStats, full_bytes: u64) {
         self.raw_bytes += s.size_bytes;
         self.members.push(s.superfile_id);
+        self.member_live_docs.push(s.live_docs());
         self.live_bytes += s.live_bytes();
         self.live_docs += s.live_docs();
         self.stale_type |= s.stale_type;
@@ -780,6 +984,7 @@ impl PendingJob {
             jobs.push(CompactionJob {
                 partition_key: key.to_vec(),
                 inputs: mem::take(&mut self.members),
+                input_live_docs: mem::take(&mut self.member_live_docs),
                 estimated_output_bytes: self.live_bytes,
                 input_bytes: self.raw_bytes,
                 live_docs: self.live_docs,
@@ -801,7 +1006,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::config::CompactionSettings;
+    use crate::{config::CompactionSettings, superfile::builder::REORDER_MIN_DOCS};
 
     pub(in crate::supertable::optimize::compact) fn mib(n: u64) -> u64 {
         n * MIB
@@ -850,6 +1055,31 @@ pub(in crate::supertable::optimize::compact) mod tests {
                 );
             }
         }
+    }
+
+    /// Rows of each input of the skewed-deletes planner test.
+    const SKEWED_ROWS: u64 = 1_000;
+    /// What the skewed-deletes test deletes of its inputs: most of some,
+    /// none of others.
+    const SKEWED_DELETES: [u64; 3] = [950, 0, 950];
+
+    /// A planned job carries each input's own live rows beside their sum,
+    /// so a cut of it keeps what its inputs hold however unevenly deleted.
+    #[test]
+    fn a_job_carries_each_inputs_live_rows() {
+        let stats: Vec<SuperfileStats> = (1..)
+            .zip(SKEWED_DELETES)
+            .map(|(id, deleted)| seg(id, 1, SKEWED_ROWS, deleted))
+            .collect();
+        let cfg = CompactionSettings {
+            min_superfiles_for_merge: SKEWED_DELETES.len() as u64,
+            ..CompactionSettings::default()
+        };
+        let jobs = select(&stats, &cfg);
+        assert_eq!(jobs.len(), 1, "guard: one job of every input");
+        let live: Vec<u64> = SKEWED_DELETES.iter().map(|d| SKEWED_ROWS - d).collect();
+        assert_eq!(jobs[0].input_live_docs, live);
+        assert_eq!(jobs[0].live_docs, live.iter().sum::<u64>());
     }
 
     /// Two mergeable fragments on opposite sides of the drain watermark must
@@ -1358,9 +1588,10 @@ pub(in crate::supertable::optimize::compact) mod tests {
         let bytes = wide.footprint(shape.0, shape.1, shape.2, 2);
         let footers = wide.input_footers(2);
         assert!(footers > 0, "guard: a wide table's footers are charged");
+        let charged = wide.charge(shape.2, 2, shape.0, None, InputWidths::default());
         assert_eq!(
             bytes,
-            wide.footprint(shape.0, shape.1, shape.2, 0) + footers,
+            shape.0 + shape.1 + charged + PASS_FIELDS as u64 * MERGE_COLUMN_BYTES + footers,
             "the footprint carries the footers"
         );
         let within = |limit| MergeMemory {
@@ -1450,6 +1681,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
             row_bytes: WIDE_ROW_BYTES,
             fields: WIDE_FIELDS,
             indexed: false,
+            fts: false,
             gathered: false,
             training_row_bytes: 0,
             reclaimable: false,
@@ -1458,6 +1690,383 @@ pub(in crate::supertable::optimize::compact) mod tests {
         let jobs = select_within(&segs, &cfg, &memory);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].inputs, vec![segs[0].superfile_id]);
+    }
+
+    // ---- what a merge is expected to charge the connection budget ----
+
+    /// Rows of the charge fixture's merges: more row groups than the
+    /// encoder holds at once.
+    const CHARGE_ROWS: u64 = 6 * DEFAULT_ROW_GROUP_ROWS as u64;
+    /// Bytes a row of the charge fixture decodes to.
+    const CHARGE_ROW_BYTES: u64 = 40;
+    /// Inputs the charge fixture's merges read.
+    const CHARGE_INPUTS: usize = 6;
+    /// Rows of a merge smaller than a row group.
+    const SMALL_MERGE_ROWS: u64 = 1_000;
+
+    /// Widths of inputs whose rows decode to `row` bytes.
+    fn decoded(row: u64) -> InputWidths {
+        InputWidths {
+            decoded_row: Some(row),
+            ..InputWidths::default()
+        }
+    }
+
+    /// Rows of the decoded-ahead fixture's merge: an input's share decodes
+    /// to far past what the decoder holds ahead.
+    const AHEAD_ROWS: u64 = 10_000_000;
+    /// Bytes a row of the decoded-ahead fixture decodes to.
+    const AHEAD_ROW_BYTES: u64 = 50;
+
+    /// Batches decoded ahead are held only up to the decoder's bound and one
+    /// batch past it, however many rows the merge holds.
+    #[test]
+    fn a_large_merge_is_charged_what_the_decoder_holds_ahead_not_an_inputs_rows() {
+        let memory = MergeMemory::default();
+        let encoding = (ROW_GROUPS_ENCODED_TOGETHER * DEFAULT_ROW_GROUP_ROWS) as u64;
+        let held = encoding * AHEAD_ROW_BYTES + DECODED_AHEAD_BYTES + DECODE_BATCH_BYTES;
+        assert!(
+            held < MERGE_DECODED_WINDOW_BYTES,
+            "guard: under the decoded window"
+        );
+        assert_eq!(
+            memory.charge(AHEAD_ROWS, 2, 0, None, decoded(AHEAD_ROW_BYTES)),
+            held
+        );
+    }
+
+    /// A merge holds decoded the row groups the encoder encodes together and
+    /// every row the decoder may run ahead with, at what a row decodes to. A
+    /// merge smaller than those row groups holds all of it twice.
+    #[test]
+    fn a_merge_is_charged_the_row_groups_it_encodes_and_every_row_decoded_ahead() {
+        let memory = MergeMemory::default();
+        let encoding = (ROW_GROUPS_ENCODED_TOGETHER * DEFAULT_ROW_GROUP_ROWS) as u64;
+        const {
+            assert!(
+                CHARGE_ROWS * CHARGE_ROW_BYTES < DECODED_AHEAD_BYTES,
+                "guard: the rows are under the decoder's bound"
+            );
+        }
+        let rows = encoding.min(CHARGE_ROWS) + CHARGE_ROWS;
+        assert_eq!(
+            memory.charge(
+                CHARGE_ROWS,
+                CHARGE_INPUTS,
+                0,
+                None,
+                decoded(CHARGE_ROW_BYTES)
+            ),
+            rows * CHARGE_ROW_BYTES
+        );
+        assert_eq!(
+            memory.charge(SMALL_MERGE_ROWS, 1, 0, None, decoded(CHARGE_ROW_BYTES)),
+            2 * SMALL_MERGE_ROWS * CHARGE_ROW_BYTES
+        );
+        assert_eq!(memory.charge(0, 1, 0, None, decoded(CHARGE_ROW_BYTES)), 0);
+    }
+
+    /// A wide table's rows pass a pass of columns at a time, so a merge
+    /// holds that share of each row, and never more than the decoded window.
+    #[test]
+    fn a_wide_merge_is_charged_a_pass_of_each_row_up_to_the_window() {
+        let fields = 4 * PASS_FIELDS as u64;
+        let wide = MergeMemory {
+            fields,
+            ..MergeMemory::default()
+        };
+        let row = decoded(fields * CHARGE_ROW_BYTES);
+        assert_eq!(
+            wide.charge(SMALL_MERGE_ROWS, 1, 0, None, row),
+            2 * SMALL_MERGE_ROWS * PASS_FIELDS as u64 * CHARGE_ROW_BYTES
+        );
+        assert_eq!(
+            wide.charge(CHARGE_ROWS * CHARGE_ROWS, 1, 0, None, row),
+            MERGE_DECODED_WINDOW_BYTES
+        );
+    }
+
+    /// The decoder runs ahead across inputs, so a merge of many inputs, wide
+    /// or narrow, may hold as many rows decoded as a merge of one.
+    #[test]
+    fn a_merge_of_many_inputs_is_charged_every_row_decoded_ahead() {
+        let fields = 2 * PASS_FIELDS as u64;
+        let wide = MergeMemory {
+            fields,
+            ..MergeMemory::default()
+        };
+        let row = decoded(fields * CHARGE_ROW_BYTES);
+        assert_eq!(
+            wide.charge(SMALL_MERGE_ROWS, CHARGE_INPUTS, 0, None, row),
+            wide.charge(SMALL_MERGE_ROWS, 1, 0, None, row)
+        );
+        let narrow = MergeMemory::default();
+        let row = decoded(CHARGE_ROW_BYTES);
+        assert_eq!(
+            narrow.charge(SMALL_MERGE_ROWS, CHARGE_INPUTS, 0, None, row),
+            narrow.charge(SMALL_MERGE_ROWS, 1, 0, None, row)
+        );
+    }
+
+    /// With neither its terms nor its tokens known, a full-text merge is
+    /// charged no postings walk, as no guess per row bounds the terms its
+    /// inputs hold; with its tokens known, it is.
+    #[test]
+    fn a_full_text_merge_of_unknown_terms_is_charged_no_postings_merge() {
+        let fts = MergeMemory {
+            fts: true,
+            ..MergeMemory::default()
+        };
+        assert_eq!(
+            fts.postings_merge_bytes(SMALL_MERGE_ROWS, InputWidths::default()),
+            0
+        );
+        let tokens = InputWidths {
+            fts_tokens: Some(SMALL_MERGE_ROWS),
+            ..InputWidths::default()
+        };
+        assert!(
+            fts.postings_merge_bytes(SMALL_MERGE_ROWS, tokens) > 0,
+            "guard: known tokens are walked"
+        );
+    }
+
+    /// A table with no full-text column merges no postings, so the term for
+    /// merging them adds nothing to its estimate, whatever its inputs hold.
+    #[test]
+    fn a_merge_with_no_full_text_column_is_charged_no_postings_merge() {
+        let widths = InputWidths {
+            fts_terms: Some(SMALL_MERGE_ROWS),
+            fts_tokens: Some(SMALL_MERGE_ROWS),
+            ..decoded(CHARGE_ROW_BYTES)
+        };
+        let plain = MergeMemory::default();
+        assert_eq!(plain.postings_merge_bytes(SMALL_MERGE_ROWS, widths), 0);
+        let fts = MergeMemory {
+            fts: true,
+            ..MergeMemory::default()
+        };
+        assert!(
+            fts.postings_merge_bytes(SMALL_MERGE_ROWS, widths) > 0,
+            "guard: a full-text table's merge holds its postings"
+        );
+    }
+
+    /// With no footer read, a row decodes to the table's null row plus its
+    /// share of the stored bytes; a width read from a footer wins.
+    #[test]
+    fn a_merge_with_no_footer_read_sizes_a_row_from_the_manifest() {
+        let memory = MergeMemory {
+            row_bytes: CHARGE_ROW_BYTES,
+            ..MergeMemory::default()
+        };
+        let stored = SMALL_MERGE_ROWS * CHARGE_ROW_BYTES;
+        let held_rows = 2 * SMALL_MERGE_ROWS;
+        assert_eq!(
+            memory.charge(SMALL_MERGE_ROWS, 1, stored, None, InputWidths::default()),
+            held_rows * 2 * CHARGE_ROW_BYTES
+        );
+        assert_eq!(
+            memory.charge(SMALL_MERGE_ROWS, 1, stored, None, decoded(CHARGE_ROW_BYTES)),
+            held_rows * CHARGE_ROW_BYTES
+        );
+    }
+
+    /// An indexed merge keeps its reorder maps, [`INDEXED_MERGE_ROW_BYTES`]
+    /// a row; one with no rows keeps none.
+    #[test]
+    fn an_indexed_merge_is_charged_its_reorder_maps() {
+        let plain = MergeMemory::default();
+        let indexed = MergeMemory {
+            indexed: true,
+            ..plain
+        };
+        let extra = |rows| {
+            indexed.charge(rows, 1, 0, None, decoded(0))
+                - plain.charge(rows, 1, 0, None, decoded(0))
+        };
+        assert_eq!(
+            extra(SMALL_MERGE_ROWS),
+            SMALL_MERGE_ROWS * INDEXED_MERGE_ROW_BYTES
+        );
+        assert_eq!(extra(0), 0);
+    }
+
+    /// Rows of the full-text fixture: past the fewest a merge reorders.
+    const ORDERED_ROWS: u64 = 1_000_000;
+    /// The merge input cap the full-text fixture sizes its order by.
+    const ORDER_INPUT_MB: u64 = 3_072;
+    /// What the order keeps a row throughout: the row's output row (8 B)
+    /// and its length and place in the order (4 B each).
+    const ORDER_ROW_BYTES: u64 = 16;
+    /// The order's term document counts: 2^22 buckets of 4 B.
+    const ORDER_DF_BYTES: u64 = 16 * MIB;
+    /// What a run of the order holds a row at full width while its forward
+    /// index is built: 16 term slots of 4 B, an 8 B pick, a 16 B slice of
+    /// its terms, and the index's 16 terms of 4 B and a 4 B start.
+    const RUN_ROW_BYTES: u64 = 16 * 4 + 8 + 16 + 16 * 4 + 4;
+    /// The table a run renumbers its terms through: 2^22 buckets of 4 B.
+    const RENUMBER_BYTES: u64 = 16 * MIB;
+    /// An input's row span in the order: an optional pair of 8 B bounds.
+    const ORDER_SPAN_BYTES: u64 = 24;
+    /// What the order maps an input row to: its output row, 8 B.
+    const ORDER_INPUT_ROW_BYTES: u64 = 8;
+
+    /// A full-text merge is charged the larger of its reorder maps and its
+    /// document order.
+    fn order_charge(memory: &MergeMemory, rows: u64, tokens: Option<u64>, input_mb: u64) -> u64 {
+        let widths = InputWidths {
+            decoded_row: Some(0),
+            fts_tokens: tokens,
+            ..InputWidths::default()
+        };
+        memory.charge(rows, 1, 0, Some(input_mb), widths)
+            - memory.postings_merge_bytes(rows, widths)
+    }
+
+    /// What the postings merge holds a row of its inputs: its packed remap.
+    const REMAP_ROW_BYTES: u64 = 4;
+    /// What the postings merge holds of a term walked: the input's 24 B
+    /// dictionary value, the term's 32 B place in its batch, and its
+    /// assumed 8 bytes with room to double.
+    const WALKED_TERM_BYTES: u64 = 24 + 32 + 2 * 8;
+    /// Terms the postings fixture's inputs hold.
+    const WALKED_TERMS: u64 = 50_000;
+
+    /// A full-text merge holds, as it merges its postings, a remap of its
+    /// input rows and every term walked off its inputs' dictionaries, its
+    /// tokens standing in where its terms are unknown. A table with no
+    /// full-text column holds none of it.
+    #[test]
+    fn a_full_text_merge_is_charged_the_terms_it_walks() {
+        let fts = MergeMemory {
+            fts: true,
+            ..MergeMemory::default()
+        };
+        let widths = |fts_terms, fts_tokens| InputWidths {
+            decoded_row: Some(0),
+            fts_tokens,
+            fts_terms,
+            input_rows: None,
+        };
+        let walked = SMALL_MERGE_ROWS * REMAP_ROW_BYTES + WALKED_TERMS * WALKED_TERM_BYTES;
+        let charge =
+            |memory: &MergeMemory, widths| memory.charge(SMALL_MERGE_ROWS, 1, 0, None, widths);
+        assert_eq!(charge(&fts, widths(Some(WALKED_TERMS), None)), walked);
+        assert_eq!(charge(&fts, widths(None, Some(WALKED_TERMS))), walked);
+        assert_eq!(
+            charge(&MergeMemory::default(), widths(Some(WALKED_TERMS), None)),
+            0
+        );
+    }
+
+    /// The order maps every row of its inputs, deleted ones among them, so
+    /// a merge of inputs half deleted is charged a map entry for each row
+    /// it drops too, in its order and in its postings merge.
+    #[test]
+    fn a_full_text_merge_is_charged_a_map_entry_for_each_deleted_input_row() {
+        let fts = MergeMemory {
+            fts: true,
+            ..MergeMemory::default()
+        };
+        let widths = |input_rows| InputWidths {
+            decoded_row: Some(0),
+            fts_tokens: Some(ORDERED_ROWS * REORDER_TERMS_PER_DOC as u64),
+            fts_terms: None,
+            input_rows,
+        };
+        let charge =
+            |input_rows| fts.charge(ORDERED_ROWS, 1, 0, Some(ORDER_INPUT_MB), widths(input_rows));
+        assert_eq!(charge(Some(ORDERED_ROWS)), charge(None));
+        assert_eq!(
+            charge(Some(2 * ORDERED_ROWS)) - charge(None),
+            ORDERED_ROWS * (ORDER_INPUT_ROW_BYTES + REMAP_ROW_BYTES),
+            "the order and the postings merge map each deleted row"
+        );
+    }
+
+    /// A full-text merge chooses its document order before it writes: each
+    /// row's output row, length and place, the term document counts, and
+    /// one run's slots and picks beside the forward index built from them.
+    /// Too few rows are not reordered, and with no tokens there is nothing
+    /// to group by.
+    #[test]
+    fn a_full_text_merge_is_charged_its_document_order() {
+        let fts = MergeMemory {
+            fts: true,
+            ..MergeMemory::default()
+        };
+        let tokens = Some(ORDERED_ROWS * REORDER_TERMS_PER_DOC as u64);
+        assert_eq!(
+            order_charge(&fts, ORDERED_ROWS, tokens, ORDER_INPUT_MB),
+            ORDERED_ROWS * ORDER_ROW_BYTES
+                + ORDER_DF_BYTES
+                + ORDER_SPAN_BYTES
+                + ORDERED_ROWS * RUN_ROW_BYTES
+                + RENUMBER_BYTES
+        );
+        let few = REORDER_MIN_DOCS as u64;
+        assert_eq!(order_charge(&fts, few, Some(few), ORDER_INPUT_MB), 0);
+        assert_eq!(order_charge(&fts, ORDERED_ROWS, Some(0), ORDER_INPUT_MB), 0);
+        assert_eq!(
+            order_charge(
+                &MergeMemory::default(),
+                ORDERED_ROWS,
+                tokens,
+                ORDER_INPUT_MB
+            ),
+            0,
+            "a table with no full-text column chooses no order"
+        );
+    }
+
+    /// The reorder maps are built after the order is chosen, so a merge is
+    /// charged the larger of the two, not both.
+    #[test]
+    fn a_full_text_merge_is_charged_its_order_or_its_maps_not_both() {
+        let fts = MergeMemory {
+            fts: true,
+            ..MergeMemory::default()
+        };
+        let both = MergeMemory {
+            indexed: true,
+            ..fts
+        };
+        let tokens = Some(ORDERED_ROWS * REORDER_TERMS_PER_DOC as u64);
+        let order = order_charge(&fts, ORDERED_ROWS, tokens, ORDER_INPUT_MB);
+        assert!(
+            order > ORDERED_ROWS * INDEXED_MERGE_ROW_BYTES,
+            "guard: the order is the larger"
+        );
+        assert_eq!(
+            order_charge(&both, ORDERED_ROWS, tokens, ORDER_INPUT_MB),
+            order
+        );
+    }
+
+    /// A merge input cap whose order holds a quarter of the full-text
+    /// fixture's rows at full width but all of them two terms wide.
+    const SPLIT_INPUT_MB: u64 = 40;
+    /// Rows of the split fixture: past what [`SPLIT_INPUT_MB`] holds at full
+    /// width.
+    const SPLIT_ROWS: u64 = 200_000;
+
+    /// Unknown tokens count as many a row as the order has slots, which is
+    /// what decides its width when the cap would split the merge.
+    #[test]
+    fn a_full_text_merge_of_unknown_tokens_counts_a_full_row_of_them() {
+        let fts = MergeMemory {
+            fts: true,
+            ..MergeMemory::default()
+        };
+        let full = Some(SPLIT_ROWS * REORDER_TERMS_PER_DOC as u64);
+        let two = Some(SPLIT_ROWS * 2);
+        let unknown = order_charge(&fts, SPLIT_ROWS, None, SPLIT_INPUT_MB);
+        assert_eq!(
+            unknown,
+            order_charge(&fts, SPLIT_ROWS, full, SPLIT_INPUT_MB)
+        );
+        assert_ne!(unknown, order_charge(&fts, SPLIT_ROWS, two, SPLIT_INPUT_MB));
     }
 
     // ---- job disjointness (the invariant concurrent merging rests on) ----

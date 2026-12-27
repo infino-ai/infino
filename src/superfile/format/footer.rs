@@ -346,7 +346,7 @@ pub(crate) struct ParquetBodyEncoder {
 /// one task per column per group. The held groups are slices of the
 /// caller's batches, so holding them costs no copy; the encoded chunks of
 /// this many groups are what the encode holds beyond one group's.
-const ROW_GROUPS_ENCODED_TOGETHER: usize = 4;
+pub(crate) const ROW_GROUPS_ENCODED_TOGETHER: usize = 4;
 
 /// What the slices the encoder holds may decode to before it writes them
 /// (see [`ParquetBodyEncoder`]). A narrow body of ordinary rows holds its
@@ -1953,6 +1953,16 @@ pub async fn read_parquet_metadata_lazy(
     source: &dyn LazyByteSource,
     tail_speculative_bytes: u64,
 ) -> Result<ParquetMetaData, FooterError> {
+    let footer = read_parquet_footer_lazy(source, tail_speculative_bytes).await?;
+    ParquetMetaDataReader::decode_metadata(&footer).map_err(FooterError::from)
+}
+
+/// The Parquet footer's bytes, fetched as [`read_parquet_metadata_lazy`]
+/// fetches them but not decoded, for a caller that decodes off the runtime.
+pub(crate) async fn read_parquet_footer_lazy(
+    source: &dyn LazyByteSource,
+    tail_speculative_bytes: u64,
+) -> Result<Bytes, FooterError> {
     // route the parquet tail fetch through
     // `LazyByteSource::tail`. On a `StorageRangeSource` with
     // unknown size this is a single suffix-range GET that
@@ -1993,8 +2003,7 @@ pub async fn read_parquet_metadata_lazy(
             .await?
     };
     debug_assert_eq!(footer_start_abs + footer_len, footer_end_abs as usize);
-
-    ParquetMetaDataReader::decode_metadata(&footer_bytes).map_err(FooterError::from)
+    Ok(footer_bytes)
 }
 
 /// convenience wrapper around

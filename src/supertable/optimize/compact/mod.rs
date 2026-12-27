@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io::{BufWriter, Write},
     mem,
+    ops::Range,
     panic::{self, AssertUnwindSafe},
     pin::pin,
     sync::{
@@ -24,13 +25,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arrow_schema::Schema;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::{
     future::{self, BoxFuture, Fuse, FusedFuture, FutureExt},
     stream::{self, StreamExt},
 };
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use rand::random_range;
+use rayon::ThreadPool;
 use roaring::RoaringBitmap;
 use tempfile::NamedTempFile;
 use tokio::{
@@ -47,14 +51,19 @@ use uuid::Uuid;
 use crate::supertable::handle::PausePoint;
 use crate::{
     config::{CompactionSettings, RecalibratePolicy, global},
+    memory::{ConnectionMemoryBudget, MergeChargeGroup},
     runtime_bridge::{
         bridge_on_runtime, run_on_own_pool, run_on_pool, run_on_pool_unless_blocking,
     },
     runtime_metrics::rss::{available_memory_bytes, memory_budget, purge_allocator},
-    storage::StorageError,
+    storage::{StorageError, StorageProvider},
     superfile::{
-        builder::{BuilderOptions, MergeInput, SuperfileBuilder},
+        builder::{
+            BuilderOptions, MergeInput, SuperfileBuilder, decoded_row_bytes, value_bytes_per_row,
+        },
+        format::footer::read_parquet_footer_lazy,
         fts::builder::TermHeadSink,
+        reader::DEFAULT_TAIL_SPECULATIVE_BYTES,
         stats::SuperfileStats as BuiltSuperfileStats,
         vector::{cell_posting::transcode_clamped_components, layout::VectorLayout},
     },
@@ -62,8 +71,9 @@ use crate::{
         BuildError, CommitError, ManifestSnapshot, SuperfileEntry, Supertable,
         error::CompactionError,
         handle::{SupertableInner, hidden_vector_index_compaction_settings},
+        lazy_source::StorageRangeSource,
         manifest::{
-            RebuiltParts, SuperfileUri,
+            FtsSummaryAgg, RebuiltParts, SuperfileUri,
             list::PartitionStrategy,
             listed_once,
             term_index::{Contribution as TermContribution, ReservedLayer, ReservedSegment},
@@ -71,7 +81,7 @@ use crate::{
         opann::rerank_pool_hint,
         query::{dispatch::open_whole_superfile, vector},
         reader_cache::{
-            SuperfileReaderCache,
+            DiskCacheStore, SuperfileReaderCache,
             disk::{ScratchCharge, ScratchRoom, mmap_temp_file_bytes},
         },
         schema::{FieldId, LegacyNames, PhysicalSchema, TableSchema, map::FileSchemaMap},
@@ -107,6 +117,10 @@ const MAX_CONCURRENT_SEAL_WRITES: usize = 256;
 /// that job's own; several in a row point at the table or the store.
 const MAX_FAILURES_IN_A_ROW: usize = 3;
 
+/// The fewest inputs a job is cut to when it does not fit the connection
+/// budget's room: a merge of fewer would not shrink the table.
+const MIN_MERGE_INPUTS: usize = 2;
+
 /// Temp-file bytes a merge is charged on its table's disk budget before it
 /// writes, per byte of its estimated output. The build keeps every region
 /// of the output (the encoded body, the index blobs, the id sidecar) in
@@ -125,6 +139,10 @@ const MERGE_TEMP_ROOM_WAIT: Duration = Duration::from_secs(30);
 /// room does not sit out the full wait.
 #[cfg(test)]
 const MERGE_TEMP_ROOM_WAIT: Duration = Duration::from_millis(200);
+
+/// Footers of a job's inputs read at once when sizing it, so a job of 64
+/// inputs the disk cache does not hold is sized in about 4 round trips.
+const FOOTER_READS_AT_ONCE: usize = 16;
 
 /// How often a merge waiting for temp-file room looks again.
 const MERGE_TEMP_ROOM_POLL: Duration = Duration::from_millis(20);
@@ -525,7 +543,9 @@ pub(crate) mod plan;
 #[cfg(test)]
 pub(crate) use plan::select;
 pub(crate) use plan::{CompactionJob, SuperfileStats, max_merge_input_bytes};
-use plan::{MIB, MergeMemory, select_size_tiered, select_within, split_stats_by_drain_state};
+use plan::{
+    InputWidths, MIB, MergeMemory, select_size_tiered, select_within, split_stats_by_drain_state,
+};
 
 /// Cap on compaction input opens in flight, counted across the whole process
 /// rather than per merge. Several merges run at once, and it is their combined
@@ -743,11 +763,7 @@ impl Supertable {
                     SuperfileStats {
                         superfile_id: entry.superfile_id,
                         partition_key: entry.partition_key.clone(),
-                        size_bytes: entry
-                            .subsection_offsets
-                            .as_ref()
-                            .map(|o| o.total_size)
-                            .unwrap_or(0),
+                        size_bytes: stored_bytes(entry),
                         n_docs: entry.n_docs,
                         tombstoned_docs,
                         id_min: entry.id_min,
@@ -974,14 +990,17 @@ impl Supertable {
     /// It comes back holding the output's size, or fails the merge with
     /// [`BuildError::ScratchFull`] when the budget or the scratch disk has no
     /// room right now.
+    ///
+    /// `run` is how a compaction pass runs the merge; with none it builds on
+    /// the maintenance pool and charges the connection budget.
     pub(crate) async fn merge_superfiles_with(
         &self,
         superfiles: &[Arc<SuperfileEntry>],
         tombstones: &HashMap<Uuid, Arc<RoaringBitmap>>,
         merge: Arc<dyn SuperfileMerge>,
         merge_input_mb: Option<u64>,
-        merge_threads: Option<usize>,
         mut temp_files: Option<(&mut ScratchCharge, u64)>,
+        run: Option<MergeRun>,
     ) -> Result<PreparedSuperfile, BuildError> {
         debug_assert!(
             tombstones.is_empty()
@@ -1100,7 +1119,10 @@ impl Supertable {
             .storing_only(&populated)
             .with_fts_corpus_stats(manifest.fts_corpus_stats(superfiles))
             .with_merge_input_mb(merge_input_mb)
-            .with_merge_budget(Arc::clone(&self.inner().options.connection_memory_budget));
+            .with_merge_budget(match &run {
+                Some(run) => Arc::clone(&run.charges_to),
+                None => Arc::clone(&self.inner().options.connection_memory_budget),
+            });
         // The build is long, synchronous CPU work, so it runs on the
         // maintenance pool rather than the thread driving this future.
         // `run_on_pool` needs a `'static` closure, so everything it reads —
@@ -1163,8 +1185,8 @@ impl Supertable {
         // it waits on its own nested parallel work, steal one of theirs and
         // run it to the end on top of itself, so concurrent merges stack on a
         // few threads. A pass running several gives each its own pool.
-        let built = match merge_threads {
-            Some(threads) => run_on_own_pool(threads, "compaction merge", build).await,
+        let built = match run {
+            Some(run) => run_on_own_pool(run.threads, "compaction merge", build).await,
             None => run_on_pool(Some(maint_pool()?), "compaction merge", build).await,
         };
         let (merged_bytes, superfile_stats) =
@@ -1244,12 +1266,13 @@ impl Supertable {
 
     /// As [`Self::prepare_compaction_job`], with the build injected — the
     /// seal, merge and stage cycle is identical, only the bytes differ.
+    /// `run` is as in [`Self::merge_superfiles_with`].
     pub(crate) async fn prepare_compaction_job_with(
         &self,
         job: CompactionJob,
         stale_seal_timeout: Duration,
         merge: Arc<dyn SuperfileMerge>,
-        merge_threads: Option<usize>,
+        run: Option<MergeRun>,
     ) -> Result<PreparedJob, CompactionError> {
         let inner = self.inner();
         let manifest = inner.manifest.load_full();
@@ -1262,18 +1285,8 @@ impl Supertable {
         let wal_store = WalStore::new(storage.clone());
 
         // Resolve input Arc<SuperfileEntry> from the snapshot.
-        let inputs: Vec<Arc<SuperfileEntry>> = job
-            .inputs
-            .iter()
-            .map(|id| {
-                manifest
-                    .get_all_superfiles()
-                    .iter()
-                    .find(|e| e.superfile_id == *id)
-                    .cloned()
-                    .ok_or(CompactionError::SuperfileNotFound(*id))
-            })
-            .collect::<Result<_, _>>()?;
+        let inputs = resolve_entries_to_remove(&manifest, &job.inputs)
+            .map_err(CompactionError::SuperfileNotFound)?;
 
         let opts = Arc::clone(&inner.options);
         let max_retries = opts.max_commit_retries.max(1);
@@ -1341,8 +1354,8 @@ impl Supertable {
                 &sealed_tombstones,
                 Arc::clone(&merge),
                 job.merge_input_mb,
-                merge_threads,
                 scratch.as_mut().map(|charge| (charge, temp_bytes)),
+                run,
             )
             .await
         {
@@ -1936,6 +1949,7 @@ impl Supertable {
             row_bytes: null_row_bytes(&scalar_schema),
             fields: scalar_schema.fields().len() as u64,
             indexed: !manifest.fts_configs().is_empty() || !manifest.vector_configs().is_empty(),
+            fts: !manifest.fts_configs().is_empty(),
             gathered: !manifest.vector_configs().is_empty(),
             training_row_bytes: manifest
                 .vector_configs()
@@ -1971,11 +1985,12 @@ impl Supertable {
         // each merge one thread and leave the rest of the cores idle for
         // the whole pass.
         let in_flight = admittable_merges(concurrency, &jobs, &memory, host_memory());
-        let settings = MergeSettings {
+        let mut settings = MergeSettings {
             stale_seal_timeout,
             merge_threads: merge_pool_widths(maint_pool()?.current_num_threads(), in_flight, &jobs),
         };
         let mut charges = MergeCharges::new(memory);
+        let mut sizing = BudgetSizing::default();
         let mut queued: VecDeque<(usize, CompactionJob)> = jobs.into_iter().enumerate().collect();
         let mut merging: JoinSet<(usize, Result<PreparedJob, CompactionError>)> = JoinSet::new();
         // Finished merges waiting for the next commit.
@@ -1997,8 +2012,9 @@ impl Supertable {
         // Admission checks the host refused since the last merge started, so
         // the admit log shows how long memory held the next merge back.
         let mut held_back = 0u64;
-        // The host refused the next merge the room it needs while finished
-        // merges held their outputs; committing them is what frees it.
+        // The host or the disk budget refused the next merge the room it
+        // needs while finished merges held their outputs; committing them is
+        // what frees it.
         let mut needs_room = false;
 
         while !queued.is_empty()
@@ -2042,12 +2058,19 @@ impl Supertable {
                 // Nothing of this pass is resident, so this reading is what
                 // the merges admitted from here are charged against.
                 charges.rebase(host_memory());
+                // Nor is any merge charging the budget, so a job too large
+                // for its room still starts, cut to its fewest inputs.
+                let widths = self
+                    .fit_front_to_budget(&mut queued, &charges, &mut sizing, &mut settings, true)
+                    .await
+                    .unwrap_or_default();
                 self.admit_next_merge(
                     &mut queued,
                     &mut merging,
                     &mut charges,
                     &settings,
                     &mut held_back,
+                    widths,
                 );
                 next_admission = time::Instant::now() + MERGE_ADMIT_SETTLE;
                 continue;
@@ -2122,20 +2145,24 @@ impl Supertable {
                     // On a table with a disk cache the merge's temp files
                     // need room in its disk budget too, beside those of the
                     // merges in flight.
-                    let budget_has_room = match (queued.front(), self.inner().options.disk_cache.as_ref()) {
+                    let disk_has_room = match (queued.front(), self.inner().options.disk_cache.as_ref()) {
                         (Some((_, job)), Some(cache)) => {
                             charges.temp_files_fit(job, cache.scratch_cap())
                         }
                         _ => true,
                     };
-                    if host_has_room
-                        && budget_has_room
+                    let fits = match host_has_room
+                        && disk_has_room
                         && admits_another_merge(holding, concurrency, queued.len(), true)
                     {
-                        self.admit_next_merge(&mut queued, &mut merging, &mut charges, &settings, &mut held_back);
+                        true => self.fit_front_to_budget(&mut queued, &charges, &mut sizing, &mut settings, false).await,
+                        false => None,
+                    };
+                    if let Some(widths) = fits {
+                        self.admit_next_merge(&mut queued, &mut merging, &mut charges, &settings, &mut held_back, widths);
                     } else {
                         held_back += 1;
-                        needs_room = true;
+                        needs_room |= refusal_frees_by_committing(host_has_room, disk_has_room);
                     }
                     // Advanced whether or not the host had room: a deadline
                     // left in the past would re-fire immediately and spin on
@@ -2207,12 +2234,135 @@ impl Supertable {
         charges: &mut MergeCharges,
         settings: &MergeSettings,
         held_back: &mut u64,
+        widths: InputWidths,
     ) {
         let (plan_index, job) = queued.pop_front().expect("the caller checked the queue");
-        let task = self.spawn_merge(merging, plan_index, &job, settings);
-        charges.admit(task, plan_index, &job);
+        let expected = charges.memory.admission_charge(&job, widths);
+        let group = MergeChargeGroup::new(
+            &self.inner().options.connection_memory_budget,
+            usize::try_from(expected).unwrap_or(usize::MAX),
+        );
+        let task = self.spawn_merge(
+            merging,
+            plan_index,
+            &job,
+            settings,
+            Arc::clone(group.budget()),
+        );
+        charges.admit(task, plan_index, &job, Some(group));
         log_merge_admitted(merging.len(), queued.len(), *held_back, charges.total());
         *held_back = 0;
+    }
+
+    /// Fit the job at the head of `queued` to the room the connection budget
+    /// has beside the merges in flight on it, of every table (see
+    /// [`ConnectionMemoryBudget::merge_room`]), cutting it to
+    /// the most inputs that fit and queueing the rest next as a job of their
+    /// own, and hand back what its inputs tell its estimate. A measure-only
+    /// budget has room for any job. `None` when the queue is empty, or,
+    /// unless `force`, which cuts it to [`MIN_MERGE_INPUTS`] anyway, when not
+    /// even that many fit or its footers are not all read.
+    async fn fit_front_to_budget(
+        &self,
+        queued: &mut VecDeque<(usize, CompactionJob)>,
+        charges: &MergeCharges,
+        sizing: &mut BudgetSizing,
+        settings: &mut MergeSettings,
+        force: bool,
+    ) -> Option<InputWidths> {
+        let (plan_index, job) = queued.front_mut()?;
+        let budget = &self.inner().options.connection_memory_budget;
+        let Some(room) = budget.merge_room().map(|room| room as u64) else {
+            return Some(InputWidths::default());
+        };
+        let mut front = match sizing.front.take() {
+            Some(front) if front.plan_index == *plan_index => front,
+            _ => FrontJob {
+                plan_index: *plan_index,
+                entries: job_entries(&self.inner().manifest.load(), job),
+                shapes: None,
+            },
+        };
+        if front.shapes.is_none() {
+            // No footer sizes a row below the table's null row, so a job too
+            // big even at that waits unread.
+            let least = least_input_shapes(job, &front.entries, &charges.memory);
+            if force || fit_job_to_room(job, &least, &charges.memory, room).is_some() {
+                // Unless forced, merges are running, and the loop sizing this
+                // job joins and commits them: it does not wait on storage.
+                let (permits, reads) = (input_open_permits(), &mut sizing.reads);
+                front.shapes = self
+                    .footer_input_shapes(
+                        job,
+                        &front.entries,
+                        &charges.memory,
+                        permits,
+                        force,
+                        reads,
+                    )
+                    .await;
+            }
+        }
+        let Some(shapes) = front.shapes.as_deref() else {
+            sizing.front = Some(front);
+            return None;
+        };
+        // Reading the footers may have waited on storage while merges of other
+        // tables took room, so the job is cut to the room as it is now.
+        let room = budget.merge_room().map_or(room, |now| now as u64);
+        let fewest = fewest_inputs(shapes);
+        let kept = match fit_job_to_room(job, shapes, &charges.memory, room) {
+            Some(kept) => kept,
+            None if force => {
+                let estimate = cut_charge(&charges.memory, job, shapes, fewest);
+                warn!(
+                    inputs = fewest,
+                    room, estimate, "merge started past the connection budget's room"
+                );
+                fewest
+            }
+            None => {
+                // Kept so the job is not read again while it waits.
+                sizing.front = Some(front);
+                return None;
+            }
+        };
+        if kept < job.inputs.len() && shapes.len() == job.inputs.len() {
+            info!(
+                inputs = job.inputs.len(),
+                kept, room, "merge cut to the connection budget's room"
+            );
+            let rest = job_part(job, shapes, kept..shapes.len());
+            *job = job_part(job, shapes, 0..kept);
+            // The inputs left out merge as a job of their own later in the
+            // pass, so one pass still compacts them; one alone waits.
+            if rest.inputs.len() >= MIN_MERGE_INPUTS {
+                let follow_on = settings.follow_on(*plan_index);
+                queued.insert(1, (follow_on, rest));
+            }
+        }
+        Some(combined_widths(&shapes[..kept.min(shapes.len())]))
+    }
+
+    /// [`input_shapes`], with each input's decoded row read from its footer,
+    /// as the merge sizes its batches by it ([`input_decoded_row`]); the
+    /// manifest's guess at a row can be many times low, as on a dictionary
+    /// column. `entries` are `job`'s inputs ([`job_entries`]). The footers
+    /// are read through `reads`, each taking one of `permits`, the input
+    /// opens the merges share. Unless `wait`, `None` while any read is under
+    /// way: the job is sized at a later check, never from the lower guess.
+    async fn footer_input_shapes(
+        &self,
+        job: &CompactionJob,
+        entries: &[Arc<SuperfileEntry>],
+        memory: &MergeMemory,
+        permits: &Arc<Semaphore>,
+        wait: bool,
+        reads: &mut FooterReads,
+    ) -> Option<Vec<InputShape>> {
+        let manifest = self.inner().manifest.load_full();
+        let rows = reads.rows(entries, &manifest, permits, wait).await?;
+        Some(input_shapes(job, entries, memory, |i| rows[i]))
     }
 
     /// Start `job`'s merge on its own task, handing back the task's id.
@@ -2222,12 +2372,16 @@ impl Supertable {
         plan_index: usize,
         job: &CompactionJob,
         settings: &MergeSettings,
+        charges_to: Arc<ConnectionMemoryBudget>,
     ) -> TaskId {
         let table = self.clone();
         let pass = Span::current();
         let job = job.clone();
         let stale_seal_timeout = settings.stale_seal_timeout;
-        let merge_threads = settings.merge_threads[plan_index];
+        let run = MergeRun {
+            threads: settings.merge_threads[plan_index],
+            charges_to,
+        };
         let task = merging.spawn(async move {
             // Each merge is a trace of its own, linked back to the pass, so
             // a pass of many merges does not grow into one huge trace.
@@ -2239,7 +2393,7 @@ impl Supertable {
                         job,
                         stale_seal_timeout,
                         Arc::new(CompactionMerge),
-                        Some(merge_threads),
+                        Some(run),
                     )
                     .await
                 {
@@ -2338,9 +2492,9 @@ const MERGE_ADMIT_SETTLE: Duration = Duration::from_millis(250);
 
 /// What the merge of `job` is expected to hold once it is running, from
 /// what the plan knows about it (see [`MergeMemory::footprint`]): its
-/// inputs, its output, an indexed table's per-row bookkeeping, the window
-/// of decoded rows its table's width makes, the columns it writes at once,
-/// and its inputs' footers. The host reading, not this, is what finally
+/// inputs, its output, what it charges the connection budget as the
+/// manifest sizes it, the columns it writes at once, and its inputs'
+/// footers. The host reading, not this, is what finally
 /// bounds the width: this only stands in for a merge's allocation between
 /// its admission and the reading that shows it.
 fn expected_merge_footprint(job: &CompactionJob, memory: &MergeMemory) -> u64 {
@@ -2378,6 +2532,439 @@ fn admittable_merges(
     ((usable / largest) as usize).clamp(1, bound)
 }
 
+/// One input of a job as its budget estimate sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct InputShape {
+    /// Stored bytes.
+    bytes: u64,
+    /// Its share of the job's live rows.
+    live_docs: u64,
+    /// What a row decodes to and the full-text tokens it holds.
+    widths: InputWidths,
+}
+
+/// What sizing jobs against the connection budget keeps across a pass.
+#[derive(Debug, Default)]
+struct BudgetSizing {
+    /// The job last sized, so a job waiting for room is not looked up or
+    /// read again at every admission check.
+    front: Option<FrontJob>,
+    /// The footers read to size the pass's jobs.
+    reads: FooterReads,
+}
+
+/// The job at the head of the queue, as far as it has been sized.
+#[derive(Debug)]
+struct FrontJob {
+    /// Its plan index.
+    plan_index: usize,
+    /// Its inputs' manifest entries ([`job_entries`]).
+    entries: Vec<Arc<SuperfileEntry>>,
+    /// Its inputs' shapes once their footers are read.
+    shapes: Option<Vec<InputShape>>,
+}
+
+/// The footer reads a pass makes to size its jobs: each input's once, on
+/// tasks of their own that go on between admission checks, so a check takes
+/// up what has finished and never waits on storage. Dropping it stops the
+/// reads under way.
+#[derive(Debug, Default)]
+struct FooterReads {
+    /// The table schema the rows were sized against: an input's row counts
+    /// the null bytes of the columns it lacks, so another schema sizes it
+    /// again.
+    schema: Option<Arc<Schema>>,
+    /// Each input's decoded row, by superfile id; `None` where its footer
+    /// could not be read, which leaves it the manifest's guess.
+    rows: HashMap<Uuid, Option<u64>>,
+    /// The reads under way.
+    reading: JoinSet<(Uuid, Option<u64>)>,
+    /// The input each read under way is of, by task.
+    inputs: HashMap<TaskId, Uuid>,
+}
+
+impl FooterReads {
+    /// `entries`' rows ([`input_decoded_row`]) once every one is read.
+    /// Reads start for those not read, [`FOOTER_READS_AT_ONCE`] under way at
+    /// most, each taking one of `permits`. Unless `wait`, `None` while any is
+    /// under way, or while any could not be read: the manifest's guess can
+    /// be many times low, so only a forced job is sized from it.
+    async fn rows(
+        &mut self,
+        entries: &[Arc<SuperfileEntry>],
+        manifest: &Arc<ManifestSnapshot>,
+        permits: &Arc<Semaphore>,
+        wait: bool,
+    ) -> Option<Vec<Option<u64>>> {
+        let schema = manifest.scalar_schema();
+        if self.schema.as_ref() != Some(&schema) {
+            *self = Self {
+                schema: Some(Arc::clone(&schema)),
+                ..Self::default()
+            };
+        }
+        let unread: HashSet<Uuid> = entries
+            .iter()
+            .map(|entry| entry.superfile_id)
+            .filter(|id| !self.rows.contains_key(id))
+            .collect();
+        // Counted down as reads finish, and each entry passed once to start
+        // its read, so a wait over many inputs is not quadratic in them.
+        let mut missing = unread.len();
+        let mut to_start = entries
+            .iter()
+            .filter(|entry| unread.contains(&entry.superfile_id));
+        loop {
+            while let Some(read) = self.reading.try_join_next_with_id() {
+                missing -= usize::from(self.record(read).is_some_and(|id| unread.contains(&id)));
+            }
+            while self.reading.len() < FOOTER_READS_AT_ONCE
+                && let Some(entry) = to_start.next()
+            {
+                // One read an input: none for one read, or under way, since
+                // `unread` was taken.
+                let id = entry.superfile_id;
+                if !self.rows.contains_key(&id) && !self.inputs.values().any(|r| *r == id) {
+                    self.start(Arc::clone(entry), manifest, &schema, permits);
+                }
+            }
+            if missing == 0 {
+                let rows: Vec<Option<u64>> = entries
+                    .iter()
+                    .map(|entry| self.rows[&entry.superfile_id])
+                    .collect();
+                return (wait || rows.iter().all(Option::is_some)).then_some(rows);
+            }
+            if !wait {
+                return None;
+            }
+            if let Some(read) = self.reading.join_next_with_id().await {
+                missing -= usize::from(self.record(read).is_some_and(|id| unread.contains(&id)));
+            }
+        }
+    }
+
+    /// Read `entry`'s footer on a task of its own, sizing its row against
+    /// the table schema `schema`.
+    fn start(
+        &mut self,
+        entry: Arc<SuperfileEntry>,
+        manifest: &Arc<ManifestSnapshot>,
+        schema: &Arc<Schema>,
+        permits: &Arc<Semaphore>,
+    ) {
+        let id = entry.superfile_id;
+        let (manifest, schema, permits) = (
+            Arc::clone(manifest),
+            Arc::clone(schema),
+            Arc::clone(permits),
+        );
+        let task = self.reading.spawn(async move {
+            let options = &manifest.options;
+            let (disk_cache, storage) = (options.disk_cache.as_ref(), options.storage.as_ref());
+            let _permit = permits.acquire().await.expect("should not be closed");
+            let row = input_decoded_row(disk_cache, storage, &options.reader_pool, &entry, &schema);
+            (id, row.await)
+        });
+        self.inputs.insert(task.id(), id);
+    }
+
+    /// Keep a finished read's row, handing back the input it is of. A read
+    /// that panicked leaves its input the manifest's guess, as one that could
+    /// not read its footer does.
+    fn record(&mut self, read: Result<(TaskId, (Uuid, Option<u64>)), JoinError>) -> Option<Uuid> {
+        let (task, row) = match read {
+            Ok((task, (_, row))) => (task, row),
+            Err(e) => (e.id(), None),
+        };
+        let id = self.inputs.remove(&task)?;
+        self.rows.insert(id, row);
+        Some(id)
+    }
+}
+
+/// `entry`'s decoded row, from its footer: the disk cache's open reader on a
+/// whole copy if it holds one, else the footer alone, read (a GET or two, or a
+/// local file's tail) and decoded once. A whole reader would also set up the
+/// file's indexes, tens of MB on a wide file, uncharged. Parsing a footer is
+/// compute, so it runs on `pool`: the reader pool, whose jobs are short reads,
+/// not the one merges and repacks fill. `None` when neither can be read.
+async fn input_decoded_row(
+    disk_cache: Option<&Arc<DiskCacheStore>>,
+    storage: Option<&Arc<dyn StorageProvider>>,
+    pool: &ThreadPool,
+    entry: &Arc<SuperfileEntry>,
+    schema: &Arc<Schema>,
+) -> Option<u64> {
+    let row = {
+        let schema = Arc::clone(schema);
+        move |metadata: &ParquetMetaData| {
+            decoded_row_bytes(&value_bytes_per_row(metadata), &schema, None)
+        }
+    };
+    let resident = match disk_cache.and_then(|cache| cache.resident_reader(&entry.uri)) {
+        Some(reader) => {
+            let row = row.clone();
+            run_on_pool(Some(pool), "compaction input footer", move || {
+                row(&reader.parquet_metadata())
+            })
+            .await
+            .ok()
+        }
+        None => None,
+    };
+    if resident.is_some() {
+        return resident;
+    }
+    // An entry with no recorded size gives 0, which the source reads as unknown.
+    let source = StorageRangeSource::with_known_size(
+        Arc::clone(storage?),
+        entry.storage_path(),
+        stored_bytes(entry),
+    );
+    let footer = read_parquet_footer_lazy(&source, DEFAULT_TAIL_SPECULATIVE_BYTES)
+        .await
+        .ok()?;
+    run_on_pool(Some(pool), "compaction input footer", move || {
+        ParquetMetaDataReader::decode_metadata(&footer)
+            .ok()
+            .map(|metadata| row(&metadata))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Whether a refused admission is a reason to commit the finished merges
+/// waiting: committing frees host memory and their temp files, which the
+/// host and the disk budget answer for, but a finished merge charges the
+/// connection budget nothing.
+fn refusal_frees_by_committing(host_has_room: bool, disk_has_room: bool) -> bool {
+    !(host_has_room && disk_has_room)
+}
+
+/// The manifest entries of `job`'s inputs, in its order; an input no longer
+/// in the manifest is left out, and the merge reports it.
+fn job_entries(manifest: &ManifestSnapshot, job: &CompactionJob) -> Vec<Arc<SuperfileEntry>> {
+    find_entries(manifest, &job.inputs)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Bytes `entry` holds as stored, 0 where its offsets are not recorded.
+fn stored_bytes(entry: &SuperfileEntry) -> u64 {
+    entry
+        .subsection_offsets
+        .as_ref()
+        .map_or(0, |o| o.total_size)
+}
+
+/// `ids`' entries in `manifest`, in their order, `None` for an id it does not
+/// list. One pass over the manifest, however many ids, so a table of many
+/// files is not scanned once an id.
+fn find_entries(manifest: &ManifestSnapshot, ids: &[Uuid]) -> Vec<Option<Arc<SuperfileEntry>>> {
+    let mut found: HashMap<Uuid, Option<Arc<SuperfileEntry>>> =
+        ids.iter().map(|id| (*id, None)).collect();
+    for entry in manifest.get_all_superfiles() {
+        if let Some(slot) = found.get_mut(&entry.superfile_id) {
+            slot.get_or_insert_with(|| Arc::clone(entry));
+        }
+    }
+    ids.iter().map(|id| found[id].clone()).collect()
+}
+
+/// `job`'s inputs, `entries` ([`job_entries`]), with each one's decoded row
+/// the least any footer could tell: the table's null row.
+fn least_input_shapes(
+    job: &CompactionJob,
+    entries: &[Arc<SuperfileEntry>],
+    memory: &MergeMemory,
+) -> Vec<InputShape> {
+    input_shapes(job, entries, memory, |_| Some(memory.row_bytes))
+}
+
+/// `entries`, `job`'s inputs, as its estimate sees them: each its stored
+/// bytes, its live rows, its decoded row (`decoded(i)`, else the table's
+/// null row plus its stored bytes a row) and its full-text tokens. An
+/// input's live rows are its own where the planner counted them, else its
+/// share of the job's by its row count.
+fn input_shapes(
+    job: &CompactionJob,
+    entries: &[Arc<SuperfileEntry>],
+    memory: &MergeMemory,
+    decoded: impl Fn(usize) -> Option<u64>,
+) -> Vec<InputShape> {
+    let rows: u64 = entries.iter().map(|e| e.n_docs).sum();
+    // Aligned with `entries` only while every input is in the manifest.
+    let own = job.input_live_docs.len() == entries.len() && entries.len() == job.inputs.len();
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let bytes = stored_bytes(entry);
+            let live_docs = match own {
+                true => job.input_live_docs[i],
+                false => {
+                    (u128::from(job.live_docs) * u128::from(entry.n_docs) / u128::from(rows.max(1)))
+                        as u64
+                }
+            };
+            let manifest_row = memory.manifest_row(bytes, live_docs);
+            InputShape {
+                bytes,
+                live_docs,
+                widths: InputWidths {
+                    decoded_row: Some(decoded(i).unwrap_or(manifest_row)),
+                    fts_tokens: fts_tokens(entry),
+                    fts_terms: fts_terms(entry),
+                    input_rows: Some(entry.n_docs),
+                },
+            }
+        })
+        .collect()
+}
+
+/// The tokens `entry`'s full-text columns hold, from its summaries. `None`
+/// where any column's is unknown.
+fn fts_tokens(entry: &SuperfileEntry) -> Option<u64> {
+    if entry.fts_summary.is_empty() {
+        return None;
+    }
+    entry
+        .fts_summary
+        .values()
+        .map(|summary| summary.length_stats.as_ref().map(|l| l.total_tokens))
+        .sum()
+}
+
+/// The distinct terms `entry`'s full-text columns hold, from its
+/// summaries ([`summaries_terms`]).
+fn fts_terms(entry: &SuperfileEntry) -> Option<u64> {
+    if entry.fts_summary.is_empty() {
+        return None;
+    }
+    summaries_terms(entry.fts_summary.values())
+}
+
+/// The distinct terms full-text columns hold, from their `summaries`. A
+/// column with no tokens holds none; `None` where a column with tokens
+/// counts no terms, as a summary written without the count does.
+fn summaries_terms<'a>(summaries: impl IntoIterator<Item = &'a FtsSummaryAgg>) -> Option<u64> {
+    summaries
+        .into_iter()
+        .map(
+            |summary| match (summary.n_terms_distinct, &summary.length_stats) {
+                (0, Some(lengths)) if lengths.total_tokens == 0 => Some(0),
+                (0, _) => None,
+                (terms, _) => Some(terms),
+            },
+        )
+        .sum()
+}
+
+/// What `shapes`, a merge's inputs, tell its estimate together: the widest
+/// decoded row, as the merge sizes each input's batches by its own, and
+/// their tokens, terms and rows, unknown where any input's is. An input's
+/// tokens stand in for its terms where only those are unknown, so one such
+/// input counts its own tokens, not every input's.
+fn combined_widths(shapes: &[InputShape]) -> InputWidths {
+    let decoded_row = shapes
+        .iter()
+        .map(|s| s.widths.decoded_row)
+        .collect::<Option<Vec<u64>>>()
+        .and_then(|rows| rows.into_iter().max());
+    InputWidths {
+        decoded_row,
+        fts_tokens: shapes.iter().map(|s| s.widths.fts_tokens).sum(),
+        fts_terms: shapes
+            .iter()
+            .map(|s| s.widths.fts_terms.or(s.widths.fts_tokens))
+            .sum(),
+        input_rows: shapes.iter().map(|s| s.widths.input_rows).sum(),
+    }
+}
+
+/// `job` with only its inputs `range` of `shapes`: their stored bytes, their
+/// live rows, and its output in proportion to those rows.
+fn job_part(job: &CompactionJob, shapes: &[InputShape], range: Range<usize>) -> CompactionJob {
+    let part = &shapes[range.clone()];
+    let live_docs: u64 = part.iter().map(|s| s.live_docs).sum();
+    CompactionJob {
+        partition_key: job.partition_key.clone(),
+        inputs: job.inputs[range].to_vec(),
+        estimated_output_bytes: (u128::from(job.estimated_output_bytes) * u128::from(live_docs)
+            / u128::from(job.live_docs.max(1))) as u64,
+        input_bytes: part.iter().map(|s| s.bytes).sum(),
+        live_docs,
+        input_live_docs: part.iter().map(|s| s.live_docs).collect(),
+        merge_input_mb: job.merge_input_mb,
+    }
+}
+
+/// How many of `job`'s first inputs, `shapes`, its merge fits `room` with:
+/// all of them, or a count that fits down to [`MIN_MERGE_INPUTS`]. `None`
+/// when not even those fit.
+fn fit_job_to_room(
+    job: &CompactionJob,
+    shapes: &[InputShape],
+    memory: &MergeMemory,
+    room: u64,
+) -> Option<usize> {
+    if shapes.len() != job.inputs.len() {
+        // An input left the manifest; the merge reports it, so start it.
+        return Some(job.inputs.len());
+    }
+    let fits = |kept| cut_charge(memory, job, shapes, kept) <= room;
+    let (mut most, mut past) = (fewest_inputs(shapes), shapes.len() + 1);
+    if !fits(most) {
+        return None;
+    }
+    // The charge grows with the inputs kept, so a bisection finds the most
+    // that fit. Where a narrower input makes it dip, the count it finds still
+    // fits, though a larger one might too.
+    while past - most > 1 {
+        let mid = most + (past - most) / 2;
+        match fits(mid) {
+            true => most = mid,
+            false => past = mid,
+        }
+    }
+    Some(most)
+}
+
+/// The fewest of `shapes`, a job's inputs, a merge is cut to.
+fn fewest_inputs(shapes: &[InputShape]) -> usize {
+    MIN_MERGE_INPUTS.min(shapes.len())
+}
+
+/// What `job` cut to its first `kept` inputs, `shapes`, is expected to
+/// charge ([`MergeMemory::charge`]).
+fn cut_charge(
+    memory: &MergeMemory,
+    job: &CompactionJob,
+    shapes: &[InputShape],
+    kept: usize,
+) -> u64 {
+    let part = &shapes[..kept];
+    memory.charge(
+        part.iter().map(|s| s.live_docs).sum(),
+        kept,
+        part.iter().map(|s| s.bytes).sum(),
+        job.merge_input_mb,
+        combined_widths(part),
+    )
+}
+
+/// How a compaction pass runs one of its merges.
+pub(crate) struct MergeRun {
+    /// Threads of the merge's own pool.
+    threads: usize,
+    /// The merge's own budget ([`MergeChargeGroup::budget`]), which charges
+    /// the connection budget too.
+    charges_to: Arc<ConnectionMemoryBudget>,
+}
+
 /// The per-pass settings every merge of a pass runs under.
 #[derive(Clone)]
 struct MergeSettings {
@@ -2386,10 +2973,22 @@ struct MergeSettings {
     merge_threads: Vec<usize>,
 }
 
+impl MergeSettings {
+    /// A plan index for a job split off `parent`'s, merging on as many
+    /// threads. Indexes are never reused, as merges are charged by them.
+    fn follow_on(&mut self, parent: usize) -> usize {
+        self.merge_threads.push(self.merge_threads[parent]);
+        self.merge_threads.len() - 1
+    }
+}
+
 /// What one admitted merge is charged: its expected footprint while it
 /// runs, its output alone once it has finished and waits for its commit.
 struct Charge {
     held: u64,
+    /// What the merge charges the connection budget, and is expected to
+    /// ([`MergeMemory::admission_charge`]), while it runs.
+    group: Option<MergeChargeGroup>,
     output: u64,
     /// Bytes of temp files the merge holds on the table's disk budget: what
     /// it writes while it runs, its output alone once it has finished.
@@ -2435,10 +3034,18 @@ impl MergeCharges {
         self.baseline = reading.map(|(available, _)| available);
     }
 
-    /// Charge the merge of `job`, run by `task`, its expected footprint.
-    fn admit(&mut self, task: TaskId, plan_index: usize, job: &CompactionJob) {
+    /// Charge the merge of `job`, run by `task`, its expected footprint;
+    /// `group` counts what it charges the connection budget.
+    fn admit(
+        &mut self,
+        task: TaskId,
+        plan_index: usize,
+        job: &CompactionJob,
+        group: Option<MergeChargeGroup>,
+    ) {
         let charge = Charge {
             held: expected_merge_footprint(job, &self.memory),
+            group,
             output: job.estimated_output_bytes,
             temp_files: merge_temp_file_bytes(job),
         };
@@ -2462,6 +3069,7 @@ impl MergeCharges {
                     Ok(_) => {
                         if let Some(charge) = self.by_index.get_mut(&plan_index) {
                             charge.held = charge.output;
+                            charge.group = None;
                             charge.temp_files = charge.output;
                         }
                     }
@@ -3205,16 +3813,10 @@ fn resolve_entries_to_remove(
     current: &ManifestSnapshot,
     job_inputs: &[Uuid],
 ) -> Result<Vec<Arc<SuperfileEntry>>, Uuid> {
-    job_inputs
-        .iter()
-        .map(|id| {
-            current
-                .get_all_superfiles()
-                .iter()
-                .find(|e| e.superfile_id == *id)
-                .cloned()
-                .ok_or(*id)
-        })
+    find_entries(current, job_inputs)
+        .into_iter()
+        .zip(job_inputs)
+        .map(|(entry, id)| entry.ok_or(*id))
         .collect()
 }
 
@@ -3545,9 +4147,10 @@ mod tests {
         },
         test_helpers::{
             build_title_batch, copy_dir_recursive, default_supertable_options,
-            default_vector_config,
+            default_vector_config, distinct_unit_vectors,
             fault_storage::{FaultKind, FaultOp, FaultStorage},
             schema_id_title,
+            slow_storage::SlowStorage,
         },
     };
 
@@ -3559,6 +4162,7 @@ mod tests {
         row_bytes: 0,
         fields: 0,
         indexed: true,
+        fts: false,
         gathered: false,
         training_row_bytes: 0,
         reclaimable: false,
@@ -5328,6 +5932,7 @@ mod tests {
                 estimated_output_bytes: 1 << 30,
                 input_bytes: 1 << 30,
                 live_docs: 1_000_000,
+                input_live_docs: Vec::new(),
                 merge_input_mb: None,
             })
             .collect();
@@ -8339,8 +8944,9 @@ mod tests {
         );
     }
 
-    /// A merge is charged its inputs, its output, and the per-row bookkeeping
-    /// an indexed merge keeps; a merge with no index carries rows through.
+    /// A merge is charged its inputs, its output, the rows it holds decoded,
+    /// and the per-row bookkeeping an indexed merge keeps; a merge with no
+    /// index carries rows through.
     #[test]
     fn a_merge_is_charged_its_inputs_output_and_indexed_rows() {
         let job = CompactionJob {
@@ -8349,12 +8955,19 @@ mod tests {
             estimated_output_bytes: 5,
             input_bytes: 7,
             live_docs: 3,
+            input_live_docs: Vec::new(),
             merge_input_mb: None,
         };
-        assert_eq!(expected_merge_footprint(&job, &MergeMemory::default()), 12);
+        let mapped = job.input_bytes + job.estimated_output_bytes;
+        // Its rows held twice, at the stored bytes each holds.
+        let decoded = 2 * job.live_docs * (job.input_bytes / job.live_docs);
+        assert_eq!(
+            expected_merge_footprint(&job, &MergeMemory::default()),
+            mapped + decoded
+        );
         assert_eq!(
             expected_merge_footprint(&job, &INDEXED),
-            12 + 3 * INDEXED_MERGE_ROW_BYTES
+            mapped + decoded + job.live_docs * INDEXED_MERGE_ROW_BYTES
         );
     }
 
@@ -8394,7 +9007,7 @@ mod tests {
             scratch: None,
         };
         let task = merging.spawn(async move { (0usize, Ok(merged)) });
-        charges.admit(task.id(), 0, &job);
+        charges.admit(task.id(), 0, &job, None);
         assert!(!charges.temp_files_fit(&job, SHARE), "one is running");
 
         let joined = merging.join_next_with_id().await.expect("the merge");
@@ -8436,21 +9049,27 @@ mod tests {
             row_bytes: NARROW_ROW_BYTES,
             ..MergeMemory::default()
         };
+        /// Rows of the small merge: fewer than a row group.
+        const ROWS: u64 = 1_000;
+        let mapped = job(ROWS).input_bytes + job(ROWS).estimated_output_bytes;
+        // The encoder's row group and an input's batch: with one input,
+        // every row twice.
+        let held = 2 * ROWS;
         assert_eq!(
-            expected_merge_footprint(&job(1_000), &narrow),
-            12 + 1_000 * NARROW_ROW_BYTES
+            expected_merge_footprint(&job(ROWS), &narrow),
+            mapped + held * NARROW_ROW_BYTES
         );
         let wide = MergeMemory {
             row_bytes: WIDE_ROW_BYTES,
             ..MergeMemory::default()
         };
         assert_eq!(
-            expected_merge_footprint(&job(1_000), &wide),
-            12 + 1_000 * WIDE_ROW_BYTES
+            expected_merge_footprint(&job(ROWS), &wide),
+            mapped + held * WIDE_ROW_BYTES
         );
         assert_eq!(
             expected_merge_footprint(&job(10_000_000), &wide),
-            12 + MERGE_DECODED_WINDOW_BYTES
+            mapped + MERGE_DECODED_WINDOW_BYTES
         );
     }
 
@@ -8518,9 +9137,10 @@ mod tests {
     }
 
     /// A merge writing its rows in an order of its own is charged the input
-    /// rows a pass reads before ordering them, the order and each row's
-    /// place, and a column chunk of offset index for each column of each
-    /// input row group. A merge with no rows is charged none of it.
+    /// rows a pass reads before ordering them, up to what a pass reads at
+    /// once, the order and each row's place, and a column chunk of offset
+    /// index for each column of each input row group. A merge with no rows
+    /// is charged none of it.
     #[test]
     fn a_gathered_merge_is_charged_its_order_reads_and_offset_index() {
         let job = |live_docs, inputs: u128| CompactionJob {
@@ -8529,6 +9149,7 @@ mod tests {
             ..CompactionJob::default()
         };
         let plain = MergeMemory {
+            row_bytes: GATHERED_ROW_BYTES,
             fields: NARROW_FIELDS,
             ..MergeMemory::default()
         };
@@ -8548,7 +9169,19 @@ mod tests {
                 + MERGE_GATHERED_READ_BYTES
                 + (4 + 3) * NARROW_FIELDS * OFFSET_INDEXED_CHUNK_BYTES
         );
+        // A few rows read whole: a pass holds what they decode to.
+        let few = 10;
+        assert_eq!(
+            extra(few, 1),
+            few * GATHERED_MERGE_ROW_BYTES
+                + few * GATHERED_ROW_BYTES
+                + (1 + 1) * NARROW_FIELDS * OFFSET_INDEXED_CHUNK_BYTES
+        );
     }
+
+    /// A decoded row of the gathered fixture: long enough that a pass of
+    /// several row groups of them passes what a pass reads at once.
+    const GATHERED_ROW_BYTES: u64 = 2_000;
 
     /// A table's merges are charged its width: the scalar schema's decoded
     /// row and its columns, and whether it carries an index.
@@ -11011,5 +11644,1481 @@ mod tests {
                 .sum();
             assert_eq!(n, 16384, "term '{term}' should match exactly 16384 docs");
         }
+    }
+
+    // ---- admission against the connection budget ----
+
+    /// A bounded budget of room enough for the admission tests' merges.
+    const BUDGET_BYTES: u64 = 1 << 30;
+    /// What the merge in flight is expected to charge in the room tests.
+    const EXPECTED_BYTES: u64 = 1 << 20;
+    /// What it has charged so far: part of what is expected.
+    const CHARGED_BYTES: u64 = EXPECTED_BYTES / 4;
+    /// What something other than the merge holds charged beside it.
+    const FOREIGN_BYTES: u64 = EXPECTED_BYTES / 4;
+
+    /// `charges` with one merge running, expected to charge
+    /// [`EXPECTED_BYTES`] of `budget`, and the budget it charges.
+    fn one_running_merge(
+        charges: &mut MergeCharges,
+        budget: &Arc<ConnectionMemoryBudget>,
+    ) -> Arc<ConnectionMemoryBudget> {
+        let group = MergeChargeGroup::new(budget, EXPECTED_BYTES as usize);
+        let merge = Arc::clone(group.budget());
+        charges.by_index.insert(
+            0,
+            Charge {
+                held: 0,
+                group: Some(group),
+                output: 0,
+                temp_files: 0,
+            },
+        );
+        merge
+    }
+
+    /// `budget`'s room for another merge ([`ConnectionMemoryBudget::merge_room`]).
+    fn room(budget: &ConnectionMemoryBudget) -> Option<u64> {
+        budget.merge_room().map(|room| room as u64)
+    }
+
+    /// The budget's room is what it has free less what the merges in flight
+    /// have yet to charge of their estimates; a merge charging more than its
+    /// estimate counts at what it charged. A measure-only budget has room for
+    /// anything.
+    #[test]
+    fn the_budget_room_leaves_out_what_running_merges_have_yet_to_charge() {
+        assert_eq!(room(&ConnectionMemoryBudget::measured()), None);
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let free = budget.remaining().expect("bounded") as u64;
+        let mut charges = MergeCharges::new(MergeMemory::default());
+        assert_eq!(room(&budget), Some(free));
+        let merge = one_running_merge(&mut charges, &budget);
+        assert_eq!(room(&budget), Some(free - EXPECTED_BYTES));
+        let held = merge.charge(CHARGED_BYTES as usize);
+        assert_eq!(
+            room(&budget),
+            Some(free - EXPECTED_BYTES),
+            "what a merge has charged moves from its unspent share to the used"
+        );
+        let past = merge.charge(EXPECTED_BYTES as usize);
+        assert_eq!(
+            room(&budget),
+            Some(free - CHARGED_BYTES - EXPECTED_BYTES),
+            "a merge past its estimate counts at what it charged"
+        );
+        drop((held, past));
+        assert_eq!(room(&budget), Some(free - EXPECTED_BYTES));
+    }
+
+    /// A charge something else holds beside a running merge counts once, in
+    /// `used`: it is none of the merge's own spending, so it leaves the
+    /// merge's unspent share as it was.
+    #[test]
+    fn a_charge_beside_a_running_merge_is_not_counted_as_its_spending() {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let free = budget.remaining().expect("bounded") as u64;
+        let mut charges = MergeCharges::new(MergeMemory::default());
+        let merge = one_running_merge(&mut charges, &budget);
+        let _own = merge.charge(CHARGED_BYTES as usize);
+        let _foreign = budget.charge(FOREIGN_BYTES as usize);
+        assert_eq!(room(&budget), Some(free - EXPECTED_BYTES - FOREIGN_BYTES));
+    }
+
+    /// Another table's merges on the same connection leave out what they have
+    /// yet to charge too, so tables compacting at once stay within the room
+    /// together; a merge that has run leaves out nothing, though its budget
+    /// lives on.
+    #[test]
+    fn the_budget_room_leaves_out_what_other_tables_merges_have_yet_to_charge() {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let free = budget.remaining().expect("bounded") as u64;
+        let mut ours = MergeCharges::new(MergeMemory::default());
+        let mut theirs = MergeCharges::new(MergeMemory::default());
+        one_running_merge(&mut ours, &budget);
+        let their_merge = one_running_merge(&mut theirs, &budget);
+        let held = their_merge.charge(CHARGED_BYTES as usize);
+        assert_eq!(room(&budget), Some(free - 2 * EXPECTED_BYTES));
+        drop((held, theirs));
+        assert_eq!(room(&budget), Some(free - EXPECTED_BYTES));
+    }
+
+    /// Committing finished merges frees host memory and temp files, so a
+    /// refusal of either commits them early; a finished merge charges the
+    /// connection budget nothing, so a refusal of its room alone does not.
+    #[test]
+    fn only_a_refusal_a_commit_relieves_commits_early() {
+        assert!(
+            !refusal_frees_by_committing(true, true),
+            "the connection budget refused"
+        );
+        assert!(refusal_frees_by_committing(false, true), "the host refused");
+        assert!(refusal_frees_by_committing(true, false), "the disk refused");
+    }
+
+    /// Inputs of the cut fixture's job.
+    const CUT_INPUTS: usize = 6;
+    /// Rows of each of the cut fixture's inputs.
+    const CUT_INPUT_ROWS: u64 = 1_000;
+    /// Bytes a row of the cut fixture decodes to.
+    const CUT_ROW_BYTES: u64 = 100;
+
+    /// The cut fixture: a job of [`CUT_INPUTS`] alike inputs, and its shapes.
+    fn cut_fixture() -> (CompactionJob, Vec<InputShape>) {
+        let shape = InputShape {
+            bytes: CUT_ROW_BYTES,
+            live_docs: CUT_INPUT_ROWS,
+            widths: InputWidths {
+                decoded_row: Some(CUT_ROW_BYTES),
+                fts_tokens: Some(CUT_INPUT_ROWS),
+                fts_terms: Some(CUT_INPUT_ROWS),
+                input_rows: Some(CUT_INPUT_ROWS),
+            },
+        };
+        let job = CompactionJob {
+            inputs: (0..CUT_INPUTS as u128).map(Uuid::from_u128).collect(),
+            input_bytes: CUT_INPUTS as u64 * CUT_ROW_BYTES,
+            live_docs: CUT_INPUTS as u64 * CUT_INPUT_ROWS,
+            estimated_output_bytes: CUT_INPUTS as u64 * CUT_ROW_BYTES,
+            ..CompactionJob::default()
+        };
+        (job, vec![shape; CUT_INPUTS])
+    }
+
+    /// Caches and queries' working memory reserve beside merge charges, so
+    /// what they hold leaves merges their room: a connection they fill still
+    /// admits a whole job that fits beside what merges charge.
+    #[test]
+    fn what_caches_reserve_leaves_a_merge_its_room() {
+        let (job, shapes) = cut_fixture();
+        let charges = MergeCharges::new(MergeMemory::default());
+        let all = charges
+            .memory
+            .admission_charge(&job, combined_widths(&shapes));
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let free = budget.remaining().expect("bounded") as u64;
+        let _cache = budget
+            .try_reserve((free - all / 2) as usize)
+            .expect("the cache fits");
+        assert!(
+            (budget.remaining().expect("bounded") as u64) < all,
+            "guard: the cache leaves less free than the job charges"
+        );
+        let room = room(&budget).expect("bounded");
+        assert_eq!(room, free);
+        assert_eq!(
+            fit_job_to_room(&job, &shapes, &charges.memory, room),
+            Some(CUT_INPUTS)
+        );
+    }
+
+    /// A job is cut to the most of its first inputs whose merge fits the
+    /// room, never below two; its rows and output shrink with them.
+    #[test]
+    fn a_job_is_cut_to_the_most_inputs_that_fit_the_room() {
+        let (job, shapes) = cut_fixture();
+        let memory = MergeMemory::default();
+        let charge = |kept| cut_charge(&memory, &job, &shapes, kept);
+        let all = charge(CUT_INPUTS);
+        assert!(
+            charge(CUT_INPUTS - 1) < all,
+            "guard: fewer inputs charge less"
+        );
+        assert_eq!(
+            fit_job_to_room(&job, &shapes, &memory, all),
+            Some(CUT_INPUTS)
+        );
+        assert_eq!(
+            fit_job_to_room(&job, &shapes, &memory, all - 1),
+            Some(CUT_INPUTS - 1)
+        );
+        let fewest = charge(MIN_MERGE_INPUTS);
+        assert_eq!(
+            fit_job_to_room(&job, &shapes, &memory, fewest),
+            Some(MIN_MERGE_INPUTS)
+        );
+        assert_eq!(fit_job_to_room(&job, &shapes, &memory, fewest - 1), None);
+        for kept in MIN_MERGE_INPUTS..=CUT_INPUTS {
+            assert_eq!(
+                fit_job_to_room(&job, &shapes, &memory, charge(kept)),
+                Some(kept),
+                "room for {kept} inputs keeps {kept}"
+            );
+        }
+
+        let cut = job_part(&job, &shapes, 0..2);
+        assert_eq!(cut.inputs, job.inputs[..2]);
+        assert_eq!(cut.input_bytes, 2 * CUT_ROW_BYTES);
+        assert_eq!(cut.live_docs, 2 * CUT_INPUT_ROWS);
+        assert_eq!(cut.estimated_output_bytes, 2 * CUT_ROW_BYTES);
+    }
+
+    /// A merge's inputs tell its estimate the widest decoded row, as each
+    /// input's batches are sized by its own, and their tokens and rows
+    /// together; each is unknown where an input's is.
+    #[test]
+    fn inputs_combine_to_their_widest_row_and_all_their_tokens() {
+        let shape = |row, tokens, rows| InputShape {
+            widths: InputWidths {
+                decoded_row: row,
+                fts_tokens: tokens,
+                fts_terms: tokens,
+                input_rows: rows,
+            },
+            ..InputShape::default()
+        };
+        let (tokens, rows) = ([1, 2, 3], [4, 5, 6]);
+        let known = [
+            shape(Some(CUT_ROW_BYTES), Some(tokens[0]), Some(rows[0])),
+            shape(Some(3 * CUT_ROW_BYTES), Some(tokens[1]), Some(rows[1])),
+            shape(Some(2 * CUT_ROW_BYTES), Some(tokens[2]), Some(rows[2])),
+        ];
+        assert_eq!(
+            combined_widths(&known),
+            InputWidths {
+                decoded_row: Some(3 * CUT_ROW_BYTES),
+                fts_tokens: Some(tokens.iter().sum()),
+                fts_terms: Some(tokens.iter().sum()),
+                input_rows: Some(rows.iter().sum()),
+            }
+        );
+        let unknown = [
+            shape(Some(CUT_ROW_BYTES), None, Some(1)),
+            shape(None, Some(1), None),
+        ];
+        assert_eq!(combined_widths(&unknown), InputWidths::default());
+    }
+
+    /// Superfiles each admission-test and gate table is written as, one a
+    /// commit.
+    const GATE_COMMITS: usize = 4;
+    /// Rows of each commit of the admission-cut table: a cut to two inputs
+    /// is too small to be reordered, three are not.
+    const CUT_COMMIT_ROWS: usize = 1_500;
+
+    /// A table's superfiles merged in one job.
+    fn whole_table_job(superfiles: &[Arc<SuperfileEntry>]) -> CompactionJob {
+        CompactionJob {
+            inputs: superfiles.iter().map(|e| e.superfile_id).collect(),
+            input_bytes: superfiles.iter().map(|e| stored_bytes(e)).sum(),
+            live_docs: superfiles.iter().map(|e| e.n_docs).sum(),
+            input_live_docs: superfiles.iter().map(|e| e.n_docs).collect(),
+            ..CompactionJob::default()
+        }
+    }
+
+    /// A table of `make()`'s options written as `batches`, one commit each,
+    /// reopened on `budget` so what it charges is the merge's alone.
+    fn gate_table(
+        dir: &TempDir,
+        make: impl Fn() -> SupertableOptions,
+        batches: &[RecordBatch],
+        budget: &Arc<ConnectionMemoryBudget>,
+    ) -> Supertable {
+        let storage = local_storage(dir);
+        let st = Supertable::create(make().with_storage(Arc::clone(&storage))).expect("create");
+        for batch in batches {
+            let mut w = st.writer().expect("writer");
+            w.append(batch).expect("append");
+            w.commit().expect("commit");
+        }
+        let mut opts = make().with_storage(storage);
+        opts.connection_memory_budget = Arc::clone(budget);
+        Supertable::create(opts).expect("reopen")
+    }
+
+    /// A job too large for the budget's room is cut to the inputs that fit
+    /// when it starts, and the inputs left out merge as a job of their own
+    /// in the same pass.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admission_cuts_a_job_to_the_budget_room() {
+        let batches: Vec<RecordBatch> = (0..GATE_COMMITS)
+            .map(|c| {
+                let titles: Vec<String> = (0..CUT_COMMIT_ROWS)
+                    .map(|r| gate_title(c * CUT_COMMIT_ROWS + r))
+                    .collect();
+                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+                build_title_batch(&titles)
+            })
+            .collect();
+        let dir = TempDir::new().expect("tempdir");
+        let sizing = ConnectionMemoryBudget::measured();
+        let st = gate_table(&dir, default_supertable_options, &batches, &sizing);
+        let superfiles = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .to_vec();
+        let job = whole_table_job(&superfiles);
+        let memory = st.merge_memory(None);
+        let shapes = footer_shapes(&st, &job, &memory).await;
+        let charge = |kept| cut_charge(&memory, &job, &shapes, kept);
+        let (two, three) = (charge(2), charge(3));
+        assert!(two < three, "guard: a third input charges more");
+
+        // Bounded so its room falls between two inputs and three.
+        let room = (two + three) / 2;
+        let budget = ConnectionMemoryBudget::enforcing_at_least(room);
+        drop(st);
+        let mut opts = default_supertable_options().with_storage(local_storage(&dir));
+        opts.connection_memory_budget = Arc::clone(&budget);
+        let st = Supertable::create(opts).expect("reopen bounded");
+        let room_now = budget.remaining().expect("bounded") as u64;
+        assert!(
+            two <= room_now && room_now < three,
+            "guard: room for two inputs only"
+        );
+
+        st.run_compaction_jobs_with(vec![job], DEFAULT_STALE_SEAL_TIMEOUT, 1, || None)
+            .await
+            .expect("pass");
+        let after = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .len();
+        assert_eq!(
+            after,
+            GATE_COMMITS / 2,
+            "every input merged, two at a time, in the one pass"
+        );
+    }
+
+    // ---- the estimate against what a merge charges ----
+
+    /// The least the estimate of a merge may be of what it charged at its
+    /// peak: below this, admission lets merges past the budget, so the
+    /// estimate must cover the whole charge.
+    const GATE_LOW: f64 = 1.0;
+    /// The most, less the batches the decoder holds ahead only when the
+    /// encoder lags ([`MergeMemory::admission_ahead`]): above this,
+    /// admission holds back merges that would fit.
+    const GATE_HIGH: f64 = 2.0;
+    /// An over-estimate this small holds back no merge, so a tiny table,
+    /// whose fixed costs outweigh its rows, passes past [`GATE_HIGH`]: the
+    /// vector table's full-text title counts each input's terms apart.
+    const GATE_HIGH_SLACK_BYTES: u64 = MIB;
+    /// Words the gate tables' text draws from.
+    const GATE_VOCABULARY: usize = 500;
+    /// Words in a short title.
+    const GATE_TITLE_WORDS: usize = 3;
+    /// Odd multiplier scattering row numbers over the vocabulary.
+    const GATE_MIX: usize = 2_654_435_761;
+    /// Rows of each commit of the narrow and low-cardinality tables.
+    const GATE_NARROW_ROWS: usize = 50_000;
+    /// Columns of the wide table: more than two passes of them.
+    const GATE_WIDE_COLUMNS: usize = 2 * PASS_FIELDS + 2;
+    /// Rows of each commit of the wide table.
+    const GATE_WIDE_ROWS: usize = 2_000;
+    /// Distinct values of the low-cardinality table's text, so it is
+    /// stored as a dictionary.
+    const GATE_CATEGORIES: usize = 40;
+    /// Bytes of each value of the dictionary table's text: far wider decoded
+    /// than the dictionary index a row stores.
+    const DICT_VALUE_BYTES: usize = 1_024;
+    /// Distinct values of the dictionary table's text.
+    const DICT_VALUES: usize = 4;
+    /// Distinct hosts of the web-log table, few enough a row group stores
+    /// them as a dictionary.
+    const GATE_HOSTS: usize = 2_000;
+    /// How often a test sizing a job checks again, as admission does.
+    const CHECK_INTERVAL: Duration = Duration::from_millis(20);
+    /// Checks a test lets sizing a job take before it calls it stuck.
+    const MAX_SIZING_CHECKS: u32 = 500;
+    /// Longer than any check takes that does not wait on storage, and far
+    /// shorter than a read of the slow store.
+    const CHECK_STUCK: Duration = Duration::from_millis(250);
+    /// Unforced checks of a job with a footer that could not be read.
+    const HELD_CHECKS: usize = 3;
+    /// Far longer than a forced sizing takes whose reads fail at once.
+    const FORCED_STUCK: Duration = Duration::from_secs(10);
+    /// Each read of the slow store: far longer than a check.
+    const SLOW_READ: Duration = Duration::from_secs(1);
+    /// Statuses of the web-log table's rows.
+    const GATE_STATUSES: [&str; 4] = ["ok", "not_found", "redirect", "server_error"];
+    /// Rows of each commit of the full-text table: together more than a
+    /// row group.
+    const GATE_FTS_ROWS: usize = 20_000;
+    /// Rows of each commit of the scale table: together past a million, so
+    /// the per-row terms outweigh the fixed tables.
+    const GATE_SCALE_ROWS: usize = 300_000;
+    /// Words the long-text table's text draws from.
+    const GATE_LONG_VOCABULARY: usize = 4_000;
+    /// Distinct words in a long text: more than the order has slots.
+    const GATE_LONG_WORDS: usize = 20;
+    /// Rows of each commit of the long-text table: together more than a
+    /// row group.
+    const GATE_LONG_ROWS: usize = 17_000;
+    /// Dimensions of the vector table's embeddings.
+    const GATE_VECTOR_DIM: usize = 768;
+    /// Rows of each commit of the vector table.
+    const GATE_VECTOR_ROWS: usize = 100;
+    /// Seed of the vector table's rotation and embeddings.
+    const GATE_SEED: u64 = 42;
+    /// The deleted gate table loses every this many rows: half of them.
+    const GATE_DELETED_EVERY: u32 = 2;
+
+    /// A short title of [`GATE_TITLE_WORDS`] words for row `row`.
+    fn gate_title(row: usize) -> String {
+        (0..GATE_TITLE_WORDS)
+            .map(|w| {
+                let word = (row * GATE_TITLE_WORDS + w).wrapping_mul(GATE_MIX) % GATE_VOCABULARY;
+                format!("w{word}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A long text of [`GATE_LONG_WORDS`] distinct words for row `row`: the
+    /// words follow on from a start the row picks, so none repeats.
+    fn gate_long_text(row: usize) -> String {
+        let start = row.wrapping_mul(GATE_MIX) % GATE_LONG_VOCABULARY;
+        (0..GATE_LONG_WORDS)
+            .map(|w| format!("w{}", (start + w) % GATE_LONG_VOCABULARY))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A text of [`GATE_LONG_WORDS`] words for row `row`, none of them in
+    /// any other row.
+    fn gate_unique_text(row: usize) -> String {
+        (0..GATE_LONG_WORDS)
+            .map(|w| format!("u{}", row * GATE_LONG_WORDS + w))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// One writer thread, so each commit writes one superfile.
+    fn one_writer(opts: SupertableOptions) -> SupertableOptions {
+        opts.with_writer_pool(Arc::new(
+            ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("1-thread writer pool"),
+        ))
+    }
+
+    /// Merge every superfile of a table of `make()`'s options written as
+    /// `batches`, and check what the merge was estimated to charge the
+    /// connection budget against what it charged at its peak.
+    async fn assert_estimate_meets_the_charge(
+        shape: &str,
+        make: impl Fn() -> SupertableOptions,
+        batches: Vec<RecordBatch>,
+    ) {
+        assert_estimate_meets_the_charge_deleting(shape, make, batches, None).await;
+    }
+
+    /// [`assert_estimate_meets_the_charge`] with every `deleted_every`th row
+    /// of each superfile deleted before the merge, when given.
+    async fn assert_estimate_meets_the_charge_deleting(
+        shape: &str,
+        make: impl Fn() -> SupertableOptions,
+        batches: Vec<RecordBatch>,
+        deleted_every: Option<u32>,
+    ) {
+        let dir = TempDir::new().expect("tempdir");
+        let budget = ConnectionMemoryBudget::measured();
+        let st = gate_table(&dir, make, &batches, &budget);
+        let superfiles = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .to_vec();
+        assert_eq!(
+            superfiles.len(),
+            batches.len(),
+            "guard: a superfile a commit"
+        );
+        let tombstones: HashMap<Uuid, Arc<RoaringBitmap>> = deleted_every
+            .map(|every| {
+                superfiles
+                    .iter()
+                    .map(|e| {
+                        let rows = (0..e.n_docs as u32).step_by(every as usize);
+                        (e.superfile_id, Arc::new(rows.collect::<RoaringBitmap>()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut job = whole_table_job(&superfiles);
+        for (live, entry) in job.input_live_docs.iter_mut().zip(&superfiles) {
+            *live -= tombstones
+                .get(&entry.superfile_id)
+                .map_or(0, |rows| rows.len());
+        }
+        job.live_docs = job.input_live_docs.iter().sum();
+        let memory = st.merge_memory(None);
+        let shapes = footer_shapes(&st, &job, &memory).await;
+        let estimate = memory.admission_charge(&job, combined_widths(&shapes));
+        let ahead = memory.admission_ahead(&job, combined_widths(&shapes));
+        let before = budget.peak();
+        st.merge_superfiles(&superfiles, &tombstones)
+            .await
+            .expect("merge");
+        let peak = budget.peak();
+        assert!(peak > before, "guard: the merge charged the budget");
+        let ratio = estimate as f64 / peak as f64;
+        let unlagged = estimate.saturating_sub(ahead) as f64 / peak as f64;
+        eprintln!(
+            "estimate gate {shape}: estimate {estimate} peak {peak} ratio {ratio:.2} \
+             less read-ahead {unlagged:.2}"
+        );
+        let slight = estimate.saturating_sub(peak as u64) <= GATE_HIGH_SLACK_BYTES;
+        assert!(
+            ratio >= GATE_LOW && (unlagged <= GATE_HIGH || slight),
+            "{shape}: estimated {estimate} for a merge that charged {peak} at its peak"
+        );
+    }
+
+    /// A table of a few narrow columns.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_estimate_meets_the_charge_of_a_narrow_merge() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let batches = (0..GATE_COMMITS)
+            .map(|c| {
+                let rows = c * GATE_NARROW_ROWS..(c + 1) * GATE_NARROW_ROWS;
+                let titles: Vec<String> = rows.clone().map(gate_title).collect();
+                let numbers: Vec<i64> = rows.map(|r| r as i64).collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(LargeStringArray::from(titles)),
+                        Arc::new(Int64Array::from(numbers)),
+                    ],
+                )
+                .expect("batch")
+            })
+            .collect();
+        let make = || {
+            one_writer(
+                SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
+            )
+        };
+        assert_estimate_meets_the_charge("narrow", make, batches).await;
+    }
+
+    /// A table more than two passes of columns wide. Its merge decodes every
+    /// input's rows of a row group at once, and the estimate counts all of
+    /// them, though the decoder runs that far ahead only under load.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_estimate_meets_the_charge_of_a_wide_merge() {
+        let schema = Arc::new(Schema::new(
+            (0..GATE_WIDE_COLUMNS)
+                .map(|f| Field::new(format!("c{f}"), DataType::Int64, true))
+                .collect::<Vec<_>>(),
+        ));
+        let batches = (0..GATE_COMMITS)
+            .map(|c| {
+                let columns: Vec<ArrayRef> = (0..GATE_WIDE_COLUMNS)
+                    .map(|f| {
+                        let values: Vec<i64> = (0..GATE_WIDE_ROWS)
+                            .map(|r| ((c * GATE_WIDE_ROWS + r) * GATE_WIDE_COLUMNS + f) as i64)
+                            .collect();
+                        Arc::new(Int64Array::from(values)) as ArrayRef
+                    })
+                    .collect();
+                RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch")
+            })
+            .collect();
+        let make = || {
+            one_writer(
+                SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
+            )
+        };
+        assert_estimate_meets_the_charge("wide", make, batches).await;
+    }
+
+    /// A table whose text is a few values, stored as a dictionary.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_estimate_meets_the_charge_of_a_low_cardinality_merge() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("category", DataType::LargeUtf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let batches = (0..GATE_COMMITS)
+            .map(|c| {
+                let rows = c * GATE_NARROW_ROWS..(c + 1) * GATE_NARROW_ROWS;
+                let categories: Vec<String> = rows
+                    .clone()
+                    .map(|r| format!("category-{:02}", r % GATE_CATEGORIES))
+                    .collect();
+                let numbers: Vec<i64> = rows.map(|r| r as i64).collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(LargeStringArray::from(categories)),
+                        Arc::new(Int64Array::from(numbers)),
+                    ],
+                )
+                .expect("batch")
+            })
+            .collect();
+        let make = || {
+            one_writer(
+                SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
+            )
+        };
+        assert_estimate_meets_the_charge("lowcard", make, batches).await;
+    }
+
+    /// A merge of the dictionary table: few values, each far wider decoded
+    /// than the index a row stores.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_estimate_meets_the_charge_of_a_dictionary_merge() {
+        assert_estimate_meets_the_charge("dictionary", dictionary_options, dictionary_batches())
+            .await;
+    }
+
+    /// A merge of a web log: a host of long repeated names, a URL unique to
+    /// each row, and a status of a few values.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_estimate_meets_the_charge_of_a_web_log_merge() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("host", DataType::LargeUtf8, false),
+            Field::new("url", DataType::LargeUtf8, false),
+            Field::new("status", DataType::LargeUtf8, false),
+        ]));
+        let batches = (0..GATE_COMMITS)
+            .map(|c| {
+                let rows = c * GATE_NARROW_ROWS..(c + 1) * GATE_NARROW_ROWS;
+                let hosts: Vec<String> = rows
+                    .clone()
+                    .map(|r| format!("www.site-{:04}.example.com", r * GATE_MIX % GATE_HOSTS))
+                    .collect();
+                let urls: Vec<String> = rows
+                    .clone()
+                    .zip(&hosts)
+                    .map(|(r, host)| format!("https://{host}/articles/{r:08}"))
+                    .collect();
+                let statuses: Vec<&str> = rows
+                    .map(|r| GATE_STATUSES[r % GATE_STATUSES.len()])
+                    .collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(LargeStringArray::from(hosts)),
+                        Arc::new(LargeStringArray::from(urls)),
+                        Arc::new(LargeStringArray::from(statuses)),
+                    ],
+                )
+                .expect("batch")
+            })
+            .collect();
+        let make = || {
+            one_writer(
+                SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
+            )
+        };
+        assert_estimate_meets_the_charge("weblog", make, batches).await;
+    }
+
+    /// The dictionary table's commits: few distinct values, each
+    /// [`DICT_VALUE_BYTES`] wide.
+    fn dictionary_batches() -> Vec<RecordBatch> {
+        let schema = dictionary_schema();
+        let values: Vec<String> = (0..DICT_VALUES)
+            .map(|v| format!("{v}").repeat(DICT_VALUE_BYTES))
+            .collect();
+        (0..GATE_COMMITS)
+            .map(|c| {
+                let rows = c * CUT_COMMIT_ROWS..(c + 1) * CUT_COMMIT_ROWS;
+                let column: Vec<&str> = rows.map(|r| values[r % DICT_VALUES].as_str()).collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(LargeStringArray::from(column))],
+                )
+                .expect("batch")
+            })
+            .collect()
+    }
+
+    /// The dictionary table's one text column.
+    fn dictionary_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![Field::new(
+            "category",
+            DataType::LargeUtf8,
+            false,
+        )]))
+    }
+
+    /// Options of the dictionary table: no index.
+    fn dictionary_options() -> SupertableOptions {
+        one_writer(SupertableOptions::new(dictionary_schema(), vec![], vec![]).expect("options"))
+    }
+
+    /// The dictionary table at `dir`, reopened on `budget`, and a job
+    /// merging all of it.
+    fn dictionary_table(
+        dir: &TempDir,
+        budget: &Arc<ConnectionMemoryBudget>,
+    ) -> (Supertable, CompactionJob) {
+        let st = gate_table(dir, dictionary_options, &dictionary_batches(), budget);
+        let superfiles = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .to_vec();
+        let job = whole_table_job(&superfiles);
+        (st, job)
+    }
+
+    /// The dictionary table at `dir`, written already, opened on a budget
+    /// of `room` free.
+    fn reopen_with_room(dir: &TempDir, room: u64) -> (Supertable, Arc<ConnectionMemoryBudget>) {
+        let budget = ConnectionMemoryBudget::enforcing_at_least(room);
+        let mut opts = dictionary_options().with_storage(local_storage(dir));
+        opts.connection_memory_budget = Arc::clone(&budget);
+        (Supertable::create(opts).expect("reopen bounded"), budget)
+    }
+
+    /// `job`'s inputs as the manifest lists them now.
+    fn entries_of(st: &Supertable, job: &CompactionJob) -> Vec<Arc<SuperfileEntry>> {
+        job_entries(&st.inner().manifest.load(), job)
+    }
+
+    /// [`Supertable::footer_input_shapes`] of `job`'s inputs as the manifest
+    /// lists them now.
+    async fn job_footer_shapes(
+        st: &Supertable,
+        job: &CompactionJob,
+        memory: &MergeMemory,
+        permits: &Arc<Semaphore>,
+        wait: bool,
+        reads: &mut FooterReads,
+    ) -> Option<Vec<InputShape>> {
+        let entries = entries_of(st, job);
+        st.footer_input_shapes(job, &entries, memory, permits, wait, reads)
+            .await
+    }
+
+    /// `job`'s inputs sized from their footers, waiting for each open.
+    async fn footer_shapes(
+        st: &Supertable,
+        job: &CompactionJob,
+        memory: &MergeMemory,
+    ) -> Vec<InputShape> {
+        let (permits, mut reads) = (input_open_permits(), FooterReads::default());
+        job_footer_shapes(st, job, memory, permits, true, &mut reads)
+            .await
+            .expect("a read that waits reads every footer")
+    }
+
+    /// A full-text column no row puts a token in holds no terms, so an
+    /// input's terms are its other columns', not unknown, and the estimate
+    /// counts them rather than every token.
+    #[test]
+    fn an_empty_full_text_column_counts_no_terms() {
+        let dir = TempDir::new().expect("tempdir");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let opts = SupertableOptions::new(
+            Arc::clone(&schema),
+            vec![FtsConfig::new("title"), FtsConfig::new("body")],
+            vec![],
+        )
+        .expect("options with two full-text columns");
+        let st = Supertable::create(opts.with_storage(local_storage(&dir))).expect("create");
+        let titles: Vec<String> = (0..CUT_COMMIT_ROWS).map(gate_title).collect();
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let bodies = vec![""; titles.len()];
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(LargeStringArray::from(titles)) as ArrayRef,
+                Arc::new(LargeStringArray::from(bodies)) as ArrayRef,
+            ],
+        )
+        .expect("batch");
+        let mut w = st.writer().expect("writer");
+        w.append(&batch).expect("append");
+        w.commit().expect("commit");
+
+        let reader = st.reader().expect("reader");
+        let manifest = reader.manifest();
+        let entry = &manifest.get_all_superfiles()[0];
+        let summary = |column| {
+            let id = manifest.field_id(column).expect("an indexed column");
+            entry.fts_summary.get(&id).expect("a summary").clone()
+        };
+        let (title, body) = (summary("title"), summary("body"));
+        assert_eq!(
+            body.n_terms_distinct, 0,
+            "guard: the empty column counts no terms"
+        );
+        assert!(
+            title.n_terms_distinct > 0,
+            "guard: the other column counts its terms"
+        );
+        assert_eq!(fts_terms(entry), Some(title.n_terms_distinct));
+    }
+
+    /// Check after check, without waiting, size `job` through `reads` until
+    /// it is sized, giving its shapes and the checks it took. No check may
+    /// take [`CHECK_STUCK`], or the job more than [`MAX_SIZING_CHECKS`].
+    async fn size_by_checks(
+        st: &Supertable,
+        job: &CompactionJob,
+        memory: &MergeMemory,
+        opens: &Arc<Semaphore>,
+        reads: &mut FooterReads,
+    ) -> (Vec<InputShape>, u32) {
+        for checks in 1..=MAX_SIZING_CHECKS {
+            let check = job_footer_shapes(st, job, memory, opens, false, reads);
+            let check = time::timeout(CHECK_STUCK, check)
+                .await
+                .expect("a check does not wait on storage");
+            if let Some(shapes) = check {
+                return (shapes, checks);
+            }
+            time::sleep(CHECK_INTERVAL).await;
+        }
+        panic!("not sized within {MAX_SIZING_CHECKS} checks");
+    }
+
+    /// The shapes of the job sized last, once its footers are read.
+    fn front_shapes(sizing: &BudgetSizing) -> Option<&[InputShape]> {
+        sizing.front.as_ref()?.shapes.as_deref()
+    }
+
+    /// [`Supertable::fit_front_to_budget`], not forced, check after check
+    /// until the front job is admitted or is sized and left waiting.
+    async fn admit_by_checks(
+        st: &Supertable,
+        queued: &mut VecDeque<(usize, CompactionJob)>,
+        charges: &MergeCharges,
+        sizing: &mut BudgetSizing,
+        settings: &mut MergeSettings,
+    ) -> Option<InputWidths> {
+        for _ in 0..MAX_SIZING_CHECKS {
+            let admitted = st
+                .fit_front_to_budget(queued, charges, sizing, settings, false)
+                .await;
+            if admitted.is_some() || front_shapes(sizing).is_some() {
+                return admitted;
+            }
+            time::sleep(CHECK_INTERVAL).await;
+        }
+        panic!("not sized within {MAX_SIZING_CHECKS} checks");
+    }
+
+    /// Live rows of the dictionary table's inputs in the uneven-deletes
+    /// test: most of some deleted, none of another.
+    const UNEVEN_LIVE: [u64; GATE_COMMITS] = [50, CUT_COMMIT_ROWS as u64, 50, 50];
+
+    /// A cut keeps its inputs' own live rows, not their share of the job's by
+    /// their rows: inputs deleted unevenly would size the cut, and its
+    /// output, as if deleted evenly.
+    #[test]
+    fn a_cut_of_unevenly_deleted_inputs_keeps_their_own_live_rows() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, mut job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        job.input_live_docs = UNEVEN_LIVE.to_vec();
+        job.live_docs = UNEVEN_LIVE.iter().sum();
+        let memory = st.merge_memory(None);
+        let shapes = input_shapes(&job, &entries_of(&st, &job), &memory, |_| None);
+        let kept = MIN_MERGE_INPUTS;
+        let cut = job_part(&job, &shapes, 0..kept);
+        let rest = job_part(&job, &shapes, kept..shapes.len());
+        assert_eq!(cut.input_live_docs, UNEVEN_LIVE[..kept]);
+        assert_eq!(cut.live_docs, UNEVEN_LIVE[..kept].iter().sum::<u64>());
+        assert_eq!(rest.live_docs, UNEVEN_LIVE[kept..].iter().sum::<u64>());
+    }
+
+    /// While every input open is taken, a check sizing a job reads no
+    /// footer and gives no shapes, so the job waits rather than being sized
+    /// from the manifest's lower guess; once an open is free, a later check
+    /// sizes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_sized_while_every_open_is_taken_waits_for_its_footers() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let memory = st.merge_memory(None);
+        let mut reads = FooterReads::default();
+        let opens = Arc::new(Semaphore::new(0));
+        let waits = job_footer_shapes(&st, &job, &memory, &opens, false, &mut reads).await;
+        assert!(waits.is_none(), "no shapes while every open is taken");
+        time::sleep(CHECK_INTERVAL).await;
+        assert!(reads.rows.is_empty(), "no footer read");
+        opens.add_permits(1);
+        let (read, _) = size_by_checks(&st, &job, &memory, &opens, &mut reads).await;
+        assert!(
+            widest_row(&read) >= DICT_VALUE_BYTES as u64,
+            "sized from its footers"
+        );
+    }
+
+    /// The dictionary table at `dir`, written already, reopened over storage
+    /// whose every read takes `delay`, which it hands back to hold or count.
+    fn reopen_slow(dir: &TempDir, delay: Duration) -> (Supertable, Arc<SlowStorage>) {
+        let slow = SlowStorage::wrap(local_storage(dir), delay);
+        let storage: Arc<dyn StorageProvider> = Arc::<SlowStorage>::clone(&slow);
+        let st = Supertable::create(dictionary_options().with_storage(storage)).expect("reopen");
+        (st, slow)
+    }
+
+    /// A check sizing a job while object storage holds its footer reads
+    /// gives no shapes at once, so the loop it runs on goes on joining and
+    /// committing merges; once reads go on a later check sizes it, and
+    /// sizing it again reads no footer twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_sized_while_its_footers_are_held_waits_then_reads_each_once() {
+        let dir = TempDir::new().expect("tempdir");
+        let (_, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let (st, slow) = reopen_slow(&dir, Duration::ZERO);
+        let memory = st.merge_memory(None);
+        let opens = Arc::new(Semaphore::new(MAX_CONCURRENT_INPUT_OPENS));
+        let mut reads = FooterReads::default();
+
+        let before = slow.reads();
+        slow.hold_reads();
+        let held = job_footer_shapes(&st, &job, &memory, &opens, false, &mut reads);
+        let held = time::timeout(CHECK_STUCK, held)
+            .await
+            .expect("a check does not wait on storage");
+        assert!(held.is_none(), "no shapes while footer reads are held");
+        slow.release_reads();
+
+        let (sized, _) = size_by_checks(&st, &job, &memory, &opens, &mut reads).await;
+        assert!(
+            slow.reads() > before,
+            "guard: footers are read from storage"
+        );
+        assert_eq!(
+            reads.rows.len(),
+            job.inputs.len(),
+            "every input's footer is kept"
+        );
+        let made = slow.reads();
+        let again = job_footer_shapes(&st, &job, &memory, &opens, false, &mut reads)
+            .await
+            .expect("sized again at once");
+        assert!(reads.reading.is_empty(), "no footer is read twice");
+        assert_eq!(slow.reads(), made, "no footer is read twice");
+        assert_eq!(again, sized);
+    }
+
+    /// On storage slower than a check for every read, no check waits on
+    /// it, and the reads go on between checks, so the job is still sized.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_on_storage_slower_than_a_check_is_sized_by_later_checks() {
+        let dir = TempDir::new().expect("tempdir");
+        let (_, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let (st, _slow) = reopen_slow(&dir, SLOW_READ);
+        let memory = st.merge_memory(None);
+        let opens = Arc::new(Semaphore::new(MAX_CONCURRENT_INPUT_OPENS));
+        let mut reads = FooterReads::default();
+        let (shapes, checks) = size_by_checks(&st, &job, &memory, &opens, &mut reads).await;
+        assert!(checks > 1, "guard: the reads outlast a check");
+        assert!(
+            widest_row(&shapes) >= DICT_VALUE_BYTES as u64,
+            "sized from its footers"
+        );
+    }
+
+    /// A footer that cannot be read is tried once a pass, and holds its job
+    /// back until it is forced, which sizes that input from the manifest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_footer_that_cannot_be_read_is_tried_once_and_its_job_waits_until_forced() {
+        let dir = TempDir::new().expect("tempdir");
+        let (_, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let remote = FaultStorage::wrap(local_storage(&dir));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&remote);
+        let st = Supertable::create(dictionary_options().with_storage(storage)).expect("reopen");
+        let memory = st.merge_memory(None);
+        let (opens, mut reads) = (input_open_permits(), FooterReads::default());
+
+        for op in [FaultOp::Get, FaultOp::GetRange] {
+            remote.fail(op, "", usize::MAX);
+        }
+        let forced = job_footer_shapes(&st, &job, &memory, opens, true, &mut reads);
+        let forced = time::timeout(FORCED_STUCK, forced)
+            .await
+            .expect("each footer is tried once")
+            .expect("a forced job is sized");
+        let tried = remote.fired();
+        assert!(tried > 0, "guard: the footers were tried");
+        assert_eq!(
+            forced,
+            input_shapes(&job, &entries_of(&st, &job), &memory, |_| None)
+        );
+        for _ in 0..HELD_CHECKS {
+            let check = job_footer_shapes(&st, &job, &memory, opens, false, &mut reads);
+            let check = time::timeout(CHECK_STUCK, check)
+                .await
+                .expect("a check does not wait on storage");
+            assert_eq!(check, None, "a job is not admitted on the manifest's guess");
+        }
+        let again = job_footer_shapes(&st, &job, &memory, opens, true, &mut reads);
+        let again = time::timeout(FORCED_STUCK, again)
+            .await
+            .expect("each footer is tried once");
+        assert_eq!(remote.fired(), tried, "no footer is tried twice");
+        assert_eq!(again, Some(forced));
+    }
+
+    /// A footer read that panics.
+    async fn panicking_read() -> (Uuid, Option<u64>) {
+        panic!("a footer read panics")
+    }
+
+    /// A footer read that panics counts as one that could not be read: its
+    /// input is left the manifest's guess, its job waits until forced, and
+    /// the read is not tried again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_footer_read_that_panics_counts_as_one_that_failed() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let manifest = st.inner().manifest.load_full();
+        let entries = job_entries(&manifest, &job);
+        let (opens, mut reads) = (input_open_permits(), FooterReads::default());
+        reads.schema = Some(manifest.scalar_schema());
+        let task = reads.reading.spawn(panicking_read());
+        reads.inputs.insert(task.id(), entries[0].superfile_id);
+
+        let forced = reads.rows(&entries, &manifest, opens, true).await;
+        let forced = forced.expect("a forced job is sized");
+        assert_eq!(forced[0], None, "the read that panicked sized nothing");
+        assert!(
+            forced[1..].iter().all(Option::is_some),
+            "guard: the other footers were read"
+        );
+        let check = reads.rows(&entries, &manifest, opens, false).await;
+        assert_eq!(check, None, "a job is not admitted on the manifest's guess");
+        assert!(reads.reading.is_empty(), "the read is not tried again");
+    }
+
+    /// Inputs sized before a column is added are sized again after: a row
+    /// counts the null bytes of the columns its file lacks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inputs_are_sized_again_under_a_new_schema() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let (opens, mut reads) = (input_open_permits(), FooterReads::default());
+        let memory = st.merge_memory(None);
+        let before = job_footer_shapes(&st, &job, &memory, opens, true, &mut reads)
+            .await
+            .expect("sized");
+        st.apply_schema(
+            &SchemaPatch::new(vec![FieldPatch::named("extra").with_type(DataType::Int64)]),
+            None,
+        )
+        .expect("add a column");
+        let memory = st.merge_memory(None);
+        let after = job_footer_shapes(&st, &job, &memory, opens, true, &mut reads)
+            .await
+            .expect("sized again");
+        assert_ne!(after, before, "guard: the new column changes the rows");
+        assert_eq!(after, footer_shapes(&st, &job, &memory).await);
+    }
+
+    /// An input whose terms are unknown counts its own tokens for them,
+    /// while the others keep their terms: one such input does not turn the
+    /// merge's terms into every input's tokens.
+    #[test]
+    fn an_input_of_unknown_terms_counts_its_own_tokens_for_them() {
+        let shape = |fts_terms| InputShape {
+            bytes: 0,
+            live_docs: 0,
+            widths: InputWidths {
+                fts_terms,
+                fts_tokens: Some(SHAPE_TOKENS),
+                ..InputWidths::default()
+            },
+        };
+        let combined = combined_widths(&[shape(Some(SHAPE_TERMS)), shape(None)]);
+        assert_eq!(combined.fts_terms, Some(SHAPE_TERMS + SHAPE_TOKENS));
+        assert_eq!(combined.fts_tokens, Some(2 * SHAPE_TOKENS));
+    }
+
+    /// Distinct terms of an input in the combined-widths test.
+    const SHAPE_TERMS: u64 = 40;
+    /// Tokens of an input in the combined-widths test.
+    const SHAPE_TOKENS: u64 = 1_000;
+
+    /// Settings for sizing `jobs` jobs on their own.
+    fn sizing_settings(jobs: usize) -> MergeSettings {
+        MergeSettings {
+            stale_seal_timeout: Duration::ZERO,
+            merge_threads: vec![1; jobs],
+        }
+    }
+
+    /// The widest decoded row `shapes` tell.
+    fn widest_row(shapes: &[InputShape]) -> u64 {
+        combined_widths(shapes).decoded_row.expect("a decoded row")
+    }
+
+    /// A dictionary column stores a small index a row but decodes to its
+    /// whole value, so its width is read from the footer: the manifest's
+    /// stored bytes alone would size the merge's rows many times too small.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dictionary_column_is_sized_from_its_footer_not_its_stored_bytes() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let memory = st.merge_memory(None);
+
+        let stored = widest_row(&input_shapes(&job, &entries_of(&st, &job), &memory, |_| {
+            None
+        }));
+        assert!(
+            stored < DICT_VALUE_BYTES as u64,
+            "guard: the stored bytes size a row at {stored}, under one value"
+        );
+        let footer = widest_row(&footer_shapes(&st, &job, &memory).await);
+        assert!(
+            footer >= DICT_VALUE_BYTES as u64,
+            "a row decodes to a whole value, sized at {footer}"
+        );
+    }
+
+    /// A job that reaches the head after one that waited for room is sized
+    /// from its footers too, not from the manifest's smaller guess.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_after_one_that_waits_is_sized_from_its_footers() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let memory = st.merge_memory(None);
+        let charge = |shapes: &[InputShape], kept| cut_charge(&memory, &job, shapes, kept);
+        let guessed = input_shapes(&job, &entries_of(&st, &job), &memory, |_| None);
+        let read = footer_shapes(&st, &job, &memory).await;
+        let (guess_all, read_fewest) = (
+            charge(&guessed, guessed.len()),
+            charge(&read, MIN_MERGE_INPUTS),
+        );
+        assert!(
+            guess_all < read_fewest,
+            "guard: the manifest fits the whole job where its footers fit none"
+        );
+        drop(st);
+        let (st, budget) = reopen_with_room(&dir, (guess_all + read_fewest) / 2);
+        let room = budget.remaining().expect("bounded") as u64;
+        assert!(
+            guess_all <= room && room < read_fewest,
+            "guard: room between the two"
+        );
+
+        let charges = MergeCharges::new(st.merge_memory(None));
+        let mut sizing = BudgetSizing::default();
+        let mut queued = VecDeque::from([(0, job.clone()), (1, job)]);
+        let mut settings = sizing_settings(queued.len());
+        let first = admit_by_checks(&st, &mut queued, &charges, &mut sizing, &mut settings).await;
+        assert!(first.is_none(), "guard: the first job waits");
+        queued.pop_front();
+        let second = admit_by_checks(&st, &mut queued, &charges, &mut sizing, &mut settings).await;
+        assert!(second.is_none(), "the next job's footers do not fit either");
+        let front = sizing.front.take().expect("the next job was looked up");
+        let shapes = front.shapes.expect("the next job was read");
+        assert_eq!(front.plan_index, 1);
+        assert!(widest_row(&shapes) >= DICT_VALUE_BYTES as u64);
+    }
+
+    /// A job that would not fit even with every row at the table's null row
+    /// waits without its footers being read, unless it is forced, which
+    /// starts it on its fewest inputs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_too_big_at_its_null_row_waits_unread_unless_forced() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let memory = st.merge_memory(None);
+        let least = least_input_shapes(&job, &entries_of(&st, &job), &memory);
+        let least_fewest = cut_charge(&memory, &job, &least, MIN_MERGE_INPUTS);
+        drop(st);
+        let (st, budget) = reopen_with_room(&dir, least_fewest / 2);
+        let room = budget.remaining().expect("bounded") as u64;
+        assert!(room < least_fewest, "guard: no room even at the null row");
+
+        let charges = MergeCharges::new(st.merge_memory(None));
+        let mut sizing = BudgetSizing::default();
+        let mut queued = VecDeque::from([(0, job.clone())]);
+        let mut settings = sizing_settings(queued.len());
+        let waits = st
+            .fit_front_to_budget(&mut queued, &charges, &mut sizing, &mut settings, false)
+            .await;
+        assert!(waits.is_none(), "the job waits");
+        assert!(front_shapes(&sizing).is_none(), "it was not sized");
+        assert!(
+            sizing.reads.rows.is_empty() && sizing.reads.reading.is_empty(),
+            "its footers were not read"
+        );
+
+        let forced = st
+            .fit_front_to_budget(&mut queued, &charges, &mut sizing, &mut settings, true)
+            .await
+            .expect("a forced job starts");
+        assert!(forced.decoded_row.expect("a decoded row") >= DICT_VALUE_BYTES as u64);
+        let (_, started) = queued.front().expect("still queued");
+        assert_eq!(started.inputs.len(), MIN_MERGE_INPUTS, "cut to its fewest");
+        assert!(
+            job.inputs.len() >= 2 * MIN_MERGE_INPUTS,
+            "guard: enough inputs left out to merge"
+        );
+        let (follow_on, rest) = queued.get(1).expect("the rest is queued next");
+        assert_eq!(*follow_on, 1, "under a plan index of its own");
+        let parts: Vec<Uuid> = started.inputs.iter().chain(&rest.inputs).copied().collect();
+        assert_eq!(parts, job.inputs, "the two together merge every input once");
+        assert_eq!(started.live_docs + rest.live_docs, job.live_docs);
+    }
+
+    /// A forced job is cut to the room left once its footers are read, not
+    /// the room there was before: while storage held the reads, a merge of
+    /// another table on the connection took all but its fewest inputs' room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_is_cut_to_the_room_left_after_its_footers_are_read() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let memory = st.merge_memory(None);
+        let opens = Arc::new(Semaphore::new(MAX_CONCURRENT_INPUT_OPENS));
+        let (shapes, _) =
+            size_by_checks(&st, &job, &memory, &opens, &mut FooterReads::default()).await;
+        let all = cut_charge(&memory, &job, &shapes, job.inputs.len());
+        let fewest = cut_charge(&memory, &job, &shapes, MIN_MERGE_INPUTS);
+        assert!(
+            fewest < all,
+            "guard: the fewest inputs charge less than all"
+        );
+        drop(st);
+
+        let slow = SlowStorage::wrap(local_storage(&dir), Duration::ZERO);
+        let storage: Arc<dyn StorageProvider> = Arc::<SlowStorage>::clone(&slow);
+        let budget = ConnectionMemoryBudget::enforcing_at_least(all);
+        let mut opts = dictionary_options().with_storage(storage);
+        opts.connection_memory_budget = Arc::clone(&budget);
+        let st = Supertable::create(opts).expect("reopen bounded");
+        let before = room(&budget).expect("bounded");
+        assert!(before >= all, "guard: every input fits before the reads");
+
+        let charges = MergeCharges::new(st.merge_memory(None));
+        let mut sizing = BudgetSizing::default();
+        let mut queued = VecDeque::from([(0, job.clone())]);
+        let mut settings = sizing_settings(queued.len());
+        let started = slow.reads();
+        slow.hold_reads();
+        let other_table = async {
+            let reading = async {
+                while slow.reads() == started {
+                    time::sleep(CHECK_INTERVAL).await;
+                }
+            };
+            time::timeout(FORCED_STUCK, reading)
+                .await
+                .expect("the forced job reads its footers");
+            let theirs = MergeChargeGroup::new(&budget, (before - fewest) as usize);
+            slow.release_reads();
+            theirs
+        };
+        let (forced, _theirs) = tokio::join!(
+            st.fit_front_to_budget(&mut queued, &charges, &mut sizing, &mut settings, true),
+            other_table
+        );
+        forced.expect("a forced job starts");
+        let left = room(&budget).expect("bounded");
+        assert!(left < all, "guard: the other merge took room");
+        let (_, cut) = queued.front().expect("still queued");
+        assert!(cut.inputs.len() < job.inputs.len(), "cut to the room left");
+        assert!(cut_charge(&charges.memory, &job, &shapes, cut.inputs.len()) <= left);
+    }
+
+    /// Sizing a job whose inputs the disk cache does not hold reads their
+    /// footers alone: no whole input is fetched or cached, and each is sized
+    /// as its whole copy sizes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sizing_a_job_reads_only_the_footers_of_inputs_the_disk_cache_does_not_hold() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, job) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        drop(st);
+        let remote = FaultStorage::wrap(local_storage(&dir));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&remote);
+        let cache = DiskCacheStore::new_unpinned(
+            Arc::clone(&storage),
+            DiskCacheConfig {
+                cache_root: dir.path().join("cold-cache"),
+                eviction: Box::new(LruPolicy::new()),
+                ..Default::default()
+            },
+        )
+        .expect("disk cache");
+        let st = Supertable::create(
+            dictionary_options()
+                .with_storage(Arc::clone(&storage))
+                .with_disk_cache(Arc::clone(&cache)),
+        )
+        .expect("reopen");
+        let memory = st.merge_memory(None);
+
+        remote.fail(FaultOp::Get, "", usize::MAX);
+        let cold = footer_shapes(&st, &job, &memory).await;
+        assert_eq!(remote.fired(), 0, "no whole input was fetched");
+        let manifest = st.inner().manifest.load_full();
+        let entries = job_entries(&manifest, &job);
+        assert!(
+            entries
+                .iter()
+                .all(|e| cache.resident_reader(&e.uri).is_none()),
+            "no input was cached"
+        );
+        assert!(
+            widest_row(&cold) >= DICT_VALUE_BYTES as u64,
+            "a footer alone is read"
+        );
+
+        remote.clear();
+        let store = &manifest.options.store;
+        for entry in entries {
+            open_whole_superfile(store, Some(&cache), Some(&storage), &entry)
+                .await
+                .expect("warm the input");
+        }
+        let warm = footer_shapes(&st, &job, &memory).await;
+        assert_eq!(
+            cold, warm,
+            "a footer alone sizes an input as its whole copy does"
+        );
+    }
+
+    /// A full-text table of short titles, more rows than a row group.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_estimate_meets_the_charge_of_a_full_text_merge() {
+        let batches = (0..GATE_COMMITS)
+            .map(|c| {
+                let titles: Vec<String> = (0..GATE_FTS_ROWS)
+                    .map(|r| gate_title(c * GATE_FTS_ROWS + r))
+                    .collect();
+                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+                build_title_batch(&titles)
+            })
+            .collect();
+        assert_estimate_meets_the_charge("fts", default_supertable_options, batches).await;
+    }
+
+    /// The long-text table at more than a million rows, where the per-row
+    /// terms of the estimate outweigh its fixed tables. Too slow for every
+    /// run, so run it by name.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "a million-row merge; run by name"]
+    async fn the_estimate_meets_the_charge_of_a_million_row_full_text_merge() {
+        let batches = (0..GATE_COMMITS)
+            .map(|c| {
+                let texts: Vec<String> = (0..GATE_SCALE_ROWS)
+                    .map(|r| gate_long_text(c * GATE_SCALE_ROWS + r))
+                    .collect();
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                build_title_batch(&texts)
+            })
+            .collect();
+        assert_estimate_meets_the_charge("fts-scale", default_supertable_options, batches).await;
+    }
+
+    /// A full-text table of long texts, more distinct words to a row than
+    /// the order has slots, and more rows than a row group.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_estimate_meets_the_charge_of_a_long_text_merge() {
+        let batches = (0..GATE_COMMITS)
+            .map(|c| {
+                let texts: Vec<String> = (0..GATE_LONG_ROWS)
+                    .map(|r| gate_long_text(c * GATE_LONG_ROWS + r))
+                    .collect();
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                build_title_batch(&texts)
+            })
+            .collect();
+        assert_estimate_meets_the_charge("fts-long", default_supertable_options, batches).await;
+    }
+
+    /// The full-text table of short titles with every other row deleted:
+    /// the merge maps the deleted rows too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_estimate_meets_the_charge_of_a_full_text_merge_half_deleted() {
+        let batches = (0..GATE_COMMITS)
+            .map(|c| {
+                let titles: Vec<String> = (0..GATE_FTS_ROWS)
+                    .map(|r| gate_title(c * GATE_FTS_ROWS + r))
+                    .collect();
+                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+                build_title_batch(&titles)
+            })
+            .collect();
+        assert_estimate_meets_the_charge_deleting(
+            "fts-deleted",
+            default_supertable_options,
+            batches,
+            Some(GATE_DELETED_EVERY),
+        )
+        .await;
+    }
+
+    /// A full-text table whose every word is its own: as many terms as
+    /// postings, which the merge writes postings for one term at a time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_estimate_meets_the_charge_of_a_merge_of_unique_words() {
+        let batches = (0..GATE_COMMITS)
+            .map(|c| {
+                let texts: Vec<String> = (0..GATE_LONG_ROWS)
+                    .map(|r| gate_unique_text(c * GATE_LONG_ROWS + r))
+                    .collect();
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                build_title_batch(&texts)
+            })
+            .collect();
+        assert_estimate_meets_the_charge("fts-unique", default_supertable_options, batches).await;
+    }
+
+    /// A table of wide embeddings, few rows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_estimate_meets_the_charge_of_a_vector_merge() {
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::LargeUtf8, false),
+            Field::new(
+                "emb",
+                DataType::FixedSizeList(Arc::clone(&item), GATE_VECTOR_DIM as i32),
+                false,
+            ),
+        ]));
+        let batches = (0..GATE_COMMITS)
+            .map(|c| {
+                let titles: Vec<String> = (0..GATE_VECTOR_ROWS)
+                    .map(|r| gate_title(c * GATE_VECTOR_ROWS + r))
+                    .collect();
+                let flat =
+                    distinct_unit_vectors(GATE_VECTOR_ROWS, GATE_VECTOR_DIM, GATE_SEED + c as u64);
+                let emb = FixedSizeListArray::try_new(
+                    Arc::clone(&item),
+                    GATE_VECTOR_DIM as i32,
+                    Arc::new(Float32Array::from(flat)),
+                    None,
+                )
+                .expect("embeddings");
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(LargeStringArray::from(titles)), Arc::new(emb)],
+                )
+                .expect("batch")
+            })
+            .collect();
+        let make = || {
+            let vector = VectorConfig {
+                dim: GATE_VECTOR_DIM,
+                ..default_vector_config("emb", GATE_SEED)
+            };
+            one_writer(
+                SupertableOptions::new(
+                    Arc::clone(&schema),
+                    vec![FtsConfig::new("title")],
+                    vec![vector],
+                )
+                .expect("options"),
+            )
+        };
+        assert_estimate_meets_the_charge("vector", make, batches).await;
     }
 }

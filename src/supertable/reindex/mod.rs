@@ -395,6 +395,7 @@ pub(crate) fn plan_jobs(
                 // merge, so the plan's footprint is not read here.
                 input_bytes: 0,
                 live_docs: 0,
+                input_live_docs: Vec::new(),
                 // A repair is not a planned compaction run, so there are no
                 // per-run settings to honour.
                 merge_input_mb: None,
