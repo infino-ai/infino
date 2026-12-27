@@ -1137,6 +1137,31 @@ mod tests {
         );
     }
 
+    /// The slices already listed for a sweep that cannot read the pointer are kept too, and wait for
+    /// the next sweep with the times they were dropped at.
+    #[test]
+    fn a_sweep_that_cannot_read_the_pointer_keeps_the_listed_slices() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let (st, _, mut superseded) = replaced_term_index(&storage);
+        block_on(superseded.list_dropped_slices(st.inner(), storage.as_ref()));
+        let listed: HashMap<_, _> = superseded.slices.iter().cloned().collect();
+        assert!(!listed.is_empty(), "the optimize dropped slices");
+        storage.fail_pointer_reads.store(true, Ordering::Relaxed);
+
+        let result = block_on(reclaim(st.inner(), superseded));
+
+        assert!(result.is_err(), "the sweep must abort: {result:?}");
+        for slice in listed.keys() {
+            assert!(
+                exists(&dir, slice),
+                "{slice} deleted without a verified pointer"
+            );
+        }
+        let held = st.inner().take_superseded().slices;
+        assert_eq!(held.into_iter().collect::<HashMap<_, _>>(), listed);
+    }
+
     /// Another process drops and deletes a replaced root's objects, then uploads the same content
     /// again for a commit of its own. This handle's sweep of the same names runs before that commit
     /// swaps the pointer, so no manifest names them yet: it keeps them, as their copies are newer
