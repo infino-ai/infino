@@ -9955,28 +9955,13 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // the page cache keeps charged to this process, so a pool's worth of
         // large cells can pass the process's memory limit and stall every
         // thread reclaiming pages.
-        // Calibration scores on the same pool's threads, each holding at
-        // most one accumulator and one decoded chunk whichever cell it
-        // scores, so its memory is set aside from the budget once.
-        let widest_scored_row = width_law_ref.and_then(|_| {
-            cell_tasks
-                .iter()
-                .filter_map(|(_, _, source)| match source {
-                    DrainCellSource::Rows(spill) => Some((
-                        spill.dim(),
-                        materialized_row_bytes(spill.dim(), spill.rerank_codec()),
-                    )),
-                    DrainCellSource::Packed(_) => None,
-                })
-                .max()
-        });
+        // A cell calibrated before it builds is scored first, on its own
+        // task's thread.
+        let calibrated = width_law_ref.is_some();
         let built_cells: Vec<(usize, u32, SpilledPackedCell)> = match drain_memory_budget() {
             Some(budget) => {
-                let (budget, calibration_bytes) =
-                    drain_cell_budget(budget, drain_pool.current_num_threads(), widest_scored_row);
                 info!(
                     budget_bytes = budget,
-                    calibration_bytes,
                     cells = cell_tasks.len(),
                     "[supertable drain] building cells within a memory budget"
                 );
@@ -9984,7 +9969,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     drain_pool,
                     &cell_tasks,
                     budget,
-                    |&(_, _, source)| drain_cell_build_bytes(source, &vector_config),
+                    |&(_, _, source)| drain_cell_build_bytes(source, &vector_config, calibrated),
                     build_one,
                 )?
             }
@@ -11224,25 +11209,15 @@ fn drain_memory_budget() -> Option<u64> {
     Some(limit.saturating_sub(in_use) / DRAIN_MEMORY_SHARE_DIVISOR)
 }
 
-/// The cell budget left once width-law scoring sets aside `threads`
-/// accumulators and decoded chunks of the widest scored row, given as its
-/// dimensions and bytes, and the bytes set aside. With no cell scored nothing
-/// is; a reserve past the budget leaves none, and cells then build one at a
-/// time.
-fn drain_cell_budget(
-    budget: u64,
-    threads: usize,
-    widest_scored_row: Option<(usize, u64)>,
-) -> (u64, u64) {
-    let reserve = widest_scored_row.map_or(0, |(dim, row)| {
-        opann::width_law_scoring_bytes(threads, dim, row)
-    });
-    (budget.saturating_sub(reserve), reserve)
-}
-
 /// The most memory building `source` holds at once (see
-/// [`cell_build_peak_bytes`]); a cell already packed costs nothing.
-fn drain_cell_build_bytes(source: &DrainCellSource, vector_config: &VectorConfig) -> u64 {
+/// [`cell_build_peak_bytes`]); a cell already packed costs nothing. A cell
+/// the width law is `calibrated` on is scored first
+/// ([`opann::width_law_scoring_bytes`]), so it costs the larger of the two.
+fn drain_cell_build_bytes(
+    source: &DrainCellSource,
+    vector_config: &VectorConfig,
+    calibrated: bool,
+) -> u64 {
     match source {
         DrainCellSource::Packed(_) => 0,
         DrainCellSource::Rows(spill) => {
@@ -11253,7 +11228,17 @@ fn drain_cell_build_bytes(source: &DrainCellSource, vector_config: &VectorConfig
                 cell_config.dim.div_ceil(u8::BITS as usize),
                 spill.rerank_codec(),
             );
-            cell_build_peak_bytes(cell_config.dim, n_cent, rows, row_bytes)
+            let build = cell_build_peak_bytes(cell_config.dim, n_cent, rows, row_bytes);
+            let scoring = if calibrated {
+                opann::width_law_scoring_bytes(
+                    rows,
+                    spill.dim(),
+                    materialized_row_bytes(spill.dim(), spill.rerank_codec()),
+                )
+            } else {
+                0
+            };
+            build.max(scoring)
         }
     }
 }
@@ -21975,23 +21960,6 @@ mod tests {
         assert_eq!(drain_disk_room(Some(10), Some(11)), Some(10));
         assert_eq!(drain_disk_room(Some(10), None), Some(10), "no disk cache");
         assert_eq!(drain_disk_room(None, Some(10)), None, "an unreadable disk");
-    }
-
-    #[test]
-    fn width_law_scoring_is_set_aside_from_the_cell_budget_only_when_cells_are_scored() {
-        const BUDGET: u64 = 1 << 40;
-        let reserve = opann::width_law_scoring_bytes(16, 1536, 4096);
-        assert!(reserve > 0 && reserve < BUDGET);
-        assert_eq!(drain_cell_budget(BUDGET, 16, None), (BUDGET, 0));
-        assert_eq!(
-            drain_cell_budget(BUDGET, 16, Some((1536, 4096))),
-            (BUDGET - reserve, reserve)
-        );
-        assert_eq!(
-            drain_cell_budget(reserve - 1, 16, Some((1536, 4096))),
-            (0, reserve),
-            "a reserve past the budget leaves none"
-        );
     }
 
     #[test]
