@@ -68,6 +68,7 @@ use crate::{
             read_ahead_rule::ReadAheadUnderLimit,
             requirements_hold::RestoreRequirements,
             scan_order::ScanOrderUnderLimit,
+            signed_zeros::ZerosInTopK,
             sorted_root::KeepSortedRoot,
             topk_row_filter::RowFilterUnderTopK,
             values_subquery::ValuesSubqueryRewrite,
@@ -88,6 +89,9 @@ struct ConnectionBudgetPool {
 /// Pool name for DataFusion 54's `MemoryPool::name` + `Display` (both required;
 /// used only in its diagnostics). The budget has no extra state worth printing.
 const POOL_NAME: &str = "ConnectionBudgetPool";
+
+/// Name of DataFusion's rule that hands the bounds of top-ks and joins to scans.
+const BOUNDS_PUSHDOWN: &str = "FilterPushdown(Post)";
 
 /// Unique-key fraction above which DataFusion abandons the partial
 /// (per-partition) pre-aggregation phase of a grouped aggregate. DataFusion's
@@ -351,6 +355,8 @@ pub(crate) fn budgeted_session_context(
     //  - `StageLimitGathers` after DataFusion's rules, once `EnforceDistribution`
     //    has split a filtered scan and `LimitPushdown` has set the gather's
     //    fetch, to start its partitions in two stages under a small `LIMIT`.
+    //  - `ZerosInTopK` right before DataFusion's last filter pushdown, once
+    //    every top-k is placed, so the scans are handed the bound it corrects.
     //  - `ReadAheadUnderLimit` last, once DataFusion has placed every limit,
     //    to mark the scans a `LIMIT` or top-k can stop early, so their
     //    read-ahead holds to what they read.
@@ -361,6 +367,13 @@ pub(crate) fn budgeted_session_context(
     }
     rules.insert(0, Arc::new(RowFilterUnderTopK));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
+    let bounds_pushed = rules
+        .iter()
+        .rposition(|rule| rule.name() == BOUNDS_PUSHDOWN);
+    let bounds_pushed = bounds_pushed.ok_or_else(|| {
+        DataFusionError::Internal(format!("no optimizer rule is named {BOUNDS_PUSHDOWN}"))
+    })?;
+    rules.insert(bounds_pushed, Arc::new(ZerosInTopK));
     rules.push(Arc::new(RightSizeJoinBuild));
     rules.push(Arc::new(RightSizeSortInput));
     rules.push(Arc::new(JsonPathsIntoScan));

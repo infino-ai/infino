@@ -59,6 +59,7 @@ pub(crate) mod requirements_hold;
 pub(crate) mod scalar_cache;
 pub(crate) mod scan_order;
 pub(crate) mod schema_adapter;
+pub(crate) mod signed_zeros;
 pub mod skip;
 pub(crate) mod sorted;
 pub(crate) mod sorted_root;
