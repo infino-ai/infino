@@ -897,18 +897,17 @@ impl ReadAhead {
     }
 
     /// Tell the file that the scan reads, next, the chunks of the columns
-    /// `ranges` read in the next row group the scan reads: the first after
-    /// theirs the filter as it stands admits by its statistics, as the scan
-    /// prunes them. A file whose bytes are mapped starts reading those not in
-    /// memory in the background, so the scan's next reads find them there
-    /// instead of faulting them in a page at a time; any other file ignores
-    /// it. A scan a `LIMIT` or top-k may stop early, or read in another order,
-    /// asks for nothing, nor does a read in no column chunk (a bloom filter's,
-    /// between row groups).
+    /// `ranges` read most of ([`MIN_CHUNK_READ_PERCENT`]) in the next row group
+    /// the scan reads: the first after theirs the filter as it stands admits by
+    /// its statistics, as the scan prunes them. A file whose bytes are mapped
+    /// starts reading those not in memory in the background, so the scan's
+    /// next reads find them there instead of faulting them in a page at a
+    /// time; any other file ignores it. A column the scan reads only some
+    /// pages of (the other columns of a row filter's matching rows, or pages
+    /// the page index rules out) asks for nothing: its next chunk would be
+    /// read for a few pages too. Nor does a read in no column chunk (a bloom
+    /// filter's, between row groups).
     fn hint_next_row_group(&mut self, ranges: &[Range<u64>]) {
-        if self.scan.may_stop_early() {
-            return;
-        }
         let meta = Arc::clone(&self.meta);
         let chunks = self.chunks.get_or_insert_with(|| {
             let mut chunks: Vec<(Range<u64>, usize, usize)> = meta
@@ -923,15 +922,27 @@ impl ReadAhead {
             chunks.sort_unstable_by_key(|(range, ..)| range.start);
             chunks
         });
-        let read: Vec<(usize, usize)> = ranges
-            .iter()
-            .filter_map(|r| {
-                let at = chunks
-                    .partition_point(|(chunk, ..)| chunk.start <= r.start)
-                    .checked_sub(1)?;
-                let (chunk, rg, column) = &chunks[at];
-                (r.end <= chunk.end).then_some((*rg, *column))
-            })
+        // Bytes read of each chunk the ranges fall in.
+        let mut read: BTreeMap<(usize, usize), (u64, u64)> = BTreeMap::new();
+        for r in ranges {
+            let Some(at) = chunks
+                .partition_point(|(chunk, ..)| chunk.start <= r.start)
+                .checked_sub(1)
+            else {
+                continue;
+            };
+            let (chunk, rg, column) = &chunks[at];
+            if r.end <= chunk.end {
+                let entry = read
+                    .entry((*rg, *column))
+                    .or_insert((0, chunk.end - chunk.start));
+                entry.0 += r.end - r.start;
+            }
+        }
+        let read: Vec<(usize, usize)> = read
+            .into_iter()
+            .filter(|(_, (bytes, len))| bytes * 100 >= len * MIN_CHUNK_READ_PERCENT)
+            .map(|(at, _)| at)
             .collect();
         let Some(&(rg, _)) = read.first() else {
             return;
@@ -3544,23 +3555,39 @@ mod tests {
         }
     }
 
-    /// A local scan a `LIMIT` or top-k may stop early, or read in another
-    /// order, asks for no row group ahead of it.
+    /// A local scan asks for the next chunk of a column it read most of, and
+    /// not of one it read only a few pages of (a row filter's other columns,
+    /// read for its matching rows alone): those would be read for a few pages
+    /// too.
     #[tokio::test]
-    async fn a_local_scan_that_may_stop_early_asks_for_nothing() {
+    async fn a_local_scan_asks_only_for_columns_it_read_most_of() {
         let (superfile, store, path, meta) = setup(true);
         let budget = ConnectionMemoryBudget::measured();
         let scan = scan(&store, &budget, &[]);
-        scan.set_may_stop_early();
         let mut reader = reader_of(&scan, &path, &meta);
-        for rg in 0..GROUPS {
+        let column = |rg: usize, c: usize| chunk_range(meta.row_group(rg), c);
+        for rg in 0..3 {
+            let whole = column(rg, 0);
+            let some = column(rg, 1);
+            let few = some.start..some.start + (some.end - some.start) / 10;
             reader
-                .get_byte_ranges(chunks(&meta, rg))
+                .get_byte_ranges(vec![whole, few])
                 .await
                 .expect("read");
         }
         settle(&reader).await;
-        assert!(superfile.advised().is_empty(), "{:?}", superfile.advised());
+        let advised = superfile.advised();
+        assert!(
+            advised.contains(&column(3, 0)),
+            "the column read whole: {advised:?}"
+        );
+        let partial = column(3, 1);
+        assert!(
+            !advised
+                .iter()
+                .any(|r| r.start < partial.end && partial.start < r.end),
+            "the column read in part: {advised:?}"
+        );
     }
 
     /// A read in no single column chunk (a bloom filter's bytes, written
