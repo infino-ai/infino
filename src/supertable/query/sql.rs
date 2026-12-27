@@ -2523,35 +2523,68 @@ mod tests {
         table
     }
 
-    /// The same clock time in another zone is another instant, so an answer kept
-    /// for one is not the other's.
+    /// The same clock time in another zone is another instant: a kept answer for
+    /// one is not the other's, and a range index counts each apart.
     #[test]
     fn a_time_in_another_zone_gets_its_own_answer() {
         const HOUR_MS: i64 = 3_600_000;
         const ZONE: &str = "+05:30";
-        let zoned = DataType::Timestamp(TimeUnit::Millisecond, Some(ZONE.into()));
-        let schema = Arc::new(Schema::new(vec![Field::new("at", zoned, false)]));
-        let table = Supertable::create(
-            SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
-        )
-        .expect("create");
-        let at = TimestampMillisecondArray::from(vec![99 * HOUR_MS]).with_timezone(ZONE);
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(at)]).expect("batch");
-        let mut writer = table.writer().expect("writer");
-        writer.append(&batch).expect("append");
-        writer.commit().expect("commit");
-        drop(writer);
-        let before = |zone: Option<&str>| {
-            let time = ScalarValue::TimestampMillisecond(Some(100 * HOUR_MS), zone.map(Into::into));
-            col("at").lt(lit(time))
+        let time = |hour: i64, zone: Option<&str>| {
+            let zone = zone.map(Into::into);
+            lit(ScalarValue::TimestampMillisecond(
+                Some(hour * HOUR_MS),
+                zone,
+            ))
         };
-        // 100:00 on the column's own clock is 94:30 UTC, before the row.
-        for _ in 0..2 {
-            for (zone, matches) in [(None, false), (Some(ZONE), true), (Some("UTC"), true)] {
-                let rows = table.count_where(&[before(zone)]).expect("count");
-                assert_eq!(rows[0], u64::from(matches), "{zone:?}");
-                let answer = table.may_match(&before(zone)).expect("may_match");
-                assert_eq!(answer, matches, "{zone:?}");
+        // A time with no zone is read on the other side's clock, 5:30 hours
+        // before UTC for `+05:30`.
+        for (stored, hour, asked) in [
+            (
+                Some(ZONE),
+                100,
+                [(None, 0), (Some(ZONE), 1), (Some("UTC"), 1)],
+            ),
+            (None, 95, [(None, 0), (Some(ZONE), 1), (Some("UTC"), 0)]),
+        ] {
+            for range_indexes in [vec![], vec!["at".to_owned()]] {
+                let at_type = DataType::Timestamp(TimeUnit::Millisecond, stored.map(Into::into));
+                let schema = Arc::new(Schema::new(vec![Field::new("at", at_type, false)]));
+                let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+                    .expect("options")
+                    .with_range_indexes(&range_indexes);
+                let table = Supertable::create(options).expect("create");
+                let at =
+                    TimestampMillisecondArray::from(vec![99 * HOUR_MS]).with_timezone_opt(stored);
+                let batch = RecordBatch::try_new(schema, vec![Arc::new(at)]).expect("batch");
+                let mut writer = table.writer().expect("writer");
+                writer.append(&batch).expect("append");
+                writer.commit().expect("commit");
+                drop(writer);
+                let reader = table.reader().expect("reader");
+                let counts_from_index = |zone: Option<&str>| {
+                    let before = col("at").lt(time(hour, zone));
+                    reader.sql_provider().counted_range(&before).is_some()
+                };
+                for (zone, _) in asked {
+                    let shares_keys =
+                        !range_indexes.is_empty() && zone.is_some() == stored.is_some();
+                    assert_eq!(counts_from_index(zone), shares_keys, "{stored:?} {zone:?}");
+                }
+                for _ in 0..2 {
+                    for (zone, rows) in asked {
+                        let context = format!("{stored:?} {zone:?} {range_indexes:?}");
+                        let within = [
+                            col("at").lt(time(hour, zone)),
+                            col("at").between(time(80, zone), time(hour, zone)),
+                        ];
+                        for before in within {
+                            let counted = table.count_where(from_ref(&before)).expect("count");
+                            assert_eq!(counted, [rows], "{context} {before}");
+                            let answer = table.may_match(&before).expect("may_match");
+                            assert!(answer || rows == 0, "{context} {before}");
+                        }
+                    }
+                }
             }
         }
     }
