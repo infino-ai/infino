@@ -1857,7 +1857,32 @@ pub(crate) struct MayMatchAnswers(Mutex<Option<KeptAnswers>>);
 /// [`MayMatchAnswers`] for one snapshot.
 struct KeptAnswers {
     snapshot: Weak<ManifestSnapshot>,
-    answers: HashMap<Expr, bool>,
+    /// Each with its predicate's [`time_literal_types`].
+    answers: HashMap<Expr, (bool, Vec<DataType>)>,
+}
+
+/// The types of the literals in `predicate` that may be a time in a zone, in
+/// their order. Two such literals are equal whatever their zones, and so are
+/// predicates that differ only in one.
+fn time_literal_types(predicate: &Expr) -> Vec<DataType> {
+    let mut types = Vec::new();
+    let _ = predicate.apply(|expr| {
+        if let Expr::Literal(value, _) = expr
+            && matches!(
+                value,
+                ScalarValue::TimestampSecond(..)
+                    | ScalarValue::TimestampMillisecond(..)
+                    | ScalarValue::TimestampMicrosecond(..)
+                    | ScalarValue::TimestampNanosecond(..)
+                    | ScalarValue::Dictionary(..)
+                    | ScalarValue::RunEndEncoded(..)
+            )
+        {
+            types.push(value.data_type());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    types
 }
 
 impl MayMatchAnswers {
@@ -1868,7 +1893,8 @@ impl MayMatchAnswers {
         if kept.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
             return None;
         }
-        kept.answers.get(predicate).copied()
+        let (answer, types) = kept.answers.get(predicate)?;
+        (*types == time_literal_types(predicate)).then_some(*answer)
     }
 
     /// Keep `answer` for `predicate` over `snapshot`. The answers of any
@@ -1888,7 +1914,8 @@ impl MayMatchAnswers {
             });
         }
         if let Some(kept) = kept.as_mut() {
-            kept.answers.insert(predicate.clone(), answer);
+            let types = time_literal_types(predicate);
+            kept.answers.insert(predicate.clone(), (answer, types));
         }
     }
 }
@@ -2026,12 +2053,12 @@ mod tests {
     use arrow::util::display::array_value_to_string;
     use arrow_array::{
         Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Float64Array,
-        Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray, cast::AsArray,
-        new_null_array, types::Int64Type,
+        Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
+        TimestampMillisecondArray, cast::AsArray, new_null_array, types::Int64Type,
     };
-    use arrow_schema::{DataType, Field, Schema, SchemaRef};
+    use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
     use datafusion::{
-        common::{Column, Spans},
+        common::{Column, ScalarValue, Spans},
         datasource::{MemTable, provider_as_source},
         logical_expr::{
             Expr, LogicalPlan, LogicalPlanBuilder, Operator, Subquery,
@@ -2494,6 +2521,39 @@ mod tests {
         writer.commit().expect("commit ratings");
         drop(writer);
         table
+    }
+
+    /// The same clock time in another zone is another instant, so an answer kept
+    /// for one is not the other's.
+    #[test]
+    fn a_time_in_another_zone_gets_its_own_answer() {
+        const HOUR_MS: i64 = 3_600_000;
+        const ZONE: &str = "+05:30";
+        let zoned = DataType::Timestamp(TimeUnit::Millisecond, Some(ZONE.into()));
+        let schema = Arc::new(Schema::new(vec![Field::new("at", zoned, false)]));
+        let table = Supertable::create(
+            SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
+        )
+        .expect("create");
+        let at = TimestampMillisecondArray::from(vec![99 * HOUR_MS]).with_timezone(ZONE);
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(at)]).expect("batch");
+        let mut writer = table.writer().expect("writer");
+        writer.append(&batch).expect("append");
+        writer.commit().expect("commit");
+        drop(writer);
+        let before = |zone: Option<&str>| {
+            let time = ScalarValue::TimestampMillisecond(Some(100 * HOUR_MS), zone.map(Into::into));
+            col("at").lt(lit(time))
+        };
+        // 100:00 on the column's own clock is 94:30 UTC, before the row.
+        for _ in 0..2 {
+            for (zone, matches) in [(None, false), (Some(ZONE), true), (Some("UTC"), true)] {
+                let rows = table.count_where(&[before(zone)]).expect("count");
+                assert_eq!(rows[0], u64::from(matches), "{zone:?}");
+                let answer = table.may_match(&before(zone)).expect("may_match");
+                assert_eq!(answer, matches, "{zone:?}");
+            }
+        }
     }
 
     /// Convenience: run a query and pull a single `Int64` aggregate
