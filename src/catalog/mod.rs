@@ -6254,6 +6254,114 @@ mod tests {
         );
     }
 
+    /// A read of no column counts its rows from a file written before the
+    /// table gained a column, as from one written after: in one table, by
+    /// each search function, and in a union.
+    #[test]
+    fn a_read_of_no_column_keeps_its_row_count_across_a_schema_change() {
+        const ROWS: usize = 40;
+        const MATCHES: i64 = 3;
+        let words: Vec<&str> = (0..ROWS)
+            .map(|i| {
+                if i < MATCHES as usize {
+                    "rare word"
+                } else {
+                    "word"
+                }
+            })
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        for conn in [
+            connect("memory://").expect("memory"),
+            connect(dir.path().to_str().expect("utf8 path")).expect("local"),
+        ] {
+            for name in ["grown", "plain"] {
+                let table = conn
+                    .create_table(name, schema_id_title(), IndexSpec::new().fts("title"))
+                    .expect("create");
+                for _ in 0..2 {
+                    table
+                        .append(&build_title_batch(&words), None)
+                        .expect("append");
+                }
+            }
+            conn.apply_schema(
+                "grown",
+                &SchemaPatch::new(vec![FieldPatch::named("tag").with_type(DataType::Int64)]),
+                None,
+            )
+            .expect("add tag");
+            let count = |from: &str| {
+                let sql = format!("SELECT COUNT(*) AS n FROM {from}");
+                let rows = conn
+                    .query_sql(&sql)
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                rows[0].column(0).as_primitive::<Int64Type>().value(0)
+            };
+            let (matches, all) = (2 * MATCHES, 2 * ROWS as i64);
+            for table in ["grown", "plain"] {
+                for (call, rows) in [
+                    (
+                        format!("token_match('{table}', 'title', 'rare', 'or')"),
+                        matches,
+                    ),
+                    (
+                        format!("exact_match('{table}', 'title', 'rare word')"),
+                        matches,
+                    ),
+                    (
+                        format!("bm25_search('{table}', 'title', 'rare', 100)"),
+                        matches,
+                    ),
+                    (
+                        format!("bm25_search_prefix('{table}', 'title', 'rar', 100)"),
+                        matches,
+                    ),
+                    (table.to_string(), all),
+                ] {
+                    assert_eq!(count(&call), rows, "{call}");
+                    assert_eq!(count(&format!("{call} WHERE TRUE")), rows, "{call}");
+                    let nulls =
+                        format!("(SELECT NULL AS gone, title FROM {call}) WHERE gone IS NULL");
+                    assert_eq!(count(&nulls), rows, "{nulls}");
+                }
+            }
+            let union = "(SELECT tag, title FROM token_match('grown', 'title', 'rare', 'or') \
+                         UNION ALL \
+                         SELECT arrow_cast(NULL, 'Int64') AS tag, title \
+                         FROM token_match('plain', 'title', 'rare', 'or')) WHERE tag IS NULL";
+            assert_eq!(count(union), 2 * matches, "{union}");
+        }
+
+        let conn = conn_with_vector_table();
+        conn.apply_schema(
+            "vecs",
+            &SchemaPatch::new(vec![FieldPatch::named("tag").with_type(DataType::Int64)]),
+            None,
+        )
+        .expect("add tag");
+        let v = one_hot_csv(0);
+        let fields = r#"'[{"query": "rust", "fields": ["title"]}]'"#;
+        for call in [
+            format!("vector_search('vecs', 'emb', '{v}', 1)"),
+            format!("hybrid_search('vecs', 'title', 'rust', 'emb', '{v}', 1)"),
+            format!("bm25_search_fields('vecs', {fields}, 1)"),
+        ] {
+            let sql = format!(
+                "SELECT COUNT(*) AS n FROM (SELECT NULL AS gone, title FROM {call}) \
+                 WHERE gone IS NULL"
+            );
+            let rows = conn
+                .query_sql(&sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(
+                rows[0].column(0).as_primitive::<Int64Type>().value(0),
+                1,
+                "{sql}"
+            );
+        }
+    }
+
     /// A table another connection drops without purging is no longer served
     /// from a warm handle, and every file of it but its pointer is kept.
     #[test]
