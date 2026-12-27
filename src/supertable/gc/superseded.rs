@@ -931,7 +931,17 @@ mod tests {
             !superseded.is_empty(),
             "each commit supersedes the list before it"
         );
-        let keys = superseded.keys.clone();
+        assert!(
+            !superseded.content_keys.is_empty(),
+            "a commit replaces blobs"
+        );
+        let content_keys = superseded.content_keys.iter().map(|(key, _)| key);
+        let keys: Vec<String> = superseded
+            .keys
+            .iter()
+            .chain(content_keys)
+            .cloned()
+            .collect();
         let held = Arc::downgrade(st.inner());
 
         let sweep = reclaim_after(st.inner(), superseded, Duration::ZERO);
@@ -1043,7 +1053,10 @@ mod tests {
         let result = block_on(reclaim(st.inner(), superseded));
 
         assert!(result.is_err(), "the sweep must abort: {result:?}");
-        for key in &previous_list {
+        for key in previous_list
+            .iter()
+            .chain(previous_content.iter().map(|(key, _)| key))
+        {
             assert!(
                 exists(&dir, key),
                 "{key} deleted without a verified pointer"
