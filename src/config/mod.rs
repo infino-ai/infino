@@ -87,6 +87,16 @@ const RETIRED_CONFIG_KEYS: &[(&str, &str)] = &[
         "vector.global_fine_rerank_mult (a non-zero value keeps `k` times it \
          rows per scanned cluster) or a per-query `rerank_mult`",
     ),
+    (
+        "vector.compaction_target_mb",
+        "vector.compaction_max_memory_mb — the vector index picks its own merge \
+         sizes; the memory ceiling is what is left to set",
+    ),
+    (
+        "vector.compaction_min_superfiles_for_merge",
+        "vector.compaction_max_memory_mb — the vector index picks how many \
+         files to merge; the memory ceiling is what is left to set",
+    ),
 ];
 
 /// Keys that still load under their old name, as `(old, new)`. The loader
