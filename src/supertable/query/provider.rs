@@ -7661,11 +7661,13 @@ impl TableProvider for SupertableProvider {
         // top-k handed it, the scan emits fewer rows than the manifest
         // totals: the estimate is then the rows it hands on, so a join or
         // aggregate above sizes itself on what the index kept, not on the
-        // whole table. A conjunct the index only bounds (a text equality
-        // its tokens narrow) is checked again by the FilterExec above, whose
-        // own selectivity then cuts this count once more: the estimate there
-        // runs low by that one factor, where the table's count ran high by
-        // all the index's narrowing.
+        // whole table. Each column's distinct and null counts are capped at
+        // those rows, as DataFusion's FilterExec caps them: with values spread
+        // evenly, that stays within about 1.6x of the distinct values the kept
+        // rows hold, for few common values and many rare ones alike. A
+        // conjunct the index only bounds is checked again by the FilterExec
+        // above, which applies its own default selectivity to this count, so
+        // the plan's estimate can come out lower than the rows left.
         let scan_stats = {
             let wanted = |name: &str| projected.as_ref().is_none_or(|set| set.contains(name));
             // Taken here, so what the derives copied goes with the fold.
@@ -7674,10 +7676,16 @@ impl TableProvider for SupertableProvider {
             if filters.is_empty() && self.read_rows.is_none() && self.top_k.is_none() {
                 stats
             } else {
-                Statistics {
-                    num_rows: Precision::Inexact(emitted_rows as usize),
+                let rows = Precision::Inexact(emitted_rows as usize);
+                let mut narrowed = Statistics {
+                    num_rows: rows,
                     ..stats.to_inexact()
+                };
+                for column in &mut narrowed.column_statistics {
+                    column.null_count = column.null_count.min(&rows);
+                    column.distinct_count = column.distinct_count.min(&rows);
                 }
+                narrowed
             }
         };
 
@@ -13522,22 +13530,58 @@ pub(crate) mod tests {
         );
     }
 
-    /// The row estimate DataFusion plans `sql` with, read off its physical plan's root.
-    fn planned_rows(reader: &SupertableReader, sql: &str) -> Precision<usize> {
+    /// `sql`'s physical plan.
+    fn plan_of(reader: &SupertableReader, sql: &str) -> Arc<dyn ExecutionPlan> {
         let ctx = reader.sql_session_context().expect("context");
-        let rt = query_runtime();
-        let plan = rt
+        query_runtime()
             .block_on(async { ctx.sql(sql).await?.create_physical_plan().await })
-            .expect("plan");
-        estimated_rows(plan.as_ref())
+            .expect("plan")
     }
 
-    /// The rows DataFusion estimates `plan` produces, over all its partitions.
-    fn estimated_rows(plan: &dyn ExecutionPlan) -> Precision<usize> {
+    /// The row estimate DataFusion plans `sql` with, read off its physical plan's root.
+    fn planned_rows(reader: &SupertableReader, sql: &str) -> Precision<usize> {
+        statistics_of(plan_of(reader, sql).as_ref()).num_rows
+    }
+
+    /// The statistics of the scan in `plan`, a single-table query's: the leaf its one-input
+    /// nodes lead down to.
+    fn leaf_statistics(mut plan: Arc<dyn ExecutionPlan>) -> Arc<Statistics> {
+        loop {
+            let input = match plan.children().as_slice() {
+                [input] => Arc::clone(input),
+                _ => return statistics_of(plan.as_ref()),
+            };
+            plan = input;
+        }
+    }
+
+    /// The statistics of the scan under `sql` (see [`leaf_statistics`]).
+    fn scan_statistics(reader: &SupertableReader, sql: &str) -> Arc<Statistics> {
+        leaf_statistics(plan_of(reader, sql))
+    }
+
+    /// The row estimate of the scan under `sql` (see [`leaf_statistics`]), from within a runtime.
+    async fn scanned_rows(table: &Supertable, sql: &str) -> Precision<usize> {
+        let ctx = table
+            .reader()
+            .expect("reader")
+            .sql_session_context()
+            .expect("context");
+        let plan = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        leaf_statistics(plan).num_rows
+    }
+
+    /// The statistics DataFusion computes for `plan`, over all its partitions.
+    fn statistics_of(plan: &dyn ExecutionPlan) -> Arc<Statistics> {
         StatisticsContext::new()
             .compute(plan, &StatisticsArgs::new())
             .expect("statistics")
-            .num_rows
     }
 
     /// The hash join in `plan`, searched depth first.
@@ -13549,11 +13593,13 @@ pub(crate) mod tests {
     #[test]
     fn a_text_filtered_scan_estimates_the_rows_the_index_keeps() {
         // A scan the index narrows tells the planner the rows it hands on, its
-        // candidates less the deleted ones, not the table's rows; an unfiltered
+        // candidates less the deleted ones, not the table's rows; one under a
+        // filter the index cannot narrow hands on every live row; an unfiltered
         // scan's count stays exact, so `COUNT(*)` still folds.
         let dir = TempDir::new().expect("tempdir");
         let st = negation_table(&dir);
         let filtered = "SELECT title FROM supertable WHERE text_match(title, 'error')";
+        let unnarrowed = "SELECT title FROM supertable WHERE length(title) > 3";
         let whole = "SELECT title FROM supertable";
         let holding = |rows: &[(Option<&str>, Option<&str>)]| {
             rows.iter()
@@ -13569,6 +13615,24 @@ pub(crate) mod tests {
             planned_rows(&reader, whole),
             Precision::Exact(NEGATION_ROWS.len())
         );
+        // Column counts are capped at the rows handed on: `_id`, distinct per row, counts exactly
+        // those rows, not the table's.
+        let ids = "SELECT _id FROM supertable WHERE text_match(title, 'error')";
+        let scan = scan_statistics(&reader, ids);
+        assert_eq!(scan.num_rows, Precision::Inexact(holding(&NEGATION_ROWS)));
+        let within_rows = |count: &Precision<usize>| count.get_value() <= scan.num_rows.get_value();
+        assert!(
+            scan.column_statistics.iter().all(
+                |column| within_rows(&column.distinct_count) && within_rows(&column.null_count)
+            ),
+            "{scan:?}"
+        );
+        assert!(
+            scan.column_statistics
+                .iter()
+                .any(|column| column.distinct_count == scan.num_rows),
+            "{scan:?}"
+        );
         st.delete(col("title").eq(lit("error late")))
             .expect("delete");
         let kept: Vec<_> = NEGATION_ROWS
@@ -13580,7 +13644,35 @@ pub(crate) mod tests {
             planned_rows(&reader, filtered),
             Precision::Inexact(holding(&kept))
         );
+        // Read off the scan: the filter above it cuts its own guess from this.
+        assert_eq!(
+            scan_statistics(&reader, unnarrowed).num_rows,
+            Precision::Inexact(kept.len())
+        );
         assert_eq!(planned_rows(&reader, whole), Precision::Exact(kept.len()));
+    }
+
+    /// A scan counts the files it opens itself from the manifest, less their deleted rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scan_counts_the_rows_of_the_files_it_opens() {
+        // Three one-row files and no planning share: planning opens the first file and leaves the
+        // other two to the scan. The filter is one the index cannot narrow, so the estimate is
+        // every live row.
+        let budget = HeapBudget::with_budget(Some(NO_PLANNING_SHARE_BUDGET));
+        let (_storage, _cache_dir, _cache, table, _) = table_charged_to(budget);
+        budget.set_short_of_memory(false);
+        let sql = format!("SELECT title FROM {TABLE_NAME} WHERE length(title) > 3");
+        assert_eq!(
+            scanned_rows(&table, &sql).await,
+            Precision::Inexact(BUDGET_TEST_FILES)
+        );
+        table
+            .delete(col("title").eq(lit("file 2")))
+            .expect("delete");
+        assert_eq!(
+            scanned_rows(&table, &sql).await,
+            Precision::Inexact(BUDGET_TEST_FILES - 1)
+        );
     }
 
     #[test]
@@ -13592,13 +13684,9 @@ pub(crate) mod tests {
         let reader = st.reader().expect("reader");
         let sql = "SELECT count(*) FROM supertable b JOIN supertable a ON b.title = a.title \
                    WHERE text_match(a.title, 'error')";
-        let ctx = reader.sql_session_context().expect("context");
-        let rt = query_runtime();
-        let plan = rt
-            .block_on(async { ctx.sql(sql).await?.create_physical_plan().await })
-            .expect("plan");
+        let plan = plan_of(&reader, sql);
         let join = hash_join(&plan).expect("a hash join");
-        let built = estimated_rows(join.left().as_ref());
+        let built = statistics_of(join.left().as_ref()).num_rows;
         let narrowed = NEGATION_ROWS
             .iter()
             .filter(|(title, _)| title.is_some_and(|t| t.contains("error")))
