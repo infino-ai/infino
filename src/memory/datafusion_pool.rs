@@ -362,9 +362,11 @@ pub(crate) fn budgeted_session_context(
     //    read-ahead holds to what they read.
     let mut rules = PhysicalOptimizer::new().rules;
     let pushdown = ProjectionPushdown::new();
-    if let Some(first) = rules.iter().position(|rule| rule.name() == pushdown.name()) {
-        rules.insert(first + 1, Arc::new(RestoreRequirements));
-    }
+    let pushed = rules.iter().position(|rule| rule.name() == pushdown.name());
+    let pushed = pushed.ok_or_else(|| {
+        DataFusionError::Internal(format!("no optimizer rule is named {}", pushdown.name()))
+    })?;
+    rules.insert(pushed + 1, Arc::new(RestoreRequirements));
     rules.insert(0, Arc::new(RowFilterUnderTopK));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
     let bounds_pushed = rules
