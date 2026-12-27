@@ -430,14 +430,25 @@ fn keep_last_drop(
     }
 }
 
-/// The slices and tier objects the committed manifest's term-index root names, none when it has no
-/// term index. The pointer is read again first: another process may have replaced, and deleted, the
-/// root this handle knows.
+/// The slices and tier objects the latest term-index root names, none when there is no term index.
+/// The root this handle knows is enough while it can be read: a commit elsewhere that replaced it
+/// sweeps what it dropped. The pointer is read again only when that root is gone.
 async fn latest_slices(
     inner: &SupertableInner,
     storage: &dyn StorageProvider,
 ) -> Result<HashSet<String>, GcError> {
+    if let Ok(slices) = known_slices(inner, storage).await {
+        return Ok(slices);
+    }
     refresh_to_committed(inner).await?;
+    known_slices(inner, storage).await
+}
+
+/// The slices and tier objects the root of this handle's manifest names.
+async fn known_slices(
+    inner: &SupertableInner,
+    storage: &dyn StorageProvider,
+) -> Result<HashSet<String>, GcError> {
     match inner.manifest.load_full().term_index_ref() {
         Some(root) => Ok(term_index_slices(storage, root)
             .await?
