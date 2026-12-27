@@ -728,6 +728,9 @@ impl From<SupertableBuildError> for InfinoError {
             // A commit that found its table dropped and purged: the name no
             // longer resolves, the same answer the read path gives.
             SupertableBuildError::TableGone => InfinoError::NotFound(message),
+            // A commit whose pointer swap lost its answer and whose table
+            // history could not settle it: the rows may be committed.
+            SupertableBuildError::OutcomeUnknown(_) => InfinoError::Unavailable(message),
             // Decided by the checks above, named here for completeness.
             SupertableBuildError::OverBudget(_) => InfinoError::OverBudget(message),
             SupertableBuildError::PermissionDenied(_) => InfinoError::PermissionDenied(message),
@@ -763,6 +766,7 @@ impl From<SupertableCommitError> for InfinoError {
             // Reached by commit paths that surface the typed error directly
             // (the append path converts to `BuildError::TableGone` first).
             SupertableCommitError::PointerVanished => InfinoError::NotFound(msg),
+            SupertableCommitError::OutcomeUnknown(_) => InfinoError::Unavailable(msg),
             // The OCC retry budget ran out on a contended pointer / part CAS.
             e if e.is_conflict() => InfinoError::Conflict(msg),
             _ => InfinoError::Backend(msg),
@@ -849,6 +853,13 @@ impl From<MutationCommitError> for InfinoError {
         ) = e
         {
             return InfinoError::from(reused);
+        }
+        // An append whose commit cannot tell whether it published: the rows
+        // may be in the table, as after a write that timed out.
+        if let MutationCommitError::AppendFlush(unknown @ SupertableBuildError::OutcomeUnknown(_)) =
+            e
+        {
+            return InfinoError::from(unknown);
         }
         InfinoError::Backend(e.to_string())
     }

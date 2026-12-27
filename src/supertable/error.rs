@@ -215,6 +215,12 @@ pub enum BuildError {
     #[error("table was dropped and purged while this handle was open")]
     TableGone,
 
+    /// See [`CommitError::OutcomeUnknown`]: the write's rows may be in the
+    /// table. Its own variant so the public mapping can say so rather than
+    /// report a backend fault.
+    #[error("commit outcome unknown: {0}")]
+    OutcomeUnknown(String),
+
     /// A concurrent writer won the manifest CAS and the commit's retry
     /// budget ran out. Carried as its own variant rather than folded into
     /// [`Self::Store`] — a stringified error can't be matched on, and the
@@ -399,6 +405,7 @@ impl From<CommitError> for BuildError {
                 | BuildError::Fenced(_)),
             ) => inner,
             CommitError::Fenced(message) => BuildError::Fenced(message),
+            CommitError::OutcomeUnknown(message) => BuildError::OutcomeUnknown(message),
             other if other.is_conflict() => BuildError::WriteContention,
             other if other.is_permission_denied() => {
                 BuildError::PermissionDenied(other.to_string())
@@ -489,6 +496,14 @@ pub enum CommitError {
     /// lost race so a log can tell a sweep from writers starving each other.
     #[error("a sweep deleted {uri}, which this commit names; nothing was published")]
     SweptObject { uri: String },
+
+    /// The commit cannot tell whether it published: a list it wrote landed
+    /// and the answer to its pointer swap was lost, and the table's history
+    /// could not be read back far enough to find that list or rule it out.
+    /// Its rows may be in the table; committing them again could list them
+    /// twice, so the commit stops here.
+    #[error("commit outcome unknown: {0}")]
+    OutcomeUnknown(String),
 }
 
 impl CommitError {

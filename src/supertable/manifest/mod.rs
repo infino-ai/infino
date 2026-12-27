@@ -55,7 +55,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     f32::consts::PI,
-    fmt,
+    fmt::{self, Display},
     num::NonZeroUsize,
     ops::Deref,
     ptr,
@@ -126,14 +126,14 @@ use crate::{
         idempotency::{self, IdempotencyToken, OwnedToken, TokenStatus},
         manifest::{
             commit::{
-                EncodedPart, PointerFile, frame_content_size, part_uri, read_pointer,
+                EncodedPart, PointerFile, frame_content_size, manifest_uri, part_uri, read_pointer,
                 translate_contention, write_manifest, write_object_bytes, write_pointer,
             },
             disk_cache::{KeptWhole, MetadataDiskCache},
             encoding::{SummaryWireMode, decode_constant_columns, encode_constant_columns},
             list::{
-                FORMAT_VERSION as LIST_FORMAT_VERSION, Manifest, ManifestPartEntry,
-                PartitionStrategy,
+                FORMAT_VERSION as LIST_FORMAT_VERSION, ListLineage, Manifest, ManifestPartEntry,
+                PartitionStrategy, decode_lineage,
             },
             part::{ContentHash, ManifestPart, OpenBlobBudget, PartId, share_physical_schemas},
             partition::{assign_partition, encode_partition_key},
@@ -714,6 +714,7 @@ impl ManifestSnapshot {
             schema: Some(Arc::clone(&options.table_schema)),
             id_column: options.id_column.clone(),
             commit_token: Uuid::new_v4(),
+            parent_manifest_id: None,
             partition_strategy: strategy,
             vector_index_storage_prefix,
             companions,
@@ -738,6 +739,12 @@ impl ManifestSnapshot {
 
     pub fn get_manifest_id(&self) -> u64 {
         self.superfile_list.manifest_id
+    }
+
+    /// This snapshot's list id, the id it was built on, and its commit token;
+    /// `None` for an in-process manifest, which persists no list.
+    pub(crate) fn lineage(&self) -> Option<ListLineage> {
+        self.list.as_ref().map(ListLineage::of)
     }
 
     pub fn get_next_manifest_id(&self) -> u64 {
@@ -1842,8 +1849,8 @@ impl ManifestSnapshot {
         expected_prev_etag: Option<&str>,
         parts_to_write: &[(String, Bytes)],
         beside: impl Future<Output = Result<(), CommitError>>,
-        // Out: set when the list PUT lost its conditional create.
-        lost_at_list: Option<&mut bool>,
+        // Out: what the list PUT did.
+        list_put: Option<&mut ListPut>,
     ) -> Result<(), CommitError> {
         let Some(list_to_write) = self.list.as_ref() else {
             return beside.await;
@@ -1869,12 +1876,19 @@ impl ManifestSnapshot {
         // into `WriteContentionExhausted` so callers (and the
         // writer's OCC retry loop) can match on one variant
         // regardless of which CAS lost the race — list or pointer.
-        let list_res = list_res.map_err(translate_contention).inspect_err(|e| {
+        let list_res = list_res.map_err(translate_contention);
+        if let Some(list_put) = list_put {
+            match &list_res {
+                Ok(_) => {
+                    list_put.landed = Some((list_to_write.manifest_id, list_to_write.commit_token))
+                }
+                Err(CommitError::WriteContentionExhausted) => list_put.lost = true,
+                Err(_) => {}
+            }
+        }
+        let list_res = list_res.inspect_err(|e| {
             if matches!(e, CommitError::WriteContentionExhausted) {
                 record("lost", "list");
-                if let Some(lost_at_list) = lost_at_list {
-                    *lost_at_list = true;
-                }
             }
         })?;
         // A list that landed beside a failed part or root stays behind,
@@ -3869,6 +3883,7 @@ impl ManifestSnapshot {
             schema: Some(self.table_schema()),
             id_column: opts.id_column.clone(),
             commit_token: Uuid::new_v4(),
+            parent_manifest_id: Some(self.get_manifest_id()),
             partition_strategy: strategy,
             // Never stamp a sibling prefix onto a hidden VectorCell manifest:
             // the prefix is only ever resolved off the USER manifest to locate
@@ -4057,6 +4072,80 @@ impl ManifestSnapshot {
 
         Ok((new_manifest, parts_to_write))
     }
+}
+
+/// What one commit attempt's list PUT did, for the commit's retry loop.
+#[derive(Debug, Default)]
+pub(crate) struct ListPut {
+    /// The PUT lost its conditional create: another list holds the id.
+    pub(crate) lost: bool,
+    /// The id and commit token of the list the PUT wrote, once it landed.
+    /// Such a list is published if the pointer swap after it went through,
+    /// whatever answer the swap returned.
+    pub(crate) landed: Option<(u64, Uuid)>,
+}
+
+/// Whether one of `own`, the lists a commit's attempts wrote and saw land, is
+/// in the table's published history: the lists the pointer has named, from
+/// `current` back through each list's parent. A commit whose pointer swap
+/// lost its answer asks this when the current list does not name all its
+/// superfiles, since a compaction that merged them away would also explain
+/// that.
+///
+/// `current` is the list the commit has just loaded, so the walk reads
+/// nothing when that list settles it: when it is one of `own`, or when it was
+/// built on a list older than all of them, as when a peer's commit skipped
+/// past a list this commit wrote and swapped first. Otherwise it reads one
+/// list per step, decoding its id, parent and token and dropping the rest,
+/// until it meets one of `own` or a parent older than all of them.
+/// [`CommitError::OutcomeUnknown`] when the history cannot be followed that
+/// far: a list that cannot be read, or one written before lists named their
+/// parent.
+pub(crate) async fn published_own_list(
+    storage: &dyn StorageProvider,
+    current: ListLineage,
+    own: &[(u64, Uuid)],
+) -> Result<bool, CommitError> {
+    // The pointer has not reached any of `own`: none of them was published.
+    let Some(oldest) = own
+        .iter()
+        .map(|&(id, _)| id)
+        .min()
+        .filter(|&oldest| oldest <= current.manifest_id)
+    else {
+        return Ok(false);
+    };
+    let mut list = current;
+    loop {
+        if own.contains(&(list.manifest_id, list.commit_token)) {
+            return Ok(true);
+        }
+        let parent = match list.parent_manifest_id {
+            Some(parent) if parent < oldest => return Ok(false),
+            // A list is built on an older one, so a healthy table never names
+            // a parent at or past the list's own id; stop rather than loop.
+            Some(parent) if parent < list.manifest_id => parent,
+            Some(_) => {
+                return Err(outcome_unknown(
+                    list.manifest_id,
+                    &"its parent is not older",
+                ));
+            }
+            None => return Err(outcome_unknown(list.manifest_id, &"it names no parent")),
+        };
+        let (bytes, _) = storage
+            .get(&manifest_uri(parent))
+            .await
+            .map_err(|e| outcome_unknown(parent, &e))?;
+        list = decode_lineage(&bytes).map_err(|e| outcome_unknown(parent, &e))?;
+    }
+}
+
+/// The error a [`published_own_list`] walk ends with when list `id` stops it.
+fn outcome_unknown(id: u64, why: &dyn Display) -> CommitError {
+    CommitError::OutcomeUnknown(format!(
+        "the table's history could not be followed past list {id}: {why}"
+    ))
 }
 
 /// Parts a commit rebuilt for its removals, kept across its retries.
@@ -8389,7 +8478,7 @@ mod tests {
         supertable::{
             Supertable,
             manifest::{
-                commit::{PartWriteResult, write_manifest_part, write_part_bytes},
+                commit::{MANIFEST_DIR, PartWriteResult, write_manifest_part, write_part_bytes},
                 list::{CellRoutingParams, Manifest, PartitionStrategy},
                 rollups::MANIFEST_ROLLUPS_DIR,
                 summaries::{
@@ -9494,6 +9583,7 @@ mod tests {
                 schema: None,
                 id_column: "doc_id".into(),
                 commit_token: Uuid::nil(),
+                parent_manifest_id: None,
                 partition_strategy: PartitionStrategy::Hash {
                     column: "doc_id".into(),
                     n_buckets: 64,
@@ -10452,6 +10542,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -10646,6 +10737,7 @@ mod tests {
                 schema: None,
                 id_column: "_id".into(),
                 commit_token: Uuid::nil(),
+                parent_manifest_id: None,
                 partition_strategy: PartitionStrategy::Hash {
                     column: "_id".into(),
                     n_buckets: 1,
@@ -10829,6 +10921,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -10914,6 +11007,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -11595,6 +11689,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -11814,6 +11909,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13524,6 +13620,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13708,6 +13805,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13877,6 +13975,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -14098,6 +14197,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -14214,6 +14314,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -14357,6 +14458,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -14490,6 +14592,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -14642,6 +14745,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -14804,6 +14908,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -14980,6 +15085,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -15224,6 +15330,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15337,6 +15444,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15466,6 +15574,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -15621,6 +15730,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15773,6 +15883,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15876,6 +15987,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15998,6 +16110,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -16149,6 +16262,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -17701,6 +17815,166 @@ mod tests {
             &good[..good.len() - 1],
         ] {
             assert!(IdSet::from_bytes(bytes).is_err(), "{bytes:?}");
+        }
+    }
+
+    /// Lists in the history the walk tests build, past any read-ahead window,
+    /// so a walk from the newest to an own list takes many steps.
+    const WALK_HISTORY_LISTS: u64 = 40;
+    /// The id of the list a commit's first attempt published in those tests.
+    const OWN_PUBLISHED_ID: u64 = 5;
+    /// Commit tokens of the lists in those tests: this commit's, and every
+    /// other writer's.
+    const OWN_TOKEN: u128 = 0xA11CE;
+    const PEER_TOKEN: u128 = 0xB0B;
+
+    /// A list at `id`, built on `parent`, carrying `token`.
+    fn lineage_list(id: u64, parent: Option<u64>, token: u128) -> list::Manifest {
+        let mut list = list_with_parts(0);
+        list.manifest_id = id;
+        list.parent_manifest_id = parent;
+        list.commit_token = Uuid::from_u128(token);
+        list
+    }
+
+    /// Store `lists` on `storage`, each under its own id.
+    async fn store_lists(storage: &dyn StorageProvider, lists: &[list::Manifest]) {
+        for list in lists {
+            write_manifest(storage, list).await.expect("write list");
+        }
+    }
+
+    /// A published history 1..=`WALK_HISTORY_LISTS`, each list built on the
+    /// one before except where `parent_of` says otherwise, on local storage
+    /// behind a [`FaultStorage`]; returns the newest list's lineage.
+    async fn stored_history(
+        directory: &TempDir,
+        parent_of: impl Fn(u64) -> Option<u64>,
+        token_of: impl Fn(u64) -> u128,
+    ) -> (Arc<FaultStorage>, ListLineage) {
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let lists: Vec<list::Manifest> = (1..=WALK_HISTORY_LISTS)
+            .map(|id| lineage_list(id, parent_of(id), token_of(id)))
+            .collect();
+        store_lists(local.as_ref(), &lists).await;
+        let newest = lists.last().map(ListLineage::of).expect("a history");
+        (FaultStorage::wrap(local), newest)
+    }
+
+    #[tokio::test]
+    async fn the_walk_finds_its_own_list_far_back_past_unpublished_ones() {
+        // Lists 6 and 20 landed but lost their swaps, one of them this
+        // commit's own later attempt; the history steps over both. The walk
+        // finds the own list at 5 without reading either.
+        const OWN_ORPHAN_ID: u64 = OWN_PUBLISHED_ID + 1;
+        const PEER_ORPHAN_ID: u64 = 20;
+        let directory = TempDir::new().expect("tempdir");
+        let (faults, newest) = stored_history(
+            &directory,
+            |id| match id {
+                OWN_ORPHAN_ID | PEER_ORPHAN_ID => Some(id - 2),
+                id if id == OWN_ORPHAN_ID + 1 || id == PEER_ORPHAN_ID + 1 => Some(id - 2),
+                id => id.checked_sub(1),
+            },
+            |id| match id {
+                OWN_PUBLISHED_ID | OWN_ORPHAN_ID => OWN_TOKEN,
+                _ => PEER_TOKEN,
+            },
+        )
+        .await;
+        for orphan in [OWN_ORPHAN_ID, PEER_ORPHAN_ID] {
+            faults.fail(FaultOp::Get, &manifest_uri(orphan), usize::MAX);
+        }
+        let own = [
+            (OWN_PUBLISHED_ID, Uuid::from_u128(OWN_TOKEN)),
+            (OWN_ORPHAN_ID, Uuid::from_u128(OWN_TOKEN)),
+        ];
+        assert!(
+            published_own_list(faults.as_ref(), newest, &own)
+                .await
+                .expect("the history is whole")
+        );
+        assert_eq!(faults.fired(), 0, "no list off the history was read");
+    }
+
+    #[tokio::test]
+    async fn the_walk_rules_out_an_own_list_the_history_steps_over() {
+        // The own list at 5 landed, and a peer skipped past it and swapped
+        // first: list 6 is built on 4. From the newest list the walk ends at
+        // 4. From list 6 itself, the list a commit has just loaded after
+        // losing that race, it ends without a read; the same holds when the
+        // loaded list is the own one.
+        let directory = TempDir::new().expect("tempdir");
+        let (faults, newest) = stored_history(
+            &directory,
+            |id| match id {
+                id if id == OWN_PUBLISHED_ID + 1 => Some(id - 2),
+                id => id.checked_sub(1),
+            },
+            |id| {
+                if id == OWN_PUBLISHED_ID {
+                    OWN_TOKEN
+                } else {
+                    PEER_TOKEN
+                }
+            },
+        )
+        .await;
+        let own = [(OWN_PUBLISHED_ID, Uuid::from_u128(OWN_TOKEN))];
+        assert!(
+            !published_own_list(faults.as_ref(), newest, &own)
+                .await
+                .expect("the history is whole")
+        );
+        faults.fail(FaultOp::Get, MANIFEST_DIR, usize::MAX);
+        let skipped_past = ListLineage::of(&lineage_list(
+            OWN_PUBLISHED_ID + 1,
+            Some(OWN_PUBLISHED_ID - 1),
+            PEER_TOKEN,
+        ));
+        assert!(
+            !published_own_list(faults.as_ref(), skipped_past, &own)
+                .await
+                .expect("settled from the loaded list")
+        );
+        let own_loaded = ListLineage::of(&lineage_list(
+            OWN_PUBLISHED_ID,
+            Some(OWN_PUBLISHED_ID - 1),
+            OWN_TOKEN,
+        ));
+        assert!(
+            published_own_list(faults.as_ref(), own_loaded, &own)
+                .await
+                .expect("settled from the loaded list")
+        );
+        assert_eq!(faults.fired(), 0, "the loaded list settled both");
+    }
+
+    #[tokio::test]
+    async fn the_walk_reports_unknown_where_the_history_stops() {
+        // A list written before lists named their parent stops the walk, and
+        // so does one it cannot read: either way the commit cannot tell.
+        const PARENTLESS_ID: u64 = 30;
+        const UNREADABLE_ID: u64 = 35;
+        let own = [(OWN_PUBLISHED_ID, Uuid::from_u128(OWN_TOKEN))];
+        let directory = TempDir::new().expect("tempdir");
+        let (faults, newest) = stored_history(
+            &directory,
+            |id| (id != PARENTLESS_ID).then(|| id - 1),
+            |_| PEER_TOKEN,
+        )
+        .await;
+        for (stopped_at, arm) in [(PARENTLESS_ID, false), (UNREADABLE_ID, true)] {
+            if arm {
+                faults.fail(FaultOp::Get, &manifest_uri(UNREADABLE_ID), usize::MAX);
+            }
+            match published_own_list(faults.as_ref(), newest, &own).await {
+                Err(CommitError::OutcomeUnknown(message)) => {
+                    assert!(message.contains(&format!("list {stopped_at}")), "{message}")
+                }
+                other => panic!("expected an unknown outcome at {stopped_at}, got {other:?}"),
+            }
         }
     }
 }

@@ -1328,6 +1328,7 @@ mod tests {
                 schema: None,
                 id_column: "_id".into(),
                 commit_token: Uuid::nil(),
+                parent_manifest_id: None,
                 partition_strategy: PartitionStrategy::Hash {
                     column: "_id".into(),
                     n_buckets: TEST_HASH_BUCKETS,
@@ -1474,6 +1475,7 @@ mod tests {
                 schema: None,
                 id_column: "_id".into(),
                 commit_token: Uuid::nil(),
+                parent_manifest_id: None,
                 partition_strategy: PartitionStrategy::Hash {
                     column: "_id".into(),
                     n_buckets: TEST_HASH_BUCKETS,
@@ -1733,6 +1735,7 @@ mod tests {
                 schema: None,
                 id_column: "_id".into(),
                 commit_token: Uuid::nil(),
+                parent_manifest_id: None,
                 partition_strategy: PartitionStrategy::Hash {
                     column: "_id".into(),
                     n_buckets: TEST_HASH_BUCKETS,

@@ -914,6 +914,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::TimeRange {
                 column: "_id".into(),
                 granularity_secs: 86_400,
