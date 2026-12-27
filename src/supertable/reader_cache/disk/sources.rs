@@ -30,6 +30,12 @@ use crate::{
 /// `mincore` call checks for a batch of read-ahead hints.
 const RESIDENCY_WINDOW_BYTES: usize = 2 << 20;
 
+/// Bytes one `madvise` asks for at most. Linux reads at most a device's
+/// read-ahead window (the larger of its `read_ahead_kb` and its largest I/O,
+/// 128 KiB by default) for one call, so a longer range is asked for in pieces,
+/// each read in full.
+const WILL_NEED_PIECE_BYTES: usize = 128 << 10;
+
 /// Bit `mincore` sets on a page that is in memory.
 const PAGE_RESIDENT: u8 = 1;
 
@@ -77,9 +83,10 @@ fn residency(map: &Mmap, span: Range<usize>) -> Option<Residency> {
 }
 
 /// Start reading each of `ranges` of `map` that has a page not in memory, in
-/// the background. Nearby ranges share one residency check, so ranges already
-/// in memory cost one `mincore` per window instead of one `madvise` each. A
-/// range outside the mapping is ignored.
+/// the background, a [`WILL_NEED_PIECE_BYTES`] piece at a time, skipping the
+/// pieces in memory. Nearby ranges share one residency check, so ranges
+/// already in memory cost one `mincore` per window instead of one `madvise`
+/// each. A range outside the mapping is ignored.
 pub(crate) fn advise_not_resident(map: &Mmap, ranges: &mut Vec<Range<usize>>) {
     ranges.retain(|r| !r.is_empty() && r.end <= map.len());
     ranges.sort_unstable_by_key(|r| r.start);
@@ -95,13 +102,24 @@ pub(crate) fn advise_not_resident(map: &Mmap, ranges: &mut Vec<Range<usize>>) {
         let end = window.iter().map(|r| r.end).max().unwrap_or(first.end);
         let resident = residency(map, first.start..end);
         for r in window {
-            if resident.as_ref().is_some_and(|res| res.holds(r)) {
-                continue;
+            for piece in will_need_pieces(r) {
+                if resident.as_ref().is_some_and(|res| res.holds(&piece)) {
+                    continue;
+                }
+                // A hint that fails leaves the read to the page fault, as
+                // without it.
+                let _ = map.advise_range(Advice::WillNeed, piece.start, piece.len());
             }
-            // A hint that fails leaves the read to the page fault, as without it.
-            let _ = map.advise_range(Advice::WillNeed, r.start, r.len());
         }
     }
+}
+
+/// `range` cut into pieces of at most [`WILL_NEED_PIECE_BYTES`], in order.
+fn will_need_pieces(range: &Range<usize>) -> impl Iterator<Item = Range<usize>> + '_ {
+    range
+        .clone()
+        .step_by(WILL_NEED_PIECE_BYTES)
+        .map(|start| start..(start + WILL_NEED_PIECE_BYTES).min(range.end))
 }
 
 /// Newtype around `Arc<Mmap>` that delegates `AsRef<[u8]>`
@@ -367,6 +385,24 @@ mod tests {
 
     /// Pages of the file the residency test maps.
     const TEST_PAGES: usize = 4;
+
+    /// A range longer than one `madvise` reads is asked for in pieces that
+    /// cover it exactly, each no longer than a piece; a shorter one whole.
+    #[test]
+    fn a_long_range_is_asked_for_in_pieces() {
+        let long = 10..10 + 2 * WILL_NEED_PIECE_BYTES + 7;
+        let pieces: Vec<Range<usize>> = will_need_pieces(&long).collect();
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces.first().map(|p| p.start), Some(long.start));
+        assert_eq!(pieces.last().map(|p| p.end), Some(long.end));
+        assert!(pieces.windows(2).all(|w| w[0].end == w[1].start));
+        assert!(pieces.iter().all(|p| p.len() <= WILL_NEED_PIECE_BYTES));
+        let short = 0..WILL_NEED_PIECE_BYTES / 2;
+        assert_eq!(
+            will_need_pieces(&short).collect::<Vec<_>>(),
+            vec![short.clone()]
+        );
+    }
 
     /// Once every page of a mapping has been read, the residency check finds
     /// each page in memory, including a range ending inside the file's last
