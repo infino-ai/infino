@@ -10858,6 +10858,55 @@ mod tests {
         );
     }
 
+    /// A grouping counted from the postings finds its keys by exact name: one
+    /// with a dot is no table's column, and upper case letters stay.
+    #[test]
+    fn a_grouping_counted_from_the_postings_takes_any_column_name() {
+        const ROWS: usize = 40;
+        let (conn, _dir) = storage_conn();
+        let keys = ["o.a", "o.b", "Sev"];
+        let mut fields: Vec<Field> = keys
+            .iter()
+            .map(|key| Field::new(*key, DataType::LargeUtf8, false))
+            .collect();
+        fields.push(Field::new("body", DataType::LargeUtf8, false));
+        let schema = Arc::new(Schema::new(fields));
+        let index = keys
+            .iter()
+            .fold(IndexSpec::new().fts("body"), |index, key| {
+                index.fts(FtsField::new(*key).analyzer("keyword"))
+            });
+        let table = conn
+            .create_table("logs", Arc::clone(&schema), index)
+            .expect("create");
+        let text = |of: &dyn Fn(usize) -> String| -> ArrayRef {
+            Arc::new(LargeStringArray::from_iter_values((0..ROWS).map(of)))
+        };
+        let columns = vec![
+            text(&|row| format!("a{}", row % 2)),
+            text(&|row| format!("b{}", row % 3)),
+            text(&|row| format!("S{}", row % 5)),
+            text(&|row| ["error", "fine"][row % 4 / 3].to_string()),
+        ];
+        table
+            .append(&RecordBatch::try_new(schema, columns).expect("batch"), None)
+            .expect("append");
+        for keys in [r#""o.a""#, r#""o.a", "o.b""#, r#""Sev""#, r#""Sev", "o.b""#] {
+            let counts = |filter: &str| {
+                format!("SELECT {keys}, COUNT(*) FROM logs WHERE {filter} GROUP BY {keys}")
+            };
+            let indexed = counts("text_match(body, 'error')");
+            let scanned = counts("regexp_like(body, 'error')");
+            assert!(grouped_from_postings(&conn, &indexed), "{indexed}");
+            assert!(!grouped_from_postings(&conn, &scanned), "{scanned}");
+            assert_eq!(
+                group_rows(&conn.query_sql(&indexed).expect("from the postings")),
+                group_rows(&conn.query_sql(&scanned).expect("from the rows")),
+                "{indexed}"
+            );
+        }
+    }
+
     /// A statement that calls a search function reads no catalog to resolve the
     /// call, and a table named like a search function still resolves when read
     /// by name.
