@@ -6,6 +6,8 @@
 //! Looking names up one at a time scans the other list per name, so finding every column of a
 //! table that way grows with the square of its width. Matching them all at once costs one walk.
 
+use std::hash::Hash;
+
 use rustc_hash::FxHashMap;
 
 /// Where each name of one list sits in another: [`positions_by_name`].
@@ -70,22 +72,35 @@ pub(crate) fn positions_by_name<'a, 'b>(
             at.entry(name).or_insert(Some(j));
         }
     } else {
-        at.reserve(wanted.len());
-        at.extend(wanted.clone().map(|name| (name, None)));
-        let mut missing = at.len();
-        for (j, name) in (0u32..).zip(have) {
-            if missing == 0 {
-                break;
-            }
-            if let Some(slot) = at.get_mut(name)
-                && slot.is_none()
-            {
-                *slot = Some(j);
-                missing -= 1;
-            }
-        }
+        // Both lists shortened to one lifetime, so their names key one map.
+        at = first_positions(
+            wanted.clone().map(|name| name as &str),
+            have.map(|name| Some(name as &str)),
+        );
     }
     Positions::Mapped(wanted.map(|name| at.get(name).copied().flatten()).collect())
+}
+
+/// Where each key of `wanted` first sits in `have`, `None` where `have` lacks it. One walk of
+/// `have`, which stops once every key is found; an entry of `have` with no key is skipped.
+pub(crate) fn first_positions<K: Hash + Eq>(
+    wanted: impl Iterator<Item = K>,
+    have: impl Iterator<Item = Option<K>>,
+) -> FxHashMap<K, Option<u32>> {
+    let mut at: FxHashMap<K, Option<u32>> = wanted.map(|key| (key, None)).collect();
+    let mut missing = at.len();
+    for (j, key) in (0u32..).zip(have) {
+        if missing == 0 {
+            break;
+        }
+        if let Some(slot) = key.and_then(|key| at.get_mut(&key))
+            && slot.is_none()
+        {
+            *slot = Some(j);
+            missing -= 1;
+        }
+    }
+    at
 }
 
 #[cfg(test)]
