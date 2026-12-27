@@ -276,6 +276,32 @@ fn budgeted_runtime(
     Ok(Arc::new(runtime))
 }
 
+/// The most queries and ingest held at once, with half again for shapes not measured: 302 MiB
+/// peak (`used` less merge charges, sampled every 20 ms) on a table of 200,000 rows by 1,004
+/// columns, against 237 MiB on one of 10M rows by 4 columns, under 4 threads cycling each
+/// table's SQL and a writer appending 10,000 rows every 200 ms, during a merge. That load's peak,
+/// not every load's; it holds no sort's spill reservation, added per partition. It sets the floor
+/// only while a quarter of the limit is smaller: limits under about 2.4 GiB on 16 cores.
+const FOREGROUND_QUERY_BYTES: usize = 454 << 20;
+
+/// The floor is at least this fraction of the limit: one part in this many.
+const FLOOR_SHARE_DIVISOR: usize = 4;
+
+/// Bytes of `limit` that merges are never admitted into, so queries and ingest keep room: a
+/// quarter of it, or one query's peak plus the sort reservation each partition of a session
+/// keeps, whichever is larger, and never more than the limit. Partitions are the default
+/// session's, the host's cores, so the floor grows with them. A budget that floor takes whole
+/// leaves merges no share: each optimize pass then starts one merge of two inputs at a time when
+/// nothing else of that pass merges, and that merge still charges the floor.
+pub(crate) fn foreground_floor(limit: usize) -> usize {
+    let config = SessionConfig::new();
+    let sorts =
+        config.target_partitions() * config.options().execution.sort_spill_reservation_bytes;
+    (limit / FLOOR_SHARE_DIVISOR)
+        .max(FOREGROUND_QUERY_BYTES + sorts)
+        .min(limit)
+}
+
 /// A `SessionContext` whose SQL allocations are gated by `budget` and whose
 /// operators spill through `spill` when the connection has one.
 pub(crate) fn budgeted_session_context(
@@ -436,6 +462,27 @@ mod tests {
 
     use super::*;
     use crate::{memory::tests::Holder, supertable::query::join_build_size::RIGHT_SIZED_BATCHES};
+
+    /// A limit far above one query's needs: the floor is its quarter.
+    const LARGE_LIMIT: usize = 64 << 30;
+    /// A limit below one query's needs: the floor is all of it.
+    const SMALL_LIMIT: usize = 100 << 20;
+
+    /// The floor is a quarter of a large limit, one query's peak plus a sort reservation per
+    /// partition where that is more, and the whole of a limit smaller than that.
+    #[test]
+    fn the_floor_is_a_quarter_or_a_query_with_its_sorts() {
+        let config = SessionConfig::new();
+        let query = FOREGROUND_QUERY_BYTES
+            + config.target_partitions() * config.options().execution.sort_spill_reservation_bytes;
+        assert_eq!(
+            foreground_floor(LARGE_LIMIT),
+            (LARGE_LIMIT / FLOOR_SHARE_DIVISOR).max(query)
+        );
+        let middle = 2 * query;
+        assert_eq!(foreground_floor(middle), query);
+        assert_eq!(foreground_floor(SMALL_LIMIT), SMALL_LIMIT);
+    }
 
     /// Rows per input batch in the tests below: DataFusion's default batch
     /// size.

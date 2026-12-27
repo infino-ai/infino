@@ -2255,8 +2255,9 @@ impl Supertable {
     }
 
     /// Fit the job at the head of `queued` to the room the connection budget
-    /// has beside the merges in flight on it, of every table (see
-    /// [`ConnectionMemoryBudget::merge_room`]), cutting it to
+    /// has beside the merges in flight on it, of every table, less the floor
+    /// kept for queries and ingest (see
+    /// [`ConnectionMemoryBudget::merge_admission_room`]), cutting it to
     /// the most inputs that fit and queueing the rest next as a job of their
     /// own, and hand back what its inputs tell its estimate. A measure-only
     /// budget has room for any job. `None` when the queue is empty, or,
@@ -2272,7 +2273,7 @@ impl Supertable {
     ) -> Option<InputWidths> {
         let (plan_index, job) = queued.front_mut()?;
         let budget = &self.inner().options.connection_memory_budget;
-        let Some(room) = budget.merge_room().map(|room| room as u64) else {
+        let Some(room) = budget.merge_admission_room().map(|room| room as u64) else {
             return Some(InputWidths::default());
         };
         let mut front = match sizing.front.take() {
@@ -2309,11 +2310,13 @@ impl Supertable {
         };
         // Reading the footers may have waited on storage while merges of other
         // tables took room, so the job is cut to the room as it is now.
-        let room = budget.merge_room().map_or(room, |now| now as u64);
+        let room = budget.merge_admission_room().map_or(room, |now| now as u64);
         let fewest = fewest_inputs(shapes);
         let kept = match fit_job_to_room(job, shapes, &charges.memory, room) {
             Some(kept) => kept,
             None if force => {
+                #[cfg(test)]
+                budget.record_started_without_room();
                 let estimate = cut_charge(&charges.memory, job, shapes, fewest);
                 warn!(
                     inputs = fewest,
@@ -4133,7 +4136,7 @@ mod tests {
             CompactionSteps, DEFAULT_GC_SAFETY_GAP, DEFAULT_STALE_SEAL_TIMEOUT_MS, GcSettings,
             OptimizeOptions, OptimizeSteps, scratch_root,
         },
-        memory::ConnectionMemoryBudget,
+        memory::{Charge as BudgetCharge, ConnectionMemoryBudget},
         storage::{ObjectMeta, StorageError},
         superfile::{
             builder::{
@@ -11668,8 +11671,14 @@ mod tests {
 
     // ---- admission against the connection budget ----
 
-    /// A bounded budget of room enough for the admission tests' merges.
-    const BUDGET_BYTES: u64 = 1 << 30;
+    /// A bounded budget whose floor is its quarter on any host, leaving the merges a share far
+    /// above what the admission tests' merges need.
+    const BUDGET_BYTES: u64 = 16 << 30;
+    /// A small bounded budget, below what the floor's query term asks for, so the floor takes
+    /// all of it.
+    const SMALL_BUDGET_BYTES: u64 = 512 << 20;
+    /// Small inputs of the small-budget test, each its own file.
+    const SMALL_BUDGET_INPUTS: usize = 10;
     /// What the merge in flight is expected to charge in the room tests.
     const EXPECTED_BYTES: u64 = 1 << 20;
     /// What it has charged so far: part of what is expected.
@@ -11702,6 +11711,12 @@ mod tests {
         budget.merge_room().map(|room| room as u64)
     }
 
+    /// `budget`'s room a merge may be admitted into
+    /// ([`ConnectionMemoryBudget::merge_admission_room`]).
+    fn admission_room(budget: &ConnectionMemoryBudget) -> Option<u64> {
+        budget.merge_admission_room().map(|room| room as u64)
+    }
+
     /// The budget's room is what it has free less what the merges in flight
     /// have yet to charge of their estimates; a merge charging more than its
     /// estimate counts at what it charged. A measure-only budget has room for
@@ -11729,6 +11744,33 @@ mod tests {
         );
         drop((held, past));
         assert_eq!(room(&budget), Some(free - EXPECTED_BYTES));
+    }
+
+    /// The room a merge is admitted into is the room for another merge less
+    /// the floor kept for queries and ingest: what running merges have yet to
+    /// charge, and what another table's merge has charged, come out of it.
+    #[test]
+    fn admission_room_is_the_merge_room_less_the_floor() {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let share = budget.merge_share().expect("bounded") as u64;
+        // Of the enforced limit, not the configured bytes.
+        let floor = budget.limit().expect("bounded") as u64 - share;
+        let admission = || admission_room(&budget);
+        assert_eq!(admission(), Some(share), "nothing running: the whole share");
+        let mut charges = MergeCharges::new(MergeMemory::default());
+        let _merge = one_running_merge(&mut charges, &budget);
+        assert_eq!(
+            admission(),
+            Some(share - EXPECTED_BYTES),
+            "expected, not yet charged"
+        );
+        let _foreign = budget.charge(FOREIGN_BYTES as usize);
+        assert_eq!(
+            admission(),
+            Some(share - EXPECTED_BYTES - FOREIGN_BYTES),
+            "another table's charge counts beside it"
+        );
+        assert_eq!(admission(), room(&budget).map(|room| room - floor));
     }
 
     /// A charge something else holds beside a running merge counts once, in
@@ -11977,14 +12019,16 @@ mod tests {
         let (two, three) = (charge(2), charge(3));
         assert!(two < three, "guard: a third input charges more");
 
-        // Bounded so its room falls between two inputs and three.
+        // Another merge holds all of the merges' share but room between two inputs and three.
         let room = (two + three) / 2;
-        let budget = ConnectionMemoryBudget::enforcing_at_least(room);
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let share = budget.merge_share().expect("bounded") as u64;
+        let _other = budget.charge((share - room) as usize);
         drop(st);
         let mut opts = default_supertable_options().with_storage(local_storage(&dir));
         opts.connection_memory_budget = Arc::clone(&budget);
         let st = Supertable::create(opts).expect("reopen bounded");
-        let room_now = budget.remaining().expect("bounded") as u64;
+        let room_now = admission_room(&budget).expect("bounded");
         assert!(
             two <= room_now && room_now < three,
             "guard: room for two inputs only"
@@ -11993,6 +12037,7 @@ mod tests {
         st.run_compaction_jobs_with(vec![job], DEFAULT_STALE_SEAL_TIMEOUT, 1, || None)
             .await
             .expect("pass");
+        assert_eq!(budget.started_without_room(), 0, "the cut job fit");
         let after = st
             .reader()
             .expect("reader")
@@ -12004,6 +12049,88 @@ mod tests {
             GATE_COMMITS / 2,
             "every input merged, two at a time, in the one pass"
         );
+    }
+
+    /// The table of the admission tests: `commits` small files, one per commit, and a job
+    /// merging all of them.
+    fn small_files(dir: &TempDir, commits: usize) -> CompactionJob {
+        let batches: Vec<RecordBatch> = (0..commits)
+            .map(|c| {
+                let titles: Vec<String> = (0..CUT_COMMIT_ROWS)
+                    .map(|r| gate_title(c * CUT_COMMIT_ROWS + r))
+                    .collect();
+                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+                build_title_batch(&titles)
+            })
+            .collect();
+        let sizing = ConnectionMemoryBudget::measured();
+        let st = gate_table(dir, default_supertable_options, &batches, &sizing);
+        let superfiles = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .to_vec();
+        whole_table_job(&superfiles)
+    }
+
+    /// `dir`'s table reopened on `budget`, after one compaction pass of `job`: its file count.
+    async fn files_after_a_pass(
+        dir: &TempDir,
+        budget: &Arc<ConnectionMemoryBudget>,
+        job: CompactionJob,
+    ) -> usize {
+        let mut opts = default_supertable_options().with_storage(local_storage(dir));
+        opts.connection_memory_budget = Arc::clone(budget);
+        let st = Supertable::create(opts).expect("reopen bounded");
+        st.run_compaction_jobs_with(vec![job], DEFAULT_STALE_SEAL_TIMEOUT, 1, || None)
+            .await
+            .expect("pass");
+        st.reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .len()
+    }
+
+    /// With no room left for merges, as another table's merges hold the whole share, a job
+    /// still starts when nothing of its own pass is merging, cut to its fewest inputs, and is
+    /// counted as started without room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_no_room_left_a_job_still_starts_on_its_fewest_inputs() {
+        let dir = TempDir::new().expect("tempdir");
+        let job = small_files(&dir, GATE_COMMITS);
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let _others = budget.charge(budget.merge_share().expect("bounded"));
+        assert_eq!(admission_room(&budget), Some(0), "guard: no room left");
+
+        let after = files_after_a_pass(&dir, &budget, job).await;
+        let pairs = GATE_COMMITS / MIN_MERGE_INPUTS;
+        assert_eq!(after, GATE_COMMITS - pairs, "the inputs merged in pairs");
+        assert_eq!(budget.started_without_room(), pairs);
+    }
+
+    /// A budget the floor takes whole leaves merges no share, so the pass starts one merge at a
+    /// time and its small files merge two at a time, one after another, each started without room.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_small_budget_merges_two_files_at_a_time() {
+        let dir = TempDir::new().expect("tempdir");
+        let job = small_files(&dir, SMALL_BUDGET_INPUTS);
+        let budget = ConnectionMemoryBudget::with_limit(SMALL_BUDGET_BYTES);
+        assert_eq!(
+            budget.merge_share(),
+            Some(0),
+            "guard: the floor takes it all"
+        );
+
+        let after = files_after_a_pass(&dir, &budget, job).await;
+        let pairs = SMALL_BUDGET_INPUTS / MIN_MERGE_INPUTS;
+        assert_eq!(
+            after,
+            SMALL_BUDGET_INPUTS - pairs,
+            "the inputs merged in pairs"
+        );
+        assert_eq!(budget.started_without_room(), pairs);
     }
 
     // ---- the estimate against what a merge charges ----
@@ -12392,13 +12519,22 @@ mod tests {
         (st, job)
     }
 
-    /// The dictionary table at `dir`, written already, opened on a budget
-    /// of `room` free.
-    fn reopen_with_room(dir: &TempDir, room: u64) -> (Supertable, Arc<ConnectionMemoryBudget>) {
-        let budget = ConnectionMemoryBudget::enforcing_at_least(room);
+    /// The dictionary table at `dir`, written already, opened on a budget whose merges' share
+    /// has `room` left, with the charge of other merges that leaves it.
+    fn reopen_with_room(
+        dir: &TempDir,
+        room: u64,
+    ) -> (Supertable, Arc<ConnectionMemoryBudget>, BudgetCharge) {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let share = budget.merge_share().expect("bounded") as u64;
+        let others = budget.charge((share - room) as usize);
         let mut opts = dictionary_options().with_storage(local_storage(dir));
         opts.connection_memory_budget = Arc::clone(&budget);
-        (Supertable::create(opts).expect("reopen bounded"), budget)
+        (
+            Supertable::create(opts).expect("reopen bounded"),
+            budget,
+            others,
+        )
     }
 
     /// `job`'s inputs as the manifest lists them now.
@@ -12876,8 +13012,8 @@ mod tests {
             "guard: the manifest fits the whole job where its footers fit none"
         );
         drop(st);
-        let (st, budget) = reopen_with_room(&dir, (guess_all + read_fewest) / 2);
-        let room = budget.remaining().expect("bounded") as u64;
+        let (st, budget, _others) = reopen_with_room(&dir, (guess_all + read_fewest) / 2);
+        let room = admission_room(&budget).expect("bounded");
         assert!(
             guess_all <= room && room < read_fewest,
             "guard: room between the two"
@@ -12909,8 +13045,8 @@ mod tests {
         let least = least_input_shapes(&job, &entries_of(&st, &job), &memory);
         let least_fewest = cut_charge(&memory, &job, &least, MIN_MERGE_INPUTS);
         drop(st);
-        let (st, budget) = reopen_with_room(&dir, least_fewest / 2);
-        let room = budget.remaining().expect("bounded") as u64;
+        let (st, budget, _others) = reopen_with_room(&dir, least_fewest / 2);
+        let room = admission_room(&budget).expect("bounded");
         assert!(room < least_fewest, "guard: no room even at the null row");
 
         let charges = MergeCharges::new(st.merge_memory(None));
@@ -12966,11 +13102,14 @@ mod tests {
 
         let slow = SlowStorage::wrap(local_storage(&dir), Duration::ZERO);
         let storage: Arc<dyn StorageProvider> = Arc::<SlowStorage>::clone(&slow);
-        let budget = ConnectionMemoryBudget::enforcing_at_least(all);
+        // Other merges hold the merges' share but room for every input.
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let share = budget.merge_share().expect("bounded") as u64;
+        let _others = budget.charge((share - all) as usize);
         let mut opts = dictionary_options().with_storage(storage);
         opts.connection_memory_budget = Arc::clone(&budget);
         let st = Supertable::create(opts).expect("reopen bounded");
-        let before = room(&budget).expect("bounded");
+        let before = admission_room(&budget).expect("bounded");
         assert!(before >= all, "guard: every input fits before the reads");
 
         let charges = MergeCharges::new(st.merge_memory(None));
@@ -12997,7 +13136,7 @@ mod tests {
             other_table
         );
         forced.expect("a forced job starts");
-        let left = room(&budget).expect("bounded");
+        let left = admission_room(&budget).expect("bounded");
         assert!(left < all, "guard: the other merge took room");
         let (_, cut) = queued.front().expect("still queued");
         assert!(cut.inputs.len() < job.inputs.len(), "cut to the room left");

@@ -134,12 +134,15 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+use crate::runtime_metrics::rss::fmt_bytes;
+
 pub(crate) mod datafusion_pool;
 mod kept;
 mod resident;
 mod statement;
 pub(crate) mod stop;
 
+use datafusion_pool::foreground_floor;
 pub(crate) use datafusion_pool::{SqlSpill, budgeted_session_context};
 pub(crate) use kept::{KeptMemory, kept_covers, register_kept, release_could_cover, release_kept};
 #[cfg(test)]
@@ -231,6 +234,9 @@ pub struct ConnectionMemoryBudget {
     // counted in `used`. Never refused and never given back on request, so shares and reclaim
     // look at the room left beside them (see [`Self::fits_share`] and [`Self::try_grow`]).
     charged: AtomicUsize,
+    // Merges started without room in this budget, as nothing else of their pass was merging.
+    #[cfg(test)]
+    started_without_room: AtomicUsize,
     // Held across each change to `charged` and across [`Self::merge_room`]'s reads, so a charge
     // landing midway through them is never counted as room.
     charge_change: Mutex<()>,
@@ -243,6 +249,10 @@ pub struct ConnectionMemoryBudget {
     expected: AtomicUsize,
     // The merges' own budgets charging this one, of every table on the connection.
     merges: Mutex<Vec<Weak<ConnectionMemoryBudget>>>,
+    // Merges running against this budget, one per live [`MergeChargeGroup`]: named when a
+    // request is refused, so the caller knows the room comes back when they end. Read for that
+    // message only, never for admission.
+    merges_running: AtomicUsize,
 }
 
 /// Memory a holder can give back when the connection needs it for something
@@ -295,11 +305,14 @@ impl ConnectionMemoryBudget {
             background_bytes: AtomicUsize::new(0),
             predicate_cache_bytes: AtomicUsize::new(0),
             charged: AtomicUsize::new(0),
+            #[cfg(test)]
+            started_without_room: AtomicUsize::new(0),
             charge_change: Mutex::new(()),
             released: Notify::new(),
             parent,
             expected: AtomicUsize::new(0),
             merges: Mutex::new(Vec::new()),
+            merges_running: AtomicUsize::new(0),
         })
     }
 
@@ -321,15 +334,6 @@ impl ConnectionMemoryBudget {
             / ENFORCED_BUDGET_DENOMINATOR) as usize;
 
         Self::new(Some(limit), None)
-    }
-
-    /// A budget enforcing at least `room` bytes: [`Self::with_limit`]
-    /// enforces only its share of what it is given, so it is given more.
-    #[cfg(test)]
-    pub(crate) fn enforcing_at_least(room: u64) -> Arc<Self> {
-        let configured =
-            (u128::from(room) * ENFORCED_BUDGET_DENOMINATOR).div_ceil(ENFORCED_BUDGET_NUMERATOR);
-        Self::with_limit(configured as u64)
     }
 
     /// Up to `want` bytes for a scan's Parquet predicate caches, out of what the
@@ -596,11 +600,7 @@ impl ConnectionMemoryBudget {
                     used.checked_add(n).filter(|next| *next <= limit)
                 })
                 .map(|prev| self.record_peak(prev.saturating_add(n)))
-                .map_err(|used| OverBudget {
-                    requested: n,
-                    used,
-                    limit,
-                }),
+                .map_err(|used| self.over_budget(n, used, limit)),
         }
     }
 
@@ -761,6 +761,42 @@ impl ConnectionMemoryBudget {
         self.charged.load(Ordering::Relaxed)
     }
 
+    /// Merges running against this budget: its live [`MergeChargeGroup`]s.
+    #[cfg(test)]
+    pub(crate) fn merges_running(&self) -> usize {
+        self.merges_running.load(Ordering::Relaxed)
+    }
+
+    /// Note a merge started without room in this budget.
+    #[cfg(test)]
+    pub(crate) fn record_started_without_room(&self) {
+        self.started_without_room.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Merges started without room in this budget.
+    #[cfg(test)]
+    pub(crate) fn started_without_room(&self) -> usize {
+        self.started_without_room.load(Ordering::Relaxed)
+    }
+
+    /// The refusal of `requested` bytes with `used` in use of `limit`, naming what merges hold.
+    fn over_budget(&self, requested: usize, used: usize, limit: usize) -> OverBudget {
+        OverBudget {
+            requested,
+            used,
+            limit,
+            merges: self.merges_running.load(Ordering::Relaxed),
+            charged: self.charged(),
+        }
+    }
+
+    /// The part of the limit merges may be admitted into: all of it but the floor queries and
+    /// ingest keep ([`foreground_floor`]). `None` for a measure-only budget.
+    #[cfg(test)]
+    pub(crate) fn merge_share(&self) -> Option<usize> {
+        self.limit.map(|limit| limit - foreground_floor(limit))
+    }
+
     /// Bytes currently reserved.
     pub(crate) fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
@@ -804,6 +840,16 @@ impl ConnectionMemoryBudget {
             })
             .sum();
         Some(limit.saturating_sub(self.charged()).saturating_sub(unspent))
+    }
+
+    /// Room a merge may be admitted into: [`Self::merge_room`] less the floor
+    /// queries and ingest keep ([`foreground_floor`]), so merges never take
+    /// it. What queries and caches hold now is not read, since the budget
+    /// can't tell what of it could be given back: the floor is their room.
+    /// `None` for a measure-only budget.
+    pub(crate) fn merge_admission_room(&self) -> Option<usize> {
+        let floor = foreground_floor(self.limit?);
+        Some(self.merge_room()?.saturating_sub(floor))
     }
 
     /// Bytes still free under the ceiling, or `None` for a measure-only budget.
@@ -1015,7 +1061,8 @@ impl Drop for Charge {
 
 /// One merge's charges, counted on their own as well as in the connection
 /// budget: the merge charges [`Self::budget`], and each charge lands in the
-/// connection budget it was made from too.
+/// connection budget it was made from too. Counted in the connection's
+/// running merges while it lives.
 #[derive(Debug)]
 pub(crate) struct MergeChargeGroup {
     budget: Arc<ConnectionMemoryBudget>,
@@ -1035,6 +1082,7 @@ impl MergeChargeGroup {
         merges.retain(|merge| merge.strong_count() > 0);
         merges.push(Arc::downgrade(&budget));
         drop(merges);
+        connection.merges_running.fetch_add(1, Ordering::Relaxed);
         Self { budget }
     }
 
@@ -1046,9 +1094,12 @@ impl MergeChargeGroup {
 
 impl Drop for MergeChargeGroup {
     /// The merge has run, so it is expected to charge nothing more, though
-    /// its budget may outlive it.
+    /// its budget may outlive it, and it no longer counts as running.
     fn drop(&mut self) {
         self.budget.expected.store(0, Ordering::Relaxed);
+        if let Some(connection) = &self.budget.parent {
+            connection.merges_running.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1061,15 +1112,39 @@ pub(crate) struct OverBudget {
     pub used: usize,
     // The enforced ceiling.
     pub limit: usize,
+    // Merges running against the budget then.
+    pub merges: usize,
+    // Bytes of `used` those merges held.
+    pub charged: usize,
 }
 
 impl fmt::Display for OverBudget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "over connection memory budget: requested {} B with {} B in use of a {} B limit",
-            self.requested, self.used, self.limit
-        )
+            "over connection memory budget: requested {} with {} in use of a {} limit",
+            fmt_bytes(self.requested as u64),
+            fmt_bytes(self.used as u64),
+            fmt_bytes(self.limit as u64)
+        )?;
+        // A merge run outside an optimize pass (a reindex step) charges with no group counted.
+        let held_by = match self.merges {
+            0 => "merges".to_string(),
+            1 => "1 running merge".to_string(),
+            merges => format!("{merges} running merges"),
+        };
+        match self.charged {
+            0 => write!(
+                f,
+                "; retry when less is running, or raise the connection memory budget"
+            ),
+            charged => write!(
+                f,
+                ", {} of it held by {held_by}; retry once they finish, or raise the connection \
+                 memory budget",
+                fmt_bytes(charged as u64)
+            ),
+        }
     }
 }
 
@@ -1207,7 +1282,9 @@ mod tests {
             OverBudget {
                 requested: 1,
                 used: 900,
-                limit: 900
+                limit: 900,
+                merges: 0,
+                charged: 0,
             }
         );
         assert_eq!(budget.denials(), 1);
@@ -1309,9 +1386,13 @@ mod tests {
     const BESIDE_BYTES: usize = 500;
 
     #[test]
-    fn a_merge_charge_group_counts_its_own_charges() {
+    fn a_merge_charge_group_counts_its_own_charges_and_its_merge_while_it_lives() {
         let budget = ConnectionMemoryBudget::measured();
         let group = MergeChargeGroup::new(&budget, 0);
+        let other = MergeChargeGroup::new(&budget, 0);
+        assert_eq!(budget.merges_running(), 2);
+        drop(other);
+        assert_eq!(budget.merges_running(), 1, "a group's merge ends with it");
         let beside = budget.charge(BESIDE_BYTES);
         let mut held = Charge::on(Some(group.budget()));
         held.to(MERGE_BYTES);
@@ -1334,7 +1415,10 @@ mod tests {
         );
         drop(held);
         drop(group);
-        assert_eq!(budget.charged(), BESIDE_BYTES);
+        assert_eq!(
+            (budget.merges_running(), budget.charged()),
+            (0, BESIDE_BYTES)
+        );
         drop(beside);
         assert_eq!(budget.used(), 0);
     }
@@ -1609,6 +1693,62 @@ mod tests {
         assert_eq!(budget.used(), RECLAIM_GATE);
     }
 
+    /// A refusal names what was asked for, what is in use of which limit and, while merges run,
+    /// how much of it they hold and how many there are, and says what would help.
+    #[test]
+    fn a_refusal_names_the_request_the_limit_and_the_merges() {
+        let budget = ConnectionMemoryBudget::with_limit(1000);
+        let alone = budget
+            .try_reserve(950)
+            .expect_err("past the gate")
+            .to_string();
+        assert!(
+            alone.contains("requested 950 B with 0 B in use of a 900 B limit"),
+            "{alone}"
+        );
+        assert!(!alone.contains("merge") && alone.contains("raise the connection memory budget"));
+        // A merge charging with no group counted, as a reindex step's does, is still named.
+        let ungrouped = budget.charge(600);
+        let unnamed = budget.try_reserve(400).expect_err("held").to_string();
+        assert!(unnamed.contains("600 B of it held by merges;"), "{unnamed}");
+        drop(ungrouped);
+        let _running = MergeChargeGroup::new(&budget, 0);
+        let _merge = budget.charge(600);
+        let behind = budget
+            .try_reserve(400)
+            .expect_err("the merge holds most")
+            .to_string();
+        assert!(
+            behind.contains("requested 400 B with 600 B in use of a 900 B limit"),
+            "{behind}"
+        );
+        assert!(
+            behind.contains("600 B of it held by 1 running merge;"),
+            "{behind}"
+        );
+        assert!(
+            behind.contains("retry once they finish, or raise"),
+            "{behind}"
+        );
+        let _second = MergeChargeGroup::new(&budget, 0);
+        let both = budget.try_reserve(400).expect_err("still full").to_string();
+        assert!(both.contains("held by 2 running merges"), "{both}");
+        // Sizes read at a glance.
+        let large = OverBudget {
+            requested: 3 << 29,
+            used: 3 << 30,
+            limit: 4 << 30,
+            merges: 1,
+            charged: 2 << 30,
+        };
+        assert_eq!(
+            large.to_string(),
+            "over connection memory budget: requested 1.50 GiB with 3.00 GiB in use of a 4.00 \
+             GiB limit, 2.00 GiB of it held by 1 running merge; retry once they finish, or raise \
+             the connection memory budget"
+        );
+    }
+
     /// A reservation bigger than the whole gate can't fit whatever is given
     /// back, so it is refused without asking any holder to give memory back.
     #[test]
@@ -1623,7 +1763,9 @@ mod tests {
             OverBudget {
                 requested: RECLAIM_GATE + 1,
                 used: HELD,
-                limit: RECLAIM_GATE
+                limit: RECLAIM_GATE,
+                merges: 0,
+                charged: 0,
             }
         );
         assert_eq!(holder.asked(), 0, "giving back could not make room");

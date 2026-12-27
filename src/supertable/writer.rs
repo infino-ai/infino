@@ -4910,17 +4910,13 @@ fn reserve_build_scratch(
 
     budget
         .try_reserve(estimate)
-        .map_err(|over| ingest_refusal(budget, &over))
+        .map_err(|over| ingest_refusal(&over))
 }
 
-/// The error of an append's build refused by `budget`. Labelled "during ingest" so it can be
-/// told apart from a query or SQL over-budget error once it reaches the public InfinoError, and
-/// naming what merges hold, which comes back when they end.
-fn ingest_refusal(budget: &ConnectionMemoryBudget, over: &OverBudget) -> BuildError {
-    BuildError::OverBudget(match budget.charged() {
-        0 => format!("during ingest, {over}"),
-        charged => format!("during ingest, {over}, {charged} B of it held by merges"),
-    })
+/// The error of an append's build refused for memory. Labelled "during ingest" so it can be
+/// told apart from a query or SQL over-budget error once it reaches the public InfinoError.
+fn ingest_refusal(over: &OverBudget) -> BuildError {
+    BuildError::OverBudget(format!("during ingest, {over}"))
 }
 
 /// Lanes tokenizing a text-only commit's rows as they are appended, on the
@@ -19535,6 +19531,7 @@ mod tests {
     use crate::test_helpers::links::assert_cache_copies_are_links;
     use crate::{
         config::{CompactionSettings, Config, IvfRouter, OptimizeOptions, global},
+        memory::MergeChargeGroup,
         storage::stuck_after,
         superfile::{
             BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource,
@@ -25440,26 +25437,21 @@ mod tests {
 
     // ---- ingest memory budget ----------------------------------------
 
-    /// An append refused while merges hold part of the budget says how much they hold; one
-    /// refused by foreground use alone names no merge.
+    /// An append's build refused behind a running merge says it was during ingest and how much
+    /// the merge holds.
     #[test]
     fn an_ingest_refusal_names_what_merges_hold() {
         let budget = ConnectionMemoryBudget::with_limit(1000);
-        let over = budget.try_reserve(usize::MAX).expect_err("past any limit");
-        let plain = ingest_refusal(&budget, &over).to_string();
-        assert!(
-            plain.contains("during ingest") && !plain.contains("merge"),
-            "{plain}"
-        );
-        let _merge = budget.charge(300);
-        let named = ingest_refusal(&budget, &over).to_string();
-        assert!(named.contains("300 B of it held by merges"), "{named}");
-        // An append's build refused behind the merge carries the same message.
-        let _rest = budget.charge(1000);
+        let _running = MergeChargeGroup::new(&budget, 0);
+        let _merge = budget.charge(1300);
         let refused = reserve_build_scratch(&budget, 1000, 1000, 1000)
             .expect_err("the merge holds the whole budget")
             .to_string();
-        assert!(refused.contains("1300 B of it held by merges"), "{refused}");
+        assert!(refused.starts_with("during ingest, "), "{refused}");
+        assert!(
+            refused.contains("1.3 KiB of it held by 1 running merge"),
+            "{refused}"
+        );
     }
 
     #[test]
