@@ -506,6 +506,10 @@ fn pack_partition(
 /// all share tier 0.
 const SIZE_TIER_BASE_BYTES: u64 = MIB;
 
+/// Superfiles of one size tier that [`select_size_tiered`] merges at once, and
+/// how many times the size of the tier below each tier is.
+const SIZE_TIER_FANOUT: u64 = 4;
+
 /// How much a partition's other superfiles must hold, as a percentage of its
 /// largest one, before [`select_size_tiered`] merges the whole partition.
 const WHOLE_PARTITION_GROWTH_PERCENT: u64 = 50;
@@ -520,14 +524,14 @@ const WHOLE_PARTITIONS_PASS_PERCENT: u64 = 25;
 /// small the table: a table of this size is quick to rewrite.
 const WHOLE_PARTITIONS_PASS_MIN_BYTES: u64 = 32 * 1024 * MIB;
 
-/// The size tier of a shard of `size_bytes` when each tier is `fanout` times
-/// the size of the one below it.
-fn size_tier(size_bytes: u64, fanout: u64) -> u32 {
+/// The size tier of a shard of `size_bytes`: each tier is
+/// [`SIZE_TIER_FANOUT`] times the size of the one below it.
+fn size_tier(size_bytes: u64) -> u32 {
     let mut tier = 0;
-    let mut ceiling = SIZE_TIER_BASE_BYTES.saturating_mul(fanout);
+    let mut ceiling = SIZE_TIER_BASE_BYTES.saturating_mul(SIZE_TIER_FANOUT);
     while size_bytes >= ceiling && ceiling < u64::MAX {
         tier += 1;
-        ceiling = ceiling.saturating_mul(fanout);
+        ceiling = ceiling.saturating_mul(SIZE_TIER_FANOUT);
     }
     tier
 }
@@ -596,12 +600,13 @@ fn whole_partitions<'a>(
 /// enough beside its largest one is merged whole, when one merge can take it,
 /// so its overfull clusters are trained again over all their rows; a pass takes
 /// a share of the partitions due (see [`whole_partitions`]). Otherwise,
-/// within each partition, merge `fanout` superfiles once that many share a
-/// size tier (see [`size_tier`]), oldest ids first, with no target size. A merge's output lands a tier or two up
-/// and merges again only once `fanout` peers join it there, so each row is
-/// rewritten about once per tier. A superfile one merge cannot take is left
-/// as it is; one holding a column of a type the table has moved on from is
-/// rewritten alone when no tier job takes it. The input cap does not apply to
+/// within each partition, merge [`SIZE_TIER_FANOUT`] superfiles once that many
+/// share a size tier (see [`size_tier`]), oldest ids first, with no target
+/// size. A merge's output lands a tier or two up and merges again only once as
+/// many peers join it there, so each row is rewritten about once per tier. A
+/// superfile one merge cannot take is left as it is; one holding a column of a
+/// type the table has moved on from is rewritten alone when no tier job takes
+/// it. The input cap does not apply to
 /// merges that work through mapped files ([`MergeMemory::reclaimable`]): only
 /// the memory a merge is given bounds them. Jobs come largest first, so that
 /// no large merge starts last and runs alone on its share of the threads.
@@ -609,9 +614,7 @@ pub(crate) fn select_size_tiered(
     superfiles: &[SuperfileStats],
     cfg: &CompactionSettings,
     memory: &MergeMemory,
-    fanout: u64,
 ) -> Vec<CompactionJob> {
-    let fanout = fanout.max(2);
     let merge_input_mb = Some(cfg.max_merge_input_mb);
     let max_input_bytes = match memory.reclaimable {
         true => u64::MAX,
@@ -636,7 +639,7 @@ pub(crate) fn select_size_tiered(
         for s in shards {
             if PendingJob::default().admits(s, max_input_bytes, memory) {
                 by_tier
-                    .entry((key, size_tier(s.size_bytes, fanout)))
+                    .entry((key, size_tier(s.size_bytes)))
                     .or_default()
                     .push(s);
             }
@@ -652,7 +655,7 @@ pub(crate) fn select_size_tiered(
                 continue;
             }
             pending.push(s, u64::MAX);
-            if pending.members.len() as u64 == fanout {
+            if pending.members.len() as u64 == SIZE_TIER_FANOUT {
                 push_job(key, &mut pending, merge_input_mb, &mut jobs);
             }
         }
@@ -956,21 +959,18 @@ pub(in crate::supertable::optimize::compact) mod tests {
         assert_eq!(kept, vec![first, other]);
     }
 
-    /// Shards per size-tiered merge in the tier tests.
-    const TIER_FANOUT: u64 = 4;
-
     /// Size of a shard large enough that the tier tests' small ones do not
     /// make their partition due for a whole merge.
     const LARGE_SHARD_MIB: u64 = 1000;
 
     #[test]
     fn size_tier_grows_by_the_fanout() {
-        assert_eq!(size_tier(0, TIER_FANOUT), 0);
-        assert_eq!(size_tier(mib(3), TIER_FANOUT), 0);
-        assert_eq!(size_tier(mib(4), TIER_FANOUT), 1);
-        assert_eq!(size_tier(mib(15), TIER_FANOUT), 1);
-        assert_eq!(size_tier(mib(16), TIER_FANOUT), 2);
-        assert_eq!(size_tier(u64::MAX, TIER_FANOUT), 21);
+        assert_eq!(size_tier(0), 0);
+        assert_eq!(size_tier(mib(3)), 0);
+        assert_eq!(size_tier(mib(4)), 1);
+        assert_eq!(size_tier(mib(15)), 1);
+        assert_eq!(size_tier(mib(16)), 2);
+        assert_eq!(size_tier(u64::MAX), 21);
     }
 
     #[test]
@@ -980,7 +980,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
         let mut segs: Vec<SuperfileStats> = (0..5).map(|i| seg(i, 2, 100, 0)).collect();
         segs.extend((5..8).map(|i| seg(i, 8, 400, 0)));
         segs.push(seg(8, LARGE_SHARD_MIB, 10_000, 0));
-        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default(), TIER_FANOUT);
+        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default());
         assert_eq!(jobs.len(), 1);
         let want: Vec<Uuid> = (0..4).map(Uuid::from_u128).collect();
         assert_eq!(jobs[0].inputs, want);
@@ -996,7 +996,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
         };
         let mut segs: Vec<SuperfileStats> = (0..4).map(|i| seg(i, 100, 1000, 0)).collect();
         segs.push(seg(4, LARGE_SHARD_MIB, 10_000, 0));
-        let jobs = select_size_tiered(&segs, &cfg, &MergeMemory::default(), TIER_FANOUT);
+        let jobs = select_size_tiered(&segs, &cfg, &MergeMemory::default());
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].inputs.len(), 4);
     }
@@ -1008,7 +1008,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
         let mut segs: Vec<SuperfileStats> = (0..4).map(|i| seg(i, 2, 100, 0)).collect();
         segs[3].partition_key = vec![1];
         segs.push(seg(4, LARGE_SHARD_MIB, 10_000, 0));
-        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default(), TIER_FANOUT);
+        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default());
         assert!(jobs.is_empty());
     }
 
@@ -1019,7 +1019,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
                 seg(0, LARGE_SHARD_MIB, 10_000, 0),
                 seg(1, added_mib, 1_000, 0),
             ];
-            select_size_tiered(&segs, cfg, &MergeMemory::default(), TIER_FANOUT)
+            select_size_tiered(&segs, cfg, &MergeMemory::default())
         };
         assert!(plan(LARGE_SHARD_MIB / 2 - 1, &default_cfg()).is_empty());
         let jobs = plan(LARGE_SHARD_MIB / 2, &default_cfg());
@@ -1088,7 +1088,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
                 })
             })
             .collect();
-        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default(), TIER_FANOUT);
+        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default());
         let partitions: Vec<u8> = jobs.iter().map(|job| job.partition_key[0]).collect();
         assert_eq!(partitions, [1, 3, 0, 2]);
     }
@@ -1113,7 +1113,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
                 limit: Some(limit),
                 ..MergeMemory::default()
             };
-            select_size_tiered(&segs, &cfg, &memory, TIER_FANOUT)
+            select_size_tiered(&segs, &cfg, &memory)
         };
         let rows_take = 2 * ROWS * INDEXED_MERGE_ROW_BYTES;
         let jobs = plan(rows_take);
@@ -1127,7 +1127,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
         let mut segs: Vec<SuperfileStats> = (0..2).map(|i| seg(i, 2, 100, 0)).collect();
         segs.push(seg(2, LARGE_SHARD_MIB, 10_000, 0));
         segs[1].stale_type = true;
-        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default(), TIER_FANOUT);
+        let jobs = select_size_tiered(&segs, &default_cfg(), &MergeMemory::default());
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].inputs, vec![Uuid::from_u128(1)]);
     }

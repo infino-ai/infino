@@ -458,8 +458,7 @@ vector:
   # fixed 256-cell grid's ~0.98 floor where the grid is too coarse — most clearly
   # at small scale (~0.998 vs ~0.94 at 100K, ~0.997 vs ~0.962 at 1M) and slightly
   # ahead at scale (0.991 vs 0.983 at 10M). The finer grid (~14x the cells) adds
-  # per-cell drain generations, but compaction consolidates them
-  # (compaction_min_superfiles_for_merge = 2), so post-compact cold GET stays bounded.
+  # per-cell drain generations; compaction merges them as they accumulate.
   # Set 0.0 to fall back to the fixed-grid path (cap trigger only).
   cell_split_modality_d: 8.0
 
@@ -549,28 +548,15 @@ vector:
   hidden_cell_count: 256
 
   # Hidden vector-index compaction (distinct from the top-level
-  # `compaction:` section, which governs the user table). A packed cell
-  # shard stays a merge candidate until it reaches compaction_target_mb,
-  # so incremental deltas are absorbed into it instead of being sealed
-  # off as separate fragments. compaction_max_memory_mb caps the input
-  # bytes packed into one merge pass and must stay >= the target, or the
-  # target is never reached.
-  #
-  # The hidden index has no byte floor of its own: it derives min_fill_percent
-  # from the top-level `compaction:` section, and compaction_min_superfiles_for_merge
-  # (2 by default) dominates it — a cell consolidates on any two shards, so
-  # drain generations collapse and post-compact cold GET stays at the
-  # post-drain level. Safe because the cell split is now the in-place
-  # append-child split (validated), so a merge that pushes a cell over the cap
-  # (or into multimodality with the trigger on) splits it correctly rather than
-  # hitting the old broken post-merge split path.
-  compaction_target_mb: 2048
-  compaction_min_superfiles_for_merge: 2
+  # `compaction:` section, which governs the user table). It has no target
+  # size: a cell's shards merge once enough of them are of similar size, and a
+  # cell that has grown enough is merged whole, which retrains its clusters.
+  # A merge that pushes a cell over the split cap (or into multimodality with
+  # the trigger on) has the cell split by a later pass.
+  # compaction_max_memory_mb caps the input bytes of one merge whose inputs are
+  # held in memory (merges that read them from local disk are bounded by free
+  # memory instead), and what a drain or a cell split may hold.
   compaction_max_memory_mb: 4096
-  # Size-tiered merging: 0 = off (pack up to compaction_target_mb, then
-  # freeze). n >= 2 merges n shards of a cell once n share a size tier, with
-  # no size target, so a cell's clusters keep being retrained as it grows.
-  compaction_size_tiers: 0
 
 # Diagnostic and hardware-capability toggles. Each gates
 # instrumentation or forces a slower code path for A/B measurement;

@@ -810,11 +810,11 @@ impl Supertable {
             .await
             .unwrap_or_else(|_| memory_budget());
             let memory = table.merge_memory(host);
-            let size_tiers = table.size_tiers();
+            let by_size_tier = table.merges_by_size_tier();
             for stats in &stat_groups {
-                let jobs = match size_tiers {
-                    Some(fanout) => select_size_tiered(stats, cfg, &memory, fanout),
-                    None => select_within(stats, cfg, &memory),
+                let jobs = match by_size_tier {
+                    true => select_size_tiered(stats, cfg, &memory),
+                    false => select_within(stats, cfg, &memory),
                 };
                 info!(
                     role = table.role().as_str(),
@@ -1908,12 +1908,11 @@ impl Supertable {
             .await
     }
 
-    /// The fanout this table merges by size tier with, or `None` when it packs
-    /// to a target size. The hidden vector index merges by size tier when
-    /// configured to, so a cell's clusters keep being retrained as it grows.
-    fn size_tiers(&self) -> Option<u64> {
-        let fanout = global().vector.compaction_size_tiers;
-        (self.role() == TableRole::VectorIndex && fanout >= 2).then_some(fanout)
+    /// Whether this table merges by size tier rather than packing to a target
+    /// size: the hidden vector index does, so a cell's clusters keep being
+    /// retrained as it grows.
+    fn merges_by_size_tier(&self) -> bool {
+        self.role() == TableRole::VectorIndex
     }
 
     /// Whether merges read their inputs from this host's disk: the table is
@@ -1946,7 +1945,7 @@ impl Supertable {
                 .map(|config| (config.dim * size_of::<f32>()) as u64)
                 .max()
                 .unwrap_or(0),
-            reclaimable: self.size_tiers().is_some() && self.maps_merge_inputs(),
+            reclaimable: self.merges_by_size_tier() && self.maps_merge_inputs(),
             limit: host.map(|(available, _)| {
                 available.saturating_mul(100 - MERGE_MEMORY_RESERVE_PERCENT) / 100
             }),
