@@ -156,8 +156,7 @@ use crate::{
             word_distance::WordDistanceRewrite,
         },
         reader_cache::disk::{ForegroundQueryGuard, ReadIntent},
-        schema::FieldId,
-        schema::sql_schema,
+        schema::{FieldId, sql_schema},
         tombstones::SidecarCache,
     },
 };
