@@ -11349,7 +11349,7 @@ mod tests {
     struct SidecarSource {
         inner: BytesLazyByteSource,
         sidecar: (u64, u64),
-        fail: bool,
+        fail: AtomicBool,
         reads: AtomicUsize,
         /// Whether the source says its bytes need no download.
         local: AtomicBool,
@@ -11364,7 +11364,7 @@ mod tests {
         async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
             if (start, start + len) == self.sidecar {
                 self.reads.fetch_add(1, Ordering::Relaxed);
-                if self.fail {
+                if self.fail.load(Ordering::Relaxed) {
                     return Err(LazyByteSourceError::OutOfBounds {
                         start,
                         len,
@@ -11457,7 +11457,7 @@ mod tests {
         let source = Arc::new(SidecarSource {
             inner: BytesLazyByteSource::new(Bytes::from(bytes)),
             sidecar: sidecar_range_of(&path),
-            fail,
+            fail: AtomicBool::new(fail),
             reads: AtomicUsize::new(0),
             local: AtomicBool::new(false),
         });
@@ -11574,6 +11574,33 @@ mod tests {
         assert_eq!(lookup(), while_local + 1, "downloaded once");
         assert_eq!(kept_placement(manifest), "packed");
         assert_eq!(lookup(), while_local + 1, "then read from what was kept");
+    }
+
+    /// Once a file's rows are found through its sidecar, a lookup whose sidecar
+    /// read fails finds them through the `_id` column, and the next lookup reads
+    /// the sidecar again.
+    #[test]
+    fn a_lookup_whose_sidecar_read_fails_uses_the_column() {
+        let table = table_over_sidecar_source(None, false);
+        table.source.local.store(true, Ordering::Relaxed);
+        let reader = table.st.reader().expect("reader");
+        let manifest = reader.manifest();
+        let lookup = || {
+            let before = table.source.reads.load(Ordering::Relaxed);
+            let placed = block_on(lookup_user_placements_by_id(manifest, &table.want, &None))
+                .expect("placements");
+            let locals: Vec<u32> = placed.iter().map(|(_, local)| *local).collect();
+            assert_eq!(locals, (0..table.want.len() as u32).collect::<Vec<_>>());
+            assert_eq!(kept_placement(manifest), "in file");
+            table.source.reads.load(Ordering::Relaxed) - before
+        };
+        lookup();
+
+        table.source.fail.store(true, Ordering::Relaxed);
+        assert!(lookup() >= 1, "the sidecar was tried");
+
+        table.source.fail.store(false, Ordering::Relaxed);
+        assert_eq!(lookup(), 1, "the sidecar answers again");
     }
 
     /// A sidecar read that fails falls back to the `_id` column for that read
@@ -11749,7 +11776,7 @@ mod tests {
         let source = Arc::new(SidecarSource {
             inner: BytesLazyByteSource::new(Bytes::from(fs::read(&path).expect("read"))),
             sidecar: sidecar_range_of(&path),
-            fail: false,
+            fail: AtomicBool::new(false),
             reads: AtomicUsize::new(0),
             local: AtomicBool::new(false),
         });
