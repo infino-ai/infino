@@ -1927,12 +1927,18 @@ async fn resolve_columns(
     // An unranked match can hold millions of hits across thousands of
     // superfiles, so a superfile's slot is looked up, not searched for.
     let mut seg_index: HashMap<SuperfileUri, usize> = HashMap::new();
+    let mut last = None;
     for hit in hits {
-        let seg_idx = *seg_index.entry(hit.superfile).or_insert_with(|| {
-            seg_order.push(hit.superfile);
-            seg_locals.push(Vec::new());
-            seg_order.len() - 1
-        });
+        let seg_idx = match last {
+            // Hits often come a superfile at a time, and then need no lookup.
+            Some((superfile, seg_idx)) if superfile == hit.superfile => seg_idx,
+            _ => *seg_index.entry(hit.superfile).or_insert_with(|| {
+                seg_order.push(hit.superfile);
+                seg_locals.push(Vec::new());
+                seg_order.len() - 1
+            }),
+        };
+        last = Some((hit.superfile, seg_idx));
         let row = seg_locals[seg_idx].len();
         seg_locals[seg_idx].push(hit.local_doc_id);
         placement.push((seg_idx, row));
