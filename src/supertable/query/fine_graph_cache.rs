@@ -10,7 +10,7 @@
 //! A key is made from the centroid's bytes, so it names a centroid for good.
 //! The cached graph is updated by turning the nodes whose keys are gone into
 //! holes ([`Hnsw::unlink_nodes`]) and appending the new keys in
-//! key order ([`Hnsw::extend_serial`]), so the work grows with what changed
+//! key order ([`Hnsw::extend`]), so the work grows with what changed
 //! rather than with the table, and a centroid keeps its node id from one
 //! generation to the next until the graph is rebuilt.
 //!
@@ -123,8 +123,8 @@ pub(crate) enum GraphSource {
 /// is matched by. `make_scorer` receives `order` and must score the
 /// centroids of `keys` in that order, with any vector of the right dimension
 /// in a hole's place (a hole is never scored). `parallel` inserts over the
-/// rayon pool; serial gives the same graph for the same inputs. The result is
-/// cached for the next call.
+/// caller's rayon pool; serial gives the same graph for the same inputs. The
+/// result is cached for the next call.
 pub(crate) fn cached_graph<S, F>(
     role: GraphRole,
     column: FieldId,
@@ -363,7 +363,7 @@ mod tests {
             Metric::L2Sq,
             superfiles,
             keys,
-            false,
+            true,
             |order| {
                 let ordered: Vec<Vec<f32>> = order
                     .iter()
