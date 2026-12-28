@@ -70,7 +70,7 @@ use crate::{
     supertable::{
         ManifestLoadError, SuperfileUri, SupertableStats,
         gc::{fence::ReclaimFence, superseded::Superseded},
-        manifest::commit::{PointerProbe, probe_pointer, read_pointer},
+        manifest::commit::{POINTER_PATH, PointerProbe, probe_pointer, read_pointer},
         optimize::compact::RetiredScratch,
         options::Consistency,
         query::{
@@ -1585,7 +1585,7 @@ impl Supertable {
         if !self.pointer_refresh_due() {
             return Ok(());
         }
-        if let Err(e) = bridge_on_runtime(self.refresh(), &self.query_runtime()) {
+        if let Err(e) = self.refresh_blocking() {
             if self.inner.options.read_consistency == Consistency::Strong {
                 return Err(e);
             }
@@ -1612,6 +1612,23 @@ impl Supertable {
     /// data.
     pub(crate) fn ensure_fresh_strong(&self) -> Result<(), ManifestLoadError> {
         if self.inner.options.storage.is_none() {
+            return Ok(());
+        }
+        self.refresh_blocking()
+    }
+
+    /// [`Self::refresh`] for a caller that waits. An unchanged pointer the
+    /// storage can read on this thread is settled here, without the runtime.
+    fn refresh_blocking(&self) -> Result<(), ManifestLoadError> {
+        let etag = self
+            .inner
+            .last_pointer_etag
+            .lock()
+            .expect("last_pointer_etag mutex poisoned")
+            .clone();
+        if let (Some(storage), Some(etag)) = (&self.inner.options.storage, etag)
+            && storage.has_etag_blocking(POINTER_PATH, &etag)
+        {
             return Ok(());
         }
         bridge_on_runtime(self.refresh(), &self.query_runtime())?;
@@ -3605,6 +3622,7 @@ impl fmt::Debug for SupertableReader {
 mod tests {
     use std::{
         collections::{HashMap, HashSet},
+        fs,
         ops::Range,
         path::Path,
         sync::{
@@ -3626,6 +3644,7 @@ mod tests {
     use bytes::Bytes;
     use object_store::MultipartUpload;
     use tempfile::TempDir;
+    use tokio::runtime::Builder;
     use uuid::Uuid;
 
     use super::*;
@@ -3642,8 +3661,7 @@ mod tests {
             gc::superseded::reclaim,
             manifest::{
                 ScalarStats, ScalarStatsAgg, SuperfileEntry, SuperfileUri,
-                commit::{POINTER_PATH, get_current_manifest_etag},
-                disk_cache::MetadataDiskCache,
+                commit::get_current_manifest_etag, disk_cache::MetadataDiskCache,
                 list::PartitionStrategy,
             },
             opann::MODALITY_MIN_CELL_DOCS,
@@ -11829,6 +11847,62 @@ mod tests {
             1,
             "recovers to v2 after the probe heals"
         );
+    }
+
+    /// A freshness check of a table on local storage needs no runtime while
+    /// the pointer is unchanged, and still sees a commit by another handle, a
+    /// pointer that can't be read, and a dropped table.
+    #[test]
+    fn a_local_freshness_check_sees_every_change_of_the_pointer() {
+        for consistency in [
+            Consistency::Strong,
+            Consistency::BoundedStaleness(Duration::ZERO),
+        ] {
+            let dir = TempDir::new().expect("tempdir");
+            let storage: Arc<dyn StorageProvider> =
+                Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+            let producer =
+                Supertable::create(opts().with_storage(Arc::clone(&storage))).expect("create");
+            let commit = |title: &str| {
+                let mut writer = producer.writer().expect("writer");
+                writer.append(&title_batch(&[title])).expect("append");
+                writer.commit().expect("commit");
+            };
+            commit("initial");
+            let consumer = Supertable::open(
+                opts()
+                    .with_storage(Arc::clone(&storage))
+                    .with_read_consistency(consistency),
+            )
+            .expect("open");
+            // A thread of a current-thread runtime can't wait on another one.
+            Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(async { consumer.ensure_fresh() })
+                .expect("unchanged");
+
+            commit("added");
+            assert_eq!(bm25_title_hits(&consumer, "added"), 1, "{consistency:?}");
+
+            let pointer = dir.path().join(POINTER_PATH);
+            let good = fs::read(&pointer).expect("read pointer");
+            fs::write(&pointer, "damaged").expect("damage pointer");
+            let failed = consumer.ensure_fresh();
+            assert_eq!(
+                failed.is_err(),
+                consistency == Consistency::Strong,
+                "{consistency:?}: {failed:?}"
+            );
+            assert!(consumer.ensure_fresh_strong().is_err(), "{consistency:?}");
+            fs::write(&pointer, good).expect("restore pointer");
+            assert_eq!(bm25_title_hits(&consumer, "initial"), 1, "{consistency:?}");
+
+            assert!(!consumer.pointer_vanished());
+            fs::remove_file(&pointer).expect("drop pointer");
+            let _ = consumer.ensure_fresh();
+            assert!(consumer.pointer_vanished(), "{consistency:?}");
+        }
     }
 
     /// A [`StorageProvider`] that fails to read the manifest *list* on demand
