@@ -17874,6 +17874,10 @@ mod tests {
             self.lock().iter().map(|s| s.reads()).sum()
         }
 
+        fn query_reads(&self) -> usize {
+            self.lock().iter().map(|s| s.query_reads()).sum()
+        }
+
         fn reads_of(&self, fragment: &str) -> usize {
             self.lock().iter().map(|s| s.reads_of(fragment)).sum()
         }
@@ -18129,10 +18133,14 @@ mod tests {
 
     /// A count of a common keyword value among deleted rows is its statement's
     /// and reads no more of storage, though the value is in few of the files.
+    /// A background download may start before the query returns, so those are
+    /// checked apart: each file at most once.
     #[test]
     fn a_cold_count_among_deleted_rows_reads_no_more_than_its_statement() {
         const FILES: i64 = 12;
         const ROWS: i64 = 400;
+        /// Far above what the downloads take, on a busy machine too.
+        const DOWNLOADS_END: Duration = Duration::from_secs(60);
         // `big` fills three files; `mid` is in eight rows of each of the others.
         const COUNTS: [(&str, i64); 4] = [
             (
@@ -18191,7 +18199,21 @@ mod tests {
                 false => run(),
             };
             let count = rows[0].column(0).as_primitive::<Int64Type>().value(0);
-            (count, stores.reads())
+            let query_reads = stores.query_reads();
+            conn.open_table_handle("t")
+                .expect("handle")
+                .wait_until_warm(DOWNLOADS_END)
+                .expect("downloads end");
+            let most_downloads = stores
+                .lock()
+                .iter()
+                .map(|s| s.most_background_reads_of_an_object())
+                .max();
+            assert!(
+                most_downloads <= Some(1),
+                "{sql}: {most_downloads:?} downloads of one file"
+            );
+            (count, query_reads)
         };
         for (sql, want) in COUNTS {
             let (planned, planned_reads) = cold(sql, true);
