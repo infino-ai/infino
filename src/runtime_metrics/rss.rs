@@ -18,6 +18,7 @@ use std::ffi::c_long;
 use std::sync::MutexGuard;
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
@@ -159,6 +160,8 @@ const RSS_P90_PERCENTILE: usize = 90;
 const PERCENT_SCALE: f64 = 100.0;
 /// Process status file carrying `VmRSS` and `RssAnon`.
 const PROC_SELF_STATUS: &str = "/proc/self/status";
+/// More than [`PROC_SELF_STATUS`] usually holds. A longer one takes more reads.
+const STATUS_BYTES: usize = 4096;
 /// System memory summary carrying `MemAvailable`.
 const PROC_MEMINFO: &str = "/proc/meminfo";
 /// Aggregated smaps rollup (Anonymous / Rss / Shmem).
@@ -194,7 +197,12 @@ pub(crate) fn status_anon_rss_bytes() -> Option<u64> {
 
 /// A `/proc/self/status` field that the kernel reports in kB, in bytes.
 pub(crate) fn status_field_bytes(field: &str) -> Option<u64> {
-    let s = fs::read_to_string(PROC_SELF_STATUS).ok()?;
+    // The kernel writes the file anew as it is read and reports no size for
+    // it, so the room to read it at once is given here.
+    let mut s = String::with_capacity(STATUS_BYTES);
+    fs::File::open(PROC_SELF_STATUS)
+        .and_then(|mut status| status.read_to_string(&mut s))
+        .ok()?;
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix(field) {
             let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;

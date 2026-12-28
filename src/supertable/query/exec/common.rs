@@ -450,75 +450,79 @@ const GROWTH_DIVISOR: u64 = 4;
 /// when it is refused, fails, panics or is dropped before it finishes, with a limit or without.
 /// The statistics work it started inside a poll then ends at its next group instead of running on
 /// for a result no one reads.
-pub(crate) async fn run_within_process_limit<T: Send + 'static, E: Send + 'static>(
+pub(crate) fn run_within_process_limit<T: Send + 'static, E: Send + 'static>(
     collector: Option<Arc<OpStatsCollector>>,
     statement: impl Future<Output = Result<T, E>> + Send + 'static,
-) -> DfResult<Result<T, E>> {
-    let limit = process_limit();
-    if let Some(limit) = limit
-        && process_over_limit(limit).is_some()
-        && let Some(anon) = still_over_after_waiting(
-            limit,
-            stopped_statements_hold,
-            handed_back_since,
-            |kept, longest_rest| still_over_after_making_room(limit, kept, longest_rest),
-        )
-        .await
-    {
-        return Err(over_process_limit_while_draining(
-            anon,
-            limit,
-            stopped_statements_hold(),
-        ));
-    }
-    let running = NoteIfStopped(StatementMemory::start());
-    let unfinished = running.0.stop().clone().drop_guard();
-    let statement = stopping(Some(running.0.stop().clone()), statement);
-    let statement = attached_to_future(collector, statement.in_current_span());
-    let mut task = SpawnedTask::spawn(Arc::clone(&running.0).scope(statement));
-    let finished = async {
-        loop {
-            tokio::select! {
-                biased;
-                (anon, limit) = passing(limit) => {
-                    let excess = anon - limit;
-                    let tolerance = tolerance(limit);
-                    if running.0.is_outweighed(excess, tolerance) {
-                        if excess < tolerance {
-                            continue;
+) -> impl Future<Output = DfResult<Result<T, E>>> {
+    // Every layer below moves the statement, whose future can be tens of kilobytes.
+    let statement = Box::pin(statement);
+    async move {
+        let limit = process_limit();
+        if let Some(limit) = limit
+            && process_over_limit(limit).is_some()
+            && let Some(anon) = still_over_after_waiting(
+                limit,
+                stopped_statements_hold,
+                handed_back_since,
+                |kept, longest_rest| still_over_after_making_room(limit, kept, longest_rest),
+            )
+            .await
+        {
+            return Err(over_process_limit_while_draining(
+                anon,
+                limit,
+                stopped_statements_hold(),
+            ));
+        }
+        let running = NoteIfStopped(StatementMemory::start());
+        let unfinished = running.0.stop().clone().drop_guard();
+        let statement = stopping(Some(running.0.stop().clone()), statement);
+        let statement = attached_to_future(collector, statement.in_current_span());
+        let mut task = SpawnedTask::spawn(Arc::clone(&running.0).scope(statement));
+        let finished = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    (anon, limit) = passing(limit) => {
+                        let excess = anon - limit;
+                        let tolerance = tolerance(limit);
+                        if running.0.is_outweighed(excess, tolerance) {
+                            if excess < tolerance {
+                                continue;
+                            }
+                            return Err(over_process_limit(anon, limit));
                         }
-                        return Err(over_process_limit(anon, limit));
+                        // It may be what is growing, so it is stopped at once unless there is likely
+                        // memory to give back: a stopped statement's, or kept memory that covers the
+                        // excess. It grows on while that is given back, so it is still watched.
+                        if !stopped_lately() && !kept_covers(excess) {
+                            return Err(over_process_limit(anon, limit));
+                        }
+                        let over = tokio::select! {
+                            biased;
+                            anon = process_limit_exceeded(anon + tolerance / GROWTH_DIVISOR) => Some(anon),
+                            over = still_over_after_making_room(limit, Kept::MayGo, LONGEST_REST) => over,
+                            joined = &mut task => return finished(&running.0, joined),
+                        };
+                        // A larger statement may have grown meanwhile, and be the one to stop.
+                        if let Some(anon) = over
+                            && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit, tolerance))
+                        {
+                            return Err(over_process_limit(anon, limit));
+                        }
                     }
-                    // It may be what is growing, so it is stopped at once unless there is likely
-                    // memory to give back: a stopped statement's, or kept memory that covers the
-                    // excess. It grows on while that is given back, so it is still watched.
-                    if !stopped_lately() && !kept_covers(excess) {
-                        return Err(over_process_limit(anon, limit));
-                    }
-                    let over = tokio::select! {
-                        biased;
-                        anon = process_limit_exceeded(anon + tolerance / GROWTH_DIVISOR) => Some(anon),
-                        over = still_over_after_making_room(limit, Kept::MayGo, LONGEST_REST) => over,
-                        joined = &mut task => return finished(&running.0, joined),
-                    };
-                    // A larger statement may have grown meanwhile, and be the one to stop.
-                    if let Some(anon) = over
-                        && !(anon - limit < tolerance && running.0.is_outweighed(anon - limit, tolerance))
-                    {
-                        return Err(over_process_limit(anon, limit));
-                    }
+                    joined = &mut task => return finished(&running.0, joined),
                 }
-                joined = &mut task => return finished(&running.0, joined),
             }
         }
+        .await;
+        // A failure or a panic leaves the stop cancelled: what the statement started has no one left
+        // to answer.
+        if matches!(finished, Ok(Ok(_))) {
+            unfinished.disarm();
+        }
+        finished
     }
-    .await;
-    // A failure or a panic leaves the stop cancelled: what the statement started has no one left
-    // to answer.
-    if matches!(finished, Ok(Ok(_))) {
-        unfinished.disarm();
-    }
-    finished
 }
 
 /// Run part of a statement (its planning, or a mutation's predicate resolve) on a task of its own.
@@ -4346,8 +4350,7 @@ mod tests {
     /// [`validate_projection`] is the shared, resident-only (no I/O)
     /// projection-name check the search entry points run *before* any search,
     /// so a doomed projection fails fast. It resolves known names to output
-    /// indices, defaults `None` to `_id` + `score`, and rejects an unknown
-    /// name with the exact `unknown column … in projection` message
+    /// indices and rejects an unknown name with the exact `unknown column … in projection` message
     /// `resolve_hits_named` produces at materialization.
     #[test]
     fn validate_projection_rejects_unknown_and_resolves_known() {

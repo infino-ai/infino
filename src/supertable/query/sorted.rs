@@ -27,13 +27,17 @@ use std::{
 
 use arrow::{
     array::{Array, AsArray},
+    datatypes::DataType,
     record_batch::RecordBatch,
 };
 use datafusion::{
-    common::{DFSchema, ScalarValue, tree_node::TreeNode},
+    common::{
+        DFSchema, ScalarValue,
+        tree_node::{TreeNode, TreeNodeRecursion},
+    },
     execution::context::ExecutionProps,
     logical_expr::{
-        Expr,
+        Expr, Operator,
         physical_planning_context::PhysicalPlanningContext,
         simplify::SimplifyContext,
         utils::{conjunction, split_conjunction},
@@ -59,7 +63,7 @@ use crate::{
         manifest::{SectionWalkHold, SuperfileEntry, SuperfileUri, summaries::ExactLiterals},
         query::{
             SuperfileHit,
-            candidate::single_range,
+            candidate::{ARRAY_HAS, single_range},
             dispatch::{self, tag_hits, tombstone_deny_set},
             exec::common::resolve_hits_named,
             provider::{DistinctFold, flatten_or_eq},
@@ -116,6 +120,59 @@ pub(crate) async fn by_key_then_id(
 /// A top-k walk starts only when it expects to find its rows within 4,096, and reads no window past
 /// that after its first; past it the scan reads every row, faster for a filter that keeps so few.
 pub(crate) const MAX_WALKED_ROWS: usize = 4096;
+
+/// Fewest bytes a condition of plain nodes ([`is_plain`]) reads, its rows' bytes once for each
+/// node, for which it is evaluated on the reader pool instead of inline on the runtime's worker.
+/// The hop to a pool thread and back takes about 20 µs, in which a comparison reads more than this.
+const POOL_MIN_CONDITION_BYTES: usize = 32 * 1024;
+
+/// Whether a value of `data_type` can take more bytes than what it was cast from: a null fills a
+/// fixed size.
+fn pads_values(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::FixedSizeBinary(_) => true,
+        DataType::List(item) | DataType::LargeList(item) => pads_values(item.data_type()),
+        DataType::Dictionary(_, values) => pads_values(values),
+        other => other.is_nested(),
+    }
+}
+
+/// Whether evaluating the node `expr` takes time in line with the bytes it reads. A pattern is
+/// compiled first, and a function can make any amount of text or work of a short value.
+fn is_plain(expr: &Expr) -> bool {
+    match expr {
+        // Copied whole for each row.
+        Expr::Literal(value, _) => !value.data_type().is_nested(),
+        Expr::Cast(cast) => !pads_values(cast.field.data_type()),
+        Expr::TryCast(cast) => !pads_values(cast.field.data_type()),
+        Expr::Column(_)
+        | Expr::Not(_)
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::Between(_) => true,
+        // A list holding more than literals copies a literal it tests for each row.
+        Expr::InList(list) => !matches!(*list.expr, Expr::Literal(..)),
+        Expr::BinaryExpr(binary) => matches!(
+            binary.op,
+            Operator::And
+                | Operator::Or
+                | Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::Plus
+                | Operator::Minus
+                | Operator::Multiply
+                | Operator::Divide
+                | Operator::Modulo
+        ),
+        // Compares each element of the row's list once.
+        Expr::ScalarFunction(call) => call.func.name() == ARRAY_HAS,
+        _ => false,
+    }
+}
 
 /// A window reads twice the rows the walk expects to need, so it usually holds the page at once.
 pub(crate) const WINDOW_MARGIN: f64 = 2.0;
@@ -697,11 +754,12 @@ impl SupertableReader {
         }
         let projection: Vec<&str> = names.iter().map(String::as_str).collect();
         let rows = resolve_hits_named(self, hits, Some(&projection)).await?;
+        let bytes = rows.get_array_memory_size();
         let _held = self
             .manifest()
             .options
             .connection_memory_budget
-            .try_reserve(rows.get_array_memory_size())
+            .try_reserve(bytes)
             .map_err(|over| {
                 QueryError::OverBudget(format!(
                     "while the top-k walk checks a window of rows, {over}"
@@ -725,28 +783,36 @@ impl SupertableReader {
         ) else {
             return Ok(None);
         };
-        // Up to a window of rows: run it on the reader pool, and count its time as the query's.
-        let (kept, ns) = run_on_pool(
-            Some(&self.manifest().options.reader_pool),
-            "sorted search condition",
-            move || {
-                timed_section(|| {
-                    let kept = predicate
-                        .evaluate(&rows)
-                        .and_then(|v| v.into_array(rows.num_rows()))
-                        .ok()?;
-                    let kept = kept.as_boolean_opt()?;
-                    // A row the condition leaves unknown (nulls) is not kept, as in a WHERE.
-                    Some(
-                        (0..kept.len())
-                            .map(|i| kept.is_valid(i) && kept.value(i))
-                            .collect::<Vec<bool>>(),
-                    )
-                })
-            },
-        )
-        .await
-        .map_err(QueryError::internal)?;
+        let (mut nodes, mut plain) = (0usize, true);
+        let _ = coerced.apply(|expr| {
+            nodes += 1;
+            plain &= is_plain(expr);
+            Ok(TreeNodeRecursion::Continue)
+        });
+        // Its time is counted as the query's.
+        let evaluate = move || {
+            timed_section(|| {
+                let kept = predicate
+                    .evaluate(&rows)
+                    .and_then(|v| v.into_array(rows.num_rows()))
+                    .ok()?;
+                let kept = kept.as_boolean_opt()?;
+                // A row the condition leaves unknown (nulls) is not kept, as in a WHERE.
+                Some(
+                    (0..kept.len())
+                        .map(|i| kept.is_valid(i) && kept.value(i))
+                        .collect::<Vec<bool>>(),
+                )
+            })
+        };
+        let (kept, ns) = if plain && bytes.saturating_mul(nodes) < POOL_MIN_CONDITION_BYTES {
+            evaluate()
+        } else {
+            let pool = &self.manifest().options.reader_pool;
+            run_on_pool(Some(pool), "sorted search condition", evaluate)
+                .await
+                .map_err(QueryError::internal)?
+        };
         if let Some(stats) = &self.op_stats {
             stats.add_kernel_cpu_ns(ns);
         }
@@ -1081,8 +1147,13 @@ mod tests {
         Array, Decimal128Array, Float32Array, Float64Array, Int64Array, StringArray,
         TimestampMillisecondArray,
     };
-    use arrow_schema::{DataType, Field, Schema, TimeUnit};
-    use datafusion::prelude::{col, lit};
+    use arrow_schema::{Field, Schema, TimeUnit};
+    use datafusion::{
+        functions::string::expr_fn::repeat,
+        functions_nested::expr_fn::array_has,
+        logical_expr::{binary_expr, try_cast},
+        prelude::{col, lit},
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -1925,6 +1996,37 @@ mod tests {
             reported >= alone / CPU_SHARE_FLOOR,
             "checks report {reported} ns of a condition taking {alone} ns"
         );
+    }
+
+    /// A condition is plain when all its nodes compare what they read, and not
+    /// when it calls a function or compiles a pattern, however few its rows.
+    #[test]
+    fn a_condition_that_calls_a_function_or_a_pattern_is_not_plain() {
+        let plain = |condition: &Expr| !condition.exists(|e| Ok(!is_plain(e))).expect("walk");
+        let word = || col("word");
+        let list = ScalarValue::List(ScalarValue::new_list_nullable(
+            &["a".into(), ScalarValue::Utf8(None)],
+            &DataType::Utf8,
+        ));
+        for condition in [
+            col("n").is_not_null().and(col("n").between(lit(1), lit(9))),
+            word().in_list(vec![lit("a"), lit("b")], true),
+            word().eq(lit("a")).or(array_has(col("words"), lit("a"))),
+            try_cast(word(), DataType::Int64).is_not_null(),
+        ] {
+            assert!(plain(&condition), "{condition}");
+        }
+        for condition in [
+            repeat(word(), lit(1_000_000)).eq(lit("a")),
+            array_has(col("words"), repeat(word(), lit(9))),
+            array_has(lit(list), word()),
+            try_cast(word(), DataType::FixedSizeBinary(1_000_000)).is_not_null(),
+            lit("a").in_list(vec![word(), lit("b")], false),
+            word().like(lit("%a%")),
+            binary_expr(word(), Operator::RegexMatch, lit("(a{50}){200}")),
+        ] {
+            assert!(!plain(&condition), "{condition}");
+        }
     }
 
     /// 2^24 + 1 is the first integer a `Float32` cannot hold: the floats around it are two apart.

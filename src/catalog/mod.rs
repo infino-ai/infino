@@ -161,7 +161,7 @@ use crate::{
         vector::{builder::VectorConfig, distance::Metric},
     },
     supertable::{
-        Supertable as SupertableHandle,
+        QueryError, Supertable as SupertableHandle, SupertableReader,
         gc::RECLAIM_CONCURRENCY,
         handle::TableSize,
         manifest::{
@@ -776,8 +776,8 @@ impl Connection {
     }
 
     /// Open the concrete engine handle for `name`, building and memoizing it on
-    /// first use. Internal: callers needing engine-only methods (`register_into`
-    /// for SQL, `reader` for the search TVFs) go through this; the public
+    /// first use. Internal: callers needing engine-only methods (`reader` for
+    /// the search TVFs) go through this; the public
     /// [`open_table`](Self::open_table) wraps the result. It always has the per-column statistics,
     /// so nothing written through it commits without them.
     pub(crate) fn open_table_handle(&self, name: &str) -> Result<SupertableHandle, InfinoError> {
@@ -1586,18 +1586,18 @@ impl Connection {
         // same constructor as a table reader's, so covered aggregates are
         // answered from manifest statistics here too. A session built from
         // our own budget config failing is ours, not the query's.
-        let ctx = self
-            .inner
-            .sql_session_template
-            .context(
-                &self.inner.connection_memory_budget,
-                self.inner.sql_spill.as_deref(),
-            )
-            .map_err(|e| InfinoError::Backend(e.to_string()).with_context("query_sql", None))?;
+        let template = &self.inner.sql_session_template;
+        let (budget, spill) = (
+            &self.inner.connection_memory_budget,
+            self.inner.sql_spill.as_deref(),
+        );
+        let session_error = |e: DataFusionError| {
+            InfinoError::Backend(e.to_string()).with_context("query_sql", None)
+        };
 
-        // One snapshot of the session for parsing and table lookup; planning
-        // takes a fresh one later, after the tables are registered.
-        let state = ctx.state();
+        // Enough to parse, look up tables and read a small page. A context, which
+        // costs more than such a page, is made once there is a statement to plan.
+        let state = template.state(budget, spill).map_err(session_error)?;
         // A statement this connection planned before is not parsed again: its
         // kept plan names the catalog tables to register, and what the parse
         // found about them (see `StatementPlans`).
@@ -1608,7 +1608,7 @@ impl Connection {
         let (statement, tables, page, calls_functions) = match &kept {
             Some((tables, _)) => (None, tables.clone(), None, false),
             None => {
-                let statement = read_only_statement(&state, sql)
+                let statement = read_only_statement(state, sql)
                     .map_err(|e| e.with_context("query_sql", None))?;
                 // Resolve the relations the query names and register each that
                 // is a catalog table. Unknown names (CTEs, search TVFs, aliases)
@@ -1667,42 +1667,67 @@ impl Connection {
             .filter(|_| tables.reads_data)
             .map(|stats| Arc::new(search_tvf::TableReads::new(Arc::clone(stats))));
 
-        let registration = Registration {
-            statistics: tables.statistics,
-            declared_types: tables.declared_types,
-            columns: tables.columns.clone(),
-        };
         let mut seen = HashSet::new();
-        let mut handles: Vec<SupertableHandle> = Vec::new();
-        let mut registered: Vec<String> = Vec::new();
-        // Open the catalog table `name` and register it as `registered_as`.
-        let mut open = |name: &str, registered_as: &str| -> Result<(), InfinoError> {
-            if let Some(table) = self
-                .open_and_register_cancellable(
-                    &ctx,
-                    name,
-                    registered_as,
-                    cancel,
-                    registration.clone(),
-                )
+        // Held until the statement ends: its scans reach a table through a weak
+        // reference, and another caller may drop the table meanwhile.
+        let mut opened: Vec<OpenedTable> = Vec::new();
+        // Open the catalog table `name`, for the statement to read as `registered_as`.
+        let open = |name: &str, registered_as: &str| -> Result<Option<OpenedTable>, InfinoError> {
+            let Some((handle, reader)) = self
+                .open_for_statement_cancellable(name, cancel, tables.statistics)
                 .map_err(|e| e.with_context("query_sql", None))?
-            {
-                // A relation the statement names and the catalog holds:
-                // a table it reads. The introspection registration below
-                // only describes the catalog, so it is not counted.
-                if let Some(reads) = &table_reads {
-                    reads.record(self, name);
-                }
-                handles.push(table);
-                registered.push(registered_as.to_owned());
+            else {
+                return Ok(None);
+            };
+            // A relation the statement names and the catalog holds: a table
+            // it reads. The introspection registration below only describes
+            // the catalog, so it is not counted.
+            if let Some(reads) = &table_reads {
+                reads.record(self, name);
             }
-            Ok(())
+            Ok(Some(OpenedTable {
+                registered_as: registered_as.to_owned(),
+                handle,
+                reader,
+            }))
         };
         for name in &tables.names {
             if seen.insert(name.clone()) {
-                open(name, name)?;
+                opened.extend(open(name, name)?);
             }
         }
+
+        // A plain page of one table's rows, `SELECT columns FROM t [WHERE p]
+        // LIMIT k`, is read by walking the table's files when that answers,
+        // without planning the statement (see `sql_page`). A page the walk
+        // declines is planned below, over the same snapshot.
+        if let Some(page) = &page
+            && let [table] = opened.as_slice()
+            && tables.names == [page.table.as_str()]
+        {
+            let close_out = CloseOut::begin(
+                || op_stats.clone(),
+                || Some(Arc::clone(&self.inner.usage_meter)),
+            );
+            if let Some(batches) =
+                sql_page::read_page(state, table, page, tables.columns.as_deref(), cancel)
+            {
+                // A cancel that fired during the walk answers as it would
+                // have during the statement.
+                let result = cancel
+                    .check()
+                    .map(|()| batches)
+                    .map_err(|e| e.with_context("query_sql", None));
+                match &result {
+                    Ok(batches) => close_out.finish_batches(batches),
+                    Err(_) => close_out.finish_failed(),
+                }
+                self.forget_query_data();
+                return result;
+            }
+        }
+
+        let ctx = template.context(budget, spill).map_err(session_error)?;
 
         // A query that reads `information_schema` — directly, or through a
         // `SHOW TABLES` / `SHOW COLUMNS` statement the planner rewrites into
@@ -1749,7 +1774,7 @@ impl Connection {
                 // Named unquoted, `Docs` is `docs`, which opened nothing above:
                 // it is opened under that name, so its rows read.
                 if sql_name != name && tables.names.contains(&sql_name) {
-                    open(&name, &sql_name)?;
+                    opened.extend(open(&name, &sql_name)?);
                 } else if seen.insert(name.clone()) {
                     names.push((name, sql_name));
                 }
@@ -1758,43 +1783,23 @@ impl Connection {
                 .map_err(|e| e.with_context("query_sql", None))?;
         }
 
-        // A plain page of one table's rows, `SELECT columns FROM t [WHERE p]
-        // LIMIT k`, is read by walking the table's files when that answers,
-        // without planning the statement (see `sql_page`). The table is
-        // already opened and registered as the statement opens it, so its
-        // freshness check and its count among the tables read are the
-        // statement's. A page the walk declines is planned below.
-        if let Some(page) = &page
-            && let [table] = handles.as_slice()
-            && registered == [page.table.as_str()]
-        {
-            let close_out = CloseOut::begin(
-                || op_stats.clone(),
-                || Some(Arc::clone(&self.inner.usage_meter)),
-            );
-            if let Some(batches) =
-                sql_page::read_page(&state, table, page, tables.columns.as_deref(), cancel)
-            {
-                // A cancel that fired during the walk answers as it would
-                // have during the statement.
-                let result = cancel
-                    .check()
-                    .map(|()| batches)
-                    .map_err(|e| e.with_context("query_sql", None));
-                match &result {
-                    Ok(batches) => close_out.finish_batches(batches),
-                    Err(_) => close_out.finish_failed(),
-                }
-                self.forget_query_data();
-                return result;
-            }
+        for table in &opened {
+            table
+                .reader
+                .register_into(
+                    &ctx,
+                    &table.registered_as,
+                    tables.declared_types,
+                    tables.columns.as_deref(),
+                )
+                .map_err(|e| InfinoError::from(e).with_context("query_sql", None))?;
         }
 
         // What the one table a statement reads holds, for `fit_partitions`. A
         // search or graph function finds its table when it is called, and an
         // introspection statement reads no table rows.
-        let table_size = match handles.as_slice() {
-            [table] if !calls_functions && !tables.declared_types => table.committed_size(),
+        let table_size = match opened.as_slice() {
+            [table] if !calls_functions && !tables.declared_types => table.handle.committed_size(),
             _ => None,
         };
 
@@ -1854,17 +1859,16 @@ impl Connection {
         let kept_plan = kept.map(|(_, plan)| plan);
         // The tables registered narrowed, to register over every column
         // again should the statement fail to plan over the narrowed ones.
-        let narrowed_tables: Vec<(String, SupertableHandle)> = if tables.columns.is_some() {
-            registered
+        let narrowed_tables: Vec<(String, SupertableReader)> = if tables.columns.is_some() {
+            opened
                 .iter()
-                .cloned()
-                .zip(handles.iter().cloned())
+                .map(|table| (table.registered_as.clone(), table.reader.clone()))
                 .collect()
         } else {
             Vec::new()
         };
         let mut kept_tables = KeptTables {
-            names: registered,
+            names: opened.iter().map(|t| t.registered_as.clone()).collect(),
             ..tables
         };
         let statement = async move {
@@ -1915,13 +1919,12 @@ impl Connection {
                                 // should registering them again fail, its own
                                 // error stands.
                                 let widened =
-                                    narrowed_tables.iter().try_for_each(|(name, table)| {
+                                    narrowed_tables.iter().try_for_each(|(name, reader)| {
                                         planner_ctx
                                             .deregister_table(TableReference::bare(name.as_str()))
                                             .map_err(|e| datafusion_planning_error(&e))?;
-                                        table
+                                        reader
                                             .register_into(&planner_ctx, name, false, None)
-                                            .map(drop)
                                             .map_err(InfinoError::from)
                                     });
                                 if widened.is_err() {
@@ -2038,8 +2041,9 @@ impl Connection {
         // be multi-thread: a table-free query can be a search TVF, which
         // fans out object-store reads under the hood. Every error out of
         // `drive` gets its `query_sql` context here, once.
-        let result = match handles.first() {
+        let result = match opened.first() {
             Some(table) => table
+                .handle
                 .block_on_query(drive)
                 .map_err(|e: InfinoError| e.with_context("query_sql", None)),
             None => bridge_on_runtime(drive, &self.query_runtime())
@@ -2103,7 +2107,7 @@ impl Connection {
         }
     }
 
-    /// [`Self::open_and_register`] for one query, returning `Cancelled` as soon
+    /// [`Self::open_for_statement`] for one query, returning `Cancelled` as soon
     /// as `cancel` fires.
     ///
     /// An open that may read storage moves to the I/O runtime's blocking pool
@@ -2114,66 +2118,61 @@ impl Connection {
     /// built. An open that reads nothing stays on the calling thread, since
     /// the hop would cost more than the open, and so does one past
     /// [`MAX_CANCELLABLE_OPENS`].
-    fn open_and_register_cancellable(
+    fn open_for_statement_cancellable(
         &self,
-        ctx: &SessionContext,
         name: &str,
-        registered_as: &str,
         cancel: &QueryCancel,
-        registration: Registration,
-    ) -> Result<Option<SupertableHandle>, InfinoError> {
+        statistics: bool,
+    ) -> Result<Option<(SupertableHandle, SupertableReader)>, InfinoError> {
         cancel.check()?;
         // A memory catalog opens without reading storage, and a hosted one
         // never opens tables here.
-        let CatalogStore::Storage { handles, .. } = &self.inner.store else {
-            return self.open_and_register(ctx, name, registered_as, registration);
-        };
-        if let Some(table) =
-            live_handle(handles, name).filter(|t| ready(t, registration.statistics))
-        {
-            return register(table, ctx, registered_as, &registration);
+        if !matches!(self.inner.store, CatalogStore::Storage { .. }) {
+            return self.open_for_statement(name, statistics);
+        }
+        if let Some(table) = self.ready_handle(name, statistics) {
+            return with_reader(table);
         }
         let Ok(slot) = CANCELLABLE_OPENS.try_acquire() else {
-            return self.open_and_register(ctx, name, registered_as, registration);
+            return self.open_for_statement(name, statistics);
         };
-        // The SQL provider takes the query's work counters from the thread
-        // that registers it (`op_stats::current`), so they move with the open.
-        let opened = self.open_on_pool(
-            ctx,
-            name,
-            registered_as,
-            slot,
-            op_stats::current(),
-            registration,
-        );
+        // The reader takes the query's work counters from the thread that
+        // makes it (`op_stats::current`), so they move with the open.
+        let opened = self.open_on_pool(name, slot, op_stats::current(), statistics);
         bridge_on_runtime(cancel.unless_cancelled(opened), &shared_io_runtime())
     }
 
-    /// Start [`Self::open_and_register`] on the I/O runtime's blocking pool,
+    /// The open handle of the stored table `name`, when it can serve a
+    /// statement as it stands ([`ready`]).
+    fn ready_handle(&self, name: &str, statistics: bool) -> Option<SupertableHandle> {
+        match &self.inner.store {
+            CatalogStore::Storage { handles, .. } => {
+                live_handle(handles, name).filter(|table| ready(table, statistics))
+            }
+            _ => None,
+        }
+    }
+
+    /// Start [`Self::open_for_statement`] on the I/O runtime's blocking pool,
     /// holding `slot` until the open is done. Dropping the returned future
     /// leaves the open running, so a cancelled open still finishes.
     fn open_on_pool(
         &self,
-        ctx: &SessionContext,
         name: &str,
-        registered_as: &str,
         slot: SemaphorePermit<'static>,
         collector: Option<Arc<OpStatsCollector>>,
-        registration: Registration,
-    ) -> impl Future<Output = Result<Option<SupertableHandle>, InfinoError>> + use<> {
+        statistics: bool,
+    ) -> impl Future<Output = Result<Option<(SupertableHandle, SupertableReader)>, InfinoError>> + use<>
+    {
         let conn = self.clone();
-        let session = ctx.clone();
         let table = name.to_owned();
-        let registered_as = registered_as.to_owned();
         let opening = shared_io_runtime().spawn_blocking(carry_span(move || {
             let _slot = slot;
-            op_stats::attached(collector, || {
-                conn.open_and_register(&session, &table, &registered_as, registration)
-            })
+            op_stats::attached(collector, || conn.open_for_statement(&table, statistics))
         }));
         async {
             match opening.await {
-                Ok(registered) => registered,
+                Ok(opened) => opened,
                 // A panic reaches the caller as it does from an inline open.
                 Err(join) => panic::resume_unwind(join.into_panic()),
             }
@@ -2263,17 +2262,15 @@ impl Connection {
         Ok(())
     }
 
-    /// Open the catalog table `name` and register it into `ctx` as
-    /// `registered_as`, or `None` for a table that is not there.
-    fn open_and_register(
+    /// Open the catalog table `name` with a reader of its rows as fresh as the
+    /// connection asks, or `None` for a table that is not there.
+    fn open_for_statement(
         &self,
-        ctx: &SessionContext,
         name: &str,
-        registered_as: &str,
-        registration: Registration,
-    ) -> Result<Option<SupertableHandle>, InfinoError> {
-        match self.open_table_handle_for(name, registration.statistics) {
-            Ok(table) => register(table, ctx, registered_as, &registration),
+        statistics: bool,
+    ) -> Result<Option<(SupertableHandle, SupertableReader)>, InfinoError> {
+        match self.open_table_handle_for(name, statistics) {
+            Ok(table) => with_reader(table),
             Err(InfinoError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -2451,28 +2448,21 @@ fn connective_upper_bound(sql: &str) -> usize {
     count
 }
 
-/// Register the opened `table` into `ctx` as `name`.
+/// The opened `table` with a reader of it, made after the freshness check its
+/// connection asks for.
 ///
 /// `None` when the table was purged since it was opened: the name is then
 /// skipped like one that was never a table, and the planner reports it, as
-/// the search table functions do. Any other failure minting its reader (a
+/// the search table functions do. Any other failure making the reader (a
 /// storage fault, refused credentials) keeps its cause.
-fn register(
+fn with_reader(
     table: SupertableHandle,
-    ctx: &SessionContext,
-    name: &str,
-    registration: &Registration,
-) -> Result<Option<SupertableHandle>, InfinoError> {
+) -> Result<Option<(SupertableHandle, SupertableReader)>, InfinoError> {
     match table
-        .register_into(
-            ctx,
-            name,
-            registration.declared_types,
-            registration.columns.as_deref(),
-        )
-        .map_err(InfinoError::from)
+        .reader()
+        .map_err(|e| InfinoError::from(QueryError::ManifestLoad(e)))
     {
-        Ok(_) => Ok(Some(table)),
+        Ok(reader) => Ok(Some((table, reader))),
         Err(InfinoError::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
     }
@@ -2489,18 +2479,12 @@ fn names_a_missing_column(error: &DataFusionError) -> bool {
     )
 }
 
-/// What a statement needs of each table it registers:
-///
-/// - `statistics`: per-column statistics;
-/// - `declared_types`: the column types the table declares in place of the
-///   string views the scan reads, for a statement that shows the columns;
-/// - `columns`: the columns it may name, when it reads no others (see
-///   [`named_columns`]).
-#[derive(Clone, Debug)]
-struct Registration {
-    statistics: bool,
-    declared_types: bool,
-    columns: Option<Arc<NamedColumns>>,
+/// A catalog table a statement reads, opened for it: the name it is registered
+/// under, and the reader whose snapshot the statement reads.
+struct OpenedTable {
+    registered_as: String,
+    handle: SupertableHandle,
+    reader: SupertableReader,
 }
 
 /// The columns `statement` may name, when it reads no others, or `None` when
@@ -3606,13 +3590,17 @@ mod tests {
 
     const TOP_K: usize = 10;
 
-    /// How a query that reads its tables registers them: with statistics, and
-    /// planning against the scan's string views.
-    const QUERY_REGISTRATION: Registration = Registration {
-        statistics: true,
-        declared_types: false,
-        columns: None,
-    };
+    /// Register the catalog table `name` into `ctx` as a query that reads it
+    /// does: with statistics, and planning against the scan's string views.
+    fn register_table(conn: &Connection, ctx: &SessionContext, name: &str) {
+        let (_, reader) = conn
+            .open_for_statement(name, true)
+            .expect("open")
+            .expect("a catalog table");
+        reader
+            .register_into(ctx, name, false, None)
+            .expect("register");
+    }
 
     /// Total rows across the materialized search batches.
     fn n_rows(batches: &[RecordBatch]) -> usize {
@@ -6360,6 +6348,40 @@ mod tests {
                 1,
                 "{sql}"
             );
+        }
+    }
+
+    /// A statement that has opened its tables answers from them when another
+    /// caller drops one without purging it; dropped before that, it is not
+    /// found.
+    #[test]
+    fn a_statement_outlives_a_drop_of_its_second_table() {
+        const RUNS: u64 = 60;
+        const DROP_STEP: Duration = Duration::from_micros(150);
+        // A fuzzy `text_match` reads the table's terms once the statement is
+        // planned, and `*` keeps the tables from being registered twice.
+        let sql = "SELECT z.* FROM a JOIN z ON a.title = z.title \
+                   WHERE text_match(z.title, 'commn~1')";
+        for run in 0..RUNS {
+            let conn = connect("memory://").expect("connect");
+            for name in ["a", "z"] {
+                conn.create_table(name, schema_id_title(), IndexSpec::new().fts("title"))
+                    .expect("create")
+                    .append(&build_title_batch(&["common words"; 100]), None)
+                    .expect("append");
+            }
+            let answer = thread::scope(|scope| {
+                let running = scope.spawn(|| conn.query_sql(sql));
+                thread::sleep(DROP_STEP * run as u32);
+                conn.drop_table("z", false).expect("drop");
+                running.join().expect("no panic")
+            });
+            if let Err(error) = answer {
+                assert!(
+                    error.to_string().contains("not found"),
+                    "run {run}: {error}"
+                );
+            }
         }
     }
 
@@ -13747,9 +13769,7 @@ mod tests {
         )
         .expect("session");
         for name in tables {
-            conn.open_and_register(&ctx, name, name, QUERY_REGISTRATION)
-                .expect("register")
-                .expect("a catalog table");
+            register_table(conn, &ctx, name);
         }
         let (_, plan) = conn.inner.statement_plans.get(sql).expect("kept");
         let bound = bridge_on_runtime(StatementPlans::bind(plan, &ctx), &shared_io_runtime())
@@ -14028,9 +14048,7 @@ mod tests {
         )
         .expect("session");
         for name in tables {
-            conn.open_and_register(&ctx, name, name, QUERY_REGISTRATION)
-                .expect("register")
-                .expect("a catalog table");
+            register_table(conn, &ctx, name);
         }
         bridge_on_runtime(
             async { ctx.state().create_logical_plan(sql).await },

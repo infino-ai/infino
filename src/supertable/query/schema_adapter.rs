@@ -483,8 +483,9 @@ mod tests {
     /// A table column is found in a file where [`FileSchemaMap`] finds it,
     /// for every shape of file the adapter meets: ids stamped, written before
     /// ids, renamed, missing a column, a column in another type, two file
-    /// columns holding one id (the first, under the table's name, wins), columns that traded names, names
-    /// differing in case alone, and a column of another id under the table's name.
+    /// columns holding one id (the first, under the table's name, wins),
+    /// columns that traded names, names differing in case alone, and a column
+    /// of another id under the table's name.
     /// The same whether it is searched by name or through the map of ids.
     #[test]
     fn a_column_is_found_where_the_file_schema_map_finds_it() {

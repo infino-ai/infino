@@ -9,7 +9,7 @@
 //! its files in order, each in row order. For a small table, planning that
 //! statement (the analyzer and optimizer passes over the table's schema, then
 //! the physical plan) costs more than reading the rows. [`read_page`] walks
-//! the table's files instead ([`SupertableHandle::rows_where`]) and returns
+//! the table's files instead ([`rows_where`](crate::supertable::Supertable::rows_where)) and returns
 //! the rows the statement would, typed as the statement types them. A
 //! statement of any other shape, and any page the walk declines, is planned
 //! as before.
@@ -38,15 +38,13 @@ use tracing::debug;
 
 use crate::{
     InfinoError, QueryCancel,
+    catalog::OpenedTable,
     error::datafusion_error,
-    memory::{process_limit, process_over_limit},
+    memory::{process_limit, recent_anon_rss_bytes},
     runtime_metrics::op_stats,
-    supertable::{
-        Supertable as SupertableHandle,
-        query::{
-            exec::common::run_within_process_limit,
-            sql::{NamedColumns, SqlSchemas},
-        },
+    supertable::query::{
+        exec::common::run_within_process_limit,
+        sql::{NamedColumns, SqlSchemas},
     },
 };
 
@@ -233,9 +231,8 @@ fn plain_wildcard(options: &WildcardAdditionalOptions) -> WildcardAdditionalOpti
 /// The rows `page` asks of `table`, as the planned statement returns them,
 /// or `None` when the walk does not answer and the statement should.
 ///
-/// `table` has just been opened and registered for the statement, which
-/// applied its freshness check, so the walk reads the snapshot the table
-/// holds now. `named` is the columns the statement may name, when it names
+/// `table` is opened for the statement, so the walk reads the snapshot the
+/// statement would. `named` is the columns the statement may name, when it names
 /// only some ([`NamedColumns`]): the predicate is read against those alone,
 /// as the planner reads it against the table registered with only those.
 ///
@@ -247,12 +244,12 @@ fn plain_wildcard(options: &WildcardAdditionalOptions) -> WildcardAdditionalOpti
 /// - the predicate does not plan against the table's columns, is not a
 ///   boolean, or holds an aggregate, window function, subquery, placeholder
 ///   or a function whose value is not fixed by its arguments (`now()`);
-/// - the walk declines ([`SupertableHandle::rows_where`]), fails, passes the
+/// - the walk declines ([`rows_where`](crate::supertable::Supertable::rows_where)), fails, passes the
 ///   memory limit or is cancelled: the statement then reports that as it
 ///   reports its own.
 pub(crate) fn read_page(
     state: &SessionState,
-    table: &SupertableHandle,
+    table: &OpenedTable,
     page: &UnorderedPage,
     named: Option<&NamedColumns>,
     cancel: &QueryCancel,
@@ -261,10 +258,15 @@ pub(crate) fn read_page(
     if STATEMENT_ONLY.get() {
         return None;
     }
-    if process_limit().is_some_and(|limit| process_over_limit(limit).is_some()) {
+    // A recent reading will do: `run_within_process_limit` reads the process
+    // again before the walk starts.
+    if process_limit()
+        .zip(recent_anon_rss_bytes())
+        .is_some_and(|(limit, anon)| anon > limit)
+    {
         return None;
     }
-    let reader = table.pinned_reader();
+    let OpenedTable { handle, reader, .. } = table;
     let schemas = reader.sql_schemas();
     let scan = schemas.scan();
     let columns: Vec<String> = match &page.columns {
@@ -285,7 +287,7 @@ pub(crate) fn read_page(
         None => lit(true),
     };
     // Under the cancel and the memory watch a planned statement runs under.
-    let (walked, limit) = (table.clone(), page.limit);
+    let (walked, reader, limit) = (handle.clone(), reader.clone(), page.limit);
     let walk = run_within_process_limit(op_stats::current(), async move {
         let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
         walked
@@ -294,7 +296,7 @@ pub(crate) fn read_page(
             .map_err(InfinoError::from)
     });
     let walk = async { walk.await.map_err(|e| datafusion_error(&e))? };
-    let batches = match table.block_on_query(cancel.unless_cancelled(walk)) {
+    let batches = match handle.block_on_query(cancel.unless_cancelled(walk)) {
         Ok(batches) => batches?,
         Err(error) => {
             debug!(%error, "the page walk failed; the statement reads the page");
@@ -427,12 +429,13 @@ mod tests {
         ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray,
     };
     use arrow_schema::Field;
-    use datafusion::prelude::col;
+    use datafusion::{common::Column, prelude::col};
     use tempfile::TempDir;
 
     use super::*;
     use crate::{
-        catalog::{Connection, IndexSpec, Supertable, connect},
+        Consistency,
+        catalog::{ConnectOptions, Connection, IndexSpec, Supertable, connect, connect_with},
         runtime_metrics::op_stats::with_op_stats,
         supertable::{
             query::provider::walk_probe,
@@ -714,6 +717,174 @@ mod tests {
             read,
             [(1, first), (3, first + every), (4, first + 2 * every)]
         );
+    }
+
+    /// A page finds each column by its exact name, before and after a rename,
+    /// a drop and an added column over the same files, and in a new table of
+    /// the same name whose columns lie in another order. Names that differ in
+    /// case alone or by a suffix are different columns, and a name the table
+    /// lacks is the statement's error. A reader pinned before the changes
+    /// keeps the names it had.
+    #[test]
+    fn a_page_finds_columns_by_exact_name_through_schema_changes() {
+        const NAMES: [&str; 7] = ["rank", "Rank", "tag", "tag[]", "tagCnt", "before", "gone"];
+        let dir = TempDir::new().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let make = |names: &[&str]| {
+            let fields: Vec<Field> = names
+                .iter()
+                .map(|name| Field::new(*name, DataType::Int64, true))
+                .collect();
+            let schema: SchemaRef = Arc::new(Schema::new(fields));
+            let columns = (0..names.len() as i64)
+                .map(|c| Arc::new(Int64Array::from_iter_values(c * 10..c * 10 + 5)) as ArrayRef)
+                .collect();
+            let table = conn
+                .create_table("t", Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            table
+                .append(&RecordBatch::try_new(schema, columns).expect("batch"), None)
+                .expect("append");
+            table
+        };
+        // Each round has its own `limit`: a text planned before is not walked again.
+        let check = |limit: usize, known: &[&str], unknown: &[&str]| {
+            for name in known {
+                for sql in [
+                    format!("SELECT \"{name}\" FROM t WHERE \"{name}\" % 2 = 0 LIMIT {limit}"),
+                    format!(
+                        "SELECT rank, \"{name}\" AS x FROM t WHERE \"{name}\" >= 0 LIMIT {limit}"
+                    ),
+                    format!("SELECT _id, \"{name}\" FROM t WHERE RANK >= 0 LIMIT {limit}"),
+                ] {
+                    assert_eq!(
+                        walked_as_planned(&conn, &sql),
+                        !sql.contains(" AS "),
+                        "{sql}"
+                    );
+                }
+            }
+            for name in unknown {
+                for sql in [
+                    format!("SELECT \"{name}\" FROM t LIMIT {limit}"),
+                    format!("SELECT rank FROM t WHERE \"{name}\" >= 0 LIMIT {limit}"),
+                ] {
+                    assert!(!walked_as_planned(&conn, &sql), "{sql}");
+                    assert!(conn.query_sql(&sql).is_err(), "{sql}");
+                }
+            }
+            assert!(walked_as_planned(
+                &conn,
+                &format!("SELECT * FROM t LIMIT {limit}")
+            ));
+        };
+
+        let table = make(&NAMES);
+        check(7, &NAMES, &["after", "late", "RANK", "Tag"]);
+        let handle = table.local_handle();
+        let pinned = handle.pinned_reader();
+        let known = table
+            .apply_schema(&SchemaPatch::new(vec![]), None)
+            .expect("schema");
+        let id_of = |name: &str| {
+            let field = known.fields().iter().find(|field| field.name == name);
+            field.expect("column").id
+        };
+        table
+            .apply_schema(
+                &SchemaPatch::new(vec![
+                    FieldPatch::named("after").with_id(id_of("before")),
+                    FieldPatch::named("gone").dropped(),
+                    FieldPatch::named("late").with_type(DataType::Int64),
+                ]),
+                None,
+            )
+            .expect("rename, drop and add");
+        check(
+            8,
+            &["rank", "Rank", "tag", "tag[]", "tagCnt", "after", "late"],
+            &["before", "gone"],
+        );
+        let through_pinned = |name: &str| {
+            let keep = col(Column::from_name(name)).gt_eq(lit(0_i64));
+            handle.block_on_query(handle.rows_where(&pinned, &keep, 9, &[name]))
+        };
+        for name in ["before", "gone"] {
+            let rows = through_pinned(name).expect("rows").expect("walked");
+            assert_eq!(rows[0].num_rows(), 5, "{name}");
+        }
+        for name in ["after", "late"] {
+            assert!(!matches!(through_pinned(name), Ok(Some(_))), "{name}");
+        }
+
+        conn.drop_table("t", true).expect("drop");
+        let reversed: Vec<&str> = NAMES.iter().rev().copied().collect();
+        make(&reversed);
+        check(9, &NAMES, &["after", "late"]);
+    }
+
+    /// A page of an open table reads what another connection committed since,
+    /// when the connection checks before every read, and the snapshot it
+    /// opened when it never checks.
+    #[test]
+    fn a_page_is_as_fresh_as_its_connection_asks() {
+        let (writer, dir) = catalog();
+        let table = writer.open_table("u").expect("open u");
+        let schema: SchemaRef = Arc::new(Schema::new(base_fields()));
+        let read_by = |consistency| {
+            let options = ConnectOptions::new().with_read_consistency(consistency);
+            connect_with(dir.path().to_str().expect("utf8 path"), options).expect("connect")
+        };
+        let (strong, snapshot) = (read_by(Consistency::Strong), read_by(Consistency::Snapshot));
+        let walked = |conn: &Connection, limit: i64| {
+            let before = pages_walked();
+            let page = conn.query_sql(&format!("SELECT n FROM u LIMIT {limit}"));
+            assert_eq!(pages_walked(), before + 1, "walked");
+            page.expect("page")
+                .iter()
+                .map(|b| b.num_rows() as i64)
+                .sum::<i64>()
+        };
+        for append in 1..4 {
+            let limit = 2000 + append;
+            assert_eq!(walked(&strong, limit), append * ROWS_PER_APPEND);
+            assert_eq!(walked(&snapshot, limit), ROWS_PER_APPEND);
+            table
+                .append(&rows(&schema, append * ROWS_PER_APPEND), None)
+                .expect("append");
+        }
+    }
+
+    /// A connection that checks for newer commits before every read makes that
+    /// check once for a page: walked, declined and planned, or planned again
+    /// over every column to name the one it lacks.
+    #[test]
+    fn a_page_checks_for_newer_commits_once() {
+        let (_writer, dir) = catalog();
+        let options = ConnectOptions::new().with_read_consistency(Consistency::Strong);
+        let conn = connect_with(dir.path().to_str().expect("utf8 path"), options).expect("connect");
+        let gets = |sql: &str| {
+            let (pages, before) = (pages_walked(), conn.usage_meter().snapshot());
+            let answered = conn.query_sql(sql).is_ok();
+            let after = conn.usage_meter().snapshot();
+            (
+                answered,
+                pages_walked() > pages,
+                after.get_count - before.get_count,
+            )
+        };
+        for warm in [
+            "SELECT n FROM u LIMIT 1",
+            "SELECT n FROM big WHERE n > 4900 LIMIT 1",
+        ] {
+            conn.query_sql(warm).expect("warm");
+        }
+        assert_eq!(gets("SELECT n FROM u LIMIT 2"), (true, true, 1));
+        assert_eq!(
+            gets("SELECT n FROM big WHERE n > 4900 LIMIT 2"),
+            (true, false, 1)
+        );
+        assert_eq!(gets("SELECT nope FROM u LIMIT 2"), (false, false, 1));
     }
 
     /// A page the walk declines counts its files once, as the statement alone
