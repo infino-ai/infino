@@ -798,6 +798,10 @@ impl From<MutationError> for InfinoError {
         if e.is_permission_denied() {
             return InfinoError::PermissionDenied(msg);
         }
+        // As for an append: the update's rows may be in the table.
+        if e.is_outcome_unknown() {
+            return InfinoError::Unavailable(msg);
+        }
         match e {
             // Routes over-budget through From<QueryError> when the predicate
             // eval was the budget refusal.
@@ -854,12 +858,11 @@ impl From<MutationCommitError> for InfinoError {
         {
             return InfinoError::from(reused);
         }
-        // An append whose commit cannot tell whether it published: the rows
-        // may be in the table, as after a write that timed out.
-        if let MutationCommitError::AppendFlush(unknown @ SupertableBuildError::OutcomeUnknown(_)) =
-            e
-        {
-            return InfinoError::from(unknown);
+        // A commit that cannot tell whether it published, its append flush or
+        // the mutation it stopped at: the rows may be in the table, as after a
+        // write that timed out.
+        if e.is_outcome_unknown() {
+            return InfinoError::Unavailable(e.to_string());
         }
         InfinoError::Backend(e.to_string())
     }
@@ -1804,6 +1807,45 @@ mod tests {
             )),
             InfinoError::Conflict(_)
         ));
+    }
+
+    /// A commit that cannot tell whether it published is `Unavailable`, which
+    /// says its rows may be in the table, by whichever write reached it: an
+    /// append, a buffered append flush, an update's append phase, or a
+    /// mutation a batched commit stopped at.
+    #[test]
+    fn an_unknown_commit_outcome_is_unavailable_from_every_write() {
+        let unknown = || SupertableCommitError::OutcomeUnknown("lost".into());
+        let update =
+            || MutationError::AppendPhase(AppendPhaseError::ManifestCommit(Box::new(unknown())));
+        for (path, public) in [
+            ("append commit", InfinoError::from(unknown())),
+            (
+                "append build",
+                InfinoError::from(SupertableBuildError::OutcomeUnknown("lost".into())),
+            ),
+            (
+                "append flush",
+                InfinoError::from(MutationCommitError::AppendFlush(
+                    SupertableBuildError::OutcomeUnknown("lost".into()),
+                )),
+            ),
+            ("update", InfinoError::from(update())),
+            (
+                "stopped mutation",
+                InfinoError::from(MutationCommitError::PartialCommit {
+                    committed_wal_ids: Vec::new(),
+                    committed: 0,
+                    total: 1,
+                    cause: Box::new(update()),
+                }),
+            ),
+        ] {
+            assert!(
+                matches!(public, InfinoError::Unavailable(_)),
+                "{path}: {public}"
+            );
+        }
     }
 
     /// The classifier has to stay narrow: failures that retrying cannot fix

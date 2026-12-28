@@ -3304,8 +3304,7 @@ impl ListLineage {
 
 /// A list's id, the id of the list it was built on, and its commit token,
 /// and nothing else of the list: like [`decode_schema`], it skips the part
-/// entries, so a walk back over many lists of a large table costs their
-/// header fields alone.
+/// entries rather than building them. The bytes are still the whole list.
 pub(crate) fn decode_lineage(bytes: &[u8]) -> Result<ListLineage, ListParseError> {
     #[derive(Deserialize)]
     struct LineageDto {

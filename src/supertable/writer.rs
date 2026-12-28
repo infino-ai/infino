@@ -201,13 +201,14 @@ use crate::{
             ScalarStatsAgg, SubsectionOffsets, SuperfileEntry, SuperfileUri, VectorSummary,
             bloom::BloomBuilder,
             commit::{get_current_manifest_etag, manifest_uri},
+            landed_list_published,
             list::{
                 CellRoutingParams, CellSplitCheck, DrainedVersionRanges, GlobalVectorIndex,
                 PartitionStrategy, WIDTH_LAW_KS,
             },
             listed_once, options_hash,
             part::{self as part_mod, PartId},
-            published_own_list, superfile_stem,
+            superfile_stem,
             term_index::{
                 self, Contribution as TermContribution, ReservedLayer, ReservedSegment, Root,
                 RootObjects, RootToWrite, TermIndexError,
@@ -2966,28 +2967,34 @@ impl SupertableWriter {
                     // advance past them) leave the old rows live beside
                     // them: finish the update soon rather than at the next
                     // open, and before a retry under its token is skipped.
-                    // A manifest that cannot be read to tell counts as
-                    // published.
-                    let published = pipeline::manifest_contains(
-                        &supertable.inner().manifest.load_full(),
-                        preallocated_superfile_id,
-                        PartScope::WrittenAfter(minted_after),
-                    )
-                    .await
-                    .unwrap_or_else(|error| {
-                        // Noted all the same. A WAL still in its intent
-                        // state is driven again from its append, so the
-                        // update this call reports failed can land within
-                        // seconds rather than at the next open, as recovery
-                        // would land it anyway.
-                        warn!(
-                            wal_id = ?wal_id,
-                            error = %error,
-                            "could not read whether a failed update published its rows; \
-                             finishing it as if it did"
-                        );
-                        true
-                    });
+                    // A commit that cannot tell whether it published counts
+                    // as published, and so does a manifest that cannot be
+                    // read to tell: the caller was told the write may have
+                    // landed, and recovery finishes the update either way.
+                    // Driving it finds its rows by their superfile, so one a
+                    // merge has since folded away is published again, at
+                    // the next open as here.
+                    let published = cause.is_outcome_unknown()
+                        || pipeline::manifest_contains(
+                            &supertable.inner().manifest.load_full(),
+                            preallocated_superfile_id,
+                            PartScope::WrittenAfter(minted_after),
+                        )
+                        .await
+                        .unwrap_or_else(|error| {
+                            // Noted all the same. A WAL still in its intent
+                            // state is driven again from its append, so the
+                            // update this call reports failed can land within
+                            // seconds rather than at the next open, as recovery
+                            // would land it anyway.
+                            warn!(
+                                wal_id = ?wal_id,
+                                error = %error,
+                                "could not read whether a failed update published its rows; \
+                                 finishing it as if it did"
+                            );
+                            true
+                        });
                     if published {
                         supertable.inner().unfinished_wals.note(wal_id);
                     }
@@ -7205,9 +7212,10 @@ pub(super) async fn persist_superfile_publish_batch_async(
         .map_err(BuildError::from)?;
         let new_manifest = match landing {
             CommitLanding::Published(manifest) => manifest,
-            // The bytes are durable in storage; a merge took the superfiles
-            // they would be kept for, so nothing is kept or warmed.
-            CommitLanding::Merged(manifest) => {
+            // The bytes are durable in storage, and the superfiles they would
+            // be kept for may be merged away by now, so nothing is kept or
+            // warmed.
+            CommitLanding::AnswerLost(manifest) => {
                 inner.advance_manifest(manifest);
                 return Ok(true);
             }
@@ -17592,10 +17600,10 @@ pub(in crate::supertable) async fn persist_commit_async(
 enum CommitLanding {
     /// This call published the manifest.
     Published(Arc<ManifestSnapshot>),
-    /// One of this call's attempts published, its answer was lost, and a
-    /// compaction merged some or all of its superfiles before the call
-    /// learned so. Carries the current manifest, which does not list them.
-    Merged(Arc<ManifestSnapshot>),
+    /// One of this call's attempts published, though its pointer swap's answer
+    /// was lost. Carries the manifest as reloaded after, which may not list all
+    /// of the commit's superfiles: a compaction may have merged them since.
+    AnswerLost(Arc<ManifestSnapshot>),
     /// The table already records the commit's idempotency token from an
     /// earlier call, which committed these rows; this one published nothing.
     TokenHeld,
@@ -17606,7 +17614,7 @@ impl CommitLanding {
     /// one when an earlier call held its token.
     fn into_manifest(self, inner: &SupertableInner) -> Arc<ManifestSnapshot> {
         match self {
-            CommitLanding::Published(manifest) | CommitLanding::Merged(manifest) => manifest,
+            CommitLanding::Published(manifest) | CommitLanding::AnswerLost(manifest) => manifest,
             CommitLanding::TokenHeld => inner.manifest.load_full(),
         }
     }
@@ -17652,8 +17660,6 @@ async fn persist_commit_with_layer_async(
         let mut stalled: u32 = 0;
         let mut lost_to_lists: u32 = 0;
         let mut seen_at_last_loss = inner.manifest.load().get_manifest_id();
-        // The lists this call's attempts wrote and saw land, by id and token.
-        let mut own_lists: Vec<(u64, Uuid)> = Vec::new();
         // Before the first attempt writes anything its manifest names; see `ReclaimFence`.
         let own;
         let ticket = match ticket {
@@ -17760,7 +17766,11 @@ async fn persist_commit_with_layer_async(
                             segment.layer = None;
                         }
                     }
-                    own_lists.extend(list_put.landed);
+                    // A lost race whose list landed may be a swap that went through and lost its
+                    // answer; see `settled_by_this_attempt`.
+                    let landed = list_put
+                        .landed
+                        .filter(|_| matches!(e, SupertableCommitError::WriteContentionExhausted));
                     // Paused before the reload, not after it; see `backoff_delay`.
                     sleep(backoff_delay(lost)).await;
                     let floor =
@@ -17803,12 +17813,12 @@ async fn persist_commit_with_layer_async(
                         // this call's attempts landed and lost its answer:
                         // that attempt published, so it is reported as such.
                         Err(SupertableCommitError::Build(refused)) => {
-                            return match published_by_this_call(
+                            return match settled_by_this_attempt(
                                 inner,
-                                &storage_async,
+                                storage_async.as_ref(),
                                 &new_entries,
                                 list_metadata.published_scope(published_after),
-                                &own_lists,
+                                landed,
                             )
                             .await
                             {
@@ -17826,12 +17836,12 @@ async fn persist_commit_with_layer_async(
                     // an earlier one, whose base this loop no longer holds, and `published` may be
                     // several commits past it. What that commit replaced is left to the listing sweep.
                     let scope = list_metadata.published_scope(published_after);
-                    match published_by_this_call(
+                    match settled_by_this_attempt(
                         inner,
-                        &storage_async,
+                        storage_async.as_ref(),
                         &new_entries,
                         scope,
-                        &own_lists,
+                        landed,
                     )
                     .await
                     {
@@ -17865,52 +17875,36 @@ async fn persist_commit_with_layer_async(
     drive.await
 }
 
-/// How the commit settled, when one of this call's attempts published: the
-/// refreshed manifest lists every one of `new_entries`
-/// ([`published_by_earlier_attempt`]), or one of `own_lists`, the lists the
-/// attempts wrote and saw land, is in the table's history
-/// ([`published_own_list`]). The second covers a compaction that merged some
-/// or all of the commit's superfiles away after it published, so the current
-/// manifest no longer names them; committing them again would put their rows
-/// in the table twice.
-async fn published_by_this_call(
+/// How the commit settled, when the attempt that just reported a lost race, or
+/// an earlier one, published after all: the refreshed manifest lists every one
+/// of `new_entries` ([`published_by_earlier_attempt`]), or `landed`, the list
+/// the attempt wrote and saw land, is in the table's history
+/// ([`landed_list_published`]). The history settles what the listing cannot:
+/// a compaction that merged some or all of the superfiles took them off the
+/// list, while the history still shows the commit's own list.
+async fn settled_by_this_attempt(
     inner: &SupertableInner,
-    storage: &Arc<dyn StorageProvider>,
+    storage: &dyn StorageProvider,
     new_entries: &[Arc<SuperfileEntry>],
     scope: PartScope<'_>,
-    own_lists: &[(u64, Uuid)],
+    landed: Option<(u64, Uuid)>,
 ) -> Result<Option<CommitLanding>, SupertableCommitError> {
-    // A manifest listing only some of the superfiles is refused unless the
-    // history shows this call published them.
-    let refused = match published_by_earlier_attempt(inner, new_entries, scope).await {
-        Ok(Some(published)) => return Ok(Some(CommitLanding::Published(published))),
-        Ok(None) => None,
-        Err(
-            refused @ SupertableCommitError::ManifestError(ManifestError::SuperfileAlreadyListed {
-                ..
-            }),
-        ) => Some(refused),
-        Err(e) => return Err(e),
-    };
-    let current = inner.manifest.load_full();
-    let published = match current.lineage() {
-        Some(lineage) => published_own_list(storage.as_ref(), lineage, own_lists)
-            .await
-            .inspect_err(|e| warn!(%e, "a commit could not tell whether it published"))?,
-        None => false,
-    };
-    match (published, refused) {
-        (true, _) => {
-            warn!(
-                manifest_id = current.get_manifest_id(),
-                "a list this commit wrote was published, and its superfiles were merged since; \
-                 not committing them again"
-            );
-            Ok(Some(CommitLanding::Merged(current)))
-        }
-        (false, Some(refused)) => Err(refused),
-        (false, None) => Ok(None),
+    let listed = published_by_earlier_attempt(inner, new_entries, scope).await;
+    if let Ok(Some(published)) = listed {
+        return Ok(Some(CommitLanding::Published(published)));
     }
+    if let Some(landed) = landed {
+        let current = inner.manifest.load_full();
+        if landed_list_published(storage, current.lineage(), landed).await? {
+            warn!(
+                manifest_id = landed.0,
+                "a commit's pointer swap went through though it reported a lost race; not \
+                 committing it again"
+            );
+            return Ok(Some(CommitLanding::AnswerLost(current)));
+        }
+    }
+    listed.map(|_| None)
 }
 
 /// The refreshed manifest, when it already lists every one of `new_entries`.
@@ -26140,10 +26134,11 @@ mod tests {
     /// Arm the next pointer write to land and lose its response, and the
     /// pointer read that follows it to wait for a handle on `local` to merge
     /// every superfile the table lists, the one the write published among
-    /// them.
+    /// them, then run `after_merge` on `local`.
     fn merge_after_lost_pointer_response(
         faults: &Arc<FaultStorage>,
         local: &Arc<dyn StorageProvider>,
+        after_merge: impl FnOnce(Arc<dyn StorageProvider>) + Send + 'static,
     ) {
         faults.fail_with(
             FaultKind::ResponseLost,
@@ -26156,7 +26151,7 @@ mod tests {
         faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
             after_landing.before(FaultOp::Get, POINTER_PATH, move || {
                 thread::spawn(move || {
-                    Supertable::open(part_per_commit_over(local))
+                    Supertable::open(part_per_commit_over(Arc::clone(&local)))
                         .expect("open the compactor")
                         .optimize(&OptimizeOptions::compact(CompactionSettings {
                             min_fill_percent: 1,
@@ -26164,6 +26159,7 @@ mod tests {
                             ..CompactionSettings::default()
                         }))
                         .expect("the compactor merges");
+                    after_merge(local);
                 })
                 .join()
                 .expect("compactor thread");
@@ -26185,7 +26181,7 @@ mod tests {
         part_per_commit_table(&faults);
         let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
             .expect("open");
-        merge_after_lost_pointer_response(&faults, &local);
+        merge_after_lost_pointer_response(&faults, &local, |_| {});
         st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
             .expect("the append that landed returns Ok");
         assert_eq!(faults.fired(), 1, "only the pointer response was lost");
@@ -26200,9 +26196,10 @@ mod tests {
 
     #[test]
     fn a_lost_pointer_response_it_cannot_settle_is_reported_unavailable() {
-        // As above, but the commit cannot read its own list back. It cannot
-        // tell whether it published, so it commits nothing again and says
-        // the write may have landed.
+        // As above, and a peer appends after the merge, so the commit has to
+        // read the merge's list to reach its own, and that read fails. It
+        // cannot tell whether it published, so it commits nothing again and
+        // says the write may have landed.
         let directory = TempDir::new().expect("tempdir");
         let local: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
@@ -26210,15 +26207,21 @@ mod tests {
         part_per_commit_table(&faults);
         let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
             .expect("open");
-        let own_list = manifest_uri(st.inner().manifest.load().get_next_manifest_id());
-        merge_after_lost_pointer_response(&faults, &local);
-        faults.fail(FaultOp::Get, &own_list, usize::MAX);
+        let merge_list = manifest_uri(st.inner().manifest.load().get_next_manifest_id() + 1);
+        let unreadable = Arc::clone(&faults);
+        merge_after_lost_pointer_response(&faults, &local, move |local| {
+            Supertable::open(part_per_commit_over(local))
+                .expect("open the peer")
+                .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                .expect("the peer appends");
+            unreadable.fail(FaultOp::Get, &merge_list, usize::MAX);
+        });
         let err = st
             .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
             .expect_err("the commit cannot tell whether it landed");
         assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
         let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
-        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+        assert_lists_superfiles_once_holding(&reopened, 4 * LOST_RESPONSE_ROWS, "reopened");
     }
 
     #[test]
@@ -26237,7 +26240,7 @@ mod tests {
         for title in ["doc kept", "doc old"] {
             st.append(&row(title)).expect("append");
         }
-        merge_after_lost_pointer_response(&faults, &local);
+        merge_after_lost_pointer_response(&faults, &local, |_| {});
         st.update(col("title").eq(lit("doc old")), &row("doc new"))
             .expect("the update that landed returns Ok");
         assert_eq!(faults.fired(), 1, "only the pointer response was lost");
@@ -27125,24 +27128,30 @@ mod tests {
         let mut merged_entry = (*listed).clone();
         merged_entry.superfile_id = Uuid::new_v4();
         let entries = [listed, Arc::new(merged_entry)];
-        let settle = |own: &[(u64, Uuid)]| {
+        let settle = |landed: Option<(u64, Uuid)>| {
             bridge_on_runtime(
-                published_by_this_call(st.inner(), &storage, &entries, PartScope::Every, own),
+                settled_by_this_attempt(
+                    st.inner(),
+                    storage.as_ref(),
+                    &entries,
+                    PartScope::Every,
+                    landed,
+                ),
                 &st.inner().query_runtime(),
             )
         };
         assert!(matches!(
-            settle(&[(lineage.manifest_id, lineage.commit_token)]),
-            Ok(Some(CommitLanding::Merged(_)))
+            settle(Some((lineage.manifest_id, lineage.commit_token))),
+            Ok(Some(CommitLanding::AnswerLost(_)))
         ));
         assert!(
             matches!(
-                settle(&[]),
+                settle(None),
                 Err(SupertableCommitError::ManifestError(
                     ManifestError::SuperfileAlreadyListed { .. }
                 ))
             ),
-            "with no own list the partial listing is refused"
+            "with no landed list the partial listing is refused"
         );
     }
 
@@ -31582,6 +31591,12 @@ supertable:
         assert!(matches!(
             BuildError::WriteContention.for_follower(),
             BuildError::WriteContention
+        ));
+        // A follower's rows rode in the leader's publish, so they may have
+        // landed just as the leader's did.
+        assert!(matches!(
+            BuildError::OutcomeUnknown("unknown".into()).for_follower(),
+            BuildError::OutcomeUnknown(message) if message == "unknown"
         ));
         assert!(matches!(
             BuildError::NoDocsToBuild.for_follower(),

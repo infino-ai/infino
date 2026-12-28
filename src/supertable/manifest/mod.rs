@@ -4085,43 +4085,48 @@ pub(crate) struct ListPut {
     pub(crate) landed: Option<(u64, Uuid)>,
 }
 
-/// Whether one of `own`, the lists a commit's attempts wrote and saw land, is
-/// in the table's published history: the lists the pointer has named, from
-/// `current` back through each list's parent. A commit whose pointer swap
-/// lost its answer asks this when the current list does not name all its
-/// superfiles, since a compaction that merged them away would also explain
-/// that.
+/// Whether `landed`, the list a commit attempt wrote and saw land before its
+/// pointer swap reported a lost race, was published after all: the swap's
+/// answer may have been lost. Asked once the attempt has returned and the
+/// manifest has been reloaded, with `current` the lineage of the list the
+/// pointer named then. The answer is final by then: a pointer's etag never
+/// returns to an earlier value and a read sees the last write, so a reissue
+/// refused by the etag it expected means the first swap already landed or
+/// never will.
 ///
-/// `current` is the list the commit has just loaded, so the walk reads
-/// nothing when that list settles it: when it is one of `own`, or when it was
-/// built on a list older than all of them, as when a peer's commit skipped
-/// past a list this commit wrote and swapped first. Otherwise it reads one
-/// list per step, decoding its id, parent and token and dropping the rest,
-/// until it meets one of `own` or a parent older than all of them.
-/// [`CommitError::OutcomeUnknown`] when the history cannot be followed that
-/// far: a list that cannot be read, or one written before lists named their
-/// parent.
-pub(crate) async fn published_own_list(
+/// The walk follows the table's published history, the lists the pointer has
+/// named, back from `current` through each list's parent. `current` settles the
+/// usual cases with no read: it is `landed`, it was built on `landed`, it is
+/// older than `landed`, or it was built on a list older than `landed`, as when a
+/// peer's commit stepped over it. Otherwise each step reads one list and decodes
+/// only its id, parent and token. The walk ends at a list built on `landed`'s
+/// id, so published, or at a parent older than it, when the history stepped
+/// over it. A list built on `landed`'s id settles it without reading `landed`
+/// back: the pointer named the list at that id, and that list is `landed`, since
+/// the commit created it there and no commit takes an id a list already holds.
+///
+/// Where the table's own history ends first, at a list an older engine wrote
+/// without naming its parent or one a sweep has reclaimed, or where there is no
+/// list at all, the answer is no, and the commit retries as it did before lists
+/// named their parent. [`CommitError::OutcomeUnknown`] when storage fails a
+/// read: whether the commit published is then unknown.
+pub(crate) async fn landed_list_published(
     storage: &dyn StorageProvider,
-    current: ListLineage,
-    own: &[(u64, Uuid)],
+    current: Option<ListLineage>,
+    landed: (u64, Uuid),
 ) -> Result<bool, CommitError> {
-    // The pointer has not reached any of `own`: none of them was published.
-    let Some(oldest) = own
-        .iter()
-        .map(|&(id, _)| id)
-        .min()
-        .filter(|&oldest| oldest <= current.manifest_id)
-    else {
+    let (landed_id, _) = landed;
+    let Some(mut list) = current else {
         return Ok(false);
     };
-    let mut list = current;
     loop {
-        if own.contains(&(list.manifest_id, list.commit_token)) {
+        if (list.manifest_id, list.commit_token) == landed {
             return Ok(true);
         }
         let parent = match list.parent_manifest_id {
-            Some(parent) if parent < oldest => return Ok(false),
+            _ if list.manifest_id < landed_id => return Ok(false),
+            Some(parent) if parent < landed_id => return Ok(false),
+            Some(parent) if parent == landed_id => return Ok(true),
             // A list is built on an older one, so a healthy table never names
             // a parent at or past the list's own id; stop rather than loop.
             Some(parent) if parent < list.manifest_id => parent,
@@ -4131,17 +4136,32 @@ pub(crate) async fn published_own_list(
                     &"its parent is not older",
                 ));
             }
-            None => return Err(outcome_unknown(list.manifest_id, &"it names no parent")),
+            None => return Ok(history_ends(list.manifest_id, &"it names no parent")),
         };
-        let (bytes, _) = storage
-            .get(&manifest_uri(parent))
-            .await
-            .map_err(|e| outcome_unknown(parent, &e))?;
+        let bytes = match storage.get(&manifest_uri(parent)).await {
+            Ok((bytes, _)) => bytes,
+            Err(StorageError::NotFound { .. }) => {
+                return Ok(history_ends(parent, &"it was reclaimed"));
+            }
+            Err(e) => return Err(outcome_unknown(parent, &e)),
+        };
         list = decode_lineage(&bytes).map_err(|e| outcome_unknown(parent, &e))?;
     }
 }
 
-/// The error a [`published_own_list`] walk ends with when list `id` stops it.
+/// A [`landed_list_published`] walk's answer where the history it follows ends
+/// at list `id` short of the landed list: not published, as a commit judged
+/// before lists named their parent.
+fn history_ends(id: u64, why: &dyn Display) -> bool {
+    warn!(
+        manifest_id = id,
+        %why,
+        "a commit's history check ended early; retrying as for a lost race"
+    );
+    false
+}
+
+/// The error a [`landed_list_published`] walk ends with when list `id` stops it.
 fn outcome_unknown(id: u64, why: &dyn Display) -> CommitError {
     CommitError::OutcomeUnknown(format!(
         "the table's history could not be followed past list {id}: {why}"
@@ -8478,7 +8498,7 @@ mod tests {
         supertable::{
             Supertable,
             manifest::{
-                commit::{MANIFEST_DIR, PartWriteResult, write_manifest_part, write_part_bytes},
+                commit::{PartWriteResult, write_manifest_part, write_part_bytes},
                 list::{CellRoutingParams, Manifest, PartitionStrategy},
                 rollups::MANIFEST_ROLLUPS_DIR,
                 summaries::{
@@ -17818,15 +17838,20 @@ mod tests {
         }
     }
 
-    /// Lists in the history the walk tests build, past any read-ahead window,
-    /// so a walk from the newest to an own list takes many steps.
+    /// Lists in the history the walk tests build, so a walk from the newest
+    /// back to the landed list takes many steps.
     const WALK_HISTORY_LISTS: u64 = 40;
-    /// The id of the list a commit's first attempt published in those tests.
-    const OWN_PUBLISHED_ID: u64 = 5;
-    /// Commit tokens of the lists in those tests: this commit's, and every
+    /// The id of the list a commit attempt landed in those tests.
+    const LANDED_ID: u64 = 5;
+    /// Commit tokens of the lists in those tests: the commit's own, and every
     /// other writer's.
     const OWN_TOKEN: u128 = 0xA11CE;
     const PEER_TOKEN: u128 = 0xB0B;
+
+    /// The list the walk tests' commit landed.
+    fn landed() -> (u64, Uuid) {
+        (LANDED_ID, Uuid::from_u128(OWN_TOKEN))
+    }
 
     /// A list at `id`, built on `parent`, carrying `token`.
     fn lineage_list(id: u64, parent: Option<u64>, token: u128) -> list::Manifest {
@@ -17837,144 +17862,183 @@ mod tests {
         list
     }
 
-    /// Store `lists` on `storage`, each under its own id.
-    async fn store_lists(storage: &dyn StorageProvider, lists: &[list::Manifest]) {
-        for list in lists {
-            write_manifest(storage, list).await.expect("write list");
-        }
-    }
-
-    /// A published history 1..=`WALK_HISTORY_LISTS`, each list built on the
-    /// one before except where `parent_of` says otherwise, on local storage
-    /// behind a [`FaultStorage`]; returns the newest list's lineage.
+    /// Lists 1..=`WALK_HISTORY_LISTS`, each built on the one before except
+    /// where `parent_of` says otherwise and carrying `token_of` its id, on
+    /// metered local storage behind a [`FaultStorage`]. Returns the lineage of
+    /// the list at `current_at`, as a reload would hold it in memory; the meter
+    /// traces the reads from then on.
     async fn stored_history(
         directory: &TempDir,
         parent_of: impl Fn(u64) -> Option<u64>,
         token_of: impl Fn(u64) -> u128,
-    ) -> (Arc<FaultStorage>, ListLineage) {
-        let local: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
-        let lists: Vec<list::Manifest> = (1..=WALK_HISTORY_LISTS)
-            .map(|id| lineage_list(id, parent_of(id), token_of(id)))
-            .collect();
-        store_lists(local.as_ref(), &lists).await;
-        let newest = lists.last().map(ListLineage::of).expect("a history");
-        (FaultStorage::wrap(local), newest)
-    }
-
-    #[tokio::test]
-    async fn the_walk_finds_its_own_list_far_back_past_unpublished_ones() {
-        // Lists 6 and 20 landed but lost their swaps, one of them this
-        // commit's own later attempt; the history steps over both. The walk
-        // finds the own list at 5 without reading either.
-        const OWN_ORPHAN_ID: u64 = OWN_PUBLISHED_ID + 1;
-        const PEER_ORPHAN_ID: u64 = 20;
-        let directory = TempDir::new().expect("tempdir");
-        let (faults, newest) = stored_history(
-            &directory,
-            |id| match id {
-                OWN_ORPHAN_ID | PEER_ORPHAN_ID => Some(id - 2),
-                id if id == OWN_ORPHAN_ID + 1 || id == PEER_ORPHAN_ID + 1 => Some(id - 2),
-                id => id.checked_sub(1),
-            },
-            |id| match id {
-                OWN_PUBLISHED_ID | OWN_ORPHAN_ID => OWN_TOKEN,
-                _ => PEER_TOKEN,
-            },
-        )
-        .await;
-        for orphan in [OWN_ORPHAN_ID, PEER_ORPHAN_ID] {
-            faults.fail(FaultOp::Get, &manifest_uri(orphan), usize::MAX);
+        current_at: u64,
+    ) -> (Arc<FaultStorage>, Arc<UsageMeter>, ListLineage) {
+        let meter = UsageMeter::new();
+        let local: Arc<dyn StorageProvider> = Arc::new(
+            LocalFsStorageProvider::new_with_meter(directory.path(), Arc::clone(&meter))
+                .expect("provider"),
+        );
+        for id in 1..=WALK_HISTORY_LISTS {
+            let list = lineage_list(id, parent_of(id), token_of(id));
+            write_manifest(local.as_ref(), &list)
+                .await
+                .expect("write list");
         }
-        let own = [
-            (OWN_PUBLISHED_ID, Uuid::from_u128(OWN_TOKEN)),
-            (OWN_ORPHAN_ID, Uuid::from_u128(OWN_TOKEN)),
-        ];
-        assert!(
-            published_own_list(faults.as_ref(), newest, &own)
-                .await
-                .expect("the history is whole")
-        );
-        assert_eq!(faults.fired(), 0, "no list off the history was read");
+        let current = ListLineage::of(&lineage_list(
+            current_at,
+            parent_of(current_at),
+            token_of(current_at),
+        ));
+        meter.start_trace();
+        (FaultStorage::wrap(local), meter, current)
+    }
+
+    /// The token of every list but the landed one.
+    fn peer_token_but_landed(id: u64) -> u128 {
+        if id == LANDED_ID {
+            OWN_TOKEN
+        } else {
+            PEER_TOKEN
+        }
+    }
+
+    /// The objects read since the last call, in order.
+    fn reads(meter: &UsageMeter) -> Vec<String> {
+        meter.take_trace().into_iter().map(|get| get.uri).collect()
     }
 
     #[tokio::test]
-    async fn the_walk_rules_out_an_own_list_the_history_steps_over() {
-        // The own list at 5 landed, and a peer skipped past it and swapped
-        // first: list 6 is built on 4. From the newest list the walk ends at
-        // 4. From list 6 itself, the list a commit has just loaded after
-        // losing that race, it ends without a read; the same holds when the
-        // loaded list is the own one.
+    async fn the_walk_finds_the_landed_list_far_back_past_lists_off_the_history() {
+        // Lists 6 and 20 landed but lost their swaps, so the history steps
+        // over both. From the reloaded list at the head, the walk reaches the
+        // list built on the landed list at 5 reading one list per step on the
+        // history, and neither of those nor the landed list itself.
+        const ORPHANS: [u64; 2] = [LANDED_ID + 1, 20];
         let directory = TempDir::new().expect("tempdir");
-        let (faults, newest) = stored_history(
+        let (faults, meter, current) = stored_history(
             &directory,
-            |id| match id {
-                id if id == OWN_PUBLISHED_ID + 1 => Some(id - 2),
-                id => id.checked_sub(1),
-            },
             |id| {
-                if id == OWN_PUBLISHED_ID {
-                    OWN_TOKEN
-                } else {
-                    PEER_TOKEN
-                }
+                let stepped_over = ORPHANS
+                    .iter()
+                    .any(|&orphan| id == orphan || id == orphan + 1);
+                id.checked_sub(if stepped_over { 2 } else { 1 })
             },
+            peer_token_but_landed,
+            WALK_HISTORY_LISTS,
         )
         .await;
-        let own = [(OWN_PUBLISHED_ID, Uuid::from_u128(OWN_TOKEN))];
+        for unread in ORPHANS.into_iter().chain([LANDED_ID]) {
+            faults.fail(FaultOp::Get, &manifest_uri(unread), usize::MAX);
+        }
         assert!(
-            !published_own_list(faults.as_ref(), newest, &own)
+            landed_list_published(faults.as_ref(), Some(current), landed())
                 .await
                 .expect("the history is whole")
         );
-        faults.fail(FaultOp::Get, MANIFEST_DIR, usize::MAX);
-        let skipped_past = ListLineage::of(&lineage_list(
-            OWN_PUBLISHED_ID + 1,
-            Some(OWN_PUBLISHED_ID - 1),
-            PEER_TOKEN,
-        ));
-        assert!(
-            !published_own_list(faults.as_ref(), skipped_past, &own)
-                .await
-                .expect("settled from the loaded list")
+        assert_eq!(
+            faults.fired(),
+            0,
+            "no list off the history, nor the landed one, was read"
         );
-        let own_loaded = ListLineage::of(&lineage_list(
-            OWN_PUBLISHED_ID,
-            Some(OWN_PUBLISHED_ID - 1),
-            OWN_TOKEN,
-        ));
-        assert!(
-            published_own_list(faults.as_ref(), own_loaded, &own)
-                .await
-                .expect("settled from the loaded list")
-        );
-        assert_eq!(faults.fired(), 0, "the loaded list settled both");
+        let expected: Vec<String> = (LANDED_ID + 1..WALK_HISTORY_LISTS)
+            .filter(|id| !ORPHANS.contains(id))
+            .rev()
+            .map(manifest_uri)
+            .collect();
+        assert_eq!(reads(&meter), expected);
     }
 
     #[tokio::test]
-    async fn the_walk_reports_unknown_where_the_history_stops() {
-        // A list written before lists named their parent stops the walk, and
-        // so does one it cannot read: either way the commit cannot tell.
+    async fn the_reloaded_list_settles_the_usual_cases_without_a_read() {
+        // A reload holding no list, or one short of the landed list, means
+        // nothing was published; the landed list itself, or one built on it,
+        // means the commit's own swap went through; a list built on one older
+        // than the landed list means a peer stepped over it. None of these
+        // reads a list.
+        let built_on_one_before = |id: u64| id.checked_sub(1);
+        let peer_stepped_over = |id: u64| id.checked_sub(if id == LANDED_ID + 1 { 2 } else { 1 });
+        let cases: [(&str, &dyn Fn(u64) -> Option<u64>, Option<u64>, bool); 5] = [
+            ("no list loaded", &built_on_one_before, None, false),
+            (
+                "loaded short of the landed list",
+                &built_on_one_before,
+                Some(LANDED_ID - 1),
+                false,
+            ),
+            (
+                "loaded the landed list",
+                &built_on_one_before,
+                Some(LANDED_ID),
+                true,
+            ),
+            (
+                "built on the landed list",
+                &built_on_one_before,
+                Some(LANDED_ID + 1),
+                true,
+            ),
+            (
+                "a peer stepped over it",
+                &peer_stepped_over,
+                Some(LANDED_ID + 1),
+                false,
+            ),
+        ];
+        for (case, parent_of, current_at, published) in cases {
+            let directory = TempDir::new().expect("tempdir");
+            let (faults, meter, current) = stored_history(
+                &directory,
+                parent_of,
+                peer_token_but_landed,
+                current_at.unwrap_or(LANDED_ID),
+            )
+            .await;
+            let current = current_at.map(|_| current);
+            let answer = landed_list_published(faults.as_ref(), current, landed())
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(answer, published, "{case}");
+            assert_eq!(reads(&meter), Vec::<String>::new(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_walk_answers_where_the_history_stops() {
+        // Where the table's history ends short of the landed list, at a list
+        // written before lists named their parent or at one a sweep reclaimed,
+        // the walk says not published, so the commit retries as it did before
+        // lists named their parent. Where storage fails a list read, the
+        // commit cannot tell.
         const PARENTLESS_ID: u64 = 30;
         const UNREADABLE_ID: u64 = 35;
-        let own = [(OWN_PUBLISHED_ID, Uuid::from_u128(OWN_TOKEN))];
+        const RECLAIMED_ID: u64 = 38;
         let directory = TempDir::new().expect("tempdir");
-        let (faults, newest) = stored_history(
+        let (faults, _meter, current) = stored_history(
             &directory,
             |id| (id != PARENTLESS_ID).then(|| id - 1),
             |_| PEER_TOKEN,
+            WALK_HISTORY_LISTS,
         )
         .await;
-        for (stopped_at, arm) in [(PARENTLESS_ID, false), (UNREADABLE_ID, true)] {
-            if arm {
-                faults.fail(FaultOp::Get, &manifest_uri(UNREADABLE_ID), usize::MAX);
+        let walk = || landed_list_published(faults.as_ref(), Some(current), landed());
+        let parentless = walk().await;
+        assert!(matches!(parentless, Ok(false)), "{parentless:?}");
+        faults.fail(FaultOp::Get, &manifest_uri(UNREADABLE_ID), usize::MAX);
+        match walk().await {
+            Err(CommitError::OutcomeUnknown(message)) => {
+                assert!(
+                    message.contains(&format!("list {UNREADABLE_ID}")),
+                    "{message}"
+                )
             }
-            match published_own_list(faults.as_ref(), newest, &own).await {
-                Err(CommitError::OutcomeUnknown(message)) => {
-                    assert!(message.contains(&format!("list {stopped_at}")), "{message}")
-                }
-                other => panic!("expected an unknown outcome at {stopped_at}, got {other:?}"),
-            }
+            other => panic!("expected an unknown outcome at {UNREADABLE_ID}, got {other:?}"),
         }
+        faults.clear();
+        faults
+            .delete(&manifest_uri(RECLAIMED_ID))
+            .await
+            .expect("reclaim a list");
+        let reclaimed = walk().await;
+        assert!(matches!(reclaimed, Ok(false)), "{reclaimed:?}");
     }
 }

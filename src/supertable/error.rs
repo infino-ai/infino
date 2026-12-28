@@ -279,6 +279,7 @@ impl BuildError {
             BuildError::WriteContention => BuildError::WriteContention,
             BuildError::SupertableInUse => BuildError::SupertableInUse,
             BuildError::Fenced(message) => BuildError::Fenced(message.clone()),
+            BuildError::OutcomeUnknown(message) => BuildError::OutcomeUnknown(message.clone()),
             other => BuildError::Store(other.to_string()),
         }
     }
@@ -513,6 +514,16 @@ impl CommitError {
         match self {
             CommitError::Fenced(_) => true,
             CommitError::Build(b) => b.is_fenced(),
+            _ => false,
+        }
+    }
+
+    /// True when the commit cannot tell whether it published: its rows may be
+    /// in the table.
+    pub(crate) fn is_outcome_unknown(&self) -> bool {
+        match self {
+            CommitError::OutcomeUnknown(_) => true,
+            CommitError::Build(b) => matches!(b, BuildError::OutcomeUnknown(_)),
             _ => false,
         }
     }
