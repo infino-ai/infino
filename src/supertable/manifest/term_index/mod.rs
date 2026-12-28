@@ -575,13 +575,18 @@ fn object_hash(uri: &str) -> Option<ContentHash> {
 
 /// Storage URIs of every slice and tier object `root` names.
 pub(crate) fn object_uris(root: &Root) -> impl Iterator<Item = String> + '_ {
+    objects(root).map(|(uri, _)| uri)
+}
+
+/// [`object_uris`], each with its content hash.
+fn objects(root: &Root) -> impl Iterator<Item = (String, ContentHash)> + '_ {
     root.layers
         .iter()
         .flat_map(|layer| &layer.slices)
         .flat_map(|slice| {
             [
-                Some(slice_uri(&slice.content_hash)),
-                slice.tier.as_ref().map(tier_uri),
+                Some((slice_uri(&slice.content_hash), slice.content_hash)),
+                slice.tier.as_ref().map(|tier| (tier_uri(tier), *tier)),
             ]
             .into_iter()
             .flatten()
@@ -1541,8 +1546,8 @@ pub(crate) struct ReservedLayer {
     checked_at: Instant,
 }
 
-/// How long a layer's own uploads are trusted before [`ReservedLayer::refresh`] checks them. Longer
-/// than [`writer::REUSABLE_COPY_AGE`], so a commit that waits its turn does not upload its layer
+/// How long a retry trusts its own uploads before [`refresh_old_copies`] checks them. Longer than
+/// [`writer::REUSABLE_COPY_AGE`], so a commit that waits its turn does not upload its layer
 /// twice. Short enough to leave the commit about half of the reclaim grace to land.
 const LAYER_RECHECK_AGE: Duration = Duration::from_secs(2 * 60);
 
@@ -1558,6 +1563,65 @@ async fn refresh_old_copy(
         writer::overwrite_content(storage, uri, bytes).await?;
     }
     Ok(())
+}
+
+/// Upload again those of a retry's own `objects` that are old enough for another process's sweep to
+/// delete before a commit names them. `false` when one is gone or its bytes are wrong, and they
+/// have to be built again. Objects checked within [`LAYER_RECHECK_AGE`] are not checked again.
+async fn refresh_old_copies(
+    storage: &Arc<dyn StorageProvider>,
+    checked_at: &mut Instant,
+    objects: impl Iterator<Item = (String, ContentHash)>,
+) -> Result<bool, TermIndexError> {
+    if checked_at.elapsed() < LAYER_RECHECK_AGE {
+        return Ok(true);
+    }
+    let now = Instant::now();
+    let jobs = objects.map(|(uri, hash)| {
+        let storage = Arc::clone(storage);
+        async move { refresh_old_copy(storage.as_ref(), &uri, &hash).await }
+    });
+    match run_bounded(SLICE_WRITE_CONCURRENCY, "object refresh", jobs).await {
+        Ok(()) => {
+            *checked_at = now;
+            Ok(true)
+        }
+        Err(
+            TermIndexError::Storage(StorageError::NotFound { .. }) | TermIndexError::HashMismatch,
+        ) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// A fold kept across its publish's retries: the root it was made of, and the folded root.
+pub(crate) struct KeptFold {
+    pub(crate) prior: Root,
+    pub(crate) folded: Root,
+    /// When the fold's own objects were last known to be recent.
+    pub(crate) checked_at: Instant,
+}
+
+impl KeptFold {
+    /// The fold with the commits that landed since stacked on it (see [`rebase`]), its own old
+    /// objects uploaded again. `None` when it has to be folded again.
+    pub(crate) async fn stack_on(
+        mut self,
+        storage: &Arc<dyn StorageProvider>,
+        current: &Root,
+    ) -> Result<Option<Self>, TermIndexError> {
+        let Some(folded) = rebase(&self.folded, &self.prior, current) else {
+            return Ok(None);
+        };
+        // What the current root names is live, so no sweep deletes it.
+        let live: HashSet<String> = object_uris(current).collect();
+        let own = objects(&folded).filter(|(uri, _)| !live.contains(uri));
+        let recent = refresh_old_copies(storage, &mut self.checked_at, own).await?;
+        Ok(recent.then(|| Self {
+            prior: current.clone(),
+            folded,
+            checked_at: self.checked_at,
+        }))
+    }
 }
 
 /// The slice and tier objects of a layer, by content hash.
@@ -1576,35 +1640,14 @@ impl ReservedLayer {
             .map(|(hash, _)| *hash)
     }
 
-    /// Upload again the layer's stored objects that are old enough for another process's sweep to
-    /// delete before a commit names them. `false` when one is gone or its bytes are wrong, and the
-    /// layer has to be built again. A layer checked within [`LAYER_RECHECK_AGE`] is not checked
-    /// again.
+    /// [`refresh_old_copies`] of the layer's objects.
     async fn refresh(
         &mut self,
         storage: &Arc<dyn StorageProvider>,
     ) -> Result<bool, TermIndexError> {
-        if self.checked_at.elapsed() < LAYER_RECHECK_AGE {
-            return Ok(true);
-        }
-        let checked_at = Instant::now();
         let slices = self.bytes.slices.iter().map(|(h, _)| (slice_uri(h), *h));
         let tiers = self.bytes.tiers.iter().map(|(h, _)| (tier_uri(h), *h));
-        let jobs = slices.chain(tiers).map(|(uri, hash)| {
-            let storage = Arc::clone(storage);
-            async move { refresh_old_copy(storage.as_ref(), &uri, &hash).await }
-        });
-        match run_bounded(SLICE_WRITE_CONCURRENCY, "object refresh", jobs).await {
-            Ok(()) => {
-                self.checked_at = checked_at;
-                Ok(true)
-            }
-            Err(
-                TermIndexError::Storage(StorageError::NotFound { .. })
-                | TermIndexError::HashMismatch,
-            ) => Ok(false),
-            Err(error) => Err(error),
-        }
+        refresh_old_copies(storage, &mut self.checked_at, slices.chain(tiers)).await
     }
 
     /// Whether it was built from `contributions`, in their order.
@@ -16692,6 +16735,119 @@ mod tests {
             put(false).await.elapsed().expect("age") < writer::REUSABLE_COPY_AGE,
             "an old copy is uploaded again"
         );
+    }
+
+    /// An old stored copy of a root is uploaded again when a commit writes that root.
+    #[tokio::test]
+    async fn an_old_stored_root_is_uploaded_again() {
+        let dir = TempDir::new().expect("tempdir");
+        let (store_dir, local, root) = store_with_base(&dir, &BuildPolicy::default()).await;
+        let reference = write_root(local.as_ref(), &root).await.expect("write");
+        age_copy(&store_dir, &reference.uri);
+
+        write_root(local.as_ref(), &root)
+            .await
+            .expect("write again");
+
+        let stored = local.head(&reference.uri).await.expect("stored");
+        assert!(
+            !writer::is_old_copy(&stored),
+            "the old root is uploaded again"
+        );
+    }
+
+    /// A merge that cuts an object its inputs hold does not upload it again, however old the copy
+    /// is: the current root names it.
+    #[tokio::test]
+    async fn a_merge_does_not_upload_an_object_the_current_root_names() {
+        let dir = TempDir::new().expect("tempdir");
+        let policy = BuildPolicy::default();
+        let (store_dir, local, base) = store_with_base(&dir, &policy).await;
+        let root = commit_delta(&dir, &local, base.clone(), 2, false, &policy).await;
+        assert_eq!(root.layers.len(), 2, "nothing folded yet");
+        let old: Vec<(String, SystemTime)> = object_uris(&root)
+            .map(|uri| {
+                let old = age_copy(&store_dir, &uri);
+                (uri, old)
+            })
+            .collect();
+
+        // The second superfile is gone, so the merge cuts the first layer's objects again.
+        let merged = fold_layers(
+            &local,
+            &root.layers,
+            &[Some(0), None],
+            &policy,
+            &FoldIo::default(),
+            &HashSet::new(),
+            None,
+        )
+        .await
+        .expect("merge");
+
+        assert_eq!(merged.slices, base.layers[0].slices, "the same objects");
+        for (uri, old) in old {
+            let stored = local.head(&uri).await.expect("stored");
+            assert_eq!(stored.last_modified, old, "{uri} was uploaded again");
+        }
+    }
+
+    /// A fold whose publish is retried late uploads its own old objects again, not those the
+    /// current root names, and is folded again when one is gone.
+    #[tokio::test]
+    async fn a_late_retry_refreshes_the_old_objects_of_its_kept_fold() {
+        let dir = TempDir::new().expect("tempdir");
+        let policy = BuildPolicy::default();
+        let (store_dir, local, prior) = store_with_base(&dir, &policy).await;
+        let own =
+            build(&[contribution(&dir, 1, &[("body", "folded", 1)])], &policy).expect("build");
+        let folded = own.root.clone();
+        write_built(&local, own).await.expect("write the fold");
+        let current = commit_delta(&dir, &local, prior.clone(), 2, false, &policy).await;
+        let live: Vec<String> = object_uris(&current).collect();
+        let own: Vec<String> = object_uris(&folded).collect();
+        assert!(own.iter().all(|uri| !live.contains(uri)));
+        let old: Vec<SystemTime> = live.iter().map(|uri| age_copy(&store_dir, uri)).collect();
+        for uri in &own {
+            age_copy(&store_dir, uri);
+        }
+        let retry = async |age| {
+            let kept = KeptFold {
+                prior: prior.clone(),
+                folded: folded.clone(),
+                checked_at: Instant::now()
+                    .checked_sub(age)
+                    .expect("the clock goes back"),
+            };
+            kept.stack_on(&local, &current).await.expect("retry")
+        };
+
+        retry(writer::REUSABLE_COPY_AGE * 2).await.expect("kept");
+        for uri in &own {
+            let stored = local.head(uri).await.expect("stored");
+            assert!(writer::is_old_copy(&stored), "{uri} was checked too soon");
+        }
+
+        let stacked = retry(OLD_COPY_AGE).await.expect("kept");
+        assert_eq!(
+            Some(&stacked.folded),
+            rebase(&folded, &prior, &current).as_ref()
+        );
+        assert!(
+            stacked.checked_at.elapsed() < LAYER_RECHECK_AGE,
+            "checked just now"
+        );
+        for uri in &own {
+            let stored = local.head(uri).await.expect("stored");
+            assert!(!writer::is_old_copy(&stored), "{uri} is uploaded again");
+        }
+        for (uri, old) in live.iter().zip(old) {
+            let stored = local.head(uri).await.expect("stored");
+            assert_eq!(stored.last_modified, old, "{uri} is live");
+        }
+
+        local.delete(&own[0]).await.expect("another sweep");
+        assert!(retry(OLD_COPY_AGE).await.is_none(), "folded again");
     }
 
     /// A commit that retries with the layer it kept uploads the layer's objects again once they are

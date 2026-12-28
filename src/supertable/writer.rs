@@ -209,8 +209,8 @@ use crate::{
             part::{self as part_mod, PartId},
             superfile_stem,
             term_index::{
-                self, Contribution as TermContribution, ReservedLayer, ReservedSegment, Root,
-                RootObjects, RootToWrite, TermIndexError,
+                self, Contribution as TermContribution, KeptFold, ReservedLayer, ReservedSegment,
+                Root, RootObjects, RootToWrite, TermIndexError,
             },
         },
         mutations::{
@@ -16304,13 +16304,6 @@ impl Drop for Prefetch {
     }
 }
 
-/// A fold kept across its publish's retries: the root it was made of, and
-/// the folded root (see `term_index::rebase`).
-struct KeptFold {
-    prior: Root,
-    folded: Root,
-}
-
 /// Keep the table-level term index (see `manifest::term_index`) whole and
 /// its layers few, with the machinery commits use, in steps of bounded
 /// size, each published on a successor manifest. Maintenance-only: optimize
@@ -16442,11 +16435,11 @@ pub(in crate::supertable) async fn stamp_term_index(
                 budget.get_or_init(|| 2 * batches + root.layers.len() + 1);
                 if missing.is_empty() {
                     let kept = kept_fold.lock().expect("kept fold").take();
-                    if let Some(rebased) =
-                        kept.and_then(|kept| term_index::rebase(&kept.folded, &kept.prior, &root))
+                    if let Some(kept) = kept
+                        && let Some(stacked) = kept.stack_on(storage, &root).await?
                     {
                         info!("term index: a fold lost its publish to commits; stacked them on it");
-                        let reference = write_fold(storage, kept_fold, root, rebased).await?;
+                        let reference = write_fold(storage, kept_fold, stacked).await?;
                         published.store(true, Ordering::Relaxed);
                         return Ok(Some(old.with_term_index(reference, true)));
                     }
@@ -16564,6 +16557,8 @@ pub(in crate::supertable) async fn stamp_term_index(
                             "term index fold plan"
                         );
                         let output_at = fold.run().start;
+                        // Before the first upload, so no object is older than this says.
+                        let checked_at = Instant::now();
                         let span = detail_span!("term_index.fold", layers = root.layers.len());
                         let result = term_index::fold_at_optimize(storage, &root, fold, &policy, &io, pool)
                             .instrument(span)
@@ -16582,7 +16577,12 @@ pub(in crate::supertable) async fn stamp_term_index(
                                     .flat_map(|slice| [Some(slice.content_hash), slice.tier])
                                     .flatten()
                                     .collect();
-                                let reference = write_fold(storage, kept_fold, root, folded).await?;
+                                let made = KeptFold {
+                                    prior: root,
+                                    folded,
+                                    checked_at,
+                                };
+                                let reference = write_fold(storage, kept_fold, made).await?;
                                 seen.lock().expect("term-index objects seen").extend(written);
                                 renumbered.fetch_or(renumbers, Ordering::Relaxed);
                                 published.store(true, Ordering::Relaxed);
@@ -16681,17 +16681,16 @@ fn unlisted(root: &Root, entries: &[Arc<SuperfileEntry>]) -> Vec<Arc<SuperfileEn
         .collect()
 }
 
-/// Write `folded`, a fold made of `prior`, and keep both in `kept` for a
-/// retry should its publish lose to a commit.
+/// Write the root of `fold`, and keep the fold in `kept` for a retry should
+/// its publish lose to a commit.
 #[cfg_attr(feature = "detailed-tracing", tracing::instrument(skip_all))]
 async fn write_fold(
     storage: &Arc<dyn StorageProvider>,
     kept: &Mutex<Option<KeptFold>>,
-    prior: Root,
-    folded: Root,
+    fold: KeptFold,
 ) -> Result<RoutingRef, TermIndexError> {
-    let reference = term_index::write_root(storage.as_ref(), &folded).await?;
-    *kept.lock().expect("kept fold") = Some(KeptFold { prior, folded });
+    let reference = term_index::write_root(storage.as_ref(), &fold.folded).await?;
+    *kept.lock().expect("kept fold") = Some(fold);
     Ok(reference)
 }
 
@@ -19441,6 +19440,7 @@ mod tests {
             mpsc::{self, RecvTimeoutError},
         },
         thread,
+        time::SystemTime,
         time::{Duration, Instant, UNIX_EPOCH},
     };
 
@@ -20614,6 +20614,8 @@ mod tests {
         held_puts: &'static [usize],
         /// A HEAD of an object named with `held` fails.
         head_fails: bool,
+        /// Every `put_atomic` of an object named with `held` fails, retries spent.
+        puts_fail: bool,
     }
 
     impl HeldFirstPutStorage {
@@ -20629,6 +20631,7 @@ mod tests {
                 first_fails: false,
                 held_puts: &[],
                 head_fails: false,
+                puts_fail: false,
             }
         }
     }
@@ -20653,6 +20656,12 @@ mod tests {
             bytes: Bytes,
         ) -> Result<Option<String>, StorageError> {
             if uri.contains(self.held) {
+                if self.puts_fail {
+                    return Err(StorageError::TransientExhausted {
+                        uri: uri.into(),
+                        source: "PUT refused by the test".into(),
+                    });
+                }
                 let nth = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
                 let first = self.first.swap(false, Ordering::SeqCst);
                 match (first, self.first_lands_after) {
@@ -20699,6 +20708,63 @@ mod tests {
         async fn delete(&self, uri: &str) -> Result<(), StorageError> {
             self.inner.delete(uri).await
         }
+    }
+
+    /// Store an object as [`put_content_fresh`] finds it: under `dir`, `age` old.
+    async fn stored_copy(dir: &TempDir, bytes: &'static [u8], age: Duration) -> RoutingRef {
+        let local = LocalFsStorageProvider::new(dir.path()).expect("provider");
+        let uri_for = |hash: &part_mod::ContentHash| format!("hedged/{hash}");
+        let reference = put_content_addressed(&local, uri_for, Bytes::from_static(bytes))
+            .await
+            .expect("stored");
+        File::options()
+            .write(true)
+            .open(dir.path().join(&reference.uri))
+            .expect("open")
+            .set_modified(SystemTime::now() - age)
+            .expect("age the copy");
+        reference
+    }
+
+    /// A copy found stored after a failed PUT may be an old one another process is about to delete,
+    /// so its age counts too.
+    #[tokio::test(start_paused = true)]
+    async fn an_old_copy_found_after_a_failed_put_is_uploaded_again() {
+        let dir = TempDir::new().expect("tempdir");
+        let bytes = b"bytes";
+        let reference = stored_copy(&dir, bytes, REUSABLE_COPY_AGE * 2).await;
+        let storage = HeldFirstPutStorage {
+            first: AtomicBool::new(false),
+            puts_fail: true,
+            ..HeldFirstPutStorage::new(&dir, "hedged")
+        };
+
+        put_content_fresh(&storage, reference.clone(), Bytes::from_static(bytes))
+            .await
+            .expect("the object is stored");
+
+        let stored = storage.inner.head(&reference.uri).await.expect("stored");
+        assert!(!is_old_copy(&stored), "the old copy is uploaded again");
+    }
+
+    /// A stored copy whose age cannot be read may be an old one, so it is uploaded again.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_that_cannot_be_checked_is_uploaded_again() {
+        let dir = TempDir::new().expect("tempdir");
+        let bytes = b"bytes";
+        let reference = stored_copy(&dir, bytes, REUSABLE_COPY_AGE * 2).await;
+        let storage = HeldFirstPutStorage {
+            first: AtomicBool::new(false),
+            head_fails: true,
+            ..HeldFirstPutStorage::new(&dir, "hedged")
+        };
+
+        put_content_fresh(&storage, reference.clone(), Bytes::from_static(bytes))
+            .await
+            .expect("the object is stored");
+
+        let stored = storage.inner.head(&reference.uri).await.expect("stored");
+        assert!(!is_old_copy(&stored), "the copy is uploaded again");
     }
 
     /// Uploading an old copy again is hedged like its first upload.
