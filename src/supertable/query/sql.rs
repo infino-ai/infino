@@ -92,6 +92,7 @@ use datafusion::{
     optimizer::simplify_expressions::ExprSimplifier,
 };
 use futures::future::try_join_all;
+use parquet::file::metadata::ParquetMetaData;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -102,6 +103,7 @@ use crate::{
     InfinoError,
     memory::{ConnectionMemoryBudget, Reclaim, Reservation, SqlSpill, budgeted_session_context},
     runtime_metrics::op_stats::{self, OpStatsCollector},
+    superfile::SuperfileReader,
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
@@ -109,8 +111,8 @@ use crate::{
         query::{
             SuperfileHit,
             covered_agg::{
-                CoveredAggregateRewrite, LiveTermCounts, is_keyword_column, lone_not_null_column,
-                non_null_count, prepare_aggregate_inputs, term_count_inputs,
+                CoveredAggregateRewrite, LiveTermCounts, element_count_files, is_keyword_column,
+                lone_not_null_column, non_null_count, prepare_aggregate_inputs, term_count_inputs,
                 term_counts_worth_reading, value_counts_from_statistics,
             },
             dispatch::{tag_hits, tombstone_deny_set},
@@ -130,6 +132,7 @@ use crate::{
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
             sorted::{MAX_WALKED_ROWS, WINDOW_GROWTH, WINDOW_MARGIN},
+            superfile_reader::superfile_reader,
             text_match::{BindTextMatch, holds_text_match, register_text_match},
             typed_path_agg::TypedPathStatsAggregate,
             word_distance::WordDistanceRewrite,
@@ -287,6 +290,27 @@ fn value_counts_batch(
     )
     .map(Some)
     .map_err(QueryError::internal)
+}
+
+/// Whether the footer proves that no list of `column` holds a null element:
+/// the elements cannot be null, or every row group counts none at the level a
+/// null element is written at, one below a value's.
+fn holds_no_null_element(footer: &ParquetMetaData, column: &str) -> bool {
+    let schema = footer.file_metadata().schema_descr();
+    let mut leaves = schema.columns().iter().enumerate();
+    let Some((leaf, stored)) = leaves.find(|(_, leaf)| leaf.path().parts()[0] == column) else {
+        return false;
+    };
+    if !stored.self_type().is_optional() {
+        return true;
+    }
+    let Some(null_element) = usize::try_from(stored.max_def_level() - 1).ok() else {
+        return false;
+    };
+    footer.row_groups().iter().all(|group| {
+        let levels = group.column(leaf).definition_level_histogram();
+        levels.is_some_and(|levels| levels.values().get(null_element) == Some(&0))
+    })
 }
 
 /// [`value_counts_batch`] for values held as UTF-8 bytes, as terms are:
@@ -1096,6 +1120,57 @@ impl SupertableReader {
             counts,
             nulls: inputs.nulls,
             deleted_rows: inputs.deleted_rows,
+        }))
+    }
+
+    async fn open_file(&self, entry: &SuperfileEntry) -> Result<Arc<SuperfileReader>, QueryError> {
+        let options = &self.manifest().options;
+        superfile_reader(
+            &options.store,
+            options.disk_cache.as_ref(),
+            options.storage.as_ref(),
+            &entry.uri,
+            &entry.storage_path(),
+            entry.subsection_offsets.as_ref(),
+            self.open_intent(),
+        )
+        .await
+        .map_err(QueryError::store)
+    }
+
+    /// How many rows hold each element of `column`, a `keyword` list, from the
+    /// term index. A null element is no term, so each superfile's footer must
+    /// show it holds none: `None` when one does not, when the terms may not
+    /// describe the rows (see [`element_count_files`]), or when they do not fit
+    /// the connection memory budget.
+    pub(crate) async fn element_counts(
+        &self,
+        provider: &SupertableProvider,
+        column: &str,
+    ) -> Result<Option<LiveTermCounts>, QueryError> {
+        let Some(files) = element_count_files(provider, column) else {
+            return Ok(None);
+        };
+        let in_flight = self.options().superfiles_in_flight.max(1);
+        // Each file is let go once its footer is read, and the first that
+        // holds a null element ends the pass.
+        for group in files.chunks(in_flight) {
+            let checks = group.iter().map(|(entry, name)| async move {
+                let file = self.open_file(entry).await?;
+                Ok::<_, QueryError>(holds_no_null_element(&file.parquet_metadata(), name))
+            });
+            if !try_join_all(checks).await?.into_iter().all(|none| none) {
+                return Ok(None);
+            }
+        }
+        let deleted_rows = files.iter().map(|(entry, _)| (entry.superfile_id, 0));
+        let deleted_rows = deleted_rows.collect();
+        let files = files.into_iter().map(|(entry, _)| entry).collect();
+        let counts = self.term_doc_counts(column, files).await?;
+        Ok(counts.map(|counts| LiveTermCounts {
+            counts,
+            nulls: 0,
+            deleted_rows,
         }))
     }
 

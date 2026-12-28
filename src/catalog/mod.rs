@@ -3579,6 +3579,7 @@ mod tests {
             },
             options::default_id_column,
             query::{
+                covered_agg::TERM_COUNTS_TABLE,
                 provider::{TABLE_NAME, derive_stops},
                 sql::{
                     STATEMENT_PLAN_MAX_BYTES, sql_session_context, statement_bytes,
@@ -10012,6 +10013,135 @@ mod tests {
             .enumerate()
             .map(|(row, line)| (["api", "db", "web"][row % 3].to_string(), line))
             .collect()
+    }
+
+    /// The elements of a `keyword` list are counted from its terms, and where the
+    /// terms cannot tell, from the rows.
+    #[test]
+    fn list_elements_are_counted_from_their_terms() {
+        // Lists of up to six of `values` elements, some repeated, some lists null or empty.
+        //  - Every count equals the lists' own, whichever way it is answered.
+        //  - The terms answer one file, several, and an empty string beside the others.
+        //  - The rows answer a table with a null element, a deleted row or a filter, one with too
+        //    many values to pay, and a count that does not drop repeated elements.
+        const FILE_ROWS: usize = 1_000;
+        type Row = Option<Vec<Option<String>>>;
+        let lists = |files: usize, values: usize, null_element: bool| -> Vec<Row> {
+            (0..files * FILE_ROWS)
+                .map(|row| {
+                    let mix = |salt: usize| (row + 1).wrapping_mul(0x9E37_79B9) >> salt;
+                    (row % 11 != 3).then(|| {
+                        (0..mix(5) % 7)
+                            .map(|at| match mix(at + 7) % values {
+                                0 => Some(String::new()),
+                                1 if null_element && row % 97 == 0 => None,
+                                value => Some(format!("e{value}")),
+                            })
+                            .collect()
+                    })
+                })
+                .collect()
+        };
+        let (conn, _dir) = storage_conn();
+        let tables = [
+            ("one", 1, 10, false, true),
+            ("three", 3, 10, false, true),
+            ("deleted", 2, 10, false, false),
+            ("nulls", 2, 10, true, false),
+            ("many", 2, 900, false, false),
+        ];
+        for (name, files, values, null_element, from_terms) in tables {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("n", DataType::Int64, false),
+                Field::new("tags", tags_type(), true),
+            ]));
+            let spec = IndexSpec::new().fts(FtsField::new("tags").analyzer("keyword"));
+            let table = conn
+                .create_table(name, Arc::clone(&schema), spec)
+                .expect("create");
+            let mut rows = lists(files, values, null_element);
+            for (file, rows) in rows.chunks(FILE_ROWS).enumerate() {
+                let mut tags = ListBuilder::new(StringBuilder::new());
+                for row in rows {
+                    match row {
+                        Some(list) => tags.append_value(list.iter().map(Option::as_deref)),
+                        None => tags.append_null(),
+                    }
+                }
+                let from = (file * FILE_ROWS) as i64;
+                let columns: Vec<ArrayRef> = vec![
+                    Arc::new(Int64Array::from_iter_values(from..from + rows.len() as i64)),
+                    Arc::new(tags.finish()),
+                ];
+                let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+                table.append(&batch, None).expect("append");
+            }
+            if name == "deleted" {
+                table.delete(col("n").lt(lit(10_i64))).expect("delete");
+                rows.drain(..10);
+            }
+            let count = |from: usize, distinct: bool| {
+                let mut counts: BTreeMap<Option<String>, i64> = BTreeMap::new();
+                for list in rows[from..].iter().flatten() {
+                    let mut seen = HashSet::new();
+                    for element in list {
+                        if seen.insert(element) || !distinct {
+                            *counts.entry(element.clone()).or_default() += 1;
+                        }
+                    }
+                }
+                counts
+            };
+            let counted = |sql: &str| -> BTreeMap<Option<String>, i64> {
+                let mut counts = BTreeMap::new();
+                for batch in conn.query_sql(sql).expect(sql) {
+                    let values = cast(batch.column(0), &DataType::Utf8).expect("text");
+                    for (at, value) in values.as_string::<i32>().iter().enumerate() {
+                        let n = match batch.num_columns() {
+                            1 => 1,
+                            _ => batch.column(1).as_primitive::<Int64Type>().value(at),
+                        };
+                        let earlier = counts.insert(value.map(str::to_owned), n);
+                        assert_eq!(earlier, None, "{sql}");
+                    }
+                }
+                counts
+            };
+            let reads_terms = |sql: &str| {
+                let plan = conn.query_sql(&format!("EXPLAIN {sql}")).expect("explain");
+                let text = pretty_format_batches(&plan).expect("text").to_string();
+                text.contains(TERM_COUNTS_TABLE)
+            };
+            let every = count(0, true);
+            for (sql, wanted, terms) in [
+                (
+                    format!(
+                        "SELECT v AS k0, COUNT(*) AS n FROM (SELECT unnest(array_distinct(\"tags\")) \
+                         AS v FROM \"{name}\") r GROUP BY 1 LIMIT 1001"
+                    ),
+                    &every,
+                    from_terms,
+                ),
+                (
+                    format!(
+                        "SELECT v, COUNT(*) FROM (SELECT unnest(tags) AS v FROM {name}) GROUP BY v"
+                    ),
+                    &count(0, false),
+                    false,
+                ),
+                (
+                    format!(
+                        "SELECT v, COUNT(*) FROM (SELECT unnest(array_distinct(tags)) AS v FROM {name} \
+                         WHERE n >= 500) GROUP BY v"
+                    ),
+                    &count(if name == "deleted" { 490 } else { 500 }, true),
+                    false,
+                ),
+            ] {
+                assert_eq!(reads_terms(&sql), terms, "{sql}");
+                assert_eq!(&counted(&sql), wanted, "{sql}");
+            }
+        }
     }
 
     /// A distinct over the words of a lowercased text near a target is answered from the
