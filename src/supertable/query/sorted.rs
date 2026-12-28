@@ -26,8 +26,9 @@ use std::{
 };
 
 use arrow::{
-    array::{Array, AsArray},
-    datatypes::DataType,
+    array::{Array, ArrayRef, AsArray, UInt32Array},
+    compute::{SortColumn, SortOptions, cast, concat_batches, lexsort_to_indices},
+    datatypes::{DataType, Float64Type},
     record_batch::RecordBatch,
 };
 use datafusion::{
@@ -68,6 +69,7 @@ use crate::{
             exec::common::resolve_hits_named,
             provider::{DistinctFold, flatten_or_eq},
             skip::ColumnTypeGuard,
+            sql::{RowGroups, WalkedHits, fixed_width, keeps_no_row},
             text_match::{TextMatchCall, TextMatchMode, text_match_call},
         },
         reader_cache::disk::ForegroundQueryGuard,
@@ -81,6 +83,13 @@ const SCORE_COLUMN: &str = "score";
 
 /// The table a reader's SQL statements read.
 const SQL_TABLE: &str = "supertable";
+
+/// One column a page is sorted by.
+#[derive(Debug, Clone)]
+pub(crate) struct SortKey {
+    pub(crate) column: String,
+    pub(crate) options: SortOptions,
+}
 
 /// One superfile's candidates: `(key, hit)` for its first rows by the key.
 type Candidates = Vec<(u64, SuperfileHit)>;
@@ -160,6 +169,21 @@ fn pads_values(data_type: &DataType) -> bool {
         DataType::Dictionary(_, values) => pads_values(values),
         other => other.is_nested(),
     }
+}
+
+/// Whether `values`, if floats, hold both zeros.
+fn hold_both_zeros(values: &ArrayRef) -> bool {
+    if !values.data_type().is_floating() {
+        return false;
+    }
+    let Ok(values) = cast(values, &DataType::Float64) else {
+        return true;
+    };
+    let zeros = |negative: bool| {
+        let mut values = values.as_primitive::<Float64Type>().iter().flatten();
+        values.any(|value| value == 0.0 && value.is_sign_negative() == negative)
+    };
+    zeros(true) && zeros(false)
 }
 
 /// Whether evaluating the node `expr` takes time in line with the bytes it reads. A pattern is
@@ -497,11 +521,7 @@ impl SupertableReader {
         for conjunct in split_conjunction(&filter) {
             match conjunct {
                 Expr::Literal(ScalarValue::Boolean(Some(true)), _) => {}
-                Expr::Literal(value, _)
-                    if value.is_null() || *value == ScalarValue::Boolean(Some(false)) =>
-                {
-                    keeps_none = true;
-                }
+                _ if keeps_no_row(conjunct) => keeps_none = true,
                 _ if single_range(from_ref(conjunct), &column, &range_cols).is_some() => {
                     bounds.push(conjunct.clone());
                 }
@@ -757,15 +777,15 @@ impl SupertableReader {
     }
 
     /// Which of `hits` `condition` keeps, evaluated over the hits' rows (only the columns it
-    /// names). The rows are reserved against the connection's memory budget; over it, the query is
-    /// refused.
+    /// names), and the bytes of those rows. They are reserved against the connection's memory
+    /// budget; over it, the query is refused.
     ///  - `None` when it cannot run outside a statement (a subquery, a statement-only function).
     ///  - `None` when it names a column the table does not store.
     pub(crate) async fn kept_by(
         &self,
         hits: &[SuperfileHit],
         condition: &Expr,
-    ) -> Result<Option<Vec<bool>>, QueryError> {
+    ) -> Result<Option<(Vec<bool>, usize)>, QueryError> {
         let stored = self.manifest().stored_schema();
         let mut names: Vec<String> = condition
             .column_refs()
@@ -841,7 +861,7 @@ impl SupertableReader {
         if let Some(stats) = &self.op_stats {
             stats.add_kernel_cpu_ns(ns);
         }
-        Ok(kept)
+        Ok(kept.map(|kept| (kept, bytes)))
     }
 
     /// The first `k` rows `filter` keeps in its column's order: the interval read from the range
@@ -957,7 +977,7 @@ impl SupertableReader {
             let hits: Vec<SuperfileHit> = read.iter().map(|(_, hit)| *hit).collect();
             let kept = match hits.is_empty() {
                 true => Vec::new(),
-                false => match self.kept_by(&hits, rest).await? {
+                false => match self.kept_by(&hits, rest).await?.map(|(kept, _)| kept) {
                     Some(kept) => kept,
                     None => return Ok(None),
                 },
@@ -1034,6 +1054,108 @@ impl SupertableReader {
         }
     }
 
+    /// The first `k` live rows `predicate` keeps, by `order`: every row it keeps
+    /// ([`Self::rows_where_hits`]), sorted on its sort columns alone, equal rows
+    /// in the order the walk finds them. `None` when
+    /// that walk cannot answer or a kept file is not at hand
+    /// ([`Self::at_hand`]), as the walk reads the filter's, the sort's and the
+    /// output's columns one after the other.
+    async fn sorted_rows_where_hits(
+        &self,
+        predicate: &Expr,
+        order: &[SortKey],
+        k: usize,
+    ) -> Result<Option<WalkedHits>, QueryError> {
+        let names: Vec<&str> = order.iter().map(|key| key.column.as_str()).collect();
+        let every = if k == 0 { 0 } else { usize::MAX };
+        let Some(walked) = self.walked_hits(predicate, every, &names).await? else {
+            return Ok(None);
+        };
+        let hits = &walked.hits;
+        if hits.is_empty() {
+            return Ok(Some(walked));
+        }
+        let schemas = self.sql_schemas();
+        let is_fixed = |name: &&str| {
+            let column = schemas.scan_column(name);
+            column.is_some_and(|at| fixed_width(schemas.scan().field(at).data_type()).is_some())
+        };
+        let mut groups = match names.iter().all(is_fixed) {
+            true => RowGroups::WHOLE,
+            false => walked.groups,
+        };
+        let (mut read, mut bytes, mut unread) = (Vec::new(), 0, hits.as_slice());
+        while !unread.is_empty() {
+            let hits = groups.next_of(&mut unread);
+            let rows = resolve_hits_named(self, hits, Some(&names)).await?;
+            let of_group = rows.get_array_memory_size();
+            if groups.passes_limit(hits.len(), of_group) {
+                return Ok(None);
+            }
+            bytes += of_group;
+            read.push(rows);
+        }
+        let rows = match read.as_slice() {
+            [rows] => rows.clone(),
+            read => concat_batches(&read[0].schema(), read).map_err(QueryError::internal)?,
+        };
+        let _held = self
+            .manifest()
+            .options
+            .connection_memory_budget
+            .try_reserve(bytes + size_of_val(hits.as_slice()))
+            .map_err(|over| QueryError::OverBudget(format!("while a page is sorted, {over}")))?;
+        let mut columns: Vec<SortColumn> = rows
+            .columns()
+            .iter()
+            .zip(order)
+            .map(|(values, key)| SortColumn {
+                values: Arc::clone(values),
+                options: Some(key.options),
+            })
+            .collect();
+        columns.push(SortColumn {
+            values: Arc::new(UInt32Array::from_iter_values(0..hits.len() as u32)),
+            options: None,
+        });
+        // A plan drops the sort by a float column its condition leaves only
+        // zeros. A sort parts the two, so a page with both is the statement's.
+        let filtered: Vec<ArrayRef> = {
+            let named = predicate.column_refs();
+            let is_named = |name: &str| named.iter().any(|column| column.name == name);
+            rows.columns()
+                .iter()
+                .zip(&names)
+                .filter(|(_, name)| is_named(name))
+                .map(|(values, _)| Arc::clone(values))
+                .collect()
+        };
+        let sort = move || {
+            timed_section(|| {
+                (!filtered.iter().any(hold_both_zeros))
+                    .then(|| lexsort_to_indices(&columns, Some(k)))
+            })
+        };
+        let (first, ns) = if bytes < POOL_MIN_CONDITION_BYTES {
+            sort()
+        } else {
+            let pool = &self.manifest().options.reader_pool;
+            run_on_pool(Some(pool), "page sort", sort)
+                .await
+                .map_err(QueryError::internal)?
+        };
+        if let Some(stats) = &self.op_stats {
+            stats.add_kernel_cpu_ns(ns);
+        }
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        let first = first.map_err(QueryError::internal)?;
+        let hits = first.values().iter();
+        let hits = hits.map(|&at| walked.hits[at as usize]).collect();
+        Ok(Some(WalkedHits { hits, ..walked }))
+    }
+
     /// Sync [`Self::sorted_hits_async`] through the sync→async bridge.
     pub(crate) fn sorted_hits(
         &self,
@@ -1103,8 +1225,8 @@ impl Supertable {
         ])
     }
 
-    /// The first `k` live rows `predicate` keeps, in the order `SELECT …
-    /// WHERE predicate LIMIT k` reads them with no `ORDER BY`, without
+    /// The first `k` live rows `predicate` keeps, by `order` or, without one, in
+    /// the order `SELECT … WHERE predicate LIMIT k` reads them, without
     /// planning a statement (see [`SupertableReader::rows_where_hits`]), as
     /// `projection`'s columns. `reader` is pinned by the caller, which has
     /// already applied the table's freshness check. `None` when the walk
@@ -1113,16 +1235,22 @@ impl Supertable {
         &self,
         reader: &SupertableReader,
         predicate: &Expr,
+        order: &[SortKey],
         k: usize,
         projection: &[&str],
     ) -> Result<Option<Vec<RecordBatch>>, QueryError> {
         debug!(k, "rows_where");
-        let Some(hits) = reader.rows_where_hits(predicate, k).await? else {
+        let walked = match order.is_empty() {
+            true => reader.rows_where_hits(predicate, k).await?,
+            false => reader.sorted_rows_where_hits(predicate, order, k).await?,
+        };
+        let Some(WalkedHits { hits, pruned, .. }) = walked else {
             return Ok(None);
         };
         let rows = resolve_hits_named(reader, &hits, Some(projection))
             .instrument(detail_span!("search.resolve", hits = hits.len()))
             .await?;
+        reader.count_pruning(&pruned);
         Ok(Some(vec![rows]))
     }
 }
@@ -1167,7 +1295,6 @@ pub(crate) fn quote(name: &str) -> String {
 mod tests {
     use std::{cell::Cell, cmp::Ordering, iter::repeat_n, sync::Arc};
 
-    use arrow::compute::cast;
     use arrow_array::{
         Array, Decimal128Array, Float32Array, Float64Array, Int64Array, StringArray,
         TimestampMillisecondArray,
@@ -2013,7 +2140,7 @@ mod tests {
                     .block_on(reader.kept_by(&hits, &costly))
                     .expect("kept_by")
             });
-            assert!(kept.expect("evaluated").iter().all(|kept| *kept));
+            assert!(kept.expect("evaluated").0.iter().all(|kept| *kept));
             reported += stats.kernel_cpu_ns;
         }
         assert!(alone > 0, "{CPU_RUNS} evaluations take no CPU");

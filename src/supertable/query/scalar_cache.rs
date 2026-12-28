@@ -154,6 +154,14 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
         state.last_used = Some(Instant::now());
     }
 
+    /// Drop the value under `key`, if one is kept.
+    pub(crate) fn remove(&self, key: &K) {
+        let mut state = self.state.lock().expect("decoded cache poisoned");
+        if let Some(&at) = state.index.get(key) {
+            state.remove(at);
+        }
+    }
+
     /// Drop every value.
     pub(crate) fn clear(&self) {
         let mut state = self.state.lock().expect("decoded cache poisoned");

@@ -82,6 +82,7 @@ use manifest::{
     read_catalog_kept, schema_from_ipc, schema_to_ipc,
 };
 pub use options::{ColdFetchMode, ConnectOptions, KeepBetweenQueries};
+use sql_page::PlainRead;
 pub use table::Supertable;
 use tokio::{
     runtime::Runtime,
@@ -1610,9 +1611,9 @@ impl Connection {
         // kept plan names the catalog tables to register, and what the parse
         // found about them (see `StatementPlans`).
         let kept = self.inner.statement_plans.get(sql);
-        // A page the walk answers keeps no plan, so a kept plan is a statement
-        // that is no page, or a page the walk declined: it is not walked again.
-        // Nor does a kept plan call a table function (see `StatementPlans`).
+        // A page the walk answers keeps no plan. One it declined does, and is
+        // held back when the walk is to try it again. A kept plan calls no table
+        // function (see `StatementPlans`).
         let (statement, tables, page, calls_functions) = match &kept {
             Some((tables, _)) => (None, tables.clone(), None, false),
             None => {
@@ -1646,7 +1647,9 @@ impl Connection {
                 let describes_catalog =
                     references_information_schema(&refs) || shows_catalog(&statement);
                 let declared_types = describes_table(&statement) || describes_catalog;
+                let page = PlainRead::of(&statement, normalize);
                 let tables = KeptTables {
+                    page: page.is_some(),
                     names,
                     reads_data: reads_table_data(&statement),
                     statistics: uses_statistics(&statement),
@@ -1659,7 +1662,6 @@ impl Connection {
                         named_columns(&statement, normalize).map(Arc::new)
                     },
                 };
-                let page = sql_page::unordered_page(&statement, normalize);
                 (Some(statement), tables, page, !calls.is_empty())
             }
         };
@@ -1708,20 +1710,22 @@ impl Connection {
         }
 
         // A plain page of one table's rows, `SELECT columns FROM t [WHERE p]
-        // LIMIT k`, is read by walking the table's files when that answers,
-        // without planning the statement (see `sql_page`). A page the walk
-        // declines is planned below, over the same snapshot.
+        // [ORDER BY columns] LIMIT k`, or a count of them, is read from the
+        // table's files and indexes without planning the statement where they
+        // answer (see `sql_page`). One they decline is planned below, over the
+        // same snapshot.
         if let Some(page) = &page
             && let [table] = opened.as_slice()
-            && tables.names == [page.table.as_str()]
+            && tables.names == [page.table()]
         {
             let close_out = CloseOut::begin(
                 || op_stats.clone(),
                 || Some(Arc::clone(&self.inner.usage_meter)),
             );
             if let Some(batches) =
-                sql_page::read_page(state, table, page, tables.columns.as_deref(), cancel)
+                sql_page::read_plain(state, table, page, tables.columns.as_deref(), cancel)
             {
+                self.inner.statement_plans.walked(sql);
                 // A cancel that fired during the walk answers as it would
                 // have during the statement.
                 let result = cancel
@@ -14146,6 +14150,7 @@ mod tests {
             declared_types: false,
             describes_catalog: false,
             columns: None,
+            page: false,
         };
         let bytes: Vec<usize> = sqls
             .iter()
@@ -14228,6 +14233,7 @@ mod tests {
             declared_types: false,
             describes_catalog: false,
             columns: None,
+            page: false,
         };
         let names: HashSet<String> = (0..NAMED).map(|i| format!("column_{i}")).collect();
         let text: usize = names.iter().map(String::len).sum();
@@ -18119,6 +18125,83 @@ mod tests {
         let rows = conn.query_sql(PAGE).expect("page after the cancel");
         assert_eq!(rows[0].num_rows(), 5);
         assert_eq!(sql_page::pages_walked(), walked + 1, "not planned");
+    }
+
+    /// A count of a common keyword value among deleted rows is its statement's
+    /// and reads no more of storage, though the value is in few of the files.
+    #[test]
+    fn a_cold_count_among_deleted_rows_reads_no_more_than_its_statement() {
+        const FILES: i64 = 12;
+        const ROWS: i64 = 400;
+        // `big` fills three files; `mid` is in eight rows of each of the others.
+        const COUNTS: [(&str, i64); 4] = [
+            (
+                "SELECT COUNT(*) AS c FROM t WHERE k = 'big'",
+                3 * (ROWS - 4),
+            ),
+            (
+                "SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM t WHERE k = 'mid' LIMIT 5) x",
+                5,
+            ),
+            (
+                "SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM t WHERE k = 'mid' LIMIT 30) x",
+                30,
+            ),
+            (
+                "SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM t WHERE k = 'mid' LIMIT 0) x",
+                0,
+            ),
+        ];
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("k", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table(
+                "t",
+                Arc::clone(&schema),
+                IndexSpec::new().fts(FtsField::new("k").analyzer("keyword")),
+            )
+            .expect("create");
+        for file in 0..FILES {
+            let ns = file * ROWS..(file + 1) * ROWS;
+            let key = |n: i64| match file < 3 {
+                true => "big".to_string(),
+                false if n % 50 == 7 => "mid".to_string(),
+                false => format!("s{file}-{}", n % 50),
+            };
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from_iter_values(ns.clone())),
+                Arc::new(LargeStringArray::from_iter_values(ns.map(key))),
+            ];
+            let rows = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+            table.append(&rows, None).expect("append");
+        }
+        table
+            .delete((col("n") % lit(100_i64)).eq(lit(3_i64)))
+            .expect("delete");
+
+        let cold = |sql: &str, plan: bool| {
+            let cache = tempfile::tempdir().expect("cache dir");
+            let (conn, stores) = slow_cold_conn(dir.path(), cache.path());
+            let run = || conn.query_sql(sql).expect("count");
+            let rows = match plan {
+                true => sql_page::statement_only(run),
+                false => run(),
+            };
+            let count = rows[0].column(0).as_primitive::<Int64Type>().value(0);
+            (count, stores.reads())
+        };
+        for (sql, want) in COUNTS {
+            let (planned, planned_reads) = cold(sql, true);
+            let (counted, counted_reads) = cold(sql, false);
+            assert_eq!((planned, counted), (want, want), "{sql}");
+            assert!(
+                counted_reads <= planned_reads,
+                "{sql}: {counted_reads} reads, {planned_reads} by the statement"
+            );
+        }
     }
 
     /// Cancelling the query that started reading the files does not disturb

@@ -2764,8 +2764,18 @@ pub(crate) async fn term_count_inputs(
     state: &SessionState,
     column: &str,
 ) -> Option<TermCountInputs> {
+    let superfiles = provider.manifest().complete_flat_superfiles()?;
+    term_count_inputs_of(provider, state, column, superfiles).await
+}
+
+/// [`term_count_inputs`] of `superfiles` alone.
+pub(crate) async fn term_count_inputs_of(
+    provider: &SupertableProvider,
+    state: &SessionState,
+    column: &str,
+    superfiles: &[Arc<SuperfileEntry>],
+) -> Option<TermCountInputs> {
     let manifest = provider.manifest();
-    let superfiles = manifest.complete_flat_superfiles()?;
     if !counts_describe_column(manifest, column, superfiles) {
         return None;
     }

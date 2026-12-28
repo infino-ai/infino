@@ -85,7 +85,7 @@ use datafusion::{
         source::DataSourceExec,
     },
     error::{DataFusionError, Result as DfResult},
-    execution::{context::ExecutionProps, object_store::ObjectStoreUrl},
+    execution::{SessionState, context::ExecutionProps, object_store::ObjectStoreUrl},
     logical_expr::{
         BinaryExpr, Expr, Like, Operator, TableProviderFilterPushDown, TableType,
         physical_planning_context::PhysicalPlanningContext,
@@ -146,6 +146,7 @@ use crate::{
             fuzzy_word::FuzzyWord,
             json_path::{
                 POSITIONS_REVISION, PathStep, UNINDEXED_TERM, any_element_term, encode_path,
+                listed_in_term_index,
             },
             reader::{
                 BoolMode, ContainsRows, MatchWork, POOL_MIN_POSTING_MASS, QueryDict, TermPattern,
@@ -175,7 +176,10 @@ use crate::{
                 distinct_by_key, exact_filter, exact_range, like_prune_leaves, lowercased_column,
                 negation_covered, range_covers, scalar_str, single_range,
             },
-            covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
+            covered_agg::{
+                LiveTermCounts, is_keyword_column, not_null_column, term_count_inputs_of,
+                term_counts_worth_reading,
+            },
             deleted_stats::DeletedStatsCache,
             df_object_store::{StreamedSource, SuperfileObjectStore},
             dispatch::tag_hits,
@@ -203,7 +207,7 @@ use crate::{
             read_ahead::{ReadAhead, ScanReadAhead},
             schema_adapter::TableExprAdapterFactory,
             skip::{ColumnTypeGuard, ScalarOp, ScalarPredicate},
-            sorted::by_key_then_id,
+            sorted::{MAX_WALKED_ROWS, by_key_then_id},
             sql::{NamedColumns, SqlSchemas, StatementStores},
             superfile_reader::{
                 OpenTierCounts, superfile_reader_in_memory, superfile_reader_tiered,
@@ -934,6 +938,15 @@ const WORD_WALK_GATED_MIN_TERMS: u64 = 1 << 16;
 /// 18 ms through the filter; a value held by 800 rows: 0.56 ms from the
 /// postings against 5 ms through the filter.
 const POSTINGS_MAX_ROW_SHARE: u64 = 16;
+
+/// Most rows [`SupertableProvider::keyword_rows`] finds for a walk, which checks them on one thread:
+/// past this, a statement's threads read a large table's rows sooner. A page that sorts them takes
+/// fewer.
+const MAX_INDEXED_ROWS: u64 = 64 * 1024;
+
+/// Rows [`SupertableProvider::keyword_rows_in`] checks against their text at a time, where
+/// postings leave some in doubt.
+const ROWS_CHECKED_AT_ONCE: usize = 8192;
 
 /// How many rows hold a `keyword` value, as the term index counts them
 /// before a statement is optimized (see
@@ -3603,6 +3616,88 @@ impl SupertableProvider {
         Ok(plan)
     }
 
+    /// The rows of `survivors` that pass the `keyword` equalities among
+    /// `filters` holding few rows of the table each, by the term index's
+    /// counts: one in [`POSTINGS_MAX_ROW_SHARE`], up to [`MAX_INDEXED_ROWS`], or
+    /// [`MAX_WALKED_ROWS`] of a small table. `None`, before any file is opened, when no filter is one,
+    /// the index does not list every file, or `takes` refuses the most rows it
+    /// counts and the filters left to check on them.
+    pub(crate) async fn keyword_rows(
+        &self,
+        filters: &[Expr],
+        survivors: &[Arc<SuperfileEntry>],
+        takes: impl FnOnce(u64, &[Expr]) -> bool,
+    ) -> DfResult<Option<IndexedRows>> {
+        self.read_value_frequencies(filters, &[]).await;
+        let table_rows = self.manifest.n_docs_total();
+        let most =
+            (table_rows / POSTINGS_MAX_ROW_SHARE).clamp(MAX_WALKED_ROWS as u64, MAX_INDEXED_ROWS);
+        let df = |column: &str, value: &str| {
+            let key = (column.to_owned(), value.to_owned());
+            let frequency = *self.value_frequencies.get(&key)?.value();
+            (listed_in_term_index(value.as_bytes()) && frequency.out_of == table_rows)
+                .then_some(frequency.rows)
+        };
+        let fts_cols = self.fts_cols_set();
+        let (mut indexed, mut trees, mut left) = (Vec::new(), Vec::new(), Vec::new());
+        let mut fewest = most;
+        for filter in filters {
+            let tree = exact_filter_on(&self.manifest, &self.flags_indexed, filter, &fts_cols)
+                .filter(|tree| {
+                    tree.texts().is_empty()
+                        && tree.leaves().iter().all(|leaf| {
+                            leaf.whole() && is_keyword_column(&self.manifest, &leaf.column)
+                        })
+                })
+                .and_then(|tree| {
+                    let rows = rows_bound(&tree, &df).filter(|&rows| rows <= most)?;
+                    Some((tree, rows))
+                });
+            match tree {
+                Some((tree, rows)) => {
+                    fewest = fewest.min(rows);
+                    indexed.push(filter.clone());
+                    trees.push(tree);
+                }
+                None => left.push(filter.clone()),
+            }
+        }
+        let Some(check) = ExactCheck::compile(&indexed, trees, Vec::new(), &self.schema)? else {
+            return Ok(None);
+        };
+        if !takes(fewest, &left) {
+            return Ok(None);
+        }
+        let (plan, _) = self
+            .exact_plan_over(check, survivors.to_vec(), Vec::new())
+            .await?;
+        Ok(Some(IndexedRows { plan, left }))
+    }
+
+    /// The live rows of each of `files` that `indexed` found, in their order.
+    pub(crate) async fn keyword_rows_in(
+        &self,
+        indexed: &IndexedRows,
+        files: &[Arc<SuperfileEntry>],
+    ) -> DfResult<Vec<RoaringBitmap>> {
+        let plan = &indexed.plan;
+        let rows = files.iter().map(|entry| async move {
+            if !plan.may_select(entry.superfile_id) {
+                return Ok(RoaringBitmap::new());
+            }
+            let reader = self.plan_reader(plan, entry).await?;
+            let (_, selected) = self
+                .selection_in(plan, entry, reader, ROWS_CHECKED_AT_ONCE, true)
+                .await?;
+            Ok(selected.into_rows())
+        });
+        try_join_bounded(
+            rows.collect::<Vec<_>>(),
+            self.manifest.options.superfiles_in_flight,
+        )
+        .await
+    }
+
     /// [`Self::exact_plan`], with the locations of `also` (more terms, by column) beside it. Those
     /// on a column the selection's terms are not on are found in the same lookups as the
     /// selection's; the plan's own locations hold the selection's alone, so its files' memos
@@ -3783,6 +3878,16 @@ impl SupertableProvider {
     /// [`Self::count_from_term_index`] can, and no file is opened.
     async fn exact_count(&self, filters: &[Expr], batch_size: usize) -> DfResult<u64> {
         let (check, survivors) = self.exact_scope(filters, "a count").await?;
+        self.count_in(check, survivors, batch_size).await
+    }
+
+    /// [`Self::exact_count`] of the selection and files [`Self::exact_scope`] found.
+    async fn count_in(
+        &self,
+        check: ExactCheck,
+        survivors: Vec<Arc<SuperfileEntry>>,
+        batch_size: usize,
+    ) -> DfResult<u64> {
         if let Some(total) = self.count_from_term_index(&check, &survivors).await? {
             return Ok(total);
         }
@@ -3798,8 +3903,10 @@ impl SupertableProvider {
     ///
     /// The sum is the count only when all of these hold:
     ///
-    /// - **One whole term on one column, and nothing else.** A phrase needs positions, several
-    ///   terms the union or intersection of their documents, a `NOT` takes documents away, and a
+    /// - **One whole term on one column, and nothing else,** or an `OR` of different values of one
+    ///   `keyword` column, which holds one value a row, so no row counts twice. A phrase needs
+    ///   positions, other terms the union or intersection of their documents, a `NOT` takes
+    ///   documents away, and a
     ///   range conjunct, a pattern or a fuzzy word matches rows the term's count does not
     ///   describe; none of those is a sum.
     /// - **No file may have deleted rows.** A recorded frequency counts every document written,
@@ -3819,12 +3926,12 @@ impl SupertableProvider {
         check: &ExactCheck,
         survivors: &[Arc<SuperfileEntry>],
     ) -> DfResult<Option<u64>> {
-        let Some(leaf) = check.lone_whole_term() else {
+        let Some((column, terms)) = self.disjoint_terms(check) else {
             return Ok(None);
         };
         // The index lists a file written without the flag index with no flag terms, which says
         // nothing of its flags: the prune keeps such a file, and so must the count.
-        if leaf.column == FLAGS_COLUMN
+        if column == FLAGS_COLUMN
             && survivors
                 .iter()
                 .any(|entry| !entry.fts_summary.contains_key(&FieldId::FLAGS))
@@ -3838,30 +3945,234 @@ impl SupertableProvider {
         {
             return Ok(None);
         }
+        self.term_docs(column, terms, survivors).await
+    }
+
+    /// How many documents of `files` hold each of `terms` of `column`, added up, as the term
+    /// index records them; `None` when it does not for one of the files.
+    async fn term_docs(
+        &self,
+        column: String,
+        terms: Vec<String>,
+        files: &[Arc<SuperfileEntry>],
+    ) -> DfResult<Option<u64>> {
         let located = self
-            .located_terms(
-                vec![(leaf.column.clone(), vec![leaf.needle.clone()])],
-                &[],
-                survivors,
-            )
+            .located_terms(vec![(column.clone(), terms.clone())], &[], files)
             .await?;
-        let Some(terms) = located.get(&leaf.column) else {
+        let Some(located) = located.get(&column) else {
             return Ok(None);
         };
         let mut total: u64 = 0;
-        for entry in survivors {
-            let Some(df) = terms
-                .held(entry.superfile_id)
-                .and_then(|held| held.df(&leaf.needle))
-            else {
+        for entry in files {
+            let Some(rows) = located.held(entry.superfile_id).and_then(|held| {
+                terms
+                    .iter()
+                    .try_fold(0u64, |sum, term| sum.checked_add(held.df(term)?))
+            }) else {
                 return Ok(None);
             };
-            let Some(sum) = total.checked_add(df) else {
+            let Some(sum) = total.checked_add(rows) else {
                 return Ok(None);
             };
             total = sum;
         }
         Ok(Some(total))
+    }
+
+    /// The column and whole terms of a check that is one term, or an `OR` of values of one
+    /// `keyword` column, each once: no row holds two of them. `None` for any other shape.
+    fn disjoint_terms(&self, check: &ExactCheck) -> Option<(String, Vec<String>)> {
+        if let Some(leaf) = check.lone_whole_term() {
+            return Some((leaf.column.clone(), vec![leaf.needle.clone()]));
+        }
+        let leaves = check.ranges.is_empty().then(|| check.whole_or_leaves())??;
+        let column = &leaves.first()?.column;
+        let one_value_a_row = is_keyword_column(&self.manifest, column)
+            && leaves.iter().all(|leaf| leaf.column == *column);
+        one_value_a_row.then(|| {
+            let terms: BTreeSet<String> = leaves.iter().map(|leaf| leaf.needle.clone()).collect();
+            (column.clone(), terms.into_iter().collect())
+        })
+    }
+
+    /// The live rows of `survivors` that pass `filters`, when the postings answer every filter.
+    /// Values of a `keyword` column are counted by the term index alone where it can
+    /// ([`Self::count_from_term_index`]), however many rows hold them; anything else as
+    /// [`Self::exact_count`] counts it. `None` when a filter reads a column.
+    ///
+    /// Under `most`, any count that reaches it answers: the first files that do are read, as a
+    /// scan under a `LIMIT` reads them.
+    pub(crate) async fn count_from_postings(
+        &self,
+        filters: &[Expr],
+        survivors: &[Arc<SuperfileEntry>],
+        most: Option<u64>,
+    ) -> DfResult<Option<u64>> {
+        if let Some(check) = self.lone_filter_check(filters)?
+            && let Some(count) = self.count_from_term_index(&check, survivors).await?
+        {
+            return Ok(Some(count));
+        }
+        if let Some(most) = most
+            && self.live_rows_reach(filters, survivors, most).await?
+        {
+            return Ok(Some(most));
+        }
+        self.read_value_frequencies(filters, &[]).await;
+        let selection = self.exact_selection(filters)?;
+        let Some(check) = selection
+            .check
+            .filter(|_| selection.bounded.is_empty() && selection.every_exact)
+        else {
+            return Ok(None);
+        };
+        let survivors = survivors.to_vec();
+        let count = match most {
+            Some(most) => self.count_in_first(&check, survivors, most).await?,
+            None => {
+                self.count_in(check, survivors, ROWS_CHECKED_AT_ONCE)
+                    .await?
+            }
+        };
+        Ok(Some(count))
+    }
+
+    /// Whether the term index counts at least `most` live rows of `survivors` for the values of
+    /// a `keyword` column `filters` ask for, even had every deleted row held one.
+    async fn live_rows_reach(
+        &self,
+        filters: &[Expr],
+        survivors: &[Arc<SuperfileEntry>],
+        most: u64,
+    ) -> DfResult<bool> {
+        let Some((column, values)) = self.keyword_values(filters)? else {
+            return Ok(false);
+        };
+        let written = self.term_docs(column, values, survivors).await?;
+        let Some(spare) = written.and_then(|written| written.checked_sub(most)) else {
+            return Ok(false);
+        };
+        Ok(self.rows_deleted_of(survivors).await? <= spare)
+    }
+
+    /// The deleted rows of `files`, together.
+    async fn rows_deleted_of(&self, files: &[Arc<SuperfileEntry>]) -> DfResult<u64> {
+        let now = Instant::now();
+        self.prefetch_tombstones(files, now).await;
+        let mut deleted = 0;
+        for entry in files {
+            deleted += self.deleted_rows(entry.superfile_id, now)?.len();
+        }
+        Ok(deleted)
+    }
+
+    /// The live rows of `check` in the first of `survivors` that hold `most` of them, or in all.
+    async fn count_in_first(
+        &self,
+        check: &ExactCheck,
+        survivors: Vec<Arc<SuperfileEntry>>,
+        most: u64,
+    ) -> DfResult<u64> {
+        // The files are chosen and their rows counted by the same deletes.
+        let table = self.reading_tombstones_once();
+        let now = Instant::now();
+        table.prefetch_tombstones(&survivors, now).await;
+        let locations = table
+            .located_terms(check.whole_terms(), &check.phrase_terms(), &survivors)
+            .await?;
+        let (_, rows) = table
+            .first_exact_holding(
+                survivors,
+                check,
+                &locations,
+                most,
+                now,
+                ROWS_CHECKED_AT_ONCE,
+            )
+            .await?;
+        let mut live = 0;
+        for (id, found) in &rows {
+            let deleted = table.deleted_rows(*id, now)?;
+            live += found.len() - found.intersection_len(&deleted);
+        }
+        Ok(live.min(most))
+    }
+
+    /// Whether postings can answer any of `filters`, however many rows it keeps.
+    pub(crate) fn reads_postings(&self, filters: &[Expr]) -> bool {
+        let columns = self.fts_cols_set();
+        filters.iter().any(|filter| {
+            exact_filter_on(&self.manifest, &self.flags_indexed, filter, &columns).is_some()
+        })
+    }
+
+    /// `filters` compiled, when they are one filter the terms of an index answer, however many
+    /// rows hold them.
+    fn lone_filter_check(&self, filters: &[Expr]) -> DfResult<Option<ExactCheck>> {
+        let [filter] = filters else {
+            return Ok(None);
+        };
+        let columns = self.fts_cols_set();
+        exact_filter_on(&self.manifest, &self.flags_indexed, filter, &columns)
+            .filter(|tree| tree.texts().is_empty())
+            .map(|tree| ExactCheck::compile(filters, vec![tree], Vec::new(), &self.schema))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    /// The `keyword` column and the values of it that `filters` ask for, when they ask for
+    /// those alone.
+    pub(crate) fn keyword_values(
+        &self,
+        filters: &[Expr],
+    ) -> DfResult<Option<(String, Vec<String>)>> {
+        Ok(self
+            .lone_filter_check(filters)?
+            .and_then(|check| self.disjoint_terms(&check))
+            .filter(|(column, _)| is_keyword_column(&self.manifest, column)))
+    }
+
+    /// The live rows of `survivors` holding any of `values` of the `keyword` column `column`: the
+    /// term index's counts, less what the deleted rows held. `values` are in order. `None` when
+    /// the index does not count them, or the statistics do not say what the deleted rows held
+    /// ([`term_count_inputs_of`]), which is not asked of many deleted rows of mostly distinct
+    /// values. Nor when the rows written reach `most`: a statement ends at the first files that
+    /// hold as many.
+    pub(crate) async fn count_less_deleted(
+        &self,
+        column: String,
+        values: Vec<String>,
+        survivors: &[Arc<SuperfileEntry>],
+        most: Option<u64>,
+        state: &SessionState,
+    ) -> DfResult<Option<u64>> {
+        // Asked first, so deleted rows are not read for a count the index cannot give.
+        let counted = self
+            .term_docs(column.clone(), values.clone(), survivors)
+            .await?;
+        if counted.is_none_or(|counted| most.is_some_and(|most| counted >= most)) {
+            return Ok(None);
+        }
+        if self.rows_deleted_of(survivors).await? > MAX_WALKED_ROWS as u64
+            && !term_counts_worth_reading(&self.manifest, &column)
+        {
+            return Ok(None);
+        }
+        let Some(inputs) = term_count_inputs_of(self, state, &column, survivors).await else {
+            return Ok(None);
+        };
+        let deleted: u64 = inputs
+            .deleted
+            .iter()
+            .filter(|(value, _)| {
+                let held = value.try_as_str().flatten();
+                held.is_some_and(|held| values.binary_search_by(|v| v.as_str().cmp(held)).is_ok())
+            })
+            .map(|(_, rows)| rows)
+            .sum();
+        // A file with no live row left is in neither sum.
+        let written = self.term_docs(column, values, &inputs.files).await?;
+        Ok(written.and_then(|written| written.checked_sub(deleted)))
     }
 
     /// [`Self::exact_count`] of each superfile that may hold rows of the selection, by id; for
@@ -6161,6 +6472,13 @@ impl RowsWork for NoRowsWork {
     ) -> DfResult<()> {
         Ok(())
     }
+}
+
+/// The rows [`SupertableProvider::keyword_rows`] finds.
+pub(crate) struct IndexedRows {
+    plan: ExactPlan,
+    /// The filters still to check on the rows.
+    pub(crate) left: Vec<Expr>,
 }
 
 struct ExactPlan {
@@ -9107,6 +9425,7 @@ pub(crate) mod walk_probe {
         walked: usize,
         exact_reads: usize,
         lookups: usize,
+        pages_pruned: usize,
         ordered_by_index: usize,
         negations_skipped: usize,
         text_checked: u64,
@@ -9141,6 +9460,16 @@ pub(crate) mod walk_probe {
     /// Count one round of term index lookups over the watched table.
     pub(crate) fn terms_located(files: &[Arc<SuperfileEntry>]) {
         with(files, |a| a.lookups += 1);
+    }
+
+    /// Count one direct page that prunes the table holding `files`.
+    pub(crate) fn page_pruned(files: &[Arc<SuperfileEntry>]) {
+        with(files, |a| a.pages_pruned += 1);
+    }
+
+    /// How many direct pages pruned the watched table.
+    pub(crate) fn pages_pruned(superfile: Uuid) -> usize {
+        watched(superfile, |a| a.pages_pruned).unwrap_or(0)
     }
 
     /// How many rounds of term index lookups ran over the watched table.

@@ -59,7 +59,10 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     mem, slice,
-    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -75,6 +78,7 @@ use datafusion::{
     catalog::{CatalogProviderList, MemoryCatalogProviderList, TableProvider},
     common::{
         Column, DFSchema, ScalarValue, TableReference,
+        float_semantics::has_float_leaf,
         tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     dataframe::DataFrame,
@@ -88,10 +92,13 @@ use datafusion::{
     },
     functions_aggregate::{count::count_all, expr_fn::count},
     logical_expr::{
-        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, ScalarUDF,
-        TableScan, lit, simplify::SimplifyContext, utils::split_conjunction,
+        Expr, ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, LogicalTableSource, Operator,
+        ScalarUDF, TableScan, lit,
+        simplify::SimplifyContext,
+        utils::{conjunction, split_conjunction},
     },
     optimizer::simplify_expressions::ExprSimplifier,
+    physical_expr::intervals::utils::is_datatype_supported,
 };
 use futures::future::try_join_all;
 use parquet::file::metadata::ParquetMetaData;
@@ -114,7 +121,7 @@ use crate::{
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
-        manifest::{ManifestSnapshot, SuperfileEntry},
+        manifest::{ManifestSnapshot, SuperfileEntry, unkept_sections, warm_section_groups},
         query::{
             SuperfileHit,
             covered_agg::{
@@ -134,7 +141,11 @@ use crate::{
             json_aggregate_presence::AggregatePathPresence,
             json_functions::register_json_functions,
             levenshtein::Levenshtein,
-            provider::{SupertableProvider, TABLE_NAME, view_string_schema},
+            provider::{
+                IndexedRows, SupertableProvider, TABLE_NAME, prune_leaves_for_filters,
+                view_string_schema,
+            },
+            prune::{PruneLeaf, filter_columns, select_superfiles},
             range_counts::RangeBucket,
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
@@ -322,6 +333,18 @@ fn decoded_bytes(footer: &ParquetMetaData, named: &[&str]) -> u64 {
         .sum()
 }
 
+/// The bytes every value of `data_type` takes once decoded, a null one too.
+/// `None` for a type whose values differ in length.
+pub(crate) fn fixed_width(data_type: &DataType) -> Option<u64> {
+    match data_type {
+        DataType::Boolean => Some(1),
+        DataType::FixedSizeList(item, len) => {
+            fixed_width(item.data_type())?.checked_mul(u64::try_from(*len).ok()?)
+        }
+        of => of.primitive_width().map(|width| width as u64),
+    }
+}
+
 /// Whether the footer proves that no list of `column` holds a null element:
 /// the elements cannot be null, or every row group counts none at the level a
 /// null element is written at, one below a value's.
@@ -422,12 +445,35 @@ const SQL_LOGICAL_PLAN_CACHE_ENTRIES: usize = 64;
 /// Bytes of the widest number a column stores, for the ones a dictionary packs smaller.
 const MAX_NUMBER_BYTES: i64 = 8;
 
+/// Most decoded bytes of the columns a walk checks its rows on and sorts a page by, whether an index
+/// finds the rows or the table is small. It leaves out the page's own columns. Each
+/// caller holds its own, where a statement streams them, so this and one group
+/// of [`RowGroups`] bound what one of many callers adds.
+const MAX_HELD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Rows of unknown length read first, to learn their length: the footers tell only that of all of a
+/// file's rows, and the rows read may be its longest.
+const FIRST_ROWS_OF_UNKNOWN_LENGTH: usize = 16;
+
+/// How many times the rows read so far the next group of them may hold. Each group costs a read of
+/// its own, so few are better, but a larger one may meet longer rows than those seen.
+const ROW_GROUP_GROWTH: u64 = 4;
+
 /// Most decoded bytes of a condition's columns that a count walks. Decoding more
 /// takes about as long as planning its statement, which may answer from an index instead.
 const MAX_COUNT_WALK_BYTES: u64 = 256 * 1024;
 
-/// Most superfiles a count walks. Each costs a few statistics lookups.
-const MAX_COUNT_WALK_FILES: usize = 64;
+/// Most rows an ordered page sorts of those an index finds, on one thread, where a statement reads
+/// and sorts on several. For found rows that lie together, in tables of 1M and 2M, 24,000 took a page
+/// 1.0 to 1.7 ms and a statement 1.3 to 1.9 ms, 32,000 took 1.2 to 2.2 ms and 1.4 to 2.0 ms, and
+/// 48,000 took 1.5 to 3.0 ms and 1.4 to 2.7 ms.
+pub(crate) const MAX_SORTED_ROWS: u64 = 32 * 1024;
+
+/// Most superfiles pruned for a count, or for an ordered page of a table of many rows, that reads no
+/// index, and most a count walks. Its statement prunes them again when such a read then declines.
+/// Any number is pruned twice for a page with no order, and for a read whose filters name an index
+/// but find too many rows by it. Each costs a few statistics lookups and no read.
+const MAX_FILES_PRUNED_TWICE: usize = 64;
 
 /// Cache only plans that scan at least one table and whose table scans,
 /// subqueries' included, all use [`SupertableProvider`].
@@ -505,6 +551,9 @@ pub(crate) struct KeptTables {
     /// The columns the statement may name, when it can only read those
     /// (see [`NamedColumns`]); `None` when it may read every column.
     pub(crate) columns: Option<Arc<NamedColumns>>,
+    /// Whether the statement is a page, or a count, that a walk may answer
+    /// without its plan.
+    pub(crate) page: bool,
 }
 
 /// The names a statement may give its tables' columns, as the catalog's
@@ -566,6 +615,8 @@ impl NamedColumns {
 struct KeptStatement {
     tables: KeptTables,
     plan: LogicalPlan,
+    /// Of a page: how many times it was asked for since its plan was first kept.
+    asked: AtomicU64,
     _reservation: Reservation,
 }
 
@@ -580,6 +631,11 @@ struct KeptStatement {
 /// relation holds a live reader. A kept plan scans a placeholder carrying
 /// only the table's schema, so it pins no snapshot; [`Self::bind`] puts the
 /// statement's own tables back.
+///
+/// A page a walk declined, over files not open yet say, may be one it answers
+/// later. So a kept page is held back, for the walk to try it first, on the 1st,
+/// 2nd, 4th, 8th... time it is asked for: one no walk answers costs little
+/// however often it runs. The plan of one a walk answers is let go.
 ///
 /// Bounded by bytes ([`statement_bytes`]): at most
 /// [`STATEMENT_PLANS_BYTES`] together, the least recently run statement
@@ -615,10 +671,22 @@ impl StatementPlans {
     }
 
     /// What `sql`'s parse found about its tables, and its parsed plan, when
-    /// kept.
+    /// kept and not a page to walk this time.
     pub(crate) fn get(&self, sql: &str) -> Option<(KeptTables, LogicalPlan)> {
         let kept = self.plans.get(&sql.to_owned())?;
+        if kept.tables.page {
+            let asked = kept.asked.fetch_add(1, Ordering::Relaxed) + 1;
+            if asked.is_power_of_two() {
+                return None;
+            }
+        }
         Some((kept.tables.clone(), kept.plan.clone()))
+    }
+
+    /// Let go of the plan of `sql`, a page a walk answered, so that it is walked
+    /// the next time too.
+    pub(crate) fn walked(&self, sql: &str) {
+        self.plans.remove(&sql.to_owned());
     }
 
     /// Keep `plan`, what `sql` parses to, with what the parse found about
@@ -654,12 +722,16 @@ impl StatementPlans {
         else {
             return;
         };
+        let sql = sql.to_owned();
+        let asked = self.plans.get(&sql);
+        let asked = asked.map_or(0, |kept| kept.asked.load(Ordering::Relaxed));
         let kept = KeptStatement {
             tables,
             plan: stripped.data,
+            asked: AtomicU64::new(asked),
             _reservation: reservation,
         };
-        self.plans.insert(sql.to_owned(), Arc::new(kept), bytes);
+        self.plans.insert(sql, Arc::new(kept), bytes);
     }
 
     /// How many statements are kept.
@@ -1202,8 +1274,8 @@ impl SupertableReader {
             return Ok(None);
         };
         let in_flight = self.options().superfiles_in_flight.max(1);
-        // Each file is let go once its footer is read, and the first that
-        // holds a null element ends the pass.
+        // Each file is let go once its footer is read, and the first group
+        // with a null element ends the pass.
         for group in files.chunks(in_flight) {
             let checks = group.iter().map(|(entry, name)| async move {
                 let file = self.open_file(entry).await?;
@@ -1232,8 +1304,9 @@ impl SupertableReader {
     /// for every superfile, or one interval on one range-indexed column
     /// (perhaps beside `IS NOT NULL` on it), or the literal `true` (every
     /// live row), and every superfile it keeps carries that column's range
-    /// index ([`Self::count_where_from_index`]), or when a lone predicate
-    /// keeps few enough rows to walk ([`Self::count_walked`]). Otherwise the
+    /// index ([`Self::count_where_from_index`]), or when a lone predicate is
+    /// answered by the postings or keeps few enough rows to walk
+    /// ([`Self::rows_counted`]). Otherwise the
     /// counts run as one aggregate, built as a plan; a predicate holding a
     /// subquery, which a FILTER clause cannot, is counted under its own WHERE.
     pub(crate) fn count_where(&self, predicates: &[Expr]) -> Result<Vec<u64>, QueryError> {
@@ -1287,7 +1360,7 @@ impl SupertableReader {
         if let ([predicate], [Some(files)]) = (predicates.as_slice(), kept.as_slice())
             // A statement refuses any other condition, whatever rows are left.
             && is_row_condition(predicate, &schema)
-            && let Some(count) = self.count_walked(files, predicate)
+            && let Some(count) = self.count_unplanned(predicate, files)
         {
             return Ok(vec![count]);
         }
@@ -1319,63 +1392,168 @@ impl SupertableReader {
         count_where_row(&self.count_where_aggregate(None, aggregates)?, n)
     }
 
-    /// [`Self::count_where`] of one predicate by the walk that reads a page
-    /// ([`Self::rows_where_hits`]), with no statement planned: `None` when
-    /// `files`, the superfiles it keeps, are many or not all open, hold more
-    /// rows than a walk reads or much to decode, or the walk cannot answer or
-    /// fails, and the statement counts instead.
-    fn count_walked(&self, files: &[Arc<SuperfileEntry>], predicate: &Expr) -> Option<u64> {
-        let rows: u64 = files.iter().map(|entry| entry.n_docs).sum();
-        // The statement waits for room, so a walk past the limit would wait twice.
-        if rows > MAX_WALKED_ROWS as u64
-            || files.len() > MAX_COUNT_WALK_FILES
-            || past_process_limit()
-            || !self.open_and_small(files, predicate)?
-        {
+    /// [`Self::count_where`] of one predicate with no statement planned
+    /// ([`Self::rows_counted`]), over `files`, which its prune kept. `None` when
+    /// that declines or fails, or would wait for the process's memory, and the
+    /// statement counts instead.
+    fn count_unplanned(&self, predicate: &Expr, files: &[Arc<SuperfileEntry>]) -> Option<u64> {
+        // The statement waits for room, so a count past the limit would wait twice.
+        if past_process_limit() {
             return None;
         }
-        let (reader, predicate) = (self.clone(), predicate.clone());
-        let walk = async move { reader.rows_where_hits(&predicate, usize::MAX).await };
-        match self.block_on_statement(op_stats::current(), walk) {
-            Ok(hits) => {
-                #[cfg(test)]
-                COUNTS_WALKED.set(COUNTS_WALKED.get() + u64::from(hits.is_some()));
-                hits.map(|hits| hits.len() as u64)
-            }
+        let (reader, predicate, files) = (self.clone(), predicate.clone(), files.to_vec());
+        let count = async move { reader.rows_counted(&predicate, None, Some(files)).await };
+        match self.block_on_statement(op_stats::current(), count) {
+            Ok(count) => count.map(RowCount::rows),
             Err(error) => {
-                debug!(%error, "the walk of a count failed; its statement counts");
+                debug!(%error, "a count without a statement failed; its statement counts");
                 None
             }
         }
     }
 
+    /// The live rows `predicate` keeps, counted with no statement planned: from
+    /// the manifest or the postings, which read no column, else by the walk
+    /// that reads a page ([`Self::rows_where_hits`]).
+    ///
+    /// Under `most`, any count that reaches it answers, so the files past the
+    /// first that do are not read. `kept` is what a prune by `predicate` that
+    /// the caller ran, and counted, left.
+    ///
+    /// `None` when the manifest is not in memory, or the process has no room to
+    /// keep the statistics of the columns named, or every row is counted and some may be
+    /// deleted. Also when the postings do not answer the
+    /// whole predicate and the superfiles it keeps are many or not all at hand,
+    /// hold much to decode, or the walk cannot answer.
+    pub(crate) async fn rows_counted(
+        &self,
+        predicate: &Expr,
+        most: Option<u64>,
+        kept: Option<Vec<Arc<SuperfileEntry>>>,
+    ) -> Result<Option<RowCount>, QueryError> {
+        let _foreground = ForegroundQueryGuard::enter();
+        let Some(predicate) = self.walkable_predicate(predicate)? else {
+            return Ok(None);
+        };
+        if most == Some(0) || keeps_no_row(&predicate) {
+            return Ok(Some(RowCount::Indexed(0)));
+        }
+        if is_true(&predicate) {
+            let rows = |files: &[Arc<SuperfileEntry>]| files.iter().map(|entry| entry.n_docs).sum();
+            let files = self.superfiles_with_none_deleted();
+            return Ok(files.map(rows).map(RowCount::Indexed));
+        }
+        let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
+        let Some(listed) = self.manifest().complete_flat_superfiles() else {
+            return Ok(None);
+        };
+        let provider = self.sql_provider();
+        if listed.len() > MAX_FILES_PRUNED_TWICE {
+            // A statement that counts such a table prunes it again.
+            if !provider.reads_postings(&filters) {
+                return Ok(None);
+            }
+        }
+        // Counted aside until this answers: a statement that counts instead
+        // counts its own pruning.
+        let pruned = Arc::new(OpStatsCollector::default());
+        let files = match kept {
+            Some(files) => files,
+            None => {
+                let leaves = self.prune_leaves_of(&filters)?;
+                if !self.keeps_statistics(listed, &leaves).await {
+                    return Ok(None);
+                }
+                let select = select_superfiles(self.manifest(), &leaves);
+                op_stats::attached_to_future(Some(Arc::clone(&pruned)), select).await?
+            }
+        };
+        let mut counted = match files.is_empty() {
+            true => Some(0),
+            false => provider
+                .count_from_postings(&filters, &files, most)
+                .await
+                .map_err(QueryError::DataFusion)?,
+        };
+        if counted.is_none()
+            && self.superfiles_with_none_deleted().is_none()
+            && let Some((column, values)) = provider
+                .keyword_values(&filters)
+                .map_err(QueryError::DataFusion)?
+        {
+            let state = self.sql_session_context()?.state();
+            counted = provider
+                .count_less_deleted(column, values, &files, most, &state)
+                .await
+                .map_err(QueryError::DataFusion)?;
+        }
+        if counted.is_some() {
+            self.count_pruning(&pruned);
+            return Ok(counted.map(RowCount::Indexed));
+        }
+        let rows: u64 = files.iter().map(|entry| entry.n_docs).sum();
+        // More rows than a walk reads are walked only where an index finds them.
+        let walks = match rows <= MAX_WALKED_ROWS as u64 {
+            true => self.open_and_small(&files, &predicate) == Some(true),
+            false => provider.reads_postings(&filters),
+        };
+        if !walks || files.len() > MAX_FILES_PRUNED_TWICE {
+            return Ok(None);
+        }
+        let most = most.map_or(usize::MAX, |most| {
+            usize::try_from(most).unwrap_or(usize::MAX)
+        });
+        let hits = self.hits_in(files, &predicate, &filters, most, &[]).await?;
+        if hits.is_some() {
+            self.count_pruning(&pruned);
+        }
+        Ok(hits.map(|(hits, _)| RowCount::Walked(hits.len() as u64)))
+    }
+
+    /// Load the statistics that pruning `listed` by `leaves` tests, and say
+    /// whether the process keeps them all. Where it does not, pruning reads
+    /// them once for itself and once more for a statement that prunes after it.
+    async fn keeps_statistics(&self, listed: &[Arc<SuperfileEntry>], leaves: &[PruneLeaf]) -> bool {
+        let columns = filter_columns(self.manifest(), leaves);
+        warm_section_groups(listed, &columns).await;
+        unkept_sections(listed, &columns).is_empty()
+    }
+
+    /// Add the pruning `pruned` holds to this reader's counters.
+    pub(crate) fn count_pruning(&self, pruned: &OpStatsCollector) {
+        if let Some(stats) = &self.op_stats {
+            let pruned = pruned.snapshot();
+            stats.add_superfiles_considered(pruned.superfiles_considered);
+            stats.add_presence_pruning_survived(pruned.presence_pruning_survived);
+        }
+    }
+
     /// Whether the columns `predicate` names decode to few bytes in `files`.
-    /// `None` unless this process has every file open, whole in memory or on
-    /// local disk: for another, the statement may count from statistics or an
-    /// index and fetch less than a walk.
+    /// `None` unless every file is at hand ([`Self::at_hand`]): for another, the
+    /// statement may count from statistics or an index and fetch less than a
+    /// walk.
     fn open_and_small(&self, files: &[Arc<SuperfileEntry>], predicate: &Expr) -> Option<bool> {
-        let options = &self.manifest().options;
         let columns = predicate.column_refs();
+        let columns: Vec<&str> = columns.iter().map(|column| column.name()).collect();
+        self.decodes_within(files, &columns, MAX_COUNT_WALK_BYTES)
+    }
+
+    /// Whether `columns` decode to at most `most_bytes` in `files`, by their
+    /// footers; `None` unless every file read to tell is at hand
+    /// ([`Self::at_hand`]).
+    fn decodes_within(
+        &self,
+        files: &[Arc<SuperfileEntry>],
+        columns: &[&str],
+        most_bytes: u64,
+    ) -> Option<bool> {
         let ids: Vec<(&str, FieldId)> = columns
             .iter()
-            .filter_map(|column| Some((column.name(), self.manifest().field_id(&column.name)?)))
+            .filter_map(|&column| Some((column, self.manifest().field_id(column)?)))
             .collect();
         let mut bytes = 0u64;
         for entry in files {
-            let (file, _) = superfile_reader_in_memory(
-                &options.store,
-                options.disk_cache.as_ref(),
-                options.storage.as_ref(),
-                &entry.uri,
-                &entry.storage_path(),
-                ReadIntent::Stream,
-            )?;
-            let on_disk = |storage: &Arc<dyn StorageProvider>| {
-                storage.local_path(&entry.storage_path()).is_some()
-            };
-            if !file.can_take_by_local_doc_ids() && !options.storage.as_ref().is_some_and(on_disk) {
-                return None;
-            }
+            let file = self.at_hand(entry)?;
             // A file keeps the names it was written with, so a column is found by
             // id, or by name in a file from before columns had ids.
             let stored = entry.physical_schema.as_ref()?;
@@ -1388,11 +1566,48 @@ impl SupertableReader {
                 .map(|column| column.name.as_str())
                 .collect();
             bytes = bytes.saturating_add(decoded_bytes(&file.parquet_metadata(), &named));
-            if bytes > MAX_COUNT_WALK_BYTES {
+            if bytes > most_bytes {
                 return Some(false);
             }
         }
         Some(true)
+    }
+
+    /// The groups to read `most` rows of `files` in, of the columns `left` checks
+    /// on them and of `also_read`, to stay within [`MAX_HELD_BYTES`]. `None` when
+    /// rows of average length pass it. Only columns of no fixed width are looked
+    /// up in the footers.
+    pub(crate) fn row_groups(
+        &self,
+        most: u64,
+        files: &[Arc<SuperfileEntry>],
+        left: &[Expr],
+        also_read: &[&str],
+    ) -> Option<RowGroups> {
+        let rows: u64 = files.iter().map(|entry| entry.n_docs).sum();
+        let most = most.min(rows).max(1);
+        let checked: Vec<_> = left.iter().flat_map(Expr::column_refs).collect();
+        let columns: HashSet<&str> = checked
+            .iter()
+            .map(|column| column.name())
+            .chain(also_read.iter().copied())
+            .collect();
+        let schemas = self.sql_schemas();
+        let (mut row_bytes, mut of_any_width) = (0u64, Vec::new());
+        for name in columns {
+            let column = schemas.scan_column(name);
+            match column.and_then(|at| fixed_width(schemas.scan().field(at).data_type())) {
+                Some(width) => row_bytes = row_bytes.saturating_add(width),
+                None => of_any_width.push(name),
+            }
+        }
+        // What is left of the limit for one row, over every row the footers count.
+        let left_bytes = (MAX_HELD_BYTES / most).checked_sub(row_bytes)?;
+        let within = |bytes| self.decodes_within(files, &of_any_width, bytes);
+        if of_any_width.is_empty() || within(left_bytes.saturating_mul(most))? {
+            return Some(RowGroups::WHOLE);
+        }
+        within(left_bytes.saturating_mul(rows))?.then_some(RowGroups::GROWING)
     }
 
     /// Whether some live row may hold `predicate`: `false` when the table's
@@ -1446,21 +1661,15 @@ impl SupertableReader {
             .ok())
     }
 
-    /// The superfiles a scan under `filters` keeps, in the order it lists
-    /// them: pruned as [`Self::may_match`] prunes them.
-    pub(crate) async fn files_kept(
-        &self,
-        filters: &[Expr],
-    ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
-        let provider = op_stats::suppressed(|| self.sql_provider());
-        let provider = match NamedColumns::of_exprs(filters) {
-            Some(names) => provider.narrowed(&names, &self.sql_schemas()),
-            None => provider,
-        };
-        provider
-            .select_survivors(filters)
-            .await
-            .map_err(QueryError::DataFusion)
+    /// What pruning by `filters` tests, lowered over the columns they name
+    /// alone, so a wide table costs what a narrow one does.
+    fn prune_leaves_of(&self, filters: &[Expr]) -> Result<Vec<PruneLeaf>, QueryError> {
+        let schemas = self.sql_schemas();
+        let named: Vec<_> = filters.iter().flat_map(Expr::column_refs).collect();
+        let columns = schemas.scan_columns_named(named.iter().map(|column| column.name.as_str()));
+        let schema = schemas.scan().project(&columns);
+        let schema = Arc::new(schema.map_err(QueryError::internal)?);
+        Ok(prune_leaves_for_filters(self.manifest(), &schema, filters))
     }
 
     /// The first `k` live rows `predicate` keeps, as `SELECT … WHERE
@@ -1471,41 +1680,123 @@ impl SupertableReader {
     /// [`Self::may_match`] prunes them, and `predicate` is checked on the
     /// columns it names of their live rows alone.
     ///
+    /// Kept files holding more than [`MAX_WALKED_ROWS`] rows together are
+    /// walked over the rows the term index finds in them, when it counts few
+    /// ([`SupertableProvider::keyword_rows`]), every file is at hand
+    /// ([`Self::at_hand`]) and the columns to check on them stay within
+    /// [`MAX_HELD_BYTES`] ([`Self::row_groups`]).
+    ///
     /// `None`, and the statement reads the page, when the walk cannot
     /// answer: a predicate holding a subquery or a `text_match`, one that
     /// does not coerce to the scan's types or cannot run outside a
-    /// statement, kept files holding more than [`MAX_WALKED_ROWS`] rows
-    /// together under a filter (declined before any row is read), or, with
-    /// no filter, more than that many before the page is full.
+    /// statement, more rows than that under a filter (declined before any row
+    /// is read), checked columns that pass the byte limit once read, or, with
+    /// no filter, more rows before the page is full.
     pub(crate) async fn rows_where_hits(
         &self,
         predicate: &Expr,
         k: usize,
-    ) -> Result<Option<Vec<SuperfileHit>>, QueryError> {
+    ) -> Result<Option<WalkedHits>, QueryError> {
+        self.walked_hits(predicate, k, &[]).await
+    }
+
+    /// [`Self::rows_where_hits`] for a caller that then sorts every row kept by
+    /// `sort`: with any, declined before a row is read unless every file is at
+    /// hand ([`Self::at_hand`]) and the statement sorts by the same columns
+    /// ([`Self::sorts_as_stated`]). They count to what is held at once. Declined
+    /// too before pruning for a table of many files and rows whose filters read
+    /// no index ([`MAX_FILES_PRUNED_TWICE`]), and for more found rows than
+    /// [`MAX_SORTED_ROWS`].
+    pub(crate) async fn walked_hits(
+        &self,
+        predicate: &Expr,
+        k: usize,
+        sort: &[&str],
+    ) -> Result<Option<WalkedHits>, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
         let Some(predicate) = self.walkable_predicate(predicate)? else {
             return Ok(None);
         };
-        let every_row = matches!(
-            predicate,
-            Expr::Literal(ScalarValue::Boolean(Some(true)), _)
-        );
-        if k == 0
-            || matches!(
-                &predicate,
-                Expr::Literal(value, _)
-                    if value.is_null() || *value == ScalarValue::Boolean(Some(false))
-            )
-        {
-            return Ok(Some(Vec::new()));
+        if k == 0 || keeps_no_row(&predicate) {
+            return Ok(Some(WalkedHits::default()));
+        }
+        if !self.sorts_as_stated(&predicate, sort) {
+            return Ok(None);
         }
         let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
-        // Counted aside until the walk answers: a statement that reads the
+        let files = self.manifest().complete_flat_superfiles();
+        // A statement that sorts a table of many files prunes them again, unless
+        // its rows are few enough to walk whatever pruning keeps.
+        let is_pruned_again = |files: &[Arc<SuperfileEntry>]| {
+            let rows: u64 = files.iter().map(|entry| entry.n_docs).sum();
+            files.len() > MAX_FILES_PRUNED_TWICE && rows > MAX_WALKED_ROWS as u64
+        };
+        if !sort.is_empty()
+            && files.is_some_and(is_pruned_again)
+            && !self.sql_provider().reads_postings(&filters)
+        {
+            return Ok(None);
+        }
+        let leaves = self.prune_leaves_of(&filters)?;
+        if !sort.is_empty() {
+            match files {
+                Some(files) if self.keeps_statistics(files, &leaves).await => {}
+                _ => return Ok(None),
+            }
+        }
+        #[cfg(test)]
+        walk_probe::page_pruned(&self.manifest().superfiles);
+        // Counted aside until the page is read: a statement that reads the
         // page instead counts its own pruning.
         let pruned = Arc::new(OpStatsCollector::default());
-        let survivors =
-            op_stats::attached_to_future(Some(Arc::clone(&pruned)), self.files_kept(&filters))
-                .await?;
+        let survivors = op_stats::attached_to_future(
+            Some(Arc::clone(&pruned)),
+            select_superfiles(self.manifest(), &leaves),
+        )
+        .await?;
+        let hits = self
+            .hits_in(survivors, &predicate, &filters, k, sort)
+            .await?;
+        Ok(hits.map(|(hits, groups)| WalkedHits {
+            hits,
+            groups,
+            pruned,
+        }))
+    }
+
+    /// Whether a statement that keeps rows by `predicate`, coerced and
+    /// simplified, sorts them by each of the columns `sort`, as a direct sort
+    /// does. A plan drops a column its condition leaves one value, and works
+    /// that out through casts and arithmetic, where rounding makes different
+    /// values equal. A plain comparison leaves equal values alone, but for the
+    /// two float zeros (`hold_both_zeros`).
+    fn sorts_as_stated(&self, predicate: &Expr, sort: &[&str]) -> bool {
+        let schemas = self.sql_schemas();
+        sort.iter().all(|name| {
+            let Some(at) = schemas.scan_column(name) else {
+                return false;
+            };
+            match schemas.scan().field(at).data_type() {
+                of if is_datatype_supported(of) => compares_plainly(predicate, name, of),
+                of if has_float_leaf(of) && !of.is_floating() => !names(predicate, name),
+                // A plan's interval analysis does not read these types.
+                _ => true,
+            }
+        })
+    }
+
+    /// [`Self::walked_hits`] over `survivors`, the files a prune by `filters`,
+    /// the conjuncts of the walkable `predicate`, kept, with the groups to read
+    /// `also_read` of them in.
+    async fn hits_in(
+        &self,
+        survivors: Vec<Arc<SuperfileEntry>>,
+        predicate: &Expr,
+        filters: &[Expr],
+        k: usize,
+        also_read: &[&str],
+    ) -> Result<Option<(Vec<SuperfileHit>, RowGroups)>, QueryError> {
+        let every_row = is_true(predicate);
         // The leading files whose rows fit the walk; a page those leave
         // short is the statement's.
         let mut walked = 0usize;
@@ -1518,47 +1809,111 @@ impl SupertableReader {
             units.push(Arc::clone(entry));
         }
         let every_file = units.len() == survivors.len();
+        if every_row && !every_file && k > MAX_WALKED_ROWS {
+            return Ok(None);
+        }
         // A filter can leave the leading files' page short, and the
         // statement then reads it after the walk has read the filter's
         // columns for nothing. Only a page the walk is sure to answer is
         // walked: every kept file within the walk, or no filter, whose
         // page the live rows alone fill.
+        let at_hand = || survivors.iter().all(|entry| self.at_hand(entry).is_some());
+        let mut indexed = None;
+        let mut groups = RowGroups::WHOLE;
         if !every_file && !every_row {
-            return Ok(None);
+            let provider = self.sql_provider();
+            let rows = provider
+                .keyword_rows(filters, &survivors, |most, left| {
+                    let sorts_too_many = !also_read.is_empty() && most > MAX_SORTED_ROWS;
+                    if sorts_too_many || !at_hand() {
+                        return false;
+                    }
+                    let fitting = self.row_groups(most, &survivors, left, also_read);
+                    groups = fitting.unwrap_or(RowGroups::WHOLE);
+                    fitting.is_some()
+                })
+                .await
+                .map_err(QueryError::DataFusion)?;
+            let Some(rows) = rows else {
+                return Ok(None);
+            };
+            indexed = Some((provider, rows));
+            units = survivors;
+        } else if !(every_row && also_read.is_empty()) {
+            // Files not at hand are read whole and with no limit on their bytes, as
+            // each group would ask storage again. A page not sorted may be full
+            // before it passes the limit.
+            groups = match self.row_groups(u64::MAX, &survivors, filters, also_read) {
+                Some(fitting) if at_hand() => fitting,
+                _ if !also_read.is_empty() => return Ok(None),
+                _ if at_hand() => RowGroups::GROWING,
+                _ => RowGroups::WHOLE,
+            };
         }
+        let every_file = every_file || indexed.is_some();
+        // What is left to check on the rows read.
+        let check = match &indexed {
+            Some((_, rows)) => conjunction(rows.left.clone()),
+            None => (!every_row).then(|| predicate.clone()),
+        };
         // Read in waves, so a page the leading files fill reads no others.
         let mut page: Vec<SuperfileHit> = Vec::new();
         let mut wave = leading_files(&units, (k as f64 * WINDOW_MARGIN) as u64);
+        let mut checked = groups;
         while !units.is_empty() && page.len() < k {
             let rest = units.split_off(wave.min(units.len()));
             let read = mem::replace(&mut units, rest);
             wave = read.len().saturating_mul(WINDOW_GROWTH);
-            let hits = self.live_rows(&read).await?;
-            if every_row || hits.is_empty() {
+            let hits = match &indexed {
+                Some((provider, rows)) => indexed_hits(provider, rows, &read).await?,
+                None => self.live_rows(&read).await?,
+            };
+            let Some(check) = check.as_ref().filter(|_| !hits.is_empty()) else {
                 page.extend(hits);
                 continue;
-            }
+            };
             #[cfg(test)]
             walk_probe::window_read(&self.manifest().superfiles, hits.len());
-            let Some(kept) = self.kept_by(&hits, &predicate).await? else {
-                return Ok(None);
-            };
-            page.extend(
-                hits.iter()
-                    .zip(kept)
-                    .filter_map(|(hit, kept)| kept.then_some(*hit)),
-            );
+            let mut unread = hits.as_slice();
+            while !unread.is_empty() && page.len() < k {
+                let hits = checked.next_of(&mut unread);
+                let Some((kept, bytes)) = self.kept_by(hits, check).await? else {
+                    return Ok(None);
+                };
+                page.extend(
+                    hits.iter()
+                        .zip(kept)
+                        .filter_map(|(hit, kept)| kept.then_some(*hit)),
+                );
+                if checked.passes_limit(hits.len(), bytes) && page.len() < k {
+                    return Ok(None);
+                }
+            }
         }
         if page.len() < k && !every_file {
             return Ok(None);
         }
         page.truncate(k);
-        if let Some(stats) = &self.op_stats {
-            let pruned = pruned.snapshot();
-            stats.add_superfiles_considered(pruned.superfiles_considered);
-            stats.add_presence_pruning_survived(pruned.presence_pruning_survived);
-        }
-        Ok(Some(page))
+        Ok(Some((page, groups)))
+    }
+
+    /// `entry`'s reader, when this process has it open, whole in memory or on
+    /// local disk: a read of a few of its rows then waits on no object store.
+    pub(crate) fn at_hand(&self, entry: &SuperfileEntry) -> Option<Arc<SuperfileReader>> {
+        let options = &self.manifest().options;
+        let (file, _) = superfile_reader_in_memory(
+            &options.store,
+            options.disk_cache.as_ref(),
+            options.storage.as_ref(),
+            &entry.uri,
+            &entry.storage_path(),
+            ReadIntent::Stream,
+        )?;
+        let on_disk = |storage: &Arc<dyn StorageProvider>| {
+            storage.local_path(&entry.storage_path()).is_some()
+        };
+        (file.can_take_by_local_doc_ids() || options.storage.as_ref().is_some_and(on_disk))
+            .then_some(file)
     }
 
     /// Every live row of `files`, in their order, each file's in row order.
@@ -2176,6 +2531,45 @@ impl MayMatchAnswers {
     }
 }
 
+/// Rows [`SupertableReader::rows_counted`] counted, by how.
+pub(crate) enum RowCount {
+    /// From the manifest or an index.
+    Indexed(u64),
+    /// By reading the columns a condition names.
+    Walked(u64),
+}
+
+impl RowCount {
+    pub(crate) fn rows(self) -> u64 {
+        match self {
+            Self::Indexed(rows) => rows,
+            Self::Walked(rows) => {
+                #[cfg(test)]
+                COUNTS_WALKED.set(COUNTS_WALKED.get() + 1);
+                rows
+            }
+        }
+    }
+}
+
+/// The rows of `files` that `indexed` found, in their order, each file's in row
+/// order.
+async fn indexed_hits(
+    provider: &SupertableProvider,
+    indexed: &IndexedRows,
+    files: &[Arc<SuperfileEntry>],
+) -> Result<Vec<SuperfileHit>, QueryError> {
+    let rows = provider
+        .keyword_rows_in(indexed, files)
+        .await
+        .map_err(QueryError::DataFusion)?;
+    Ok(files
+        .iter()
+        .zip(rows)
+        .flat_map(|(entry, rows)| tag_hits(entry, rows.iter().map(|row| (row, 0.0)).collect()))
+        .collect())
+}
+
 /// The name [`SupertableReader::count_where`]'s aggregate gives the count of
 /// its `i`-th predicate; a hosted table's statement names them the same way.
 fn count_where_name(i: usize) -> String {
@@ -2287,6 +2681,115 @@ fn leading_files(files: &[Arc<SuperfileEntry>], rows: u64) -> usize {
         .map_or(files.len(), |last| last + 1)
 }
 
+/// The groups a walk reads its rows in: all in one when their length is known to
+/// fit, and else each sized by the rows before it, so the first long ones are
+/// seen while few are held.
+#[derive(Clone, Copy)]
+pub(crate) struct RowGroups {
+    /// The most rows of the next group; `usize::MAX` for all.
+    next: usize,
+    rows: u64,
+    bytes: u64,
+}
+
+impl Default for RowGroups {
+    fn default() -> Self {
+        Self::WHOLE
+    }
+}
+
+impl RowGroups {
+    pub(crate) const WHOLE: Self = Self::starting_at(usize::MAX);
+    const GROWING: Self = Self::starting_at(FIRST_ROWS_OF_UNKNOWN_LENGTH);
+
+    const fn starting_at(next: usize) -> Self {
+        Self {
+            next,
+            rows: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Take the next group off `unread`.
+    pub(crate) fn next_of<'a>(&self, unread: &mut &'a [SuperfileHit]) -> &'a [SuperfileHit] {
+        let (group, rest) = unread.split_at(self.next.min(unread.len()));
+        *unread = rest;
+        group
+    }
+
+    /// Count a group read, and return whether the groups so far pass
+    /// [`MAX_HELD_BYTES`]. Never for rows known to fit.
+    pub(crate) fn passes_limit(&mut self, rows: usize, bytes: usize) -> bool {
+        if self.next == usize::MAX {
+            return false;
+        }
+        self.rows += rows as u64;
+        self.bytes += bytes as u64;
+        let left = MAX_HELD_BYTES.saturating_sub(self.bytes);
+        let fitting = left.saturating_mul(self.rows) / self.bytes.max(1);
+        let next = fitting.min(self.rows.saturating_mul(ROW_GROUP_GROWTH));
+        self.next = next.max(1) as usize;
+        self.bytes > MAX_HELD_BYTES
+    }
+}
+
+/// Rows a walk kept.
+#[derive(Default)]
+pub(crate) struct WalkedHits {
+    pub(crate) hits: Vec<SuperfileHit>,
+    /// The groups to read their sort columns in.
+    pub(crate) groups: RowGroups,
+    /// The pruning before the walk, for the reader to count once it answers.
+    pub(crate) pruned: Arc<OpStatsCollector>,
+}
+
+fn names(expr: &Expr, column: &str) -> bool {
+    expr.column_refs().iter().any(|named| named.name == column)
+}
+
+/// Whether every part of `condition` that names `column`, of type `stored`,
+/// only compares it with literals: as it is, or in a wider type that holds each
+/// of its values.
+fn compares_plainly(condition: &Expr, column: &str, stored: &DataType) -> bool {
+    let is_named = |expr: &Expr| matches!(expr, Expr::Column(named) if named.name == column);
+    let is_column = |expr: &Expr| match expr {
+        Expr::Cast(cast) => {
+            is_named(&cast.expr)
+                && cast.field.data_type() == &DataType::Float64
+                && match stored {
+                    DataType::Float32 => true,
+                    of => of.is_integer() && of.primitive_width() <= Some(size_of::<i32>()),
+                }
+        }
+        expr => is_named(expr),
+    };
+    let is_literal = |expr: &Expr| matches!(expr, Expr::Literal(..));
+    match condition {
+        Expr::BinaryExpr(both) if matches!(both.op, Operator::And | Operator::Or) => {
+            compares_plainly(&both.left, column, stored)
+                && compares_plainly(&both.right, column, stored)
+        }
+        Expr::Not(inner) => compares_plainly(inner, column, stored),
+        Expr::Column(_) => true,
+        Expr::IsNull(tested) | Expr::IsNotNull(tested) if is_column(tested) => true,
+        Expr::BinaryExpr(both) if is_column(&both.left) && is_literal(&both.right) => true,
+        Expr::BinaryExpr(both) if is_literal(&both.left) && is_column(&both.right) => true,
+        Expr::InList(list) if is_column(&list.expr) => list.list.iter().all(is_literal),
+        Expr::Between(range) if is_column(&range.expr) => {
+            is_literal(&range.low) && is_literal(&range.high)
+        }
+        other => !names(other, column),
+    }
+}
+
+/// Whether `predicate` is the literal `false` or a null, which keep no row.
+pub(crate) fn keeps_no_row(predicate: &Expr) -> bool {
+    matches!(
+        predicate,
+        Expr::Literal(value, _) if value.is_null() || *value == ScalarValue::Boolean(Some(false))
+    )
+}
+
 /// Whether `predicate` is the literal `true`.
 fn is_true(predicate: &Expr) -> bool {
     matches!(
@@ -2305,7 +2808,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use arrow::util::display::array_value_to_string;
+    use arrow::{compute::SortOptions, util::display::array_value_to_string};
     use arrow_array::{
         Array, ArrayRef, Decimal128Array, FixedSizeListArray, Float32Array, Float64Array,
         Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
@@ -2343,16 +2846,19 @@ mod tests {
         supertable::{
             Supertable, SupertableOptions, SupertableReader,
             manifest::{
-                ManifestSnapshot, ScalarStats, disk_cache::MetadataDiskCache,
+                ManifestSnapshot, ScalarStats, SuperfileUri, disk_cache::MetadataDiskCache,
                 list::VALUE_TABLES_BUDGET_BYTES, section_gate::Gate, summaries::SummariesSection,
             },
             query::{
+                SuperfileHit,
                 candidate::LIKE_MAX_TERMS,
                 provider::TABLE_NAME,
                 prune::PRUNE_CHUNK_GROUP_BYTES,
+                sorted::SortKey,
                 sql::{
-                    COUNTS_WALKED, NamedColumns, VALUE_COUNT_COLUMN, build_sql_schemas,
-                    conform_value_counts, value_count_schema,
+                    COUNTS_WALKED, MAX_HELD_BYTES, NamedColumns, ROW_GROUP_GROWTH, RowGroups,
+                    VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts,
+                    value_count_schema,
                 },
                 text_match::register_text_match,
             },
@@ -2361,6 +2867,43 @@ mod tests {
         },
         test_helpers::{default_disk_cache, slow_storage::SlowStorage},
     };
+
+    /// Short rows are read in few groups. Long ones pass the limit by no more
+    /// than a row when all are as long, also from the first on, and else by at
+    /// most a few times the rows before them.
+    #[test]
+    fn row_groups_are_few_and_stop_near_the_limit() {
+        const ROWS: usize = 4096;
+        const LIMIT: usize = MAX_HELD_BYTES as usize;
+        let hit = SuperfileHit {
+            superfile: SuperfileUri::new_v4(),
+            local_doc_id: 0,
+            score: 0.0,
+            stable_id: None,
+        };
+        let hits = vec![hit; ROWS];
+        let read = |bytes_of: &dyn Fn(usize) -> usize| {
+            let (mut groups, mut unread) = (RowGroups::GROWING, hits.as_slice());
+            let (mut count, mut rows, mut held) = (0, 0, 0);
+            while !unread.is_empty() {
+                let group = groups.next_of(&mut unread).len();
+                let bytes: usize = (rows..rows + group).map(bytes_of).sum();
+                (count, rows, held) = (count + 1, rows + group, held + bytes);
+                if groups.passes_limit(group, bytes) {
+                    break;
+                }
+            }
+            (count, rows, held)
+        };
+        let (count, rows, _) = read(&|_| 9);
+        assert!(count <= 5 && rows == ROWS, "{count} groups");
+        for long in [2_000, 12_000, 240_000] {
+            let (_, rows, held) = read(&|_| long);
+            assert!(rows < ROWS && held <= LIMIT + long, "{rows} rows of {long}");
+        }
+        let (_, rows, _) = read(&|n| if n < 80 { 9 } else { 240_000 });
+        assert_eq!(rows, 80 * (1 + ROW_GROUP_GROWTH as usize));
+    }
 
     /// A grouped count answered with the count before the value, as a hosted
     /// table answers it, keeps each value with its own count.
@@ -3254,11 +3797,11 @@ mod tests {
         assert_eq!(planned(col("ratings").gt(lit(1_i64))), UNNAMED_COLUMNS + 3);
     }
 
-    /// A count of a table on an object store is planned however often it is
-    /// asked: a reader kept over the store would fetch what a walk reads, and
-    /// the statement may need none of it.
+    /// A count and an ordered page of a table on an object store are planned
+    /// however often they are asked: a reader kept over the store would fetch
+    /// what a walk reads, and the statement may need none of it.
     #[test]
-    fn a_count_over_an_object_store_is_not_walked() {
+    fn a_count_and_an_ordered_page_over_an_object_store_are_not_walked() {
         const ROWS: i64 = 100;
         let dir = TempDir::new().expect("tempdir");
         let local: Arc<dyn StorageProvider> =
@@ -3276,23 +3819,28 @@ mod tests {
             .expect("append");
         let odd = (col("n") % lit(2_i64)).eq(lit(1_i64));
         let walks = |storage: Arc<dyn StorageProvider>| {
-            let reader = Supertable::open(options(storage))
-                .expect("open")
-                .reader()
-                .expect("reader");
+            let table = Supertable::open(options(storage)).expect("open");
+            let reader = table.reader().expect("reader");
             let before = COUNTS_WALKED.get();
             for _ in 0..3 {
                 let counted = reader.count_where(from_ref(&odd)).expect("count");
                 assert_eq!(counted, [ROWS as u64 / 2]);
             }
-            COUNTS_WALKED.get() - before
+            let by_n = SortKey {
+                column: "n".to_owned(),
+                options: SortOptions::default(),
+            };
+            let page = reader
+                .block_on(table.rows_where(&reader, &col("n").gt(lit(10_i64)), &[by_n], 5, &["n"]))
+                .expect("page");
+            (COUNTS_WALKED.get() - before, page.is_some())
         };
         assert_eq!(
             walks(Arc::clone(&local)),
-            2,
+            (2, true),
             "all but the first, which opens"
         );
-        assert_eq!(walks(SlowStorage::wrap(local, Duration::ZERO)), 0);
+        assert_eq!(walks(SlowStorage::wrap(local, Duration::ZERO)), (0, false));
     }
 
     /// Counts, value counts and id lookups over narrowed plans answer as over the whole table,

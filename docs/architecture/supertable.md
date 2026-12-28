@@ -791,6 +791,49 @@ predicate's columns over every row the statistics keep.
 Prefix search stops at the widening and takes only that tier: its term
 set is known per superfile, not per query.
 
+### Direct reads
+
+Planning a statement can cost more than reading its rows. Two shapes over
+one table are therefore tried without a plan: a page
+(`SELECT columns [WHERE …] [ORDER BY columns] LIMIT k`) and a `COUNT(*)`.
+The superfiles are pruned as for any statement, and the rows come from:
+
+- the live rows of a small table, at most 4,096 after pruning;
+- the rows the term index finds for a `keyword` equality or `IN`, when it
+  counts few of them.
+
+A count under such a `keyword` condition comes from the term index alone,
+less the deleted rows.
+
+The direct read declines, and the statement is planned as usual, when:
+
+- the condition holds a subquery, a `text_match`, or anything else only a
+  planned statement runs;
+- the condition nests more than 64 expressions one inside another, as a
+  chain of 64 comparisons under `OR` does;
+- more rows than these would be read;
+- an ordered page meets a superfile that is not open here or on local
+  disk, so on object storage a page never reads more than its plan would;
+- an ordered page has more than 32,768 found rows to sort;
+- the columns to check or sort by hold over 4 MiB, or the connection's
+  memory budget has no room for them. A page with no order whose files are
+  not open here is not held to the 4 MiB;
+- the condition may fix a sort column to one value, which a plan then
+  leaves out of its sort;
+- the table has more than 64 superfiles and no filter reads an index, for a
+  count, and for an ordered page of more than 4,096 rows in all;
+- a count has to check rows, and the superfiles left after pruning are more
+  than 64, or hold over 256 KiB of the condition's columns when the count
+  reads all their rows.
+
+A page with no order stops at its last row. It may therefore return rows
+where a statement that reads on meets a value its condition cannot cast and
+fails.
+
+Rows with equal sort values have no order of their own, in a planned page
+or a direct one, so the next page may list them in another. Add a column
+with distinct values, such as `_id`, to page through them.
+
 ## Concurrency
 
 - **Reader/writer isolation.** Reads and writes do not block each
