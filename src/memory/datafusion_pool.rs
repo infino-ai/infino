@@ -349,7 +349,7 @@ pub(crate) fn budgeted_session_context(
     //    to mark the scans a `LIMIT` or top-k can stop early, so their
     //    read-ahead holds to what they read.
     let mut rules = PhysicalOptimizer::new().rules;
-    rules.insert(0, Arc::new(RowFilterUnderTopK));
+    rules.insert(0, Arc::new(RowFilterUnderTopK::new(Arc::clone(budget))));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
     rules.push(Arc::new(RightSizeJoinBuild));
     rules.push(Arc::new(RightSizeSortInput));

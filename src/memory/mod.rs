@@ -163,6 +163,13 @@ test_visible! {
 const ENFORCED_BUDGET_NUMERATOR: u128 = 9;
 const ENFORCED_BUDGET_DENOMINATOR: u128 = 10;
 
+/// The enforced limit over the bytes a connection's Parquet predicate caches may
+/// hold, all statements and scans together (see [`PredicateCacheHold`]). The
+/// budget leaves a ninth of its limit above it for memory it doesn't track; a
+/// twentieth is about half of that, so the rest stays for the other untracked
+/// memory. A starting point, not a measured optimum.
+const PREDICATE_CACHE_DIVISOR: usize = 20;
+
 /// The limit of [`ConnectionMemoryBudget::with_room`]: far past what any test holds.
 #[cfg(test)]
 const ROOM_FOR_TESTS: u64 = 1 << 40;
@@ -210,6 +217,9 @@ pub struct ConnectionMemoryBudget {
     cold_read_waiters: AtomicUsize,
     // Bytes background downloads hold. Also counted in `used` and `cold_read_bytes`.
     background_bytes: AtomicUsize,
+    // Bytes the connection's Parquet predicate caches may hold, which no
+    // reservation counts (see `PredicateCacheHold`).
+    predicate_cache_bytes: AtomicUsize,
     // Sent on every release while a cold read is waiting, to all of them.
     released: Notify,
 }
@@ -257,6 +267,7 @@ impl ConnectionMemoryBudget {
             cold_read_bytes: Mutex::new(0),
             cold_read_waiters: AtomicUsize::new(0),
             background_bytes: AtomicUsize::new(0),
+            predicate_cache_bytes: AtomicUsize::new(0),
             released: Notify::new(),
         })
     }
@@ -287,7 +298,32 @@ impl ConnectionMemoryBudget {
             cold_read_bytes: Mutex::new(0),
             cold_read_waiters: AtomicUsize::new(0),
             background_bytes: AtomicUsize::new(0),
+            predicate_cache_bytes: AtomicUsize::new(0),
             released: Notify::new(),
+        })
+    }
+
+    /// Up to `want` bytes for a scan's Parquet predicate caches, out of what the
+    /// connection's other scans leave of a [`PREDICATE_CACHE_DIVISOR`]th of the
+    /// limit, or `None` when the budget is measure-only and nothing caps them.
+    /// The bytes come back when the hold drops.
+    pub(crate) fn hold_predicate_cache(
+        self: &Arc<Self>,
+        want: usize,
+    ) -> Option<PredicateCacheHold> {
+        let allowance = self.limit? / PREDICATE_CACHE_DIVISOR;
+        let mut bytes = 0;
+        // `fetch_update` retries if another scan took or gave back bytes in
+        // between. It can't fail: the closure always returns `Some`.
+        let _ =
+            self.predicate_cache_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                    bytes = want.min(allowance.saturating_sub(held));
+                    Some(held + bytes)
+                });
+        Some(PredicateCacheHold {
+            budget: Arc::clone(self),
+            bytes,
         })
     }
 
@@ -732,6 +768,34 @@ impl Drop for Reservation {
     }
 }
 
+/// Bytes a scan's Parquet predicate caches may hold, all its partitions
+/// together, taken from the connection's allowance for them. Parquet keeps the
+/// decoded columns of a row filter to save decoding them again, and no
+/// reservation counts that memory, so the allowance keeps every scan's caches,
+/// on every statement of the connection, within a share of the limit. Given
+/// back when dropped, which is when the scan's plan drops: on completion,
+/// error or cancellation.
+#[derive(Debug)]
+pub(crate) struct PredicateCacheHold {
+    budget: Arc<ConnectionMemoryBudget>,
+    bytes: usize,
+}
+
+impl PredicateCacheHold {
+    /// The bytes held.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for PredicateCacheHold {
+    fn drop(&mut self) {
+        self.budget
+            .predicate_cache_bytes
+            .fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// A reservation was refused because it would exceed the connection's budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OverBudget {
@@ -979,6 +1043,47 @@ mod tests {
 
         drop(held);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn predicate_cache_holds_share_one_allowance() {
+        // A measure-only budget and a bounded one whose allowance is 1,000 bytes.
+        //  - measure-only: no hold, so Parquet's own cap stands.
+        //  - holds from many threads at once never take more than the allowance together,
+        //    and the one asking for more than is left gets the rest.
+        //  - dropping the holds gives every byte back, so the next hold gets the whole allowance.
+        //  - holding nothing takes nothing and gives nothing back.
+        // This test pins the allowance a connection's scans share.
+        const ALLOWANCE: usize = 1_000;
+        const THREADS: usize = 32;
+        const WANT: usize = 300;
+        assert!(
+            ConnectionMemoryBudget::measured()
+                .hold_predicate_cache(WANT)
+                .is_none()
+        );
+        // The enforced limit is nine tenths of the configured one.
+        let configured = (ALLOWANCE * PREDICATE_CACHE_DIVISOR * 10 / 9) as u64 + 1;
+        let budget = ConnectionMemoryBudget::with_limit(configured);
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let budget = Arc::clone(&budget);
+                thread::spawn(move || budget.hold_predicate_cache(WANT).expect("bounded"))
+            })
+            .collect();
+        let held: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread panicked"))
+            .collect();
+        let mut sizes: Vec<usize> = held.iter().map(PredicateCacheHold::bytes).collect();
+        sizes.sort_unstable();
+        let nonzero: Vec<usize> = sizes.into_iter().filter(|&bytes| bytes > 0).collect();
+        assert_eq!(nonzero, [ALLOWANCE % WANT, WANT, WANT, WANT]);
+        drop(held);
+        let whole = budget.hold_predicate_cache(ALLOWANCE * 2).expect("bounded");
+        assert_eq!(whole.bytes(), ALLOWANCE);
+        drop(budget.hold_predicate_cache(0).expect("bounded"));
+        assert_eq!(budget.hold_predicate_cache(1).expect("bounded").bytes(), 0);
     }
 
     /// Reserve-and-release churn from many threads must balance back to zero —

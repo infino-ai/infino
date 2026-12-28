@@ -24,6 +24,8 @@ use tempfile::TempDir;
 
 /// Rows per append. Two appends make two superfiles.
 const ROWS_PER_APPEND: i64 = 20_000;
+/// The superfiles [`fixture`]'s two appends make.
+const FIXTURE_FILES: u64 = 2;
 /// Rows the queries ask for.
 const FETCH: usize = 5;
 /// The digit the `LIKE` filter looks for in `s`.
@@ -57,6 +59,23 @@ const HANDED_PARQUET_FETCH: usize = 4_097;
 const ONE_FILE_ROWS: i64 = 100_000;
 /// The first `n` of that superfile's second row group.
 const SECOND_GROUP: i64 = 65_536;
+/// How `EXPLAIN ANALYZE` shows the rows a row filter's reader served from its
+/// predicate cache rather than decoding them again.
+const PREDICATE_CACHE_ROWS: &str = "predicate_cache_records=";
+/// A connection memory budget whose allowance for predicate caches, even for
+/// one partition, is smaller than one batch of `s`: a few hundred KiB against
+/// 8,192 rows of about 90 bytes. A batch of `n` still fits.
+const SMALL_BUDGET_BYTES: u64 = 8 << 20;
+/// What the predicate-cache allowance of [`partitions_budget`] comes to for each
+/// partition: more than a row group of `n` takes decoded (20,000 rows of 8
+/// bytes, plus a string view's 16 bytes a row), less than one of `n` and `s`
+/// together (`s` adds about 90 bytes a row), and enough for a batch of each.
+const ALLOWANCE_PER_PARTITION_BYTES: u64 = 1 << 20;
+/// A connection budget enforces nine tenths of itself and lets its predicate
+/// caches hold a twentieth of that: the configured bytes per allowance byte.
+const BUDGET_PER_ALLOWANCE_BYTE: u64 = 20 * 10 / 9 + 1;
+/// How `EXPLAIN ANALYZE` scales a large count: `8.19 K` is 8,190.
+const COUNT_UNITS: [(&str, f64); 3] = [("K", 1e3), ("M", 1e6), ("B", 1e9)];
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -441,6 +460,173 @@ fn a_scan_with_little_to_skip_gets_no_row_filter() {
         assert_eq!(got, want, "{sql}");
         assert!(!row_filter_ran(&db, &sql), "row filter ran for: {sql}");
     }
+}
+
+/// About how many rows the scans in `sql`'s plan served from their predicate
+/// cache, summed over the cached columns.
+fn predicate_cache_rows(db: &Connection, sql: &str) -> f64 {
+    predicate_cache_rows_by_scan(db, sql).iter().sum()
+}
+
+/// About how many rows each scan in `sql`'s plan served from its predicate
+/// cache, in plan order. `EXPLAIN ANALYZE` rounds large counts to three
+/// figures. The plan's text is the only place a test can read the reader's
+/// metrics from.
+fn predicate_cache_rows_by_scan(db: &Connection, sql: &str) -> Vec<f64> {
+    let plan = explain(db, "ANALYZE", sql);
+    plan.lines()
+        .filter(|line| line.contains("DataSourceExec"))
+        .map(|line| {
+            line.split(PREDICATE_CACHE_ROWS)
+                .skip(1)
+                .map(|rest| {
+                    let count = rest.split([',', ']']).next().unwrap_or_default().trim();
+                    let (value, scale) = COUNT_UNITS
+                        .iter()
+                        .find_map(|&(unit, scale)| Some((count.strip_suffix(unit)?.trim(), scale)))
+                        .unwrap_or((count, 1.0));
+                    value.parse::<f64>().expect("a row count") * scale
+                })
+                .sum()
+        })
+        .collect()
+}
+
+#[test]
+fn a_bounded_budget_caps_the_row_filter_cache() {
+    // `SELECT n, s WHERE s LIKE '%7%' ORDER BY n LIMIT 5`, whose row filter reads `s` and the
+    // sort's cutoff on `n`, and whose output needs both, so the reader caches both.
+    //  - without a budget limit the cache serves both: Parquet's own cap holds a row group of each.
+    //  - with a small budget the cache is capped below one batch of `s`, so it serves fewer rows,
+    //    and the rows returned are the same.
+    // The table is one superfile, so the scan runs on one partition and its counts don't depend
+    // on when another partition tightens the cutoff.
+    // This test pins that a bounded budget caps the cache.
+    let (dir, db) = one_file_fixture();
+    let sql = format!("SELECT n, s FROM t WHERE s LIKE '%{DIGIT}%' ORDER BY n LIMIT {FETCH}");
+    let want: Vec<i64> = (0..ONE_FILE_ROWS)
+        .filter(|v| format!("r{v}").contains(DIGIT))
+        .take(FETCH)
+        .collect();
+    assert_eq!(n_values(&db.query_sql(&sql).expect("sql")), want, "{sql}");
+    let unbounded = predicate_cache_rows(&db, &sql);
+    let bounded = connect_budgeted(&dir, SMALL_BUDGET_BYTES);
+    assert_eq!(
+        n_values(&bounded.query_sql(&sql).expect("sql")),
+        want,
+        "{sql}"
+    );
+    assert!(row_filter_ran(&bounded, &sql), "no row filter for: {sql}");
+    let capped = predicate_cache_rows(&bounded, &sql);
+    assert!(
+        capped < unbounded,
+        "cached rows: {capped} bounded, {unbounded} unbounded"
+    );
+}
+
+/// A budget whose predicate-cache allowance is at least
+/// [`ALLOWANCE_PER_PARTITION_BYTES`] for each of the fixture's superfiles: a
+/// scan of so few bytes runs a partition per file.
+fn partitions_budget() -> u64 {
+    FIXTURE_FILES * ALLOWANCE_PER_PARTITION_BYTES * BUDGET_PER_ALLOWANCE_BYTE
+}
+
+/// A connection to the database in `dir` with a memory budget of `bytes`.
+fn connect_budgeted(dir: &TempDir, bytes: u64) -> Connection {
+    connect_with(
+        dir.path().join("db").to_str().expect("utf-8 path"),
+        ConnectOptions::new()
+            .with_read_consistency(Consistency::Strong)
+            .with_connection_memory_budget_bytes(bytes),
+    )
+    .expect("connect")
+}
+
+#[test]
+fn scans_running_together_share_the_cache_allowance() {
+    // Two row-filtered top-k scans in one statement, a `UNION ALL` of the same query twice.
+    //  - without a budget limit both scans cache.
+    //  - with a budget whose allowance is less than one scan's row groups of `n` and `s`, the
+    //    first scan takes it all and the other caches nothing, and the rows are the same.
+    // A scan that has any cache caches the first batch of the first superfile, which holds the
+    // smallest `n`, so no cutoff skips it; the counts past that depend on timing and aren't
+    // compared.
+    // This test pins that the connection's scans share one allowance.
+    let (dir, db, _table) = fixture();
+    let one = format!("SELECT n, s FROM t WHERE s LIKE '%{DIGIT}%' ORDER BY n LIMIT {FETCH}");
+    let both = format!("({one}) UNION ALL ({one})");
+    let mut want = expected(false, &[]);
+    want.extend(expected(false, &[]));
+    want.sort_unstable();
+    let budgeted = connect_budgeted(&dir, partitions_budget());
+    for db in [&db, &budgeted] {
+        let mut got = n_values(&db.query_sql(&both).expect("sql"));
+        got.sort_unstable();
+        assert_eq!(got, want, "{both}");
+        assert!(row_filter_ran(db, &both), "no row filter for: {both}");
+    }
+    let unbounded = predicate_cache_rows_by_scan(&db, &both);
+    assert!(
+        unbounded.len() == 2 && unbounded.iter().all(|&rows| rows > 0.0),
+        "without a limit both scans cache: {unbounded:?}"
+    );
+    let shared = predicate_cache_rows_by_scan(&budgeted, &both);
+    assert!(
+        shared.len() == 2 && shared.iter().filter(|&&rows| rows > 0.0).count() == 1,
+        "one scan holds the allowance: {shared:?}"
+    );
+}
+
+#[test]
+fn a_scan_of_narrow_columns_leaves_the_allowance_to_others() {
+    // A `UNION ALL` of a top-k scan caching only `n` (no `WHERE`, so the sort's cutoff is the
+    // filter) and then one caching `n` and `s`, under a budget whose allowance holds a row group
+    // of `n` but not one of `n` and `s`.
+    //  - the narrow scan takes only what a row group of `n` needs, so the wide one still caches.
+    // As in the test above, a scan with any cache caches the first superfile's first batch.
+    // This test pins that a scan asks for what its cached columns take, not Parquet's cap.
+    let (dir, _db, _table) = fixture();
+    let budgeted = connect_budgeted(&dir, partitions_budget());
+    let narrow = format!("SELECT n, s FROM t ORDER BY n LIMIT {FETCH}");
+    let wide = format!("SELECT n, s FROM t WHERE s LIKE '%{DIGIT}%' ORDER BY n LIMIT {FETCH}");
+    let both = format!("({narrow}) UNION ALL ({wide})");
+    assert!(
+        row_filter_ran(&budgeted, &both),
+        "no row filter for: {both}"
+    );
+    let together = predicate_cache_rows_by_scan(&budgeted, &both);
+    assert!(
+        together.len() == 2 && together.iter().all(|&rows| rows > 0.0),
+        "both scans cache: {together:?}"
+    );
+}
+
+#[test]
+fn a_failed_statement_gives_its_cache_allowance_back() {
+    // A row-filtered top-k scan on a budgeted connection, before and after a statement over the
+    // same scan fails while it runs: its `CAST` of `s`, which is not a number, errors.
+    //  - the failed statement turned the row filter on, which takes all of an allowance smaller
+    //    than its row groups of `n` and `s`.
+    //  - after it, the scan caches again: the failed plan gave the allowance back as it dropped,
+    //    as a cancelled one does. Had it kept it, the scan would cache nothing. How many rows it
+    //    caches depends on when the other partition tightens the cutoff, so only that is checked.
+    // This test pins that a scan's hold on the allowance ends with its plan.
+    let (dir, _db, _table) = fixture();
+    let budgeted = connect_budgeted(&dir, SMALL_BUDGET_BYTES);
+    let sql = format!("SELECT n, s FROM t WHERE s LIKE '%{DIGIT}%' ORDER BY n LIMIT {FETCH}");
+    let failing = format!("SELECT CAST(s AS BIGINT) FROM ({sql})");
+    let before = predicate_cache_rows(&budgeted, &sql);
+    assert!(before > 0.0, "the scan caches");
+    // Only the rule turns a row filter on, and it takes the allowance as it does: the plan then
+    // has no `FilterExec`, and the `LIKE` sits in the scan.
+    let plan = explain(&budgeted, "", &failing);
+    assert!(
+        !plan.contains("FilterExec") && plan.contains("LIKE"),
+        "no row filter for: {failing}"
+    );
+    assert!(budgeted.query_sql(&failing).is_err(), "{failing} runs");
+    let after = predicate_cache_rows(&budgeted, &sql);
+    assert!(after > 0.0, "the scan caches after a failed statement");
 }
 
 /// Asserts `sql` returns `FETCH` distinct rows, each in `all`.

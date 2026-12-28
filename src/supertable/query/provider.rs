@@ -382,6 +382,7 @@ fn register_scan_file(
         Arc::new(ScanFooter::new(
             Arc::clone(&prepared.footer),
             Arc::clone(&prepared.shape.leaf_bytes),
+            Arc::clone(&prepared.shape.leaf_row_group_bytes),
         )),
     );
 }
@@ -407,6 +408,7 @@ fn scan_shape(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> ScanS
         rows_end: rows_end(reader, parquet_meta),
         pages,
         leaf_bytes: leaf_bytes(parquet_meta),
+        leaf_row_group_bytes: leaf_row_group_bytes(parquet_meta),
         footer_bytes: parquet_meta.memory_size() as u64,
     }
 }
@@ -425,6 +427,25 @@ fn leaf_bytes(meta: &ParquetMetaData) -> Arc<[u64]> {
     for row_group in meta.row_groups() {
         for (total, chunk) in bytes.iter_mut().zip(row_group.columns()) {
             *total += chunk.uncompressed_size().max(0) as u64;
+        }
+    }
+    bytes.into()
+}
+
+/// Bytes of one value's view in an Arrow string or binary view array.
+const VIEW_BYTES: u64 = 16;
+
+/// An estimate of what each column part of `meta` takes decoded in the row
+/// group where it takes most: its bytes before compression plus a string
+/// view's bytes a row, the most Arrow adds per value. A dictionary column read
+/// as plain strings decodes to more, so a cap sized from this caches less,
+/// never more.
+fn leaf_row_group_bytes(meta: &ParquetMetaData) -> Arc<[u64]> {
+    let mut bytes = vec![0; meta.file_metadata().schema_descr().num_columns()];
+    for row_group in meta.row_groups() {
+        let views = VIEW_BYTES * row_group.num_rows().max(0) as u64;
+        for (largest, chunk) in bytes.iter_mut().zip(row_group.columns()) {
+            *largest = (*largest).max(chunk.uncompressed_size().max(0) as u64 + views);
         }
     }
     bytes.into()
@@ -6533,11 +6554,22 @@ pub(crate) struct ScanFooter {
     /// Bytes per column before compression. Added up once per file and kept on
     /// its reader, so planning a query doesn't have to.
     leaf_bytes: Arc<[u64]>,
+    /// Per column, an estimate of its bytes decoded in its largest row group,
+    /// kept beside `leaf_bytes` for the same reason.
+    leaf_row_group_bytes: Arc<[u64]>,
 }
 
 impl ScanFooter {
-    fn new(meta: Arc<ParquetMetaData>, leaf_bytes: Arc<[u64]>) -> Self {
-        Self { meta, leaf_bytes }
+    fn new(
+        meta: Arc<ParquetMetaData>,
+        leaf_bytes: Arc<[u64]>,
+        leaf_row_group_bytes: Arc<[u64]>,
+    ) -> Self {
+        Self {
+            meta,
+            leaf_bytes,
+            leaf_row_group_bytes,
+        }
     }
 
     /// `(column name, bytes)` for each column in the file. A list or struct
@@ -6558,6 +6590,18 @@ impl ScanFooter {
             .peekable();
         leaves.peek()?;
         Some(leaves.map(|(_, bytes)| bytes).sum())
+    }
+
+    /// An estimate of the most the columns `cached` picks out take decoded in
+    /// one row group: the sum of each one's largest, which is at least that.
+    pub(crate) fn largest_row_group_bytes(&self, cached: impl Fn(&str) -> bool) -> u64 {
+        let leaves = self.meta.file_metadata().schema_descr().columns();
+        leaves
+            .iter()
+            .zip(self.leaf_row_group_bytes.iter())
+            .filter(|(leaf, _)| leaf.path().parts().first().is_some_and(|c| cached(c)))
+            .map(|(_, &bytes)| bytes)
+            .sum()
     }
 }
 
@@ -11760,7 +11804,11 @@ pub(crate) mod tests {
         let footers: Arc<ScanFooters> = Arc::new(DashMap::new());
         footers.insert(
             path.clone(),
-            Arc::new(ScanFooter::new(Arc::clone(&meta), leaf_bytes(&meta))),
+            Arc::new(ScanFooter::new(
+                Arc::clone(&meta),
+                leaf_bytes(&meta),
+                leaf_row_group_bytes(&meta),
+            )),
         );
         let schema = fixture::schema();
         let budget = ConnectionMemoryBudget::measured();
