@@ -87,15 +87,20 @@ const RETIRED_CONFIG_KEYS: &[(&str, &str)] = &[
         "vector.global_fine_rerank_mult (a non-zero value keeps `k` times it \
          rows per scanned cluster) or a per-query `rerank_mult`",
     ),
+];
+
+/// Keys that used to exist and are now ignored with a warning, paired with why.
+///
+/// For settings the engine now decides itself: no other key takes their value
+/// and no result depends on them, so an old config file keeps loading.
+const IGNORED_CONFIG_KEYS: &[(&str, &str)] = &[
     (
         "vector.compaction_target_mb",
-        "vector.compaction_max_memory_mb — the vector index picks its own merge \
-         sizes; the memory ceiling is what is left to set",
+        "the vector index picks its own merge sizes",
     ),
     (
         "vector.compaction_min_superfiles_for_merge",
-        "vector.compaction_max_memory_mb — the vector index picks how many \
-         files to merge; the memory ceiling is what is left to set",
+        "the vector index picks how many files to merge",
     ),
 ];
 
@@ -1832,6 +1837,7 @@ impl Config {
         // would vanish without trace, and where a renamed one is folded into
         // its new field.
         Self::reject_retired_keys(&fig)?;
+        Self::warn_ignored_keys(&fig);
         let fig = Self::fold_renamed_keys(fig)?;
         let mut cfg: Config = fig.extract()?;
         cfg.clamp_vector_autotuning();
@@ -1943,6 +1949,17 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Warn about every [`IGNORED_CONFIG_KEYS`] entry that is present.
+    fn warn_ignored_keys(fig: &Figment) {
+        for (ignored, why) in IGNORED_CONFIG_KEYS {
+            if fig.find_value(ignored).is_ok() {
+                tracing::warn!(
+                    "`{ignored}` no longer does anything ({why}); remove it from the config file"
+                );
+            }
+        }
     }
 
     /// Semantic checks that deserialization alone cannot express, run at
@@ -2675,6 +2692,23 @@ supertable:
             .merge(Yaml::string(yaml));
         let cfg = Config::from_figment(fig).expect("layered yaml");
         assert_eq!(cfg.compaction.max_merge_input_mb, 6144);
+    }
+
+    /// A config that still sets the removed merge settings loads, and its other
+    /// settings apply.
+    #[test]
+    fn an_ignored_config_key_loads_beside_the_settings_that_remain() {
+        for (ignored, _) in IGNORED_CONFIG_KEYS {
+            let key = ignored
+                .strip_prefix("vector.")
+                .expect("every ignored key is under `vector.` today");
+            let yaml = format!("vector:\n  {key}: 512\n  compaction_max_memory_mb: 6144\n");
+            let fig = Figment::new()
+                .merge(Yaml::string(EMBEDDED_DEFAULT))
+                .merge(Yaml::string(&yaml));
+            let cfg = Config::from_figment(fig).expect("an ignored key must not fail the load");
+            assert_eq!(cfg.vector.compaction_max_memory_mb, 6144);
+        }
     }
 
     /// A config written before the rename keeps working: the old key
