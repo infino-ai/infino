@@ -27,6 +27,7 @@ use infino::{
     },
     arrow_schema::{DataType, Field, Schema},
     connect,
+    test_helpers::plans::printed_metric,
 };
 use tempfile::TempDir;
 
@@ -66,9 +67,6 @@ const ROW_GROUPS_SKIPPED: &str = "row_groups_skipped";
 
 /// How `EXPLAIN ANALYZE` names the rows the bound dropped from batches.
 const ROWS_DROPPED: &str = "rows_dropped";
-
-/// The scale of each suffix `EXPLAIN ANALYZE` prints a count with.
-const COUNT_SUFFIXES: [(&str, f64); 3] = [(" K", 1e3), (" M", 1e6), (" B", 1e9)];
 
 /// Column `at` of `batches`, an `Int64` column, in order.
 fn int64s(batches: &[RecordBatch], at: usize) -> Vec<Option<i64>> {
@@ -145,16 +143,7 @@ fn scan_metric(conn: &infino::Connection, sql: &str, name: &str) -> f64 {
         .iter()
         .find(|line| line.contains("CachedScanExec"))
         .unwrap_or_else(|| panic!("no CachedScanExec in {lines:#?}"));
-    let value = line
-        .split(&format!("{name}="))
-        .nth(1)
-        .and_then(|rest| rest.split([',', ']']).next())
-        .unwrap_or_else(|| panic!("no {name} in {line}"));
-    let (number, scale) = COUNT_SUFFIXES
-        .iter()
-        .find_map(|&(suffix, scale)| value.strip_suffix(suffix).map(|n| (n, scale)))
-        .unwrap_or((value, 1.0));
-    number.parse::<f64>().expect("a count") * scale
+    printed_metric(line, name)
 }
 
 /// The sorted statement `full` with `LIMIT k`, for each `k`, run twice
@@ -190,7 +179,7 @@ fn kept_columns_config() {
         unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
         assert_eq!(
             infino::config::global().memory.decoded_column_cache_bytes,
-            KEPT_BYTES
+            Some(KEPT_BYTES)
         );
     });
 }
@@ -297,6 +286,36 @@ fn a_bound_from_above_skips_work_and_changes_no_answer() {
             let dropped = scan_metric(&conn, &sql, ROWS_DROPPED);
             assert!(dropped >= 1.0, "dropped {dropped} rows: {sql}");
         }
+    }
+
+    // Under a `WHERE` no index answers, which keeps every row but which
+    // statistics cannot settle, the top-k still reads best first: the sort
+    // reaches the scan through the filter, and its bound skips row groups.
+    // Answers match a full sort with the same `WHERE`, on values that follow
+    // the row groups, that tie (`seq / 1000`), on the column some row groups
+    // hold no statistics for, nulls first and last, and when no row passes.
+    for order in ["ASC", "DESC"] {
+        let filtered = "WHERE spread % 5 <> 7";
+        for full in [
+            format!("SELECT seq FROM t {filtered} ORDER BY seq {order}"),
+            format!("SELECT seq / 1000 AS b FROM t {filtered} ORDER BY b {order}, seq"),
+            format!("SELECT late FROM t {filtered} ORDER BY late {order} NULLS LAST"),
+            format!("SELECT late FROM t {filtered} ORDER BY late {order} NULLS FIRST"),
+            format!("SELECT seq FROM t WHERE spread < 0 ORDER BY seq {order}"),
+        ] {
+            same_as_a_full_sort(&conn, &full, &[1, SMALL_K, 100]);
+        }
+        let sql = format!("SELECT seq FROM t {filtered} ORDER BY seq {order} LIMIT {SMALL_K}");
+        let read = scan_metric(&conn, &sql, ROWS_READ);
+        assert!(
+            read * 2.0 < total as f64,
+            "read {read} of {total} rows under a filter: {sql}"
+        );
+        let skipped = scan_metric(&conn, &sql, ROW_GROUPS_SKIPPED);
+        assert!(
+            skipped >= 1.0,
+            "skipped {skipped} row groups under a filter: {sql}"
+        );
     }
 
     // A hash join hands its probe side a filter built from its build side's
@@ -486,5 +505,46 @@ fn a_top_k_over_kept_columns_answers_as_a_full_sort() {
                 assert_eq!(got, kept[..k.min(kept.len())], "{run}: {sql}");
             }
         }
+    }
+}
+
+/// Commits of the table the failing sort key is over.
+const ZERO_COMMITS: i64 = 6;
+
+/// Every this many rows of it holds a zero.
+const ZERO_EVERY: i64 = 7;
+
+/// The numerator the sort key divides.
+const NUMERATOR: i64 = 1_000_000;
+
+/// A top-k's bound is checked in the scan on rows its `WHERE` may still
+/// drop: a sort key that fails on those rows (`NUMERATOR / x` where
+/// `x <> 0`) must answer on every run, as on the first, which decodes.
+#[test]
+fn a_sort_key_failing_on_rows_the_where_drops_answers_every_run() {
+    kept_columns_config();
+
+    let root = TempDir::new().expect("tempdir");
+    let conn = connect(format!("file://{}", root.path().display())).expect("connect");
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let t = conn
+        .create_table("z", Arc::clone(&schema), IndexSpec::new())
+        .expect("create z");
+    for commit in 0..ZERO_COMMITS {
+        let x: Vec<i64> = (commit * ROWS..(commit + 1) * ROWS)
+            .map(|n| n % ZERO_EVERY)
+            .collect();
+        t.append(
+            &RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(x))])
+                .expect("batch"),
+            None,
+        )
+        .expect("append");
+    }
+    let sql = format!("SELECT {NUMERATOR} / x FROM z WHERE x <> 0 ORDER BY 1 LIMIT {SMALL_K}");
+    let first = answer(&conn, &sql);
+    assert_eq!(first.len(), SMALL_K);
+    for run in ["second", "third"] {
+        assert_eq!(answer(&conn, &sql), first, "{run} run: {sql}");
     }
 }

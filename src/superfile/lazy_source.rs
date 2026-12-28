@@ -664,11 +664,19 @@ impl Source {
 #[derive(Debug, Clone)]
 pub struct BytesLazyByteSource {
     bytes: Bytes,
+    /// The mapping `bytes` is a slice of, when they are one: told which pages
+    /// a caller reads soon ([`LazyByteSource::will_need`]).
+    hint: Option<Arc<dyn RangeHint>>,
 }
 
 impl BytesLazyByteSource {
     pub fn new(bytes: Bytes) -> Self {
-        Self { bytes }
+        Self { bytes, hint: None }
+    }
+
+    /// Over `bytes`, a slice of the mapping `hint` advises, when there is one.
+    pub(crate) fn with_hint(bytes: Bytes, hint: Option<Arc<dyn RangeHint>>) -> Self {
+        Self { bytes, hint }
     }
 }
 
@@ -705,6 +713,19 @@ impl LazyByteSource for BytesLazyByteSource {
         let s = start as usize;
         let e = s + len as usize;
         Some(self.bytes.slice(s..e))
+    }
+
+    /// Mapped bytes start reading the pages of `ranges` not in memory yet; bytes
+    /// in memory need nothing.
+    fn will_need(&self, ranges: &[Range<u64>]) {
+        let Some(hint) = &self.hint else {
+            return;
+        };
+        let ranges: Vec<Range<usize>> = ranges
+            .iter()
+            .filter_map(|r| Some(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?))
+            .collect();
+        hint.will_need(&self.bytes, &ranges);
     }
 }
 
@@ -1025,7 +1046,42 @@ pub(crate) fn held_table_bytes(tables: &mut Vec<(usize, usize)>) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    /// A mapping that records what it is asked to bring into memory.
+    #[derive(Debug, Default)]
+    struct RecordingHint {
+        asked: Mutex<Vec<(usize, Vec<Range<usize>>)>>,
+    }
+
+    impl RangeHint for RecordingHint {
+        fn will_need(&self, base: &[u8], ranges: &[Range<usize>]) {
+            self.asked
+                .lock()
+                .expect("asked")
+                .push((base.len(), ranges.to_vec()));
+        }
+    }
+
+    /// Bytes over a mapping hand the ranges a caller reads soon to it, over
+    /// the bytes themselves; bytes over no mapping do nothing.
+    #[test]
+    fn mapped_bytes_ask_their_mapping_for_the_ranges_read_soon() {
+        let bytes = Bytes::from(vec![0u8; 100]);
+        let hint = Arc::new(RecordingHint::default());
+        let source = BytesLazyByteSource::with_hint(
+            bytes.clone(),
+            Some(Arc::clone(&hint) as Arc<dyn RangeHint>),
+        );
+        source.will_need(&[10..20, 50..60]);
+        assert_eq!(
+            *hint.asked.lock().expect("asked"),
+            vec![(100, vec![10..20, 50..60])]
+        );
+        BytesLazyByteSource::new(bytes).will_need(&[10..20, 30..40]);
+    }
 
     /// Ranges in any order, overlapping, repeated and far apart.
     ///  - each range's piece from `members` is the bytes `restore` gives it.

@@ -88,7 +88,7 @@ use datafusion::{
     catalog::TableProvider,
     common::{
         Column, DFSchema, ScalarValue,
-        tree_node::{Transformed, TreeNodeRecursion},
+        tree_node::{Transformed, TreeNode, TreeNodeRecursion},
     },
     datasource::{DefaultTableSource, MemTable, provider_as_source},
     error::{DataFusionError, Result as DfResult},
@@ -98,7 +98,7 @@ use datafusion::{
     logical_expr::{
         Aggregate, Distinct, EmptyRelation, Expr, Filter, LogicalPlan, LogicalPlanBuilder,
         Operator, TableScan, TableScanBuilder, TableSource, lit,
-        utils::{conjunction, split_conjunction},
+        utils::{conjunction, split_binary, split_conjunction},
     },
     optimizer::{OptimizerConfig, OptimizerRule, optimizer::ApplyOrder},
     prelude::{cast, col, ident},
@@ -114,7 +114,8 @@ use crate::{
         error::QueryError,
         manifest::{
             ManifestSnapshot, SectionWalkHold, SuperfileEntry, add_sum_arrays,
-            list::ScalarValueCounts, warm_section_groups, warm_section_groups_blocking,
+            list::ScalarValueCounts, signed_sum_value, warm_section_groups,
+            warm_section_groups_blocking,
         },
         query::{
             deleted_stats::{
@@ -220,7 +221,10 @@ enum AggKind {
     CountStar,
     /// `COUNT(column)`: the column's non-null rows.
     Count(String),
-    Sum(String),
+    /// `SUM(column)`, with the lossless cast the planner put over the column
+    /// (`SUM(int16)` plans as `sum(CAST(int16 AS Int64))`), which the
+    /// residual scan applies again.
+    Sum(String, Option<DataType>),
     Min(String),
     Max(String),
     Avg(String),
@@ -232,7 +236,7 @@ impl AggKind {
         match self {
             Self::CountStar => None,
             Self::Count(column)
-            | Self::Sum(column)
+            | Self::Sum(column, _)
             | Self::Min(column)
             | Self::Max(column)
             | Self::Avg(column) => Some(column),
@@ -247,11 +251,39 @@ struct Bound {
     inclusive: bool,
 }
 
-/// The extracted single-column range filter.
+/// The extracted single-column filter: a range, the values it rejects, and
+/// the values it lists. A row passes when its value is in the range, is none
+/// of the rejected ones, and, when values are listed, is one of them; a null
+/// passes none of these.
 struct RangeFilter {
     column: String,
     lo: Option<Bound>,
     hi: Option<Bound>,
+    /// `column <> value`, and `column NOT IN (..)`.
+    excluded: Vec<ScalarValue>,
+    /// `column IN (..)`, and an `OR` of equalities of the column, as the
+    /// planner lowers a short list; `None` lists no values.
+    listed: Option<Vec<ScalarValue>>,
+}
+
+impl RangeFilter {
+    /// Whether each of the filter's values casts to the column's type in
+    /// `schema`, as each value count is compared with it: a filter one of
+    /// whose values doesn't is left to the scan before any file's statistics
+    /// are read, where it would be declined on the first value count.
+    fn compares_with(&self, schema: &Schema) -> bool {
+        let Ok(field) = schema.field_with_name(&self.column) else {
+            return false;
+        };
+        let data_type = field.data_type();
+        self.lo
+            .iter()
+            .chain(&self.hi)
+            .map(|bound| &bound.value)
+            .chain(&self.excluded)
+            .chain(self.listed.iter().flatten())
+            .all(|value| value.cast_to(data_type).is_ok())
+    }
 }
 
 /// Segment classification against the range.
@@ -303,7 +335,12 @@ pub(crate) async fn prepare_aggregate_inputs(
         {
             scanned.push(Arc::clone(&scan.source));
         }
+        let inlined = match node {
+            LogicalPlan::Aggregate(agg) => inline_input_projection(agg)?,
+            _ => None,
+        };
         if let LogicalPlan::Aggregate(agg) = node
+            && let agg = inlined.as_ref().unwrap_or(agg)
             && let Some(scan) = aggregated_scan(agg)
         {
             if agg.group_expr.is_empty() && reads_whole_table(agg) {
@@ -578,7 +615,7 @@ fn single_grouped_column(node: &LogicalPlan) -> Option<&str> {
 }
 
 /// Our provider behind `source`, when it is one.
-fn supertable_provider(source: &Arc<dyn TableSource>) -> Option<&SupertableProvider> {
+pub(crate) fn supertable_provider(source: &Arc<dyn TableSource>) -> Option<&SupertableProvider> {
     source
         .downcast_ref::<DefaultTableSource>()?
         .table_provider
@@ -605,7 +642,7 @@ fn answerable_shape(agg: &Aggregate) -> bool {
 /// changes none of its outputs ([`whole_table_input`]).
 fn reads_whole_table(agg: &Aggregate) -> bool {
     peel_unfiltered_scan(agg.input.as_ref()).is_some()
-        || parse_aggregates(&agg.aggr_expr)
+        || parse_aggregates(&agg.aggr_expr, agg.input.schema())
             .is_some_and(|kinds| whole_table_input(agg, &kinds).is_some())
 }
 
@@ -688,10 +725,24 @@ fn try_rewrite(
     plan: &LogicalPlan,
     collector: Option<&StatsCollector>,
 ) -> DfResult<Option<LogicalPlan>> {
+    let LogicalPlan::Aggregate(agg) = plan else {
+        return Ok(None);
+    };
+    let inlined = inline_input_projection(agg)?;
+    let agg = inlined.as_ref().unwrap_or(agg);
     let mut wants = StatsRequests::new(collector.is_some());
-    let rewritten = try_rewrite_wanting(plan, &mut wants)?;
+    let rewritten = match sums_without_offsets(agg)? {
+        Some((summed, outputs)) => match try_rewrite_wanting(&summed, &mut wants)? {
+            Some(rewritten) => Some(
+                LogicalPlanBuilder::from(rewritten)
+                    .project(outputs)?
+                    .build()?,
+            ),
+            None => None,
+        },
+        None => try_rewrite_wanting(agg, &mut wants)?,
+    };
     if let Some(collector) = collector
-        && let LogicalPlan::Aggregate(agg) = plan
         && let Some(provider) = aggregated_scan(agg).and_then(provider_of)
     {
         let mut wanted = collector.lock().expect("requests rows poisoned");
@@ -705,15 +756,203 @@ fn try_rewrite(
     Ok(rewritten)
 }
 
-/// [`try_rewrite`], adding to `requests` the deleted rows whose statistics
-/// would answer superfiles it leaves to the scan.
-fn try_rewrite_wanting(
-    plan: &LogicalPlan,
-    requests: &mut StatsRequests,
-) -> DfResult<Option<LogicalPlan>> {
-    let LogicalPlan::Aggregate(agg) = plan else {
+/// `agg` with the projection under it folded into its expressions, when that
+/// projection only names columns, or casts them (the planner puts a cast its
+/// aggregates share there: `SUM(c), SUM(c + 1)` over an `int16` aggregate
+/// `CAST(c AS Int64)` computed once below them). The same aggregate, read
+/// straight off the projection's input, with the same output schema; `None`
+/// for any other input, or when the aggregate doesn't rebuild over it. An
+/// alias inside an aggregate's arguments, which names nothing in its output,
+/// is dropped.
+fn inline_input_projection(agg: &Aggregate) -> DfResult<Option<Aggregate>> {
+    let LogicalPlan::Projection(projection) = agg.input.as_ref() else {
         return Ok(None);
     };
+    let mut named: HashMap<Column, Expr> = HashMap::new();
+    for (expr, (qualifier, field)) in projection.expr.iter().zip(projection.schema.iter()) {
+        let expr = unaliased(expr);
+        let inlinable = match expr {
+            Expr::Column(_) => true,
+            Expr::Cast(cast) => matches!(unaliased(&cast.expr), Expr::Column(_)),
+            _ => false,
+        };
+        if !inlinable {
+            return Ok(None);
+        }
+        named.insert(
+            Column::new(qualifier.cloned(), field.name()),
+            expr.clone().unalias_nested().data,
+        );
+    }
+    let inline = |expr: &Expr| -> DfResult<Expr> {
+        let inlined = expr
+            .clone()
+            .transform_up(|node| {
+                Ok(match &node {
+                    Expr::Column(column) => match named.get(column) {
+                        Some(inlined) => Transformed::yes(inlined.clone()),
+                        None => Transformed::no(node),
+                    },
+                    _ => Transformed::no(node),
+                })
+            })?
+            .data;
+        // The aggregate keeps its own output names: only what is inside an
+        // output loses its aliases.
+        match inlined {
+            Expr::Alias(alias) => Ok((*alias.expr)
+                .unalias_nested()
+                .data
+                .alias_qualified(alias.relation, alias.name)),
+            other => Ok(other.unalias_nested().data),
+        }
+    };
+    let group_expr = agg
+        .group_expr
+        .iter()
+        .map(inline)
+        .collect::<DfResult<Vec<_>>>()?;
+    let aggr_expr = agg
+        .aggr_expr
+        .iter()
+        .map(inline)
+        .collect::<DfResult<Vec<_>>>()?;
+    // An aggregate that doesn't rebuild over the projection's input is left
+    // as it is: the rewrite declines, and the statement runs as planned.
+    Ok(Aggregate::try_new_with_schema(
+        Arc::clone(&projection.input),
+        group_expr,
+        aggr_expr,
+        Arc::clone(&agg.schema),
+    )
+    .ok())
+}
+
+/// An ungrouped `agg` with each `SUM(x + k)`, `SUM(k + x)` and `SUM(x - k)`
+/// of an integer `x` (a column, or one under a lossless cast) and an integer
+/// literal `k` split into `SUM(x)` and `COUNT(x)`, and the projection that
+/// puts each output back together over it: `SUM(x ± k)` is
+/// `SUM(x) ± k * COUNT(x)`, null with `SUM(x)` when `x` holds no value. The
+/// statistics answer `SUM(x)` and `COUNT(x)`; they hold nothing of `x ± k`.
+/// The arithmetic is `Int64`'s, as the scan's sum is, so an answer the scan
+/// would wrap wraps the same way. `None` when no output is such a sum, or one
+/// is but its result is not `Int64`.
+fn sums_without_offsets(agg: &Aggregate) -> DfResult<Option<(Aggregate, Vec<Expr>)>> {
+    if !agg.group_expr.is_empty() {
+        return Ok(None);
+    }
+    let offsets: Vec<Option<(Expr, i64)>> = agg
+        .aggr_expr
+        .iter()
+        .zip(agg.schema.fields())
+        .map(|(expr, field)| {
+            (field.data_type() == &DataType::Int64)
+                .then(|| summed_offset(unaliased(expr), agg.input.schema()))
+                .flatten()
+        })
+        .collect();
+    if offsets.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    // The new aggregate's outputs, each once, and where each original output
+    // reads them. Outputs are the same only when their expressions are: a
+    // name leaves out a cast (`SUM(CAST(x AS TINYINT))` is named `sum(x)`).
+    let mut aggregates: Vec<Expr> = Vec::new();
+    let mut at = |expr: Expr| -> usize {
+        match aggregates.iter().position(|seen| seen == &expr) {
+            Some(at) => at,
+            None => {
+                aggregates.push(expr);
+                aggregates.len() - 1
+            }
+        }
+    };
+    enum Output {
+        Kept(usize),
+        Offset { sum: usize, count: usize, k: i64 },
+    }
+    let outputs: Vec<Output> = agg
+        .aggr_expr
+        .iter()
+        .zip(&offsets)
+        .map(|(expr, offset)| match offset {
+            None => Output::Kept(at(unaliased(expr).clone())),
+            Some((x, k)) => Output::Offset {
+                sum: at(sum(x.clone())),
+                count: at(count(x.clone())),
+                k: *k,
+            },
+        })
+        .collect();
+    // The statistics name what they answer by an aggregate's name, which
+    // leaves out a cast: two outputs that differ but share one are left as
+    // planned.
+    let names: HashSet<String> = aggregates
+        .iter()
+        .map(|expr| expr.schema_name().to_string())
+        .collect();
+    if names.len() < aggregates.len() {
+        return Ok(None);
+    }
+    let summed = Aggregate::try_new(Arc::clone(&agg.input), Vec::new(), aggregates)?;
+    let output = |at: usize| Expr::Column(Column::from(summed.schema.qualified_field(at)));
+    let exprs = outputs
+        .into_iter()
+        .map(|out| match out {
+            Output::Kept(at) => output(at),
+            Output::Offset { sum, count, k } => output(sum) + lit(k) * output(count),
+        })
+        .collect();
+    Ok(Some((summed, as_output(&agg.schema, exprs))))
+}
+
+/// `x` and `k` when `expr` is `SUM(x + k)`, `SUM(k + x)` or `SUM(x - k)` (as
+/// `-k`), plain (no DISTINCT, FILTER or ORDER BY), for `x` a column or a
+/// lossless cast of one to `Int64` ([`widened_column`]) and `k` an integer
+/// literal that fits `i64`.
+fn summed_offset(expr: &Expr, schema: &DFSchema) -> Option<(Expr, i64)> {
+    let Expr::AggregateFunction(func) = expr else {
+        return None;
+    };
+    let params = &func.params;
+    if func.func.name() != "sum"
+        || params.distinct
+        || params.filter.is_some()
+        || !params.order_by.is_empty()
+    {
+        return None;
+    }
+    let [Expr::BinaryExpr(binary)] = params.args.as_slice() else {
+        return None;
+    };
+    let integer = |value: &ScalarValue| -> Option<i64> {
+        if !value.data_type().is_integer() {
+            return None;
+        }
+        match value.cast_to(&DataType::Int64).ok()? {
+            ScalarValue::Int64(Some(k)) => Some(k),
+            _ => None,
+        }
+    };
+    let (x, k) = match (binary.left.as_ref(), binary.op, binary.right.as_ref()) {
+        (x, Operator::Plus, Expr::Literal(k, _)) | (Expr::Literal(k, _), Operator::Plus, x) => {
+            (x, integer(k)?)
+        }
+        (x, Operator::Minus, Expr::Literal(k, _)) => (x, integer(k)?.checked_neg()?),
+        _ => return None,
+    };
+    let (column, widened) = widened_column(x, schema)?;
+    let (_, field) = schema.qualified_field_from_column(column).ok()?;
+    let summed_as = widened.unwrap_or(field.data_type());
+    (summed_as == &DataType::Int64).then(|| (unaliased(x).clone(), k))
+}
+
+/// [`try_rewrite`] of one aggregate, adding to `requests` the deleted rows
+/// whose statistics would answer superfiles it leaves to the scan.
+fn try_rewrite_wanting(
+    agg: &Aggregate,
+    requests: &mut StatsRequests,
+) -> DfResult<Option<LogicalPlan>> {
     if let Some(rewritten) = rewrite_grouped_count_from_value_counts(agg, requests)? {
         return Ok(Some(rewritten));
     }
@@ -732,7 +971,7 @@ fn try_rewrite_wanting(
     if let Some(rewritten) = rewrite_one_filtered_count(agg)? {
         return Ok(Some(rewritten));
     }
-    let Some(kinds) = parse_aggregates(&agg.aggr_expr) else {
+    let Some(kinds) = parse_aggregates(&agg.aggr_expr, agg.input.schema()) else {
         return Ok(None);
     };
 
@@ -779,7 +1018,9 @@ fn try_rewrite_wanting(
         return Ok(None);
     };
     let predicate = without_implied_not_null(&predicate);
-    let Some(range) = extract_range(&predicate) else {
+    let Some(range) =
+        extract_range(&predicate).filter(|range| range.compares_with(&provider.schema()))
+    else {
         return Ok(None);
     };
     let provider = &provider.reading_tombstones_once();
@@ -1361,7 +1602,7 @@ fn term(
     Ok(match kind {
         AggKind::CountStar => Term::Count(live_rows()?),
         AggKind::Count(_) => Term::Count(count(live)?),
-        AggKind::Sum(_) => Term::Sum(live.sum()?),
+        AggKind::Sum(..) => Term::Sum(live.sum()?),
         AggKind::Avg(_) => Term::Avg(match live.sum()? {
             None => None,
             Some(sum) => Some((sum, count(live)?)),
@@ -1408,7 +1649,7 @@ fn fold_terms(kinds: &[AggKind], answered: &[Answered]) -> Option<Vec<Partial>> 
                 }
                 Partial::Count(total)
             }
-            AggKind::Sum(_) => {
+            AggKind::Sum(..) => {
                 let mut total: Option<ArrayRef> = None;
                 for term in terms {
                     let Term::Sum(sum) = term else {
@@ -1416,9 +1657,13 @@ fn fold_terms(kinds: &[AggKind], answered: &[Answered]) -> Option<Vec<Partial>> 
                     };
                     total = add_sum(total, sum.as_ref())?;
                 }
+                // A signed sum is kept wider than `SUM`'s `Int64`: one past
+                // it is left to the scan, whose accumulator is `Int64`.
                 Partial::Sum(match total {
                     None => None,
-                    Some(total) => Some(ScalarValue::try_from_array(&total, 0).ok()?),
+                    Some(total) => Some(signed_sum_value(
+                        &ScalarValue::try_from_array(&total, 0).ok()?,
+                    )?),
                 })
             }
             AggKind::Avg(_) => {
@@ -1683,8 +1928,12 @@ fn combine_with_residual(
             AggKind::Count(column) => {
                 partial_exprs.push(count(ident(column)).alias(format!("__resid_{i}_cnt")));
             }
-            AggKind::Sum(column) => {
-                partial_exprs.push(sum(ident(column)).alias(format!("__resid_{i}_sum")));
+            AggKind::Sum(column, widened) => {
+                let column = match widened {
+                    Some(data_type) => cast(ident(column), data_type.clone()),
+                    None => ident(column),
+                };
+                partial_exprs.push(sum(column).alias(format!("__resid_{i}_sum")));
             }
             AggKind::Min(column) => {
                 partial_exprs.push(min(ident(column)).alias(format!("__resid_{i}_min")));
@@ -1722,8 +1971,8 @@ fn combine_with_residual(
                 // COUNT over an empty residual is 0, never NULL.
                 resid("cnt") + lit(*n)
             }
-            (AggKind::Sum(_), Partial::Sum(None)) => resid("sum"),
-            (AggKind::Sum(_), Partial::Sum(Some(value))) => {
+            (AggKind::Sum(..), Partial::Sum(None)) => resid("sum"),
+            (AggKind::Sum(..), Partial::Sum(Some(value))) => {
                 let zero = typed_zero(value)?;
                 coalesce(vec![resid("sum"), lit(zero)]) + lit(value.clone())
             }
@@ -1798,7 +2047,7 @@ fn rewrite_grouped_count_from_value_counts(
     let Some(group_column) = grouping_column(aggregate) else {
         return Ok(None);
     };
-    let Some(kinds) = parse_aggregates(&aggregate.aggr_expr) else {
+    let Some(kinds) = parse_aggregates(&aggregate.aggr_expr, aggregate.input.schema()) else {
         return Ok(None);
     };
     // `GROUP BY column` with no aggregate is the column's distinct values:
@@ -1811,17 +2060,35 @@ fn rewrite_grouped_count_from_value_counts(
     };
     // The value counts are exact counts of the column's non-null values.
     // Over the whole table the null group is counted from the null counts
-    // as well; filtered to the non-null values, there is none.
-    let (scan, nulls_filtered) = match peel_unfiltered_scan(aggregate.input.as_ref()) {
-        Some(scan) => (scan, false),
+    // as well; filtered to the non-null values, there is none. Filtered by a
+    // test of the column's values ([`extract_range`]), which no null passes,
+    // the counts of the values it keeps are the groups.
+    let (scan, nulls_filtered, kept) = match peel_unfiltered_scan(aggregate.input.as_ref()) {
+        Some(scan) => (scan, false, None),
         None => match peel_not_null_filter(aggregate.input.as_ref(), &group_column.name) {
-            Some(scan) => (scan, true),
-            None => return Ok(None),
+            Some(scan) => (scan, true, None),
+            None => {
+                let Some((predicate, scan)) = peel_input(aggregate.input.as_ref()) else {
+                    return Ok(None);
+                };
+                let predicate = without_implied_not_null(&predicate);
+                let Some(range) =
+                    extract_range(&predicate).filter(|range| range.column == group_column.name)
+                else {
+                    return Ok(None);
+                };
+                (scan, true, Some((predicate, range)))
+            }
         },
     };
     let Some(provider) = provider_of(scan) else {
         return Ok(None);
     };
+    if let Some((_, range)) = &kept
+        && !range.compares_with(&provider.schema())
+    {
+        return Ok(None);
+    }
     // One read of each superfile's deleted rows for the statement: the
     // counts and the residual scan see the same ones.
     let provider = &provider.reading_tombstones_once();
@@ -1833,13 +2100,17 @@ fn rewrite_grouped_count_from_value_counts(
         true => provider.take_term_counts(column),
         false => None,
     };
+    // The term counts count every value: a grouping that keeps some is
+    // answered from the statistics or scanned.
+    let filtered = kept.is_some();
     let from_terms = |requests: &mut StatsRequests| match requests.quiet {
         true => {
-            if keyword {
+            if keyword && !filtered {
                 requests.terms.push(column.to_string());
             }
             Ok(None)
         }
+        false if filtered => Ok(None),
         false => grouping_from_terms(aggregate, provider, counted, nulls_filtered, term_counts),
     };
     // The statistics count values but list none without their counts: a
@@ -1862,7 +2133,12 @@ fn rewrite_grouped_count_from_value_counts(
 
     let group_type = aggregate.schema.field(0).data_type();
     let nulls = if nulls_filtered { 0 } else { nulls };
-    let rows = match group_rows(&counts, nulls, group_type) {
+    let rows = match group_rows(
+        &counts,
+        nulls,
+        group_type,
+        kept.as_ref().map(|(_, range)| range),
+    ) {
         Ok(rows) => rows,
         Err(why) => {
             split.decline(why);
@@ -1912,15 +2188,11 @@ fn rewrite_grouped_count_from_value_counts(
     }
     split.log();
     let restricted = split.restrict(provider);
-    union_with_scanned_groups(
-        aggregate,
-        scan,
-        restricted,
-        group_column,
-        nulls_filtered,
-        rows,
-    )
-    .map(Some)
+    let filter = match kept {
+        Some((predicate, _)) => Some(predicate),
+        None => nulls_filtered.then(|| Expr::Column(group_column.clone()).is_not_null()),
+    };
+    union_with_scanned_groups(aggregate, scan, restricted, group_column, filter, rows).map(Some)
 }
 
 /// Most values of one key a grouping is counted from the postings by: each is a
@@ -1963,7 +2235,7 @@ fn rewrite_grouped_count_from_postings(aggregate: &Aggregate) -> DfResult<Option
         return Ok(None);
     }
     if !matches!(
-        parse_aggregates(&aggregate.aggr_expr).as_deref(),
+        parse_aggregates(&aggregate.aggr_expr, aggregate.input.schema()).as_deref(),
         Some([AggKind::CountStar])
     ) {
         return Ok(None);
@@ -2088,7 +2360,7 @@ fn rewrite_time_bucket_count(aggregate: &Aggregate) -> DfResult<Option<LogicalPl
         return Ok(None);
     };
     if !matches!(
-        parse_aggregates(&aggregate.aggr_expr).as_deref(),
+        parse_aggregates(&aggregate.aggr_expr, aggregate.input.schema()).as_deref(),
         Some([AggKind::CountStar])
     ) {
         return Ok(None);
@@ -2285,16 +2557,25 @@ pub(super) fn grouping_from_terms(
     Ok(Some(plan))
 }
 
-/// One `(value, count)` per value of `counts`, cast to the grouping column's
-/// `group_type`, and one for the null group when `nulls` rows are null; why
-/// not, when one does not fit.
+/// One `(value, count)` per value of `counts` that `kept` keeps (every one
+/// with no filter), cast to the grouping column's `group_type`, and one for
+/// the null group when `nulls` rows are null; why not, when one does not fit
+/// or does not compare with the filter.
 fn group_rows(
     counts: &Counts,
     nulls: u64,
     group_type: &DataType,
+    kept: Option<&RangeFilter>,
 ) -> Result<Vec<(ScalarValue, i64)>, &'static str> {
     let mut rows = Vec::with_capacity(counts.len() + 1);
     for (value, count) in counts.iter() {
+        if let Some(range) = kept {
+            match value_matches_range(value, range) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return Err("a value does not compare with the filter"),
+            }
+        }
         let count = i64::try_from(count).map_err(|_| "a count overflows")?;
         let value = value
             .cast_to(group_type)
@@ -2358,7 +2639,7 @@ fn union_with_scanned_groups(
     scan: &TableScan,
     restricted: SupertableProvider,
     group_column: &Column,
-    nulls_filtered: bool,
+    filter: Option<Expr>,
     rows: Vec<(ScalarValue, i64)>,
 ) -> DfResult<LogicalPlan> {
     let mut scanned = LogicalPlanBuilder::scan(
@@ -2366,8 +2647,8 @@ fn union_with_scanned_groups(
         provider_as_source(Arc::new(restricted) as Arc<dyn TableProvider>),
         None,
     )?;
-    if nulls_filtered {
-        scanned = scanned.filter(Expr::Column(group_column.clone()).is_not_null())?;
+    if let Some(filter) = filter {
+        scanned = scanned.filter(filter)?;
     }
     let scanned = scanned
         .aggregate(
@@ -2793,7 +3074,24 @@ fn value_matches_range(value: &ScalarValue, range: &RangeFilter) -> Option<bool>
             return Some(false);
         }
     }
-    Some(true)
+    let equals = |literal: &ScalarValue| -> Option<bool> {
+        let literal = literal.cast_to(&value.data_type()).ok()?;
+        Some(value.partial_cmp(&literal)? == Ordering::Equal)
+    };
+    for excluded in &range.excluded {
+        if equals(excluded)? {
+            return Some(false);
+        }
+    }
+    let Some(listed) = &range.listed else {
+        return Some(true);
+    };
+    for listed in listed {
+        if equals(listed)? {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Each aggregate's contribution from the superfiles answered from
@@ -2989,7 +3287,7 @@ fn unaliased(mut expr: &Expr) -> &Expr {
 }
 
 /// Parse the aggregate outputs; `None` if any is unsupported.
-fn parse_aggregates(exprs: &[Expr]) -> Option<Vec<AggKind>> {
+fn parse_aggregates(exprs: &[Expr], schema: &DFSchema) -> Option<Vec<AggKind>> {
     let mut kinds = Vec::with_capacity(exprs.len());
     for expr in exprs {
         // Outputs may carry an alias wrapper, or several.
@@ -3003,8 +3301,13 @@ fn parse_aggregates(exprs: &[Expr]) -> Option<Vec<AggKind>> {
         }
         let kind = match (agg.func.name(), params.args.as_slice()) {
             (name, args) if counts_rows(name, args) => AggKind::CountStar,
-            ("count", [Expr::Column(c)]) => AggKind::Count(c.name.clone()),
-            ("sum", [Expr::Column(c)]) => AggKind::Sum(c.name.clone()),
+            // A lossless cast keeps every value and every null: `COUNT` of it
+            // is `COUNT` of the column, `SUM` of it the column's sum.
+            ("count", [arg]) => AggKind::Count(widened_column(arg, schema)?.0.name.clone()),
+            ("sum", [arg]) => {
+                let (column, widened) = widened_column(arg, schema)?;
+                AggKind::Sum(column.name.clone(), widened.cloned())
+            }
             ("min", [Expr::Column(c)]) => AggKind::Min(c.name.clone()),
             ("max", [Expr::Column(c)]) => AggKind::Max(c.name.clone()),
             // AVG's int arguments arrive wrapped in a coercion cast to
@@ -3021,16 +3324,62 @@ fn parse_aggregates(exprs: &[Expr]) -> Option<Vec<AggKind>> {
     Some(kinds)
 }
 
+/// The column an aggregate's argument reads, and the lossless cast over it
+/// when there is one: a bare column, or a column of `schema` under a cast
+/// to the widest type of its own kind ([`widens`]). `None` for anything
+/// else.
+fn widened_column<'a>(
+    arg: &'a Expr,
+    schema: &DFSchema,
+) -> Option<(&'a Column, Option<&'a DataType>)> {
+    match unaliased(arg) {
+        Expr::Column(column) => Some((column, None)),
+        Expr::Cast(cast) => {
+            let Expr::Column(column) = unaliased(&cast.expr) else {
+                return None;
+            };
+            let (_, field) = schema.qualified_field_from_column(column).ok()?;
+            let to = cast.field.data_type();
+            widens(field.data_type(), to).then_some((column, Some(to)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a cast from `from` to `to` keeps every value as it is and adds
+/// none: a signed integer to `Int64`, an unsigned one to `UInt64`, a float
+/// to `Float64`. Within one kind the column's sum is the sum of the cast
+/// values, in the type the statistics keep it in.
+fn widens(from: &DataType, to: &DataType) -> bool {
+    match to {
+        DataType::Int64 => matches!(
+            from,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+        ),
+        DataType::UInt64 => matches!(
+            from,
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+        ),
+        DataType::Float64 => matches!(from, DataType::Float32 | DataType::Float64),
+        _ => false,
+    }
+}
+
 /// AVG's argument: a bare column, or a column under the planner's
 /// numeric-coercion cast (`AVG(int_col)` plans as
 /// `avg(CAST(int_col AS Float64))`).
 fn avg_column(arg: &Expr) -> Option<String> {
-    match arg {
+    match unaliased(arg) {
         Expr::Column(c) => Some(c.name.clone()),
-        Expr::Cast(cast) => match cast.expr.as_ref() {
-            Expr::Column(c) => Some(c.name.clone()),
-            _ => None,
-        },
+        // The cast `AVG` puts over an integer column, and no other: an
+        // average over a decimal cast is a decimal, which the statistics'
+        // `Float64` answer is not.
+        Expr::Cast(cast) if cast.field.data_type() == &DataType::Float64 => {
+            match unaliased(&cast.expr) {
+                Expr::Column(c) => Some(c.name.clone()),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -3132,21 +3481,49 @@ fn provider_beside_filters(scan: &TableScan) -> Option<&SupertableProvider> {
     (!provider.is_segment_restricted() && !provider.is_counting()).then_some(provider)
 }
 
-/// Strictly extract a single-column range from the predicate: a
+/// Strictly extract a single-column filter from the predicate: a
 /// conjunction whose every leaf is `col <op> literal` (or `literal
-/// <op> col`) over ONE shared column, ops in `> >= < <= =` /
-/// `BETWEEN`, or a column tested on its own ([`flag_shape`]: `= true` or
-/// `= false`). Any other leaf → `None` (the rewrite must see the whole
-/// predicate or nothing).
+/// <op> col`) over ONE shared column, ops in `> >= < <= = <>` /
+/// `BETWEEN`, a column tested on its own ([`flag_shape`]: `= true` or
+/// `= false`), or one list of the column's values ([`listed_values`]), or
+/// `NOT IN` of literals. Any other leaf → `None` (the rewrite must see the
+/// whole predicate or nothing).
 fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
     let mut leaves: Vec<(String, Operator, ScalarValue)> = Vec::new();
-    collect_range_leaves(predicate, &mut leaves)?;
-    let mut range: Option<RangeFilter> = None;
-    for (column, op, value) in leaves {
+    let mut listed: Option<(String, Vec<ScalarValue>)> = None;
+    let mut excluded: Vec<(String, Vec<ScalarValue>)> = Vec::new();
+    for conjunct in split_conjunction(predicate) {
+        if let Some((column, values, negated)) = listed_values(conjunct) {
+            match negated {
+                true => excluded.push((column, values)),
+                // Two lists keep the values both list: not worth the edge
+                // cases; decline.
+                false if listed.is_some() => return None,
+                false => listed = Some((column, values)),
+            }
+            continue;
+        }
+        collect_range_leaves(conjunct, &mut leaves)?;
+    }
+    let mut range: Option<RangeFilter> = listed.map(|(column, values)| RangeFilter {
+        column,
+        lo: None,
+        hi: None,
+        excluded: Vec::new(),
+        listed: Some(values),
+    });
+    let excluded_leaves = excluded.into_iter().flat_map(|(column, values)| {
+        values
+            .into_iter()
+            .map(move |v| (column.clone(), Operator::NotEq, v))
+    });
+    for (column, op, value) in leaves.into_iter().chain(excluded_leaves) {
         let entry = range.get_or_insert_with(|| RangeFilter {
             column: column.clone(),
             lo: None,
             hi: None,
+            excluded: Vec::new(),
+            listed: None,
         });
         if entry.column != column {
             return None;
@@ -3156,6 +3533,10 @@ fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
             Operator::GtEq => (&mut entry.lo, true),
             Operator::Lt => (&mut entry.hi, false),
             Operator::LtEq => (&mut entry.hi, true),
+            Operator::NotEq => {
+                entry.excluded.push(value);
+                continue;
+            }
             Operator::Eq => {
                 // Equality = both bounds inclusive. Two different Eq
                 // literals would be an always-false predicate — decline
@@ -3183,7 +3564,64 @@ fn extract_range(predicate: &Expr) -> Option<RangeFilter> {
         *slot = Some(Bound { value, inclusive });
     }
     let range = range?;
-    (range.lo.is_some() || range.hi.is_some()).then_some(range)
+    // Value counts keep `0.0` and `-0.0` apart, as two values, where SQL's
+    // `=` takes them as one: a rejected or listed float would count one zero
+    // and not the other. The scan answers those.
+    let float = |value: &ScalarValue| {
+        matches!(
+            value,
+            ScalarValue::Float16(_) | ScalarValue::Float32(_) | ScalarValue::Float64(_)
+        )
+    };
+    if range.excluded.iter().any(float) || range.listed.iter().flatten().any(float) {
+        return None;
+    }
+    (range.lo.is_some()
+        || range.hi.is_some()
+        || !range.excluded.is_empty()
+        || range.listed.is_some())
+    .then_some(range)
+}
+
+/// The column and the values a list of them names, and whether the list is
+/// negated: `column [NOT] IN (literals)`, or an `OR` of equalities of one
+/// column to literals, the shape the planner lowers a short `IN` list to.
+/// `None` for anything else, a lone equality (a range leaf) and a list
+/// holding a null (`NOT IN` with a null keeps no row) included.
+fn listed_values(expr: &Expr) -> Option<(String, Vec<ScalarValue>, bool)> {
+    match expr {
+        Expr::InList(in_list) => {
+            let Expr::Column(column) = in_list.expr.as_ref() else {
+                return None;
+            };
+            let values = in_list
+                .list
+                .iter()
+                .map(|item| match item {
+                    Expr::Literal(value, _) if !value.is_null() => Some(value.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((column.name.clone(), values, in_list.negated))
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::Or => {
+            let mut column: Option<String> = None;
+            let mut values = Vec::new();
+            for leaf in split_binary(expr, Operator::Or) {
+                let mut leaves = Vec::new();
+                collect_range_leaves(leaf, &mut leaves)?;
+                let [(name, Operator::Eq, value)] = leaves.as_slice() else {
+                    return None;
+                };
+                if column.get_or_insert_with(|| name.clone()) != name {
+                    return None;
+                }
+                values.push(value.clone());
+            }
+            Some((column?, values, false))
+        }
+        _ => None,
+    }
 }
 
 fn collect_range_leaves(expr: &Expr, out: &mut Vec<(String, Operator, ScalarValue)>) -> Option<()> {
@@ -3298,6 +3736,45 @@ fn classify(
         }
     }
 
+    // Every value listed or rejected against the segment's bounds: inside
+    // them (`Some(true)`), outside (`Some(false)`), or incomparable.
+    let inside = |value: &ScalarValue| -> Option<bool> {
+        Some(
+            seg_min.partial_cmp(value)? != Ordering::Greater
+                && seg_max.partial_cmp(value)? != Ordering::Less,
+        )
+    };
+    let single = seg_min.partial_cmp(&seg_max) == Some(Ordering::Equal);
+    // A listed filter keeps nothing of a segment holding none of its values,
+    // and a rejected value nothing of a segment holding only that value.
+    if let Some(listed) = &range.listed {
+        match listed.iter().map(inside).collect::<Option<Vec<bool>>>() {
+            None => return Class::Boundary,
+            Some(inside) if !inside.contains(&true) => return Class::Disjoint,
+            Some(_) => {}
+        }
+    }
+    let excluded_inside = match range
+        .excluded
+        .iter()
+        .map(inside)
+        .collect::<Option<Vec<bool>>>()
+    {
+        None => return Class::Boundary,
+        Some(inside) => inside.contains(&true),
+    };
+    if single && excluded_inside {
+        return Class::Disjoint;
+    }
+    // Every value of the segment is listed only when it holds one value, a
+    // listed one.
+    let listed_ok = range.listed.as_ref().is_none_or(|listed| {
+        single
+            && listed
+                .iter()
+                .any(|value| seg_min.partial_cmp(value) == Some(Ordering::Equal))
+    });
+
     // Covered: the whole segment sits inside the range.
     let lo_ok = match &range.lo {
         None => true,
@@ -3317,7 +3794,7 @@ fn classify(
             _ => false,
         },
     };
-    if lo_ok && hi_ok && null_free {
+    if lo_ok && hi_ok && null_free && listed_ok && !excluded_inside {
         Class::Covered
     } else {
         Class::Boundary
@@ -3393,6 +3870,8 @@ mod tests {
             column: "_id".to_string(),
             lo,
             hi,
+            excluded: Vec::new(),
+            listed: None,
         };
         let manifest = ManifestSnapshot::empty(Arc::new(
             crate::supertable::options::SupertableOptions::new(
@@ -3424,6 +3903,34 @@ mod tests {
             classify(&manifest, &entry, "_id", &rf(Some(bound(15, true)), None)),
             Class::Boundary
         ));
+        // Listed values: none inside the segment's ids skips it; one inside
+        // leaves it to the scan, since the segment holds other ids too.
+        let listed = |values: &[i128]| RangeFilter {
+            listed: Some(values.iter().map(|v| dec(*v)).collect()),
+            ..rf(None, None)
+        };
+        assert!(matches!(
+            classify(&manifest, &entry, "_id", &listed(&[5, 25])),
+            Class::Disjoint
+        ));
+        assert!(matches!(
+            classify(&manifest, &entry, "_id", &listed(&[15])),
+            Class::Boundary
+        ));
+        // A rejected id outside the segment rejects none of its rows; one
+        // inside it some.
+        let excluded = |values: &[i128]| RangeFilter {
+            excluded: values.iter().map(|v| dec(*v)).collect(),
+            ..rf(None, None)
+        };
+        assert!(matches!(
+            classify(&manifest, &entry, "_id", &excluded(&[5, 25])),
+            Class::Covered
+        ));
+        assert!(matches!(
+            classify(&manifest, &entry, "_id", &excluded(&[15])),
+            Class::Boundary
+        ));
         // Unknown column with no scalar stats → boundary (can't prune).
         assert!(matches!(
             classify(
@@ -3433,7 +3940,9 @@ mod tests {
                 &RangeFilter {
                     column: "other".to_string(),
                     lo: None,
-                    hi: None
+                    hi: None,
+                    excluded: Vec::new(),
+                    listed: None,
                 }
             ),
             Class::Boundary
@@ -3472,6 +3981,11 @@ mod tests {
         assert_eq!(avg_column(&col("price")), Some("price".to_string()));
         let casted = Expr::Cast(Cast::new(Box::new(col("price")), DataType::Float64));
         assert_eq!(avg_column(&casted), Some("price".to_string()));
+        let decimal = Expr::Cast(Cast::new(
+            Box::new(col("price")),
+            DataType::Decimal128(10, 2),
+        ));
+        assert_eq!(avg_column(&decimal), None);
         assert_eq!(avg_column(&lit(1.0)), None);
     }
 
@@ -3479,16 +3993,136 @@ mod tests {
     /// count, and still reads `COUNT(1)` as a row count.
     #[test]
     fn parse_aggregates_reads_count_of_a_column() {
-        let kinds = parse_aggregates(&[count(col("fare")), count(lit(1i64)), sum(col("fare"))])
-            .expect("every aggregate is supported");
+        let schema = fare_schema();
+        let kinds = parse_aggregates(
+            &[count(col("fare")), count(lit(1i64)), sum(col("fare"))],
+            &schema,
+        )
+        .expect("every aggregate is supported");
         assert_eq!(
             kinds,
             vec![
                 AggKind::Count("fare".to_string()),
                 AggKind::CountStar,
-                AggKind::Sum("fare".to_string()),
+                AggKind::Sum("fare".to_string(), None),
             ]
         );
+    }
+
+    /// A schema of one `Int16` column, `fare`, and one `UInt64`, `tips`.
+    fn fare_schema() -> DFSchema {
+        DFSchema::try_from(Schema::new(vec![
+            Field::new("fare", DataType::Int16, true),
+            Field::new("tips", DataType::UInt64, true),
+        ]))
+        .expect("schema")
+    }
+
+    /// `SUM` and `COUNT` read through a cast that keeps every value, and
+    /// through no other: the residual scan applies the cast again.
+    #[test]
+    fn parse_aggregates_reads_through_a_lossless_cast_only() {
+        let schema = fare_schema();
+        let widened = cast(col("fare"), DataType::Int64);
+        assert_eq!(
+            parse_aggregates(&[sum(widened.clone()), count(widened)], &schema),
+            Some(vec![
+                AggKind::Sum("fare".to_string(), Some(DataType::Int64)),
+                AggKind::Count("fare".to_string()),
+            ])
+        );
+        // Narrowing, crossing signedness, or into a float: not the column's
+        // own sum.
+        for lossy in [
+            cast(col("fare"), DataType::Int8),
+            cast(col("tips"), DataType::Int64),
+            cast(col("fare"), DataType::Float64),
+            cast(col("fare"), DataType::Utf8),
+        ] {
+            assert_eq!(
+                parse_aggregates(&[sum(lossy.clone())], &schema),
+                None,
+                "{lossy}"
+            );
+            assert_eq!(
+                parse_aggregates(&[count(lossy.clone())], &schema),
+                None,
+                "{lossy}"
+            );
+        }
+    }
+
+    /// `<>`, `NOT IN`, `IN` and an `OR` of equalities of one column are
+    /// value filters; an `OR` across columns, or of other comparisons, or a
+    /// list holding a null, is not.
+    /// A filter whose values cast to the column's type compares with its
+    /// value counts; one whose value doesn't is declined before any file is
+    /// read.
+    #[test]
+    fn a_range_compares_with_its_column_only_when_its_values_cast() {
+        let schema = Schema::new(vec![Field::new("fare", DataType::Int16, true)]);
+        let fits = extract_range(&col("fare").not_eq(lit(3i64))).expect("<>");
+        assert!(fits.compares_with(&schema));
+        let word = extract_range(&col("fare").not_eq(lit("three"))).expect("<>");
+        assert!(!word.compares_with(&schema));
+        let elsewhere = extract_range(&col("tips").not_eq(lit(3i64))).expect("<>");
+        assert!(!elsewhere.compares_with(&schema));
+    }
+
+    #[test]
+    fn extract_range_reads_rejected_and_listed_values() {
+        let range = extract_range(&col("fare").not_eq(lit(0i16))).expect("<>");
+        assert_eq!(range.excluded, vec![ScalarValue::Int16(Some(0))]);
+        let range =
+            extract_range(&col("fare").in_list(vec![lit(1i16), lit(2i16)], true)).expect("NOT IN");
+        assert_eq!(range.excluded.len(), 2);
+        let range = extract_range(&col("fare").eq(lit(1i16)).or(col("fare").eq(lit(3i16))))
+            .expect("OR of equalities");
+        assert_eq!(
+            range.listed,
+            Some(vec![
+                ScalarValue::Int16(Some(1)),
+                ScalarValue::Int16(Some(3))
+            ])
+        );
+        let range = extract_range(
+            &col("fare")
+                .in_list(vec![lit(1i16), lit(5i16)], false)
+                .and(col("fare").gt(lit(2i16))),
+        )
+        .expect("IN beside a bound");
+        assert!(range.listed.is_some() && range.lo.is_some());
+        for declined in [
+            col("fare").eq(lit(1i16)).or(col("tips").eq(lit(1u64))),
+            col("fare").eq(lit(1i16)).or(col("fare").gt(lit(5i16))),
+            col("fare").in_list(vec![lit(1i16), lit(ScalarValue::Int16(None))], true),
+            col("fare")
+                .not_eq(lit(1i16))
+                .and(col("tips").not_eq(lit(1u64))),
+        ] {
+            assert!(extract_range(&declined).is_none(), "{declined}");
+        }
+        // A rejected or listed float is left to the scan: value counts keep
+        // the two zeros apart.
+        assert!(extract_range(&col("price").not_eq(lit(0.0f64))).is_none());
+        assert!(extract_range(&col("price").in_list(vec![lit(0.0f64)], false)).is_none());
+    }
+
+    /// A value passes a filter only outside its rejected values and, when it
+    /// lists values, among them.
+    #[test]
+    fn value_matches_rejected_and_listed_values() {
+        let range = extract_range(
+            &col("fare")
+                .not_eq(lit(2i16))
+                .and(col("fare").in_list(vec![lit(1i16), lit(2i16), lit(4i16)], false)),
+        )
+        .expect("filter");
+        let matches = |v: i16| value_matches_range(&ScalarValue::Int16(Some(v)), &range);
+        assert_eq!(matches(1), Some(true));
+        assert_eq!(matches(2), Some(false));
+        assert_eq!(matches(3), Some(false));
+        assert_eq!(matches(4), Some(true));
     }
 
     #[test]

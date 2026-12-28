@@ -7,11 +7,15 @@
 //! The provider's scan otherwise hands its files to DataFusion's Parquet
 //! reader, which decompresses and decodes every row group's column chunks on
 //! every statement. With a decoded-column cache configured, the provider builds
-//! this node instead whenever it can. Each partition walks its share of the
-//! files' row groups; for each it takes every projected column from the cache,
-//! decodes the ones the cache lacks from the row group whole
+//! this node instead for a statement that reads columns a statement before it
+//! read (the first reads through the Parquet scan, and the cache notes what it
+//! read), when planning opened every file. Each partition walks its share of
+//! the files' row groups; for each it takes every projected column from the
+//! cache, decodes the ones the cache lacks from the row group whole
 //! ([`read_file_row_group`], with the schema adaptation the search paths
-//! use), keeps them, and drops the row group's deleted rows. When an index
+//! use), keeps them, and drops the row group's deleted rows. A column is kept
+//! the second time it is decoded, so one large statement doesn't push out
+//! what other statements keep reading. When an index
 //! chose a file's rows (an `ORDER BY ... LIMIT` over a range, or a scan the
 //! full-text index narrowed in some superfiles only), only those rows come
 //! out, and a row group holding none of them is not read.
@@ -65,18 +69,29 @@
 //! scan would, and a table larger than the cache doesn't decode the rest of
 //! it on every run.
 //!
+//! A `WHERE` the scan checks itself keeps, per row group, which rows it
+//! matched, and a later statement with the same `WHERE` reads only those
+//! ([`predicate_matches`](crate::supertable::query::predicate_matches)).
+//!
 //! The Parquet scan serves the statement instead when it reads less:
-//! - the columns this scan would decode don't fit the cache. Kept, they
-//!   would push each other out, and every run would decode them all again;
+//! - the first statement to read the columns, and a plain `LIMIT` over
+//!   columns not yet kept: the Parquet scan prunes pages and stops at the
+//!   first rows it needs;
 //! - a filtered `ORDER BY ... LIMIT` whose other columns are wide. The top-k
 //!   rule (`RowFilterUnderTopK`) takes back the Parquet scan this one stands
 //!   in for, whose row filter decodes those columns only for the rows that
-//!   pass.
+//!   pass;
+//! - scans of one statement whose kept columns don't fit the cache together
+//!   (`CachedScansWithinBudget`): the largest go back to the Parquet scan.
+//!
+//! A scan whose own columns don't fit the cache keeps none of them: under a
+//! `WHERE` it keeps only the rows the `WHERE` matched ([`CachedScanExec::try_new`]),
+//! and reads whole row groups, as the Parquet scan does, until it knows them.
 
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
-    fmt,
+    fmt, iter,
     ops::Range,
     option::IntoIter,
     sync::{Arc, Mutex, PoisonError},
@@ -84,7 +99,8 @@ use std::{
 
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Decimal128Array, RecordBatch, RecordBatchOptions, UInt32Array,
-    UInt64Array, builder::BooleanBufferBuilder, cast::AsArray, new_null_array, types::Int16Type,
+    UInt64Array, builder::BooleanBufferBuilder, cast::AsArray, make_array, new_null_array,
+    types::Int16Type,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
 use datafusion::{
@@ -116,7 +132,8 @@ use datafusion::{
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         SendableRecordBatchStream, apply_expression_roots,
-        execution_plan::{Boundedness, EmissionType},
+        coop::make_cooperative,
+        execution_plan::{Boundedness, EmissionType, SchedulingType},
         filter_pushdown::{
             ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
         },
@@ -138,14 +155,18 @@ use tokio::{
 use tracing::Instrument;
 
 use crate::{
-    runtime_metrics::op_stats::OpStatsCollector,
+    runtime_metrics::op_stats::{OpStatsCollector, timed_future},
     superfile::{SuperfileReader, ids::BLOCK_DOCS, reader::IdBlocks},
     supertable::{
         error::QueryError,
         manifest::{ManifestSnapshot, SectionWalkHold, SuperfileUri, hll::HllSketch},
+        options::is_string_or_binary,
         query::{
             column_cache::{ColumnKey, DecodedColumnCache, RowGroupKey},
             exec::common::{hit_output_schema, read_file_row_group, take_file_columns},
+            predicate_matches::{
+                BoundsKey, MatchKey, MatchedBounds, Matches, PredicateKey, predicate_key,
+            },
             read_ahead::{file_pruning, file_schema, pruning_for, statistics_pruned},
             schema_adapter::TableExprAdapterFactory,
         },
@@ -183,8 +204,24 @@ const ROW_GROUPS_DECODED: &str = "row_groups_decoded";
 /// their pages, keeping nothing, as `EXPLAIN ANALYZE` lists it.
 const ROW_GROUPS_READ_IN_PART: &str = "row_groups_read_in_part";
 
+/// Metric counting the row groups whose rows the `WHERE` matched were kept
+/// from an earlier statement, so the scan checked it on none of their rows
+/// ([`crate::supertable::query::predicate_matches`]), as `EXPLAIN ANALYZE`
+/// lists it.
+const ROW_GROUPS_MATCHED_BEFORE: &str = "row_groups_matched_before";
+
 /// How `EXPLAIN ANALYZE` names the rows of the units a scan read.
 const ROWS_READ: &str = "rows_read";
+
+/// Rows a partition checks against a hash join's or an aggregate's filter
+/// before judging whether it pays: see [`FilterTally`].
+const FILTER_TRIAL_ROWS: u64 = 1 << 20;
+
+/// A filter that keeps at least this many of each [`FILTER_TRIAL_DIVISOR`]
+/// rows it checks over its trial stops checking rows: see [`FilterTally`].
+const FILTER_KEPT_TO_STOP: u64 = 9;
+/// See [`FILTER_KEPT_TO_STOP`].
+const FILTER_TRIAL_DIVISOR: u64 = 10;
 
 /// How `EXPLAIN ANALYZE` names the row groups the filters that tighten as
 /// the statement runs ruled out before they were read.
@@ -266,6 +303,11 @@ struct RowGroupUnit {
     group: Range<u32>,
     /// The lowest and highest `_id` the rows can hold, for an id block.
     id_bounds: Option<(i128, i128)>,
+    /// The sort column's bounds over the rows the scan's `WHERE` matched in
+    /// the row group, kept by an earlier statement: a top-k's bound rules
+    /// the row group out by these where its own statistics, over every row,
+    /// can't ([`MatchedBounds`]).
+    matched: Option<Arc<MatchedBounds>>,
 }
 
 /// What every partition reads with.
@@ -285,6 +327,23 @@ struct ScanContext {
     /// ([`CachedScanExec::with_predicate`]): over the kept dictionaries
     /// themselves, so only the rows that pass are made strings.
     predicate: Option<Arc<dyn PhysicalExpr>>,
+    /// [`Self::predicate`]'s key among the rows `WHERE`s matched, kept across
+    /// statements ([`predicate_key`]); `None` without one, or for one whose
+    /// rows may differ from run to run.
+    predicate_key: Option<PredicateKey>,
+    /// The output column a sort above reads the scan best first by, when it
+    /// checks a `WHERE` too: its bounds over the rows the `WHERE` matched
+    /// are kept with the matches ([`MatchedBounds`]).
+    sort_column: Option<usize>,
+    /// Whether the scan keeps the columns it decodes. A scan whose columns
+    /// don't fit the cache keeps only the rows its `WHERE` matched
+    /// ([`CachedScanExec::try_new`]).
+    keeps_columns: bool,
+    /// Set when the scan answers its `WHERE` whole, with no filter above it
+    /// ([`CachedScanExec::answering`]): for each column, whether the plan
+    /// above reads it. A column only the `WHERE` reads is not read for a row
+    /// group whose matches were kept.
+    answers: Option<Arc<[bool]>>,
     /// For each row group reads are decoding, a lock held while one decodes
     /// over the columns decoded so far, by their place in `schema`: reads of
     /// one row group that miss the cache together decode it once, the rest
@@ -301,6 +360,9 @@ struct ScanContext {
 pub(crate) struct CachedScanExec {
     context: Arc<ScanContext>,
     units: Arc<[RowGroupUnit]>,
+    /// About how many bytes each column this scan keeps takes decoded, in
+    /// its schema's order ([`decoded_bytes`]); none when it keeps none.
+    kept_bytes: Vec<usize>,
     /// Row groups the `WHERE` ruled out by their statistics.
     pruned: usize,
     partitions: usize,
@@ -321,6 +383,9 @@ pub(crate) struct CachedScanExec {
     /// or aggregate pushes a filter but asks for no order, so its filter
     /// skips whole row groups ([`LiveFilters`]) but drops no rows.
     reads_best_first: bool,
+    /// The column and order a sort above asked the scan to read best first
+    /// by ([`Self::try_pushdown_sort`]).
+    sort: Option<(String, SortOptions)>,
     /// The `EXPLAIN ANALYZE` counters: the rows each partition hands on, the
     /// row groups decoded ([`ROW_GROUPS_DECODED`]) and read in part
     /// ([`ROW_GROUPS_READ_IN_PART`]), the rows of the units read
@@ -702,40 +767,26 @@ impl Drop for BlockDecoding {
     }
 }
 
-/// One span of ids as the statistics of a single container, for pruning:
-/// the `_id` column lies between its two ends and holds no null; nothing is
-/// known of any other column.
-struct IdSpan<'a> {
+/// What is known of one column over a span of rows, as the statistics of a
+/// single container, for pruning: its lowest and highest value, how many of
+/// the rows hold none, and how many rows there are; nothing is known of any
+/// other column. An id block's `_id` span, or a row group's sort column over
+/// the rows its `WHERE` matched ([`MatchedBounds`]).
+struct OneColumnSpan<'a> {
     column: &'a str,
-    data_type: &'a DataType,
-    lo: i128,
-    hi: i128,
+    min: ArrayRef,
+    max: ArrayRef,
+    nulls: u64,
     rows: u64,
 }
 
-impl IdSpan<'_> {
-    fn bound(&self, value: i128) -> Option<ArrayRef> {
-        let DataType::Decimal128(precision, scale) = *self.data_type else {
-            return None;
-        };
-        Decimal128Array::from(vec![value])
-            .with_precision_and_scale(precision, scale)
-            .ok()
-            .map(|array| Arc::new(array) as ArrayRef)
-    }
-}
-
-impl PruningStatistics for IdSpan<'_> {
+impl PruningStatistics for OneColumnSpan<'_> {
     fn min_values(&self, column: &StatsColumn) -> Option<ArrayRef> {
-        (column.name == self.column)
-            .then(|| self.bound(self.lo))
-            .flatten()
+        (column.name == self.column).then(|| Arc::clone(&self.min))
     }
 
     fn max_values(&self, column: &StatsColumn) -> Option<ArrayRef> {
-        (column.name == self.column)
-            .then(|| self.bound(self.hi))
-            .flatten()
+        (column.name == self.column).then(|| Arc::clone(&self.max))
     }
 
     fn num_containers(&self) -> usize {
@@ -743,7 +794,8 @@ impl PruningStatistics for IdSpan<'_> {
     }
 
     fn null_counts(&self, column: &StatsColumn) -> Option<ArrayRef> {
-        (column.name == self.column).then(|| Arc::new(UInt64Array::from(vec![0])) as ArrayRef)
+        (column.name == self.column)
+            .then(|| Arc::new(UInt64Array::from(vec![self.nulls])) as ArrayRef)
     }
 
     fn row_counts(&self) -> Option<ArrayRef> {
@@ -759,14 +811,11 @@ impl PruningStatistics for IdSpan<'_> {
     }
 }
 
-/// [`LiveFilters`] checked against spans of `_id`, for a read by id block:
-/// each filter's pruning is rebuilt only when the filter has changed since
-/// the last check.
-struct IdGate {
-    live: Arc<LiveFilters>,
-    schema: SchemaRef,
-    column: String,
-    data_type: DataType,
+/// [`LiveFilters`] checked against the statistics of one container at a
+/// time, over the scan's output schema: each filter's pruning is rebuilt
+/// only when the filter has changed since the last check.
+#[derive(Default)]
+struct OutputPruning {
     /// Each filter's generation when its pruning was built, and the pruning.
     /// The generation is `None` until the pruning is first built, so a filter
     /// whose generation reads 0 still builds; the pruning is `None` for a
@@ -775,36 +824,22 @@ struct IdGate {
     built: Vec<(Option<u64>, Option<PruningPredicate>)>,
 }
 
-impl IdGate {
-    /// A gate over `live` for the scan output `schema`'s `_id` column
-    /// `column`; `None` when the scan doesn't output it as a decimal.
-    fn new(live: Arc<LiveFilters>, schema: SchemaRef, column: &str) -> Option<Self> {
-        let data_type = schema.field_with_name(column).ok()?.data_type().clone();
-        matches!(data_type, DataType::Decimal128(..)).then(|| Self {
-            built: Vec::new(),
-            live,
-            schema,
-            column: column.to_owned(),
-            data_type,
-        })
-    }
-
-    /// Whether the filters as they stand rule out every row whose `_id` lies
-    /// between `lo` and `hi`.
-    fn rules_out(&mut self, lo: i128, hi: i128, rows: u64) -> bool {
-        if self.built.len() != self.live.filters.len() {
-            self.built = self.live.filters.iter().map(|_| (None, None)).collect();
+impl OutputPruning {
+    /// Whether `live`'s filters as they stand, over `schema`, rule out every
+    /// row `span` describes.
+    fn rules_out(
+        &mut self,
+        live: &LiveFilters,
+        schema: &SchemaRef,
+        span: &dyn PruningStatistics,
+    ) -> bool {
+        if self.built.len() != live.filters.len() {
+            self.built = live.filters.iter().map(|_| (None, None)).collect();
         }
-        let span = IdSpan {
-            column: &self.column,
-            data_type: &self.data_type,
-            lo,
-            hi,
-            rows,
-        };
-        let schema = &self.schema;
-        self.live.filters.iter().zip(self.built.iter_mut()).any(
-            |(filter, (generation, pruning))| {
+        live.filters
+            .iter()
+            .zip(self.built.iter_mut())
+            .any(|(filter, (generation, pruning))| {
                 let now = snapshot_generation(filter);
                 if *generation != Some(now) {
                     *generation = Some(now);
@@ -820,10 +855,60 @@ impl IdGate {
                 }
                 pruning
                     .as_ref()
-                    .and_then(|pruning| pruning.prune(&span).ok())
+                    .and_then(|pruning| pruning.prune(span).ok())
                     .is_some_and(|keep| keep.first() == Some(&false))
-            },
-        )
+            })
+    }
+}
+
+/// [`LiveFilters`] checked against spans of `_id`, for a read by id block.
+struct IdGate {
+    live: Arc<LiveFilters>,
+    schema: SchemaRef,
+    column: String,
+    data_type: DataType,
+    pruning: OutputPruning,
+}
+
+impl IdGate {
+    /// A gate over `live` for the scan output `schema`'s `_id` column
+    /// `column`; `None` when the scan doesn't output it as a decimal.
+    fn new(live: Arc<LiveFilters>, schema: SchemaRef, column: &str) -> Option<Self> {
+        let data_type = schema.field_with_name(column).ok()?.data_type().clone();
+        matches!(data_type, DataType::Decimal128(..)).then(|| Self {
+            pruning: OutputPruning::default(),
+            live,
+            schema,
+            column: column.to_owned(),
+            data_type,
+        })
+    }
+
+    /// `value` as a one-row array of the `_id` column's decimal type.
+    fn bound(&self, value: i128) -> Option<ArrayRef> {
+        let DataType::Decimal128(precision, scale) = self.data_type else {
+            return None;
+        };
+        Decimal128Array::from(vec![value])
+            .with_precision_and_scale(precision, scale)
+            .ok()
+            .map(|array| Arc::new(array) as ArrayRef)
+    }
+
+    /// Whether the filters as they stand rule out every row whose `_id` lies
+    /// between `lo` and `hi`.
+    fn rules_out(&mut self, lo: i128, hi: i128, rows: u64) -> bool {
+        let (Some(min), Some(max)) = (self.bound(lo), self.bound(hi)) else {
+            return false;
+        };
+        let span = OneColumnSpan {
+            column: &self.column,
+            min,
+            max,
+            nulls: 0,
+            rows,
+        };
+        self.pruning.rules_out(&self.live, &self.schema, &span)
     }
 }
 
@@ -832,13 +917,15 @@ impl IdGate {
 /// filter on its probe side, a `MIN` or `MAX` aggregate's best value so far.
 /// Each is checked against a row group's statistics just before the row
 /// group is read ([`RowGroupGate`]), and a row group that can no longer
-/// reach the result is skipped. When the scan reads best first for a sort
-/// above it — what a top-k asks for — the tightening bound is also checked
-/// against each batch the scan hands over, and the rows it rules out are
-/// dropped before the node above sees them; a join's or aggregate's filter,
-/// which asks for no order, only skips row groups. A row such a filter rules
-/// out can't change its parent's answer, so dropping it changes no answer;
-/// the rows that pass are still checked above.
+/// reach the result is skipped. Each filter is also checked against each
+/// batch the scan hands over, and the rows it rules out are dropped before
+/// the node above sees them: a top-k's tightening bound always, a hash
+/// join's or an aggregate's filter while it pays ([`FilterTally`]). The
+/// Parquet scan does as much a page at a time from its page index; the kept
+/// columns have none, and a join probed with every row its build side rules
+/// out does far more work than the check. A row such a filter rules out
+/// can't change its parent's answer, so dropping it changes no answer; the
+/// rows that pass are still checked above.
 #[derive(Debug)]
 struct LiveFilters {
     filters: Vec<Arc<dyn PhysicalExpr>>,
@@ -849,9 +936,21 @@ struct LiveFilters {
 impl LiveFilters {
     /// `batch` without the rows the filters as they stand rule out. A filter
     /// that rules nothing out yet (a top-k's before its first `k` rows) is
-    /// not evaluated.
-    fn keep(&self, mut batch: RecordBatch) -> DfResult<RecordBatch> {
-        for filter in &self.filters {
+    /// not evaluated, nor is one `tallies` (one per filter, when given) has
+    /// found keeps nearly every row; one that fails on the batch drops none
+    /// of its rows.
+    fn keep(
+        &self,
+        mut batch: RecordBatch,
+        mut tallies: Option<&mut [FilterTally]>,
+    ) -> DfResult<RecordBatch> {
+        for (at, filter) in self.filters.iter().enumerate() {
+            let mut tally = tallies
+                .as_deref_mut()
+                .and_then(|tallies| tallies.get_mut(at));
+            if tally.as_ref().is_some_and(|tally| tally.stopped) {
+                continue;
+            }
             let now = snapshot_physical_expr(Arc::clone(filter))?;
             if now
                 .downcast_ref::<Literal>()
@@ -859,16 +958,54 @@ impl LiveFilters {
             {
                 continue;
             }
-            let mask = now.evaluate(&batch)?.into_array(batch.num_rows())?;
+            // A filter is checked here on rows a `WHERE` above may still drop,
+            // so it may fail on a row the statement never sees (`100 / x`
+            // where `x <> 0`). An error drops nothing: the plan above checks
+            // every row it is handed.
+            let Ok(mask) = now
+                .evaluate(&batch)
+                .and_then(|value| value.into_array(batch.num_rows()))
+            else {
+                continue;
+            };
             let mask = mask
                 .as_any()
                 .downcast_ref::<BooleanArray>()
                 .ok_or_else(|| {
                     DataFusionError::Internal("a live filter is not boolean".to_owned())
                 })?;
+            if let Some(tally) = tally.as_mut() {
+                tally.add(batch.num_rows(), mask.true_count());
+            }
             batch = filter_record_batch(&batch, mask)?;
         }
         Ok(batch)
+    }
+}
+
+/// How many rows one partition has checked against one hash join's or
+/// aggregate's filter, and kept. A join whose build side holds nearly every
+/// key rules out almost nothing, and checking each row against it repeats
+/// the join's own probe: after [`FILTER_TRIAL_ROWS`] rows, a filter that kept
+/// [`FILTER_KEPT_TO_STOP`] in [`FILTER_TRIAL_DIVISOR`] of them or more stops
+/// checking rows for the rest of the partition (it still skips row groups).
+/// A top-k's bound, which tightens as the scan reads, keeps no tally.
+#[derive(Debug, Default, Clone, Copy)]
+struct FilterTally {
+    checked: u64,
+    kept: u64,
+    stopped: bool,
+}
+
+impl FilterTally {
+    /// Counts `checked` rows of which the filter kept `kept`, and stops the
+    /// filter once its trial shows it keeps nearly all.
+    fn add(&mut self, checked: usize, kept: usize) {
+        self.checked += checked as u64;
+        self.kept += kept as u64;
+        self.stopped = self.checked >= FILTER_TRIAL_ROWS
+            && self.kept.saturating_mul(FILTER_TRIAL_DIVISOR)
+                >= self.checked.saturating_mul(FILTER_KEPT_TO_STOP);
     }
 }
 
@@ -892,24 +1029,56 @@ struct RowGroupGate {
     live: Arc<LiveFilters>,
     /// The scan's output schema, the filters are written against.
     table: SchemaRef,
+    /// The column a row group's [`RowGroupUnit::matched`] bounds are of: the
+    /// one the scan reads best first by.
+    sort: Option<String>,
+    /// The filters' pruning over the output schema, for checks against
+    /// matched bounds.
+    on_output: OutputPruning,
     /// Each file's schema and per-filter pruning ([`FileGate`]), filled in as
     /// the file's row groups first come up and the filters tighten.
     built: HashMap<SuperfileUri, FileGate>,
 }
 
 impl RowGroupGate {
-    fn new(live: Arc<LiveFilters>, table: SchemaRef) -> Self {
+    fn new(live: Arc<LiveFilters>, table: SchemaRef, sort: Option<String>) -> Self {
         Self {
             live,
             table,
+            sort,
+            on_output: OutputPruning::default(),
             built: HashMap::new(),
         }
+    }
+
+    /// Whether the filters as they stand rule `unit`'s row group out by the
+    /// sort column's bounds over the rows the scan's `WHERE` matched.
+    fn skip_by_matched(&mut self, unit: &RowGroupUnit) -> bool {
+        let (Some(matched), Some(column)) = (&unit.matched, &self.sort) else {
+            return false;
+        };
+        let (Ok(min), Ok(max)) = (matched.min.to_array(), matched.max.to_array()) else {
+            return false;
+        };
+        let span = OneColumnSpan {
+            column,
+            min,
+            max,
+            nulls: matched.nulls,
+            rows: matched.rows,
+        };
+        self.on_output.rules_out(&self.live, &self.table, &span)
     }
 
     /// Whether the filters as they stand rule `unit`'s row group out by its
     /// statistics.
     fn skip(&mut self, unit: &RowGroupUnit) -> bool {
-        let Self { live, table, built } = self;
+        if self.skip_by_matched(unit) {
+            return true;
+        }
+        let Self {
+            live, table, built, ..
+        } = self;
         let live: &LiveFilters = live;
         let table: &SchemaRef = table;
         let file = &unit.file;
@@ -1015,7 +1184,13 @@ impl CachedScanExec {
     ///   kept, they would push each other out, and every run would decode
     ///   them all again where the Parquet scan decodes only what it reads.
     ///   Row groups kept only because a scan read some of their rows before
-    ///   are read in part again first, and don't count.
+    ///   are read in part again first, and don't count. With `matches_only`,
+    ///   such a scan keeps none of its columns instead, and only the rows a
+    ///   `WHERE` matched: it reads each row group whole, as the Parquet scan
+    ///   would, until it knows them, then skips those no row of which matched
+    ///   and reads just the matching rows of the others from their pages. A
+    ///   `WHERE` whose matches can't be kept leaves it reading whole row
+    ///   groups on every run, as the Parquet scan does.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new(
         schema: SchemaRef,
@@ -1027,6 +1202,7 @@ impl CachedScanExec {
         target_partitions: usize,
         statistics: Statistics,
         parquet: Arc<dyn ExecutionPlan>,
+        matches_only: bool,
     ) -> Option<Self> {
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         let stored = hit_output_schema(&manifest.stored_schema(), &names).ok()?;
@@ -1083,25 +1259,37 @@ impl CachedScanExec {
                     rows,
                     keep,
                     id_bounds: None,
+                    matched: None,
                 });
             }
         }
         let dictionaries = dictionary_columns(&manifest, &schema, &units);
-        let fits = |units: &[RowGroupUnit]| {
+        let kept = |units: &[RowGroupUnit]| {
             decoded_bytes(
                 units.iter().filter(|unit| unit.keep),
                 &schema,
                 &dictionaries,
-            ) <= cache.max_bytes()
+            )
         };
+        let total = |bytes: &[usize]| bytes.iter().copied().fold(0, usize::saturating_add);
+        let mut kept_bytes = kept(&units);
+        let mut keeps_columns = true;
         // Row groups a scan read some rows of before don't need keeping:
         // their chosen rows are read from the pages again, as the first time.
-        if !fits(&units) {
+        if total(&kept_bytes) > cache.max_bytes() {
             for &i in &promoted {
                 units[i].keep = false;
             }
-            if !fits(&units) {
-                return None;
+            kept_bytes = kept(&units);
+            if total(&kept_bytes) > cache.max_bytes() {
+                if !matches_only {
+                    return None;
+                }
+                for unit in &mut units {
+                    unit.keep = false;
+                }
+                kept_bytes = Vec::new();
+                keeps_columns = false;
             }
         }
         let partitions = target_partitions.clamp(1, units.len().max(1));
@@ -1115,9 +1303,14 @@ impl CachedScanExec {
                 schema_id,
                 dictionaries,
                 predicate: None,
+                predicate_key: None,
+                sort_column: None,
+                keeps_columns,
+                answers: None,
                 decoding: Mutex::default(),
             }),
             units: units.into(),
+            kept_bytes,
             pruned,
             partitions,
             fetch: None,
@@ -1126,10 +1319,17 @@ impl CachedScanExec {
             parquet,
             live: None,
             reads_best_first: false,
+            sort: None,
             id_order: None,
             in_file_order: false,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Whether the scan keeps the columns it decodes, rather than only the
+    /// rows its `WHERE` matched ([`Self::try_new`]).
+    pub(crate) fn keeps_columns(&self) -> bool {
+        self.context.keeps_columns
     }
 
     /// Whether every file this scan reads gives only the rows an index chose
@@ -1142,6 +1342,32 @@ impl CachedScanExec {
     /// builds it.
     pub(crate) fn parquet(&self) -> &Arc<dyn ExecutionPlan> {
         &self.parquet
+    }
+
+    /// About how many bytes the columns this scan keeps take decoded.
+    pub(crate) fn kept_bytes(&self) -> usize {
+        self.kept_bytes
+            .iter()
+            .copied()
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Each column this scan keeps, named by its table's snapshot and its
+    /// name, and about how many bytes it takes decoded: two scans of one
+    /// table in a statement keep one copy of a column they both read.
+    pub(crate) fn kept_columns(&self) -> impl Iterator<Item = ((usize, &str), usize)> {
+        let table = Arc::as_ptr(&self.context.manifest) as usize;
+        self.context
+            .schema
+            .fields()
+            .iter()
+            .zip(&self.kept_bytes)
+            .map(move |(field, &bytes)| ((table, field.name().as_str()), bytes))
+    }
+
+    /// The cache this scan reads and keeps its columns in.
+    pub(crate) fn cache(&self) -> &Arc<DecodedColumnCache> {
+        &self.context.cache
     }
 
     /// This scan with each partition reading one run of consecutive row
@@ -1160,35 +1386,16 @@ impl CachedScanExec {
             ..self.clone()
         }))
     }
-
-    /// This scan reading by id block ([`IdOrder`]) for a sort on its output
-    /// column `column`, descending or not; `None` when that column isn't the
-    /// table's `_id`.
-    pub(crate) fn in_id_order(
-        &self,
-        column: usize,
-        descending: bool,
-    ) -> Option<Arc<dyn ExecutionPlan>> {
-        let field = self.context.schema.fields().get(column)?;
-        (field.name() == &self.context.manifest.options.id_column).then(|| {
-            Arc::new(Self {
-                id_order: Some(IdOrder {
-                    descending,
-                    queue: Arc::default(),
-                }),
-                ..self.clone()
-            }) as Arc<dyn ExecutionPlan>
-        })
-    }
 }
 
-/// About how many bytes the columns of `schema` take decoded over `units`'
-/// row groups (those a scan would keep), from the footers:
+/// About how many bytes each column of `schema` takes decoded over `units`'
+/// row groups (those a scan would keep), in the schema's order, from the
+/// footers:
 /// - a fixed-width column, its width per row;
 /// - any other, [`VIEW_BYTES_PER_ROW`] per row plus its values' bytes, which
 ///   the footer records unencoded (a dictionary-encoded column stores far
 ///   fewer bytes than it decodes to), or failing that its chunk's
-///   uncompressed size.
+///   uncompressed size, for each leaf under it (every field of a struct).
 ///
 /// A column a file holds under another name, after a rename, isn't found by
 /// this name and counts as nothing; the estimate decides only which scan
@@ -1197,56 +1404,58 @@ fn decoded_bytes<'a>(
     units: impl Iterator<Item = &'a RowGroupUnit>,
     schema: &Schema,
     dictionaries: &HashMap<SuperfileUri, Arc<[bool]>>,
-) -> usize {
-    units
-        .map(|unit| {
-            let dictionary = dictionaries.get(&unit.file.uri);
-            let meta = unit.file.reader.parquet_metadata();
-            let Some(row_group) = meta.row_groups().get(unit.row_group) else {
+) -> Vec<usize> {
+    let mut bytes = vec![0usize; schema.fields().len()];
+    for unit in units {
+        let dictionary = dictionaries.get(&unit.file.uri);
+        let meta = unit.file.reader.parquet_metadata();
+        let Some(row_group) = meta.row_groups().get(unit.row_group) else {
+            continue;
+        };
+        let rows = usize::try_from(row_group.num_rows()).unwrap_or(0);
+        let per_column = schema.fields().iter().enumerate().map(|(i, field)| {
+            let mut leaves = row_group.columns().iter().filter(|chunk| {
+                chunk
+                    .column_descr()
+                    .path()
+                    .parts()
+                    .first()
+                    .is_some_and(|root| root == field.name())
+            });
+            let Some(chunk) = leaves.next() else {
                 return 0;
             };
-            let rows = usize::try_from(row_group.num_rows()).unwrap_or(0);
-            schema
-                .fields()
-                .iter()
-                .enumerate()
-                .map(|(i, field)| {
-                    let Some(chunk) = row_group.columns().iter().find(|chunk| {
-                        chunk
-                            .column_descr()
-                            .path()
-                            .parts()
-                            .first()
-                            .is_some_and(|root| root == field.name())
-                    }) else {
-                        return 0;
-                    };
-                    if dictionary.is_some_and(|kept| kept[i]) {
-                        // The keys, and at most one value in
-                        // `DICTIONARY_ROWS_PER_VALUE` rows.
-                        let values = chunk
+            if dictionary.is_some_and(|kept| kept[i]) {
+                // The keys, and at most one value in
+                // `DICTIONARY_ROWS_PER_VALUE` rows.
+                let values = chunk
+                    .unencoded_byte_array_data_bytes()
+                    .unwrap_or_else(|| chunk.uncompressed_size());
+                return rows
+                    .saturating_mul(DICTIONARY_KEY_BYTES_PER_ROW)
+                    .saturating_add(
+                        usize::try_from(values).unwrap_or(0) / DICTIONARY_ROWS_PER_VALUE,
+                    );
+            }
+            match field.data_type().primitive_width() {
+                Some(width) => rows.saturating_mul(width),
+                None => iter::once(chunk)
+                    .chain(leaves)
+                    .map(|leaf| {
+                        let values = leaf
                             .unencoded_byte_array_data_bytes()
-                            .unwrap_or_else(|| chunk.uncompressed_size());
-                        return rows
-                            .saturating_mul(DICTIONARY_KEY_BYTES_PER_ROW)
-                            .saturating_add(
-                                usize::try_from(values).unwrap_or(0) / DICTIONARY_ROWS_PER_VALUE,
-                            );
-                    }
-                    match field.data_type().primitive_width() {
-                        Some(width) => rows.saturating_mul(width),
-                        None => {
-                            let values = chunk
-                                .unencoded_byte_array_data_bytes()
-                                .unwrap_or_else(|| chunk.uncompressed_size());
-                            rows.saturating_mul(VIEW_BYTES_PER_ROW)
-                                .saturating_add(usize::try_from(values).unwrap_or(0))
-                        }
-                    }
-                })
-                .sum::<usize>()
-        })
-        .sum()
+                            .unwrap_or_else(|| leaf.uncompressed_size());
+                        rows.saturating_mul(VIEW_BYTES_PER_ROW)
+                            .saturating_add(usize::try_from(values).unwrap_or(0))
+                    })
+                    .fold(0, usize::saturating_add),
+            }
+        });
+        for (total, column) in bytes.iter_mut().zip(per_column) {
+            *total = total.saturating_add(column);
+        }
+    }
+    bytes
 }
 
 /// For each file `units` read, which of `schema`'s columns the cache keeps as
@@ -1383,6 +1592,26 @@ fn best_first(
         at as u64
     }));
     let keys = take(all.as_ref(), &indices, None).ok()?;
+    // A row group whose rows matching the scan's `WHERE` carry their own
+    // bounds is ordered by those.
+    let keys = match units.iter().any(|unit| unit.matched.is_some()) {
+        false => keys,
+        true => {
+            let values = units
+                .iter()
+                .enumerate()
+                .map(|(at, unit)| match &unit.matched {
+                    Some(matched) => match descending {
+                        false => matched.min.cast_to(data_type),
+                        true => matched.max.cast_to(data_type),
+                    },
+                    None => ScalarValue::try_from_array(&keys, at),
+                })
+                .collect::<DfResult<Vec<_>>>()
+                .ok()?;
+            ScalarValue::iter_to_array(values).ok()?
+        }
+    };
     if keys.null_count() == keys.len() {
         return None;
     }
@@ -1399,6 +1628,57 @@ fn best_first(
             .map(|&at| units[at as usize].clone())
             .collect(),
     )
+}
+
+/// `units` for a scan checking `context`'s `WHERE` and read best first for
+/// a sort on `column` by `options`, where an earlier statement kept what the
+/// `WHERE` matched: without the row groups no row of which matched, each
+/// other carrying the column's bounds over the rows that matched where those
+/// were kept, and read best first by those bounds (by its own statistics
+/// where none were kept). Matches are taken over deleted rows too, so a row
+/// group none of whose rows matched holds none that could. `None` when
+/// nothing was kept, and the units stay as they are.
+fn with_matched_bounds(
+    context: &ScanContext,
+    units: &[RowGroupUnit],
+    column: &str,
+    data_type: &DataType,
+    options: SortOptions,
+) -> Option<Vec<RowGroupUnit>> {
+    let mut known = false;
+    let mut kept = Vec::with_capacity(units.len());
+    for unit in units {
+        let Some(key) = context.match_key(unit) else {
+            kept.push(unit.clone());
+            continue;
+        };
+        match context.cache.matches(&key) {
+            Some(Matches::None) => known = true,
+            Some(_) => {
+                let matched = context.cache.matched_bounds(&BoundsKey {
+                    matches: key,
+                    column: column.to_owned(),
+                });
+                known |= matched.is_some();
+                kept.push(RowGroupUnit {
+                    matched,
+                    ..unit.clone()
+                });
+            }
+            None => kept.push(unit.clone()),
+        }
+    }
+    if !known {
+        return None;
+    }
+    let ordered = best_first(
+        &kept,
+        column,
+        data_type,
+        options.descending,
+        options.nulls_first,
+    );
+    Some(ordered.unwrap_or(kept))
 }
 
 /// Each row group's minimum (maximum when `descending`) of `column` in
@@ -1418,13 +1698,20 @@ fn row_group_bounds(file: &CachedFile, column: &str, descending: bool) -> Option
 }
 
 /// The plan properties of a scan of `schema` read as `partitions` partitions.
+/// Cooperative, as the Parquet scan it stands in for: its stream gives the
+/// task back at DataFusion's budget ([`CachedScanExec::execute`]), so
+/// DataFusion adds no `CooperativeExec` over it, which would sit between the
+/// scan and the rules that look for it under a filter or a top-k.
 fn plan_properties(schema: &SchemaRef, partitions: usize) -> Arc<PlanProperties> {
-    Arc::new(PlanProperties::new(
-        EquivalenceProperties::new(Arc::clone(schema)),
-        Partitioning::UnknownPartitioning(partitions),
-        EmissionType::Incremental,
-        Boundedness::Bounded,
-    ))
+    Arc::new(
+        PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(schema)),
+            Partitioning::UnknownPartitioning(partitions),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        )
+        .with_scheduling_type(SchedulingType::Cooperative),
+    )
 }
 
 /// Which of `rows` (positions in the file) are in `selected`, one entry per
@@ -1465,6 +1752,42 @@ impl ScanContext {
             uri: unit.file.uri,
             schema_id: self.schema_id,
             row_group: unit.row_group,
+        }
+    }
+
+    /// The key of the rows the scan's `WHERE` matched in `unit`'s row group,
+    /// when they are kept across statements: for a `WHERE` that matches the
+    /// same rows on every run, over a whole row group read whole (not a
+    /// block of it, nor the rows an index chose).
+    fn match_key(&self, unit: &RowGroupUnit) -> Option<MatchKey> {
+        let predicate = self.predicate_key.as_ref()?;
+        (unit.file.selected.is_none() && unit.rows == unit.group).then(|| MatchKey {
+            uri: unit.file.uri,
+            schema_id: self.schema_id,
+            row_group: unit.row_group,
+            predicate: predicate.clone(),
+        })
+    }
+
+    /// Keep the bounds of the output column `at`, `column` as kept, over the
+    /// rows the `WHERE` matched in the row group `key` names, unless kept
+    /// already.
+    fn keep_matched_bounds(&self, key: MatchKey, at: usize, column: &ArrayRef) {
+        let key = BoundsKey {
+            matches: key,
+            column: self.schema.field(at).name().clone(),
+        };
+        if self.cache.matched_bounds(&key).is_some() {
+            return;
+        }
+        let Some(matched) = self.cache.matches(&key.matches) else {
+            return;
+        };
+        let bounds = as_scanned(Arc::clone(column), self.schema.field(at).data_type())
+            .ok()
+            .and_then(|column| MatchedBounds::of(&column, &matched));
+        if let Some(bounds) = bounds {
+            self.cache.keep_matched_bounds(key, bounds);
         }
     }
 
@@ -1609,11 +1932,13 @@ impl ScanContext {
                 true => as_dictionary(&array).unwrap_or_else(|| Arc::clone(&array)),
                 false => Arc::clone(&array),
             };
-            self.cache.insert(
-                self.key(unit, fields[i].name()),
-                Arc::clone(&kept),
-                kept.get_array_memory_size(),
-            );
+            if self.keeps_columns {
+                self.cache.insert(
+                    self.key(unit, fields[i].name()),
+                    Arc::clone(&kept),
+                    kept.get_array_memory_size(),
+                );
+            }
             decoded.push(array);
         }
         Ok(decoded)
@@ -1630,9 +1955,25 @@ impl ScanContext {
         unit: &RowGroupUnit,
         decoded_groups: Count,
         read_in_part: &Count,
+        matched_before: &Count,
         id_read: Option<Arc<IdRead>>,
     ) -> DfResult<RecordBatch> {
         let fields = self.schema.fields();
+        // A row group no row of which matched the `WHERE` before is skipped
+        // without reading its columns.
+        let match_key = self.match_key(unit);
+        let known = match_key.as_ref().and_then(|key| self.cache.matches(key));
+        if known.is_some() {
+            matched_before.add(1);
+        }
+        if matches!(known, Some(Matches::None)) {
+            return Ok(RecordBatch::new_empty(Arc::clone(&self.schema)));
+        }
+        if let (Some(wanted), Some(known)) = (&self.answers, &known) {
+            return self
+                .read_matched(unit, known, wanted, decoded_groups, read_in_part)
+                .await;
+        }
         // As kept: a column kept as a dictionary stays one until the rows
         // the predicate keeps are known.
         let mut columns: Vec<Option<ArrayRef>> = fields
@@ -1648,19 +1989,52 @@ impl ScanContext {
             && let Some(selected) = &unit.file.selected
         {
             read_in_part.add(1);
-            return self
+            let chosen = self
                 .read_chosen_rows(unit, selected, columns, missing)
-                .await;
+                .await?;
+            // The index chose candidates, a superset of the matches: a scan
+            // answering its `WHERE` with no filter above checks them here.
+            return match (&self.answers, &self.predicate) {
+                (Some(_), Some(predicate)) => {
+                    let rows = chosen.num_rows();
+                    let matched =
+                        matching_rows(predicate, &self.schema, chosen.columns(), all_rows(rows))?;
+                    Ok(filter_record_batch(&chosen, &matched)?)
+                }
+                _ => Ok(chosen),
+            };
+        }
+        // A scan that keeps no columns reads just the live rows its `WHERE`
+        // matched before from the pages, when they are few.
+        if !missing.is_empty()
+            && !self.keeps_columns
+            && let Some(Matches::Some(matched)) = known.as_ref().filter(|known| known.selects())
+        {
+            let start = unit.group.start;
+            let mut chosen: RoaringBitmap =
+                matched.set_indices().map(|at| start + at as u32).collect();
+            chosen -= unit.file.tombstones.as_ref();
+            read_in_part.add(1);
+            return self.read_chosen_rows(unit, &chosen, columns, missing).await;
         }
         if !missing.is_empty() {
             // The decode runs as its own task: a `LIMIT` above drops this
             // partition's stream once it has its rows, and a decode dropped
             // halfway would have spent its CPU without keeping the columns.
-            // Run to the end, it keeps them for the next statement.
+            // Run to the end, it keeps them for the next statement. Its CPU,
+            // outside every poll of the scan's meter, is billed to the
+            // statement as the scan's own.
             let decoded = spawn(
-                Arc::clone(self)
-                    .decode_and_keep(unit.clone(), missing.clone(), decoded_groups, id_read)
-                    .in_current_span(),
+                timed_future(
+                    self.op_stats.clone(),
+                    Arc::clone(self).decode_and_keep(
+                        unit.clone(),
+                        missing.clone(),
+                        decoded_groups,
+                        id_read,
+                    ),
+                )
+                .in_current_span(),
             )
             .await
             .map_err(QueryError::internal)??;
@@ -1686,24 +2060,65 @@ impl ScanContext {
         };
         let keep = match &unit.file.selected {
             Some(selected) => Some(selected_mask(selected, &unit.rows)),
-            None => {
-                let mut keep: Option<BooleanBufferBuilder> = None;
-                for row in unit.file.tombstones.range(unit.rows.clone()) {
-                    let mask = keep.get_or_insert_with(|| {
-                        let mut mask = BooleanBufferBuilder::new(n);
-                        mask.append_n(n, true);
-                        mask
-                    });
-                    mask.set_bit((row - start) as usize, false);
-                }
-                keep.map(|mut mask| BooleanArray::new(mask.finish(), None))
-            }
+            None => live_rows(unit),
         };
         let live = keep;
-        let keep = match &self.predicate {
-            Some(predicate) => passing_rows(predicate, &self.schema, &columns, live, n),
-            None => live,
+        // Matches that keep most of the row group are not handed on: cutting
+        // every column down to them copies the rows the filter above copies
+        // again, where the filter alone checks the `WHERE` once and copies
+        // once. Those row groups are read as without kept matches.
+        let answers = self.answers.is_some();
+        let keep = match (&self.predicate, known, match_key.clone()) {
+            (None, ..) => live,
+            // Answering the `WHERE` whole, with no filter above to check it:
+            // checked here, deleted rows included so the matches are kept,
+            // or on the live rows alone when it fails on a deleted one.
+            (Some(predicate), None, key) if answers => {
+                match matching_rows(predicate, &self.schema, &columns, all_rows(n)).ok() {
+                    Some(matched) => {
+                        let matched = Matches::from_mask(&matched);
+                        let keep = matched.kept(live, n);
+                        if let Some(key) = key {
+                            self.cache.keep_matches(key, matched);
+                        }
+                        keep
+                    }
+                    None => Some(matching_rows(
+                        predicate,
+                        &self.schema,
+                        &columns,
+                        live.unwrap_or_else(|| all_rows(n)),
+                    )?),
+                }
+            }
+            // Matched before: its rows, without checking any.
+            (Some(_), Some(known), _) if known.selects() => known.kept(live, n),
+            (Some(predicate), Some(_), _) => {
+                passing_rows(predicate, &self.schema, &columns, live, n)
+            }
+            // Checked on every row, deleted ones included, so the rows it
+            // matches hold after a delete, and kept.
+            (Some(predicate), None, Some(key)) => {
+                match matching_rows(predicate, &self.schema, &columns, all_rows(n)).ok() {
+                    Some(matched) => {
+                        let matched = Matches::from_mask(&matched);
+                        let keep = match matched.selects() {
+                            true => matched.kept(live, n),
+                            false => passing_rows(predicate, &self.schema, &columns, live, n),
+                        };
+                        self.cache.keep_matches(key, matched);
+                        keep
+                    }
+                    None => passing_rows(predicate, &self.schema, &columns, live, n),
+                }
+            }
+            (Some(predicate), None, None) => {
+                passing_rows(predicate, &self.schema, &columns, live, n)
+            }
         };
+        if let (Some(at), Some(key)) = (self.sort_column, match_key) {
+            self.keep_matched_bounds(key, at, &columns[at]);
+        }
         let rows = keep.as_ref().map_or(n, BooleanArray::true_count);
         let columns = match &keep {
             Some(mask) => columns
@@ -1724,21 +2139,119 @@ impl ScanContext {
         )?)
     }
 
-    /// The `selected` rows of `unit`'s row group: the `missing` columns read
-    /// from the pages for just those rows and not kept, the others taken from
-    /// the kept `columns`. The cache remembers the row group, so the next scan
-    /// that chooses rows in it decodes and keeps its columns.
-    async fn read_chosen_rows(
+    /// `unit`'s rows the scan's `WHERE` matched before (`known`), for a scan
+    /// that answers its `WHERE` with no filter above: each column the plan
+    /// above reads (`wanted`), cut down to the matching live rows, and the
+    /// columns only the `WHERE` reads as [`placeholder`]s, not read at all.
+    /// A wanted column the cache lacks is decoded (and kept, when the scan
+    /// keeps columns), or, in a scan that keeps none, read for just the
+    /// matching rows from its pages when they are few.
+    async fn read_matched(
+        self: &Arc<Self>,
+        unit: &RowGroupUnit,
+        known: &Matches,
+        wanted: &Arc<[bool]>,
+        decoded_groups: Count,
+        read_in_part: &Count,
+    ) -> DfResult<RecordBatch> {
+        let fields = self.schema.fields();
+        let n = unit.rows.len();
+        let start = unit.rows.start;
+        let keep = known.kept(live_rows(unit), n);
+        let rows = keep.as_ref().map_or(n, BooleanArray::true_count);
+        let mut columns: Vec<Option<ArrayRef>> = Vec::with_capacity(fields.len());
+        let mut missing = Vec::new();
+        for (i, field) in fields.iter().enumerate() {
+            let held = match wanted[i] {
+                true => None,
+                false => placeholder(field.data_type(), rows),
+            };
+            if held.is_some() {
+                columns.push(held);
+                continue;
+            }
+            let kept = self.cache.get(&self.key(unit, field.name()));
+            if kept.is_none() {
+                missing.push(i);
+            }
+            columns.push(
+                kept.map(|kept| match &keep {
+                    Some(mask) => filter(kept.as_ref(), mask).map_err(DataFusionError::from),
+                    None => Ok(kept),
+                })
+                .transpose()?,
+            );
+        }
+        if !missing.is_empty() {
+            let read = match (!self.keeps_columns && known.selects(), &keep) {
+                // Few matching rows, in a scan that keeps no columns: just
+                // those rows, from the pages.
+                (true, Some(mask)) => {
+                    read_in_part.add(1);
+                    let rows: Vec<u32> = mask
+                        .values()
+                        .set_indices()
+                        .map(|at| start + at as u32)
+                        .collect();
+                    self.read_rows_from_pages(unit, rows, &missing).await?
+                }
+                _ => {
+                    let decoded = spawn(
+                        timed_future(
+                            self.op_stats.clone(),
+                            Arc::clone(self).decode_and_keep(
+                                unit.clone(),
+                                missing.clone(),
+                                decoded_groups,
+                                None,
+                            ),
+                        )
+                        .in_current_span(),
+                    )
+                    .await
+                    .map_err(QueryError::internal)??;
+                    decoded
+                        .into_iter()
+                        .map(|array| match &keep {
+                            Some(mask) => {
+                                filter(array.as_ref(), mask).map_err(DataFusionError::from)
+                            }
+                            None => Ok(array),
+                        })
+                        .collect::<DfResult<Vec<_>>>()?
+                }
+            };
+            for (i, array) in missing.into_iter().zip(read) {
+                columns[i] = Some(array);
+            }
+        }
+        let columns = columns
+            .into_iter()
+            .zip(fields)
+            .map(|(column, field)| {
+                let column = column
+                    .ok_or_else(|| DataFusionError::Internal("a column was not read".into()))?;
+                as_scanned(column, field.data_type())
+            })
+            .collect::<DfResult<Vec<_>>>()?;
+        Ok(RecordBatch::try_new_with_options(
+            Arc::clone(&self.schema),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
+    }
+
+    /// The `missing` columns of `unit`'s rows `rows` (file row numbers,
+    /// ascending), read from the pages for just those rows, as the scan
+    /// returns them; nothing is kept.
+    async fn read_rows_from_pages(
         &self,
         unit: &RowGroupUnit,
-        selected: &RoaringBitmap,
-        columns: Vec<Option<ArrayRef>>,
-        missing: Vec<usize>,
-    ) -> DfResult<RecordBatch> {
-        self.cache.note_read_in_part(self.row_group_key(unit));
+        rows: Vec<u32>,
+        missing: &[usize],
+    ) -> DfResult<Vec<ArrayRef>> {
         let fields = self.schema.fields();
-        let rows: Vec<u32> = selected.range(unit.rows.clone()).collect();
-        let chosen = rows.len();
+        let wanted = rows.len();
         let names: Vec<&str> = missing.iter().map(|&i| fields[i].name().as_str()).collect();
         let stored = hit_output_schema(&self.manifest.stored_schema(), &names)?;
         let taken = take_file_columns(
@@ -1750,16 +2263,42 @@ impl ScanContext {
             &self.op_stats,
         )
         .await?;
-        if taken.num_rows() != chosen {
+        if taken.num_rows() != wanted {
             return Err(DataFusionError::Internal(format!(
-                "read {} rows of a row group for {chosen} chosen ones",
+                "read {} rows of a row group for {wanted} chosen ones",
                 taken.num_rows()
             )));
         }
+        taken
+            .columns()
+            .iter()
+            .zip(missing)
+            .map(|(array, &i)| as_scan_type(array, fields[i].data_type()))
+            .collect()
+    }
+
+    /// The `selected` rows of `unit`'s row group: the `missing` columns read
+    /// from the pages for just those rows and not kept, the others taken from
+    /// the kept `columns`. The cache remembers the row group, so the next scan
+    /// that chooses rows in it decodes and keeps its columns.
+    async fn read_chosen_rows(
+        &self,
+        unit: &RowGroupUnit,
+        selected: &RoaringBitmap,
+        columns: Vec<Option<ArrayRef>>,
+        missing: Vec<usize>,
+    ) -> DfResult<RecordBatch> {
+        if self.keeps_columns {
+            self.cache.note_read_in_part(self.row_group_key(unit));
+        }
+        let fields = self.schema.fields();
+        let rows: Vec<u32> = selected.range(unit.rows.clone()).collect();
+        let chosen = rows.len();
+        let taken = self.read_rows_from_pages(unit, rows, &missing).await?;
         let mask = selected_mask(selected, &unit.rows);
-        // `missing` lists the absent columns in schema order, as the take
+        // `missing` lists the absent columns in schema order, as the read
         // returned them.
-        let mut taken = taken.columns().iter();
+        let mut taken = taken.into_iter();
         let columns = columns
             .into_iter()
             .zip(fields)
@@ -1767,12 +2306,9 @@ impl ScanContext {
                 // A column kept as a dictionary comes out as the scan's
                 // strings.
                 Some(kept) => as_scanned(filter(kept.as_ref(), &mask)?, field.data_type()),
-                None => {
-                    let array = taken
-                        .next()
-                        .ok_or_else(|| DataFusionError::Internal("a column was not read".into()))?;
-                    as_scan_type(array, field.data_type())
-                }
+                None => taken
+                    .next()
+                    .ok_or_else(|| DataFusionError::Internal("a column was not read".into())),
             })
             .collect::<DfResult<Vec<_>>>()?;
         RecordBatch::try_new_with_options(
@@ -1819,12 +2355,7 @@ fn passing_rows(
     let conjuncts: Vec<(&Arc<dyn PhysicalExpr>, Vec<usize>, bool)> = split_conjunction(predicate)
         .into_iter()
         .map(|conjunct| {
-            let mut used: Vec<usize> = collect_columns(conjunct)
-                .iter()
-                .map(|column| column.index())
-                .collect();
-            used.sort_unstable();
-            used.dedup();
+            let used = used_columns(conjunct);
             let on_dictionary = used
                 .iter()
                 .any(|&i| kept_as_dictionary(&columns[i], schema.field(i)));
@@ -1835,7 +2366,7 @@ fn passing_rows(
         return live;
     }
     let last = conjuncts.len() - 1;
-    let mut passing = live.unwrap_or_else(|| BooleanArray::new(BooleanBuffer::new_set(rows), None));
+    let mut passing = live.unwrap_or_else(|| all_rows(rows));
     for (at, (conjunct, used, on_dictionary)) in conjuncts.iter().enumerate() {
         if at == last && !on_dictionary {
             break;
@@ -1843,20 +2374,109 @@ fn passing_rows(
         if passing.true_count() == 0 {
             break;
         }
-        let on_rows = || conjunct_on_rows(conjunct, schema, columns, used, &passing);
-        let checked = match used.as_slice() {
-            [only] if *on_dictionary => {
-                dictionary_conjunct(conjunct, schema.field(*only), &columns[*only], &passing)
-                    .or_else(|_| on_rows())
-            }
-            _ => on_rows(),
-        };
-        match checked {
+        match check_conjunct(conjunct, used, schema, columns, &passing) {
             Ok(next) => passing = next,
             Err(_) => break,
         }
     }
     Some(passing)
+}
+
+/// The rows `start` keeps that pass every conjunct of `predicate`, over
+/// `columns` as kept: each conjunct is checked, in order, only on the rows
+/// that passed the ones before it, as `AND` would, a conjunct on one kept
+/// dictionary once per value. Fails when a conjunct fails to evaluate on
+/// those rows (a guard such as `x <> 0 AND 10 / x > 1` may): over a row
+/// group's every row, deleted ones included, the caller then checks the
+/// live rows alone, as without a kept match; over live rows, the read fails,
+/// as the filter would.
+fn matching_rows(
+    predicate: &Arc<dyn PhysicalExpr>,
+    schema: &SchemaRef,
+    columns: &[ArrayRef],
+    start: BooleanArray,
+) -> DfResult<BooleanArray> {
+    let mut passing = start;
+    for conjunct in split_conjunction(predicate) {
+        if passing.true_count() == 0 {
+            break;
+        }
+        let used = used_columns(conjunct);
+        passing = check_conjunct(conjunct, &used, schema, columns, &passing)?;
+    }
+    Ok(passing)
+}
+
+/// Which of `unit`'s rows are live: `None` when none is deleted.
+fn live_rows(unit: &RowGroupUnit) -> Option<BooleanArray> {
+    let n = unit.rows.len();
+    let start = unit.rows.start;
+    let mut live: Option<BooleanBufferBuilder> = None;
+    for row in unit.file.tombstones.range(unit.rows.clone()) {
+        let mask = live.get_or_insert_with(|| {
+            let mut mask = BooleanBufferBuilder::new(n);
+            mask.append_n(n, true);
+            mask
+        });
+        mask.set_bit((row - start) as usize, false);
+    }
+    live.map(|mut mask| BooleanArray::new(mask.finish(), None))
+}
+
+/// A mask keeping every one of `rows` rows.
+fn all_rows(rows: usize) -> BooleanArray {
+    BooleanArray::new(BooleanBuffer::new_set(rows), None)
+}
+
+/// `rows` rows of `data_type` that nothing reads: zeros, with no nulls, so a
+/// batch whose field is declared non-null takes them. Built without decoding
+/// anything, for a column only a `WHERE` the scan answered reads. `None` for
+/// a type whose zeros aren't valid values (nested types), which is read.
+fn placeholder(data_type: &DataType, rows: usize) -> Option<ArrayRef> {
+    let flat = data_type.is_primitive()
+        || matches!(data_type, DataType::Boolean)
+        || is_string_or_binary(data_type);
+    if !flat {
+        return None;
+    }
+    let data = new_null_array(data_type, rows)
+        .to_data()
+        .into_builder()
+        .nulls(None)
+        .build()
+        .ok()?;
+    Some(make_array(data))
+}
+
+/// The scan columns `conjunct` reads, by index, each once and in order.
+fn used_columns(conjunct: &Arc<dyn PhysicalExpr>) -> Vec<usize> {
+    let mut used: Vec<usize> = collect_columns(conjunct)
+        .iter()
+        .map(|column| column.index())
+        .collect();
+    used.sort_unstable();
+    used.dedup();
+    used
+}
+
+/// The rows of `passing` that pass `conjunct`, which reads the columns
+/// `used`: once per value when it reads one column kept as a dictionary,
+/// otherwise on the rows themselves.
+fn check_conjunct(
+    conjunct: &Arc<dyn PhysicalExpr>,
+    used: &[usize],
+    schema: &SchemaRef,
+    columns: &[ArrayRef],
+    passing: &BooleanArray,
+) -> DfResult<BooleanArray> {
+    let on_rows = || conjunct_on_rows(conjunct, schema, columns, used, passing);
+    match used {
+        [only] if kept_as_dictionary(&columns[*only], schema.field(*only)) => {
+            dictionary_conjunct(conjunct, schema.field(*only), &columns[*only], passing)
+                .or_else(|_| on_rows())
+        }
+        _ => on_rows(),
+    }
 }
 
 /// Whether `column`, as kept, is a dictionary of a column the scan returns
@@ -1948,13 +2568,17 @@ fn conjunct_on_rows(
             .map(|&i| schema.field(i).clone())
             .collect::<Vec<_>>(),
     ));
+    // While every row passes, the columns are checked as they are, not
+    // copied through a mask that keeps them all.
+    let every = passing.true_count() == passing.len();
     let arrays = used
         .iter()
         .map(|&i| {
-            as_scanned(
-                filter(columns[i].as_ref(), passing)?,
-                schema.field(i).data_type(),
-            )
+            let rows = match every {
+                true => Arc::clone(&columns[i]),
+                false => filter(columns[i].as_ref(), passing)?,
+            };
+            as_scanned(rows, schema.field(i).data_type())
         })
         .collect::<DfResult<Vec<_>>>()?;
     let n = passing.true_count();
@@ -1998,22 +2622,78 @@ impl CachedScanExec {
     /// the rows that pass are cast to the strings the scan returns. The
     /// filter above still checks every row it gets, so the answer is the one
     /// it gives.
+    ///
+    /// When the scan reads best first for a sort and an earlier statement
+    /// kept what the same `WHERE` matched, the row groups no row of which
+    /// matched are left out, and the others are read best first by the sort
+    /// column's bounds over the rows that matched, where those were kept
+    /// ([`with_matched_bounds`]).
     pub(crate) fn with_predicate(&self, predicate: Arc<dyn PhysicalExpr>) -> Self {
+        self.checking(predicate, self.context.answers.clone())
+    }
+
+    /// This scan checking `predicate` ([`Self::with_predicate`]), answering
+    /// it whole for the columns `answers` marks when given
+    /// ([`Self::answering`]).
+    fn checking(&self, predicate: Arc<dyn PhysicalExpr>, answers: Option<Arc<[bool]>>) -> Self {
         let context = &self.context;
+        let predicate_key = predicate_key(&predicate);
+        // The sort column a read best first is for; not a read by id block,
+        // whose order is the ids'.
+        let sort = self
+            .sort
+            .as_ref()
+            .filter(|_| self.reads_best_first && self.id_order.is_none())
+            .and_then(|(name, options)| {
+                let at = context.schema.index_of(name).ok()?;
+                Some((at, name.as_str(), *options))
+            });
+        let context = Arc::new(ScanContext {
+            schema: Arc::clone(&context.schema),
+            manifest: Arc::clone(&context.manifest),
+            op_stats: context.op_stats.clone(),
+            cache: Arc::clone(&context.cache),
+            schema_id: context.schema_id,
+            dictionaries: context.dictionaries.clone(),
+            sort_column: predicate_key.as_ref().and(sort).map(|(at, ..)| at),
+            keeps_columns: context.keeps_columns,
+            answers,
+            predicate_key,
+            predicate: Some(predicate),
+            decoding: Mutex::default(),
+        });
+        let units = sort
+            .and_then(|(at, name, options)| {
+                let data_type = context.schema.field(at).data_type();
+                with_matched_bounds(&context, &self.units, name, data_type, options)
+            })
+            .map_or_else(|| Arc::clone(&self.units), Into::into);
         Self {
-            context: Arc::new(ScanContext {
-                schema: Arc::clone(&context.schema),
-                manifest: Arc::clone(&context.manifest),
-                op_stats: context.op_stats.clone(),
-                cache: Arc::clone(&context.cache),
-                schema_id: context.schema_id,
-                dictionaries: context.dictionaries.clone(),
-                predicate: Some(predicate),
-                decoding: Mutex::default(),
-            }),
+            context,
+            units,
             metrics: ExecutionPlanMetricsSet::new(),
             ..self.clone()
         }
+    }
+
+    /// This scan answering `predicate` whole, with no filter above it: it
+    /// checks the `WHERE` on every row it hands on, and of the columns, the
+    /// plan above reads only those `wanted` marks, so once a row group's
+    /// matches are kept the others are not read. `None` where it can't: a
+    /// `WHERE` whose matches can't be kept, or a scan a parent hands
+    /// tightening filters, whose checks read the columns by place.
+    pub(crate) fn answering(
+        &self,
+        predicate: Arc<dyn PhysicalExpr>,
+        wanted: Arc<[bool]>,
+    ) -> Option<Self> {
+        if self.live.is_some() || self.fetch.is_some() || predicate_key(&predicate).is_none() {
+            return None;
+        }
+        if wanted.len() != self.context.schema.fields().len() {
+            return None;
+        }
+        Some(self.checking(predicate, Some(wanted)))
     }
 
     /// Whether the scan checks a `WHERE` itself ([`Self::with_predicate`]).
@@ -2160,8 +2840,7 @@ impl ExecutionPlan for CachedScanExec {
     /// early and [`LiveFilters`] skip the rest; for a sort on `_id`, reads by
     /// id block ([`IdOrder`]). The order is only a reading order: the sort
     /// stays. DataFusion asks only through nodes that pass a sort on, which a
-    /// `FilterExec` doesn't; under one, `IdOrderUnderTopK` asks for the id
-    /// order instead.
+    /// `FilterExec` doesn't; under one, `ReadOrderUnderTopK` asks instead.
     fn try_pushdown_sort(
         &self,
         order: &[PhysicalSortExpr],
@@ -2199,6 +2878,7 @@ impl ExecutionPlan for CachedScanExec {
             inner: Arc::new(Self {
                 units: units.map_or_else(|| Arc::clone(&self.units), Into::into),
                 reads_best_first: true,
+                sort: Some((column.name().to_owned(), first.options)),
                 id_order,
                 ..self.clone()
             }),
@@ -2277,20 +2957,25 @@ impl ExecutionPlan for CachedScanExec {
         let output_rows = MetricBuilder::new(&self.metrics).output_rows(partition);
         let read_in_part =
             MetricBuilder::new(&self.metrics).counter(ROW_GROUPS_READ_IN_PART, partition);
+        let matched_before =
+            MetricBuilder::new(&self.metrics).counter(ROW_GROUPS_MATCHED_BEFORE, partition);
         let rows_read = MetricBuilder::new(&self.metrics).counter(ROWS_READ, partition);
         let decoded_groups =
             MetricBuilder::new(&self.metrics).counter(ROW_GROUPS_DECODED, partition);
         let skipped = MetricBuilder::new(&self.metrics).counter(ROW_GROUPS_SKIPPED, partition);
         let dropped = MetricBuilder::new(&self.metrics).counter(ROWS_DROPPED, partition);
-        // Rows are dropped per batch only when the scan reads best first for
-        // a sort above it, which a top-k asks for and a hash join or an
-        // aggregate does not; their filters still skip whole row groups but
-        // dropping their rows here, where most pass, is work for nothing.
-        let kept = self.reads_best_first.then(|| self.live.clone()).flatten();
-        let mut row_gate = self
-            .live
-            .clone()
-            .map(|live| RowGroupGate::new(live, Arc::clone(&self.context.schema)));
+        // Every live filter drops the rows it rules out from each batch: a
+        // top-k's bound (the scan reads best first for it) always, a hash
+        // join's or an aggregate's while it pays ([`FilterTally`]).
+        let kept = self.live.clone();
+        let mut tallies: Option<Vec<FilterTally>> = match (&kept, self.reads_best_first) {
+            (Some(live), false) => Some(vec![FilterTally::default(); live.filters.len()]),
+            _ => None,
+        };
+        let mut row_gate = self.live.clone().map(|live| {
+            let sort = self.sort.as_ref().map(|(column, _)| column.clone());
+            RowGroupGate::new(live, Arc::clone(&self.context.schema), sort)
+        });
         let id_gate = self.live.clone().and_then(|live| {
             IdGate::new(
                 live,
@@ -2359,6 +3044,7 @@ impl ExecutionPlan for CachedScanExec {
             .then(move |unit| {
                 let context = Arc::clone(&context);
                 let read_in_part = read_in_part.clone();
+                let matched_before = matched_before.clone();
                 rows_read.add(unit.rows.len());
                 let decoded_groups = decoded_groups.clone();
                 let id_read = then_cell
@@ -2368,7 +3054,13 @@ impl ExecutionPlan for CachedScanExec {
                     let group = (unit.file.uri, unit.row_group);
                     let block = unit.id_bounds.is_some();
                     let batch = context
-                        .read(&unit, decoded_groups, &read_in_part, id_read.clone())
+                        .read(
+                            &unit,
+                            decoded_groups,
+                            &read_in_part,
+                            &matched_before,
+                            id_read.clone(),
+                        )
                         .await;
                     // The block is read: count it against its row group's tally
                     // once its decode has had its chance to be kept, so the
@@ -2387,7 +3079,7 @@ impl ExecutionPlan for CachedScanExec {
                 future::ready(match &kept {
                     Some(live) => {
                         let rows = batch.num_rows();
-                        live.keep(batch)
+                        live.keep(batch, tallies.as_deref_mut())
                             .inspect(|left| dropped.add(rows - left.num_rows()))
                     }
                     None => Ok(batch),
@@ -2408,10 +3100,10 @@ impl ExecutionPlan for CachedScanExec {
                 })
             })
             .inspect_ok(move |batch| output_rows.add(batch.num_rows()));
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(make_cooperative(Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&self.context.schema),
             batches,
-        )))
+        ))))
     }
 }
 
@@ -2439,9 +3131,9 @@ mod tests {
     use arrow::{compute::cast, util::pretty::pretty_format_batches};
     use arrow_array::{
         Array, Decimal128Array, DictionaryArray, Int16Array, Int64Array, LargeStringArray,
-        StringArray,
+        StringArray, StringViewArray, StructArray,
     };
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::{DataType, Field, Fields};
     use bytes::Bytes;
     use datafusion::{
         common::DFSchema,
@@ -2456,7 +3148,9 @@ mod tests {
     use crate::{
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::builder::{FtsConfig, with_raw_id_sidecar_from_self},
-        supertable::{Supertable, SupertableOptions, SupertableReader},
+        supertable::{
+            Supertable, SupertableOptions, SupertableReader, query::join_build_size::is_overcounted,
+        },
     };
 
     /// Superfiles the dictionary test's table is written as.
@@ -2586,7 +3280,15 @@ mod tests {
         }
         st.delete(col("seq").lt(lit(DELETED_BELOW)))
             .expect("delete");
-        // Set on the session the table's readers share, which lasts until its next commit.
+        in_partitions(&st, PARTITIONS);
+        st
+    }
+
+    /// Runs `st`'s statements on `partitions`: set on the session its readers
+    /// share, which lasts until its next commit. No more partitions than row
+    /// groups, or a repartition spreads the scan and leaves the `WHERE` to
+    /// the filter above it.
+    fn in_partitions(st: &Supertable, partitions: usize) {
         let ctx = st
             .reader()
             .expect("reader")
@@ -2597,8 +3299,7 @@ mod tests {
             .config_mut()
             .options_mut()
             .execution
-            .target_partitions = PARTITIONS;
-        st
+            .target_partitions = partitions;
     }
 
     fn answer(st: &Supertable, sql: &str) -> String {
@@ -2640,7 +3341,7 @@ mod tests {
         let kept_dir = TempDir::new().expect("tempdir");
         let kept = region_table(
             &kept_dir,
-            Some(Arc::new(DecodedColumnCache::new(KEPT_BYTES))),
+            Some(Arc::new(DecodedColumnCache::eager(KEPT_BYTES))),
         );
         let grouped = |condition: &str| {
             format!(
@@ -2854,13 +3555,20 @@ mod tests {
         let plain_dir = TempDir::new().expect("tempdir");
         let plain = region_table(&plain_dir, None);
         let kept_dir = TempDir::new().expect("tempdir");
-        let cache = Arc::new(DecodedColumnCache::new(KEPT_BYTES));
+        let cache = Arc::new(DecodedColumnCache::eager(KEPT_BYTES));
         let kept = region_table(&kept_dir, Some(Arc::clone(&cache)));
         for pass in ["decoded", "kept", "kept again"] {
             for sql in STATEMENTS {
                 assert_eq!(answer(&kept, sql), answer(&plain, sql), "{pass}: {sql}");
             }
         }
+        // A top-k reads best first and its bound skips row groups, so the
+        // statements above need not have read `msg` everywhere: read it
+        // whole before looking at how it is kept.
+        answer(
+            &kept,
+            "SELECT count(msg) AS n FROM supertable WHERE msg <> ''",
+        );
         let reader = kept.reader().expect("reader");
         let manifest = reader.manifest();
         let schema_id = manifest.table_schema().schema_id();
@@ -2924,12 +3632,18 @@ mod tests {
 
     /// Rows in each superfile of the narrowed table, one row group each.
     const NARROWED_ROWS: i64 = 5_000;
+    /// Superfiles of the narrowed table, one row group each.
+    const NARROWED_FILES: usize = 2;
     /// Rows of the first superfile holding `x`: under 1% of it, few enough for
     /// the index to select them.
     const SPARSE: i64 = 40;
     /// Rows of the second superfile holding `x`: more than half of it, so
     /// the index does not select them and the superfile is read whole.
     const DENSE: i64 = 3_000;
+    /// Rows of the first superfile, after its `x` rows, whose `k` holds the
+    /// word `x` without being `x`: the index hands them on as candidates of
+    /// `k = 'x'`, and only the `WHERE` tells them apart.
+    const DECOYS: i64 = 5;
     /// Rows deleted: those whose `seq` leaves [`DELETED_REMAINDER`] divided
     /// by this, some of each superfile's `x` rows among them.
     const DELETED_EVERY: i64 = 10;
@@ -2961,12 +3675,18 @@ mod tests {
             0 => i < SPARSE,
             _ => i < DENSE,
         };
-        (seq, if x { "x".to_owned() } else { format!("v{seq}") })
+        let decoy = file == 0 && (SPARSE..SPARSE + DECOYS).contains(&i);
+        let k = match (x, decoy) {
+            (true, _) => "x".to_owned(),
+            (false, true) => format!("v{seq} x"),
+            (false, false) => format!("v{seq}"),
+        };
+        (seq, k)
     }
 
     /// Every live `x` row's `seq`, ascending.
     fn live_x() -> Vec<i64> {
-        (0..2)
+        (0..NARROWED_FILES as i64)
             .flat_map(|file| (0..NARROWED_ROWS).map(move |i| narrowed_row(file, i)))
             .filter(|(seq, k)| k == "x" && seq % DELETED_EVERY != DELETED_REMAINDER)
             .map(|(seq, _)| seq)
@@ -2986,7 +3706,7 @@ mod tests {
         options.decoded_columns = kept;
         options.row_group_size = Some(NARROWED_ROWS as usize);
         let st = Supertable::create(options).expect("create");
-        for file in 0..2 {
+        for file in 0..NARROWED_FILES as i64 {
             let (seqs, ks): (Vec<i64>, Vec<String>) =
                 (0..NARROWED_ROWS).map(|i| narrowed_row(file, i)).unzip();
             let pads: Vec<String> = seqs.iter().map(|s| format!("{s:0>48}")).collect();
@@ -3005,6 +3725,9 @@ mod tests {
         }
         st.delete((col("seq") % lit(DELETED_EVERY)).eq(lit(DELETED_REMAINDER)))
             .expect("delete");
+        // One partition per superfile, so the scan feeds the filter directly
+        // and can answer the `WHERE` whole.
+        in_partitions(&st, NARROWED_FILES);
         st
     }
 
@@ -3092,9 +3815,141 @@ mod tests {
     /// narrowed row group's few rows are read from its pages and kept only
     /// on its second read, so the first statement keeps the columns of the
     /// superfile read whole alone.
+    /// Rows of the view-column table, in one row group.
+    const VIEW_ROWS: i64 = 4_000;
+
+    /// One row in this many matches the view-column table's `WHERE`.
+    const VIEW_MATCH_EVERY: i64 = 100;
+
+    /// A scan that answers a selective `WHERE` hands on string views in
+    /// buffers sized to the rows it keeps, with no filter above to pack them:
+    /// not views into every buffer of the row group's.
+    #[test]
+    fn an_answering_scan_hands_on_views_sized_to_their_rows() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("msg", DataType::Utf8View, false),
+        ]));
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let mut options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_storage(storage);
+        options.decoded_columns = Some(Arc::new(DecodedColumnCache::eager(KEPT_BYTES)));
+        let st = Supertable::create(options).expect("create");
+        let msgs: Vec<String> = (0..VIEW_ROWS)
+            .map(|seq| format!("a message long enough to sit out of line, number {seq}"))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..VIEW_ROWS)),
+                Arc::new(StringViewArray::from_iter_values(msgs)),
+            ],
+        )
+        .expect("batch");
+        let mut writer = st.writer().expect("writer");
+        writer.append(&batch).expect("append");
+        writer.commit().expect("commit");
+        in_partitions(&st, 1);
+        let sql = format!("SELECT msg FROM supertable WHERE seq % {VIEW_MATCH_EVERY} = 1");
+        let reader = st.reader().expect("reader");
+        for pass in ["decoded", "kept"] {
+            let plan = explained(&reader, &sql);
+            assert!(
+                !plan.contains("FilterExec"),
+                "{pass}: the scan answers: {plan}"
+            );
+            let batches = reader.query_sql(&sql).expect("rows");
+            let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+            assert_eq!(rows as i64, VIEW_ROWS / VIEW_MATCH_EVERY, "{pass}");
+            for batch in &batches {
+                for column in batch.columns() {
+                    assert!(
+                        !is_overcounted(column.as_ref()),
+                        "{pass}: {} rows hold {} bytes",
+                        column.len(),
+                        column.get_array_memory_size()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Rows of the struct-column table.
+    const STRUCT_ROWS: usize = 1_000;
+
+    /// Bytes of each row's long field.
+    const LONG_FIELD_BYTES: usize = 2_000;
+
+    /// A cache that holds the struct's short field over every row, and not
+    /// its long one.
+    const SHORT_FIELD_CACHE_BYTES: usize = 512 << 10;
+
+    /// A struct column counts every field against the cache, not only its
+    /// first: one whose later field doesn't fit is read by the Parquet scan.
+    #[test]
+    fn a_struct_column_counts_every_field_against_the_cache() {
+        let fields = Fields::from(vec![
+            Field::new("short", DataType::Utf8, false),
+            Field::new("long", DataType::Utf8, false),
+        ]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("s", DataType::Struct(fields.clone()), false),
+        ]));
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let mut options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_storage(storage);
+        options.decoded_columns =
+            Some(Arc::new(DecodedColumnCache::eager(SHORT_FIELD_CACHE_BYTES)));
+        let st = Supertable::create(options).expect("create");
+        let short: ArrayRef = Arc::new(StringArray::from(vec!["x"; STRUCT_ROWS]));
+        let long: ArrayRef = Arc::new(StringArray::from(vec![
+            "y".repeat(LONG_FIELD_BYTES);
+            STRUCT_ROWS
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..STRUCT_ROWS as i64)),
+                Arc::new(StructArray::new(fields, vec![short, long], None)),
+            ],
+        )
+        .expect("batch");
+        let mut writer = st.writer().expect("writer");
+        writer.append(&batch).expect("append");
+        writer.commit().expect("commit");
+        let plan = explained(&st.reader().expect("reader"), "SELECT s FROM supertable");
+        assert!(!plan.contains("CachedScanExec"), "{plan}");
+    }
+
+    /// A join's or aggregate's filter keeps checking rows through its trial
+    /// whatever it keeps, then stops only if it kept nearly all of them; one
+    /// that rules rows out keeps checking.
+    #[test]
+    fn a_filter_that_keeps_nearly_every_row_stops_after_its_trial() {
+        let trial = FILTER_TRIAL_ROWS as usize;
+        let mut all = FilterTally::default();
+        all.add(trial - 1, trial - 1);
+        assert!(!all.stopped, "within the trial");
+        all.add(1, 1);
+        assert!(all.stopped, "kept every row of its trial");
+
+        let mut most = FilterTally::default();
+        most.add(trial, trial / 2);
+        assert!(!most.stopped, "ruled out half");
+        most.add(trial, trial);
+        assert!(!most.stopped, "three quarters kept overall");
+    }
+
     #[test]
     fn a_partly_narrowed_scan_answers_as_the_table_without_kept_columns() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let (with_dir, without_dir) = (
             TempDir::new().expect("tempdir"),
             TempDir::new().expect("tempdir"),
@@ -3158,7 +4013,7 @@ mod tests {
     /// whole; and answers as the table keeping no columns does.
     #[test]
     fn a_narrowed_row_group_takes_kept_columns_and_reads_the_rest_from_its_pages() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let (with_dir, without_dir) = (
             TempDir::new().expect("tempdir"),
             TempDir::new().expect("tempdir"),
@@ -3191,7 +4046,7 @@ mod tests {
     /// the table keeping no columns does.
     #[test]
     fn a_scan_narrowed_in_every_superfile_reads_the_files() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let (with_dir, without_dir) = (
             TempDir::new().expect("tempdir"),
             TempDir::new().expect("tempdir"),
@@ -3223,7 +4078,7 @@ mod tests {
     /// truncated — the fallback is correct, not merely reachable.
     #[test]
     fn a_scan_without_packed_id_blocks_answers_as_a_full_sort() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let dir = TempDir::new().expect("tempdir");
         let st = narrowed_table(&dir, Some(kept));
         let reader = st.reader().expect("reader");
@@ -3286,7 +4141,7 @@ mod tests {
     /// way down, not only at the top.
     #[test]
     fn a_top_k_on_id_reads_by_id_block_and_answers_as_the_full_sort() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let dir = TempDir::new().expect("tempdir");
         let st = narrowed_table(&dir, Some(kept));
         let reader = st.reader().expect("reader");
@@ -3324,7 +4179,7 @@ mod tests {
     /// steps return that same top-k, so a queue that was not reset fails here.
     #[test]
     fn a_recursive_query_reads_by_id_block_fresh_each_step() {
-        let kept = Arc::new(DecodedColumnCache::new(NARROWED_KEPT_BYTES));
+        let kept = Arc::new(DecodedColumnCache::eager(NARROWED_KEPT_BYTES));
         let dir = TempDir::new().expect("tempdir");
         let st = narrowed_table(&dir, Some(kept));
         let reader = st.reader().expect("reader");

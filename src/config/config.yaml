@@ -76,6 +76,19 @@ supertable:
   # `crc_verification` wins when both are set.
   # verify_crc_on_open: true
 
+  # How the Parquet body of a table with no full-text or vector index is
+  # written. Unset keeps the defaults: 65536-row row groups, zstd(3) for
+  # every column, no bloom filters. Codecs are named as Parquet names them:
+  # lz4_raw, snappy, zstd(1), uncompressed. `bloom_filters` writes a filter
+  # per row group for each non-float column without a dictionary, about two
+  # bytes a row, so an equality or IN lookup of a scattered value skips the
+  # row groups that don't hold it. A table with an index keeps the defaults.
+  # sql_layout:
+  #   row_group_rows: 262144
+  #   numeric_compression: lz4_raw
+  #   string_compression: zstd(3)
+  #   bloom_filters: true
+
 # Persistent storage wiring. Defaults to in-memory-only. Set
 # `backend: s3` plus `bucket` / `prefix` to make
 # SupertableOptions::apply_config attach an S3StorageProvider.
@@ -639,10 +652,16 @@ memory:
   # Bytes of decoded columns the SQL scan keeps across statements, for the
   # whole process. A scan of a column it has kept reads the decoded arrays
   # instead of decompressing and decoding the file's pages again; least
-  # recently used columns leave first. 0 (default) keeps none.
+  # recently used columns leave first. A column is kept the second time a scan
+  # decodes it, so one large scan does not push out what other statements
+  # read. Unset (default) keeps a quarter of the SQL process limit
+  # (process_limit_bytes, or what it takes from the cgroup when unset), a
+  # quarter of the host's memory where the process has no limit, and 1 GiB
+  # where neither can be read. 0 keeps none; a positive value is the size.
   # These bytes are not reserved against connection_budget_bytes. They are
   # resident memory, so they count toward what process_limit_bytes measures.
   # Past that limit the least recently used columns are let go.
   # A program embedding the engine may size the cache itself instead
   # (set_decoded_column_cache_bytes), which takes the place of this value.
-  decoded_column_cache_bytes: 0
+  # For example, 4 GiB:
+  # decoded_column_cache_bytes: 4294967296

@@ -57,8 +57,11 @@ fn table_with_rows(conn: &infino::Connection, name: &str) {
 /// Whether a statement the scan answers over `table` (not its statistics)
 /// plans through the decoded-column cache.
 fn scans_through_the_cache(conn: &infino::Connection, table: &str) -> bool {
-    let explained = plan(conn, &format!("SELECT v FROM {table} WHERE v > 1"));
-    explained.contains("CachedScanExec")
+    let sql = format!("SELECT v FROM {table} WHERE v > 1");
+    // A statement reads through the cache once its columns were read before:
+    // the first reads through the Parquet scan.
+    conn.query_sql(&sql).expect("first read");
+    plan(conn, &sql).contains("CachedScanExec")
 }
 
 #[test]

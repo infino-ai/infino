@@ -105,6 +105,7 @@ use crate::{
             SuperfileEntry, column_hll,
             disk_cache::{CachePin, MetadataDiskCache},
             encoding::stats_ipc_options,
+            group_sums,
             hll::{HLL_REGISTERS, HllSketch},
             list::{ScalarStatsAgg, ScalarValueCounts, held_rows, value_order},
             part::{ContentHash, ContentHasher, PartId},
@@ -3440,7 +3441,9 @@ fn encode_group(data_type: &DataType, rows: &[SummaryRow<'_>]) -> Result<Vec<u8>
         Arc::new(null_count),
     ];
 
-    let sums: Vec<Option<ArrayRef>> = rows.iter().map(|row| row.stats.sum()).collect();
+    // One sum type per group: `Int64` while every signed sum fits, all
+    // widened once one doesn't.
+    let sums = group_sums(rows.iter().map(|row| row.stats.sum()).collect());
     if let Some(sum_type) = sums
         .iter()
         .flatten()
@@ -3800,8 +3803,11 @@ mod tests {
     use crate::{
         storage::LocalFsStorageProvider,
         supertable::{
-            manifest::summaries::test_support::{
-                BudgetedCache, budgeted_cache, budgeted_cache_of, open_through,
+            manifest::{
+                SIGNED_SUM_PRECISION,
+                summaries::test_support::{
+                    BudgetedCache, budgeted_cache, budgeted_cache_of, open_through,
+                },
             },
             query::provider::DistinctFold,
             reader_cache::disk::HeapBudget,
@@ -3927,6 +3933,37 @@ mod tests {
         assert_eq!(columns, vec![AMOUNT, KIND, FLAG, RATIO, EMPTY, ONLY_SECOND]);
     }
 
+    /// An `Int64` sum keeps its value when its part is encoded beside a
+    /// file whose sum is past `i64`: the group widens it rather than dropping
+    /// it for the other type.
+    #[test]
+    fn an_int64_sum_survives_beside_one_past_i64() {
+        let (ids, mut owned) = two_superfiles();
+        let past_i64 = i128::from(i64::MAX) + 30;
+        let second_amount = owned
+            .0
+            .iter_mut()
+            .find(|(column, superfile, _)| *column == AMOUNT && *superfile == 1)
+            .expect("the second file's amount");
+        second_amount.2.sum = Some(Arc::new(
+            Decimal128Array::from(vec![past_i64])
+                .with_precision_and_scale(SIGNED_SUM_PRECISION, 0)
+                .expect("a valid sum"),
+        ) as ArrayRef);
+        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
+        let section = SummariesSection::parse(Bytes::from(bytes)).expect("parse");
+        for (superfile, want) in [(0, 12), (1, past_i64)] {
+            let sum = section
+                .column(superfile, AMOUNT)
+                .and_then(|amount| amount.sum())
+                .expect("each file keeps its sum");
+            assert_eq!(
+                ScalarValue::try_from_array(&sum, 0).expect("one row"),
+                ScalarValue::Decimal128(Some(want), SIGNED_SUM_PRECISION, 0)
+            );
+        }
+    }
+
     #[test]
     fn a_column_row_reads_each_statistic_in_place() {
         let (ids, owned) = two_superfiles();
@@ -3942,7 +3979,8 @@ mod tests {
         let sum = amount.sum().expect("integers sum");
         assert_eq!(
             ScalarValue::try_from_array(&sum, 0).expect("one row"),
-            ScalarValue::Int64(Some(12))
+            ScalarValue::Int64(Some(12)),
+            "a sum that fits is kept as Int64"
         );
         // Two distinct values: counted exactly, so no sketch, and the
         // table's own sketch is the column's register for register.

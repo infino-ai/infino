@@ -3328,10 +3328,6 @@ mod tests {
         Bytes::from(out)
     }
 
-    /// Preallocated superfile uuid the single-superfile fixtures
-    /// publish under.
-    const FIXTURE_SUPERFILE_UUID: u128 = 0xDEAD_BEEF_CAFE;
-
     /// Set up a fixture where the WAL's IPC payload and state
     /// doc are consistent: matching `new_row_count`, blake3,
     /// minted_id_spans. The supertable's storage is shared with
@@ -3342,6 +3338,18 @@ mod tests {
         wal_id_value: i128,
         minted_first: i128,
     ) -> (TempDir, Supertable, WalStore, WalStateDoc, Etag) {
+        fixture_with_ipc_payload_as(titles, wal_id_value, minted_first, Uuid::new_v4()).await
+    }
+
+    /// [`fixture_with_ipc_payload`], publishing under `superfile_id`: a fresh
+    /// id per fixture, as superfile ids are unique in a process, unless a test
+    /// replays one WAL record into two tables.
+    async fn fixture_with_ipc_payload_as(
+        titles: &[&str],
+        wal_id_value: i128,
+        minted_first: i128,
+        superfile_id: Uuid,
+    ) -> (TempDir, Supertable, WalStore, WalStateDoc, Etag) {
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
@@ -3350,14 +3358,8 @@ mod tests {
                 .expect("create");
         let wal_store = WalStore::new(Arc::clone(&storage));
 
-        let (wal_doc, etag) = seed_update_wal(
-            &wal_store,
-            titles,
-            wal_id_value,
-            minted_first,
-            Uuid::from_u128(FIXTURE_SUPERFILE_UUID),
-        )
-        .await;
+        let (wal_doc, etag) =
+            seed_update_wal(&wal_store, titles, wal_id_value, minted_first, superfile_id).await;
         (dir, supertable, wal_store, wal_doc, etag)
     }
 
@@ -3606,8 +3608,9 @@ mod tests {
         // assembly path (same WAL state doc + same IPC bytes)
         // must produce bit-identical superfile bytes. This is
         // what makes step-4's PUT overwrite-safe after a crash.
+        let superfile_id = Uuid::new_v4();
         let (_dir1, st1, ws1, wal, etag1) =
-            fixture_with_ipc_payload(&["determinism check"], 17, 8_000).await;
+            fixture_with_ipc_payload_as(&["determinism check"], 17, 8_000, superfile_id).await;
 
         // First run: drive through the orchestrator, capture
         // the superfile's bytes from storage.
@@ -3629,10 +3632,10 @@ mod tests {
         // same inputs. We rebuild the user batch + IPC payload
         // deterministically by passing the same titles to the
         // fixture helper. The minted_id_spans and the
-        // preallocated_superfile_id are fixed in the fixture
-        // helper, so the entire WAL state doc matches.
+        // preallocated_superfile_id are the same in both
+        // fixtures, so the entire WAL state doc matches.
         let (_dir2, st2, ws2, wal2, etag2) =
-            fixture_with_ipc_payload(&["determinism check"], 17, 8_000).await;
+            fixture_with_ipc_payload_as(&["determinism check"], 17, 8_000, superfile_id).await;
         run_append_phase(&st2, &ws2, &wal2, &etag2, None)
             .await
             .expect("second run");
@@ -4132,14 +4135,7 @@ mod tests {
             Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
                 .expect("create");
         let ws = WalStore::new(storage);
-        let (wal, etag) = seed_update_wal(
-            &ws,
-            titles,
-            101,
-            minted_first,
-            Uuid::from_u128(FIXTURE_SUPERFILE_UUID),
-        )
-        .await;
+        let (wal, etag) = seed_update_wal(&ws, titles, 101, minted_first, Uuid::new_v4()).await;
         let pre_uuid = wal.preallocated_superfile_id.expect("set");
         run_append_phase(&st, &ws, &wal, &etag, None)
             .await

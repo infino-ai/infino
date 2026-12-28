@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
+mod bloom_filters_unset;
 pub mod brute_force_oracle;
 mod count_from_term_index;
 mod covered_agg;
@@ -14,6 +15,7 @@ pub mod hybrid_search;
 mod id_resolve;
 mod json_functions;
 mod json_path_index;
+mod limited_groups;
 pub mod match_search;
 mod op_stats;
 mod parquet58_files;

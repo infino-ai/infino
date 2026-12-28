@@ -15,10 +15,14 @@
 use std::{collections::HashSet, sync::Arc};
 
 use arrow_array::{
-    Array, Float64Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringViewArray,
+    Array, Float64Array, Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch,
+    StringViewArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use datafusion::prelude::{col, lit};
+use datafusion::{
+    prelude::{col, lit},
+    scalar::ScalarValue,
+};
 use infino::{
     config::CrcVerification,
     storage::{LocalFsStorageProvider, StorageProvider},
@@ -26,6 +30,7 @@ use infino::{
         Supertable, SupertableOptions,
         reader_cache::{ColdFetchMode, DiskCacheConfig, DiskCacheStore, LruPolicy},
     },
+    test_helpers::xorshift,
 };
 use tempfile::TempDir;
 
@@ -774,5 +779,343 @@ fn narrow_numeric_avg_survives_the_peeled_cast() {
     assert!(
         plan.contains("__resid_0"),
         "expected the covered/residual rewrite; plan was:\n{plan}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Statistics answers for filters on a column's values, sums under a widening
+// cast or an offset, and sums past `i64`: each answered from statistics and
+// equal to the scan's answer on random tables, with and without deletes.
+// ---------------------------------------------------------------------------
+
+/// Commits of the random table; each commit is one superfile.
+const RANDOM_COMMITS: usize = 5;
+/// Rows per commit of the random table.
+const RANDOM_ROWS: usize = 400;
+/// Distinct non-null values of the random table's low-cardinality column.
+const RANDOM_LEVELS: u64 = 5;
+/// One row in this many holds a null in each nullable column.
+const RANDOM_NULL_EVERY: u64 = 7;
+/// Rows deleted from the random table, one in this many.
+const RANDOM_DELETE_EVERY: i64 = 13;
+/// How far a large column's values sit below `i64::MAX`: far enough that
+/// each value fits, near enough that a few hundred of them overflow `i64`.
+const LARGE_SPREAD: u64 = 1 << 40;
+/// `width` spans this many values, from `-WIDTH_OFFSET`.
+const WIDTH_SPAN: u64 = 2_000;
+/// See [`WIDTH_SPAN`].
+const WIDTH_OFFSET: i32 = 100;
+/// A conjunct every row passes and no statistic answers: the same query with
+/// it added is answered by the scan, the oracle for the statistics' answer.
+const FORCE_SCAN: &str = "(pad >= 0 OR pad < 0)";
+
+fn random_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("level", DataType::Int16, true),
+        Field::new("width", DataType::Int32, true),
+        Field::new("large", DataType::Int64, true),
+        Field::new("pad", DataType::Int64, false),
+    ]))
+}
+
+/// A storage-backed table of random rows (deleted-row statistics need
+/// storage), with every `RANDOM_DELETE_EVERY`-th `pad` deleted when `delete`.
+fn build_random_table(seed: u64, delete: bool) -> (Supertable, TempDir, TempDir) {
+    let dir = TempDir::new().expect("tempdir");
+    let cache_dir = TempDir::new().expect("cache");
+    let storage: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let cfg = DiskCacheConfig {
+        cache_root: cache_dir.path().to_path_buf(),
+        disk_budget_bytes: DISK_CACHE_BUDGET_BYTES,
+        cold_fetch_mode: ColdFetchMode::HybridWithPrefetch,
+        mmap_cold_threshold_secs: MMAP_TIMER_DISABLED_SECS,
+        mmap_sweep_interval_secs: MMAP_TIMER_DISABLED_SECS,
+        eviction: Box::new(LruPolicy::new()),
+        crc_verification: CrcVerification::Always,
+        ..Default::default()
+    };
+    let pinned: Arc<dyn Fn() -> HashSet<_> + Send + Sync> = Arc::new(HashSet::new);
+    let disk_cache = DiskCacheStore::new(Arc::clone(&storage), cfg, pinned).expect("cache");
+    let schema = random_schema();
+    let st = Supertable::create(
+        SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+            .expect("options")
+            .with_storage(storage)
+            .with_disk_cache(disk_cache),
+    )
+    .expect("create");
+    // Seeded, so a failure reproduces.
+    let mut rng = xorshift(seed);
+    let mut w = st.writer().expect("writer");
+    let mut pad = 0i64;
+    for _ in 0..RANDOM_COMMITS {
+        let mut level = Vec::with_capacity(RANDOM_ROWS);
+        let mut width = Vec::with_capacity(RANDOM_ROWS);
+        let mut large = Vec::with_capacity(RANDOM_ROWS);
+        let mut pads = Vec::with_capacity(RANDOM_ROWS);
+        for _ in 0..RANDOM_ROWS {
+            let mut null = || rng().is_multiple_of(RANDOM_NULL_EVERY);
+            let (a, b, c) = (null(), null(), null());
+            level.push((!a).then(|| (rng() % RANDOM_LEVELS) as i16));
+            width.push((!b).then(|| (rng() % WIDTH_SPAN) as i32 - WIDTH_OFFSET));
+            large.push((!c).then(|| i64::MAX - (rng() % LARGE_SPREAD) as i64));
+            pads.push(pad);
+            pad += 1;
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int16Array::from(level)),
+                Arc::new(Int32Array::from(width)),
+                Arc::new(Int64Array::from(large)),
+                Arc::new(Int64Array::from(pads)),
+            ],
+        )
+        .expect("batch");
+        w.append(&batch).expect("append");
+        w.commit().expect("commit");
+    }
+    if delete {
+        let deleted = (0..pad)
+            .filter(|p| p % RANDOM_DELETE_EVERY == 0)
+            .map(lit)
+            .collect::<Vec<_>>();
+        w.delete(col("pad").in_list(deleted, false))
+            .expect("delete");
+        w.commit().expect("commit delete");
+    }
+    drop(w);
+    (st, dir, cache_dir)
+}
+
+/// Every row of a result, each cell as a value of its type.
+fn rows_of(st: &Supertable, sql: &str) -> Vec<Vec<ScalarValue>> {
+    let batches = st
+        .reader()
+        .expect("reader")
+        .query_sql(sql)
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| ScalarValue::try_from_array(column, row).expect("cell"))
+                    .collect(),
+            );
+        }
+    }
+    rows
+}
+
+/// `sql` with [`FORCE_SCAN`] added to its filter (or as its filter).
+fn forced_scan(sql: &str) -> String {
+    let (head, group) = match sql.split_once(" GROUP BY ") {
+        Some((head, tail)) => (head, format!(" GROUP BY {tail}")),
+        None => (sql, String::new()),
+    };
+    match head.split_once(" WHERE ") {
+        Some((select, filter)) => format!("{select} WHERE {FORCE_SCAN} AND ({filter}){group}"),
+        None => format!("{head} WHERE {FORCE_SCAN}{group}"),
+    }
+}
+
+/// The queries the statistics now answer.
+const STATISTICS_QUERIES: [&str; 12] = [
+    "SELECT COUNT(*) FROM supertable WHERE level <> 0",
+    "SELECT COUNT(*) FROM supertable WHERE level <> 9",
+    "SELECT COUNT(*) FROM supertable WHERE level IN (1, 3)",
+    "SELECT COUNT(*) FROM supertable WHERE level NOT IN (1, 3)",
+    "SELECT COUNT(*) FROM supertable WHERE level <> 2 AND level >= 1",
+    "SELECT level, COUNT(*) FROM supertable WHERE level <> 0 GROUP BY level ORDER BY level",
+    "SELECT level, COUNT(*) FROM supertable WHERE level IN (2, 4) GROUP BY level ORDER BY level",
+    "SELECT level, COUNT(*) FROM supertable WHERE level NOT IN (0, 1) GROUP BY level ORDER BY level",
+    "SELECT SUM(level), COUNT(*), AVG(width), SUM(width), COUNT(width) FROM supertable",
+    "SELECT SUM(width), SUM(width + 1), SUM(width + 7), SUM(width - 3), SUM(2 + width) FROM supertable",
+    "SELECT AVG(large), COUNT(large), MIN(large), MAX(large) FROM supertable",
+    "SELECT SUM(level - 1), SUM(level + 100) FROM supertable",
+];
+
+/// `sql` returns what the same statement forced to scan returns; `case`
+/// names the table in a failure.
+fn assert_matches_the_scan(st: &Supertable, sql: &str, case: &str) {
+    let oracle = forced_scan(sql);
+    assert!(
+        !explain(st, &oracle).contains("EmptyRelation")
+            && !explain(st, &oracle).contains("__statistics_groups"),
+        "{oracle}: the oracle must scan"
+    );
+    let got = rows_of(st, sql);
+    let want = rows_of(st, &oracle);
+    assert_eq!(got.len(), want.len(), "{sql} ({case})");
+    for (got, want) in got.iter().zip(&want) {
+        for (got, want) in got.iter().zip(want) {
+            match (got, want) {
+                // An average from statistics divides the exact sum; the
+                // scan's adds floats: they agree to rounding.
+                (ScalarValue::Float64(Some(got)), ScalarValue::Float64(Some(want))) => assert!(
+                    ((got - want) / want).abs() <= AVG_TOLERANCE,
+                    "{sql} ({case}): {got} against {want}"
+                ),
+                _ => assert_eq!(got, want, "{sql} ({case})"),
+            }
+        }
+    }
+}
+
+/// Sums under a cast beside sums with an offset: the offsets are split over
+/// a new aggregate, and a cast output must stay itself there, not merge with
+/// the uncast sum whose name it shares.
+const CAST_BESIDE_OFFSET_QUERIES: [&str; 3] = [
+    "SELECT SUM(width + 1), SUM(TRY_CAST(width AS TINYINT)) FROM supertable",
+    "SELECT SUM(width + 1), SUM(CAST(width AS DOUBLE)) FROM supertable",
+    "SELECT SUM(width - 3), SUM(TRY_CAST(width AS SMALLINT)) FROM supertable",
+];
+
+/// A cast sum beside an offset sum keeps its cast.
+#[test]
+fn a_cast_sum_beside_an_offset_sum_keeps_its_cast() {
+    let (st, _dir, _cache_dir) = build_random_table(1, false);
+    for sql in CAST_BESIDE_OFFSET_QUERIES {
+        assert_matches_the_scan(&st, sql, "seed 1");
+    }
+}
+
+/// An average over a decimal cast in a subquery is a decimal: it is left
+/// to the scan, and answers as the scan does.
+#[test]
+fn an_average_over_a_decimal_cast_answers_as_the_scan() {
+    let (st, _dir, _cache_dir) = build_random_table(1, false);
+    let sql = "SELECT AVG(y) FROM (SELECT CAST(width AS DECIMAL(10, 2)) AS y FROM supertable)";
+    let oracle = format!(
+        "SELECT AVG(y) FROM (SELECT CAST(width AS DECIMAL(10, 2)) AS y FROM supertable WHERE {FORCE_SCAN})"
+    );
+    assert_eq!(rows_of(&st, sql), rows_of(&st, &oracle));
+}
+
+/// Each statistics answer equals the scan's, on several random tables, with
+/// and without deletes; without deletes none of them scans the table.
+#[test]
+fn value_filters_widened_sums_and_offsets_match_the_scan() {
+    for seed in [1u64, 2, 3] {
+        for delete in [false, true] {
+            let (st, _dir, _cache_dir) = build_random_table(seed, delete);
+            for sql in STATISTICS_QUERIES {
+                assert_matches_the_scan(&st, sql, &format!("seed {seed}, delete {delete}"));
+                if !delete {
+                    let plan = explain(&st, sql);
+                    assert!(
+                        !plan.contains("TableScan: supertable"),
+                        "{sql}: every superfile must come from statistics:\n{plan}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `AVG` of values whose sum overflows `i64` is answered from statistics,
+/// exactly; `SUM` of them is left to the scan, which reports its own answer.
+#[test]
+fn a_sum_past_i64_answers_avg_and_leaves_sum_to_the_scan() {
+    let (st, _dir, _cache_dir) = build_random_table(4, false);
+    let avg_sql = "SELECT AVG(large) FROM supertable";
+    let plan = explain(&st, avg_sql);
+    assert!(
+        !plan.contains("TableScan: supertable"),
+        "AVG must come from statistics:\n{plan}"
+    );
+    // The exact mean, from the rows the scan reads one by one in i128.
+    let batches = st
+        .reader()
+        .expect("reader")
+        .query_sql("SELECT large FROM supertable WHERE large IS NOT NULL")
+        .expect("rows");
+    let (mut total, mut n) = (0i128, 0i128);
+    for batch in &batches {
+        let large = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("i64");
+        for v in large.iter().flatten() {
+            total += i128::from(v);
+            n += 1;
+        }
+    }
+    assert!(
+        total > i128::from(i64::MAX),
+        "the fixture's sum must overflow i64"
+    );
+    let exact = total as f64 / n as f64;
+    let got = scalar_f64(&st, avg_sql);
+    assert!(
+        ((got - exact) / exact).abs() <= AVG_TOLERANCE,
+        "AVG {got} against the exact {exact}"
+    );
+    let sum_sql = "SELECT SUM(large) FROM supertable";
+    assert!(
+        explain(&st, sum_sql).contains("TableScan: supertable"),
+        "a sum past i64 is the scan's"
+    );
+}
+
+/// `SUM(x - k)` over a column with nulls counts `k` once per value, not per
+/// row; over a column with no values it is null.
+#[test]
+fn sum_minus_a_constant_skips_nulls() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Int32, true),
+        Field::new("y", DataType::Int32, true),
+    ]));
+    let st = Supertable::create(
+        SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
+    )
+    .expect("create");
+    let mut w = st.writer().expect("writer");
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(10), None, Some(20), None])),
+            Arc::new(Int32Array::from(vec![None::<i32>, None, None, None])),
+        ],
+    )
+    .expect("batch");
+    w.append(&batch).expect("append");
+    w.commit().expect("commit");
+    drop(w);
+    let sql = "SELECT SUM(x - 5), SUM(x + 5) FROM supertable";
+    assert_eq!(row_i64s(&st, sql), vec![20, 40]);
+    assert!(!explain(&st, sql).contains("TableScan: supertable"));
+    let empty = rows_of(&st, "SELECT SUM(y - 5) FROM supertable");
+    assert_eq!(empty, vec![vec![ScalarValue::Int64(None)]]);
+}
+
+/// A value the filter rejects that no row holds rejects nothing, and `NOT IN`
+/// a list holding a null keeps no row.
+#[test]
+fn absent_rejected_values_and_null_lists() {
+    let (st, _dir, _cache_dir) = build_random_table(5, false);
+    let all_values = scalar_i64(&st, "SELECT COUNT(level) FROM supertable");
+    assert_eq!(
+        scalar_i64(&st, "SELECT COUNT(*) FROM supertable WHERE level <> 77"),
+        all_values
+    );
+    assert_eq!(
+        scalar_i64(
+            &st,
+            "SELECT COUNT(*) FROM supertable WHERE level NOT IN (1, NULL)"
+        ),
+        0
+    );
+    assert!(
+        rows_of(
+            &st,
+            "SELECT level, COUNT(*) FROM supertable WHERE level NOT IN (1, NULL) GROUP BY level"
+        )
+        .is_empty()
     );
 }

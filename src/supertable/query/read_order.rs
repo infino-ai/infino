@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! [`IdOrderUnderTopK`]: an `ORDER BY _id ... LIMIT` over a scan of kept
-//! decoded columns reads the scan's rows by id block (see
-//! [`CachedScanExec`]'s module docs).
+//! [`ReadOrderUnderTopK`]: an `ORDER BY ... LIMIT` over a scan of kept
+//! decoded columns reads the scan's rows in the order that settles the
+//! top-k soonest: the row groups statistics say start best first, or for a
+//! sort on `_id`, by id block (see [`CachedScanExec`]'s module docs).
 //!
 //! DataFusion hands a sort down to the scan below it
 //! (`ExecutionPlan::try_pushdown_sort`) only through nodes that pass it on,
-//! and on DataFusion 54 a `FilterExec` doesn't. A `WHERE` the index doesn't
-//! answer leaves one between the top-k and the scan, so the scan never
-//! learns of the sort. This rule tells it: from a top-k whose first key is a
-//! column, it walks down through filters, projections and our scan meter to
-//! the scan, following the column, and when the column is `_id` the scan
-//! reads in id order. The order is only a reading order; the sort above
-//! stays, and the answer is the same.
+//! and on DataFusion 56 a `FilterExec` doesn't, though a filter keeps its
+//! rows in order. A `WHERE` the index doesn't answer leaves one between the
+//! top-k and the scan, so the scan never learns of the sort and reads in
+//! file order. This rule tells it: from a top-k whose first key is a column,
+//! it walks down through filters, projections and our scan meter to the
+//! scan, following the column, and asks the scan for its order on that
+//! column. The order is only a reading order; the sort above stays, and the
+//! answer is the same.
 //!
 //! A filter on the way gathers the rows that pass into batches of the
 //! session's batch size before handing them up, so under a filter keeping a
@@ -25,33 +27,35 @@
 //!
 //! It runs before DataFusion's own rules, so the filter pushdown that hands
 //! the top-k's bound down to the scan finds the scan already set to read in
-//! id order.
+//! that order.
 
 use std::sync::Arc;
 
+use arrow_schema::SortOptions;
 use datafusion::{
     common::tree_node::{Transformed, TreeNode},
     config::ConfigOptions,
     error::Result as DfResult,
-    physical_expr::expressions::Column,
+    physical_expr::{PhysicalSortExpr, expressions::Column},
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ExecutionPlan, filter::FilterExec, projection::ProjectionExec,
-        replace_children_if_necessary, sorts::sort::SortExec,
+        replace_children_if_necessary, sort_pushdown::SortOrderPushdownResult,
+        sorts::sort::SortExec,
     },
 };
 
 use crate::supertable::query::exec::{cached_scan_exec::CachedScanExec, metered_exec::MeteredExec};
 
 /// Rule name, as DataFusion lists it in `EXPLAIN VERBOSE`.
-const RULE_NAME: &str = "IdOrderUnderTopK";
+const RULE_NAME: &str = "ReadOrderUnderTopK";
 
-/// Sets a scan of kept decoded columns under an `ORDER BY _id ... LIMIT` to
-/// read in id order; see the module docs.
+/// Sets a scan of kept decoded columns under an `ORDER BY ... LIMIT` to read
+/// in the order that settles the top-k soonest; see the module docs.
 #[derive(Debug, Default)]
-pub(crate) struct IdOrderUnderTopK;
+pub(crate) struct ReadOrderUnderTopK;
 
-impl PhysicalOptimizerRule for IdOrderUnderTopK {
+impl PhysicalOptimizerRule for ReadOrderUnderTopK {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
@@ -65,11 +69,11 @@ impl PhysicalOptimizerRule for IdOrderUnderTopK {
             let Some(column) = first.expr.downcast_ref::<Column>() else {
                 return Ok(Transformed::no(node));
             };
-            let descending = first.options.descending;
             let Some(fetch) = sort.fetch() else {
                 return Ok(Transformed::no(node));
             };
-            let Some(input) = in_id_order(sort.input(), column.index(), descending, fetch)? else {
+            let Some(input) = in_read_order(sort.input(), column.index(), first.options, fetch)?
+            else {
                 return Ok(Transformed::no(node));
             };
             Ok(Transformed::yes(replace_children_if_necessary(
@@ -89,18 +93,30 @@ impl PhysicalOptimizerRule for IdOrderUnderTopK {
     }
 }
 
-/// `plan` with the scan at its bottom reading in id order, and each filter
-/// on the way handing up batches of at most `fetch` rows, or `None` if the
-/// walk stops first or the sort's column isn't the scan's `_id`. `column` is
-/// the sort column's index in `plan`'s output.
-fn in_id_order(
+/// `plan` with the scan at its bottom reading in the order a sort by
+/// `options` on its column `column` reads best, and each filter on the way
+/// handing up batches of at most `fetch` rows, or `None` if the walk stops
+/// first or the scan has no such order. `column` is the sort column's index
+/// in `plan`'s output.
+fn in_read_order(
     plan: &Arc<dyn ExecutionPlan>,
     column: usize,
-    descending: bool,
+    options: SortOptions,
     fetch: usize,
 ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
     if let Some(scan) = plan.downcast_ref::<CachedScanExec>() {
-        return Ok(scan.in_id_order(column, descending));
+        let Some(field) = plan.schema().fields().get(column).cloned() else {
+            return Ok(None);
+        };
+        let order = [PhysicalSortExpr {
+            expr: Arc::new(Column::new(field.name(), column)),
+            options,
+        }];
+        return Ok(match scan.try_pushdown_sort(&order)? {
+            SortOrderPushdownResult::Exact { inner }
+            | SortOrderPushdownResult::Inexact { inner } => Some(inner),
+            SortOrderPushdownResult::Unsupported => None,
+        });
     }
     let below = if let Some(filter) = plan.downcast_ref::<FilterExec>() {
         // A filter's own projection picks its output from its input's columns.
@@ -127,7 +143,7 @@ fn in_id_order(
     let [child] = plan.children()[..] else {
         return Ok(None);
     };
-    let Some(child) = in_id_order(child, below, descending, fetch)? else {
+    let Some(child) = in_read_order(child, below, options, fetch)? else {
         return Ok(None);
     };
     let rebuilt = replace_children_if_necessary(Arc::clone(plan), vec![child])?;

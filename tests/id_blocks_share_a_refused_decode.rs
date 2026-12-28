@@ -81,7 +81,7 @@ fn the_blocks_of_a_row_group_the_cache_refuses_decode_it_once() {
     unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
     assert_eq!(
         infino::config::global().memory.decoded_column_cache_bytes,
-        budget
+        Some(budget)
     );
 
     let root = TempDir::new().expect("tempdir");
@@ -102,6 +102,9 @@ fn the_blocks_of_a_row_group_the_cache_refuses_decode_it_once() {
 
     // Past every row the filter keeps, the scan reads every id block.
     let sql = "SELECT _id FROM t WHERE _id % 7 = 0 ORDER BY _id ASC LIMIT 1000000";
+    // The first statement reads its columns through the Parquet scan; the ones
+    // after it read through the cache.
+    conn.query_sql(sql).expect("first read");
     for run in ["first", "again"] {
         assert_eq!(
             scan_metric(&conn, sql, ROW_GROUPS_DECODED),

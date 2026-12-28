@@ -326,6 +326,7 @@ impl ScanReadAhead {
             scan: Arc::clone(self),
             meta,
             order: None,
+            chunks: None,
             state: if self.is_enabled() {
                 State::Unplanned(None)
             } else {
@@ -728,6 +729,11 @@ pub(crate) struct ReadAhead {
     meta: Arc<ParquetMetaData>,
     /// Built on the first read that finds bytes not local yet.
     order: Option<Order>,
+    /// Every column chunk's range, with its row group and column, in file
+    /// order: built on the first read that finds its bytes local, to find
+    /// the chunk each read is in and tell the file which pages the next row
+    /// group's reads touch ([`Self::hint_next_row_group`]).
+    chunks: Option<Vec<(Range<u64>, usize, usize)>>,
     state: State,
     /// Batches held, oldest first; at most one still downloading.
     batches: Vec<Batch>,
@@ -830,13 +836,19 @@ impl ReadAhead {
             State::Unplanned(None) => (State::Unplanned(Some(offset)), None),
             // Nothing is planned while every read is local: a warm file never
             // pays for planning, and a file cached only at the front starts
-            // reading ahead at its first cold row group.
+            // reading ahead at its first cold row group. Local bytes may still
+            // be out of memory (a mapping after the page cache was dropped), so
+            // the next row group's chunks are asked into memory meanwhile. Only
+            // here: once a read finds bytes not local, the plan reads ahead
+            // instead, and a reader that has left the order (`Off`) asks for
+            // nothing, as it would download nothing.
             State::Unplanned(Some(_))
                 if self.order.is_none()
                     && ranges
                         .iter()
                         .all(|r| self.scan.store.is_local(self.location(), r)) =>
             {
+                self.hint_next_row_group(ranges);
                 (State::Unplanned(Some(offset)), None)
             }
             State::Unplanned(Some(at)) => {
@@ -882,6 +894,77 @@ impl ReadAhead {
         };
         self.state = state;
         entered
+    }
+
+    /// Tell the file that the scan reads, next, the chunks of the columns
+    /// `ranges` read most of ([`MIN_CHUNK_READ_PERCENT`]) in the next row group
+    /// the scan reads: the first after theirs the filter as it stands admits by
+    /// its statistics, as the scan prunes them. A file whose bytes are mapped
+    /// starts reading those not in memory in the background, so the scan's
+    /// next reads find them there instead of faulting them in a page at a
+    /// time; any other file ignores it. A column the scan reads only some
+    /// pages of (the other columns of a row filter's matching rows, or pages
+    /// the page index rules out) asks for nothing: its next chunk would be
+    /// read for a few pages too. Nor does a read in no column chunk (a bloom
+    /// filter's, between row groups).
+    fn hint_next_row_group(&mut self, ranges: &[Range<u64>]) {
+        let meta = Arc::clone(&self.meta);
+        let chunks = self.chunks.get_or_insert_with(|| {
+            let mut chunks: Vec<(Range<u64>, usize, usize)> = meta
+                .row_groups()
+                .iter()
+                .enumerate()
+                .flat_map(|(rg, group)| {
+                    (0..group.num_columns())
+                        .map(move |column| (chunk_range(group, column), rg, column))
+                })
+                .collect();
+            chunks.sort_unstable_by_key(|(range, ..)| range.start);
+            chunks
+        });
+        // Bytes read of each chunk the ranges fall in.
+        let mut read: BTreeMap<(usize, usize), (u64, u64)> = BTreeMap::new();
+        for r in ranges {
+            let Some(at) = chunks
+                .partition_point(|(chunk, ..)| chunk.start <= r.start)
+                .checked_sub(1)
+            else {
+                continue;
+            };
+            let (chunk, rg, column) = &chunks[at];
+            if r.end <= chunk.end {
+                let entry = read
+                    .entry((*rg, *column))
+                    .or_insert((0, chunk.end - chunk.start));
+                entry.0 += r.end - r.start;
+            }
+        }
+        let read: Vec<(usize, usize)> = read
+            .into_iter()
+            .filter(|(_, (bytes, len))| bytes * 100 >= len * MIN_CHUNK_READ_PERCENT)
+            .map(|(at, _)| at)
+            .collect();
+        let Some(&(rg, _)) = read.first() else {
+            return;
+        };
+        let groups = meta.num_row_groups();
+        let next = match self.admitted_now() {
+            Some(admitted) => (rg + 1..groups).find(|&r| admitted[r]),
+            None => (rg + 1 < groups).then_some(rg + 1),
+        };
+        let Some(next) = next else {
+            return;
+        };
+        let mut wanted: Vec<Range<u64>> = read
+            .iter()
+            .filter(|(at, _)| *at == rg)
+            .map(|&(_, column)| chunk_range(meta.row_group(next), column))
+            .collect();
+        wanted.sort_unstable_by_key(|r| r.start);
+        wanted.dedup();
+        if !wanted.is_empty() {
+            self.scan.store.will_need(self.location(), &wanted);
+        }
     }
 
     /// Whether the scan reading `rg` after `last` keeps to the planned order:
@@ -1644,6 +1727,9 @@ pub(crate) mod fixture {
         reads: Mutex<Vec<Range<u64>>>,
         /// Reads noted without a download, see [`LazyByteSource::note_read`].
         noted: Mutex<Vec<Range<u64>>>,
+        /// Ranges asked into memory ahead of reads, see
+        /// [`LazyByteSource::will_need`].
+        advised: Mutex<Vec<Range<u64>>>,
     }
 
     #[async_trait]
@@ -1691,6 +1777,13 @@ pub(crate) mod fixture {
         fn note_read(&self, start: u64, len: u64) {
             self.noted.lock().expect("noted").push(start..start + len);
         }
+
+        fn will_need(&self, ranges: &[Range<u64>]) {
+            self.advised
+                .lock()
+                .expect("advised")
+                .extend_from_slice(ranges);
+        }
     }
 
     impl Superfile {
@@ -1704,6 +1797,7 @@ pub(crate) mod fixture {
                 has_room: AtomicBool::new(true),
                 reads: Mutex::new(Vec::new()),
                 noted: Mutex::new(Vec::new()),
+                advised: Mutex::new(Vec::new()),
             })
         }
 
@@ -1718,6 +1812,7 @@ pub(crate) mod fixture {
                 has_room: AtomicBool::new(true),
                 reads: Mutex::new(Vec::new()),
                 noted: Mutex::new(Vec::new()),
+                advised: Mutex::new(Vec::new()),
             })
         }
 
@@ -1732,6 +1827,10 @@ pub(crate) mod fixture {
 
         pub(crate) fn noted(&self) -> Vec<Range<u64>> {
             self.noted.lock().expect("noted").clone()
+        }
+
+        pub(crate) fn advised(&self) -> Vec<Range<u64>> {
+            self.advised.lock().expect("advised").clone()
         }
 
         pub(crate) fn clear(&self) {
@@ -3381,6 +3480,146 @@ mod tests {
         assert_eq!(
             counts[0], counts[1],
             "cold (read ahead) and local count alike"
+        );
+    }
+
+    /// A scan of a local file reads nothing ahead, but asks the file to bring
+    /// the next row group's chunks into memory as it reads each one, so a
+    /// mapping whose pages were dropped is read in the background rather
+    /// than a page fault at a time. The bytes it serves are the file's.
+    #[tokio::test]
+    async fn a_local_scan_asks_for_the_next_row_group_in_memory() {
+        let (superfile, store, path, meta) = setup(true);
+        let budget = ConnectionMemoryBudget::measured();
+        let mut reader = plain_reader(&store, &budget, &path, &meta);
+        let read: Vec<usize> = (0..GROUPS).collect();
+        for &rg in &read {
+            let ranges = chunks(&meta, rg);
+            let got = reader.get_byte_ranges(ranges.clone()).await.expect("read");
+            for (range, bytes) in ranges.iter().zip(got) {
+                assert_eq!(
+                    bytes,
+                    superfile
+                        .bytes
+                        .slice(range.start as usize..range.end as usize),
+                    "row group {rg}"
+                );
+            }
+        }
+        settle(&reader).await;
+        let advised = superfile.advised();
+        // From the second read on, each read asks for the row group after it.
+        for rg in 2..GROUPS {
+            for chunk in chunks(&meta, rg) {
+                assert!(advised.contains(&chunk), "row group {rg}: {advised:?}");
+            }
+        }
+        assert!(
+            !advised
+                .iter()
+                .any(|r| r.end > row_group_span(meta.row_group(GROUPS - 1)).end),
+            "nothing past the last row group"
+        );
+        assert!(superfile.reads().is_empty(), "nothing was downloaded");
+    }
+
+    /// The next row group a local scan asks for is the next its filter
+    /// admits: one the filter rules out is skipped, as the scan skips it.
+    #[tokio::test]
+    async fn a_local_scan_asks_for_the_next_row_group_its_filter_admits() {
+        let (superfile, store, path, meta) = setup(true);
+        let budget = ConnectionMemoryBudget::measured();
+        let pruned = (3 * ROWS_PER_GROUP) as i64..(4 * ROWS_PER_GROUP) as i64;
+        let filter = col("a")
+            .lt(lit(pruned.start))
+            .or(col("a").gt_eq(lit(pruned.end)));
+        let scan = scan(&store, &budget, &[filter]);
+        let mut reader = reader_of(&scan, &path, &meta);
+        for rg in 0..3 {
+            reader
+                .get_byte_ranges(chunks(&meta, rg))
+                .await
+                .expect("read");
+        }
+        settle(&reader).await;
+        let advised = superfile.advised();
+        let ruled_out = row_group_span(meta.row_group(3));
+        assert!(
+            !advised
+                .iter()
+                .any(|r| r.start < ruled_out.end && ruled_out.start < r.end),
+            "row group 3 is ruled out: {advised:?}"
+        );
+        for chunk in chunks(&meta, 4) {
+            assert!(advised.contains(&chunk), "row group 4: {advised:?}");
+        }
+    }
+
+    /// A local scan asks for the next chunk of a column it read most of, and
+    /// not of one it read only a few pages of (a row filter's other columns,
+    /// read for its matching rows alone): those would be read for a few pages
+    /// too.
+    #[tokio::test]
+    async fn a_local_scan_asks_only_for_columns_it_read_most_of() {
+        let (superfile, store, path, meta) = setup(true);
+        let budget = ConnectionMemoryBudget::measured();
+        let scan = scan(&store, &budget, &[]);
+        let mut reader = reader_of(&scan, &path, &meta);
+        let column = |rg: usize, c: usize| chunk_range(meta.row_group(rg), c);
+        for rg in 0..3 {
+            let whole = column(rg, 0);
+            let some = column(rg, 1);
+            let few = some.start..some.start + (some.end - some.start) / 10;
+            reader
+                .get_byte_ranges(vec![whole, few])
+                .await
+                .expect("read");
+        }
+        settle(&reader).await;
+        let advised = superfile.advised();
+        assert!(
+            advised.contains(&column(3, 0)),
+            "the column read whole: {advised:?}"
+        );
+        let partial = column(3, 1);
+        assert!(
+            !advised
+                .iter()
+                .any(|r| r.start < partial.end && partial.start < r.end),
+            "the column read in part: {advised:?}"
+        );
+    }
+
+    /// A read in no single column chunk (a bloom filter's bytes, written
+    /// between row groups, read the same way) asks for no next chunk: it
+    /// names no column the scan reads.
+    #[tokio::test]
+    async fn a_read_in_no_column_chunk_asks_for_nothing() {
+        let (superfile, store, path, meta) = setup(true);
+        let budget = ConnectionMemoryBudget::measured();
+        let mut reader = plain_reader(&store, &budget, &path, &meta);
+        for rg in 0..2 {
+            reader
+                .get_byte_ranges(chunks(&meta, rg))
+                .await
+                .expect("read");
+        }
+        // From the last chunk of row group 2 into row group 3.
+        let last = chunks(&meta, 2).pop().expect("a chunk");
+        let first = chunks(&meta, 3)[0].clone();
+        let across = last.end - 1..first.start + 1;
+        reader
+            .get_byte_ranges(vec![across])
+            .await
+            .expect("read across");
+        settle(&reader).await;
+        let next = row_group_span(meta.row_group(3));
+        let advised = superfile.advised();
+        assert!(
+            !advised
+                .iter()
+                .any(|r| r.start < next.end && next.start < r.end),
+            "row group 3 asked for: {advised:?}"
         );
     }
 

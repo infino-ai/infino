@@ -24,6 +24,12 @@ use tempfile::TempDir;
 /// the row groups a top-k touches, more than `ts` does.
 const KEPT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// How the plan shows an index's rows read at once, every file's in one round.
+const HANDED_AT_ONCE: &str = "handed rows at once";
+
+/// How the plan shows a Parquet scan of the files.
+const PARQUET_SCAN: &str = "file_type=parquet";
+
 /// Commits of `t`, each a superfile of one row group.
 const COMMITS: i64 = 4;
 
@@ -65,7 +71,7 @@ fn kept_columns_config() {
         unsafe { std::env::set_var("XDG_CONFIG_HOME", config.path()) };
         assert_eq!(
             infino::config::global().memory.decoded_column_cache_bytes,
-            KEPT_BYTES
+            Some(KEPT_BYTES)
         );
     });
 }
@@ -123,10 +129,10 @@ fn a_top_k_the_index_answers_reads_a_wide_column_for_its_rows_alone() {
     // `SELECT ts, body ORDER BY ts LIMIT 5`, ascending and descending (nulls
     // last, the order the range index answers), with
     // `ts` range-indexed and every `ts` below 2 deleted.
-    //  - the index chooses the rows; the scan of kept columns reads `body`
-    //    for those rows from the pages, and decodes no row group whole.
-    //  - on later runs too, though a scan read those row groups in part
-    //    before: keeping `body` for them whole would not fit the cache.
+    //  - the index chooses the rows, and they are read at once, `body` for
+    //    those rows alone from the pages; no row group is decoded whole.
+    //  - on later runs too: columns read only for an index's rows are not
+    //    taken as read, so the cache doesn't decode them whole.
     // This test pins the rows and that the Parquet scan never serves it.
     kept_columns_config();
     let root = TempDir::new().expect("tempdir");
@@ -171,9 +177,9 @@ fn a_top_k_the_index_answers_reads_a_wide_column_for_its_rows_alone() {
         for run in 0..RUNS {
             assert_eq!(rows(&conn, &sql), want, "run {run}: {sql}");
             let plan = analyzed(&conn, &sql);
-            assert!(plan.contains("CachedScanExec"), "run {run}: {plan}");
-            assert!(!plan.contains("DataSourceExec"), "run {run}: {plan}");
-            assert!(plan.contains("row_groups_decoded=0"), "run {run}: {plan}");
+            assert!(plan.contains(HANDED_AT_ONCE), "run {run}: {plan}");
+            assert!(!plan.contains(PARQUET_SCAN), "run {run}: {plan}");
+            assert!(!plan.contains("CachedScanExec"), "run {run}: {plan}");
         }
     }
 }

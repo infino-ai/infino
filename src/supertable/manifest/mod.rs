@@ -68,7 +68,11 @@ use std::{
 };
 
 use arrow::compute::kernels::aggregate as agg;
-use arrow_array::*;
+use arrow_array::{
+    cast::AsArray,
+    types::{Decimal128Type, DecimalType, Int64Type},
+    *,
+};
 use arrow_schema::{DataType, TimeUnit};
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
@@ -7273,19 +7277,26 @@ fn string_min_max<O: OffsetSizeTrait>(a: &GenericStringArray<O>) -> (Option<&str
 /// (Date32/64, Time32/64, Timestamp). The supertable schema
 /// rejects vector columns up at the SupertableOptions layer, so
 /// `FixedSizeList<Float32>` won't appear here in practice.
-/// Exact column sum as a length-1 array typed to match SQL `SUM`'s
-/// result for the column (signed → `Int64`, unsigned → `UInt64`,
-/// floats → `Float64`). `None` for non-summable types (utf8, bool,
-/// decimal) or when the exact total overflows the result type —
-/// consumers treat missing as "no statistics".
+/// Exact column sum as a length-1 array: a signed integer column's as
+/// `Int64` where the total fits and as [`SIGNED_SUM_TYPE`] past it, added in
+/// `i128` so a file of large values (ids, hashes near `i64::MAX`) still
+/// carries its sum, and an engine that reads only `Int64` sums reads every
+/// table whose sums fit; unsigned → `UInt64`,
+/// floats → `Float64`. `None` for non-summable types (utf8, bool, decimal)
+/// or when the exact total overflows its type — consumers treat missing as
+/// "no statistics". A query narrows a signed sum to SQL `SUM`'s `Int64` when
+/// it answers from it ([`signed_sum_value`]).
+///
+/// Every helper here reads both signed types, and adds one to the other in
+/// `i128`.
 ///
 /// `cols` are one column's pieces, summed in order, the same as on their concat.
 pub(crate) fn column_sum(cols: &[ArrayRef]) -> Option<ArrayRef> {
     macro_rules! signed {
         ($array_ty:ty) => {{
-            let total: i128 = piece_values!(cols, $array_ty).map(i128::from).sum();
-            let v = i64::try_from(total).ok()?;
-            Some(Arc::new(Int64Array::from(vec![v])) as ArrayRef)
+            let total = piece_values!(cols, $array_ty)
+                .try_fold(0i128, |total, v| total.checked_add(i128::from(v)))?;
+            signed_sum_array(total)
         }};
     }
     macro_rules! unsigned {
@@ -7317,6 +7328,63 @@ pub(crate) fn column_sum(cols: &[ArrayRef]) -> Option<ArrayRef> {
     }
 }
 
+/// Precision of a signed integer column's sum: the widest `Decimal128`, whose
+/// `i128` holds the sum of more `i64` values than a file has rows.
+pub(crate) const SIGNED_SUM_PRECISION: u8 = 38;
+
+/// The type a signed integer column's sum is kept in past `i64` (see
+/// [`column_sum`]).
+pub(crate) const SIGNED_SUM_TYPE: DataType = DataType::Decimal128(SIGNED_SUM_PRECISION, 0);
+
+/// `total` as a length-1 array: `Int64` where it fits, else
+/// [`SIGNED_SUM_TYPE`]; `None` past that one's precision.
+fn signed_sum_array(total: i128) -> Option<ArrayRef> {
+    match i64::try_from(total) {
+        Ok(total) => Some(Arc::new(Int64Array::from(vec![total])) as ArrayRef),
+        Err(_) => decimal_sum_array(total),
+    }
+}
+
+/// `total` as a length-1 [`SIGNED_SUM_TYPE`] array; `None` past its precision.
+fn decimal_sum_array(total: i128) -> Option<ArrayRef> {
+    Decimal128Type::is_valid_decimal_precision(total, SIGNED_SUM_PRECISION).then(|| {
+        Arc::new(
+            Decimal128Array::from(vec![total])
+                .with_precision_and_scale(SIGNED_SUM_PRECISION, 0)
+                .expect("the signed sum's precision and scale are valid"),
+        ) as ArrayRef
+    })
+}
+
+/// A length-1 signed integer sum as `i128`: one kept as [`SIGNED_SUM_TYPE`],
+/// or one written as `Int64` before. `None` for any other array.
+fn signed_sum_total(sum: &ArrayRef) -> Option<i128> {
+    match sum.data_type() {
+        DataType::Int64 => Some(i128::from(sum.as_primitive_opt::<Int64Type>()?.value(0))),
+        data_type if *data_type == SIGNED_SUM_TYPE => {
+            Some(sum.as_primitive_opt::<Decimal128Type>()?.value(0))
+        }
+        _ => None,
+    }
+}
+
+/// A signed integer sum (see [`column_sum`]) as SQL `SUM` of an integer column
+/// returns it, an `Int64`; `None` past `i64`, where the sum is not what the
+/// scan's `Int64` accumulator gives. Any other sum unchanged.
+pub(crate) fn signed_sum_value(sum: &ScalarValue) -> Option<ScalarValue> {
+    match sum {
+        ScalarValue::Decimal128(value, precision, 0) if *precision == SIGNED_SUM_PRECISION => {
+            match value {
+                None => Some(ScalarValue::Int64(None)),
+                Some(value) => i64::try_from(*value)
+                    .ok()
+                    .map(|v| ScalarValue::Int64(Some(v))),
+            }
+        }
+        other => Some(other.clone()),
+    }
+}
+
 /// A length-1 sum array (see [`column_sum`]) times `by`: the sum of a
 /// column that holds one value `by` times. `None` past the sum's type, as
 /// [`column_sum`] gives for a total it cannot hold. A float product need not
@@ -7324,12 +7392,10 @@ pub(crate) fn column_sum(cols: &[ArrayRef]) -> Option<ArrayRef> {
 /// constant column's statistics are checked against the column's own before
 /// they are relied on ([`ConstantColumns::of_stats`]).
 pub(crate) fn scale_sum(sum: &ArrayRef, by: u64) -> Option<ArrayRef> {
+    if let Some(total) = signed_sum_total(sum) {
+        return signed_sum_array(total.checked_mul(i128::from(by))?);
+    }
     match sum.data_type() {
-        DataType::Int64 => {
-            let v = sum.as_any().downcast_ref::<Int64Array>()?.value(0);
-            let total = i64::try_from(i128::from(v).checked_mul(i128::from(by))?).ok()?;
-            Some(Arc::new(Int64Array::from(vec![total])) as ArrayRef)
-        }
         DataType::UInt64 => {
             let v = sum.as_any().downcast_ref::<UInt64Array>()?.value(0);
             let total = u64::try_from(u128::from(v).checked_mul(u128::from(by))?).ok()?;
@@ -7339,16 +7405,14 @@ pub(crate) fn scale_sum(sum: &ArrayRef, by: u64) -> Option<ArrayRef> {
     }
 }
 
-/// Add two length-1 sum arrays of the same type (see [`column_sum`]).
-/// `None` on type mismatch or `Int64`/`UInt64` overflow. Shared with
-/// the SQL provider's cross-segment statistics fold.
+/// Add two length-1 sum arrays of the same kind (see [`column_sum`]): two
+/// signed sums, either type, add in `i128`. `None` on a kind mismatch or
+/// overflow. Shared with the SQL provider's cross-segment statistics fold.
 pub(crate) fn add_sum_arrays(a: &ArrayRef, b: &ArrayRef) -> Option<ArrayRef> {
+    if let (Some(x), Some(y)) = (signed_sum_total(a), signed_sum_total(b)) {
+        return signed_sum_array(x.checked_add(y)?);
+    }
     match (a.data_type(), b.data_type()) {
-        (DataType::Int64, DataType::Int64) => {
-            let x = a.as_any().downcast_ref::<Int64Array>()?.value(0);
-            let y = b.as_any().downcast_ref::<Int64Array>()?.value(0);
-            Some(Arc::new(Int64Array::from(vec![x.checked_add(y)?])) as ArrayRef)
-        }
         (DataType::UInt64, DataType::UInt64) => {
             let x = a.as_any().downcast_ref::<UInt64Array>()?.value(0);
             let y = b.as_any().downcast_ref::<UInt64Array>()?.value(0);
@@ -7363,17 +7427,15 @@ pub(crate) fn add_sum_arrays(a: &ArrayRef, b: &ArrayRef) -> Option<ArrayRef> {
     }
 }
 
-/// `a` less `b`, two length-1 integer sums of the same type (see
+/// `a` less `b`, two length-1 integer sums of the same kind (see
 /// [`column_sum`]): the sum of the values `a` added up that `b` did not.
-/// `None` on a type mismatch, a float sum (whose difference is not the sum
+/// `None` on a kind mismatch, a float sum (whose difference is not the sum
 /// of the rest), or overflow.
 pub(crate) fn sub_sum_arrays(a: &ArrayRef, b: &ArrayRef) -> Option<ArrayRef> {
+    if let (Some(x), Some(y)) = (signed_sum_total(a), signed_sum_total(b)) {
+        return signed_sum_array(x.checked_sub(y)?);
+    }
     match (a.data_type(), b.data_type()) {
-        (DataType::Int64, DataType::Int64) => {
-            let x = a.as_any().downcast_ref::<Int64Array>()?.value(0);
-            let y = b.as_any().downcast_ref::<Int64Array>()?.value(0);
-            Some(Arc::new(Int64Array::from(vec![x.checked_sub(y)?])) as ArrayRef)
-        }
         (DataType::UInt64, DataType::UInt64) => {
             let x = a.as_any().downcast_ref::<UInt64Array>()?.value(0);
             let y = b.as_any().downcast_ref::<UInt64Array>()?.value(0);
@@ -7381,6 +7443,30 @@ pub(crate) fn sub_sum_arrays(a: &ArrayRef, b: &ArrayRef) -> Option<ArrayRef> {
         }
         _ => None,
     }
+}
+
+/// Length-1 sums as one section group keeps them, all of one type: signed
+/// sums as `Int64` while every one fits, all widened to [`SIGNED_SUM_TYPE`]
+/// once one doesn't, so an engine that reads only `Int64` sums reads every
+/// group whose sums fit; any other sum unchanged.
+pub(crate) fn group_sums(sums: Vec<Option<ArrayRef>>) -> Vec<Option<ArrayRef>> {
+    let widen = sums
+        .iter()
+        .flatten()
+        .any(|sum| sum.data_type() == &SIGNED_SUM_TYPE);
+    if !widen {
+        return sums;
+    }
+    sums.into_iter()
+        .map(|sum| {
+            sum.map(|sum| match sum.data_type() {
+                DataType::Int64 => signed_sum_total(&sum)
+                    .and_then(decimal_sum_array)
+                    .unwrap_or(sum),
+                _ => sum,
+            })
+        })
+        .collect()
 }
 
 /// HyperLogLog distinct sketch over a column's non-null values.
@@ -10513,22 +10599,29 @@ mod tests {
         assert_eq!(cc.dim, 4);
     }
 
+    /// A signed sum as `i128`, from either type it is kept in.
+    fn signed_at0(sum: &ArrayRef) -> i128 {
+        signed_sum_total(sum).expect("a signed sum")
+    }
+
     #[test]
     fn add_sum_arrays_handles_each_type_and_overflow() {
         use arrow_array::{Float64Array, Int64Array, UInt64Array};
-        // Int64 + Int64.
-        let r = add_sum_arrays(
-            &(Arc::new(Int64Array::from(vec![3])) as ArrayRef),
-            &(Arc::new(Int64Array::from(vec![4])) as ArrayRef),
-        )
-        .expect("int sum");
+        let int64 = |v: i64| Arc::new(Int64Array::from(vec![v])) as ArrayRef;
+        // Signed sums add in i128, whichever type each side was kept in: an
+        // `Int64` sum written before beside an `i128` one.
+        let r = add_sum_arrays(&int64(3), &int64(4)).expect("int sum");
         assert_eq!(
-            r.as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("test")
-                .value(0),
-            7
+            r.data_type(),
+            &DataType::Int64,
+            "a sum that fits stays Int64"
         );
+        assert_eq!(signed_at0(&r), 7);
+        let wide = add_sum_arrays(&int64(i64::MAX), &int64(1)).expect("past i64");
+        assert_eq!(wide.data_type(), &SIGNED_SUM_TYPE);
+        assert_eq!(signed_at0(&wide), i128::from(i64::MAX) + 1);
+        let r = add_sum_arrays(&wide, &int64(-2)).expect("mixed types");
+        assert_eq!(signed_at0(&r), i128::from(i64::MAX) - 1);
         // UInt64 + UInt64.
         let r = add_sum_arrays(
             &(Arc::new(UInt64Array::from(vec![3u64])) as ArrayRef),
@@ -10559,16 +10652,60 @@ mod tests {
         );
         // Overflow → None.
         let r = add_sum_arrays(
-            &(Arc::new(Int64Array::from(vec![i64::MAX])) as ArrayRef),
-            &(Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            &(Arc::new(UInt64Array::from(vec![u64::MAX])) as ArrayRef),
+            &(Arc::new(UInt64Array::from(vec![1u64])) as ArrayRef),
         );
-        assert!(r.is_none(), "i64 overflow drops the stat");
+        assert!(r.is_none(), "u64 overflow drops the stat");
         // Type mismatch → None.
         let r = add_sum_arrays(
-            &(Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            &int64(1),
             &(Arc::new(UInt64Array::from(vec![1u64])) as ArrayRef),
         );
         assert!(r.is_none(), "type mismatch drops the stat");
+    }
+
+    /// A signed sum is kept exact past `i64`, subtracts and scales in
+    /// `i128`, and answers SQL `SUM`'s `Int64` only where it fits; a section
+    /// group keeps `Int64` sums until one doesn't fit, then widens them all.
+    #[test]
+    fn signed_sums_stay_exact_past_i64() {
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![i64::MAX, i64::MAX, -5]));
+        let sum = column_sum(&[values]).expect("a sum");
+        let exact = 2 * i128::from(i64::MAX) - 5;
+        assert_eq!(signed_at0(&sum), exact);
+        assert_eq!(sum.data_type(), &SIGNED_SUM_TYPE);
+        // A sum that fits is written as `Int64`, which an engine reading only
+        // `Int64` sums reads.
+        let fits =
+            column_sum(&[Arc::new(Int32Array::from(vec![1, -7, 40])) as ArrayRef]).expect("a sum");
+        assert_eq!(fits.data_type(), &DataType::Int64);
+        assert_eq!(signed_at0(&fits), 34);
+        let deleted = Arc::new(Int64Array::from(vec![i64::MAX])) as ArrayRef;
+        let live = sub_sum_arrays(&sum, &deleted).expect("less an Int64 sum");
+        assert_eq!(signed_at0(&live), i128::from(i64::MAX) - 5);
+        assert_eq!(
+            signed_at0(&scale_sum(&live, 3).expect("scaled")),
+            3 * (i128::from(i64::MAX) - 5)
+        );
+        let as_sql = |sum: &ArrayRef| {
+            signed_sum_value(&ScalarValue::try_from_array(sum, 0).expect("scalar"))
+        };
+        assert_eq!(as_sql(&sum), None, "past i64: the scan's to answer");
+        assert_eq!(as_sql(&live), Some(ScalarValue::Int64(Some(i64::MAX - 5))));
+        assert_eq!(live.data_type(), &DataType::Int64);
+        let small = Arc::new(Int64Array::from(vec![42])) as ArrayRef;
+        let kept = group_sums(vec![Some(Arc::clone(&small)), None]);
+        assert_eq!(
+            kept[0].as_ref().expect("a sum").data_type(),
+            &DataType::Int64
+        );
+        let widened = group_sums(vec![Some(small), Some(Arc::clone(&sum)), None]);
+        assert_eq!(
+            widened[0].as_ref().expect("a sum").data_type(),
+            &SIGNED_SUM_TYPE
+        );
+        assert_eq!(signed_at0(widened[0].as_ref().expect("a sum")), 42);
+        assert!(widened[2].is_none());
     }
 
     // ---- ManifestSnapshot::update-------------------------------------------

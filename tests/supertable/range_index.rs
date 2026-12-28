@@ -28,8 +28,8 @@ use datafusion::{
     prelude::{Expr, col, in_subquery, lit},
 };
 use infino::{
-    ColumnIndex, Connection, FieldPatch, IndexSpec, OptimizeOptions, SchemaPatch, connect,
-    runtime_metrics::op_stats::with_op_stats,
+    ColumnIndex, ConnectOptions, Connection, FieldPatch, IndexSpec, OptimizeOptions, SchemaPatch,
+    connect, connect_with, runtime_metrics::op_stats::with_op_stats,
 };
 use tempfile::TempDir;
 
@@ -578,11 +578,18 @@ fn assert_same_counts(db: &Connection, when: &str) {
     }
 }
 
+/// A connection at `path` whose SQL scans read no decoded-column cache: the
+/// tests below read the plan's scan, and a repeated statement would otherwise
+/// read the columns the cache kept from earlier ones.
+fn connect_pinned(path: &str) -> Connection {
+    connect_with(path, ConnectOptions::new().without_decoded_columns()).expect("connect")
+}
+
 #[test]
 fn a_range_indexed_table_answers_as_a_scan_does_through_deletes_compaction_and_reopen() {
     let dir = TempDir::new().expect("tempdir");
     let path = dir.path().to_str().expect("utf-8 path");
-    let db = connect(path).expect("connect");
+    let db = connect_pinned(path);
     create(&db);
     assert_same_answers(&db, QUERIES, "after load");
 
@@ -732,7 +739,7 @@ fn a_range_indexed_table_answers_as_a_scan_does_through_deletes_compaction_and_r
     assert_same_answers(&db, QUERIES, "after compaction");
 
     drop(db);
-    let reopened = connect(path).expect("reconnect");
+    let reopened = connect_pinned(path);
     assert_same_answers(&reopened, QUERIES, "after a reopen");
 }
 
@@ -842,7 +849,7 @@ fn a_range_index_follows_its_column_through_a_rename_and_not_into_a_reused_name(
 #[test]
 fn a_range_index_written_before_a_retype_answers_only_where_its_keys_still_hold() {
     let dir = TempDir::new().expect("tempdir");
-    let db = connect(dir.path().to_str().expect("utf-8 path")).expect("connect");
+    let db = connect_pinned(dir.path().to_str().expect("utf-8 path"));
     create(&db);
     let retype = SchemaPatch::new(vec![
         FieldPatch::named("day").with_type(DataType::Timestamp(TimeUnit::Nanosecond, None)),

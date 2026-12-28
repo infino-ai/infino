@@ -108,7 +108,11 @@ fn fixture_with(index: IndexSpec) -> (TempDir, Connection, Supertable) {
     let dir = TempDir::new().expect("tempdir");
     let db = connect_with(
         dir.path().join("db").to_str().expect("utf-8 path"),
-        ConnectOptions::new().with_read_consistency(Consistency::Strong),
+        // Pins the Parquet scan's reads: a repeated statement would otherwise
+        // read the columns the decoded-column cache kept from earlier ones.
+        ConnectOptions::new()
+            .with_read_consistency(Consistency::Strong)
+            .without_decoded_columns(),
     )
     .expect("connect");
     let table = db.create_table("t", schema(), index).expect("create_table");
@@ -668,7 +672,11 @@ fn one_file_fixture() -> (TempDir, Connection) {
     let dir = TempDir::new().expect("tempdir");
     let db = connect_with(
         dir.path().join("db").to_str().expect("utf-8 path"),
-        ConnectOptions::new().with_read_consistency(Consistency::Strong),
+        // Pins the Parquet scan's reads: a repeated statement would otherwise
+        // read the columns the decoded-column cache kept from earlier ones.
+        ConnectOptions::new()
+            .with_read_consistency(Consistency::Strong)
+            .without_decoded_columns(),
     )
     .expect("connect");
     let table = db
@@ -789,7 +797,11 @@ fn several_files_fixture() -> (TempDir, Connection) {
     let dir = TempDir::new().expect("tempdir");
     let db = connect_with(
         dir.path().join("db").to_str().expect("utf-8 path"),
-        ConnectOptions::new().with_read_consistency(Consistency::Strong),
+        // Pins the Parquet scan's reads: a repeated statement would otherwise
+        // read the columns the decoded-column cache kept from earlier ones.
+        ConnectOptions::new()
+            .with_read_consistency(Consistency::Strong)
+            .without_decoded_columns(),
     )
     .expect("connect");
     let table = db
