@@ -13633,6 +13633,23 @@ pub(crate) mod tests {
                 .any(|column| column.distinct_count == scan.num_rows),
             "{scan:?}"
         );
+        // `late` keeps one row, fewer than the table's three NULL tags: the tag's null count is
+        // capped at that row.
+        let tags = "SELECT _id, tag FROM supertable WHERE text_match(title, 'late')";
+        let scan = scan_statistics(&reader, tags);
+        assert_eq!(scan.num_rows, Precision::Inexact(1));
+        assert!(
+            scan.column_statistics
+                .iter()
+                .all(|column| column.null_count.get_value() <= Some(&1)),
+            "{scan:?}"
+        );
+        assert!(
+            scan.column_statistics
+                .iter()
+                .any(|column| column.null_count == scan.num_rows),
+            "{scan:?}"
+        );
         st.delete(col("title").eq(lit("error late")))
             .expect("delete");
         let kept: Vec<_> = NEGATION_ROWS
@@ -13673,6 +13690,46 @@ pub(crate) mod tests {
             scanned_rows(&table, &sql).await,
             Precision::Inexact(BUDGET_TEST_FILES - 1)
         );
+    }
+
+    #[test]
+    fn a_top_k_scan_and_a_scan_of_given_rows_estimate_the_rows_they_read() {
+        // 4 files of 100 rows, `seq` range-indexed, scanned with no filter:
+        //  - a top-k of 10 on `seq` reads the rows up to its cutoff, all in the first file: at
+        //    least the 10 and fewer than that file's 100;
+        //  - a scan handed rows 0 and 1 of the first file reads those 2.
+        // Each scan is built straight from the provider, as the planner's rules hand it the hint
+        // or the rows: run through SQL, a small table's top-k is answered before the scan. No
+        // column is read, so the top-k's rows go to the Parquet scan, not the exec that takes a
+        // few rows at once (whose count is exact).
+        let dir = TempDir::new().expect("tempdir");
+        let st = seq_table_ranged(&dir, 4, 100, &["seq".to_string()]);
+        let provider = provider_of(&st);
+        let rt = query_runtime();
+        let estimate = |provider: &SupertableProvider| -> Precision<usize> {
+            let ctx = SessionContext::new();
+            let plan = rt
+                .block_on(provider.scan(&ctx.state(), Some(&[]), &[], None))
+                .expect("scan");
+            leaf_statistics(plan).num_rows
+        };
+        let top_k = provider.with_top_k(TopKHint {
+            column: "seq".to_string(),
+            descending: false,
+            k: 10,
+            ties: false,
+            ties_by_id: false,
+            walk: None,
+            nulls_first: false,
+        });
+        let rows = estimate(&top_k);
+        assert!(
+            matches!(rows, Precision::Inexact(n) if (10..100).contains(&n)),
+            "{rows:?}"
+        );
+        let first = Arc::clone(&provider.manifest().superfiles[0]);
+        let given = provider.reading_rows(first, Arc::new(RoaringBitmap::from_iter([0, 1])));
+        assert_eq!(estimate(&given), Precision::Inexact(2));
     }
 
     #[test]
@@ -16432,6 +16489,16 @@ pub(crate) mod tests {
     }
 
     fn seq_table(dir: &TempDir, files: i64, rows: i64) -> Supertable {
+        seq_table_ranged(dir, files, rows, &[])
+    }
+
+    /// [`seq_table`] with `range_indexes` range-indexed.
+    fn seq_table_ranged(
+        dir: &TempDir,
+        files: i64,
+        rows: i64,
+        range_indexes: &[String],
+    ) -> Supertable {
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
         let schema = Arc::new(Schema::new(vec![
@@ -16441,7 +16508,8 @@ pub(crate) mod tests {
         let options =
             SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("title")], vec![])
                 .expect("options")
-                .with_storage(storage);
+                .with_storage(storage)
+                .with_range_indexes(range_indexes);
         let st = Supertable::create(options).expect("create");
         // One commit per file, `seq` counting up across them, `title` "even" or "odd" by `seq`.
         for file in 0..files {
