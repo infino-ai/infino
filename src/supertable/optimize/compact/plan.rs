@@ -160,9 +160,9 @@ pub(crate) struct InputWidths {
 }
 
 impl MergeMemory {
-    /// What a merge of `inputs` input files, `input_bytes` stored, writing
-    /// `output_bytes`, over `live_docs` rows is expected to hold once it is
-    /// running: its mapped inputs and output, what it charges to the
+    /// What a merge of `inputs` input files, `input_bytes` stored over
+    /// `input_rows` rows, writing `output_bytes` over the `live_docs` of them
+    /// left, is expected to hold once it is running: its mapped inputs and output, what it charges to the
     /// connection budget ([`Self::charge`]), and its column writers and
     /// input footers, which it holds uncharged. The host reading, not this,
     /// is what finally bounds how many run at once.
@@ -171,6 +171,7 @@ impl MergeMemory {
         input_bytes: u64,
         output_bytes: u64,
         live_docs: u64,
+        input_rows: u64,
         inputs: usize,
     ) -> u64 {
         let columns = match live_docs {
@@ -190,7 +191,10 @@ impl MergeMemory {
                 inputs,
                 input_bytes,
                 None,
-                InputWidths::default(),
+                InputWidths {
+                    input_rows: Some(input_rows),
+                    ..InputWidths::default()
+                },
             ))
             .saturating_add(columns)
             .saturating_add(self.training(live_docs))
@@ -216,7 +220,7 @@ impl MergeMemory {
     /// by up to this much.
     #[cfg(test)]
     pub(crate) fn admission_ahead(&self, job: &CompactionJob, widths: InputWidths) -> u64 {
-        let row = self.pass_row(job.live_docs, job.input_bytes, widths.decoded_row);
+        let row = self.pass_row(job.live_docs, job.input_bytes, widths);
         self.decoded_ahead(job.live_docs, row)
     }
 
@@ -241,7 +245,7 @@ impl MergeMemory {
         if live_docs == 0 {
             return 0;
         }
-        let row = self.pass_row(live_docs, input_bytes, widths.decoded_row);
+        let row = self.pass_row(live_docs, input_bytes, widths);
         // The decoded rows are given back once written, before the
         // postings are merged.
         self.decoded_rows_held(live_docs, row)
@@ -256,12 +260,16 @@ impl MergeMemory {
         self.row_bytes.saturating_add(stored / rows.max(1))
     }
 
-    /// What a merge holds of a row at once. A row decodes to `decoded_row`,
-    /// else to the table's null row plus its share of the stored bytes; a
-    /// wide table's rows pass [`PASS_FIELDS`] columns at a time, so only
-    /// that share of one is held.
-    fn pass_row(&self, live_docs: u64, input_bytes: u64, decoded_row: Option<u64>) -> u64 {
-        let row = decoded_row.unwrap_or_else(|| self.manifest_row(input_bytes, live_docs));
+    /// What a merge holds of a row at once. A row decodes to
+    /// `widths.decoded_row`, else to the table's null row plus its share of
+    /// the stored bytes, shared over every stored row, deleted ones among
+    /// them ([`InputWidths::input_rows`]); a wide table's rows pass
+    /// [`PASS_FIELDS`] columns at a time, so only that share of one is held.
+    fn pass_row(&self, live_docs: u64, input_bytes: u64, widths: InputWidths) -> u64 {
+        let rows = widths.input_rows.unwrap_or(live_docs);
+        let row = widths
+            .decoded_row
+            .unwrap_or_else(|| self.manifest_row(input_bytes, rows));
         let fields = self.fields.max(1);
         (u128::from(row) * u128::from(fields.min(PASS_FIELDS as u64)) / u128::from(fields)) as u64
     }
@@ -407,9 +415,16 @@ impl MergeMemory {
 
     /// Whether a merge of that shape is within [`Self::limit`]: its
     /// footprint, what the runner charges it at admission.
-    fn admits(&self, input_bytes: u64, output_bytes: u64, live_docs: u64, inputs: usize) -> bool {
+    fn admits(
+        &self,
+        input_bytes: u64,
+        output_bytes: u64,
+        live_docs: u64,
+        input_rows: u64,
+        inputs: usize,
+    ) -> bool {
         self.limit.is_none_or(|limit| {
-            self.footprint(input_bytes, output_bytes, live_docs, inputs) <= limit
+            self.footprint(input_bytes, output_bytes, live_docs, input_rows, inputs) <= limit
         })
     }
 }
@@ -508,6 +523,10 @@ pub struct CompactionJob {
     /// Rows the output will carry: the inputs' rows less their tombstones.
     /// An indexed merge keeps per-row bookkeeping for them.
     pub live_docs: u64,
+    /// Rows the inputs hold, deleted ones among them, which share
+    /// `input_bytes`. `None` for a job no compaction run planned, whose
+    /// rows are taken as `live_docs`.
+    pub input_rows: Option<u64>,
     /// Each input's rows less its tombstones, in `inputs`' order, so a job
     /// cut to some of its inputs carries theirs. Empty for a job no
     /// compaction run planned, whose inputs share `live_docs` by their rows.
@@ -892,6 +911,7 @@ fn push_job(
         estimated_output_bytes: pending.live_bytes,
         input_bytes: pending.raw_bytes,
         live_docs: pending.live_docs,
+        input_rows: Some(pending.raw_docs),
         merge_input_mb,
     });
     *pending = PendingJob::default();
@@ -906,6 +926,8 @@ struct PendingJob {
     live_bytes: u64,
     raw_bytes: u64,
     live_docs: u64,
+    /// Rows the inputs hold, deleted ones among them.
+    raw_docs: u64,
     /// Whether an input holds a column in a type the table has moved on
     /// from; the job then runs however small.
     stale_type: bool,
@@ -937,6 +959,7 @@ impl PendingJob {
                 self.raw_bytes + s.size_bytes,
                 self.live_bytes + s.live_bytes(),
                 self.live_docs + s.live_docs(),
+                self.raw_docs + s.n_docs,
                 self.members.len() + 1,
             )
     }
@@ -947,6 +970,7 @@ impl PendingJob {
         self.member_live_docs.push(s.live_docs());
         self.live_bytes += s.live_bytes();
         self.live_docs += s.live_docs();
+        self.raw_docs += s.n_docs;
         self.stale_type |= s.stale_type;
         self.reclaiming |= reclaim_due(s, full_bytes);
     }
@@ -988,6 +1012,7 @@ impl PendingJob {
                 estimated_output_bytes: self.live_bytes,
                 input_bytes: self.raw_bytes,
                 live_docs: self.live_docs,
+                input_rows: Some(self.raw_docs),
                 merge_input_mb,
             });
         }
@@ -1006,7 +1031,10 @@ pub(in crate::supertable::optimize::compact) mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::{config::CompactionSettings, superfile::builder::REORDER_MIN_DOCS};
+    use crate::{
+        config::CompactionSettings, superfile::builder::REORDER_MIN_DOCS,
+        supertable::optimize::compact::expected_merge_footprint,
+    };
 
     pub(in crate::supertable::optimize::compact) fn mib(n: u64) -> u64 {
         n * MIB
@@ -1029,6 +1057,15 @@ pub(in crate::supertable::optimize::compact) mod tests {
             birth_version: 0,
             stale_type: false,
         }
+    }
+
+    /// The rows `job`'s inputs hold among `stats`, deleted ones among them.
+    fn stored_rows(stats: &[SuperfileStats], job: &CompactionJob) -> u64 {
+        stats
+            .iter()
+            .filter(|s| job.inputs.contains(&s.superfile_id))
+            .map(|s| s.n_docs)
+            .sum()
     }
 
     /// Each job carries the memory budget of the run that planned it, so the
@@ -1585,7 +1622,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
             p.live_bytes + b.live_bytes(),
             p.live_docs + b.live_docs(),
         );
-        let bytes = wide.footprint(shape.0, shape.1, shape.2, 2);
+        let bytes = wide.footprint(shape.0, shape.1, shape.2, shape.2, 2);
         let footers = wide.input_footers(2);
         assert!(footers > 0, "guard: a wide table's footers are charged");
         let charged = wide.charge(shape.2, 2, shape.0, None, InputWidths::default());
@@ -1653,6 +1690,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
                 job.input_bytes,
                 job.estimated_output_bytes,
                 job.live_docs,
+                stored_rows(&segs, job),
                 job.inputs.len(),
             );
             assert!(
@@ -2234,6 +2272,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
                             job.input_bytes,
                             job.estimated_output_bytes,
                             job.live_docs,
+                            stored_rows(&stats, job),
                             job.inputs.len(),
                         )
                             <= memory.limit.unwrap_or(u64::MAX),
@@ -2248,7 +2287,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
             for s in full {
                 let due = deleted_at_least(s, RECLAIM_FULL_DELETED_PERCENT)
                     && s.size_bytes <= max_input_bytes
-                    && memory.admits(s.size_bytes, s.live_bytes(), s.live_docs(), 1);
+                    && memory.admits(s.size_bytes, s.live_bytes(), s.live_docs(), s.n_docs, 1);
                 let planned = job_of.contains_key(&s.superfile_id);
                 match s.size_bytes >= target_bytes {
                     true => prop_assert_eq!(planned, due, "{:?} in {:?}", s, job_of.get(&s.superfile_id)),
@@ -2434,6 +2473,29 @@ pub(in crate::supertable::optimize::compact) mod tests {
         let mut inputs = jobs[0].inputs.clone();
         inputs.sort();
         assert_eq!(inputs, vec![stats[0].superfile_id, stats[2].superfile_id]);
+    }
+
+    /// A full superfile with most of its rows deleted: its stored bytes are
+    /// shared over every stored row, so a merge limit its rewrite fits still
+    /// plans the rewrite, and the runner counts it within that limit too.
+    /// Shared over its live rows alone, each row would look twenty times its
+    /// size.
+    #[test]
+    fn a_mostly_deleted_superfile_is_sized_by_its_stored_rows() {
+        let file = seg(1, 100, 1_000, 950);
+        let shape = (file.size_bytes, file.live_bytes(), file.live_docs());
+        let unbounded = MergeMemory::default();
+        let by_stored = unbounded.footprint(shape.0, shape.1, shape.2, file.n_docs, 1);
+        let by_live = unbounded.footprint(shape.0, shape.1, shape.2, shape.2, 1);
+        assert!(by_live > by_stored, "guard: live rows alone size it larger");
+        let memory = MergeMemory {
+            limit: Some(by_stored + (by_live - by_stored) / 2),
+            ..unbounded
+        };
+        let jobs = select_within(from_ref(&file), &reclaim_cfg(), &memory);
+        assert_eq!(jobs.len(), 1, "the rewrite is planned: {jobs:?}");
+        assert_eq!(jobs[0].inputs, vec![file.superfile_id]);
+        assert_eq!(expected_merge_footprint(&jobs[0], &memory), by_stored);
     }
 
     /// What a reclaim writes has no deleted rows, so the next pass never

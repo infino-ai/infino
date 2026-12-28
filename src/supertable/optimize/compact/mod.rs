@@ -2502,6 +2502,7 @@ fn expected_merge_footprint(job: &CompactionJob, memory: &MergeMemory) -> u64 {
         job.input_bytes,
         job.estimated_output_bytes,
         job.live_docs,
+        job.input_rows.unwrap_or(job.live_docs),
         job.inputs.len(),
     )
 }
@@ -2663,7 +2664,14 @@ impl FooterReads {
             let options = &manifest.options;
             let (disk_cache, storage) = (options.disk_cache.as_ref(), options.storage.as_ref());
             let _permit = permits.acquire().await.expect("should not be closed");
-            let row = input_decoded_row(disk_cache, storage, &options.reader_pool, &entry, &schema);
+            let row = input_decoded_row(
+                disk_cache,
+                storage,
+                options.store.as_ref(),
+                &options.reader_pool,
+                &entry,
+                &schema,
+            );
             (id, row.await)
         });
         self.inputs.insert(task.id(), id);
@@ -2683,15 +2691,18 @@ impl FooterReads {
     }
 }
 
-/// `entry`'s decoded row, from its footer: the disk cache's open reader on a
-/// whole copy if it holds one, else the footer alone, read (a GET or two, or a
-/// local file's tail) and decoded once. A whole reader would also set up the
-/// file's indexes, tens of MB on a wide file, uncharged. Parsing a footer is
-/// compute, so it runs on `pool`: the reader pool, whose jobs are short reads,
-/// not the one merges and repacks fill. `None` when neither can be read.
+/// `entry`'s decoded row, from its footer: a reader already open on the whole
+/// file if there is one (the disk cache's, or on a table with no storage the
+/// store's, which holds every superfile's), else the footer alone, read (a GET
+/// or two, or a local file's tail) and decoded once. A whole reader would also
+/// set up the file's indexes, tens of MB on a wide file, uncharged. Parsing a
+/// footer is compute, so it runs on `pool`: the reader pool, whose jobs are
+/// short reads, not the one merges and repacks fill. `None` when none can be
+/// read.
 async fn input_decoded_row(
     disk_cache: Option<&Arc<DiskCacheStore>>,
     storage: Option<&Arc<dyn StorageProvider>>,
+    store: &dyn SuperfileReaderCache,
     pool: &ThreadPool,
     entry: &Arc<SuperfileEntry>,
     schema: &Arc<Schema>,
@@ -2702,7 +2713,13 @@ async fn input_decoded_row(
             decoded_row_bytes(&value_bytes_per_row(metadata), &schema, None)
         }
     };
-    let resident = match disk_cache.and_then(|cache| cache.resident_reader(&entry.uri)) {
+    let open = disk_cache
+        .and_then(|cache| cache.resident_reader(&entry.uri))
+        .or_else(|| match storage {
+            None => store.reader(&entry.uri).ok(),
+            Some(_) => None,
+        });
+    let resident = match open {
         Some(reader) => {
             let row = row.clone();
             run_on_pool(Some(pool), "compaction input footer", move || {
@@ -2810,7 +2827,7 @@ fn input_shapes(
                         as u64
                 }
             };
-            let manifest_row = memory.manifest_row(bytes, live_docs);
+            let manifest_row = memory.manifest_row(bytes, entry.n_docs);
             InputShape {
                 bytes,
                 live_docs,
@@ -2898,6 +2915,7 @@ fn job_part(job: &CompactionJob, shapes: &[InputShape], range: Range<usize>) -> 
         input_bytes: part.iter().map(|s| s.bytes).sum(),
         live_docs,
         input_live_docs: part.iter().map(|s| s.live_docs).collect(),
+        input_rows: part.iter().map(|s| s.widths.input_rows).sum(),
         merge_input_mb: job.merge_input_mb,
     }
 }
@@ -5933,6 +5951,7 @@ mod tests {
                 input_bytes: 1 << 30,
                 live_docs: 1_000_000,
                 input_live_docs: Vec::new(),
+                input_rows: None,
                 merge_input_mb: None,
             })
             .collect();
@@ -8956,6 +8975,7 @@ mod tests {
             input_bytes: 7,
             live_docs: 3,
             input_live_docs: Vec::new(),
+            input_rows: None,
             merge_input_mb: None,
         };
         let mapped = job.input_bytes + job.estimated_output_bytes;
@@ -9029,12 +9049,12 @@ mod tests {
             training_row_bytes: VECTOR_BYTES,
             ..MergeMemory::default()
         };
-        let held = |live_docs| memory.footprint(0, 0, live_docs, 1);
+        let held = |live_docs| memory.footprint(0, 0, live_docs, live_docs, 1);
         assert_eq!(held(0), 0);
         assert_eq!(held(ROWS), ROWS / 4 * VECTOR_BYTES);
         let most = PARALLEL_MERGE_MAX_ROWS as u64;
         assert_eq!(held(10 * most), held(most));
-        assert_eq!(MergeMemory::default().footprint(0, 0, ROWS, 1), 0);
+        assert_eq!(MergeMemory::default().footprint(0, 0, ROWS, ROWS, 1), 0);
     }
 
     #[test]
@@ -12020,6 +12040,8 @@ mod tests {
     const DICT_VALUE_BYTES: usize = 1_024;
     /// Distinct values of the dictionary table's text.
     const DICT_VALUES: usize = 4;
+    /// One in this many of a mostly deleted input's rows is left.
+    const MOSTLY_DELETED_KEEPS_ONE_IN: u64 = 20;
     /// Distinct hosts of the web-log table, few enough a row group stores
     /// them as a dictionary.
     const GATE_HOSTS: usize = 2_000;
@@ -12664,6 +12686,60 @@ mod tests {
             .expect("each footer is tried once");
         assert_eq!(remote.fired(), tried, "no footer is tried twice");
         assert_eq!(again, Some(forced));
+    }
+
+    /// Deleting rows from an input leaves its other rows as wide as they
+    /// were, so with no footer read its rows are guessed at the same width.
+    #[test]
+    fn deleted_rows_leave_an_inputs_guessed_row_as_wide() {
+        let dir = TempDir::new().expect("tempdir");
+        let (st, whole) = dictionary_table(&dir, &ConnectionMemoryBudget::measured());
+        let memory = st.merge_memory(None);
+        let entries = entries_of(&st, &whole);
+        let mostly_deleted = CompactionJob {
+            input_live_docs: (whole.input_live_docs.iter())
+                .map(|n| n / MOSTLY_DELETED_KEEPS_ONE_IN)
+                .collect(),
+            live_docs: whole.live_docs / MOSTLY_DELETED_KEEPS_ONE_IN,
+            ..whole.clone()
+        };
+        let row = |job| widest_row(&input_shapes(job, &entries, &memory, |_| None));
+        assert_eq!(row(&mostly_deleted), row(&whole));
+    }
+
+    /// A table with no storage holds every superfile's reader in its store,
+    /// so its inputs' footers are read from there: a check sizes its job from
+    /// them, without waiting for a forced pass.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_without_storage_sizes_its_jobs_from_the_readers_it_holds() {
+        let st = Supertable::create(dictionary_options()).expect("create");
+        for batch in dictionary_batches() {
+            let mut w = st.writer().expect("writer");
+            w.append(&batch).expect("append");
+            w.commit().expect("commit");
+        }
+        let superfiles = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .to_vec();
+        let job = whole_table_job(&superfiles);
+        let memory = st.merge_memory(None);
+        let (opens, mut reads) = (input_open_permits(), FooterReads::default());
+
+        let forced = job_footer_shapes(&st, &job, &memory, opens, true, &mut reads)
+            .await
+            .expect("a forced job is sized");
+        assert!(
+            widest_row(&forced) >= DICT_VALUE_BYTES as u64,
+            "sized from the footers, not the stored bytes"
+        );
+        let check = job_footer_shapes(&st, &job, &memory, opens, false, &mut reads);
+        let check = time::timeout(CHECK_STUCK, check)
+            .await
+            .expect("a check does not wait");
+        assert_eq!(check, Some(forced), "a check sizes the job as well");
     }
 
     /// A footer read that panics.
