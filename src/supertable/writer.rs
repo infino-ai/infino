@@ -9892,10 +9892,25 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     .map(move |(cell_id, source)| (shard_idx, cell_id, source))
             })
             .collect();
+        let threads = drain_pool.current_num_threads();
+        // Cells scoring or building now. A large cell's scoring takes its
+        // even share of the threads among them, rechecked at every chunk, so
+        // fewer cells than threads leave no thread idle and more never
+        // oversubscribe. Its workers past the share wait, and score again
+        // once it grows.
+        let cells_running = AtomicUsize::new(0);
+        struct Running<'a>(&'a AtomicUsize);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let build_one = |&(shard_idx, cell_id, source): &(usize, &u32, &DrainCellSource)| {
             let cell = match source {
                 DrainCellSource::Packed(cell) => cell.clone(),
                 DrainCellSource::Rows(spill) => {
+                    cells_running.fetch_add(1, Ordering::AcqRel);
+                    let _running = Running(&cells_running);
                     let _cell_span = detail_span!(
                         "drain_cell",
                         parent: &cell_build_span,
@@ -9906,8 +9921,6 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                         score_read_ms = tracing::field::Empty,
                         score_estimate_ms = tracing::field::Empty,
                         score_exact_ms = tracing::field::Empty,
-                        score_trim_ms = tracing::field::Empty,
-                        score_merge_ms = tracing::field::Empty,
                         sample_ms = tracing::field::Empty,
                         train_ms = tracing::field::Empty,
                         n_cent = tracing::field::Empty,
@@ -9922,14 +9935,17 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     // about to read anyway (before remove_files).
                     if let Some(cal) = width_law_ref {
                         let score_t0 = time::Instant::now();
-                        let profile = cal.score_cell(*cell_id, spill)?;
+                        let rows = spill.n_rows();
+                        let most = opann::width_law_score_workers(rows, threads, 1);
+                        let profile = cal.score_cell(*cell_id, spill, most, || {
+                            let cells = cells_running.load(Ordering::Acquire);
+                            opann::width_law_score_workers(rows, threads, cells)
+                        })?;
                         record("score_ms", score_t0.elapsed().as_millis() as u64);
                         record("score_pool_queries", profile.pool_queries as u64);
                         record("score_read_ms", profile.read.as_millis() as u64);
                         record("score_estimate_ms", profile.estimate.as_millis() as u64);
                         record("score_exact_ms", profile.exact.as_millis() as u64);
-                        record("score_trim_ms", profile.trim.as_millis() as u64);
-                        record("score_merge_ms", profile.merge.as_millis() as u64);
                     }
                     let cell = build_spilled_packed_cell_from_rows(
                         scratch,
@@ -9975,9 +9991,10 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // the page cache keeps charged to this process, so a pool's worth of
         // large cells can pass the process's memory limit and stall every
         // thread reclaiming pages.
-        // A cell calibrated before it builds holds its calibration's read
-        // wave first, on threads of the same pool.
-        let calibration_threads = width_law_ref.map(|_| drain_pool.current_num_threads());
+        // A cell calibrated before it builds is scored first, from its own
+        // task's thread and up to its share of the others, charged per
+        // worker.
+        let score_threads = width_law_ref.map(|_| threads);
         let built_cells: Vec<(usize, u32, SpilledPackedCell)> = match drain_memory_budget() {
             Some(budget) => {
                 info!(
@@ -9989,9 +10006,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     drain_pool,
                     &cell_tasks,
                     budget,
-                    |&(_, _, source)| {
-                        drain_cell_build_bytes(source, &vector_config, calibration_threads)
-                    },
+                    |&(_, _, source)| drain_cell_build_bytes(source, &vector_config, score_threads),
                     build_one,
                 )?
             }
@@ -11244,13 +11259,13 @@ fn drain_memory_budget() -> Option<u64> {
 
 /// The most memory building `source` holds at once (see
 /// [`cell_build_peak_bytes`]); a cell already packed costs nothing. A cell
-/// the width law is calibrated on (`calibration_threads` is the scoring
-/// pool's width) first holds a read wave of decoded rows
-/// ([`opann::width_law_wave_rows`]), so it costs the larger of the two.
+/// the width law is calibrated on is scored first, by as many workers as
+/// `score_threads` allow ([`opann::width_law_scoring_bytes`] each), so it
+/// costs the larger of the two.
 fn drain_cell_build_bytes(
     source: &DrainCellSource,
     vector_config: &VectorConfig,
-    calibration_threads: Option<usize>,
+    score_threads: Option<usize>,
 ) -> u64 {
     match source {
         DrainCellSource::Packed(_) => 0,
@@ -11263,11 +11278,16 @@ fn drain_cell_build_bytes(
                 spill.rerank_codec(),
             );
             let build = cell_build_peak_bytes(cell_config.dim, n_cent, rows, row_bytes);
-            let calibration = calibration_threads.map_or(0, |threads| {
-                (opann::width_law_wave_rows(rows, threads) as u64)
-                    .saturating_mul(materialized_row_bytes(spill.dim(), spill.rerank_codec()))
+            let scoring = score_threads.map_or(0, |threads| {
+                let workers = opann::width_law_score_workers(rows, threads, 1) as u64;
+                opann::width_law_scoring_bytes(
+                    rows,
+                    spill.dim(),
+                    materialized_row_bytes(spill.dim(), spill.rerank_codec()),
+                )
+                .saturating_mul(workers)
             });
-            build.max(calibration)
+            build.max(scoring)
         }
     }
 }
