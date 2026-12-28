@@ -945,6 +945,76 @@ mod tests {
         runtime.block_on(poll).expect("the long poll ended");
     }
 
+    /// An ask whose every round reaches a worker that had not collected still ends within its
+    /// cap: a held worker runs no query work, so rounds that keep making progress, each running to
+    /// the round's cap, do not run on for all the rounds an ask may send. All but one worker are
+    /// stuck in long polls, let go one at a time more often than a round's cap, so each round
+    /// reaches the worker let go during it, and the last lets go long after the ask's cap.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    #[test]
+    fn an_ask_whose_every_round_reaches_a_worker_ends_within_its_cap() {
+        const WORKERS: usize = 24;
+        const ROUND_CAP: Duration = Duration::from_millis(150);
+        const LET_GO_EVERY: Duration = Duration::from_millis(100);
+        /// Far under the rounds' own run were they uncapped, about one let-go per stuck worker.
+        const ENDS_WITHIN: Duration = Duration::from_millis(600);
+        const HOLD: RoundHold = RoundHold {
+            stall: STALLED_ROUND_LONGEST,
+            longest: ROUND_CAP,
+            per_worker: Duration::ZERO,
+            rounds: COLLECT_WAKE_ROUNDS,
+        };
+        static ASKS: CollectAsks = CollectAsks::new(HOLD);
+        let runtime = Arc::new(
+            runtime::Builder::new_multi_thread()
+                .worker_threads(WORKERS)
+                .enable_all()
+                .thread_name("collect-cap")
+                .on_thread_park(|| ASKS.collect_if_asked())
+                .on_thread_unpark(|| ASKS.collect_if_asked())
+                .build()
+                .expect("runtime"),
+        );
+        let mut releases = Vec::new();
+        let mut polls = Vec::new();
+        for _ in 1..WORKERS {
+            let (stuck, is_stuck) = mpsc::channel::<()>();
+            let (release, held) = mpsc::channel::<()>();
+            polls.push(runtime.spawn(async move {
+                let _ = stuck.send(());
+                let _ = held.recv();
+            }));
+            is_stuck
+                .recv_timeout(BESIDE_WAITS)
+                .expect("a worker is in the long poll");
+            releases.push(release);
+        }
+        let letting_go = thread::spawn(move || {
+            for release in releases {
+                thread::sleep(LET_GO_EVERY);
+                drop(release);
+            }
+        });
+        let asked = ASKS.asked();
+        let started = Instant::now();
+        ASKS.ask(&runtime);
+        assert!(ASKS.asked() > asked, "the ask was raised");
+        let took = started.elapsed();
+        let ask_cap = ROUND_CAP * COLLECT_ASK_ROUND_CAPS;
+        assert!(
+            took <= ask_cap + ENDS_WITHIN,
+            "the rounds took {took:?}, past the ask's cap ({ask_cap:?})"
+        );
+        assert!(
+            ASKS.collected.load(Ordering::Acquire) < WORKERS,
+            "the ask ended before the last worker was let go"
+        );
+        letting_go.join().expect("every worker let go");
+        for poll in polls {
+            runtime.block_on(poll).expect("the long poll ended");
+        }
+    }
+
     /// Blocking work on a runtime worker leaves the worker's other tasks running: with one worker,
     /// a task spawned beside it still runs while the work waits on it.
     #[test]
