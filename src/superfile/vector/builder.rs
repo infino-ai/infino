@@ -1319,9 +1319,7 @@ fn materialized_centroids(
     // `CONSOLIDATED_CELL_ROWS_THRESHOLD`): consolidated cells take the
     // row-derived byte-target uncapped; everything below keeps the
     // legacy row-count cap so the 1M/10M cold-GET layout stays on the
-    // measured shape. Oversized fine-run splitting always runs — the
-    // cap alone does not stop k-means from parking 2×-skewed runs that
-    // flatten fine-first p=1 recall below 0.99.
+    // measured shape.
     let requested = effective_cell_n_cent(requested_n_cent, n_docs);
     // Rows joining a cell that already has fine clusters go to those clusters'
     // centroids instead of a set trained on these rows alone: a set trained per
@@ -1338,6 +1336,10 @@ fn materialized_centroids(
             cfg.rot_seed,
         );
     }
+    // A freshly trained set always has its oversized runs split: the cap alone
+    // does not stop k-means from leaving runs twice the target size, which
+    // drops recall below 0.99 when one cluster is read.
+    //
     // Keep the final assignments: `split_oversized_fine_runs`
     // consumes them for the first bound check so a balanced pack (the
     // common commit-cell case) does not pay a redundant full sample
