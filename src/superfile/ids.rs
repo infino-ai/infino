@@ -53,6 +53,12 @@ use crate::superfile::{
 /// enough that a block of sequential ids spans a narrow band of
 /// timestamps and counters.
 pub(crate) const BLOCK_DOCS: usize = 1024;
+/// Bits of an [`IdFilter`] per id it holds: about one other id in this many
+/// passes it. A power of two, and at least one `u64`.
+const ID_FILTER_BITS_PER_ID: usize = 64;
+/// Odd multiplier spreading an id's bits over the top of its hash: 2^64 over
+/// the golden ratio.
+const ID_FILTER_HASH: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Header size in bytes (four `u32` fields).
 const HEADER_BYTES: usize = 16;
 /// Per-block header size in bytes: two `u64` bases, two `u8` widths, a
@@ -392,10 +398,7 @@ fn decode_docs(
             sink(k, blk.id(hi, lo));
         }
     } else {
-        his.clear();
-        los.clear();
-        for_each_lane(hi_bytes, 0, blk.n_in_block, blk.hi_width, |v| his.push(v))?;
-        for_each_lane(lo_bytes, 0, blk.n_in_block, blk.lo_width, |v| los.push(v))?;
+        blk.unpack(bytes, his, los)?;
         for (k, &d) in docs.iter().enumerate() {
             let lane = d as usize % BLOCK_DOCS;
             if lane >= blk.n_in_block {
@@ -405,6 +408,48 @@ fn decode_docs(
         }
     }
     Some(())
+}
+
+/// Which ids a search is for, as one bit per hash of an id: an id whose bit is
+/// clear is not among them, one whose bit is set probably is.
+struct IdFilter {
+    words: Vec<u64>,
+    /// Keeps a hash's top bits, as many as number the filter's bits.
+    shift: u32,
+}
+
+impl IdFilter {
+    fn new(ids: &[i128]) -> Self {
+        let bits = (ids.len() * ID_FILTER_BITS_PER_ID)
+            .next_power_of_two()
+            .max(ID_FILTER_BITS_PER_ID);
+        let mut filter = Self {
+            words: vec![0; bits / u64::BITS as usize],
+            shift: u64::BITS - bits.ilog2(),
+        };
+        for &id in ids {
+            let (word, bit) = filter.slot(id);
+            filter.words[word] |= bit;
+        }
+        filter
+    }
+
+    /// The word and the bit in it that stand for `id`.
+    #[inline]
+    fn slot(&self, id: i128) -> (usize, u64) {
+        let halves = (id as u64) ^ ((id >> u64::BITS) as u64).rotate_left(u64::BITS / 2);
+        let at = halves.wrapping_mul(ID_FILTER_HASH) >> self.shift;
+        (
+            (at / u64::from(u64::BITS)) as usize,
+            1 << (at % u64::from(u64::BITS)),
+        )
+    }
+
+    #[inline]
+    fn may_hold(&self, id: i128) -> bool {
+        let (word, bit) = self.slot(id);
+        self.words[word] & bit != 0
+    }
 }
 
 /// A packed id sidecar over borrowed bytes.
@@ -483,6 +528,45 @@ impl<'a> PackedIds<'a> {
         resolved
     }
 
+    /// The lowest doc holding each of `wanted` (ascending, distinct), `None`
+    /// for an id no doc holds. One pass over the docs, each tested against an
+    /// [`IdFilter`] of `wanted`, so asking for more ids costs little more. A
+    /// block is unpacked only when its bounds could hold an id not found yet,
+    /// so ids that arrived in order cost a few blocks. The outer `None` is a
+    /// malformed block.
+    pub(crate) fn find(&self, wanted: &[i128]) -> Option<Vec<Option<u32>>> {
+        debug_assert!(wanted.is_sorted_by(|a, b| a < b));
+        let filter = IdFilter::new(wanted);
+        let mut found: Vec<Option<u32>> = vec![None; wanted.len()];
+        let mut missing = wanted.len();
+        let mut his: Vec<u64> = Vec::new();
+        let mut los: Vec<u64> = Vec::new();
+        for b in 0..self.n_blocks {
+            if missing == 0 {
+                break;
+            }
+            let blk = self.block(b)?;
+            let (lowest, highest) = blk.bounds();
+            let start = wanted.partition_point(|&id| id < lowest);
+            let end = wanted.partition_point(|&id| id <= highest);
+            if found[start..end].iter().all(Option::is_some) {
+                continue;
+            }
+            blk.unpack(self.bytes, &mut his, &mut los)?;
+            for (lane, (&hi, &lo)) in his.iter().zip(&los).enumerate() {
+                let id = blk.id(hi, lo);
+                if filter.may_hold(id)
+                    && let Ok(at) = wanted[start..end].binary_search(&id)
+                    && found[start + at].is_none()
+                {
+                    found[start + at] = Some((b * BLOCK_DOCS + lane) as u32);
+                    missing -= 1;
+                }
+            }
+        }
+        Some(found)
+    }
+
     /// Each block's lowest and highest possible `_id` ([`IdBlock::bounds`]),
     /// in block order, read from the block headers alone; `None` when a
     /// header is bad.
@@ -535,6 +619,16 @@ struct IdBlock {
 }
 
 impl IdBlock {
+    /// Every doc's two halves above the block's bases, in doc order, read
+    /// from the `bytes` the block was parsed from.
+    fn unpack(&self, bytes: &[u8], his: &mut Vec<u64>, los: &mut Vec<u64>) -> Option<()> {
+        his.clear();
+        los.clear();
+        let (hi, lo) = (&bytes[self.hi.clone()], &bytes[self.lo.clone()]);
+        for_each_lane(hi, 0, self.n_in_block, self.hi_width, |v| his.push(v))?;
+        for_each_lane(lo, 0, self.n_in_block, self.lo_width, |v| los.push(v))
+    }
+
     /// The lowest and highest id the block can hold, from its header: each
     /// half lies between its base and its base plus the largest offset its
     /// width packs. Every id of the block lies between the two. The whole
@@ -1008,6 +1102,48 @@ mod block_tests {
                 ((hi | lo) as i128).to_le_bytes()
             })
             .collect()
+    }
+
+    /// Every id is found on the lowest row that holds it, ids no row holds are
+    /// not found, and the answers line up with what was asked for.
+    #[test]
+    fn find_gives_the_lowest_row_of_every_id() {
+        let mut ids: Vec<i128> = raw_ids()
+            .chunks_exact(ID_SIDECAR_ENTRY_BYTES)
+            .map(|raw| i128::from_le_bytes(raw.try_into().expect("sixteen bytes")))
+            .collect();
+        // A repeat in a later block, and one inside a block.
+        ids[2 * BLOCK_DOCS + 5] = ids[7];
+        ids[20] = ids[10];
+        let raw: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        let packed = encode_packed(&raw);
+        let whole = PackedIds::open(&packed, ROWS).expect("whole sidecar");
+
+        let mut wanted = ids.clone();
+        // Below, above and between the ids held.
+        wanted.extend([i128::MIN, -1, 0, i128::MAX, (1i128 << 40) + 200_000]);
+        wanted.sort_unstable();
+        wanted.dedup();
+        let expected: Vec<Option<u32>> = wanted
+            .iter()
+            .map(|want| ids.iter().position(|id| id == want).map(|row| row as u32))
+            .collect();
+        assert_eq!(whole.find(&wanted), Some(expected.clone()));
+        // One at a time takes the early exit and the skipped blocks.
+        for (want, row) in wanted.iter().zip(&expected) {
+            assert_eq!(whole.find(&[*want]), Some(vec![*row]), "id {want}");
+        }
+        assert_eq!(whole.find(&[]), Some(Vec::new()));
+    }
+
+    /// A search that reaches a malformed block says so instead of reporting
+    /// the ids missing.
+    #[test]
+    fn find_reports_a_malformed_block() {
+        let mut packed = encode_packed(&raw_ids());
+        damage_block(&mut packed, 1);
+        let whole = PackedIds::open(&packed, ROWS).expect("the header is intact");
+        assert_eq!(whole.find(&[i128::MAX]), None);
     }
 
     /// A block read on its own, through the directory's range for it,

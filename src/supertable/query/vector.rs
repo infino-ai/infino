@@ -111,6 +111,7 @@ use crate::{
         error::{ReadError, VectorError},
         fts::reader::{BoolMode, QueryDict},
         id_space::{Admitted, row_bitmap},
+        reader::IdSidecar,
         vector::{
             cell_posting::EncodedCellRow,
             distance::{
@@ -136,7 +137,7 @@ use crate::{
             list::{CellRoutingParams, PartitionStrategy, RoutingRef},
         },
         opann::REPLICA_CLOSURE_DISTANCE_RATIO,
-        options::{GappedPlacementCell, GappedPlacementIndex},
+        options::{GappedPlacementCell, GappedPlacementIndex, SortedPlacementIndex},
         query::{
             SuperfileHit,
             candidate::{BranchesByWord, CandidatePlan, CandidateScope, RankScope, SetSpace},
@@ -150,7 +151,7 @@ use crate::{
             fts::{IndexedSuperfile, PlanLocations, memo_from_locations, memos_for_plan},
             provider::prune_leaves_for_filters,
             prune::{PruneLeaf, select_superfiles},
-            superfile_reader::OpenTierCounts,
+            superfile_reader::{OpenTierCounts, superfile_rows_tiered},
             widening::next_want,
         },
         reader_cache::ReadIntent,
@@ -2433,8 +2434,8 @@ async fn lookup_user_placements_in(
     }
 
     // Resolve ids still unplaced (they live in GAPPED superfiles) via a
-    // read-time cache: one immutable sorted `stable_id -> local` index per
-    // gapped superfile, keyed by (immutable) uri. Contiguous entries were
+    // read-time cache: one immutable `stable_id -> local` index per gapped
+    // superfile, keyed by (immutable) uri. Contiguous entries were
     // placed by arithmetic above and are never cached, so an all-contiguous
     // table caches nothing. A data change only builds the NEW superfiles;
     // unchanged ones stay cached and are never stale (#556).
@@ -2484,14 +2485,23 @@ async fn lookup_user_placements_in(
             gapped = cells.len(),
             unbuilt = cells.iter().filter(|(_, cell)| !cell.initialized()).count(),
         );
-        let built: Vec<(Arc<SuperfileEntry>, Arc<GappedPlacementIndex>)> = try_join_bounded(
-            cells.into_iter().map(|(entry, cell)| async move {
-                let index = cell
-                    .get_or_try_init(|| {
-                        build_gapped_placement_index(manifest, &entry, id_column, op_stats)
-                    })
-                    .await?;
-                Ok::<_, QueryError>((entry, Arc::clone(index)))
+        let found: Vec<(Arc<SuperfileEntry>, Vec<(i128, Option<u32>)>)> = try_join_bounded(
+            cells.into_iter().map(|(entry, cell)| {
+                let mut ids: Vec<i128> = in_span(&entry)
+                    .iter()
+                    .map(|&index| user_row_ids[index])
+                    .collect();
+                ids.dedup();
+                async move {
+                    let index = cell
+                        .get_or_try_init(|| {
+                            build_gapped_placement_index(manifest, &entry, id_column, op_stats)
+                        })
+                        .await?;
+                    let locals =
+                        find_locals(manifest, &entry, index, ids, id_column, op_stats).await?;
+                    Ok::<_, QueryError>((entry, locals))
+                }
             }),
             manifest.options.superfiles_in_flight,
         )
@@ -2501,10 +2511,11 @@ async fn lookup_user_placements_in(
         // superfiles — an updated row's tombstoned-old copy plus its live copy,
         // both physical rows to `read_ids_for_locals` — first-wins resolves it to
         // the same superfile the pre-cache full scan did.
-        for (entry, index) in &built {
+        for (entry, locals) in &found {
             for &i in in_span(entry) {
                 if placements[i].is_none()
-                    && let Some(local) = index.local_for(user_row_ids[i])
+                    && let Ok(at) = locals.binary_search_by_key(&user_row_ids[i], |&(id, _)| id)
+                    && let Some(local) = locals[at].1
                 {
                     placements[i] = Some((Arc::clone(entry), local));
                 }
@@ -2525,9 +2536,135 @@ fn id_values_from_batch(batch: &RecordBatch) -> Result<Vec<i128>, QueryError> {
         .ok_or_else(|| QueryError::Internal("_id column missing".into()))
 }
 
-/// Build one gapped superfile's sorted `stable_id -> local` index (#556): read
-/// its `_id` column once, then sort + dedup on the reader pool. Memoized per
-/// uri by the caller's single-flight cell.
+/// The local row in `entry` of each of `ids` (ascending, distinct), paired
+/// with it, found through `index`.
+async fn find_locals(
+    manifest: &ManifestSnapshot,
+    entry: &SuperfileEntry,
+    index: &GappedPlacementIndex,
+    ids: Vec<i128>,
+    id_column: &str,
+    op_stats: &Option<Arc<OpStatsCollector>>,
+) -> Result<Vec<(i128, Option<u32>)>, QueryError> {
+    let by_search = |sorted: &SortedPlacementIndex, ids: Vec<i128>| {
+        ids.into_iter()
+            .map(|id| (id, sorted.local_for(id)))
+            .collect()
+    };
+    let sidecar = match index {
+        GappedPlacementIndex::Sorted(sorted) => return Ok(by_search(sorted, ids)),
+        GappedPlacementIndex::Packed(kept) => match kept.get() {
+            Some(sidecar) => Ok(Some(sidecar.clone())),
+            None => {
+                let reader = open_rows_for_ids(manifest, entry).await?;
+                if let Some(stats) = op_stats {
+                    stats.add_planned_read_ranges(1);
+                }
+                let sidecar = reader.fetch_id_sidecar().await;
+                if let Ok(Some(sidecar)) = &sidecar {
+                    keep_unless_local(&reader, sidecar, kept);
+                }
+                sidecar
+            }
+        },
+    };
+    let found = match sidecar {
+        Ok(Some(sidecar)) => {
+            let ids = ids.clone();
+            let (found, search_ns) = run_on_pool(
+                Some(&manifest.options.reader_pool),
+                "id sidecar search",
+                move || {
+                    op_stats::timed_section(|| {
+                        sidecar
+                            .find(&ids)
+                            .map(|locals| ids.into_iter().zip(locals).collect::<Vec<_>>())
+                    })
+                },
+            )
+            .await
+            .map_err(|e| QueryError::Internal(e.to_string()))?;
+            if let Some(stats) = op_stats {
+                stats.add_kernel_cpu_ns(search_ns);
+            }
+            found
+        }
+        Ok(None) => Err(ReadError::MalformedKv(
+            "the stable-id sidecar is gone".into(),
+        )),
+        Err(error) => Err(error),
+    };
+    match found {
+        Ok(found) => Ok(found),
+        // The column holds the same ids, so this lookup still answers.
+        Err(error) => {
+            warn!(
+                uri = ?entry.uri,
+                %error,
+                "finding rows through the _id column this time, the id sidecar could not be searched"
+            );
+            let sorted = sorted_placement_index(manifest, entry, id_column, op_stats).await?;
+            Ok(by_search(&sorted, ids))
+        }
+    }
+}
+
+/// Keep a copy of `sidecar` in `kept` when `reader`, which it was read from,
+/// would download it again: without a disk cache, past its budget, or once the
+/// file has left it.
+fn keep_unless_local(reader: &SuperfileReader, sidecar: &IdSidecar, kept: &OnceCell<IdSidecar>) {
+    if !reader.id_sidecar_is_local() {
+        // Another lookup may have kept the same bytes first.
+        let _ = kept.set(sidecar.detached());
+    }
+}
+
+/// Open `entry` to read its ids alone.
+async fn open_rows_for_ids(
+    manifest: &ManifestSnapshot,
+    entry: &SuperfileEntry,
+) -> Result<Arc<SuperfileReader>, QueryError> {
+    superfile_rows_tiered(
+        &manifest.options.store,
+        manifest.options.disk_cache.as_ref(),
+        manifest.options.storage.as_ref(),
+        &entry.uri,
+        &entry.storage_path(),
+        entry.subsection_offsets.as_ref(),
+        ReadIntent::Stream,
+    )
+    .await
+    .map(|(reader, _)| reader)
+    .map_err(QueryError::store)
+}
+
+/// Decide how one gapped superfile's rows are found by id (#556): through its
+/// packed id sidecar once that passes its checks, else through a sorted copy of
+/// its `_id` column. Memoized per uri by the caller's single-flight cell, so the
+/// checks run once.
+async fn build_gapped_placement_index(
+    manifest: &ManifestSnapshot,
+    entry: &SuperfileEntry,
+    id_column: &str,
+    op_stats: &Option<Arc<OpStatsCollector>>,
+) -> Result<Arc<GappedPlacementIndex>, QueryError> {
+    let reader = open_rows_for_ids(manifest, entry).await?;
+    if reader.id_sidecar_is_packed() && id_column == reader.id_column() {
+        let checked =
+            with_checked_sidecar(manifest, entry, &reader, op_stats, |sidecar, _| Ok(sidecar))
+                .await?;
+        if let Some(sidecar) = checked {
+            let kept = OnceCell::new();
+            keep_unless_local(&reader, &sidecar, &kept);
+            return Ok(Arc::new(GappedPlacementIndex::Packed(kept)));
+        }
+    }
+    let sorted = sorted_placement_index(manifest, entry, id_column, op_stats).await?;
+    Ok(Arc::new(GappedPlacementIndex::Sorted(sorted)))
+}
+
+/// One gapped superfile's sorted `stable_id -> local` index: read its `_id`
+/// column once, then sort + dedup on the reader pool.
 ///
 /// The index's RESIDENT bytes are deliberately not charged to the connection
 /// memory budget, only its transient build scratch is. The budget gates
@@ -2542,12 +2679,12 @@ fn id_values_from_batch(batch: &RecordBatch) -> Result<Vec<i128>, QueryError> {
 /// the accounted set. Resident cost is bounded by the live gapped corpus
 /// (~20 B/row) — the same proportional-to-corpus class as the transposed-code
 /// cache — and every entry is reconstructible from immutable bytes.
-async fn build_gapped_placement_index(
+async fn sorted_placement_index(
     manifest: &ManifestSnapshot,
     entry: &SuperfileEntry,
     id_column: &str,
     op_stats: &Option<Arc<OpStatsCollector>>,
-) -> Result<Arc<GappedPlacementIndex>, QueryError> {
+) -> Result<SortedPlacementIndex, QueryError> {
     let locals = Arc::new((0..entry.n_docs as u32).collect::<Vec<u32>>());
     // Every row, so never the inline region: it is stored per cell, so
     // reading all of it costs one small read per cell, each rounded up to a
@@ -2585,11 +2722,11 @@ async fn build_gapped_placement_index(
         }
         // Scratch is dead here; release before the index outlives it.
         drop(scratch);
-        GappedPlacementIndex::new(sorted_ids, sorted_locals)
+        SortedPlacementIndex::new(sorted_ids, sorted_locals)
     })
     .await
     .map_err(|e| QueryError::Internal(e.to_string()))?;
-    Ok(Arc::new(index))
+    Ok(index)
 }
 
 /// Resolve a stable row id from manifest span arithmetic when the superfile
@@ -2788,20 +2925,9 @@ async fn read_ids_for_locals(
     id_values_from_batch(&batch)
 }
 
-/// The `_id`s of `local_ids` from `reader`'s stable-id sidecar: one ranged
-/// read for the whole sidecar, decoded and checked on the reader pool
-/// (`IdSidecar::verified_ids`). `None` sends the caller to another source,
-/// which holds the same ids in the same row order:
-///
-///   - no sidecar, or one this table already found damaged;
-///   - the read failed: nothing is known about the sidecar's bytes, so it is
-///     not marked and a later read tries it again;
-///   - it does not decode or fails its checks: recorded in the table, so no
-///     later read fetches or warns about it again, through this reader or
-///     any that replaces it once the cache evicts this one.
-///
-/// A doc past the file's end is the caller's error, returned as such, and
-/// leaves the sidecar unmarked.
+/// The `_id`s of `local_ids` from `reader`'s stable-id sidecar, or `None` when
+/// [`with_checked_sidecar`] has none to give. A doc past the file's end is the
+/// caller's error, returned as such, and leaves the sidecar unmarked.
 async fn ids_from_sidecar(
     manifest: &ManifestSnapshot,
     entry: &SuperfileEntry,
@@ -2809,6 +2935,42 @@ async fn ids_from_sidecar(
     local_ids: &Arc<Vec<u32>>,
     op_stats: &Option<Arc<OpStatsCollector>>,
 ) -> Result<Option<Vec<i128>>, QueryError> {
+    let locals = Arc::clone(local_ids);
+    with_checked_sidecar(manifest, entry, reader, op_stats, move |_, every| {
+        locals
+            .iter()
+            .map(|&doc_id| {
+                every
+                    .get(doc_id as usize)
+                    .copied()
+                    .ok_or(ReadError::DocIdOutOfRange {
+                        doc_id,
+                        n_docs: every.len() as u64,
+                    })
+            })
+            .collect()
+    })
+    .await
+}
+
+/// What `take` makes of `reader`'s stable-id sidecar and the ids it decodes to:
+/// one ranged read for the whole sidecar, decoded and checked on the reader
+/// pool (`IdSidecar::verified_ids`), where `take` runs too. `None` sends the
+/// caller to another source, which holds the same ids in the same row order:
+///
+///   - no sidecar, or one this table already found damaged;
+///   - the read failed: nothing is known about the sidecar's bytes, so it is
+///     not marked and a later read tries it again;
+///   - it does not decode or fails its checks: recorded in the table, so no
+///     later read fetches or warns about it again, through this reader or
+///     any that replaces it once the cache evicts this one.
+async fn with_checked_sidecar<T: Send + 'static>(
+    manifest: &ManifestSnapshot,
+    entry: &SuperfileEntry,
+    reader: &SuperfileReader,
+    op_stats: &Option<Arc<OpStatsCollector>>,
+    take: impl FnOnce(IdSidecar, Vec<i128>) -> Result<T, ReadError> + Send + 'static,
+) -> Result<Option<T>, QueryError> {
     let damaged = &manifest.options.damaged_id_sidecars;
     if damaged.lock().is_ok_and(|set| set.contains(&entry.uri)) {
         return Ok(None);
@@ -2825,7 +2987,6 @@ async fn ids_from_sidecar(
             return Ok(None);
         }
     };
-    let locals = Arc::clone(local_ids);
     let metadata = reader.parquet_metadata();
     let id_column = reader.id_column().to_string();
     let id_range = (entry.id_min, entry.id_max);
@@ -2835,18 +2996,7 @@ async fn ids_from_sidecar(
         move || {
             op_stats::timed_section(|| {
                 let every = sidecar.verified_ids(&metadata, &id_column, id_range)?;
-                locals
-                    .iter()
-                    .map(|&doc_id| {
-                        every
-                            .get(doc_id as usize)
-                            .copied()
-                            .ok_or(ReadError::DocIdOutOfRange {
-                                doc_id,
-                                n_docs: every.len() as u64,
-                            })
-                    })
-                    .collect::<Result<Vec<i128>, ReadError>>()
+                take(sidecar, every)
             })
         },
     )
@@ -2856,11 +3006,11 @@ async fn ids_from_sidecar(
         stats.add_kernel_cpu_ns(decode_ns);
     }
     match decoded {
-        Ok(ids) => {
+        Ok(taken) => {
             if let Some(stats) = op_stats {
                 stats.add_planned_read_ranges(1);
             }
-            Ok(Some(ids))
+            Ok(Some(taken))
         }
         Err(error @ ReadError::DocIdOutOfRange { .. }) => Err(QueryError::from(error)),
         Err(error) => {
@@ -9311,7 +9461,7 @@ mod tests {
         path::Path,
         sync::{
             Arc, Mutex as StdMutex,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
 
@@ -9361,11 +9511,11 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
 
     use super::{
-        CellLayout, CentroidRouterGraph, IndexUnavailable, RABITQ_ADMIT_CELL_SHORTLIST_MIN,
-        REFILL_REQUESTS, ReadIntent, SCORE_COLUMN, ScanCandidate, VectorFilter,
-        VectorSearchOptions, admit_extension_round, admit_shortlist_window, allowed_cells,
-        apply_width_pin, assemble_flat_sections, assemble_hnsw_sections, build_centroid_router,
-        calibrated_query_for, cell_layout, cell_passes, cell_row_ranges,
+        CellLayout, CentroidRouterGraph, GappedPlacementIndex, IndexUnavailable,
+        RABITQ_ADMIT_CELL_SHORTLIST_MIN, REFILL_REQUESTS, ReadIntent, SCORE_COLUMN, ScanCandidate,
+        VectorFilter, VectorSearchOptions, admit_extension_round, admit_shortlist_window,
+        allowed_cells, apply_width_pin, assemble_flat_sections, assemble_hnsw_sections,
+        build_centroid_router, calibrated_query_for, cell_layout, cell_passes, cell_row_ranges,
         cells_ranked_by_fine_score, centroid_router_from_stored, centroid_router_walk,
         decode_centroid_router_section, dispatch, encode_centroid_router_section, filtered_k,
         filtered_route_k, free_column_slot, free_columns_unambiguous,
@@ -10945,6 +11095,8 @@ mod tests {
         sidecar: (u64, u64),
         fail: bool,
         reads: AtomicUsize,
+        /// Whether the source says its bytes need no download.
+        local: AtomicBool,
     }
 
     #[async_trait]
@@ -10965,6 +11117,10 @@ mod tests {
                 }
             }
             self.inner.range(start, len).await
+        }
+
+        fn is_local(&self, _start: u64, _len: u64) -> bool {
+            self.local.load(Ordering::Relaxed)
         }
     }
 
@@ -11047,6 +11203,7 @@ mod tests {
             sidecar: sidecar_range_of(&path),
             fail,
             reads: AtomicUsize::new(0),
+            local: AtomicBool::new(false),
         });
         let probe = Supertable::open(sidecar_test_options().with_storage(Arc::clone(&storage)))
             .expect("open");
@@ -11066,6 +11223,101 @@ mod tests {
             want,
             _dir: dir,
         }
+    }
+
+    /// The placement index `manifest`'s table keeps for its one file, by kind.
+    fn kept_placement(manifest: &ManifestSnapshot) -> &'static str {
+        let cache = block_on(manifest.options.gapped_id_placement_cache.lock());
+        let cell = cache
+            .entries
+            .get(&manifest.superfiles[0].uri)
+            .expect("the lookup kept an index");
+        match cell.get().expect("built").as_ref() {
+            GappedPlacementIndex::Packed(kept) if kept.get().is_none() => "in file",
+            GappedPlacementIndex::Packed(_) => "packed",
+            GappedPlacementIndex::Sorted(_) => "sorted",
+        }
+    }
+
+    /// With the file on the disk cache, rows are found in its own id sidecar
+    /// and no copy of the ids is kept.
+    #[test]
+    fn a_cached_file_keeps_no_ids_in_memory() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        write_sidecar_test_file(&storage);
+        let (st, _cache_dir) = open_cold(&storage);
+        let reader = st.reader().expect("reader");
+        let manifest = reader.manifest();
+        assert_places_every_row(manifest);
+        assert_eq!(kept_placement(manifest), "in file");
+    }
+
+    /// Without a disk cache the packed sidecar is kept, so later lookups read
+    /// nothing from storage. A sidecar that is damaged or cannot be read
+    /// leaves the sorted copy of the `_id` column. Every id lands on its row
+    /// each way.
+    #[test]
+    fn an_uncached_file_keeps_its_packed_ids_or_a_sorted_copy() {
+        type Damage = fn(&[u8], usize) -> Vec<u8>;
+        let cases: [(Option<Damage>, bool, &str); 4] = [
+            (None, false, "packed"),
+            (Some(with_damaged_id_block), false, "sorted"),
+            (Some(with_shifted_id_block), false, "sorted"),
+            (None, true, "sorted"),
+        ];
+        for (damage, fail, kept) in cases {
+            let SidecarTable {
+                st,
+                source,
+                want,
+                _dir: _keep_dir,
+                ..
+            } = table_over_sidecar_source(damage, fail);
+            let reader = st.reader().expect("reader");
+            let manifest = reader.manifest();
+            let mut reads = Vec::new();
+            for _ in 0..2 {
+                let placed = block_on(lookup_user_placements_by_id(manifest, &want, &None))
+                    .expect("placements");
+                let locals: Vec<u32> = placed.iter().map(|(_, local)| *local).collect();
+                assert_eq!(locals, (0..want.len() as u32).collect::<Vec<_>>(), "{kept}");
+                reads.push(source.reads.load(Ordering::Relaxed));
+            }
+            assert_eq!(kept_placement(manifest), kept);
+            assert_eq!(
+                reads[0], reads[1],
+                "{kept}: the second lookup read ids again"
+            );
+        }
+    }
+
+    /// While the file's bytes are local, its sidecar is searched where it is.
+    /// Once they are not, as after the cache evicts the file, the next lookup
+    /// downloads the sidecar once and later ones read what it kept.
+    #[test]
+    fn a_file_that_leaves_the_cache_keeps_its_packed_ids() {
+        let table = table_over_sidecar_source(None, false);
+        table.source.local.store(true, Ordering::Relaxed);
+        let reader = table.st.reader().expect("reader");
+        let manifest = reader.manifest();
+        let lookup = || {
+            let placed = block_on(lookup_user_placements_by_id(manifest, &table.want, &None))
+                .expect("placements");
+            let locals: Vec<u32> = placed.iter().map(|(_, local)| *local).collect();
+            assert_eq!(locals, (0..table.want.len() as u32).collect::<Vec<_>>());
+            table.source.reads.load(Ordering::Relaxed)
+        };
+        lookup();
+        assert_eq!(kept_placement(manifest), "in file");
+        let while_local = lookup();
+        assert_eq!(kept_placement(manifest), "in file");
+
+        table.source.local.store(false, Ordering::Relaxed);
+        assert_eq!(lookup(), while_local + 1, "downloaded once");
+        assert_eq!(kept_placement(manifest), "packed");
+        assert_eq!(lookup(), while_local + 1, "then read from what was kept");
     }
 
     /// A sidecar read that fails falls back to the `_id` column for that read
@@ -11243,6 +11495,7 @@ mod tests {
             sidecar: sidecar_range_of(&path),
             fail: false,
             reads: AtomicUsize::new(0),
+            local: AtomicBool::new(false),
         });
         let st = Supertable::open(
             sidecar_test_options()
