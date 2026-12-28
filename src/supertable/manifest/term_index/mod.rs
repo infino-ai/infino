@@ -132,6 +132,11 @@ use crate::{
 /// superfile data and manifest-parts prefixes.
 pub(crate) const STORAGE_PREFIX: &str = "term-index/";
 
+/// How long a retry trusts its own uploads before [`refresh_old_copies`] checks them. Longer than
+/// [`writer::REUSABLE_COPY_AGE`], so a commit that waits its turn does not upload its layer
+/// twice. Short enough to leave the commit about half of the reclaim grace to land.
+const LAYER_RECHECK_AGE: Duration = Duration::from_secs(2 * 60);
+
 /// Bytes of slices kept resident per table, whole or as block indexes,
 /// least recently used first out: about 64 whole slices, or the block
 /// indexes of thousands. Tier chunks and head levels each get a budget this
@@ -1546,11 +1551,6 @@ pub(crate) struct ReservedLayer {
     checked_at: Instant,
 }
 
-/// How long a retry trusts its own uploads before [`refresh_old_copies`] checks them. Longer than
-/// [`writer::REUSABLE_COPY_AGE`], so a commit that waits its turn does not upload its layer
-/// twice. Short enough to leave the commit about half of the reclaim grace to land.
-const LAYER_RECHECK_AGE: Duration = Duration::from_secs(2 * 60);
-
 /// Upload the object at `uri` again from its stored copy when that copy is old. An error when the
 /// copy is gone, or is not the bytes `hash` names.
 async fn refresh_old_copy(
@@ -1566,15 +1566,15 @@ async fn refresh_old_copy(
 }
 
 /// Upload again those of a retry's own `objects` that are old enough for another process's sweep to
-/// delete before a commit names them. `false` when one is gone or its bytes are wrong, and they
-/// have to be built again. Objects checked within [`LAYER_RECHECK_AGE`] are not checked again.
+/// delete before a commit names them. `false` when one is gone, damaged or cannot be checked, and
+/// they have to be built again. Objects checked within [`LAYER_RECHECK_AGE`] are not checked again.
 async fn refresh_old_copies(
     storage: &Arc<dyn StorageProvider>,
     checked_at: &mut Instant,
     objects: impl Iterator<Item = (String, ContentHash)>,
-) -> Result<bool, TermIndexError> {
+) -> bool {
     if checked_at.elapsed() < LAYER_RECHECK_AGE {
-        return Ok(true);
+        return true;
     }
     let now = Instant::now();
     let jobs = objects.map(|(uri, hash)| {
@@ -1584,12 +1584,12 @@ async fn refresh_old_copies(
     match run_bounded(SLICE_WRITE_CONCURRENCY, "object refresh", jobs).await {
         Ok(()) => {
             *checked_at = now;
-            Ok(true)
+            true
         }
-        Err(
-            TermIndexError::Storage(StorageError::NotFound { .. }) | TermIndexError::HashMismatch,
-        ) => Ok(false),
-        Err(error) => Err(error),
+        Err(error) => {
+            warn!(%error, "term index: could not refresh a retry's old objects; building them again");
+            false
+        }
     }
 }
 
@@ -1608,19 +1608,17 @@ impl KeptFold {
         mut self,
         storage: &Arc<dyn StorageProvider>,
         current: &Root,
-    ) -> Result<Option<Self>, TermIndexError> {
-        let Some(folded) = rebase(&self.folded, &self.prior, current) else {
-            return Ok(None);
-        };
+    ) -> Option<Self> {
+        let folded = rebase(&self.folded, &self.prior, current)?;
         // What the current root names is live, so no sweep deletes it.
         let live: HashSet<String> = object_uris(current).collect();
         let own = objects(&folded).filter(|(uri, _)| !live.contains(uri));
-        let recent = refresh_old_copies(storage, &mut self.checked_at, own).await?;
-        Ok(recent.then(|| Self {
+        let recent = refresh_old_copies(storage, &mut self.checked_at, own).await;
+        recent.then(|| Self {
             prior: current.clone(),
             folded,
             checked_at: self.checked_at,
-        }))
+        })
     }
 }
 
@@ -1641,10 +1639,7 @@ impl ReservedLayer {
     }
 
     /// [`refresh_old_copies`] of the layer's objects.
-    async fn refresh(
-        &mut self,
-        storage: &Arc<dyn StorageProvider>,
-    ) -> Result<bool, TermIndexError> {
+    async fn refresh(&mut self, storage: &Arc<dyn StorageProvider>) -> bool {
         let slices = self.bytes.slices.iter().map(|(h, _)| (slice_uri(h), *h));
         let tiers = self.bytes.tiers.iter().map(|(h, _)| (tier_uri(h), *h));
         refresh_old_copies(storage, &mut self.checked_at, slices.chain(tiers)).await
@@ -1769,7 +1764,7 @@ pub(crate) async fn prepare_reserved_run(
         }
         let base = root.superfiles.len() as u32;
         let reusable = match &mut segment.layer {
-            Some(reserved) if reserved.built_from(own) => reserved.refresh(storage).await?,
+            Some(reserved) if reserved.built_from(own) => reserved.refresh(storage).await,
             _ => false,
         };
         if !reusable {
@@ -16737,6 +16732,34 @@ mod tests {
         );
     }
 
+    /// A retry that cannot check its kept layer builds the layer again instead of failing the
+    /// commit.
+    #[tokio::test]
+    async fn a_retry_that_cannot_check_its_kept_layer_builds_it_again() {
+        let dir = TempDir::new().expect("tempdir");
+        let policy = BuildPolicy::default();
+        let (store_dir, local, prior) = store_with_base(&dir, &policy).await;
+        let own = [contribution(&dir, 9, &[("body", "kept", 1)])];
+        let mut kept = reserve_layer(&local, &own, &policy).await.expect("layer");
+        let uri = layer_uris(&kept).remove(0);
+        age_copy(&store_dir, &uri);
+        kept.checked_at = Instant::now()
+            .checked_sub(OLD_COPY_AGE)
+            .expect("the clock goes back");
+        let mut reserved = Some(kept);
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        faults.fail(FaultOp::Head, &uri, 1);
+        let faulty = Arc::clone(&faults) as Arc<dyn StorageProvider>;
+
+        append_reserved(&faulty, Some(prior), &own, &policy, &mut reserved, None)
+            .await
+            .expect("the commit goes on");
+
+        assert_eq!(faults.fired(), 1, "the check failed");
+        let stored = local.head(&uri).await.expect("stored");
+        assert!(!writer::is_old_copy(&stored), "written again");
+    }
+
     /// An old stored copy of a root is uploaded again when a commit writes that root.
     #[tokio::test]
     async fn an_old_stored_root_is_uploaded_again() {
@@ -16819,7 +16842,7 @@ mod tests {
                     .checked_sub(age)
                     .expect("the clock goes back"),
             };
-            kept.stack_on(&local, &current).await.expect("retry")
+            kept.stack_on(&local, &current).await
         };
 
         retry(writer::REUSABLE_COPY_AGE * 2).await.expect("kept");

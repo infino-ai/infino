@@ -267,6 +267,12 @@ use crate::{
 /// Multipart chunk size for large superfile uploads.
 const SUPERFILE_MULTIPART_PART_BYTES: usize = 8 * (1 << 20);
 
+/// Oldest a stored copy may be for a commit to name it without uploading it again. An object no
+/// manifest names can be deleted once the reclaim grace has passed since it was dropped, so the
+/// rest of that grace is what the commit has left to land. Not zero, so writers that keep cutting
+/// the same small object do not all upload it on every commit.
+pub(in crate::supertable) const REUSABLE_COPY_AGE: time::Duration = time::Duration::from_secs(30);
+
 /// Stable IDs fed to the streamed shard Parquet builder per Arrow batch.
 const DRAIN_ID_BATCH_ROWS: usize = 64 * 1024;
 
@@ -16436,7 +16442,7 @@ pub(in crate::supertable) async fn stamp_term_index(
                 if missing.is_empty() {
                     let kept = kept_fold.lock().expect("kept fold").take();
                     if let Some(kept) = kept
-                        && let Some(stacked) = kept.stack_on(storage, &root).await?
+                        && let Some(stacked) = kept.stack_on(storage, &root).await
                     {
                         info!("term index: a fold lost its publish to commits; stacked them on it");
                         let reference = write_fold(storage, kept_fold, stacked).await?;
@@ -19127,12 +19133,6 @@ pub(in crate::supertable) async fn put_content_at(
     let (reference, _) = put_or_find(storage, reference, bytes).await?;
     Ok(reference)
 }
-
-/// Oldest a stored copy may be for a commit to name it without uploading it again. An object no
-/// manifest names can be deleted once the reclaim grace has passed since it was dropped, so the
-/// rest of that grace is what the commit has left to land. Not zero, so writers that keep cutting
-/// the same small object do not all upload it on every commit.
-pub(in crate::supertable) const REUSABLE_COPY_AGE: time::Duration = time::Duration::from_secs(30);
 
 /// [`put_content_at`] for an object no manifest may name. A copy found stored may be one another
 /// process dropped and is about to delete, so one older than [`REUSABLE_COPY_AGE`] is uploaded
