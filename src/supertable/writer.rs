@@ -19440,8 +19440,7 @@ mod tests {
             mpsc::{self, RecvTimeoutError},
         },
         thread,
-        time::SystemTime,
-        time::{Duration, Instant, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     use arrow::{compute::concat_batches, ipc::reader::StreamReader};
