@@ -20,6 +20,7 @@ mod parquet58_files;
 mod phrase_prune;
 mod query_errors;
 mod query_surface;
+mod ranked_union;
 mod ranking_under_mutation;
 mod score_tolerance;
 mod signed_zeros;

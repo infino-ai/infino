@@ -1856,11 +1856,21 @@ fn between_range(between: &Between, range_cols: &RangeColumns) -> CandidatePlan 
 
 /// The key a column of `data_type` stores `value` under. `None` for a
 /// null, a NaN, or a literal the column's keys do not share — a timestamp
-/// of another unit, a negative value for an unsigned column, an integer a
-/// float cannot hold exactly.
+/// of another unit, one with a zone where the column has none or the other
+/// way round, a negative value for an unsigned column, an integer a float
+/// cannot hold exactly.
 pub(crate) fn literal_key(value: &ScalarValue, data_type: &DataType) -> Option<(KeyKind, u64)> {
     let kind = KeyKind::of(data_type)?;
     let key = |k| Some((kind, k));
+    // A time with no zone is a local clock reading, so its number is no instant
+    // to compare with a zoned one.
+    let value_type = value.data_type();
+    if let (DataType::Timestamp(_, literal_zone), DataType::Timestamp(_, column_zone)) =
+        (&value_type, data_type)
+        && literal_zone.is_some() != column_zone.is_some()
+    {
+        return None;
+    }
     match kind {
         KeyKind::Signed => {
             let v = match (value, data_type) {

@@ -33,6 +33,8 @@
 
 #[cfg(test)]
 use std::sync::mpsc;
+#[cfg(all(test, not(miri), feature = "mimalloc"))]
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{
     any::Any,
     cell::Cell,
@@ -44,12 +46,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
-};
-#[cfg(all(test, not(miri), feature = "mimalloc"))]
-use std::{
-    sync::{Mutex, MutexGuard, PoisonError},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -82,28 +79,87 @@ const IDLE_THREAD_KEEP_ALIVE: Duration = Duration::from_millis(100);
 /// workers it has not reached.
 const COLLECT_WAKE_ROUNDS: u32 = 20;
 
-/// How long a wake task holds the worker it ran on, so the round's other tasks go to other
-/// workers instead of all to the first one woken: the runtime wakes the worker that parked last,
-/// which is the one that just ran a task. A worker woken for the task has already collected on
-/// waking, so every task holds, whether it collected or not; the rounds stop once one reaches no
-/// worker that had not collected, so a worker stuck in a long poll costs the others one round.
-const COLLECT_WAKE_HOLD: Duration = Duration::from_millis(2);
+/// How long the shared query runtime's wake tasks go on holding their workers once no other task
+/// of their round has started and no collect is under way. A worker stuck in a long poll never
+/// starts its task, so this, with the round's cap, bounds what it costs the other workers: the
+/// round's wakes and collects and this stall, for each round until one reaches no worker that had
+/// not collected.
+const COLLECT_WAKE_STALL: Duration = Duration::from_millis(4);
 
-/// How long the waking thread gives a round's tasks to run before it counts who has collected.
-const COLLECT_ROUND_GAP: Duration = Duration::from_millis(6);
+/// Least the shared query runtime's wake tasks may hold their workers however the round goes on,
+/// so a round whose wakes keep arriving just inside [`COLLECT_WAKE_STALL`] still lets them go: well
+/// above the 13 ms a 32-worker round's wakes take on a host with every core busy.
+const COLLECT_ROUND_LONGEST: Duration = Duration::from_millis(50);
+
+/// What each worker adds to the shared query runtime's round cap: the runtime wakes its workers
+/// one after another and each collects before it takes its task, so a round with more workers
+/// takes longer. One wake on a host with every core busy and the collect of a few hundred MiB a
+/// worker freed, about 4 ms a GiB; a worker that freed more keeps the round to its cap, and
+/// the round after it, within the ask's cap, wakes the workers it left.
+const COLLECT_ROUND_PER_WORKER: Duration = Duration::from_millis(2);
+
+/// The shared query runtime's hold.
+const QUERY_WORKER_HOLD: RoundHold = RoundHold {
+    stall: COLLECT_WAKE_STALL,
+    longest: COLLECT_ROUND_LONGEST,
+    per_worker: COLLECT_ROUND_PER_WORKER,
+    rounds: COLLECT_WAKE_ROUNDS,
+};
+
+/// An ask's rounds all end within this many of its round caps, however many rounds still reach a
+/// worker that had not collected: a held worker runs no query work.
+const COLLECT_ASK_ROUND_CAPS: u32 = 4;
+
+/// How often a held wake task, and the waking thread, check whether the whole round has started.
+const COLLECT_WAIT_STEP: Duration = Duration::from_micros(100);
+
+/// How long a round's wake tasks hold the workers they ran on, waiting for the rest of the round
+/// to start. Each task holds its worker until every task of its round has started, so no worker
+/// runs two of them and the round reaches as many workers as it has tasks: a task that let its
+/// worker go sooner would hand the round's other tasks back to that worker, as the runtime wakes
+/// the worker that parked last. The runtime wakes its workers one after another, so a round takes
+/// as long as all those wakes, which on a host with far more threads than cores is milliseconds
+/// each.
+#[derive(Clone, Copy)]
+struct RoundHold {
+    /// A task lets its worker go once no other task of the round has started, and no collect has
+    /// been under way, for this long.
+    stall: Duration,
+    /// A task lets its worker go this long after its round began, however the round goes on, or
+    /// `per_worker` for each worker of the runtime if that is longer.
+    longest: Duration,
+    /// What each worker of the runtime adds to the round's cap.
+    per_worker: Duration,
+    /// The most rounds an ask sends before it gives up on the workers it has not reached.
+    rounds: u32,
+}
+
+impl RoundHold {
+    /// Longest a round of `workers` wake tasks holds its workers.
+    fn round_cap(self, workers: usize) -> Duration {
+        let per_workers = self
+            .per_worker
+            .saturating_mul(u32::try_from(workers).unwrap_or(u32::MAX));
+        self.longest.max(per_workers)
+    }
+}
 
 /// One runtime's asks for a forced collect of its workers' heaps, and the count of answers.
 pub(crate) struct CollectAsks {
     /// Raised to ask every worker for one forced collect of its own heap.
     epoch: AtomicU64,
+    /// The workers that began a collect since the epoch was last raised.
+    collecting: AtomicUsize,
     /// The workers that collected since the epoch was last raised.
     collected: AtomicUsize,
     /// Set while an ask's wake rounds run.
     waking: AtomicBool,
+    /// How long a round's wake tasks hold their workers.
+    hold: RoundHold,
 }
 
 /// The asks to the shared query runtime's workers.
-static QUERY_WORKER_ASKS: CollectAsks = CollectAsks::new();
+static QUERY_WORKER_ASKS: CollectAsks = CollectAsks::new(QUERY_WORKER_HOLD);
 
 /// Longest a test waits for an ask's wake rounds to end: far longer than all of them take.
 #[cfg(all(test, not(miri), feature = "mimalloc"))]
@@ -519,10 +575,11 @@ pub(crate) fn held_pool() -> (ThreadPool, mpsc::Sender<()>) {
 /// the worker collects, so a collect on the calling thread leaves most of what a statement's
 /// partitions freed in the process. A worker collects when it next parks or wakes; one that is
 /// already parked would not wake on its own, so a thread off the workers sends a round of wake
-/// tasks, one per worker, and another while the last one reached a worker that had not collected,
-/// up to [`COLLECT_WAKE_ROUNDS`]. A worker busy in a long poll is left to collect when it next
-/// parks. Returns at once; an ask while one is under way is covered by it. A no-op where the
-/// allocator does not keep freed memory per thread.
+/// tasks, one per worker, each holding its worker until the whole round has started, and another
+/// round while the last one reached a worker that had not collected, up to the hold's rounds,
+/// [`COLLECT_WAKE_ROUNDS`] on the shared query runtime. A worker busy in a long poll is left to collect when it next parks.
+/// Returns at once; an ask while one is under way is covered by it. A no-op where the allocator
+/// does not keep freed memory per thread.
 ///
 /// The count of workers that collected is reset before the ask is raised, so a worker finishing
 /// the previous ask in between counts twice and the rounds can end one worker early: that worker
@@ -534,11 +591,13 @@ pub(crate) fn collect_on_query_workers() {
 }
 
 impl CollectAsks {
-    const fn new() -> Self {
+    const fn new(hold: RoundHold) -> Self {
         Self {
             epoch: AtomicU64::new(0),
+            collecting: AtomicUsize::new(0),
             collected: AtomicUsize::new(0),
             waking: AtomicBool::new(false),
+            hold,
         }
     }
 
@@ -548,23 +607,32 @@ impl CollectAsks {
         if !HANDS_BACK_PER_THREAD || self.waking.swap(true, Ordering::AcqRel) {
             return;
         }
+        // `collected` first: a collect that counts its begin after `collecting` is cleared counts
+        // its end after `collected` is, so an ended collect never reads as under way.
         self.collected.store(0, Ordering::Release);
+        self.collecting.store(0, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::AcqRel);
         let workers = runtime.metrics().num_workers();
         let waker = Arc::clone(runtime);
         drop(runtime.spawn_blocking(move || {
+            let round_cap = self.hold.round_cap(workers);
+            let ask_ends = Instant::now() + round_cap.saturating_mul(COLLECT_ASK_ROUND_CAPS);
             let mut reached = self.collected.load(Ordering::Acquire);
-            for _ in 0..COLLECT_WAKE_ROUNDS {
-                if reached >= workers {
+            for _ in 0..self.hold.rounds {
+                if reached >= workers || Instant::now() >= ask_ends {
                     break;
                 }
+                let started = Arc::new(AtomicUsize::new(0));
+                let until = (Instant::now() + round_cap).min(ask_ends);
                 for _ in 0..workers {
+                    let started = Arc::clone(&started);
                     drop(waker.spawn(async move {
                         self.collect_if_asked();
-                        thread::sleep(COLLECT_WAKE_HOLD);
+                        started.fetch_add(1, Ordering::AcqRel);
+                        self.wait_for_round(&started, workers, until);
                     }));
                 }
-                thread::sleep(COLLECT_ROUND_GAP);
+                self.wait_for_round(&started, workers, until);
                 let now = self.collected.load(Ordering::Acquire);
                 if now == reached {
                     break;
@@ -589,8 +657,35 @@ impl CollectAsks {
         if SEEN.replace(epoch) == epoch {
             return;
         }
+        self.collecting.fetch_add(1, Ordering::AcqRel);
         collect_this_thread();
         self.collected.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Block until `started` reaches `tasks`, every task of a wake round, until none of them has
+    /// started and no collect has been under way for the hold's stall, or until `until`. A worker
+    /// collects as it wakes, before it takes its task, and the runtime wakes the next worker only
+    /// once it has, so a collect under way is the round going on, not a stall.
+    fn wait_for_round(&self, started: &AtomicUsize, tasks: usize, until: Instant) {
+        let progress = || {
+            (
+                started.load(Ordering::Acquire),
+                self.collecting.load(Ordering::Acquire),
+            )
+        };
+        let mut seen = progress();
+        let mut since = Instant::now();
+        while seen.0 < tasks && Instant::now() < until {
+            thread::sleep(COLLECT_WAIT_STEP);
+            let now = progress();
+            let under_way = now.1 > self.collected.load(Ordering::Acquire);
+            if now != seen || under_way {
+                seen = now;
+                since = Instant::now();
+            } else if since.elapsed() >= self.hold.stall {
+                break;
+            }
+        }
     }
 
     /// The asks raised so far, read once no ask's rounds run, so the next ask is not taken as
@@ -599,7 +694,7 @@ impl CollectAsks {
     fn asked(&self) -> u64 {
         let deadline = Instant::now() + ROUNDS_END_WITHIN;
         while self.waking.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(COLLECT_WAKE_HOLD);
+            thread::sleep(COLLECT_WAIT_STEP);
         }
         self.epoch.load(Ordering::Acquire)
     }
@@ -611,7 +706,7 @@ mod tests {
     use std::{fs, sync::atomic::AtomicUsize};
     use std::{
         sync::atomic::{AtomicBool, Ordering},
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use futures::FutureExt;
@@ -621,6 +716,50 @@ mod tests {
     /// How long blocking work waits for the task beside it: far longer than a spawned task takes to
     /// run on a free worker.
     const BESIDE_WAITS: Duration = Duration::from_secs(5);
+
+    /// Long enough for every wake of a round however busy the host, which a whole test run makes
+    /// milliseconds each, and well under the time a test gives an ask's rounds to end.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    const WHOLE_ROUND_WITHIN: Duration = Duration::from_secs(1);
+
+    /// Holds a round's wake tasks until every one has started, and sends one round: for a runtime
+    /// with no worker in a long poll, whose rounds need no stall to end, and whose one round must
+    /// reach every worker on its own.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    const ONE_WHOLE_ROUND: RoundHold = RoundHold {
+        stall: WHOLE_ROUND_WITHIN,
+        longest: WHOLE_ROUND_WITHIN,
+        per_worker: Duration::ZERO,
+        rounds: 1,
+    };
+
+    /// Most a round of the shared query runtime may hold its workers on a 32-worker host: a few
+    /// times what its wakes take with every core busy.
+    const QUERY_WORKER_HOLD_CEILING: Duration = Duration::from_millis(100);
+    /// The workers [`QUERY_WORKER_HOLD_CEILING`] is for.
+    const CEILING_WORKERS: usize = 32;
+    /// A host with many times [`CEILING_WORKERS`], whose rounds take that much longer.
+    const MANY_WORKERS: usize = 256;
+
+    /// Allowance for the waking thread to start and to spawn each round's tasks on a busy host, on
+    /// top of the rounds' own caps.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    const ROUNDS_START_WITHIN: Duration = Duration::from_secs(1);
+
+    /// Far past the time a test gives an ask's rounds to end, so rounds that end in time ended on
+    /// their stall.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    const STALLED_ROUND_LONGEST: Duration = Duration::from_secs(30);
+
+    /// Lets a round's wake tasks go once none of them has started for as long as a whole round's
+    /// wakes take on a busy host, and never on the cap: for a runtime with a worker in a long poll.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    const STALLED_ROUND: RoundHold = RoundHold {
+        stall: WHOLE_ROUND_WITHIN,
+        longest: STALLED_ROUND_LONGEST,
+        per_worker: Duration::ZERO,
+        rounds: COLLECT_WAKE_ROUNDS,
+    };
 
     /// Names one test's runtime threads. Linux keeps 15 characters.
     #[cfg(target_os = "linux")]
@@ -635,14 +774,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     const SHRINKS_WITHIN: Duration = Duration::from_secs(5);
 
-    /// An ask for a forced collect reaches every query worker, the parked ones too, and its rounds
-    /// end. The runtime is the test's own, built as the shared one is, so no other test's task can
-    /// hold one of its workers in a long poll, and its workers are parked before it asks, so only
-    /// the ask can wake them.
+    /// One round of wake tasks reaches every query worker, the parked ones too, and the round ends.
+    /// The runtime is the test's own, built as the shared one is, so no other test's task can hold
+    /// one of its workers in a long poll, and its workers are parked before it asks, so only the ask
+    /// can wake them. Its wake tasks hold their workers until the whole round has started, so the
+    /// count does not hang on how fast a busy host wakes threads; and it sends one round, so a task
+    /// that let its worker go early, leaving the round's other tasks to that worker, fails it rather
+    /// than being covered by later rounds.
     #[cfg(all(not(miri), feature = "mimalloc"))]
     #[test]
     fn a_forced_collect_reaches_every_query_worker() {
-        static ASKS: CollectAsks = CollectAsks::new();
+        static ASKS: CollectAsks = CollectAsks::new(ONE_WHOLE_ROUND);
         let runtime = build_query_runtime("collect-test", Some(&ASKS));
         let workers = runtime.metrics().num_workers();
         runtime.block_on(async {});
@@ -654,17 +796,223 @@ mod tests {
             !ASKS.waking.load(Ordering::Acquire),
             "the wake rounds ended"
         );
+        // A worker that took its task without parking collects when it parks after the round, and
+        // nothing else wakes a parked worker, so every worker collecting is the round's doing.
         let deadline = Instant::now() + BESIDE_WAITS;
-        // The rounds end once one reaches no new worker; a worker busy meanwhile collects when it
-        // next parks, and the last round's tasks still wake the parked ones.
         while ASKS.collected.load(Ordering::Acquire) < workers && Instant::now() < deadline {
-            thread::sleep(COLLECT_WAKE_HOLD);
+            thread::sleep(COLLECT_WAIT_STEP);
         }
         assert!(
             ASKS.collected.load(Ordering::Acquire) >= workers,
             "{} of {workers} workers collected",
             ASKS.collected.load(Ordering::Acquire)
         );
+    }
+
+    /// A worker stuck in a long poll never starts its wake task: the round's stall lets the rounds
+    /// end, long before the round's cap, and every other worker still collects. The stall is a
+    /// whole round's wakes on a busy host, not the shared runtime's, so the count does not hang on
+    /// how fast a busy host wakes threads.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    #[test]
+    fn a_worker_stuck_in_a_long_poll_lets_the_wake_rounds_end() {
+        static ASKS: CollectAsks = CollectAsks::new(STALLED_ROUND);
+        let runtime = build_query_runtime("collect-stuck", Some(&ASKS));
+        let workers = runtime.metrics().num_workers();
+        let (stuck, is_stuck) = mpsc::channel::<()>();
+        let (release, held) = mpsc::channel::<()>();
+        let poll = runtime.spawn(async move {
+            let _ = stuck.send(());
+            let _ = held.recv();
+        });
+        is_stuck
+            .recv_timeout(BESIDE_WAITS)
+            .expect("a worker is in the long poll");
+        let asked = ASKS.asked();
+        ASKS.ask(&runtime);
+        assert!(ASKS.asked() > asked, "the ask was raised");
+        assert!(
+            !ASKS.waking.load(Ordering::Acquire),
+            "the wake rounds ended on their stall while a worker was stuck"
+        );
+        assert_eq!(
+            ASKS.collected.load(Ordering::Acquire),
+            workers - 1,
+            "every worker but the stuck one collected"
+        );
+        drop(release);
+        runtime.block_on(poll).expect("the long poll ended");
+    }
+
+    /// The shared query runtime's hold waits out more than one check of the round, lets its wake
+    /// tasks go on the cap only after the stall has had its chance, holds a 32-worker host's query
+    /// workers too briefly to show in a query's latency, and gives a host with more workers a
+    /// longer round.
+    #[test]
+    fn the_query_workers_hold_stalls_and_is_capped() {
+        assert!(
+            QUERY_WORKER_HOLD.stall > COLLECT_WAIT_STEP,
+            "the stall outlasts one check of the round"
+        );
+        assert!(
+            QUERY_WORKER_HOLD.longest > QUERY_WORKER_HOLD.stall,
+            "the cap is past the stall"
+        );
+        assert!(
+            QUERY_WORKER_HOLD.round_cap(CEILING_WORKERS) <= QUERY_WORKER_HOLD_CEILING,
+            "a round of {CEILING_WORKERS} workers holds them at most {QUERY_WORKER_HOLD_CEILING:?}"
+        );
+        assert!(
+            QUERY_WORKER_HOLD.round_cap(MANY_WORKERS)
+                >= QUERY_WORKER_HOLD.round_cap(CEILING_WORKERS) * 4,
+            "the cap grows with the workers a round wakes one after another"
+        );
+        const { assert!(COLLECT_ASK_ROUND_CAPS > 1, "an ask has more than one round") };
+    }
+
+    /// A collect under way is the round going on: a round waits it out however long it takes,
+    /// rather than taking it for a stall and leaving the next parked worker unwoken.
+    #[test]
+    fn a_round_waits_out_a_collect_longer_than_its_stall() {
+        const STALL: Duration = Duration::from_millis(10);
+        const COLLECT_TAKES: Duration = Duration::from_millis(100);
+        static ASKS: CollectAsks = CollectAsks::new(RoundHold {
+            stall: STALL,
+            longest: Duration::from_secs(30),
+            per_worker: Duration::ZERO,
+            rounds: 1,
+        });
+        let started = Arc::new(AtomicUsize::new(0));
+        // The collect begins before the round waits, as a woken worker's does before its task
+        // can start, so the round does not hang on when a busy host runs this thread.
+        ASKS.collecting.fetch_add(1, Ordering::AcqRel);
+        let worker = {
+            let started = Arc::clone(&started);
+            thread::spawn(move || {
+                thread::sleep(COLLECT_TAKES);
+                ASKS.collected.fetch_add(1, Ordering::AcqRel);
+                started.fetch_add(1, Ordering::AcqRel);
+            })
+        };
+        let waited = Instant::now();
+        ASKS.wait_for_round(&started, 1, waited + Duration::from_secs(30));
+        assert!(
+            waited.elapsed() >= COLLECT_TAKES,
+            "the round waited {:?} for a {COLLECT_TAKES:?} collect",
+            waited.elapsed()
+        );
+        assert_eq!(started.load(Ordering::Acquire), 1, "the task started");
+        worker.join().expect("the worker ended");
+    }
+
+    /// With a worker stuck in a long poll, an ask through the shared query runtime's hold ends its
+    /// rounds within the ask's cap, and leaves the stuck worker uncollected.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    #[test]
+    fn the_query_workers_hold_ends_the_rounds_beside_a_stuck_worker() {
+        static ASKS: CollectAsks = CollectAsks::new(QUERY_WORKER_HOLD);
+        let runtime = build_query_runtime("collect-prod", Some(&ASKS));
+        let workers = runtime.metrics().num_workers();
+        let (stuck, is_stuck) = mpsc::channel::<()>();
+        let (release, held) = mpsc::channel::<()>();
+        let poll = runtime.spawn(async move {
+            let _ = stuck.send(());
+            let _ = held.recv();
+        });
+        is_stuck
+            .recv_timeout(BESIDE_WAITS)
+            .expect("a worker is in the long poll");
+        let asked = ASKS.asked();
+        let started = Instant::now();
+        ASKS.ask(&runtime);
+        assert!(ASKS.asked() > asked, "the ask was raised");
+        let took = started.elapsed();
+        assert!(
+            !ASKS.waking.load(Ordering::Acquire),
+            "the wake rounds ended while a worker was stuck"
+        );
+        let ask_cap =
+            QUERY_WORKER_HOLD.round_cap(workers) * COLLECT_ASK_ROUND_CAPS + ROUNDS_START_WITHIN;
+        assert!(
+            took <= ask_cap,
+            "the rounds took {took:?}, past the ask's cap ({ask_cap:?})"
+        );
+        assert!(
+            ASKS.collected.load(Ordering::Acquire) < workers,
+            "the stuck worker did not collect"
+        );
+        drop(release);
+        runtime.block_on(poll).expect("the long poll ended");
+    }
+
+    /// An ask whose every round reaches a worker that had not collected still ends within its
+    /// cap: a held worker runs no query work, so rounds that keep making progress, each running to
+    /// the round's cap, do not run on for all the rounds an ask may send. All but one worker are
+    /// stuck in long polls, let go one at a time more often than a round's cap, so each round
+    /// reaches the worker let go during it, and the last lets go long after the ask's cap.
+    #[cfg(all(not(miri), feature = "mimalloc"))]
+    #[test]
+    fn an_ask_whose_every_round_reaches_a_worker_ends_within_its_cap() {
+        const WORKERS: usize = 24;
+        const ROUND_CAP: Duration = Duration::from_millis(150);
+        const LET_GO_EVERY: Duration = Duration::from_millis(100);
+        /// Far under the rounds' own run were they uncapped, about one let-go per stuck worker.
+        const ENDS_WITHIN: Duration = Duration::from_millis(600);
+        const HOLD: RoundHold = RoundHold {
+            stall: STALLED_ROUND_LONGEST,
+            longest: ROUND_CAP,
+            per_worker: Duration::ZERO,
+            rounds: COLLECT_WAKE_ROUNDS,
+        };
+        static ASKS: CollectAsks = CollectAsks::new(HOLD);
+        let runtime = Arc::new(
+            runtime::Builder::new_multi_thread()
+                .worker_threads(WORKERS)
+                .enable_all()
+                .thread_name("collect-cap")
+                .on_thread_park(|| ASKS.collect_if_asked())
+                .on_thread_unpark(|| ASKS.collect_if_asked())
+                .build()
+                .expect("runtime"),
+        );
+        let mut releases = Vec::new();
+        let mut polls = Vec::new();
+        for _ in 1..WORKERS {
+            let (stuck, is_stuck) = mpsc::channel::<()>();
+            let (release, held) = mpsc::channel::<()>();
+            polls.push(runtime.spawn(async move {
+                let _ = stuck.send(());
+                let _ = held.recv();
+            }));
+            is_stuck
+                .recv_timeout(BESIDE_WAITS)
+                .expect("a worker is in the long poll");
+            releases.push(release);
+        }
+        let letting_go = thread::spawn(move || {
+            for release in releases {
+                thread::sleep(LET_GO_EVERY);
+                drop(release);
+            }
+        });
+        let asked = ASKS.asked();
+        let started = Instant::now();
+        ASKS.ask(&runtime);
+        assert!(ASKS.asked() > asked, "the ask was raised");
+        let took = started.elapsed();
+        let ask_cap = ROUND_CAP * COLLECT_ASK_ROUND_CAPS;
+        assert!(
+            took <= ask_cap + ENDS_WITHIN,
+            "the rounds took {took:?}, past the ask's cap ({ask_cap:?})"
+        );
+        assert!(
+            ASKS.collected.load(Ordering::Acquire) < WORKERS,
+            "the ask ended before the last worker was let go"
+        );
+        letting_go.join().expect("every worker let go");
+        for poll in polls {
+            runtime.block_on(poll).expect("the long poll ended");
+        }
     }
 
     /// Blocking work on a runtime worker leaves the worker's other tasks running: with one worker,

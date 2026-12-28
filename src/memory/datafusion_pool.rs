@@ -47,7 +47,10 @@ use datafusion::{
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
         session_state::SessionStateBuilder,
     },
-    physical_optimizer::optimizer::PhysicalOptimizer,
+    physical_optimizer::{
+        PhysicalOptimizerRule, optimizer::PhysicalOptimizer,
+        projection_pushdown::ProjectionPushdown,
+    },
     prelude::{SessionConfig, SessionContext},
 };
 use tracing::warn;
@@ -63,7 +66,9 @@ use crate::{
             json_paths_scan::JsonPathsIntoScan,
             limit_stage::StageLimitGathers,
             read_ahead_rule::ReadAheadUnderLimit,
+            requirements_hold::RestoreRequirements,
             scan_order::ScanOrderUnderLimit,
+            signed_zeros::ZerosInTopK,
             sorted_root::KeepSortedRoot,
             topk_row_filter::RowFilterUnderTopK,
             values_subquery::ValuesSubqueryRewrite,
@@ -84,6 +89,9 @@ struct ConnectionBudgetPool {
 /// Pool name for DataFusion 54's `MemoryPool::name` + `Display` (both required;
 /// used only in its diagnostics). The budget has no extra state worth printing.
 const POOL_NAME: &str = "ConnectionBudgetPool";
+
+/// Name of DataFusion's rule that hands the bounds of top-ks and joins to scans.
+const BOUNDS_PUSHDOWN: &str = "FilterPushdown(Post)";
 
 /// Unique-key fraction above which DataFusion abandons the partial
 /// (per-partition) pre-aggregation phase of a grouped aggregate. DataFusion's
@@ -312,12 +320,14 @@ pub(crate) fn budgeted_session_context(
     // reflects exactly the tables registered into the session.
     config.options_mut().catalog.information_schema = true;
 
-    // DataFusion's rules, with ours at both ends:
+    // DataFusion's rules, with ours before, between and after them:
     //  - `RowFilterUnderTopK` first, so DataFusion's filter pushdown sees the
     //    marked scans and drops their `FilterExec`.
     //  - `IdOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
     //    scans of kept columns, so the filter pushdown that hands a top-k's
     //    bound to the scan finds it already reading in id order.
+    //  - `RestoreRequirements` right after DataFusion's first projection
+    //    pushdown, which can leave a sort without a column it needs.
     //  - `RightSizeJoinBuild` after DataFusion's, for two reasons: its node
     //    passes no filter or projection down, so it must not be in the plan
     //    while DataFusion pushes those into a join's build side, and
@@ -345,12 +355,27 @@ pub(crate) fn budgeted_session_context(
     //  - `StageLimitGathers` after DataFusion's rules, once `EnforceDistribution`
     //    has split a filtered scan and `LimitPushdown` has set the gather's
     //    fetch, to start its partitions in two stages under a small `LIMIT`.
+    //  - `ZerosInTopK` right before DataFusion's last filter pushdown, once
+    //    every top-k is placed, so the scans are handed the bound it corrects.
     //  - `ReadAheadUnderLimit` last, once DataFusion has placed every limit,
     //    to mark the scans a `LIMIT` or top-k can stop early, so their
     //    read-ahead holds to what they read.
     let mut rules = PhysicalOptimizer::new().rules;
+    let pushdown = ProjectionPushdown::new();
+    let pushed = rules.iter().position(|rule| rule.name() == pushdown.name());
+    let pushed = pushed.ok_or_else(|| {
+        DataFusionError::Internal(format!("no optimizer rule is named {}", pushdown.name()))
+    })?;
+    rules.insert(pushed + 1, Arc::new(RestoreRequirements));
     rules.insert(0, Arc::new(RowFilterUnderTopK));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
+    let bounds_pushed = rules
+        .iter()
+        .rposition(|rule| rule.name() == BOUNDS_PUSHDOWN);
+    let bounds_pushed = bounds_pushed.ok_or_else(|| {
+        DataFusionError::Internal(format!("no optimizer rule is named {BOUNDS_PUSHDOWN}"))
+    })?;
+    rules.insert(bounds_pushed, Arc::new(ZerosInTopK));
     rules.push(Arc::new(RightSizeJoinBuild));
     rules.push(Arc::new(RightSizeSortInput));
     rules.push(Arc::new(JsonPathsIntoScan));

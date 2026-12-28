@@ -9,6 +9,8 @@ repos:
       - id: check-yaml
         args: [--allow-multiple-documents]
       - id: end-of-file-fixer
+        # Tables written by older releases are kept byte for byte.
+        exclude: ^tests/fixtures/
       - id: mixed-line-ending
       - id: trailing-whitespace
   - repo: https://github.com/pre-commit/pre-commit
