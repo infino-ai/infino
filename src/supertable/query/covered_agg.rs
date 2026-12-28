@@ -2029,7 +2029,7 @@ fn rewrite_grouped_count_from_postings(aggregate: &Aggregate) -> DfResult<Option
         .map(|field| field.name().clone())
         .collect();
     let table = provider.group_counts_table(with_values, key_fields, scan.filters.clone());
-    let mut columns: Vec<Expr> = names.iter().map(col).collect();
+    let mut columns: Vec<Expr> = names.iter().map(ident).collect();
     columns.push(col(GROUP_COUNTS_COUNT));
     debug!(keys = names.len(), "grouping counted from the postings");
     let plan = LogicalPlanBuilder::scan(

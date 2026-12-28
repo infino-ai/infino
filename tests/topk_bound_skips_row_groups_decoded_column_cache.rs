@@ -23,7 +23,8 @@ use datafusion::prelude::{col, lit};
 use infino::{
     FieldPatch, IndexSpec, SchemaPatch,
     arrow_array::{
-        Array, Decimal128Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+        Array, Decimal128Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
+        RecordBatch, StringArray,
     },
     arrow_schema::{DataType, Field, Schema},
     connect,
@@ -217,10 +218,12 @@ fn a_bound_from_above_skips_work_and_changes_no_answer() {
     let plain = Arc::new(Schema::new(vec![
         Field::new("seq", DataType::Int64, false),
         Field::new("spread", DataType::Int64, false),
+        Field::new("signed", DataType::Float64, false),
     ]));
     let with_late = Arc::new(Schema::new(vec![
         Field::new("seq", DataType::Int64, false),
         Field::new("spread", DataType::Int64, false),
+        Field::new("signed", DataType::Float64, false),
         Field::new("late", DataType::Int64, true),
     ]));
     let t = conn
@@ -233,6 +236,9 @@ fn a_bound_from_above_skips_work_and_changes_no_answer() {
         let mut columns: Vec<Arc<dyn Array>> = vec![
             Arc::new(Int64Array::from(seq.clone())),
             Arc::new(Int64Array::from(spread)),
+            Arc::new(Float64Array::from_iter_values(
+                seq.iter().map(|s| (s - total / 2) as f64),
+            )),
         ];
         let schema = if commit * 2 < groups {
             Arc::clone(&plain)
@@ -275,6 +281,11 @@ fn a_bound_from_above_skips_work_and_changes_no_answer() {
             &format!("SELECT late FROM t ORDER BY late {order} NULLS FIRST"),
             &[1, SMALL_K, reach],
         );
+
+        // The same by a float of both signs, whose bound also orders the zeros.
+        let sql = format!("SELECT seq FROM t ORDER BY signed {order} LIMIT {SMALL_K}");
+        let skipped = scan_metric(&conn, &sql, ROW_GROUPS_SKIPPED);
+        assert!(skipped >= 1.0, "skipped {skipped} row groups: {sql}");
 
         let sql = format!("SELECT seq FROM t ORDER BY seq {order} LIMIT {SMALL_K}");
         let plan = plan_lines(&conn, "EXPLAIN", &sql).join("\n");
