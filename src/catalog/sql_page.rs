@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Infino Authors
 
-//! A page of one table's rows, read without planning its statement.
+//! A page of one table's rows, a count, groups or totals of them, read without
+//! planning the statement.
 //!
 //! `SELECT a, b FROM t WHERE p [ORDER BY c] LIMIT k` asks for the first `k`
 //! live rows `p` keeps, by `c`, or in any order without one. Where few rows
@@ -13,6 +14,9 @@
 //! statement of any other shape, and any page the walk declines, is planned.
 //! Rows of equal sort values come in any order, which may differ from page to
 //! page.
+//!
+//! `SELECT k, SUM(a) FROM t WHERE p GROUP BY k` reads its few rows the same way
+//! and hands them to the aggregate a plan would run.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -25,9 +29,22 @@ use arrow::{
 use arrow_array::Int64Array;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::{
-    common::DFSchema,
-    execution::session_state::SessionState,
-    logical_expr::{Expr, lit},
+    common::{DFSchema, TableReference, float_semantics::has_float_leaf},
+    datasource::memory::MemorySourceConfig,
+    error::DataFusionError,
+    execution::{TaskContext, context::ExecutionProps, session_state::SessionState},
+    logical_expr::{
+        Expr, ExprSchemable,
+        expr::{AggregateFunction, AggregateFunctionParams},
+        expr_rewriter::unnormalize_col,
+        lit,
+        physical_planning_context::PhysicalPlanningContext,
+    },
+    physical_expr::{aggregate::LoweredAggregateBuilder, create_physical_expr},
+    physical_plan::{
+        ExecutionPlan,
+        aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy},
+    },
     sql::{
         parser::Statement as DFStatement,
         planner::IdentNormalizer,
@@ -47,12 +64,13 @@ use crate::{
     catalog::OpenedTable,
     error::datafusion_error,
     memory::past_process_limit,
-    runtime_metrics::op_stats,
+    runtime_metrics::op_stats::{self, OpStatsCollector},
     supertable::{
-        handle::Supertable as SupertableHandle,
+        error::QueryError,
+        handle::{Supertable as SupertableHandle, SupertableReader},
         query::{
-            exec::common::run_within_process_limit,
-            sorted::{SortKey, is_row_condition},
+            exec::common::{collect_plan_metered, run_within_process_limit},
+            sorted::{SortKey, is_row_condition, is_row_value},
             sql::{NamedColumns, SqlSchemas},
         },
     },
@@ -67,6 +85,14 @@ const COUNT_NAME: &str = "count(*)";
 /// takes about 4.4 KiB for each: 64 take 280 KiB, about a quarter of the 1 MiB a
 /// caller's thread may have.
 const MAX_NESTED_EXPRS: usize = 64;
+
+/// Most rows grouped, or totalled, without a plan: past it the statement's own
+/// time outweighs planning it.
+const MAX_GROUPED_ROWS: usize = 4096;
+
+/// The aggregates answered without a plan: those whose answer does not hang on
+/// the order of the rows, but for the last digits of a float.
+const GROUPED_CALLS: [&str; 5] = ["avg", "count", "max", "min", "sum"];
 
 #[cfg(test)]
 thread_local! {
@@ -83,10 +109,12 @@ thread_local! {
 pub(crate) enum PlainRead {
     Page(PlainPage),
     Count(PlainCount),
+    Groups(PlainGroups),
 }
 
 impl PlainRead {
-    /// `statement` as one, when it is a [`PlainPage`] or a [`PlainCount`].
+    /// `statement` as one, when it is a [`PlainPage`], a [`PlainCount`] or
+    /// [`PlainGroups`].
     /// `normalize` is the session's identifier normalization, which the planner
     /// applies to the same names.
     pub(crate) fn of(statement: &DFStatement, normalize: bool) -> Option<Self> {
@@ -103,7 +131,9 @@ impl PlainRead {
         let normalizer = IdentNormalizer::new(normalize);
         match plain_count(&select, &normalizer) {
             Some(count) => Some(Self::Count(count)),
-            None => plain_page(&select, &normalizer).map(Self::Page),
+            None => plain_page(&select, &normalizer)
+                .map(Self::Page)
+                .or_else(|| plain_groups(&select, &normalizer).map(Self::Groups)),
         }
     }
 
@@ -112,6 +142,7 @@ impl PlainRead {
         match self {
             Self::Page(page) => &page.table,
             Self::Count(count) => &count.table,
+            Self::Groups(groups) => &groups.table,
         }
     }
 }
@@ -151,11 +182,34 @@ pub(crate) struct PlainCount {
     name: String,
 }
 
+/// What `SELECT keys and aggregates FROM table [WHERE predicate] [GROUP BY keys]
+/// [LIMIT most]` asks for.
+#[derive(Debug)]
+pub(crate) struct PlainGroups {
+    table: String,
+    /// What it selects, each with the name it gives it, if any.
+    outputs: Vec<(SqlExpr, Option<String>)>,
+    keys: Vec<GroupKey>,
+    predicate: Option<SqlExpr>,
+    most: Option<u64>,
+}
+
+/// One part of a `GROUP BY`.
+#[derive(Debug)]
+enum GroupKey {
+    /// The output at this place.
+    Output(usize),
+    /// A column of the table or, where it has none of that name, an output.
+    Named(String, SqlExpr),
+    Value(SqlExpr),
+}
+
 /// The clauses of a `SELECT` over one relation that has no others.
 struct PlainSelect<'a> {
     projection: &'a [SelectItem],
     relation: &'a TableFactor,
     predicate: Option<&'a SqlExpr>,
+    group_by: &'a [SqlExpr],
     order_by: Option<&'a OrderBy>,
     limit: Option<&'a SqlExpr>,
 }
@@ -183,9 +237,9 @@ struct OutputColumn {
     name: String,
 }
 
-/// `query` as a [`PlainSelect`]: `None` for an offset, grouping, `DISTINCT`,
-/// join, CTE, set operation or any clause beyond a `WHERE`, an `ORDER BY` and a
-/// `LIMIT`.
+/// `query` as a [`PlainSelect`]: `None` for an offset, `DISTINCT`, join, CTE,
+/// set operation or any clause beyond a `WHERE`, a `GROUP BY` of expressions, an
+/// `ORDER BY` and a `LIMIT`.
 ///
 /// The structs are matched field by field, with no `..`, so a clause a
 /// later parser adds fails to compile here instead of being ignored.
@@ -252,7 +306,6 @@ fn plain_select(query: &Query) -> Option<PlainSelect<'_>> {
     let no_more_clauses = optimizer_hints.is_empty()
         && lateral_views.is_empty()
         && connect_by.is_empty()
-        && group_by.is_empty()
         && group_by_modifiers.is_empty()
         && cluster_by.is_empty()
         && distribute_by.is_empty()
@@ -271,6 +324,7 @@ fn plain_select(query: &Query) -> Option<PlainSelect<'_>> {
         projection,
         relation,
         predicate: selection.as_ref(),
+        group_by,
         order_by: order_by.as_ref(),
         limit,
     })
@@ -323,6 +377,7 @@ fn plain_count(select: &PlainSelect<'_>, normalizer: &IdentNormalizer) -> Option
         projection: [item],
         relation,
         predicate,
+        group_by: [],
         order_by: None,
         limit: None,
     } = select
@@ -362,6 +417,7 @@ fn plain_count(select: &PlainSelect<'_>, normalizer: &IdentNormalizer) -> Option
             ],
         relation,
         predicate: inner,
+        group_by: [],
         order_by: None,
         limit: Some(limit),
     } = plain_select(subquery)?
@@ -421,6 +477,9 @@ fn counts_every_row(expr: &SqlExpr) -> bool {
 /// not, or a bare `*`, from one table named by a single plain name, with a literal `LIMIT`
 /// and, if any, an `ORDER BY` of plain column names.
 fn plain_page(select: &PlainSelect<'_>, normalizer: &IdentNormalizer) -> Option<PlainPage> {
+    if !select.group_by.is_empty() {
+        return None;
+    }
     let table = plain_table(select.relation, normalizer)?;
     let limit = usize::try_from(literal_limit(select.limit?)?).ok()?;
     let columns = match select.projection {
@@ -469,6 +528,57 @@ fn plain_page(select: &PlainSelect<'_>, normalizer: &IdentNormalizer) -> Option<
         predicate: select.predicate.cloned(),
         order,
         limit,
+    })
+}
+
+/// `select` as [`PlainGroups`], when it has a `GROUP BY` or selects nothing but
+/// calls that may aggregate, from one table named by a single plain name, with no
+/// order.
+fn plain_groups(select: &PlainSelect<'_>, normalizer: &IdentNormalizer) -> Option<PlainGroups> {
+    if select.order_by.is_some() {
+        return None;
+    }
+    let outputs = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::UnnamedExpr(expr) => Some((expr.clone(), None)),
+            SelectItem::ExprWithAlias { expr, alias } => {
+                Some((expr.clone(), Some(normalizer.normalize(alias.clone()))))
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let is_call = |(expr, _): &(SqlExpr, _)| matches!(expr, SqlExpr::Function(_));
+    // The statistics answer a whole table's totals.
+    let is_total = select.group_by.is_empty();
+    if is_total && (select.predicate.is_none() || !outputs.iter().all(is_call)) {
+        return None;
+    }
+    let keys = select
+        .group_by
+        .iter()
+        .map(|key| match key {
+            SqlExpr::Value(_) => {
+                let place = usize::try_from(literal_limit(key)?).ok()?.checked_sub(1)?;
+                (place < outputs.len()).then_some(GroupKey::Output(place))
+            }
+            SqlExpr::Identifier(name) => Some(GroupKey::Named(
+                normalizer.normalize(name.clone()),
+                key.clone(),
+            )),
+            key => Some(GroupKey::Value(key.clone())),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(PlainGroups {
+        table: plain_table(select.relation, normalizer)?,
+        outputs,
+        keys,
+        predicate: select.predicate.cloned(),
+        most: match select.limit {
+            Some(limit) => Some(literal_limit(limit)?),
+            None => None,
+        },
     })
 }
 
@@ -558,6 +668,7 @@ pub(crate) fn read_plain(
     let batches = match read {
         PlainRead::Page(page) => read_page(state, table, page, named, cancel),
         PlainRead::Count(count) => read_count(state, table, count, named, cancel),
+        PlainRead::Groups(groups) => read_groups(state, table, groups, named, cancel),
     }?;
     #[cfg(test)]
     PAGES_WALKED.set(PAGES_WALKED.get() + 1);
@@ -593,6 +704,211 @@ fn read_count(
     RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(column)])
         .ok()
         .map(|batch| vec![batch])
+}
+
+/// [`read_plain`] of groups or totals: DataFusion's own aggregate over the rows
+/// the condition keeps, when they are at most [`MAX_GROUPED_ROWS`].
+fn read_groups(
+    state: &SessionState,
+    table: &OpenedTable,
+    groups: &PlainGroups,
+    named: Option<&NamedColumns>,
+    cancel: &QueryCancel,
+) -> Option<Vec<RecordBatch>> {
+    let OpenedTable { handle, reader, .. } = table;
+    let schemas = reader.sql_schemas();
+    let planned = GroupPlan::of(state, reader, &schemas, named, groups)?;
+    let predicate = where_condition(state, &schemas, named, groups.predicate.as_ref())?;
+    let (reader, task, stats) = (reader.clone(), state.task_ctx(), op_stats::current());
+    let most = groups.most.map_or(usize::MAX, |most| {
+        usize::try_from(most).unwrap_or(usize::MAX)
+    });
+    answered(handle, cancel, async move {
+        let read = reader
+            .every_row_where(&predicate, MAX_GROUPED_ROWS, planned.reads.inner())
+            .await?;
+        let Some(read) = read else {
+            return Ok(None);
+        };
+        let answer = planned.answer(read.rows.clone(), most, task, &stats).await;
+        let answer = answer.map_err(|e| InfinoError::from(QueryError::DataFusion(e)))?;
+        reader.count_pruning(&read.pruned);
+        Ok(Some(answer))
+    })
+}
+
+/// [`PlainGroups`] over the columns it reads.
+struct GroupPlan {
+    /// The columns its keys and aggregates read, in the scan's types.
+    reads: Arc<DFSchema>,
+    keys: Vec<Expr>,
+    calls: Vec<Expr>,
+    /// Each output's place among the keys and then the calls, and its name.
+    outputs: Vec<(usize, String)>,
+}
+
+impl GroupPlan {
+    /// `groups` with each expression read as the planner reads it. `None` when
+    /// one does not plan, is no key or call of [`GROUPED_CALLS`], or needs more
+    /// than one row's columns, and when no column is read: the statistics answer
+    /// that.
+    fn of(
+        state: &SessionState,
+        reader: &SupertableReader,
+        schemas: &SqlSchemas,
+        named: Option<&NamedColumns>,
+        groups: &PlainGroups,
+    ) -> Option<Self> {
+        // Under the table's name, which the planner puts in unnamed outputs.
+        let columns = scan_columns(schemas, named)?;
+        let table = TableReference::bare(groups.table.as_str());
+        let schema = DFSchema::try_from_qualified_schema(table, &columns).ok()?;
+        let value = |expr: &SqlExpr| logical(state, expr, &schema);
+        let selected = groups
+            .outputs
+            .iter()
+            .map(|(expr, _)| value(expr))
+            .collect::<Option<Vec<_>>>()?;
+        let keys = groups
+            .keys
+            .iter()
+            .map(|key| match key {
+                GroupKey::Output(place) => selected.get(*place).cloned(),
+                GroupKey::Named(name, expr) if schemas.scan_column(name).is_some() => value(expr),
+                GroupKey::Named(name, _) => {
+                    let is_named = |(_, given): &(_, Option<String>)| given.as_ref() == Some(name);
+                    let place = groups.outputs.iter().position(is_named)?;
+                    selected.get(place).cloned()
+                }
+                GroupKey::Value(expr) => value(expr),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if !keys.iter().all(is_row_value) {
+            return None;
+        }
+        let (mut calls, mut outputs, mut names) = (Vec::new(), Vec::new(), HashSet::new());
+        for (expr, (_, given)) in selected.into_iter().zip(&groups.outputs) {
+            let name = match (given, &expr) {
+                (Some(given), _) => given.clone(),
+                (None, Expr::Column(column)) => column.name.clone(),
+                (None, expr) => expr.schema_name().to_string(),
+            };
+            if !names.insert(name.clone()) {
+                return None;
+            }
+            // The planner names a `COUNT(*)` by an alias.
+            let expr = expr.unalias();
+            let place = match keys.iter().position(|key| *key == expr) {
+                Some(place) => place,
+                None if is_grouped_call(&expr) => {
+                    calls.push(expr);
+                    keys.len() + calls.len() - 1
+                }
+                None => return None,
+            };
+            outputs.push((place, name));
+        }
+        let key_count = keys.len();
+        let exprs = keys.into_iter().chain(calls).map(unnormalize_col).collect();
+        let (schema, mut keys) = reader.planned_over_scan(exprs).ok()??;
+        let calls = keys.split_off(key_count);
+        // The planner may drop a key that reads no column.
+        if keys.iter().any(|key| key.column_refs().is_empty())
+            || calls.iter().any(|call| takes_floats_once(call, &schema))
+        {
+            return None;
+        }
+        (!schema.fields().is_empty()).then_some(Self {
+            reads: schema,
+            keys,
+            calls,
+            outputs,
+        })
+    }
+
+    /// The first `most` groups of `rows`, in no set order, as the statement
+    /// returns them.
+    async fn answer(
+        self,
+        rows: RecordBatch,
+        most: usize,
+        task: Arc<TaskContext>,
+        stats: &Option<Arc<OpStatsCollector>>,
+    ) -> Result<Vec<RecordBatch>, DataFusionError> {
+        let reads = self.reads.inner();
+        let mut props = ExecutionProps::new();
+        props.mark_start_execution(Arc::clone(task.session_config().options()));
+        let planning = PhysicalPlanningContext::default();
+        let keys = self.keys.iter().enumerate().map(|(place, key)| {
+            let key = create_physical_expr(key, &self.reads, &props, &planning)?;
+            Ok((key, place.to_string()))
+        });
+        let keys = keys.collect::<Result<_, DataFusionError>>()?;
+        let calls = self.calls.iter().map(|call| {
+            let call = LoweredAggregateBuilder::new(call, &self.reads, reads, &props, &planning);
+            call.build().map(|call| (call.aggregate, call.filter))
+        });
+        let (calls, filters) = calls.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+        let input = MemorySourceConfig::try_new_exec(&[vec![rows]], Arc::clone(reads), None)?;
+        let grouped: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+            AggregateMode::Single,
+            PhysicalGroupBy::new_single(keys),
+            calls,
+            filters,
+            input,
+            Arc::clone(reads),
+        )?);
+        let schema = grouped.schema();
+        let fields = self.outputs.iter().map(|(place, name)| {
+            let field = schema.field(*place).clone();
+            let data_type = output_type(field.data_type())?;
+            Some(field.with_name(name).with_data_type(data_type))
+        });
+        let output = fields.collect::<Option<Vec<_>>>();
+        let output =
+            output.ok_or_else(|| DataFusionError::Internal("no output type".to_owned()))?;
+        let output = Arc::new(Schema::new(output));
+        let places: Vec<usize> = self.outputs.iter().map(|(place, _)| *place).collect();
+        let mut left = most;
+        let mut answer = Vec::new();
+        for batch in collect_plan_metered(&grouped, task, stats).await? {
+            let batch = batch.slice(0, batch.num_rows().min(left));
+            left -= batch.num_rows();
+            answer.push(batch.project(&places)?);
+        }
+        typed_as(&output, answer)
+            .ok_or_else(|| DataFusionError::Internal("groups did not cast".to_owned()))
+    }
+}
+
+/// Whether `call` takes each distinct float once, alone or in a list or struct: a
+/// plan may do so by grouping them, which holds the two zeros to be one value.
+fn takes_floats_once(call: &Expr, schema: &DFSchema) -> bool {
+    let Expr::AggregateFunction(AggregateFunction { params, .. }) = call else {
+        return false;
+    };
+    let is_float = |value: &Expr| !matches!(value.get_type(schema), Ok(of) if !has_float_leaf(&of));
+    params.distinct && params.args.iter().any(is_float)
+}
+
+/// Whether `expr` is a call of [`GROUPED_CALLS`] over values of one row.
+fn is_grouped_call(expr: &Expr) -> bool {
+    let Expr::AggregateFunction(AggregateFunction { func, params }) = expr else {
+        return false;
+    };
+    let AggregateFunctionParams {
+        args,
+        distinct: _,
+        filter,
+        order_by,
+        null_treatment: None,
+    } = params
+    else {
+        return false;
+    };
+    GROUPED_CALLS.contains(&func.name())
+        && order_by.is_empty()
+        && args.iter().chain(filter.as_deref()).all(is_row_value)
 }
 
 /// `read`'s answer, under the cancel and the memory watch a planned statement
@@ -695,26 +1011,28 @@ fn page_predicate(
     named: Option<&NamedColumns>,
     predicate: &SqlExpr,
 ) -> Option<Expr> {
-    // Only the columns the statement may name: building the schema of every
-    // column of a wide table, for each statement, costs more than the page.
-    let scan = schemas.scan();
-    let columns = match named {
-        Some(named) => scan
-            .project(&schemas.scan_columns_named(named.iter()))
-            .ok()?,
-        None => scan.as_ref().clone(),
-    };
-    let schema = DFSchema::try_from(columns).ok()?;
-    let predicate = state
-        .create_logical_expr_from_sql_expr(
-            ExprWithAlias {
-                expr: predicate.clone(),
-                alias: None,
-            },
-            &schema,
-        )
-        .ok()?;
+    let schema = DFSchema::try_from(scan_columns(schemas, named)?).ok()?;
+    let predicate = logical(state, predicate, &schema)?;
     is_row_condition(&predicate, &schema).then_some(predicate)
+}
+
+/// The scan's columns the statement may name: building the schema of every
+/// column of a wide table, for each statement, costs more than the page.
+fn scan_columns(schemas: &SqlSchemas, named: Option<&NamedColumns>) -> Option<Schema> {
+    let scan = schemas.scan();
+    match named {
+        Some(named) => scan.project(&schemas.scan_columns_named(named.iter())).ok(),
+        None => Some(scan.as_ref().clone()),
+    }
+}
+
+/// `expr` read over `schema`, before its types are coerced.
+fn logical(state: &SessionState, expr: &SqlExpr, schema: &DFSchema) -> Option<Expr> {
+    let expr = ExprWithAlias {
+        expr: expr.clone(),
+        alias: None,
+    };
+    state.create_logical_expr_from_sql_expr(expr, schema).ok()
 }
 
 /// `batches` cast to `output`, the planned statement's types, and held as
@@ -772,7 +1090,7 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, BooleanArray, Decimal128Array, DictionaryArray, Float32Array,
         Float64Array, Int32Array, Int64Array, LargeStringArray, ListArray, StringArray,
-        TimestampMillisecondArray,
+        TimestampMillisecondArray, UInt64Array,
         builder::{LargeStringBuilder, ListBuilder},
         types::{Float64Type, Int64Type},
     };
@@ -786,6 +1104,7 @@ mod tests {
         prelude::col,
         sql::unparser::Unparser,
     };
+    use proptest::test_runner::{Config, TestRunner};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use tempfile::TempDir;
 
@@ -1027,6 +1346,476 @@ mod tests {
             (got, want) => panic!("{sql}: walked {got:?}, planned {want:?}"),
         }
         walked
+    }
+
+    /// Groups and totals answer as their statements where a name, a key or an
+    /// empty table is easy to read wrongly.
+    #[test]
+    fn groups_and_totals_read_as_the_statement() {
+        let (conn, _dir) = catalog();
+        for table in ["t", "big"] {
+            let every = format!("SELECT * FROM {table} ORDER BY n");
+            conn.query_sql(&every).expect("open");
+        }
+        for (direct, sql) in [
+            // The table's own column comes before an output name, unlike in ORDER BY.
+            (
+                false,
+                "SELECT n % 10 AS late, COUNT(*) AS c FROM t WHERE n < 40 GROUP BY late",
+            ),
+            (
+                true,
+                "SELECT late AS k, MAX(n % 10) AS n, COUNT(*) AS c FROM t GROUP BY k",
+            ),
+            (
+                false,
+                "SELECT n AS k, SUM(n) AS s FROM t WHERE n < 40 GROUP BY n % 10",
+            ),
+            // No rows give no group, but a total gives one row.
+            (
+                false,
+                "SELECT 'all' AS k, COUNT(*) AS c FROM t WHERE n < 0 GROUP BY 1",
+            ),
+            (false, "SELECT 'all' AS k, COUNT(*) AS c FROM t GROUP BY 1"),
+            (
+                true,
+                "SELECT COUNT(*) AS c, SUM(n) AS a, MIN(s) AS b FROM t WHERE n < 0",
+            ),
+            (true, "SELECT s, SUM(n) AS a FROM t WHERE n < 0 GROUP BY s"),
+            (true, "SELECT COUNT(n) AS c FROM t WHERE n < 9 LIMIT 0"),
+            // A key not selected, one selected twice, one read as a view, none but keys.
+            (true, "SELECT COUNT(*) AS c FROM t GROUP BY s"),
+            (
+                true,
+                "SELECT s AS a, s AS b, COUNT(s) AS c, MIN(ls) AS d FROM t GROUP BY s",
+            ),
+            (
+                true,
+                "SELECT b, f IS NULL AS e, SUM(late) AS a, MAX(s) AS d FROM t GROUP BY 1, 2",
+            ),
+            (
+                true,
+                "SELECT s, SUM(n) FILTER (WHERE b) AS a, COUNT(DISTINCT b) AS c FROM t GROUP BY s",
+            ),
+            (true, "SELECT s, b FROM t GROUP BY s, b"),
+            // Outputs the statement leaves unnamed.
+            (
+                true,
+                "SELECT s, COUNT(*), SUM(n), AVG(n + 1), MIN(ls) FROM t GROUP BY s",
+            ),
+            (
+                true,
+                "SELECT n % 10, SUM(CASE WHEN n > 5 THEN n ELSE 0 END) FROM t GROUP BY n % 10",
+            ),
+            (
+                true,
+                "SELECT FLOOR(f / 2), COUNT(DISTINCT b), SUM(n) FILTER (WHERE b) FROM t GROUP BY 1",
+            ),
+            // Values a plan simplifies, and one that reads no column once it is.
+            (
+                true,
+                "SELECT s, SUM(late + 1), SUM(late + 2), SUM(late), SUM(n * 0) FROM t GROUP BY s",
+            ),
+            (
+                true,
+                "SELECT COALESCE(late, 1), COUNT(n) FILTER (WHERE true) FROM t GROUP BY 1",
+            ),
+            (
+                true,
+                "SELECT s, SUM(1), COUNT(NULLIF(n, n)) FROM t GROUP BY s",
+            ),
+            (false, "SELECT b OR true AS k, COUNT(*) FROM t GROUP BY 1"),
+            // Each fails, or not, as its statement does.
+            (false, "SELECT s, n, COUNT(*) AS c FROM t GROUP BY s"),
+            (
+                false,
+                "SELECT 1 / (n - n) AS k, COUNT(*) AS c FROM t GROUP BY 1",
+            ),
+            (false, "SELECT s, COUNT(*) AS s FROM t GROUP BY 1"),
+            (false, "SELECT s, COUNT(*) AS c FROM t GROUP BY 3"),
+            (false, "SELECT SUM(n) AS k FROM t GROUP BY k"),
+            // Left to the planner: an order, a filter on the groups, other functions.
+            (
+                false,
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY c DESC, s LIMIT 3",
+            ),
+            (
+                false,
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s HAVING COUNT(*) > 1",
+            ),
+            (false, "SELECT s, MEDIAN(n) AS m FROM t GROUP BY s"),
+            (false, "SELECT s, SUM(n) + 1 AS m FROM t GROUP BY s"),
+            (false, "SELECT s, COUNT(*) AS c FROM t GROUP BY ROLLUP (s)"),
+            (false, "SELECT MAX(n) AS a FROM big"),
+        ] {
+            assert_eq!(walked_as_planned_in(&conn, sql, false), direct, "{sql}");
+        }
+        // Which groups a limit keeps is not set, but how many is.
+        let limited = conn.query_sql("SELECT s, COUNT(*) AS c FROM t GROUP BY s LIMIT 4");
+        let rows: usize = limited
+            .expect("answer")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, 4);
+    }
+
+    /// [`walked_as_planned_in`] of groups or totals. The planned schema says a
+    /// total holds no null when statistics answer some of it, which the rows read
+    /// here cannot tell: every column of a total is compared as nullable.
+    fn grouped_as_planned(conn: &Connection, sql: &str) -> bool {
+        if sql.contains(" GROUP BY ") {
+            return walked_as_planned_in(conn, sql, false);
+        }
+        let nullable = |rows: Vec<RecordBatch>| {
+            let schema = rows[0].schema();
+            let fields = schema
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone().with_nullable(true));
+            let schema = Schema::new(fields.collect::<Vec<_>>());
+            RecordBatch::try_new(Arc::new(schema), rows[0].columns().to_vec()).expect("nullable")
+        };
+        let before = pages_walked();
+        let got = conn.query_sql(sql);
+        let walked = pages_walked() > before;
+        match (got, statement_only(|| conn.query_sql(sql))) {
+            (Ok(got), Ok(want)) => assert_eq!(nullable(got), nullable(want), "{sql}"),
+            (got, want) => assert!(got.is_err() && want.is_err(), "{sql}: {got:?} / {want:?}"),
+        }
+        walked
+    }
+
+    /// Values of every kind, over several files, group and total as the statement
+    /// has them, from a table with capitals in its name.
+    #[test]
+    fn groups_of_every_type_read_as_the_statement() {
+        const ROWS: i64 = 40;
+        const FILES: i64 = 3;
+        let odd = [0.0, -0.0, f64::NAN, -f64::NAN, f64::INFINITY, 1.5];
+        let ns = || 0..ROWS * FILES;
+        let some = |n: i64| n % 5 != 0;
+        let columns: [(&str, ArrayRef); 9] = [
+            (
+                "U64",
+                Arc::new(UInt64Array::from_iter(
+                    ns().map(|n| some(n).then_some(u64::MAX - n as u64 % 7)),
+                )),
+            ),
+            (
+                "F32",
+                Arc::new(Float32Array::from_iter(
+                    ns().map(|n| some(n).then_some(odd[n as usize % 6] as f32)),
+                )),
+            ),
+            (
+                "F64",
+                Arc::new(Float64Array::from_iter(
+                    ns().map(|n| some(n).then_some(odd[n as usize % 6])),
+                )),
+            ),
+            (
+                "Zeros",
+                Arc::new(Float64Array::from_iter(ns().map(|n| {
+                    some(n).then_some([0.0, -0.0, 1.5, 2.5][n as usize % 4])
+                }))),
+            ),
+            (
+                "Lists",
+                Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(
+                    ns().map(|n| some(n).then(|| [Some([0.0, -0.0, 1.5, 2.5][n as usize % 4])])),
+                )),
+            ),
+            (
+                "Money",
+                Arc::new(
+                    Decimal128Array::from_iter(
+                        ns().map(|n| some(n).then_some(n as i128 % 9 * 101)),
+                    )
+                    .with_precision_and_scale(20, 3)
+                    .expect("decimal"),
+                ),
+            ),
+            (
+                "At",
+                Arc::new(
+                    TimestampMillisecondArray::from_iter(
+                        ns().map(|n| some(n).then_some(n * 1_800_000)),
+                    )
+                    .with_timezone("America/New_York"),
+                ),
+            ),
+            (
+                "Text",
+                Arc::new(StringArray::from_iter(
+                    ns().map(|n| some(n).then(|| format!("é{}", n % 6))),
+                )),
+            ),
+            (
+                "Flag",
+                Arc::new(BooleanArray::from_iter(
+                    ns().map(|n| some(n).then_some(n % 2 == 0)),
+                )),
+            ),
+        ];
+        let dir = TempDir::new().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let mut direct = 0;
+        for (name, values) in columns {
+            let schema: SchemaRef = Arc::new(Schema::new(vec![
+                Field::new("n", DataType::Int64, false),
+                Field::new("v", values.data_type().clone(), true),
+            ]));
+            let table = conn
+                .create_table(name, Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            for file in 0..FILES {
+                let at = file * ROWS;
+                let columns: Vec<ArrayRef> = vec![
+                    Arc::new(Int64Array::from_iter_values(at..at + ROWS)),
+                    values.slice(at as usize, ROWS as usize),
+                ];
+                let rows = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+                table.append(&rows, None).expect("append");
+            }
+            conn.query_sql(&format!("SELECT * FROM \"{name}\" ORDER BY n"))
+                .expect("open");
+            for sql in [
+                "SELECT v, COUNT(*) AS c FROM \"T\" GROUP BY v",
+                "SELECT v AS k, COUNT(v), MIN(v), MAX(v) FROM \"T\" GROUP BY 1",
+                "SELECT n % 4, MIN(v), MAX(\"T\".v), COUNT(DISTINCT v) FROM \"T\" GROUP BY 1",
+                "SELECT COUNT(DISTINCT v) FROM \"T\" WHERE n > 1",
+                "SELECT COUNT(DISTINCT struct(v)) FROM \"T\" WHERE n > 1",
+                "SELECT MIN(v), COUNT(DISTINCT v) FROM \"T\" WHERE n > 1",
+                "SELECT SUM(v), AVG(v) FROM \"T\" WHERE n > 1",
+                "SELECT CAST(v AS TEXT) AS k, COUNT(*) AS c FROM \"T\" GROUP BY 1",
+                "SELECT NVL2(v, 'some', 'none') AS k, COUNT(*) AS c FROM \"T\" GROUP BY 1",
+                "SELECT v IS NULL AS k, MAX(v) AS c FROM \"T\" WHERE v IS NOT NULL GROUP BY 1",
+            ] {
+                let sql = sql.replace("\"T\"", &format!("\"{name}\""));
+                direct += u32::from(grouped_as_planned(&conn, &sql));
+            }
+        }
+        // All but the sums of what has none and the distinct floats.
+        assert!(direct >= 55, "{direct} read directly");
+    }
+
+    /// Groups of more rows than are grouped without a plan, all found by an index,
+    /// are the statement's, and those of fewer are read directly.
+    #[test]
+    fn groups_of_many_found_rows_are_the_statements() {
+        const ROWS: i64 = 100_000;
+        let dir = TempDir::new().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("k", DataType::LargeUtf8, false),
+        ]));
+        let indexes = IndexSpec::new().fts(FtsField::new("k").analyzer("keyword"));
+        let table = conn
+            .create_table("events", Arc::clone(&schema), indexes)
+            .expect("create");
+        let word = |n: i64| match (n % 20, n % 25) {
+            (0, _) => "many",
+            (_, 1) => "few",
+            _ => "other",
+        };
+        for ns in [0..ROWS / 2, ROWS / 2..ROWS] {
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from_iter_values(ns.clone())),
+                Arc::new(LargeStringArray::from_iter_values(ns.map(word))),
+            ];
+            let rows = RecordBatch::try_new(Arc::clone(&schema), columns).expect("rows");
+            table.append(&rows, None).expect("append");
+        }
+        conn.query_sql("SELECT n FROM events ORDER BY n LIMIT 1")
+            .expect("open");
+        for (direct, filter) in [
+            (false, "k = 'many'"),
+            (true, "k = 'few'"),
+            (true, "k = 'few' AND n < 60000"),
+            (false, "n < 4097"),
+        ] {
+            for sql in [
+                format!("SELECT n % 10, COUNT(*), SUM(n) FROM events WHERE {filter} GROUP BY 1"),
+                format!("SELECT COUNT(n), MAX(n) FROM events WHERE {filter}"),
+            ] {
+                assert_eq!(grouped_as_planned(&conn, &sql), direct, "{sql}");
+            }
+        }
+        // As many rows as are grouped, and one more, of a table with no index to ask.
+        for (rows, direct) in [
+            (MAX_GROUPED_ROWS as i64, true),
+            (MAX_GROUPED_ROWS as i64 + 1, false),
+        ] {
+            let name = format!("of_{rows}");
+            let schema: SchemaRef =
+                Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+            let table = conn
+                .create_table(&name, Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            let ns: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows));
+            let batch = RecordBatch::try_new(schema, vec![ns]).expect("rows");
+            table.append(&batch, None).expect("append");
+            conn.query_sql(&format!("SELECT n FROM {name} ORDER BY n LIMIT 1"))
+                .expect("open");
+            let sql = format!("SELECT n % 10, SUM(n) FROM {name} GROUP BY 1");
+            assert_eq!(grouped_as_planned(&conn, &sql), direct, "{sql}");
+        }
+    }
+
+    /// The columns read to group are held against the connection's budget: within
+    /// the limit of a read but past the budget, the statement answers.
+    #[test]
+    fn groups_past_the_budget_are_the_statements() {
+        const ROWS: usize = 400;
+        const TEXT_BYTES: usize = 8 * 1024;
+        let dir = TempDir::new().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path");
+        let ns: ArrayRef = Arc::new(Int64Array::from_iter_values(0..ROWS as i64));
+        let texts: ArrayRef = Arc::new(LargeStringArray::from_iter_values(
+            (0..ROWS).map(|n| format!("{n:0>TEXT_BYTES$}")),
+        ));
+        let rows = RecordBatch::try_from_iter([("n", ns), ("s", texts)]).expect("rows");
+        connect(uri)
+            .expect("connect")
+            .create_table("t", rows.schema(), IndexSpec::new())
+            .expect("create")
+            .append(&rows, None)
+            .expect("append");
+        for (budget, direct) in [(1 << 26, true), (1 << 20, false)] {
+            let options = ConnectOptions::new().with_connection_memory_budget_bytes(budget);
+            let conn = connect_with(uri, options).expect("connect");
+            // The first ask opens the file.
+            conn.query_sql("SELECT n FROM t LIMIT 1").expect("open");
+            for (sql, direct) in [
+                ("SELECT n % 2 AS k, COUNT(*) AS c FROM t GROUP BY 1", true),
+                ("SELECT n % 2 AS k, COUNT(s) AS c FROM t GROUP BY 1", direct),
+            ] {
+                let before = pages_walked();
+                // The statement may pass the budget too; only the way is checked.
+                let _ = conn.query_sql(sql);
+                assert_eq!(pages_walked() > before, direct, "{budget} bytes: {sql}");
+            }
+        }
+    }
+
+    /// Random keys, aggregates and conditions over the rows of several files, some
+    /// deleted, answer as their statements.
+    #[test]
+    fn random_groups_read_as_the_statement() {
+        const KEYS: [&str; 10] = [
+            "s",
+            "b",
+            "late",
+            "n % 7",
+            "z",
+            "FLOOR(f / 0.5) * 0.5",
+            "date_trunc('hour', at)",
+            "CASE WHEN n > 200 THEN 'high' WHEN n > 90 THEN s END",
+            "at IS NULL",
+            "CAST(n AS DOUBLE) / 64",
+        ];
+        const CALLS: [&str; 13] = [
+            "COUNT(*)",
+            "COUNT(s)",
+            "SUM(n)",
+            "SUM(f)",
+            "AVG(f)",
+            "AVG(n)",
+            "MIN(s)",
+            "MAX(at)",
+            "MIN(f)",
+            "COUNT(DISTINCT s)",
+            "COUNT(DISTINCT z)",
+            "SUM(CASE WHEN b THEN n ELSE 1 END)",
+            "MAX(n) FILTER (WHERE n % 3 = 0)",
+        ];
+        const CONDITIONS: [&str; 6] = [
+            "n >= 0",
+            "n % 5 <> 0",
+            "s = 'v3'",
+            "f >= 1.0 AND b",
+            "at IS NOT NULL",
+            "n < 0",
+        ];
+        const ROWS: i64 = 150;
+        const FILES: i64 = 3;
+        const HALF_HOUR_MS: i64 = 1_800_000;
+        let dir = TempDir::new().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("late", DataType::Int32, true),
+            Field::new("s", DataType::LargeUtf8, true),
+            Field::new("b", DataType::Boolean, true),
+            Field::new("f", DataType::Float64, true),
+            Field::new("z", DataType::Float64, true),
+            Field::new("at", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+        ]));
+        let spec = IndexSpec::new().fts(FtsField::new("s").analyzer("keyword"));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), spec)
+            .expect("create");
+        for file in 0..FILES {
+            let ns = || file * ROWS..(file + 1) * ROWS;
+            let present = |n: &i64, every: i64| n % every != 0;
+            let zeros = [0.0, -0.0, f64::NAN, 1.5];
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from_iter_values(ns())),
+                Arc::new(Int32Array::from_iter(
+                    ns().map(|n| present(&n, 4).then_some((n % 9) as i32)),
+                )),
+                Arc::new(LargeStringArray::from_iter(
+                    ns().map(|n| present(&n, 6).then(|| format!("v{}", n % 11))),
+                )),
+                Arc::new(BooleanArray::from_iter(
+                    ns().map(|n| present(&n, 3).then_some(n % 2 == 0)),
+                )),
+                // Quarters, whose sums are exact in any order.
+                Arc::new(Float64Array::from_iter(
+                    ns().map(|n| present(&n, 7).then_some((n % 40) as f64 / 4.0)),
+                )),
+                Arc::new(Float64Array::from_iter(ns().map(|n| {
+                    present(&n, 5).then_some(zeros[n as usize % zeros.len()])
+                }))),
+                Arc::new(TimestampMillisecondArray::from_iter(
+                    ns().map(|n| present(&n, 8).then_some(n * HALF_HOUR_MS)),
+                )),
+            ];
+            let rows = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+            table.append(&rows, None).expect("append");
+        }
+        table
+            .delete((col("n") % lit(13_i64)).eq(lit(1_i64)))
+            .expect("delete");
+        let direct = Cell::new(0u32);
+        let statement = (
+            proptest::sample::subsequence(KEYS.to_vec(), 0..=3),
+            proptest::sample::subsequence(CALLS.to_vec(), 1..=4),
+            proptest::sample::select(CONDITIONS.to_vec()),
+        );
+        let mut runner = TestRunner::new(Config {
+            cases: 200,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(&statement, |(keys, calls, condition)| {
+                let selected = keys.iter().chain(&calls).enumerate();
+                let selected: Vec<String> = selected.map(|(i, e)| format!("{e} AS c{i}")).collect();
+                let places: Vec<String> = (1..=keys.len()).map(|place| place.to_string()).collect();
+                let by = match places.is_empty() {
+                    true => String::new(),
+                    false => format!(" GROUP BY {}", places.join(", ")),
+                };
+                let selected = selected.join(", ");
+                let sql = format!("SELECT {selected} FROM t WHERE {condition}{by}");
+                direct.set(direct.get() + u32::from(grouped_as_planned(&conn, &sql)));
+                Ok(())
+            })
+            .expect("every statement answers alike");
+        assert!(direct.get() > 100, "{} read directly", direct.get());
     }
 
     /// Times with a zone, and floats with both zeros, NaNs and infinities, come
@@ -1734,17 +2523,22 @@ mod tests {
                 "{sql}"
             );
         }
+        // Counts read as totals and groups are.
+        for sql in [
+            "SELECT COUNT(k) FROM keyed WHERE k = 'few99'",
+            "SELECT COUNT(DISTINCT k) FROM keyed WHERE k = 'few99'",
+            "SELECT COUNT(*) FILTER (WHERE n > 5) FROM keyed WHERE k = 'few99'",
+            "SELECT COUNT(*) FROM keyed WHERE k = 'few99' GROUP BY half",
+        ] {
+            assert!(walked_as_planned_in(&conn, sql, false), "{sql}");
+        }
         // Counts left to the statement.
         for sql in [
             "SELECT COUNT(*) FROM keyed WHERE f > 0",
             "SELECT COUNT(*) FROM keyed WHERE k = 'few99' OR n = 5",
-            "SELECT COUNT(k) FROM keyed WHERE k = 'few99'",
-            "SELECT COUNT(DISTINCT k) FROM keyed WHERE k = 'few99'",
-            "SELECT COUNT(*) FILTER (WHERE n > 5) FROM keyed WHERE k = 'few99'",
             "SELECT COUNT(*) OVER () FROM keyed WHERE k = 'few99'",
             "SELECT COUNT(*) FROM keyed WHERE k = 'few99' LIMIT 0",
             "SELECT COUNT(*) FROM keyed WHERE k = 'few99' HAVING COUNT(*) > 1000",
-            "SELECT COUNT(*) FROM keyed WHERE k = 'few99' GROUP BY half",
             "SELECT COUNT(*) FROM (SELECT n FROM keyed WHERE k = 'few99' LIMIT 5) x WHERE n > 100",
             "SELECT COUNT(*) FROM (SELECT DISTINCT 1 FROM keyed WHERE k = 'few99' LIMIT 5) x",
             "SELECT COUNT(*) FROM (SELECT 1 FROM keyed WHERE k = 'few99' LIMIT 5 OFFSET 30) x",

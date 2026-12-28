@@ -18262,6 +18262,69 @@ mod tests {
         }
     }
 
+    /// A total or a grouping of a cold table of few rows reads no more of storage
+    /// than its statement, which the manifest may answer alone.
+    #[test]
+    fn a_cold_total_of_few_rows_reads_no_more_than_its_statement() {
+        const FILES: i64 = 8;
+        const ROWS: i64 = 500;
+        /// Numbers in each text, which hold a file past the 64 KiB of its end the manifest carries.
+        const NUMBERS: u128 = 32;
+        let (conn, dir) = storage_conn();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("k", DataType::LargeUtf8, false),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        for file in 0..FILES {
+            let ns = file * ROWS..(file + 1) * ROWS;
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from_iter_values(ns.clone())),
+                Arc::new(LargeStringArray::from_iter_values(
+                    ns.clone().map(|n| format!("k{}", n % 7)),
+                )),
+                Arc::new(LargeStringArray::from_iter_values(ns.map(|n| {
+                    let number = |i: u128| (n as u128 * NUMBERS + i + 1).wrapping_mul(SCATTER);
+                    (0..NUMBERS)
+                        .map(|i| format!("{:032x}", number(i)))
+                        .collect::<String>()
+                }))),
+            ];
+            let rows = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+            table.append(&rows, None).expect("append");
+        }
+        let cold = |sql: &str, plan: bool| {
+            let cache = tempfile::tempdir().expect("cache dir");
+            let (conn, stores) = slow_cold_conn(dir.path(), cache.path());
+            let run = || conn.query_sql(sql).expect("answer");
+            let rows = match plan {
+                true => sql_page::statement_only(run),
+                false => run(),
+            };
+            let reads = (
+                stores.query_reads(),
+                stores.reads_of(SUPERFILE_PATH_FRAGMENT),
+            );
+            (reads, rows.iter().map(RecordBatch::num_rows).sum::<usize>())
+        };
+        for sql in [
+            "SELECT MIN(n) AS a, MAX(n) AS b FROM t",
+            "SELECT SUM(n) AS s, COUNT(*) AS c FROM t",
+            "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
+            "SELECT n % 7 AS k, COUNT(*) AS c FROM t GROUP BY 1",
+        ] {
+            let (planned, _) = cold(sql, true);
+            let (answered, _) = cold(sql, false);
+            assert!(
+                answered.0 <= planned.0,
+                "{sql}: {answered:?} reads, {planned:?} planned"
+            );
+        }
+    }
+
     /// Cancelling the query that started reading the files does not disturb
     /// another that joined it on the same files: the other answers in full,
     /// and the cache's ledger balances once both are done.

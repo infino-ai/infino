@@ -1658,6 +1658,28 @@ impl SupertableReader {
             .ok())
     }
 
+    /// `exprs`, values of one row or aggregates of them, coerced to the scan's
+    /// types and simplified as a statement reads them, with the schema of the
+    /// columns they read. `None` when one holds a subquery or a `text_match`, or
+    /// does not coerce.
+    pub(crate) fn planned_over_scan(
+        &self,
+        exprs: Vec<Expr>,
+    ) -> Result<Option<(Arc<DFSchema>, Vec<Expr>)>, QueryError> {
+        if exprs
+            .iter()
+            .any(|e| holds_subquery(e) || holds_text_match(e))
+        {
+            return Ok(None);
+        }
+        let (schema, simplifier) = self.scan_simplifier(&exprs)?;
+        let planned = exprs
+            .into_iter()
+            .map(|expr| simplifier.simplify(simplifier.coerce(expr, &schema)?))
+            .collect::<Result<_, _>>();
+        Ok(planned.ok().map(|planned| (schema, planned)))
+    }
+
     /// What pruning by `filters` tests, lowered over the columns they name
     /// alone, so a wide table costs what a narrow one does.
     fn prune_leaves_of(&self, filters: &[Expr]) -> Result<Vec<PruneLeaf>, QueryError> {
@@ -1694,21 +1716,21 @@ impl SupertableReader {
         predicate: &Expr,
         k: usize,
     ) -> Result<Option<WalkedHits>, QueryError> {
-        self.walked_hits(predicate, k, &[]).await
+        self.walked_hits(predicate, k, AlsoRead::Nothing).await
     }
 
-    /// [`Self::rows_where_hits`] for a caller that then sorts every row kept by
-    /// `sort`: with any, declined before a row is read unless every file is at
-    /// hand ([`Self::at_hand`]) and the statement sorts by the same columns
-    /// ([`Self::sorts_as_stated`]). They count to what is held at once. Declined
-    /// too before pruning for a table of many files and rows whose filters read
-    /// no index ([`MAX_FILES_PRUNED_TWICE`]), and for more found rows than
-    /// [`MAX_SORTED_ROWS`].
+    /// [`Self::rows_where_hits`] for a caller that then reads `also_read` of
+    /// every row kept: with any, declined before a row is read unless every file
+    /// is at hand ([`Self::at_hand`]) and, to sort by them, the statement sorts by
+    /// the same columns ([`Self::sorts_as_stated`]). They count to what is held at
+    /// once. Declined too before pruning for a table of many files and rows whose
+    /// filters read no index ([`MAX_FILES_PRUNED_TWICE`]), and for more found rows
+    /// than `k` or [`MAX_SORTED_ROWS`].
     pub(crate) async fn walked_hits(
         &self,
         predicate: &Expr,
         k: usize,
-        sort: &[&str],
+        also_read: AlsoRead<'_>,
     ) -> Result<Option<WalkedHits>, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
         let Some(predicate) = self.walkable_predicate(predicate)? else {
@@ -1717,25 +1739,27 @@ impl SupertableReader {
         if k == 0 || keeps_no_row(&predicate) {
             return Ok(Some(WalkedHits::default()));
         }
-        if !self.sorts_as_stated(&predicate, sort) {
-            return Ok(None);
-        }
+        let also_read = match also_read {
+            AlsoRead::Nothing => &[],
+            AlsoRead::ToSort(sort) if !self.sorts_as_stated(&predicate, sort) => return Ok(None),
+            AlsoRead::ToSort(columns) | AlsoRead::ToGroup(columns) => columns,
+        };
         let filters: Vec<Expr> = split_conjunction(&predicate).into_iter().cloned().collect();
         let files = self.manifest().complete_flat_superfiles();
-        // A statement that sorts a table of many files prunes them again, unless
+        // A statement over a table of many files prunes them again, unless
         // its rows are few enough to walk whatever pruning keeps.
         let is_pruned_again = |files: &[Arc<SuperfileEntry>]| {
             let rows: u64 = files.iter().map(|entry| entry.n_docs).sum();
             files.len() > MAX_FILES_PRUNED_TWICE && rows > MAX_WALKED_ROWS as u64
         };
-        if !sort.is_empty()
+        if !also_read.is_empty()
             && files.is_some_and(is_pruned_again)
             && !self.sql_provider().reads_postings(&filters)
         {
             return Ok(None);
         }
         let leaves = self.prune_leaves_of(&filters)?;
-        if !sort.is_empty() {
+        if !also_read.is_empty() {
             match files {
                 Some(files) if self.keeps_statistics(files, &leaves).await => {}
                 _ => return Ok(None),
@@ -1752,7 +1776,7 @@ impl SupertableReader {
         )
         .await?;
         let hits = self
-            .hits_in(survivors, &predicate, &filters, k, sort)
+            .hits_in(survivors, &predicate, &filters, k, also_read)
             .await?;
         Ok(hits.map(|(hits, groups)| WalkedHits {
             hits,
@@ -1821,8 +1845,8 @@ impl SupertableReader {
             let provider = self.sql_provider();
             let rows = provider
                 .keyword_rows(filters, &survivors, |most, left| {
-                    let sorts_too_many = !also_read.is_empty() && most > MAX_SORTED_ROWS;
-                    if sorts_too_many || !at_hand() {
+                    let too_many = !also_read.is_empty() && most > MAX_SORTED_ROWS.min(k as u64);
+                    if too_many || !at_hand() {
                         return false;
                     }
                     let fitting = self.row_groups(most, &survivors, left, also_read);
@@ -2798,11 +2822,19 @@ impl RowGroups {
     }
 }
 
+/// The columns read of every row a walk keeps, and what for.
+#[derive(Clone, Copy)]
+pub(crate) enum AlsoRead<'a> {
+    Nothing,
+    ToSort(&'a [&'a str]),
+    ToGroup(&'a [&'a str]),
+}
+
 /// Rows a walk kept.
 #[derive(Default)]
 pub(crate) struct WalkedHits {
     pub(crate) hits: Vec<SuperfileHit>,
-    /// The groups to read their sort columns in.
+    /// The groups to read their other columns in.
     pub(crate) groups: RowGroups,
     /// The pruning before the walk, for the reader to count once it answers.
     pub(crate) pruned: Arc<OpStatsCollector>,
@@ -2856,7 +2888,7 @@ pub(crate) fn keeps_no_row(predicate: &Expr) -> bool {
 }
 
 /// Whether `predicate` is the literal `true`.
-fn is_true(predicate: &Expr) -> bool {
+pub(crate) fn is_true(predicate: &Expr) -> bool {
     matches!(
         predicate,
         Expr::Literal(ScalarValue::Boolean(Some(true)), _)

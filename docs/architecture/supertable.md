@@ -798,9 +798,12 @@ set is known per superfile, not per query.
 
 ### Direct reads
 
-Planning a statement can cost more than reading its rows. Two shapes over
+Planning a statement can cost more than reading its rows. Three shapes over
 one table are therefore tried without a plan: a page
-(`SELECT columns [WHERE …] [ORDER BY columns] LIMIT k`) and a `COUNT(*)`.
+(`SELECT columns [WHERE …] [ORDER BY columns] LIMIT k`), a `COUNT(*)`, and
+groups or totals (`SELECT keys, aggregates [WHERE …] [GROUP BY keys] [LIMIT k]`).
+A key may be any expression over one row's columns, and the aggregates are
+`COUNT`, `SUM`, `MIN`, `MAX` and `AVG`, with `DISTINCT` or `FILTER`.
 The superfiles are pruned as for any statement, and the rows come from:
 
 - the live rows of a small table, at most 4,096 after pruning;
@@ -825,11 +828,20 @@ The direct read declines, and the statement is planned as usual, when:
   not open here is not held to the 4 MiB;
 - the condition may fix a sort column to one value, which a plan then
   leaves out of its sort;
+- groups or totals keep more than 4,096 rows, or an index finds more for them,
+  meet a superfile that is not open here, or read columns of more than 4 MiB;
+- groups are ordered or filtered by `HAVING`, or a key names no column;
+- a total has no condition, as the statistics answer it, or names no column
+  in its aggregates;
+- a `DISTINCT` aggregate reads a float, alone or inside a list or struct;
 - the table has more than 64 superfiles and no filter reads an index, for a
-  count, and for an ordered page of more than 4,096 rows in all;
+  count, and for an ordered page or groups of more than 4,096 rows in all;
 - a count has to check rows, and the superfiles left after pruning are more
   than 64, or hold over 256 KiB of the condition's columns when the count
   reads all their rows.
+
+A total read directly is marked as nullable in the answer's schema. A planned
+one may not be, when statistics answer it.
 
 A page with no order stops at its last row. It may therefore return rows
 where a statement that reads on meets a value its condition cannot cast and

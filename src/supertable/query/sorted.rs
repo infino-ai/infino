@@ -28,7 +28,7 @@ use std::{
 use arrow::{
     array::{Array, ArrayRef, AsArray, UInt32Array},
     compute::{SortColumn, SortOptions, cast, concat_batches, lexsort_to_indices},
-    datatypes::{DataType, Float64Type},
+    datatypes::{DataType, Float64Type, SchemaRef},
     record_batch::RecordBatch,
 };
 use datafusion::{
@@ -55,8 +55,9 @@ use tracing::{Instrument, debug};
 use crate::supertable::query::provider::walk_probe;
 use crate::{
     InfinoError,
+    memory::Reservation,
     runtime_bridge::run_on_pool,
-    runtime_metrics::op_stats::timed_section,
+    runtime_metrics::op_stats::{OpStatsCollector, timed_section},
     superfile::{SuperfileReader, range::KeyKind},
     supertable::{
         error::QueryError,
@@ -66,10 +67,10 @@ use crate::{
             SuperfileHit,
             candidate::{ARRAY_HAS, single_range},
             dispatch::{self, tag_hits, tombstone_deny_set},
-            exec::common::resolve_hits_named,
+            exec::{cached_scan_exec::as_scan_type, common::resolve_hits_named},
             provider::{DistinctFold, flatten_or_eq},
             skip::ColumnTypeGuard,
-            sql::{RowGroups, WalkedHits, fixed_width, keeps_no_row},
+            sql::{AlsoRead, RowGroups, WalkedHits, fixed_width, is_true, keeps_no_row},
             text_match::{TextMatchCall, TextMatchMode, text_match_call},
         },
         reader_cache::disk::ForegroundQueryGuard,
@@ -138,7 +139,16 @@ const POOL_MIN_CONDITION_BYTES: usize = 32 * 1024;
 /// Whether `condition` is a truth value that one row's columns decide: no aggregate or subquery,
 /// and no function that needs its statement, as `now()` does for the time it started.
 pub(crate) fn is_row_condition(condition: &Expr, schema: &DFSchema) -> bool {
-    let statement_only = condition.exists(|expr| {
+    is_row_value(condition)
+        && matches!(
+            condition.get_type(schema),
+            Ok(DataType::Boolean | DataType::Null)
+        )
+}
+
+/// Whether one row's columns decide `value`, as [`is_row_condition`] says.
+pub(crate) fn is_row_value(value: &Expr) -> bool {
+    let statement_only = value.exists(|expr| {
         Ok(match expr {
             Expr::AggregateFunction(_)
             | Expr::WindowFunction(_)
@@ -154,10 +164,6 @@ pub(crate) fn is_row_condition(condition: &Expr, schema: &DFSchema) -> bool {
         })
     });
     matches!(statement_only, Ok(false))
-        && matches!(
-            condition.get_type(schema),
-            Ok(DataType::Boolean | DataType::Null)
-        )
 }
 
 /// Whether a value of `data_type` can take more bytes than what it was cast from: a null fills a
@@ -1054,6 +1060,104 @@ impl SupertableReader {
         }
     }
 
+    /// `names` of the rows `hits`, read in `groups` and reserved against the
+    /// connection's memory budget: over it, the query is refused. `None` once
+    /// the groups pass their limit.
+    async fn held_rows(
+        &self,
+        hits: &[SuperfileHit],
+        names: &[&str],
+        mut groups: RowGroups,
+    ) -> Result<Option<(RecordBatch, Reservation)>, QueryError> {
+        let (mut read, mut bytes, mut unread) = (Vec::new(), 0, hits);
+        while !unread.is_empty() {
+            let hits = groups.next_of(&mut unread);
+            let rows = resolve_hits_named(self, hits, Some(names)).await?;
+            let of_group = rows.get_array_memory_size();
+            if groups.passes_limit(hits.len(), of_group) {
+                return Ok(None);
+            }
+            bytes += of_group;
+            read.push(rows);
+        }
+        let rows = match read.as_slice() {
+            [rows] => rows.clone(),
+            read => concat_batches(&read[0].schema(), read).map_err(QueryError::internal)?,
+        };
+        let held = self
+            .manifest()
+            .options
+            .connection_memory_budget
+            .try_reserve(bytes + size_of_val(hits))
+            .map_err(|over| {
+                QueryError::OverBudget(format!(
+                    "while the rows of a page or group are held, {over}"
+                ))
+            })?;
+        Ok(Some((rows, held)))
+    }
+
+    /// `columns`, one or more of the scan's, of every live row `predicate` keeps,
+    /// in the scan's types. `None` when it keeps more than `most`, a kept file is
+    /// not at hand ([`Self::at_hand`]) or the walk cannot answer, before any of
+    /// `columns` is read; or when their values pass the limit a walk holds.
+    pub(crate) async fn every_row_where(
+        &self,
+        predicate: &Expr,
+        most: usize,
+        columns: &SchemaRef,
+    ) -> Result<Option<EveryRow>, QueryError> {
+        let names: Vec<&str> = columns.fields().iter().map(|f| f.name().as_str()).collect();
+        let stored = self.manifest().stored_schema();
+        if names.is_empty() || names.iter().any(|n| stored.field_with_name(n).is_err()) {
+            return Ok(None);
+        }
+        // Decline a larger table before its rows are listed.
+        let holds_more = |files: &[Arc<SuperfileEntry>]| {
+            files.iter().map(|file| file.n_docs).sum::<u64>() > most as u64
+        };
+        let files = self.manifest().complete_flat_superfiles();
+        if is_true(predicate) && files.is_none_or(holds_more) {
+            return Ok(None);
+        }
+        let walked = self
+            .walked_hits(predicate, most.saturating_add(1), AlsoRead::ToGroup(&names))
+            .await?;
+        let Some(WalkedHits {
+            hits,
+            groups,
+            pruned,
+        }) = walked
+        else {
+            return Ok(None);
+        };
+        if hits.len() > most {
+            return Ok(None);
+        }
+        if hits.is_empty() {
+            return Ok(Some(EveryRow {
+                rows: RecordBatch::new_empty(Arc::clone(columns)),
+                pruned,
+                _held: None,
+            }));
+        }
+        let Some((rows, held)) = self.held_rows(&hits, &names, groups).await? else {
+            return Ok(None);
+        };
+        let typed = rows
+            .columns()
+            .iter()
+            .zip(columns.fields())
+            .map(|(values, field)| as_scan_type(values, field.data_type()))
+            .collect::<Result<_, _>>()
+            .map_err(QueryError::DataFusion)?;
+        Ok(Some(EveryRow {
+            rows: RecordBatch::try_new(Arc::clone(columns), typed).map_err(QueryError::internal)?,
+            pruned,
+            _held: Some(held),
+        }))
+    }
+
     /// The first `k` live rows `predicate` keeps, by `order`: every row it keeps
     /// ([`Self::rows_where_hits`]), sorted on its sort columns alone, equal rows
     /// in the order the walk finds them. `None` when
@@ -1068,7 +1172,10 @@ impl SupertableReader {
     ) -> Result<Option<WalkedHits>, QueryError> {
         let names: Vec<&str> = order.iter().map(|key| key.column.as_str()).collect();
         let every = if k == 0 { 0 } else { usize::MAX };
-        let Some(walked) = self.walked_hits(predicate, every, &names).await? else {
+        let Some(walked) = self
+            .walked_hits(predicate, every, AlsoRead::ToSort(&names))
+            .await?
+        else {
             return Ok(None);
         };
         let hits = &walked.hits;
@@ -1080,31 +1187,13 @@ impl SupertableReader {
             let column = schemas.scan_column(name);
             column.is_some_and(|at| fixed_width(schemas.scan().field(at).data_type()).is_some())
         };
-        let mut groups = match names.iter().all(is_fixed) {
+        let groups = match names.iter().all(is_fixed) {
             true => RowGroups::WHOLE,
             false => walked.groups,
         };
-        let (mut read, mut bytes, mut unread) = (Vec::new(), 0, hits.as_slice());
-        while !unread.is_empty() {
-            let hits = groups.next_of(&mut unread);
-            let rows = resolve_hits_named(self, hits, Some(&names)).await?;
-            let of_group = rows.get_array_memory_size();
-            if groups.passes_limit(hits.len(), of_group) {
-                return Ok(None);
-            }
-            bytes += of_group;
-            read.push(rows);
-        }
-        let rows = match read.as_slice() {
-            [rows] => rows.clone(),
-            read => concat_batches(&read[0].schema(), read).map_err(QueryError::internal)?,
+        let Some((rows, _held)) = self.held_rows(hits, &names, groups).await? else {
+            return Ok(None);
         };
-        let _held = self
-            .manifest()
-            .options
-            .connection_memory_budget
-            .try_reserve(bytes + size_of_val(hits.as_slice()))
-            .map_err(|over| QueryError::OverBudget(format!("while a page is sorted, {over}")))?;
         let mut columns: Vec<SortColumn> = rows
             .columns()
             .iter()
@@ -1136,7 +1225,7 @@ impl SupertableReader {
                     .then(|| lexsort_to_indices(&columns, Some(k)))
             })
         };
-        let (first, ns) = if bytes < POOL_MIN_CONDITION_BYTES {
+        let (first, ns) = if rows.get_array_memory_size() < POOL_MIN_CONDITION_BYTES {
             sort()
         } else {
             let pool = &self.manifest().options.reader_pool;
@@ -1253,6 +1342,14 @@ impl Supertable {
         reader.count_pruning(&pruned);
         Ok(Some(vec![rows]))
     }
+}
+
+/// What [`SupertableReader::every_row_where`] read.
+pub(crate) struct EveryRow {
+    pub(crate) rows: RecordBatch,
+    /// The pruning before the walk, for the reader to count once it answers.
+    pub(crate) pruned: Arc<OpStatsCollector>,
+    _held: Option<Reservation>,
 }
 
 /// The SQL over `table` that answers [`Supertable::sorted_search`] where the
