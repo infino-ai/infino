@@ -1743,18 +1743,16 @@ impl PhysicalSchema {
                 }
             }
         }
-        if let Some(vec) = reader.vec() {
-            for col in vec.vector_columns_config() {
-                columns.push(PhysicalColumn {
-                    name: col.name.clone(),
-                    id: col.field_id,
-                    data_type: DataType::FixedSizeList(
-                        Arc::new(Field::new("item", DataType::Float32, false)),
-                        col.dim as i32,
-                    ),
-                    kind: PhysicalKind::Vector,
-                });
-            }
+        for (name, id, dim) in reader.vector_column_shapes() {
+            columns.push(PhysicalColumn {
+                name: name.to_owned(),
+                id,
+                data_type: DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, false)),
+                    dim as i32,
+                ),
+                kind: PhysicalKind::Vector,
+            });
         }
         Self::new(columns).resolved(legacy)
     }
