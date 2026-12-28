@@ -495,12 +495,21 @@ fn search_spans_split_into_phases_only_where_there_is_something_to_split() {
     span(&spans, "tvf.bm25_search");
     span(&spans, "tvf.vector_search");
 
+    // A count over a table this small is read without a plan, as one phase.
+    let matching = "FROM many WHERE title LIKE '%alpha%'";
+    let (spans, _) = trace_of(
+        &capture,
+        "query_sql",
+        sql(format!("SELECT COUNT(*) {matching}")),
+    );
+    assert_eq!(names(&spans), ["query_sql", "sql.direct"]);
+
     // The table scan the phases mirror: its selection span also ends where
     // selection does.
     let (spans, _) = trace_of(
         &capture,
         "query_sql",
-        sql("SELECT COUNT(*) FROM many WHERE title LIKE '%alpha%'".to_string()),
+        sql(format!("SELECT COUNT(DISTINCT title) {matching}")),
     );
     ends_before(&spans, "scan.select_superfiles", "scan.open_files");
     let open = span(&spans, "scan.open_files");

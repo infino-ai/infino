@@ -56,6 +56,7 @@ use crate::{
             sql::{NamedColumns, SqlSchemas},
         },
     },
+    utils::trace::detail_span,
 };
 
 /// The name the planner gives a `COUNT(*)` the statement does not name.
@@ -553,6 +554,7 @@ pub(crate) fn read_plain(
     if past_process_limit() {
         return None;
     }
+    let _span = detail_span!("sql.direct").entered();
     let batches = match read {
         PlainRead::Page(page) => read_page(state, table, page, named, cancel),
         PlainRead::Count(count) => read_count(state, table, count, named, cancel),
