@@ -161,6 +161,7 @@ use crate::{
             write_resident_index_blob,
         },
         tombstones::SidecarCache,
+        writer::maint_pool,
     },
     utils::{
         join::try_join_bounded,
@@ -5684,10 +5685,10 @@ impl SupertableReader {
     ///
     /// The graph comes from [`fine_graph_cache`], so it depends on what this
     /// process built before (an update of the last graph, or a fresh build
-    /// after a restart) and is not a pure function of the section. That only
-    /// moves a borderline row between valid cells: a resumed drain redoes each
-    /// unfinished batch whole and keeps the finished ones, so no row is placed
-    /// twice or lost.
+    /// after a restart) and on the order its threads insert nodes in, and is
+    /// not a pure function of the section. That only moves a borderline row
+    /// between valid cells: a resumed drain redoes each unfinished batch whole
+    /// and keeps the finished ones, so no row is placed twice or lost.
     ///
     /// Returns `None` — so the caller keeps coarse cell-grid placement — when
     /// there is nothing to place against yet (first drain, no centroid section,
@@ -5735,21 +5736,41 @@ impl SupertableReader {
         }
         keyed.sort_unstable_by_key(|(key, _)| *key);
         let (keys, mut vecs): (Vec<FineNodeKey>, Vec<Vec<f32>>) = keyed.into_iter().unzip();
-        let (graph, scorer, order, source) = fine_graph_cache::cached_graph(
-            GraphRole::Placement,
-            column_id,
-            dim,
-            metric,
-            &keys,
-            false,
-            |order| {
-                let ordered: Vec<Vec<f32>> = order
-                    .iter()
-                    .map(|i| i.map_or_else(|| vec![0.0; dim], |i| mem::take(&mut vecs[i])))
-                    .collect();
-                Fp32Scorer::from_vectors(&ordered, dim, metric)
-            },
-        );
+        let pool = match maint_pool() {
+            Ok(pool) => pool,
+            Err(error) => {
+                warn!(column, %error, "placing rows by the cell grid, the maintenance pool did not open");
+                return None;
+            }
+        };
+        // A first build inserts every fine centroid of the table, which takes
+        // minutes on one thread at billions of rows.
+        let built = run_on_pool(Some(pool), "fine placement graph", move || {
+            let built = fine_graph_cache::cached_graph(
+                GraphRole::Placement,
+                column_id,
+                dim,
+                metric,
+                &keys,
+                true,
+                |order| {
+                    let ordered: Vec<Vec<f32>> = order
+                        .iter()
+                        .map(|i| i.map_or_else(|| vec![0.0; dim], |i| mem::take(&mut vecs[i])))
+                        .collect();
+                    Fp32Scorer::from_vectors(&ordered, dim, metric)
+                },
+            );
+            (keys, built)
+        })
+        .await;
+        let (keys, (graph, scorer, order, source)) = match built {
+            Ok(built) => built,
+            Err(error) => {
+                warn!(column, %error, "placing rows by the cell grid, the fine placement graph was not built");
+                return None;
+            }
+        };
         debug!(column, ?source, nodes = order.len(), "fine placement graph");
         // `node_to_cell[node]` is the owning cell straight from the section. A
         // node whose cell has been SUPERSEDED by an in-place split is left as the
