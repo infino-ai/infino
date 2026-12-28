@@ -18,6 +18,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::{
     storage::StorageProvider,
+    superfile::reader::Vectors,
     supertable::{
         manifest::SuperfileUri,
         reader_cache::{block_source::indexed_filled_bytes, disk::*},
@@ -339,6 +340,8 @@ impl DiskCacheStore {
     /// `expected_size` is optional: pass it when the caller already has the size (the lazy path gets
     /// it from the manifest), never fetch one. A truncated file fails to open anyway, since the
     /// footer sits at the end.
+    ///
+    /// A copy missing its vector blob opens the vector index as `vectors` says.
     pub(crate) async fn fetch_from_disk_cache(
         self: &Arc<Self>,
         uri: &SuperfileUri,
@@ -346,6 +349,7 @@ impl DiskCacheStore {
         expected_size: Option<u64>,
         intent: ReadIntent,
         storage: Option<&Arc<dyn StorageProvider>>,
+        vectors: Vectors,
     ) -> Result<Option<Arc<CachedEntry>>, DiskCacheError> {
         let found = [(self.cache_path(uri), false), (self.hole_path(uri), true)]
             .into_iter()
@@ -386,7 +390,8 @@ impl DiskCacheStore {
         };
 
         let opened = if holed {
-            self.open_holed_entry(uri, size, storage_key, self.resolve_storage(storage))
+            let storage = self.resolve_storage(storage);
+            self.open_holed_entry(uri, size, storage_key, storage, vectors)
                 .await
         } else {
             self.open_cached_entry(&path, size, adoption_verifies(&self.config, intent))
@@ -1718,6 +1723,7 @@ mod tests {
                 Some(wrong),
                 ReadIntent::Warm,
                 None,
+                Vectors::Open,
             )
             .await
             .expect("reuse probe");

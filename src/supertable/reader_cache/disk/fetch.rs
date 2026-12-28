@@ -45,7 +45,7 @@ use crate::{
     superfile::{
         BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource, ReadError,
         format::{footer, kv},
-        reader::{DEFAULT_TAIL_SPECULATIVE_BYTES, OpenOptions, SuperfileReader},
+        reader::{DEFAULT_TAIL_SPECULATIVE_BYTES, OpenOptions, SuperfileReader, Vectors},
     },
     supertable::{
         StorageRangeSource,
@@ -140,13 +140,15 @@ impl DiskCacheStore {
 
     /// [`Self::open_cached_entry`] for a copy at [`Self::hole_path`]: opened the way its fill left
     /// it, with the vector blob read through a block cache over the superfile's `.blocks` file, and
-    /// charged its size minus the hole. The hole's range comes from the copy's own footer.
+    /// charged its size minus the hole. The hole's range comes from the copy's own footer. The
+    /// vector index is opened as `vectors` says.
     pub(crate) async fn open_holed_entry(
         self: &Arc<Self>,
         uri: &SuperfileUri,
         size: u64,
         storage_key: &str,
         fetch_storage: Arc<dyn StorageProvider>,
+        vectors: Vectors,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let (mmap, bytes) =
             mmap_readonly_with_handle(&self.hole_path(uri)).map_err(DiskCacheError::Io)?;
@@ -174,7 +176,7 @@ impl DiskCacheStore {
             SourceLayout::ALL_ALIGNED,
         );
 
-        self.holed_mmap_entry(mmap, bytes, hole, vector_source, size)
+        self.holed_mmap_entry(mmap, bytes, hole, vector_source, size, vectors)
             .await
     }
 
@@ -190,6 +192,7 @@ impl DiskCacheStore {
         (hole_start, hole_len): (u64, u64),
         vector_source: Arc<BlockCachedSource>,
         size: u64,
+        vectors: Vectors,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let source: Arc<dyn LazyByteSource> = Arc::new(HoleFallbackSource {
             local: Arc::new(BytesLazyByteSource::new(bytes.clone())),
@@ -197,8 +200,7 @@ impl DiskCacheStore {
             hole_len,
             fallback: Arc::clone(&vector_source),
         });
-        let mut reader =
-            SuperfileReader::open_lazy_with(source, OpenOptions { verify_crc: false }).await?;
+        let mut reader = SuperfileReader::open_lazy_as(source, vectors).await?;
         reader.install_resident_parquet(bytes, (hole_start, hole_len))?;
 
         let charge = if vector_source.owns_accounting() {
@@ -592,7 +594,8 @@ impl DiskCacheStore {
 
     /// Tier 4: fetch from the object store, the one place a fetch shape is chosen. A
     /// [`ReadIntent::Load`] downloads the whole file and mmaps it. `Warm` and `Stream` follow the
-    /// configured cold-fetch mode; only `Warm` lets a lazy open start a background fill.
+    /// configured cold-fetch mode; only `Warm` lets a lazy open start a background fill. A lazy
+    /// open opens the vector index as `vectors` says; the others map the whole file and always do.
     pub(crate) async fn fetch_from_source(
         self: &Arc<Self>,
         uri: &SuperfileUri,
@@ -600,6 +603,7 @@ impl DiskCacheStore {
         intent: ReadIntent,
         offsets: Option<&SubsectionOffsets>,
         storage: Option<&Arc<dyn StorageProvider>>,
+        vectors: Vectors,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let fetch_storage = self.resolve_storage(storage);
 
@@ -624,6 +628,7 @@ impl DiskCacheStore {
                     offsets,
                     fetch_storage,
                     allow_background_fill,
+                    vectors,
                 )
                 .await
             }
@@ -791,6 +796,8 @@ impl DiskCacheStore {
     /// the file find it in the cache. Opening the file again for each read
     /// would cost every read the footer and column metadata over again,
     /// hundreds of small range reads a file.
+    ///
+    /// The vector index is opened as `vectors` says.
     pub(crate) async fn cold_fetch_lazy(
         self: &Arc<Self>,
         uri: &SuperfileUri,
@@ -798,6 +805,7 @@ impl DiskCacheStore {
         offsets: Option<&SubsectionOffsets>,
         fetch_storage: Arc<dyn StorageProvider>,
         allow_background_fill: bool,
+        vectors: Vectors,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let storage_uri = storage_key.to_owned();
         // A Warm open reserves the whole file, which can evict other files. If the budget can
@@ -865,11 +873,7 @@ impl DiskCacheStore {
             // whole-superfile range reads, defeating the lazy/open-batch
             // path. Eager cache promotion can still verify when it
             // materializes the full superfile.
-            let lazy_reader = SuperfileReader::open_lazy_with(
-                Arc::clone(&source),
-                OpenOptions { verify_crc: false },
-            )
-            .await?;
+            let lazy_reader = SuperfileReader::open_lazy_as(Arc::clone(&source), vectors).await?;
             (lazy_reader, total_size, whole_file, block_source_arc)
         } else {
             // Unknown-size path: avoid the cold-open HEAD round-trip.
@@ -889,6 +893,7 @@ impl DiskCacheStore {
                     &fetch_storage,
                     !allow_background_fill,
                     &mut unadmitted,
+                    vectors,
                 )
                 .await?;
             let whole_file = self
@@ -904,6 +909,7 @@ impl DiskCacheStore {
                     &fetch_storage,
                     true,
                     &mut unadmitted,
+                    vectors,
                 )
                 .await?
             } else {
@@ -965,6 +971,7 @@ impl DiskCacheStore {
         fetch_storage: &Arc<dyn StorageProvider>,
         owns_accounting: bool,
         unadmitted: &mut UnadmittedBlockSources<'_>,
+        vectors: Vectors,
     ) -> Result<(SuperfileReader, u64, Arc<BlockCachedSource>), DiskCacheError> {
         let range_src: Arc<dyn LazyByteSource> = Arc::new(StorageRangeSource::with_unknown_size(
             Arc::clone(fetch_storage),
@@ -981,9 +988,7 @@ impl DiskCacheStore {
         );
         unadmitted.sources.push(Arc::clone(&block_source));
         let source: Arc<dyn LazyByteSource> = Arc::clone(&block_source) as Arc<dyn LazyByteSource>;
-        let lazy_reader =
-            SuperfileReader::open_lazy_with(Arc::clone(&source), OpenOptions { verify_crc: false })
-                .await?;
+        let lazy_reader = SuperfileReader::open_lazy_as(Arc::clone(&source), vectors).await?;
         let size = source.size();
         Ok((lazy_reader, size, block_source))
     }
@@ -1855,9 +1860,15 @@ async fn lazy_background_fill(
 
     // No entry holds the file: leave the download on disk, and the next read opens it from there.
     // The lazy entry's footer is already decoded: the swapped-in reader shares it.
-    let Some((block_source, lazy_footer)) = store.cached.get(uri).and_then(|entry| {
+    let Some((block_source, lazy_footer, vectors)) = store.cached.get(uri).and_then(|entry| {
         let source = entry.block_source().cloned()?;
-        Some((source, (!holed).then(|| entry.reader.parquet_metadata())))
+        let footer = (!holed).then(|| entry.reader.parquet_metadata());
+        // A file read only for its rows so far stays without its vector index.
+        let vectors = match entry.reader.vectors_opened() {
+            true => Vectors::Open,
+            false => Vectors::Skip,
+        };
+        Some((source, footer, vectors))
     }) else {
         // Check the bytes as an install would: a file under the cache name has always passed.
         if !holed && store.config.crc_verification.verifies_on_landing() {
@@ -1881,7 +1892,7 @@ async fn lazy_background_fill(
         // local.
         Some(hole) => {
             store
-                .holed_mmap_entry(mmap_arc, mapped, hole, block_source, size)
+                .holed_mmap_entry(mmap_arc, mapped, hole, block_source, size, vectors)
                 .await?
         }
         None => {
@@ -3651,7 +3662,14 @@ mod tests {
         let size = bytes.len() as u64;
         seed_cache_file(&store, &uri, &bytes);
         let stranger = store
-            .fetch_from_disk_cache(&uri, &uri.storage_path(), None, ReadIntent::Warm, None)
+            .fetch_from_disk_cache(
+                &uri,
+                &uri.storage_path(),
+                None,
+                ReadIntent::Warm,
+                None,
+                Vectors::Open,
+            )
             .await
             .expect("disk probe")
             .expect("whole file admitted");
@@ -5763,6 +5781,7 @@ mod tests {
                 (hole_start, hole_len),
                 Arc::clone(&source),
                 bytes.len() as u64,
+                Vectors::Open,
             )
             .await
             .expect("holed entry");
@@ -6472,6 +6491,7 @@ mod tests {
                         Some(&offsets),
                         store.resolve_storage(None),
                         true,
+                        Vectors::Open,
                     )
                     .await
                     .map(|_| ())
@@ -6529,6 +6549,7 @@ mod tests {
                         None,
                         restarted.resolve_storage(None),
                         false,
+                        Vectors::Open,
                     )
                     .await
                     .map(|_| ())
@@ -6582,6 +6603,7 @@ mod tests {
                 Some(&offsets),
                 Arc::clone(&faults) as Arc<dyn StorageProvider>,
                 true,
+                Vectors::Open,
             )
             .await;
         assert!(opened.is_err(), "the failed read fails the open");

@@ -2893,8 +2893,16 @@ async fn read_ids_for_locals(
     let storage = manifest.options.storage.as_ref();
     let store = Arc::clone(&manifest.options.store);
     let disk_cache = manifest.options.disk_cache.as_ref();
-    let reader =
-        dispatch::open_reader(&store, disk_cache, storage, entry, ReadIntent::Stream).await?;
+    // The inline ids live in the vector blob; every other source of `_id` is
+    // outside it, so without them its index stays unopened.
+    let reader = match allow_inline_region {
+        true => {
+            dispatch::open_reader(&store, disk_cache, storage, entry, ReadIntent::Stream).await?
+        }
+        false => {
+            dispatch::open_rows(&store, disk_cache, storage, entry, ReadIntent::Stream).await?
+        }
+    };
     // The inline IVF region is usable as an `_id` source only when its rows
     // map 1:1 to Parquet rows. Boundary-replicated user commits break that:
     // the IVF carries stub rows beyond the Parquet count, so inline order
@@ -10893,6 +10901,63 @@ mod tests {
         );
 
         assert_places_every_row(manifest);
+    }
+
+    /// A search that returns a stored column reads that column from the user
+    /// file without opening the file's own vector index, and a caller that
+    /// wants the index still gets it from the same cached reader.
+    #[test]
+    fn returning_a_stored_column_leaves_the_user_files_vector_index_unopened() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("storage"));
+        {
+            let st = Supertable::create(sidecar_test_options().with_storage(Arc::clone(&storage)))
+                .expect("create");
+            let mut w = st.writer().expect("writer");
+            w.append(&wide_title_batch(
+                SIDECAR_PLACEMENT_ROWS,
+                SIDECAR_PLACEMENT_DIM,
+                schema_with_vector(SIDECAR_PLACEMENT_DIM),
+            ))
+            .expect("append");
+            w.commit().expect("commit");
+            st.drain_vectors_to_cells_sync().expect("drain");
+        }
+        let (st, _cache_dir) = open_cold(&storage);
+        let mut query = vec![0.0f32; SIDECAR_PLACEMENT_DIM];
+        query[0] = 1.0;
+        let batches = st
+            .vector_search(
+                "emb",
+                &query,
+                5,
+                VectorSearchOptions::new(),
+                None,
+                Some(&["title", "score"]),
+            )
+            .expect("search returning a stored column");
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+
+        let reader = st.reader().expect("reader");
+        let manifest = reader.manifest();
+        let entry = Arc::clone(&manifest.superfiles[0]);
+        assert_eq!(entry.vector_layout, VectorLayout::MultiCellIvf);
+        let rows = block_on(dispatch::open_rows(
+            &manifest.options.store,
+            manifest.options.disk_cache.as_ref(),
+            manifest.options.storage.as_ref(),
+            &entry,
+            ReadIntent::Stream,
+        ))
+        .expect("the cached reader");
+        assert!(
+            !rows.vectors_opened(),
+            "the search opened the user file's vector index to read a title"
+        );
+        let full = open_entry(manifest, &entry);
+        assert!(Arc::ptr_eq(&rows, &full), "one reader per file");
+        assert_eq!(full.vec().expect("vector index").n_docs(), entry.n_docs);
     }
 
     /// Row groups in the cold sidecar tests' file, so the `_id` column is

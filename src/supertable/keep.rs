@@ -572,6 +572,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Dropped("a scored view sharing the doc map and norms; not carried over"),
     ),
     c("SuperfileReader", "vec", Holds("VectorReader")),
+    c(
+        "SuperfileReader",
+        "unopened_vec",
+        Metadata("where the vector blob lies and its columns, from the footer"),
+    ),
     c("SuperfileReader", "id_sidecar", NotACache),
     c("SuperfileReader", "id_sidecar_broken", NotACache),
     c(
