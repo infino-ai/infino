@@ -54,7 +54,7 @@ use crate::{
         error::GcError,
         gc::{
             Batch, BatchFence, RECLAIM_GATE_BATCH, Removed, delete_objects, list_refs,
-            term_index_slices,
+            refresh_to_committed, term_index_slices,
         },
         handle::SupertableInner,
         manifest::{ManifestLoadError, SuperfileEntry, commit::manifest_uri, list::RoutingRef},
@@ -79,10 +79,19 @@ pub(in crate::supertable) struct Superseded {
     /// graph and router blobs, term stats, the term-index root), each with when it was dropped.
     /// Named by content, so another writer can upload the same name again.
     content_keys: Vec<(String, SystemTime)>,
-    /// Replaced term-index roots, each with when it was replaced. A root names its slices, and
-    /// rebuilding the index (which `optimize` does after compaction) leaves every old slice
-    /// unreferenced at once; the sweep reads each replaced root to find them.
-    term_index_roots: Vec<(RoutingRef, SystemTime)>,
+    /// Replaced term-index roots whose dropped slices are not listed yet; see
+    /// [`Self::list_dropped_slices`].
+    term_index_roots: Vec<ReplacedRoot>,
+    /// Term-index slices and tier objects a new root stopped naming, each with when it did.
+    slices: Vec<(String, SystemTime)>,
+}
+
+/// A term-index root a commit replaced. A root names its slices, and rebuilding the index (which
+/// `optimize` does after compaction) can leave every old slice unreferenced at once.
+#[derive(Debug)]
+struct ReplacedRoot {
+    root: RoutingRef,
+    replaced_at: SystemTime,
 }
 
 /// What a deferred sweep did, for its summary line and for tests.
@@ -126,13 +135,17 @@ impl Superseded {
         let term_index_roots = base
             .term_index_ref()
             .filter(|root| !kept.contains(root.uri.as_str()))
-            .map(|root| (root.clone(), dropped_at))
+            .map(|root| ReplacedRoot {
+                root: root.clone(),
+                replaced_at: dropped_at,
+            })
             .into_iter()
             .collect();
         Self {
             keys,
             content_keys,
             term_index_roots,
+            slices: Vec::new(),
         }
     }
 
@@ -141,13 +154,49 @@ impl Superseded {
     }
 
     pub(in crate::supertable) fn len(&self) -> usize {
-        self.keys.len() + self.content_keys.len() + self.term_index_roots.len()
+        self.keys.len() + self.content_keys.len() + self.term_index_roots.len() + self.slices.len()
     }
 
     pub(in crate::supertable) fn extend(&mut self, other: Self) {
         self.keys.extend(other.keys);
         self.content_keys.extend(other.content_keys);
         self.term_index_roots.extend(other.term_index_roots);
+        self.slices.extend(other.slices);
+    }
+
+    /// List the slices the replaced roots name and the latest root does not. Run before the grace,
+    /// so each listed slice was already dropped when its grace starts. One the latest root still
+    /// names is left to the sweep of the commit that drops it. If the latest root cannot be read,
+    /// the slices are left to the listing sweep.
+    async fn list_dropped_slices(
+        &mut self,
+        inner: &SupertableInner,
+        storage: &dyn StorageProvider,
+    ) {
+        let roots = mem::take(&mut self.term_index_roots);
+        if roots.is_empty() {
+            return;
+        }
+        let live = match latest_slices(inner, storage).await {
+            Ok(live) => live,
+            Err(error) => {
+                warn!(%error, "gc: could not read the latest term-index root; leaving replaced slices to the listing sweep");
+                return;
+            }
+        };
+        for ReplacedRoot { root, replaced_at } in roots {
+            match term_index_slices(storage, &root).await {
+                Ok(slices) => self.slices.extend(
+                    slices
+                        .into_iter()
+                        .filter(|slice| !live.contains(slice))
+                        .map(|slice| (slice, replaced_at)),
+                ),
+                Err(error) => {
+                    warn!(%error, "gc: could not read a replaced term-index root; leaving its slices to the listing sweep")
+                }
+            }
+        }
     }
 }
 
@@ -157,22 +206,27 @@ impl Superseded {
 /// live data.
 pub(in crate::supertable) async fn reclaim(
     inner: &SupertableInner,
-    superseded: Superseded,
+    mut superseded: Superseded,
 ) -> Result<ReclaimReport, GcError> {
     let storage = inner.options.storage.clone().ok_or(GcError::NoStorage)?;
+    // Nothing is left to list for a sweep [`reclaim_after`] ran.
+    superseded
+        .list_dropped_slices(inner, storage.as_ref())
+        .await;
     let Superseded {
         mut keys,
         content_keys,
-        mut term_index_roots,
+        term_index_roots: _,
+        slices,
     } = superseded;
     let mut report = ReclaimReport::default();
     // A name dropped more than once goes by its last drop, and is checked and deleted once.
     let mut dropped_at = HashMap::new();
     keep_last_drop(&mut dropped_at, content_keys);
     keys.extend(dropped_at.keys().cloned());
-    // Enumerate the replaced roots' slices outside the fence: the batch re-check below decides
-    // which of them the latest root still names, so the hold is only the deletes.
-    let slice_drops = orphaned_slices(storage.as_ref(), &term_index_roots).await;
+    // The batch re-check below decides which of these the latest root names again.
+    let mut slice_drops = HashMap::new();
+    keep_last_drop(&mut slice_drops, slices);
     let mut slices: Vec<String> = slice_drops.keys().cloned().collect();
     dropped_at.extend(slice_drops);
     let mut fence = BatchFence::new(inner, None);
@@ -221,17 +275,11 @@ pub(in crate::supertable) async fn reclaim(
                     debug!("gc: table dropped before its superseded objects were reclaimed");
                     return Ok(ReclaimReport::default());
                 }
-                // Slices are re-derived from their roots on the next sweep; roots whose slices
-                // were all dealt with are no longer needed.
-                let term_index_roots = if slices.is_empty() {
-                    Vec::new()
-                } else {
-                    mem::take(&mut term_index_roots)
-                };
-                let mut held = Superseded {
-                    term_index_roots,
-                    ..Superseded::default()
-                };
+                let mut held = Superseded::default();
+                for slice in mem::take(&mut slices) {
+                    let at = dropped_at[&slice];
+                    held.slices.push((slice, at));
+                }
                 for key in mem::take(&mut keys) {
                     match dropped_at.get(&key) {
                         Some(&at) => held.content_keys.push((key, at)),
@@ -322,7 +370,15 @@ pub(in crate::supertable) fn reclaim_after(
     grace: Duration,
 ) -> impl Future<Output = ()> + Send + 'static {
     let table: Weak<SupertableInner> = Arc::downgrade(inner);
+    let storage = inner.options.storage.clone();
     async move {
+        let mut superseded = superseded;
+        // Held only while the roots are read, not through the grace.
+        if let (Some(inner), Some(storage)) = (table.upgrade(), storage) {
+            superseded
+                .list_dropped_slices(&inner, storage.as_ref())
+                .await;
+        }
         sleep(grace).await;
         let Some(inner) = table.upgrade() else {
             debug!("supertable: table let go before its deferred storage reclaim; skipped");
@@ -374,25 +430,32 @@ fn keep_last_drop(
     }
 }
 
-/// The slices the replaced term-index `roots` name, each with when it was dropped. The caller
-/// subtracts the slices the latest root names, since a rebuilt index can hold slices with the same
-/// content, and so the same name, as the one it replaced. A root that cannot be read leaves its slices to the listing sweep.
-async fn orphaned_slices(
+/// The slices and tier objects the latest term-index root names, none when there is no term index.
+/// The root this handle knows is enough while it can be read: a commit elsewhere that replaced it
+/// sweeps what it dropped. The pointer is read again only when that root is gone.
+async fn latest_slices(
+    inner: &SupertableInner,
     storage: &dyn StorageProvider,
-    roots: &[(RoutingRef, SystemTime)],
-) -> HashMap<String, SystemTime> {
-    let mut orphaned = HashMap::new();
-    for (root, at) in roots {
-        match term_index_slices(storage, root).await {
-            Ok(slices) => {
-                keep_last_drop(&mut orphaned, slices.into_iter().map(|slice| (slice, *at)));
-            }
-            Err(error) => {
-                warn!(%error, "gc: could not read a replaced term-index root; leaving its slices to the listing sweep")
-            }
-        }
+) -> Result<HashSet<String>, GcError> {
+    if let Ok(slices) = known_slices(inner, storage).await {
+        return Ok(slices);
     }
-    orphaned
+    refresh_to_committed(inner).await?;
+    known_slices(inner, storage).await
+}
+
+/// The slices and tier objects the root of this handle's manifest names.
+async fn known_slices(
+    inner: &SupertableInner,
+    storage: &dyn StorageProvider,
+) -> Result<HashSet<String>, GcError> {
+    match inner.manifest.load_full().term_index_ref() {
+        Some(root) => Ok(term_index_slices(storage, root)
+            .await?
+            .into_iter()
+            .collect()),
+        None => Ok(HashSet::new()),
+    }
 }
 
 impl SupertableInner {
@@ -489,6 +552,9 @@ mod tests {
 
     /// How far a test moves an object's write time into the past: clear of any grace a test uses.
     const BACKDATE: Duration = Duration::from_secs(60 * 60);
+
+    /// The grace a test gives a sweep it runs on a paused clock.
+    const SWEEP_GRACE: Duration = Duration::from_secs(60);
 
     /// Superfiles in the compaction fixture: enough small ones for the planner to merge them.
     const COMPACTION_INPUTS: usize = 10;
@@ -1071,6 +1137,31 @@ mod tests {
         );
     }
 
+    /// The slices already listed for a sweep that cannot read the pointer are kept too, and wait for
+    /// the next sweep with the times they were dropped at.
+    #[test]
+    fn a_sweep_that_cannot_read_the_pointer_keeps_the_listed_slices() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let (st, _, mut superseded) = replaced_term_index(&storage);
+        block_on(superseded.list_dropped_slices(st.inner(), storage.as_ref()));
+        let listed: HashMap<_, _> = superseded.slices.iter().cloned().collect();
+        assert!(!listed.is_empty(), "the optimize dropped slices");
+        storage.fail_pointer_reads.store(true, Ordering::Relaxed);
+
+        let result = block_on(reclaim(st.inner(), superseded));
+
+        assert!(result.is_err(), "the sweep must abort: {result:?}");
+        for slice in listed.keys() {
+            assert!(
+                exists(&dir, slice),
+                "{slice} deleted without a verified pointer"
+            );
+        }
+        let held = st.inner().take_superseded().slices;
+        assert_eq!(held.into_iter().collect::<HashMap<_, _>>(), listed);
+    }
+
     /// Another process drops and deletes a replaced root's objects, then uploads the same content
     /// again for a commit of its own. This handle's sweep of the same names runs before that commit
     /// swaps the pointer, so no manifest names them yet: it keeps them, as their copies are newer
@@ -1084,8 +1175,8 @@ mod tests {
         for (_, at) in &mut superseded.content_keys {
             *at = dropped_at;
         }
-        for (_, at) in &mut superseded.term_index_roots {
-            *at = dropped_at;
+        for root in &mut superseded.term_index_roots {
+            root.replaced_at = dropped_at;
         }
         let publisher = Supertable::open(
             default_supertable_options()
@@ -1114,6 +1205,155 @@ mod tests {
             latest_term_index_is_whole(&publisher, &storage, &dir),
             "the sweep deleted a copy uploaded after its drop: {report:?}"
         );
+    }
+
+    /// A slice the next root still names was not dropped by the commit that replaced the root before
+    /// it. A later commit that does drop it starts its grace, so the first commit's sweep, already
+    /// due, leaves it alone, and the later one deletes it.
+    #[test]
+    fn a_slice_is_deleted_only_by_the_sweep_of_the_commit_that_dropped_it() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let st = table(&storage);
+        let slices_now = |st: &Supertable| -> HashSet<String> {
+            let latest = st.inner().manifest.load_full();
+            let root = latest.term_index_ref().expect("a term index").clone();
+            block_on(term_index_slices(storage.as_ref(), &root))
+                .expect("slices")
+                .into_iter()
+                .collect()
+        };
+        commit_title(&st, "alphatoken marker");
+        st.inner().take_superseded();
+        let first = slices_now(&st);
+        commit_title(&st, "betatoken marker");
+        let mut append = st.inner().take_superseded();
+        let carried: Vec<String> = first.intersection(&slices_now(&st)).cloned().collect();
+        assert!(!carried.is_empty(), "the append carries the first layer");
+        // As the deferred sweep does, before its grace.
+        block_on(append.list_dropped_slices(st.inner(), storage.as_ref()));
+        for i in 0..COMPACTION_INPUTS {
+            commit_title(&st, &format!("token{i} marker"));
+        }
+        st.optimize(&OptimizeOptions::compact(CompactionSettings {
+            target_superfile_size_mb: 1,
+            min_fill_percent: 1,
+            ..CompactionSettings::default()
+        }))
+        .expect("optimize");
+        let later = st.inner().take_superseded();
+        let live = slices_now(&st);
+        assert!(
+            carried.iter().all(|slice| !live.contains(slice)),
+            "a later commit dropped the first layer"
+        );
+
+        block_on(reclaim(st.inner(), append)).expect("the append's sweep");
+        for slice in &carried {
+            assert!(exists(&dir, slice), "{slice} deleted before its own grace");
+        }
+
+        block_on(reclaim(st.inner(), later)).expect("the later sweep");
+        for slice in &carried {
+            assert!(!exists(&dir, slice), "{slice} outlived its own sweep");
+        }
+    }
+
+    /// The deferred sweep lists the slices before its grace. A slice that a commit drops during the
+    /// grace is not on that list, so it is not deleted when the grace ends.
+    #[test]
+    fn a_slice_dropped_during_the_grace_outlives_it() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let st = table(&storage);
+        let root_now = |st: &Supertable| -> RoutingRef {
+            let latest = st.inner().manifest.load_full();
+            latest.term_index_ref().expect("a term index").clone()
+        };
+        let slices_of = |root: &RoutingRef| -> HashSet<String> {
+            block_on(term_index_slices(storage.as_ref(), root))
+                .expect("slices")
+                .into_iter()
+                .collect()
+        };
+        commit_title(&st, "alphatoken marker");
+        st.inner().take_superseded();
+        let first = root_now(&st);
+        commit_title(&st, "betatoken marker");
+        let append = st.inner().take_superseded();
+        let carried: Vec<String> = slices_of(&first)
+            .intersection(&slices_of(&root_now(&st)))
+            .cloned()
+            .collect();
+        assert!(!carried.is_empty(), "the append carries the first layer");
+
+        // The clock is paused, so the sweep's requests end before any of the grace passes.
+        let clock = Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        let mut sweep = Box::pin(reclaim_after(st.inner(), append, SWEEP_GRACE));
+        let ended = clock.block_on(async { timeout(SWEEP_GRACE / 2, &mut sweep).await.is_ok() });
+        assert!(!ended, "the sweep waits its grace");
+        for i in 0..COMPACTION_INPUTS {
+            commit_title(&st, &format!("token{i} marker"));
+        }
+        st.optimize(&OptimizeOptions::compact(CompactionSettings {
+            target_superfile_size_mb: 1,
+            min_fill_percent: 1,
+            ..CompactionSettings::default()
+        }))
+        .expect("optimize");
+        let live = slices_of(&root_now(&st));
+        assert!(
+            carried.iter().all(|slice| !live.contains(slice)),
+            "a commit dropped the first layer during the grace"
+        );
+        clock.block_on(sweep);
+
+        assert!(!exists(&dir, &first.uri), "the sweep ran");
+        for slice in &carried {
+            assert!(exists(&dir, slice), "{slice} deleted before its own grace");
+        }
+    }
+
+    /// Another process can replace a root, and delete it, before this handle sweeps what its own
+    /// commits replaced. The slices they dropped are still found and deleted.
+    #[test]
+    fn dropped_slices_are_deleted_though_the_next_root_is_gone() {
+        let dir = tempdir().expect("tempdir");
+        let storage = Hooked::over(dir.path());
+        let (st, replaced, superseded) = replaced_term_index(&storage);
+        let next = st.inner().manifest.load_full();
+        let next = next.term_index_ref().expect("a term index");
+        let slices_of = |root: &RoutingRef| -> HashSet<String> {
+            block_on(term_index_slices(storage.as_ref(), root))
+                .expect("slices")
+                .into_iter()
+                .collect()
+        };
+        let named = slices_of(&replaced);
+        let other = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage) as Arc<dyn StorageProvider>),
+        )
+        .expect("open");
+        commit_title(&other, "gammatoken marker");
+        let latest = other.inner().manifest.load_full();
+        let live = slices_of(latest.term_index_ref().expect("a term index"));
+        block_on(storage.inner.delete(&next.uri)).expect("the other process's sweep");
+
+        block_on(reclaim(st.inner(), superseded)).expect("reclaim");
+
+        let dropped: Vec<&String> = named.difference(&live).collect();
+        assert!(!dropped.is_empty(), "the optimize dropped slices");
+        for slice in dropped {
+            assert!(!exists(&dir, slice), "{slice} was left behind");
+        }
+        for slice in &live {
+            assert!(exists(&dir, slice), "{slice} is live");
+        }
     }
 
     /// An object whose upload time cannot be read may be one uploaded again, so it is kept and left
