@@ -362,6 +362,13 @@ fn sample_after(anon: Option<u64>, limit: Option<u64>) -> Duration {
     Duration::from_secs_f64(room / FASTEST_GROWTH).clamp(SAMPLE_AT_LIMIT, SAMPLE_EVERY)
 }
 
+/// Whether the last reading, a recent one, is past the process's SQL memory limit.
+pub(crate) fn past_process_limit() -> bool {
+    process_limit()
+        .zip(recent_anon_rss_bytes())
+        .is_some_and(|(limit, anon)| anon > limit)
+}
+
 /// The last reading [`recent_anon_rss_bytes`] took, and when.
 static RECENT: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
 

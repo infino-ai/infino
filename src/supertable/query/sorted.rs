@@ -37,7 +37,7 @@ use datafusion::{
     },
     execution::context::ExecutionProps,
     logical_expr::{
-        Expr, Operator,
+        Expr, ExprSchemable, Operator, Volatility,
         physical_planning_context::PhysicalPlanningContext,
         simplify::SimplifyContext,
         utils::{conjunction, split_conjunction},
@@ -125,6 +125,31 @@ pub(crate) const MAX_WALKED_ROWS: usize = 4096;
 /// node, for which it is evaluated on the reader pool instead of inline on the runtime's worker.
 /// The hop to a pool thread and back takes about 20 µs, in which a comparison reads more than this.
 const POOL_MIN_CONDITION_BYTES: usize = 32 * 1024;
+
+/// Whether `condition` is a truth value that one row's columns decide: no aggregate or subquery,
+/// and no function that needs its statement, as `now()` does for the time it started.
+pub(crate) fn is_row_condition(condition: &Expr, schema: &DFSchema) -> bool {
+    let statement_only = condition.exists(|expr| {
+        Ok(match expr {
+            Expr::AggregateFunction(_)
+            | Expr::WindowFunction(_)
+            | Expr::ScalarSubquery(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::OuterReferenceColumn(..)
+            | Expr::Placeholder(_)
+            | Expr::GroupingSet(_)
+            | Expr::Unnest(_) => true,
+            Expr::ScalarFunction(call) => call.func.signature().volatility != Volatility::Immutable,
+            _ => false,
+        })
+    });
+    matches!(statement_only, Ok(false))
+        && matches!(
+            condition.get_type(schema),
+            Ok(DataType::Boolean | DataType::Null)
+        )
+}
 
 /// Whether a value of `data_type` can take more bytes than what it was cast from: a null fills a
 /// fixed size.

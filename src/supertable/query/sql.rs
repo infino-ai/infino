@@ -53,6 +53,8 @@
 //! output and never reaches a caller — a `SELECT`, `GROUP BY` key, or
 //! `MIN`/`MAX` over a string column always comes back `LargeUtf8`.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
@@ -93,6 +95,7 @@ use datafusion::{
 };
 use futures::future::try_join_all;
 use parquet::file::metadata::ParquetMetaData;
+use tracing::debug;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -101,8 +104,12 @@ use crate::supertable::query::provider::walk_probe;
 use crate::utils::trace::OpOrigin;
 use crate::{
     InfinoError,
-    memory::{ConnectionMemoryBudget, Reclaim, Reservation, SqlSpill, budgeted_session_context},
+    memory::{
+        ConnectionMemoryBudget, Reclaim, Reservation, SqlSpill, budgeted_session_context,
+        past_process_limit,
+    },
     runtime_metrics::op_stats::{self, OpStatsCollector},
+    storage::StorageProvider,
     superfile::SuperfileReader,
     supertable::{
         error::QueryError,
@@ -131,13 +138,14 @@ use crate::{
             range_counts::RangeBucket,
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
-            sorted::{MAX_WALKED_ROWS, WINDOW_GROWTH, WINDOW_MARGIN},
-            superfile_reader::superfile_reader,
+            sorted::{MAX_WALKED_ROWS, WINDOW_GROWTH, WINDOW_MARGIN, is_row_condition},
+            superfile_reader::{superfile_reader, superfile_reader_in_memory},
             text_match::{BindTextMatch, holds_text_match, register_text_match},
             typed_path_agg::TypedPathStatsAggregate,
             word_distance::WordDistanceRewrite,
         },
-        reader_cache::disk::ForegroundQueryGuard,
+        reader_cache::disk::{ForegroundQueryGuard, ReadIntent},
+        schema::FieldId,
         schema::sql_schema,
         tombstones::SidecarCache,
     },
@@ -292,6 +300,28 @@ fn value_counts_batch(
     .map_err(QueryError::internal)
 }
 
+/// The bytes the columns `named` take once decoded, from the footer: each value
+/// at its full length, where a dictionary stores a repeated one once. A null
+/// list of a fixed size is one value here, though it decodes to that size.
+fn decoded_bytes(footer: &ParquetMetaData, named: &[&str]) -> u64 {
+    let leaves = footer.file_metadata().schema_descr().columns().iter();
+    leaves
+        .enumerate()
+        .filter(|(_, leaf)| named.contains(&leaf.path().parts()[0].as_str()))
+        .flat_map(|(at, leaf)| {
+            let width = i64::from(leaf.type_length()).max(MAX_NUMBER_BYTES);
+            footer.row_groups().iter().map(move |group| {
+                let chunk = group.column(at);
+                let text = chunk
+                    .unencoded_byte_array_data_bytes()
+                    .unwrap_or_else(|| chunk.uncompressed_size());
+                text.max(chunk.num_values().saturating_mul(width))
+            })
+        })
+        .map(|bytes| bytes.max(0) as u64)
+        .sum()
+}
+
 /// Whether the footer proves that no list of `column` holds a null element:
 /// the elements cannot be null, or every row group counts none at the level a
 /// null element is written at, one below a value's.
@@ -388,6 +418,16 @@ pub(crate) fn conform_value_counts(
 
 /// Maximum distinct scalar SQL statements cached per manifest snapshot.
 const SQL_LOGICAL_PLAN_CACHE_ENTRIES: usize = 64;
+
+/// Bytes of the widest number a column stores, for the ones a dictionary packs smaller.
+const MAX_NUMBER_BYTES: i64 = 8;
+
+/// Most decoded bytes of a condition's columns that a count walks. Decoding more
+/// takes about as long as planning its statement, which may answer from an index instead.
+const MAX_COUNT_WALK_BYTES: u64 = 256 * 1024;
+
+/// Most superfiles a count walks. Each costs a few statistics lookups.
+const MAX_COUNT_WALK_FILES: usize = 64;
 
 /// Cache only plans that scan at least one table and whose table scans,
 /// subqueries' included, all use [`SupertableProvider`].
@@ -1192,9 +1232,10 @@ impl SupertableReader {
     /// for every superfile, or one interval on one range-indexed column
     /// (perhaps beside `IS NOT NULL` on it), or the literal `true` (every
     /// live row), and every superfile it keeps carries that column's range
-    /// index ([`Self::count_where_from_index`]). Otherwise the counts run as
-    /// one aggregate, built as a plan; a predicate holding a subquery, which
-    /// a FILTER clause cannot, is counted under its own WHERE.
+    /// index ([`Self::count_where_from_index`]), or when a lone predicate
+    /// keeps few enough rows to walk ([`Self::count_walked`]). Otherwise the
+    /// counts run as one aggregate, built as a plan; a predicate holding a
+    /// subquery, which a FILTER clause cannot, is counted under its own WHERE.
     pub(crate) fn count_where(&self, predicates: &[Expr]) -> Result<Vec<u64>, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
         if predicates.is_empty() {
@@ -1232,12 +1273,23 @@ impl SupertableReader {
         // its scan would before reading a file ([`Self::may_match`]), holds
         // no live row: it counts 0 with no statement planned. One condition
         // counted over many tables holds no row of most of them.
-        let ruled_out: Vec<bool> = predicates
+        let kept: Vec<Option<Vec<Arc<SuperfileEntry>>>> = predicates
             .iter()
-            .map(|predicate| self.statistics_rule_out(&provider, &schema, &simplifier, predicate))
+            .map(|predicate| self.statistics_kept(&provider, &schema, &simplifier, predicate))
             .collect::<Result<_, _>>()?;
+        let ruled_out: Vec<bool> = kept
+            .iter()
+            .map(|files| files.as_ref().is_some_and(Vec::is_empty))
+            .collect();
         if ruled_out.iter().all(|&out| out) {
             return Ok(vec![0; predicates.len()]);
+        }
+        if let ([predicate], [Some(files)]) = (predicates.as_slice(), kept.as_slice())
+            // A statement refuses any other condition, whatever rows are left.
+            && is_row_condition(predicate, &schema)
+            && let Some(count) = self.count_walked(files, predicate)
+        {
+            return Ok(vec![count]);
         }
         // A FILTER clause cannot hold a subquery: a predicate that reads
         // another relation is counted under its own WHERE. So is one with a
@@ -1267,6 +1319,82 @@ impl SupertableReader {
         count_where_row(&self.count_where_aggregate(None, aggregates)?, n)
     }
 
+    /// [`Self::count_where`] of one predicate by the walk that reads a page
+    /// ([`Self::rows_where_hits`]), with no statement planned: `None` when
+    /// `files`, the superfiles it keeps, are many or not all open, hold more
+    /// rows than a walk reads or much to decode, or the walk cannot answer or
+    /// fails, and the statement counts instead.
+    fn count_walked(&self, files: &[Arc<SuperfileEntry>], predicate: &Expr) -> Option<u64> {
+        let rows: u64 = files.iter().map(|entry| entry.n_docs).sum();
+        // The statement waits for room, so a walk past the limit would wait twice.
+        if rows > MAX_WALKED_ROWS as u64
+            || files.len() > MAX_COUNT_WALK_FILES
+            || past_process_limit()
+            || !self.open_and_small(files, predicate)?
+        {
+            return None;
+        }
+        let (reader, predicate) = (self.clone(), predicate.clone());
+        let walk = async move { reader.rows_where_hits(&predicate, usize::MAX).await };
+        match self.block_on_statement(op_stats::current(), walk) {
+            Ok(hits) => {
+                #[cfg(test)]
+                COUNTS_WALKED.set(COUNTS_WALKED.get() + u64::from(hits.is_some()));
+                hits.map(|hits| hits.len() as u64)
+            }
+            Err(error) => {
+                debug!(%error, "the walk of a count failed; its statement counts");
+                None
+            }
+        }
+    }
+
+    /// Whether the columns `predicate` names decode to few bytes in `files`.
+    /// `None` unless this process has every file open, whole in memory or on
+    /// local disk: for another, the statement may count from statistics or an
+    /// index and fetch less than a walk.
+    fn open_and_small(&self, files: &[Arc<SuperfileEntry>], predicate: &Expr) -> Option<bool> {
+        let options = &self.manifest().options;
+        let columns = predicate.column_refs();
+        let ids: Vec<(&str, FieldId)> = columns
+            .iter()
+            .filter_map(|column| Some((column.name(), self.manifest().field_id(&column.name)?)))
+            .collect();
+        let mut bytes = 0u64;
+        for entry in files {
+            let (file, _) = superfile_reader_in_memory(
+                &options.store,
+                options.disk_cache.as_ref(),
+                options.storage.as_ref(),
+                &entry.uri,
+                &entry.storage_path(),
+                ReadIntent::Stream,
+            )?;
+            let on_disk = |storage: &Arc<dyn StorageProvider>| {
+                storage.local_path(&entry.storage_path()).is_some()
+            };
+            if !file.can_take_by_local_doc_ids() && !options.storage.as_ref().is_some_and(on_disk) {
+                return None;
+            }
+            // A file keeps the names it was written with, so a column is found by
+            // id, or by name in a file from before columns had ids.
+            let stored = entry.physical_schema.as_ref()?;
+            let named: Vec<&str> = ids
+                .iter()
+                .filter_map(|&(name, id)| {
+                    let unnumbered = || stored.column_by_name(name).filter(|c| c.id.is_none());
+                    stored.column_by_id(id).or_else(unnumbered)
+                })
+                .map(|column| column.name.as_str())
+                .collect();
+            bytes = bytes.saturating_add(decoded_bytes(&file.parquet_metadata(), &named));
+            if bytes > MAX_COUNT_WALK_BYTES {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// Whether some live row may hold `predicate`: `false` when the table's
     /// statistics prove that no row does, with no statement planned.
     ///
@@ -1286,23 +1414,21 @@ impl SupertableReader {
             .and_then(|coerced| simplifier.simplify(coerced))
             .map_err(|e| QueryError::InvalidQuery(format!("may_match: {e}")))?;
         let provider = op_stats::suppressed(|| self.sql_provider());
-        self.statistics_keep_any(&provider, schema.inner(), &predicate)
+        let kept = self.statistics_keep(&provider, schema.inner(), &predicate)?;
+        Ok(!kept.is_empty())
     }
 
-    /// Whether some superfile survives the prune of `predicate`, coerced
-    /// and simplified: [`Self::may_match`]'s answer. `schema` has at least the
-    /// columns it names.
-    fn statistics_keep_any(
+    /// The superfiles that survive the prune of `predicate`, coerced and
+    /// simplified. `schema` has at least the columns it names.
+    fn statistics_keep(
         &self,
         provider: &SupertableProvider,
         schema: &SchemaRef,
         predicate: &Expr,
-    ) -> Result<bool, QueryError> {
+    ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
         let filters: Vec<Expr> = split_conjunction(predicate).into_iter().cloned().collect();
-        let survivors = self
-            .block_on(provider.survivors_over(schema, &filters))
-            .map_err(QueryError::DataFusion)?;
-        Ok(!survivors.is_empty())
+        self.block_on(provider.survivors_over(schema, &filters))
+            .map_err(QueryError::DataFusion)
     }
 
     /// `predicate` coerced to the scan's types and simplified, as a
@@ -1466,30 +1592,29 @@ impl SupertableReader {
         Ok(live)
     }
 
-    /// Whether the table's statistics prove that no live row holds
-    /// `predicate`, as [`Self::may_match`] answers `false`. A predicate that
-    /// reads another relation or the token index, or that does not coerce to
-    /// the scan's types, is not ruled out here: its statement counts it, and
+    /// The superfiles the table's statistics keep for `predicate`: none when
+    /// no live row holds it, as [`Self::may_match`] answers `false`. `None`
+    /// for a predicate that reads another relation or the token index, or
+    /// does not coerce to the scan's types: its statement counts it, and
     /// reports what it cannot plan.
-    fn statistics_rule_out(
+    fn statistics_kept(
         &self,
         provider: &SupertableProvider,
         schema: &DFSchema,
         simplifier: &ExprSimplifier,
         predicate: &Expr,
-    ) -> Result<bool, QueryError> {
-        if holds_subquery(predicate)
-            || crate::supertable::query::text_match::holds_text_match(predicate)
-        {
-            return Ok(false);
+    ) -> Result<Option<Vec<Arc<SuperfileEntry>>>, QueryError> {
+        if holds_subquery(predicate) || holds_text_match(predicate) {
+            return Ok(None);
         }
         let Ok(predicate) = simplifier
             .coerce(predicate.clone(), schema)
             .and_then(|coerced| simplifier.simplify(coerced))
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(!self.statistics_keep_any(provider, schema.inner(), &predicate)?)
+        self.statistics_keep(provider, schema.inner(), &predicate)
+            .map(Some)
     }
 
     /// The scan's schema over the columns `predicates` read, and a
@@ -1673,7 +1798,7 @@ impl SupertableReader {
 
     /// The pushdown-aware provider over this reader's pinned snapshot,
     /// merging value counts through the table's carried sums.
-    fn sql_provider(&self) -> SupertableProvider {
+    pub(crate) fn sql_provider(&self) -> SupertableProvider {
         self.sql_provider_over(self.sql_schemas().scan().clone())
     }
 
@@ -2143,6 +2268,12 @@ fn extract_id_column(batches: &[RecordBatch]) -> Result<Vec<i128>, QueryError> {
     Ok(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The counts this thread's callers got by a walk, with no statement planned.
+    pub(crate) static COUNTS_WALKED: Cell<u64> = const { Cell::new(0) };
+}
+
 /// How many of the first `files` hold `rows` rows between them, deleted ones
 /// included: at least one, at most all.
 fn leading_files(files: &[Arc<SuperfileEntry>], rows: u64) -> usize {
@@ -2220,15 +2351,15 @@ mod tests {
                 provider::TABLE_NAME,
                 prune::PRUNE_CHUNK_GROUP_BYTES,
                 sql::{
-                    NamedColumns, VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts,
-                    value_count_schema,
+                    COUNTS_WALKED, NamedColumns, VALUE_COUNT_COLUMN, build_sql_schemas,
+                    conform_value_counts, value_count_schema,
                 },
                 text_match::register_text_match,
             },
             reader_cache::disk::{DiskCacheStore, HeapBudget},
             schema::change::{FieldPatch, SchemaPatch},
         },
-        test_helpers::default_disk_cache,
+        test_helpers::{default_disk_cache, slow_storage::SlowStorage},
     };
 
     /// A grouped count answered with the count before the value, as a hosted
@@ -3121,6 +3252,47 @@ mod tests {
         );
         // A misspelt name plans over the whole table, whose columns its error lists.
         assert_eq!(planned(col("ratings").gt(lit(1_i64))), UNNAMED_COLUMNS + 3);
+    }
+
+    /// A count of a table on an object store is planned however often it is
+    /// asked: a reader kept over the store would fetch what a walk reads, and
+    /// the statement may need none of it.
+    #[test]
+    fn a_count_over_an_object_store_is_not_walked() {
+        const ROWS: i64 = 100;
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("localfs"));
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let options = |storage| {
+            SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+                .expect("options")
+                .with_storage(storage)
+        };
+        let ns: ArrayRef = Arc::new(Int64Array::from_iter_values(0..ROWS));
+        Supertable::create(options(Arc::clone(&local)))
+            .expect("create")
+            .append(&RecordBatch::try_new(Arc::clone(&schema), vec![ns]).expect("batch"))
+            .expect("append");
+        let odd = (col("n") % lit(2_i64)).eq(lit(1_i64));
+        let walks = |storage: Arc<dyn StorageProvider>| {
+            let reader = Supertable::open(options(storage))
+                .expect("open")
+                .reader()
+                .expect("reader");
+            let before = COUNTS_WALKED.get();
+            for _ in 0..3 {
+                let counted = reader.count_where(from_ref(&odd)).expect("count");
+                assert_eq!(counted, [ROWS as u64 / 2]);
+            }
+            COUNTS_WALKED.get() - before
+        };
+        assert_eq!(
+            walks(Arc::clone(&local)),
+            2,
+            "all but the first, which opens"
+        );
+        assert_eq!(walks(SlowStorage::wrap(local, Duration::ZERO)), 0);
     }
 
     /// Counts, value counts and id lookups over narrowed plans answer as over the whole table,

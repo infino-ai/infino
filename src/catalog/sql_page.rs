@@ -21,9 +21,9 @@ use std::{collections::HashSet, sync::Arc};
 use arrow::{compute::cast, record_batch::RecordBatch};
 use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::{
-    common::{DFSchema, tree_node::TreeNode},
+    common::DFSchema,
     execution::session_state::SessionState,
-    logical_expr::{Expr, ExprSchemable, Volatility, lit},
+    logical_expr::{Expr, lit},
     sql::{
         parser::Statement as DFStatement,
         planner::IdentNormalizer,
@@ -40,10 +40,11 @@ use crate::{
     InfinoError, QueryCancel,
     catalog::OpenedTable,
     error::datafusion_error,
-    memory::{process_limit, recent_anon_rss_bytes},
+    memory::past_process_limit,
     runtime_metrics::op_stats,
     supertable::query::{
         exec::common::run_within_process_limit,
+        sorted::is_row_condition,
         sql::{NamedColumns, SqlSchemas},
     },
 };
@@ -260,10 +261,7 @@ pub(crate) fn read_page(
     }
     // A recent reading will do: `run_within_process_limit` reads the process
     // again before the walk starts.
-    if process_limit()
-        .zip(recent_anon_rss_bytes())
-        .is_some_and(|(limit, anon)| anon > limit)
-    {
+    if past_process_limit() {
         return None;
     }
     let OpenedTable { handle, reader, .. } = table;
@@ -349,31 +347,7 @@ fn page_predicate(
             &schema,
         )
         .ok()?;
-    let boolean = matches!(
-        predicate.get_type(&schema).ok()?,
-        DataType::Boolean | DataType::Null
-    );
-    let statement_only = predicate
-        .exists(|e| {
-            Ok(matches!(
-                e,
-                Expr::AggregateFunction(_)
-                    | Expr::WindowFunction(_)
-                    | Expr::ScalarSubquery(_)
-                    | Expr::Exists(_)
-                    | Expr::InSubquery(_)
-                    | Expr::OuterReferenceColumn(..)
-                    | Expr::Placeholder(_)
-                    | Expr::GroupingSet(_)
-                    | Expr::Unnest(_)
-            ) || matches!(
-                e,
-                Expr::ScalarFunction(call)
-                    if call.func.signature().volatility != Volatility::Immutable
-            ))
-        })
-        .unwrap_or(true);
-    (boolean && !statement_only).then_some(predicate)
+    is_row_condition(&predicate, &schema).then_some(predicate)
 }
 
 /// `batches` cast to `output`, the planned statement's types, and held as
@@ -422,14 +396,27 @@ pub(crate) fn pages_walked() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::mem;
+    use std::{mem, slice::from_ref};
 
-    use arrow::compute::{SortColumn, concat_batches, lexsort_to_indices, take_record_batch};
+    use arrow::{
+        array::AsArray,
+        compute::{SortColumn, concat_batches, lexsort_to_indices, take_record_batch},
+    };
     use arrow_array::{
-        ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray,
+        ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, ListArray, StringArray,
+        types::Int64Type,
     };
     use arrow_schema::Field;
-    use datafusion::{common::Column, prelude::col};
+    use datafusion::{
+        common::{Column, ScalarValue},
+        datasource::provider_as_source,
+        functions::datetime::expr_fn::now,
+        functions_aggregate::expr_fn::sum,
+        logical_expr::{LogicalPlanBuilder, in_subquery},
+        prelude::col,
+        sql::unparser::Unparser,
+    };
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
     use tempfile::TempDir;
 
     use super::*;
@@ -438,7 +425,7 @@ mod tests {
         catalog::{ConnectOptions, Connection, IndexSpec, Supertable, connect, connect_with},
         runtime_metrics::op_stats::with_op_stats,
         supertable::{
-            query::provider::walk_probe,
+            query::{provider::walk_probe, sql::COUNTS_WALKED},
             schema::change::{FieldPatch, SchemaPatch},
         },
     };
@@ -596,6 +583,399 @@ mod tests {
             (got, want) => panic!("{sql}: walked {got:?}, planned {want:?}"),
         }
         walked
+    }
+
+    /// A lone predicate over a small table is counted by a walk, as the
+    /// aggregate two predicates always plan counts it: random conditions over
+    /// deleted rows, nulls and a column added after the first superfiles.
+    #[test]
+    fn a_small_count_is_walked_and_counts_as_the_aggregate() {
+        const CONDITIONS: usize = 200;
+        const SEED: u64 = 7;
+        let (conn, _dir) = catalog();
+        let table = conn.open_table("t").expect("t");
+        let mut rng = StdRng::seed_from_u64(SEED);
+        let leaf = |rng: &mut StdRng| {
+            let n = rng.random_range(-10_i64..1300);
+            match rng.random_range(0..9) {
+                0 => col("n").gt(lit(n)),
+                1 => (col("n") % lit(n % 7 + 20)).eq(lit(3_i64)),
+                2 => col("s").eq(lit(format!("v{}", n % 13))),
+                3 => col("s").is_null(),
+                4 => col("ls").like(lit(format!("l{}%", n % 90))),
+                5 => col("f").lt(lit(n as f64 / 100.0)),
+                6 => col("b"),
+                7 => col("late").gt_eq(lit(n)),
+                _ => col("n").in_list(vec![lit(n), lit(n + 1), lit(n / 2)], n % 2 == 0),
+            }
+        };
+        let before = COUNTS_WALKED.get();
+        for _ in 0..CONDITIONS {
+            let mut condition = leaf(&mut rng);
+            for _ in 0..rng.random_range(0..4) {
+                let other = leaf(&mut rng);
+                condition = match rng.random_range(0..3) {
+                    0 => condition.and(other),
+                    1 => condition.or(other),
+                    _ => !condition,
+                };
+            }
+            let walked = table.count_where(from_ref(&condition)).expect("walked");
+            let planned = table
+                .count_where(&[condition.clone(), col("n").is_null().or(col("b"))])
+                .expect("planned");
+            assert_eq!(walked[0], planned[0], "{condition}");
+        }
+        let walked = COUNTS_WALKED.get() - before;
+        assert!(
+            walked > CONDITIONS as u64 / 2,
+            "{walked} counts were walked"
+        );
+    }
+
+    /// Whether a `WHERE` of `a OR b` (`either`), or of `a AND b`, keeps a row,
+    /// where `Err` is a side that fails on it. The other side settles an `OR`
+    /// when it is true, and an `AND` when it is false or null.
+    fn keeps(
+        either: bool,
+        a: Result<Option<bool>, ()>,
+        b: Result<Option<bool>, ()>,
+    ) -> Result<bool, ()> {
+        let holds = |side: Result<Option<bool>, ()>| side.map(|value| value == Some(true));
+        let (a, b) = (holds(a), holds(b));
+        if a == Ok(either) || b == Ok(either) {
+            return Ok(either);
+        }
+        a.and(b)
+    }
+
+    /// A condition that fails on one row, beside another that may keep that row
+    /// out, is answered right or refused, for a page and for a count. A
+    /// statement may refuse one whose other side settles every row, as it
+    /// evaluates both by the batch; what it answers, a walk answers.
+    #[test]
+    fn a_condition_that_fails_on_a_row_is_answered_right_or_refused() {
+        const CONDITIONS: usize = 200;
+        const SEED: u64 = 11;
+        let (conn, _dir) = catalog();
+        let table = conn.open_table("t").expect("t");
+        let mut rng = StdRng::seed_from_u64(SEED);
+        // The last append came after the delete.
+        let kept = APPENDS * ROWS_PER_APPEND;
+        let live: Vec<i64> = (0..kept + ROWS_PER_APPEND)
+            .filter(|n| *n >= kept || n % DELETED_EVERY != 0)
+            .collect();
+        let (mut pages, mut refused) = (0, 0);
+        let before = COUNTS_WALKED.get();
+        for _ in 0..CONDITIONS {
+            // Divides by zero on the row `at`, when there is a live one.
+            let at = rng.random_range(0_i64..1500);
+            let than = rng.random_range(0_i64..1300);
+            let share = (lit(100_i64) / (col("n") - lit(at))).gt_eq(lit(0_i64));
+            let share_of = |n: i64| match n == at {
+                true => Err(()),
+                false => Ok(Some(100 / (n - at) >= 0)),
+            };
+            let which = rng.random_range(0..6);
+            let other = match which {
+                0 => col("s").is_not_null(),
+                1 => col("n").gt(lit(than)),
+                2 => col("n").lt(lit(than)),
+                3 => col("b"),
+                4 => (col("n") % lit(50_i64)).eq(lit(than % 50)),
+                _ => col("n").not_eq(lit(at)),
+            };
+            let other_of = |n: i64| {
+                Ok(match which {
+                    0 => Some(n % NULL_EVERY != 0),
+                    1 => Some(n > than),
+                    2 => Some(n < than),
+                    3 => (n % 3 != 0).then_some(n % 2 == 0),
+                    4 => Some(n % 50 == than % 50),
+                    _ => Some(n != at),
+                })
+            };
+            let either = rng.random_bool(0.5);
+            let (first, second) = match rng.random_bool(0.5) {
+                true => (other, share),
+                false => (share, other),
+            };
+            let condition = match either {
+                true => first.or(second),
+                false => first.and(second),
+            };
+            let holds = |n: &i64| keeps(either, other_of(*n), share_of(*n));
+            let held: Vec<i64> = live
+                .iter()
+                .copied()
+                .filter(|n| holds(n) == Ok(true))
+                .collect();
+            let settled = live.iter().all(|n| holds(n).is_ok());
+            let filter = Unparser::default().expr_to_sql(&condition).expect("sql");
+
+            let limit = [5, 2000][rng.random_range(0..2)];
+            let page = format!("SELECT n FROM t WHERE {filter} LIMIT {limit}");
+            let walked = pages_walked();
+            let got = conn.query_sql(&page);
+            pages += pages_walked() - walked;
+            if let Ok(got) = &got {
+                let ns: Vec<i64> = got
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_primitive::<Int64Type>()
+                            .values()
+                            .to_vec()
+                    })
+                    .collect();
+                assert_eq!(ns, held[..held.len().min(limit)], "{page}");
+            }
+            let planned = statement_only(|| conn.query_sql(&page));
+            assert!(got.is_ok() || planned.is_err(), "{page}: {got:?}");
+
+            let counted = table.count_where(from_ref(&condition));
+            if let Ok(counted) = &counted {
+                assert!(settled, "{filter}: a live row fails it");
+                assert_eq!(counted, &[held.len() as u64], "{filter}");
+            }
+            let planned = conn.query_sql(&format!("SELECT COUNT(*) FROM t WHERE {filter}"));
+            assert!(counted.is_ok() || planned.is_err(), "{filter}: {counted:?}");
+            refused += usize::from(counted.is_err());
+        }
+        let counts = COUNTS_WALKED.get() - before;
+        assert!(
+            pages > 0 && counts > CONDITIONS as u64 / 4 && refused > 0,
+            "{pages} pages and {counts} counts were walked, {refused} counts refused"
+        );
+    }
+
+    /// A count walks no more files than a caller's thread checks.
+    #[test]
+    fn a_count_of_many_files_is_planned() {
+        const FILES: i64 = 64;
+        let dir = TempDir::new().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let append = |n: i64| {
+            let ns: ArrayRef = Arc::new(Int64Array::from(vec![n]));
+            let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ns]).expect("batch");
+            table.append(&batch, None).expect("append");
+        };
+        let walks = |rows: i64| {
+            let any = (col("n") % lit(2_i64)).gt_eq(lit(0_i64));
+            let before = COUNTS_WALKED.get();
+            for _ in 0..2 {
+                let counted = table.count_where(from_ref(&any)).expect("count");
+                assert_eq!(counted, [rows as u64]);
+            }
+            COUNTS_WALKED.get() - before
+        };
+        (0..FILES).for_each(append);
+        assert!(walks(FILES) > 0);
+        append(FILES);
+        assert_eq!(walks(FILES + 1), 0);
+    }
+
+    /// A count over a column of long text is planned, however few its rows and
+    /// however small the file stores them: under a name given later too, and
+    /// where one repeated text is stored once.
+    #[test]
+    fn a_count_over_long_text_is_planned() {
+        const ROWS: usize = 40;
+        const TEXT_BYTES: usize = 8 * 1024;
+        let conn = connect("memory://").expect("connect");
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("text", DataType::LargeUtf8, false),
+            Field::new("same", DataType::LargeUtf8, false),
+        ]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut text = || -> String {
+            (0..TEXT_BYTES)
+                .map(|_| char::from(rng.random_range(b'a'..=b'z')))
+                .collect()
+        };
+        let same = text();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from_iter_values(0..ROWS as i64)),
+            Arc::new(LargeStringArray::from_iter_values(
+                (0..ROWS).map(|_| text()),
+            )),
+            Arc::new(LargeStringArray::from_iter_values((0..ROWS).map(|_| &same))),
+        ];
+        table
+            .append(&RecordBatch::try_new(schema, columns).expect("batch"), None)
+            .expect("append");
+        let walks = |condition: Expr| {
+            let before = COUNTS_WALKED.get();
+            let table = conn.open_table("t").expect("t");
+            let counted = table.count_where(from_ref(&condition)).expect("count");
+            assert_eq!(counted, [ROWS as u64], "{condition}");
+            COUNTS_WALKED.get() - before
+        };
+        let has_an_a = |column: &str| col(column).like(lit("%a%"));
+        assert_eq!(walks((col("n") % lit(2_i64)).gt_eq(lit(0_i64))), 1);
+        assert_eq!(walks(has_an_a("text")), 0);
+        assert_eq!(walks(has_an_a("same")), 0);
+        let fields = conn.schema("t").expect("schema");
+        let field = fields.fields().iter().find(|field| field.name == "text");
+        let rename = FieldPatch::named("words")
+            .with_type(DataType::LargeUtf8)
+            .with_id(field.expect("text").id);
+        conn.apply_schema("t", &SchemaPatch::new(vec![rename]), None)
+            .expect("rename");
+        assert_eq!(walks(has_an_a("words")), 0);
+    }
+
+    /// A count walks only files this process has open: a new connection's
+    /// first one is planned, and may be answered from statistics alone.
+    #[test]
+    fn a_count_walks_only_files_already_open() {
+        let (_conn, dir) = catalog();
+        let cold = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let table = cold.open_table("t").expect("t");
+        let condition = (col("n") % lit(2_i64)).eq(lit(1_i64));
+        let before = COUNTS_WALKED.get();
+        let first = table.count_where(from_ref(&condition)).expect("first");
+        assert_eq!(COUNTS_WALKED.get() - before, 0, "nothing is open yet");
+        let again = table.count_where(from_ref(&condition)).expect("again");
+        assert_eq!(COUNTS_WALKED.get() - before, 1, "the first count's files");
+        assert_eq!(first, again);
+    }
+
+    /// A condition that is no truth value of a row is refused, with every row
+    /// deleted too.
+    #[test]
+    fn a_count_of_a_number_or_an_aggregate_is_refused() {
+        let (conn, _dir) = catalog();
+        let table = conn.open_table("t").expect("t");
+        let refused = || {
+            for condition in [col("n"), sum(col("n")).gt(lit(3_i64))] {
+                let counted = table.count_where(from_ref(&condition));
+                assert!(counted.is_err(), "{condition}: {counted:?}");
+            }
+        };
+        refused();
+        table.delete(col("n").is_not_null()).expect("delete");
+        refused();
+    }
+
+    /// A count that asks the time is planned, not walked first: only a
+    /// statement has a time it started.
+    #[test]
+    fn a_count_that_asks_the_time_is_planned() {
+        let (conn, _dir) = catalog();
+        let table = conn.open_table("t").expect("t");
+        let odd = (col("n") % lit(2_i64)).eq(lit(1_i64));
+        let counted = table.count_where(from_ref(&odd)).expect("count");
+        let handle = conn.open_table_handle("t").expect("open t");
+        let superfile = handle.pinned_reader().manifest().superfiles[0].superfile_id;
+        walk_probe::watch(superfile);
+        let past = now().gt(lit(ScalarValue::TimestampNanosecond(Some(0), None)));
+        let asked = table.count_where(&[odd.clone().and(past)]).expect("count");
+        assert_eq!(asked, counted);
+        assert_eq!(walk_probe::windows(superfile), (0, 0), "no row was walked");
+        table.count_where(&[odd]).expect("count");
+        assert_eq!(walk_probe::windows(superfile).0, 1, "one without it is");
+    }
+
+    /// Ids a subquery picks by the values of a list column are counted the
+    /// same alone, where the count is no walk, and beside other conditions.
+    #[test]
+    fn a_count_of_ids_a_list_picks_is_the_same_alone_and_beside_others() {
+        const ROWS: i64 = 60;
+        let dir = TempDir::new().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let item = Arc::new(Field::new("item", DataType::Int64, true));
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("ports", DataType::List(item), true),
+        ]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        // Row n holds n and n + 100, but every seventh holds no list and every fifth a null.
+        let ports = |n: i64| (n % 7 != 0).then(|| vec![(n % 5 != 0).then_some(n), Some(n + 100)]);
+        for file in 0..2 {
+            let ns = file * ROWS / 2..(file + 1) * ROWS / 2;
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from_iter_values(ns.clone())),
+                Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
+                    ns.map(ports),
+                )),
+            ];
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+            table.append(&batch, None).expect("append");
+        }
+        table
+            .delete((col("n") % lit(11_i64)).eq(lit(1_i64)))
+            .expect("delete");
+        let provider = Arc::new(
+            table
+                .local_handle()
+                .reader()
+                .expect("reader")
+                .sql_provider(),
+        );
+        let picked = |low: i64, high: i64| {
+            let ids = LogicalPlanBuilder::scan("t", provider_as_source(provider.clone()), None)
+                .and_then(|plan| plan.project(vec![col("_id"), col("ports")]))
+                .and_then(|plan| plan.unnest_column("ports"))
+                .and_then(|plan| plan.filter(col("ports").between(lit(low), lit(high))))
+                .and_then(|plan| plan.project(vec![col("_id")]))
+                .and_then(|plan| plan.build())
+                .expect("plan");
+            in_subquery(col("_id"), Arc::new(ids))
+        };
+        let holds = |low: i64, high: i64| {
+            let live = (0..ROWS).filter(|n| n % 11 != 1);
+            live.filter(|&n| {
+                ports(n).is_some_and(|ports| {
+                    ports
+                        .into_iter()
+                        .flatten()
+                        .any(|port| (low..=high).contains(&port))
+                })
+            })
+            .count() as u64
+        };
+        let small = (col("n") % lit(2_i64)).eq(lit(0_i64));
+        let even = (0..ROWS).filter(|n| n % 11 != 1 && n % 2 == 0).count() as u64;
+        let ranges = [(0, 20), (15, 115), (100, 130), (500, 600)];
+        for (low, high) in ranges {
+            let alone = table.count_where(&[picked(low, high)]).expect("alone");
+            assert_eq!(alone, [holds(low, high)], "{low} to {high}");
+        }
+        let mut asked: Vec<Expr> = ranges.map(|(low, high)| picked(low, high)).to_vec();
+        asked.push(small);
+        let mut expected = ranges.map(|(low, high)| holds(low, high)).to_vec();
+        expected.push(even);
+        assert_eq!(table.count_where(&asked).expect("together"), expected);
+    }
+
+    /// A count of more rows than a walk reads is planned, and so is one of a
+    /// column the table lacks, which its statement reports.
+    #[test]
+    fn a_count_of_a_superfile_past_the_walk_is_planned() {
+        let (conn, _dir) = catalog();
+        let big = conn.open_table("big").expect("big");
+        let before = COUNTS_WALKED.get();
+        let odd = (col("n") % lit(2_i64)).eq(lit(1_i64));
+        assert_eq!(
+            big.count_where(&[odd]).expect("count"),
+            [BIG_ROWS as u64 / 2]
+        );
+        assert_eq!(COUNTS_WALKED.get(), before, "planned");
+        let missing = col("absent").gt(lit(1_i64));
+        assert!(big.count_where(&[missing]).is_err(), "a column it lacks");
     }
 
     /// Plain pages of `t` are walked and answer as the planned statement
