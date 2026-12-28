@@ -991,7 +991,7 @@ impl Supertable {
     /// [`BuildError::ScratchFull`] when the budget or the scratch disk has no
     /// room right now.
     ///
-    /// `run` is how a compaction pass runs the merge; with none it builds on
+    /// `run` is how the merge runs and what it charges; with none it builds on
     /// the maintenance pool and charges the connection budget.
     pub(crate) async fn merge_superfiles_with(
         &self,
@@ -1185,8 +1185,8 @@ impl Supertable {
         // it waits on its own nested parallel work, steal one of theirs and
         // run it to the end on top of itself, so concurrent merges stack on a
         // few threads. A pass running several gives each its own pool.
-        let built = match run {
-            Some(run) => run_on_own_pool(run.threads, "compaction merge", build).await,
+        let built = match run.and_then(|run| run.threads) {
+            Some(threads) => run_on_own_pool(threads, "compaction merge", build).await,
             None => run_on_pool(Some(maint_pool()?), "compaction merge", build).await,
         };
         let (merged_bytes, superfile_stats) =
@@ -1870,8 +1870,9 @@ impl Supertable {
             .map(|_| ())
     }
 
-    /// As [`Self::run_compaction_job`], with the build injected: prepare and
-    /// commit one job on its own, reporting whether it landed.
+    /// As [`Self::run_compaction_job`], with the build injected: admit
+    /// ([`Self::admit_alone`]), prepare and commit one job on its own,
+    /// reporting whether it landed.
     ///
     /// A job whose inputs another compactor replaced, or whose input changed
     /// under its seal, did not commit and is not an error to its caller: the
@@ -1882,17 +1883,61 @@ impl Supertable {
         stale_seal_timeout: Duration,
         merge: Arc<dyn SuperfileMerge>,
     ) -> Result<JobOutcome, CompactionError> {
+        let (run, group) = self.admit_alone(&job).await?;
         // Preparing reports its own failures, an input that was never in the
         // manifest among them. Only the manifest swap can find the inputs
         // gone, which is the race this outcome is for rather than an error.
         let prepared = self
-            .prepare_compaction_job_with(job, stale_seal_timeout, merge, None)
-            .await?;
-        match self.commit_compaction_batch(vec![prepared]).await {
+            .prepare_compaction_job_with(job, stale_seal_timeout, merge, Some(run))
+            .await;
+        // The merge has run: only its output is left, held to the commit.
+        drop(group);
+        match self.commit_compaction_batch(vec![prepared?]).await {
             Ok(()) => Ok(JobOutcome::Committed),
             Err(CompactionError::SuperfileNotFound(_)) => Ok(JobOutcome::InputsAlreadyReplaced),
             Err(e) => Err(e),
         }
+    }
+
+    /// Admit `job` as a pass admits a merge with none of its own running: sized from its
+    /// footers under a bounded budget, and charged its expected peak in a [`MergeChargeGroup`]
+    /// even past the room. It runs on the maintenance pool. The group lives until it has run.
+    async fn admit_alone(
+        &self,
+        job: &CompactionJob,
+    ) -> Result<(MergeRun, MergeChargeGroup), CompactionError> {
+        let memory = self.merge_memory(None);
+        let budget = &self.inner().options.connection_memory_budget;
+        // A measure-only budget has room for any merge, so its footers are not read to size it.
+        let shapes = match budget.merge_admission_room() {
+            Some(_) => {
+                let entries = job_entries(&self.inner().manifest.load(), job);
+                let mut reads = FooterReads::default();
+                let permits = input_open_permits();
+                self.footer_input_shapes(job, &entries, &memory, permits, true, &mut reads)
+                    .await
+            }
+            None => None,
+        };
+        let widths = shapes.as_deref().map(combined_widths).unwrap_or_default();
+        let expected = memory.admission_charge(job, widths);
+        if budget
+            .merge_admission_room()
+            .is_some_and(|room| (room as u64) < expected)
+        {
+            #[cfg(test)]
+            budget.record_started_without_room();
+            warn!(
+                room = budget.merge_admission_room(),
+                expected, "merge started past the connection budget's room"
+            );
+        }
+        let group = MergeChargeGroup::new(budget, usize::try_from(expected).unwrap_or(usize::MAX));
+        let run = MergeRun {
+            threads: None,
+            charges_to: Arc::clone(group.budget()),
+        };
+        Ok((run, group))
     }
 
     /// Run a pass's planned jobs, up to `concurrency` merges in flight, and
@@ -2382,7 +2427,7 @@ impl Supertable {
         let job = job.clone();
         let stale_seal_timeout = settings.stale_seal_timeout;
         let run = MergeRun {
-            threads: settings.merge_threads[plan_index],
+            threads: Some(settings.merge_threads[plan_index]),
             charges_to,
         };
         let task = merging.spawn(async move {
@@ -2977,10 +3022,11 @@ fn cut_charge(
     )
 }
 
-/// How a compaction pass runs one of its merges.
+/// How a merge runs and what it charges.
 pub(crate) struct MergeRun {
-    /// Threads of the merge's own pool.
-    threads: usize,
+    /// Threads of the merge's own pool, or `None` to run on the maintenance pool, as a merge
+    /// with none beside it does.
+    threads: Option<usize>,
     /// The merge's own budget ([`MergeChargeGroup::budget`]), which charges
     /// the connection budget too.
     charges_to: Arc<ConnectionMemoryBudget>,
@@ -12049,6 +12095,73 @@ mod tests {
             GATE_COMMITS / 2,
             "every input merged, two at a time, in the one pass"
         );
+    }
+
+    /// What a merge sees of the connection budget as its build starts.
+    struct SeesBudget {
+        budget: Arc<ConnectionMemoryBudget>,
+        /// Merges running, and the merge room, as the build started.
+        seen: Mutex<Option<(usize, Option<usize>)>>,
+    }
+
+    impl SuperfileMerge for SeesBudget {
+        fn build(
+            &self,
+            inputs: MergeInputs<'_>,
+            output: &mut dyn Write,
+        ) -> Result<BuiltSuperfileStats, BuildError> {
+            let seen = (self.budget.merges_running(), self.budget.merge_room());
+            *self.seen.lock().expect("seen") = Some(seen);
+            CompactionMerge.build(inputs, output)
+        }
+
+        fn preserves_tombstones(&self) -> bool {
+            CompactionMerge.preserves_tombstones()
+        }
+    }
+
+    /// A merge run on its own, as a reindex step runs one, is admitted as a pass admits one: it
+    /// runs counted, its expected peak held out of the merge room so no other merge is admitted
+    /// into it, and it stops counting once it has run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_merge_run_on_its_own_holds_its_expected_peak_out_of_the_room() {
+        let batches: Vec<RecordBatch> = (0..GATE_COMMITS)
+            .map(|c| build_title_batch(&[gate_title(c).as_str()]))
+            .collect();
+        let dir = TempDir::new().expect("tempdir");
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let st = gate_table(&dir, default_supertable_options, &batches, &budget);
+        let superfiles = st
+            .reader()
+            .expect("reader")
+            .manifest()
+            .get_all_superfiles()
+            .to_vec();
+        let job = whole_table_job(&superfiles);
+        let memory = st.merge_memory(None);
+        let shapes = footer_shapes(&st, &job, &memory).await;
+        let expected = memory.admission_charge(&job, combined_widths(&shapes)) as usize;
+        let room = budget.merge_room().expect("bounded");
+        assert!(0 < expected && expected < room, "guard: the merge fits");
+
+        let merge = Arc::new(SeesBudget {
+            budget: Arc::clone(&budget),
+            seen: Mutex::new(None),
+        });
+        let outcome = st
+            .run_compaction_job_with(job, DEFAULT_STALE_SEAL_TIMEOUT, Arc::clone(&merge) as _)
+            .await
+            .expect("job");
+        assert!(matches!(outcome, JobOutcome::Committed), "{outcome:?}");
+        let (running, room_while) = merge.seen.lock().expect("seen").expect("the build ran");
+        assert_eq!(running, 1, "the merge runs counted");
+        assert!(
+            room_while.expect("bounded") <= room - expected,
+            "the merge holds its expected peak out of the room: {room_while:?} of {room} \
+             expecting {expected}"
+        );
+        assert_eq!(budget.merges_running(), 0, "it stops counting once run");
+        assert_eq!(budget.started_without_room(), 0, "it fit");
     }
 
     /// The table of the admission tests: `commits` small files, one per commit, and a job

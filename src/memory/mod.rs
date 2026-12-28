@@ -1127,24 +1127,31 @@ impl fmt::Display for OverBudget {
             fmt_bytes(self.used as u64),
             fmt_bytes(self.limit as u64)
         )?;
-        // A merge run outside an optimize pass (a reindex step) charges with no group counted.
-        let held_by = match self.merges {
-            0 => "merges".to_string(),
-            1 => "1 running merge".to_string(),
-            merges => format!("{merges} running merges"),
-        };
-        match self.charged {
-            0 => write!(
+        if self.charged > 0 {
+            // A merge's charges can outlive its group, so held bytes may name no running merge.
+            let held_by = match self.merges {
+                0 => "merges".to_string(),
+                1 => "1 running merge".to_string(),
+                merges => format!("{merges} running merges"),
+            };
+            write!(
                 f,
-                "; retry when less is running, or raise the connection memory budget"
-            ),
-            charged => write!(
-                f,
-                ", {} of it held by {held_by}; retry once they finish, or raise the connection \
-                 memory budget",
-                fmt_bytes(charged as u64)
-            ),
+                ", {} of it held by {held_by}",
+                fmt_bytes(self.charged as u64)
+            )?;
         }
+        // No wait helps a request past the limit, and waiting on merges helps only one that fits
+        // beside what is left once they end.
+        let left_after_merges = self.used.saturating_sub(self.charged);
+        let advice = if self.requested > self.limit {
+            "raise the connection memory budget"
+        } else if self.charged > 0 && self.requested <= self.limit.saturating_sub(left_after_merges)
+        {
+            "retry once they finish, or raise the connection memory budget"
+        } else {
+            "retry when less is running, or raise the connection memory budget"
+        };
+        write!(f, "; {advice}")
     }
 }
 
@@ -1706,14 +1713,17 @@ mod tests {
             alone.contains("requested 950 B with 0 B in use of a 900 B limit"),
             "{alone}"
         );
-        assert!(!alone.contains("merge") && alone.contains("raise the connection memory budget"));
-        // A merge charging with no group counted, as a reindex step's does, is still named.
+        assert!(
+            !alone.contains("merge") && alone.ends_with("; raise the connection memory budget"),
+            "no retry helps a request past the limit: {alone}"
+        );
+        // Charges left after their merge's group ended are still named.
         let ungrouped = budget.charge(600);
         let unnamed = budget.try_reserve(400).expect_err("held").to_string();
         assert!(unnamed.contains("600 B of it held by merges;"), "{unnamed}");
         drop(ungrouped);
         let _running = MergeChargeGroup::new(&budget, 0);
-        let _merge = budget.charge(600);
+        let merge = budget.charge(600);
         let behind = budget
             .try_reserve(400)
             .expect_err("the merge holds most")
@@ -1733,6 +1743,24 @@ mod tests {
         let _second = MergeChargeGroup::new(&budget, 0);
         let both = budget.try_reserve(400).expect_err("still full").to_string();
         assert!(both.contains("held by 2 running merges"), "{both}");
+        drop(merge);
+        // Beside 300 B of merges and 500 B of queries, waiting on the merges helps only what fits
+        // in the 400 B the queries leave.
+        let _held = budget.charge(300);
+        let _query = budget.try_reserve(500).expect("fits");
+        let fits_later = budget.try_reserve(400).expect_err("full now").to_string();
+        assert!(
+            fits_later.contains("retry once they finish"),
+            "{fits_later}"
+        );
+        let queries = budget.try_reserve(401).expect_err("full now").to_string();
+        assert!(
+            queries.ends_with(
+                "held by 2 running merges; retry when less is running, or raise the \
+                             connection memory budget"
+            ),
+            "{queries}"
+        );
         // Sizes read at a glance.
         let large = OverBudget {
             requested: 3 << 29,
