@@ -342,8 +342,8 @@ fn selects_rows(config: &FileScanConfig) -> bool {
 }
 
 /// Stored bytes of the columns `config` reads, as `(first_columns, the rest)`,
-/// over the scan's files. Each footer has its column totals, so this costs
-/// files x columns.
+/// over the scan's files. Each footer has its column totals by name, so this
+/// costs files x columns read.
 fn column_bytes(
     config: &FileScanConfig,
     footers: &ScanFooters,
@@ -364,8 +364,11 @@ fn column_bytes(
         let Some(footer) = footers.get(path).map(|f| Arc::clone(f.value())) else {
             continue;
         };
-        for (column, bytes) in footer.columns().filter(|(c, _)| read.contains(c)) {
-            if first_columns.contains(column) {
+        for column in &read {
+            let Some(bytes) = footer.column_bytes(column) else {
+                continue;
+            };
+            if first_columns.contains(*column) {
                 first_bytes += bytes;
             } else {
                 skippable_bytes += bytes;

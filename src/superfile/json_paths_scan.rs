@@ -227,7 +227,8 @@ pub(crate) fn route_of(field: &Field) -> Option<(u32, &str, [Answer; 4])> {
 }
 
 /// `body`, a superfile's footer, with `typed`'s columns appended to each of
-/// its row groups and its `ARROW:schema`. The typed file's row groups must
+/// its row groups and its `ARROW:schema`: after the body's own, where a scan
+/// looks for them. The typed file's row groups must
 /// hold the body's rows, group by group; any other shape is refused, and the
 /// scan then reads the body's footer alone.
 pub(crate) fn splice(body: &ParquetMetaData, typed: &TypedPaths) -> ParquetResult<ParquetMetaData> {

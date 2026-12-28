@@ -289,6 +289,10 @@ pub struct TableSchema {
     /// ends with: a construction, an `apply`, and the single-purpose edits
     /// ([`TableSchema::with_range_indexes`], `with_conversions_cleared`).
     by_name: HashMap<String, usize>,
+    /// Each live column's index in `fields`, by its id: a filter's prune asks
+    /// for a column by id once per condition. Rebuilt with
+    /// [`TableSchema::by_name`].
+    by_id: HashMap<FieldId, usize>,
     /// What [`TableSchema::scalar_schema`], [`TableSchema::stored_schema`]
     /// and [`TableSchema::range_column_types`] build from `fields`, kept
     /// once built. Every statement asks for them, several times over (the
@@ -310,8 +314,8 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
-    /// Rebuild [`TableSchema::by_name`] from `fields`, and drop what was
-    /// built from the fields before.
+    /// Rebuild [`TableSchema::by_name`] and [`TableSchema::by_id`] from
+    /// `fields`, and drop what was built from the fields before.
     pub(crate) fn reindex(&mut self) {
         self.built = Built::default();
         self.by_name = self
@@ -320,11 +324,22 @@ impl TableSchema {
             .enumerate()
             .map(|(at, f)| (f.name.clone(), at))
             .collect();
+        self.by_id = self
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(at, f)| (f.id, at))
+            .collect();
     }
 
     /// The live column called `name`, in one lookup.
     pub(crate) fn field_named(&self, name: &str) -> Option<&FieldDef> {
         self.by_name.get(name).map(|&at| &self.fields[at])
+    }
+
+    /// The live column with the id `id`, in one lookup.
+    pub(crate) fn field_with_id(&self, id: FieldId) -> Option<&FieldDef> {
+        self.by_id.get(&id).map(|&at| &self.fields[at])
     }
 
     /// The schema of a table created from `user`: ids `1..=n` in declared
@@ -357,6 +372,7 @@ impl TableSchema {
         let mut schema = Self {
             fields,
             by_name: HashMap::new(),
+            by_id: HashMap::new(),
             built: Built::default(),
             tombstoned: Vec::new(),
             last_field_id,
@@ -539,7 +555,7 @@ impl TableSchema {
     pub(crate) fn json_paths_columns(&self) -> Vec<(String, usize)> {
         self.fields
             .iter()
-            .filter_map(|f| Some((f.name.clone(), f.json_paths? as usize)))
+            .filter_map(|f| f.json_paths.map(|most| (f.name.clone(), most as usize)))
             .collect()
     }
 
@@ -597,8 +613,7 @@ impl TableSchema {
     /// The whole chain, not the base: every caller tokenizes query-side
     /// text and must produce the forms the column was indexed under.
     pub(crate) fn fts_tokenizer_for(&self, column: &str) -> Option<Arc<dyn Tokenizer>> {
-        let field = self.fields.iter().find(|f| f.name == column)?;
-        match &field.index {
+        match &self.field_named(column)?.index {
             Some(ColumnIndex::Fts {
                 analyzer,
                 stopwords,
@@ -718,6 +733,7 @@ impl TableSchema {
         let mut schema = Self {
             fields,
             by_name: HashMap::new(),
+            by_id: HashMap::new(),
             built: Built::default(),
             tombstoned,
             last_field_id,

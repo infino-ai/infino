@@ -86,7 +86,6 @@ use arrow_array::{
     builder::BooleanBuilder,
 };
 use arrow_schema::DataType;
-use dashmap::DashMap;
 use datafusion::{
     common::{
         Column, ScalarValue,
@@ -116,7 +115,9 @@ use crate::{
         },
     },
     supertable::query::{
-        exec::common::searched_reader, provider::SupertableProvider, sql::holds_subquery,
+        exec::common::searched_reader,
+        provider::{LazyMap, SupertableProvider},
+        sql::holds_subquery,
     },
 };
 
@@ -133,7 +134,7 @@ const FUZZY_WITHOUT_TABLE_MSG: &str = "text_match: a fuzzy word (word~N) is read
 /// the word keeps, so both read it as the same terms.
 #[derive(Debug, Default)]
 pub(crate) struct FuzzyExpansions {
-    terms: DashMap<(String, FuzzyTerm), Vec<String>>,
+    terms: LazyMap<(String, FuzzyTerm), Vec<String>>,
     /// Fuzzy words of this table's calls not yet expanded, which binding the
     /// calls asks for and the next scan expands: a call the scan is not
     /// handed as a filter, in a join's condition, still finds its terms.

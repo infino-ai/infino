@@ -121,6 +121,11 @@ pub(crate) const DEFAULT_TAIL_SPECULATIVE_BYTES: u64 = 64 * 1024;
 /// reads less.
 const SIDECAR_MIN_ROW_SHARE: u64 = 2;
 
+/// What a column of a footer's resolved Arrow types takes beside its Arrow
+/// field, as [`Footer::resolved_bytes`] counts it. Parquet doesn't measure
+/// the node; this rounds its size up.
+const RESOLVED_COLUMN_BYTES: usize = 128;
+
 /// A take of at least one row in this many of the file, over fixed-width
 /// columns only, reads each projected column whole and gathers the rows
 /// from it, instead of decoding through a row selection. A selection skips
@@ -250,9 +255,23 @@ impl Deref for ScoredFts<'_> {
 /// row group twice, so the reader holds one `Footer` and swaps it whole:
 /// once the indexed one is installed, the footer-only parse is freed as
 /// soon as the callers still holding it let go.
-enum Footer {
-    /// Opened over a byte source: the footer metadata alone.
-    Lazy(Arc<ParquetMetaData>),
+#[derive(Clone)]
+struct Footer {
+    parsed: ParsedFooter,
+    /// What [`Self::heap_bytes`] measured: a footer never changes, and
+    /// measuring one visits every column.
+    heap_bytes: OnceLock<usize>,
+}
+
+#[derive(Clone)]
+enum ParsedFooter {
+    /// Opened over a byte source: the footer metadata, and the same with its
+    /// Arrow types resolved, once a take has asked
+    /// ([`SuperfileReader::keep_arrow_footer`]).
+    Lazy {
+        parquet: Arc<ParquetMetaData>,
+        arrow: OnceLock<ArrowReaderMetadata>,
+    },
     /// The whole file is resident: the footer metadata with its Arrow schema
     /// resolved, for the synchronous decodes (`take_by_local_doc_ids`,
     /// `record_batches_of`, `read_row_group`), so they never re-parse it. Once
@@ -261,22 +280,57 @@ enum Footer {
 }
 
 impl Footer {
+    fn lazy(parquet: Arc<ParquetMetaData>) -> Self {
+        Self {
+            parsed: ParsedFooter::Lazy {
+                parquet,
+                arrow: OnceLock::new(),
+            },
+            heap_bytes: OnceLock::new(),
+        }
+    }
+
+    fn resident(arrow: ArrowReaderMetadata) -> Self {
+        Self {
+            parsed: ParsedFooter::Resident(arrow),
+            heap_bytes: OnceLock::new(),
+        }
+    }
+
     /// What the SQL scan, the row-group counts and DataFusion's Parquet
     /// opener read: the footer-only parse until the page index loads, the
     /// indexed one after.
     fn parquet(&self) -> &Arc<ParquetMetaData> {
-        match self {
-            Footer::Lazy(parquet) => parquet,
-            Footer::Resident(arrow) => arrow.metadata(),
+        match &self.parsed {
+            ParsedFooter::Lazy { parquet, .. } => parquet,
+            ParsedFooter::Resident(arrow) => arrow.metadata(),
         }
     }
 
     /// The same kind of footer over `parquet`, the indexed metadata.
     fn over(&self, parquet: Arc<ParquetMetaData>) -> Result<Footer, ReadError> {
-        Ok(match self {
-            Footer::Lazy(_) => Footer::Lazy(parquet),
-            Footer::Resident(_) => Footer::Resident(resolve_arrow(parquet)?),
+        Ok(match self.parsed {
+            ParsedFooter::Lazy { .. } => Footer::lazy(parquet),
+            ParsedFooter::Resident(_) => Footer::resident(resolve_arrow(parquet)?),
         })
+    }
+
+    /// Heap bytes of the footer metadata, as Parquet measures them.
+    fn heap_bytes(&self) -> usize {
+        *self.heap_bytes.get_or_init(|| self.parquet().memory_size())
+    }
+
+    /// Heap bytes, estimated, of the Arrow types a lazy footer resolved over
+    /// a file whose schema takes `schema_bytes`: a copy of its fields, and a
+    /// node for each column.
+    fn resolved_bytes(&self, schema_bytes: usize) -> usize {
+        match &self.parsed {
+            ParsedFooter::Lazy { parquet, arrow } if arrow.get().is_some() => {
+                let columns = parquet.file_metadata().schema_descr().num_columns();
+                schema_bytes + columns * RESOLVED_COLUMN_BYTES
+            }
+            _ => 0,
+        }
     }
 }
 
@@ -324,6 +378,8 @@ pub struct SuperfileReader {
     /// [`open`]: SuperfileReader::open
     source: Option<Arc<dyn LazyByteSource>>,
     schema: Arc<Schema>,
+    /// Heap bytes of `schema`, once measured.
+    schema_bytes: OnceLock<usize>,
     id_column: String,
     n_docs: u64,
     /// Whether the file is cell-packed with no row holding a vector
@@ -873,7 +929,7 @@ pub(crate) fn overall_selection(
 }
 
 /// `parquet` with its Arrow schema resolved as the eager open resolves it
-/// (default options), so a rebuilt [`Footer::Resident`] decodes the file
+/// (default options), so a rebuilt [`ParsedFooter::Resident`] decodes the file
 /// exactly as the one it replaces did.
 fn resolve_arrow(parquet: Arc<ParquetMetaData>) -> Result<ArrowReaderMetadata, ReadError> {
     Ok(
@@ -919,13 +975,20 @@ pub(crate) struct ScanShape {
     /// The byte where the last row group ends, for a file that keeps a range index after its row
     /// groups; `None` for any other file.
     pub(crate) rows_end: Option<u64>,
-    /// Data pages of each column across the row groups, by name; empty without a page index.
-    pub(crate) pages: HashMap<String, u64>,
-    /// Bytes of each column before compression. A list or struct column is stored as several
-    /// parts; bytes are kept per part, in the file's order.
-    pub(crate) leaf_bytes: Arc<[u64]>,
+    /// Each column's size, by name.
+    pub(crate) columns: Arc<HashMap<String, ColumnShape>>,
     /// The decoded size of the page-indexed footer this shape was read from.
     pub(crate) footer_bytes: u64,
+}
+
+/// A column's size over a file's row groups. A list or struct column is stored as several parts,
+/// counted together.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ColumnShape {
+    /// Bytes before compression.
+    pub(crate) bytes: u64,
+    /// Data pages; `None` without a page index.
+    pub(crate) pages: Option<u64>,
 }
 
 impl SuperfileReader {
@@ -1119,7 +1182,7 @@ impl SuperfileReader {
 
         Ok(Self {
             bytes: None,
-            footer: ArcSwap::from_pointee(Footer::Lazy(parquet_meta)),
+            footer: ArcSwap::from_pointee(Footer::lazy(parquet_meta)),
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
             scan_shape: OnceLock::new(),
@@ -1128,6 +1191,7 @@ impl SuperfileReader {
             scan_footer_heap_counted: AtomicBool::new(false),
             source: Some(source),
             schema,
+            schema_bytes: OnceLock::new(),
             id_column,
             n_docs,
             packed_without_vectors: packed_without_vectors(&kv_map),
@@ -1340,7 +1404,7 @@ impl SuperfileReader {
 
         Ok(Self {
             bytes: Some(bytes),
-            footer: ArcSwap::from_pointee(Footer::Resident(arrow_meta)),
+            footer: ArcSwap::from_pointee(Footer::resident(arrow_meta)),
             // Set by `parquet_metadata_with_page_index` on first use.
             page_index_loaded: OnceCell::new(),
             scan_footer: OnceLock::new(),
@@ -1350,6 +1414,7 @@ impl SuperfileReader {
             scan_footer_heap_counted: AtomicBool::new(false),
             source: None,
             schema,
+            schema_bytes: OnceLock::new(),
             id_column,
             n_docs,
             packed_without_vectors: packed_without_vectors(&kv_map),
@@ -1438,8 +1503,12 @@ impl SuperfileReader {
             vec.held_buffers(&mut buffers);
             vec.held_tables(&mut tables);
         }
-        parquet.memory_size()
-            + schema_heap_bytes(&self.schema)
+        let schema = *self
+            .schema_bytes
+            .get_or_init(|| schema_heap_bytes(&self.schema));
+        footer.heap_bytes()
+            + schema
+            + footer.resolved_bytes(schema)
             + scan
             + typed
             + scored
@@ -1508,7 +1577,9 @@ impl SuperfileReader {
         // stores the indexed footer before it sets the flag, so a flag copied set comes with
         // an indexed footer.
         let page_index_loaded = self.page_index_loaded.clone();
-        let footer = ArcSwap::new(self.footer.load_full());
+        // A footer of its own: types resolved through this reader from now on
+        // would otherwise reach the new one uncounted.
+        let footer = ArcSwap::from_pointee(Footer::clone(&self.footer.load()));
         Self {
             bytes: self.bytes.clone(),
             footer,
@@ -1520,6 +1591,7 @@ impl SuperfileReader {
             scan_footer_heap_counted: AtomicBool::new(false),
             source: self.source.clone(),
             schema: Arc::clone(&self.schema),
+            schema_bytes: self.schema_bytes.clone(),
             id_column: self.id_column.clone(),
             n_docs: self.n_docs,
             packed_without_vectors: self.packed_without_vectors,
@@ -1923,9 +1995,10 @@ impl SuperfileReader {
 
     /// What its parsed footer holds on the heap, measured as a scan measures it
     /// (`ScanShape::footer_bytes`), so either counts the same file the same. The Arrow schema is
-    /// counted on neither: a fraction of the footer on a wide table.
+    /// counted on neither, nor are the types resolved from it: together a fraction of the footer
+    /// on a wide table.
     pub(crate) fn footer_heap_bytes(&self) -> u64 {
-        self.footer.load().parquet().memory_size() as u64
+        self.footer.load().heap_bytes() as u64
     }
 
     /// The bytes more to count for this reader's footer, measured now at `bytes`: what it grew by
@@ -1971,9 +2044,37 @@ impl SuperfileReader {
     /// The Arrow metadata the synchronous decodes read through, or
     /// [`ReadError::LazyReaderUnsupported`] when the file isn't resident.
     fn resident_arrow_metadata(&self) -> Result<ArrowReaderMetadata, ReadError> {
-        match &**self.footer.load() {
-            Footer::Resident(arrow) => Ok(arrow.clone()),
-            Footer::Lazy(_) => Err(ReadError::LazyReaderUnsupported),
+        match &self.footer.load().parsed {
+            ParsedFooter::Resident(arrow) => Ok(arrow.clone()),
+            ParsedFooter::Lazy { .. } => Err(ReadError::LazyReaderUnsupported),
+        }
+    }
+
+    /// `parquet`, a footer of this file, with every column typed as
+    /// [`Self::schema`] types it, when [`Self::keep_arrow_footer`] kept it.
+    pub(crate) fn kept_arrow_footer(
+        &self,
+        parquet: &Arc<ParquetMetaData>,
+    ) -> Option<ArrowReaderMetadata> {
+        match &self.footer.load().parsed {
+            ParsedFooter::Lazy { arrow, .. } => arrow
+                .get()
+                .filter(|kept| Arc::ptr_eq(kept.metadata(), parquet))
+                .cloned(),
+            ParsedFooter::Resident(_) => None,
+        }
+    }
+
+    /// Keep `resolved`, a footer with every column typed as [`Self::schema`]
+    /// types it, for [`Self::kept_arrow_footer`]: resolving the types visits
+    /// every column. Dropped unless it is of the footer this reader holds.
+    pub(crate) fn keep_arrow_footer(&self, resolved: ArrowReaderMetadata) {
+        let footer = self.footer.load();
+        if let ParsedFooter::Lazy { parquet, arrow } = &footer.parsed
+            && Arc::ptr_eq(parquet, resolved.metadata())
+            && arrow.set(resolved).is_ok()
+        {
+            self.loads.loaded();
         }
     }
 
@@ -2155,7 +2256,7 @@ impl SuperfileReader {
     /// file is resident, with its Arrow metadata resolved. A lazy reader
     /// takes through the async object-store row path instead.
     pub(crate) fn can_take_by_local_doc_ids(&self) -> bool {
-        matches!(**self.footer.load(), Footer::Resident(_))
+        matches!(self.footer.load().parsed, ParsedFooter::Resident(_))
     }
 
     /// Whether every byte of the superfile is resident and real — the eager
@@ -2213,7 +2314,7 @@ impl SuperfileReader {
             true => Arc::clone(current.parquet()),
             false => page_index_from_bytes(current.parquet(), &bytes)?,
         };
-        let footer = Footer::Resident(resolve_arrow(indexed)?);
+        let footer = Footer::resident(resolve_arrow(indexed)?);
         self.footer = ArcSwap::from_pointee(footer);
         self.page_index_loaded = OnceCell::new_with(Some(()));
         self.resident_hole = Some(hole);
@@ -5837,6 +5938,52 @@ mod tests {
                 .is_none(),
             "a sidecar found broken is not read again"
         );
+    }
+
+    /// A lazy reader keeps its footer's resolved Arrow types, counts them in
+    /// what it holds, and lets them go with the footer.
+    #[tokio::test]
+    async fn a_footers_arrow_types_are_kept_and_counted() {
+        let (bytes, _) = build_shuffled_id_superfile();
+        let source: Arc<dyn LazyByteSource> = Superfile::new(bytes, false);
+        let lazy = SuperfileReader::open_lazy(source).await.expect("open_lazy");
+        let resolve = |footer: &Arc<ParquetMetaData>| {
+            let options = ArrowReaderOptions::new().with_schema(Arc::clone(lazy.schema()));
+            ArrowReaderMetadata::try_new(Arc::clone(footer), options).expect("types")
+        };
+        let opened = lazy.parquet_metadata();
+        assert!(lazy.kept_arrow_footer(&opened).is_none());
+        let metadata_only = lazy.without_query_data();
+        let held = lazy.held_bytes();
+        lazy.keep_arrow_footer(resolve(&opened));
+        assert!(lazy.kept_arrow_footer(&opened).is_some());
+        assert!(lazy.held_bytes() > held, "the types count");
+        assert!(
+            metadata_only.kept_arrow_footer(&opened).is_none(),
+            "a copy made before does not gain them uncounted"
+        );
+        assert!(
+            lazy.without_query_data()
+                .kept_arrow_footer(&opened)
+                .is_some(),
+            "a copy made after has them"
+        );
+
+        let indexed = lazy
+            .parquet_metadata_with_page_index()
+            .await
+            .expect("page index");
+        assert!(
+            lazy.kept_arrow_footer(&opened).is_none() && lazy.kept_arrow_footer(&indexed).is_none(),
+            "they went with the footer they were resolved for"
+        );
+        lazy.keep_arrow_footer(resolve(&opened));
+        assert!(
+            lazy.kept_arrow_footer(&opened).is_none(),
+            "of another footer"
+        );
+        lazy.keep_arrow_footer(resolve(&indexed));
+        assert!(lazy.kept_arrow_footer(&indexed).is_some());
     }
 
     /// A lazy reader keeps the sidecar directory it read ahead: resolving rows' `_id` after it

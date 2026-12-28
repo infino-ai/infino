@@ -43,7 +43,10 @@ use crate::{
     runtime_metrics::op_stats,
     supertable::{
         Supertable as SupertableHandle,
-        query::{exec::common::run_within_process_limit, sql::NamedColumns},
+        query::{
+            exec::common::run_within_process_limit,
+            sql::{NamedColumns, SqlSchemas},
+        },
     },
 };
 
@@ -262,7 +265,8 @@ pub(crate) fn read_page(
         return None;
     }
     let reader = table.pinned_reader();
-    let scan = Arc::clone(reader.sql_schemas().scan());
+    let schemas = reader.sql_schemas();
+    let scan = schemas.scan();
     let columns: Vec<String> = match &page.columns {
         Some(columns) => columns.clone(),
         None => scan.fields().iter().map(|f| f.name().clone()).collect(),
@@ -270,14 +274,14 @@ pub(crate) fn read_page(
     let fields = columns
         .iter()
         .map(|name| {
-            let field = scan.field_with_name(name).ok()?;
+            let field = scan.field(schemas.scan_column(name)?);
             let data_type = output_type(field.data_type())?;
             Some(Arc::new(field.clone().with_data_type(data_type)))
         })
         .collect::<Option<Vec<_>>>()?;
     let output: SchemaRef = Arc::new(Schema::new(fields));
     let predicate = match &page.predicate {
-        Some(predicate) => page_predicate(state, &scan, named, predicate)?,
+        Some(predicate) => page_predicate(state, &schemas, named, predicate)?,
         None => lit(true),
     };
     // Under the cancel and the memory watch a planned statement runs under.
@@ -315,25 +319,25 @@ fn output_type(data_type: &DataType) -> Option<DataType> {
     }
 }
 
-/// `predicate` planned as the statement's `WHERE` is, against the columns
-/// of `scan` the statement may name. `None` when it does not plan, is not a
+/// `predicate` planned as the statement's `WHERE` is, against the scan's
+/// columns the statement may name. `None` when it does not plan, is not a
 /// boolean, or holds anything only a planned statement runs.
 fn page_predicate(
     state: &SessionState,
-    scan: &SchemaRef,
+    schemas: &SqlSchemas,
     named: Option<&NamedColumns>,
     predicate: &SqlExpr,
 ) -> Option<Expr> {
     // Only the columns the statement may name: building the schema of every
     // column of a wide table, for each statement, costs more than the page.
-    let indices: Vec<usize> = scan
-        .fields()
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| named.is_none_or(|named| named.may_name(field.name())))
-        .map(|(i, _)| i)
-        .collect();
-    let schema = DFSchema::try_from(scan.project(&indices).ok()?).ok()?;
+    let scan = schemas.scan();
+    let columns = match named {
+        Some(named) => scan
+            .project(&schemas.scan_columns_named(named.iter()))
+            .ok()?,
+        None => scan.as_ref().clone(),
+    };
+    let schema = DFSchema::try_from(columns).ok()?;
     let predicate = state
         .create_logical_expr_from_sql_expr(
             ExprWithAlias {

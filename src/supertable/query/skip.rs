@@ -417,7 +417,7 @@ impl ColumnTypeGuard {
     /// The guard for the column with id `column` in `manifest`'s table.
     pub(crate) fn new(manifest: &ManifestSnapshot, column: FieldId) -> Self {
         let schema = manifest.table_schema();
-        let field = schema.fields().iter().find(|f| f.id == column);
+        let field = schema.field_with_id(column);
         Self {
             id: column,
             current: field.map(|f| Resolution {
@@ -434,9 +434,8 @@ impl ColumnTypeGuard {
                 && manifest
                     .options
                     .table_schema
-                    .fields()
-                    .iter()
-                    .any(|f| f.id == column && !f.nullable),
+                    .field_with_id(column)
+                    .is_some_and(|f| !f.nullable),
         }
     }
 

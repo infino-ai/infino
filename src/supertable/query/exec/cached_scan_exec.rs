@@ -1635,10 +1635,8 @@ impl ScanContext {
         let fields = self.schema.fields();
         // As kept: a column kept as a dictionary stays one until the rows
         // the predicate keeps are known.
-        let mut columns: Vec<Option<ArrayRef>> = fields
-            .iter()
-            .map(|f| self.cache.get(&self.key(unit, f.name())))
-            .collect();
+        let keys: Vec<ColumnKey> = fields.iter().map(|f| self.key(unit, f.name())).collect();
+        let mut columns = self.cache.get_each(&keys);
         let missing: Vec<usize> = (0..columns.len())
             .filter(|&i| columns[i].is_none())
             .collect();
