@@ -73,7 +73,7 @@ use crate::{
         query::{
             SuperfileHit,
             exec::common::{stamp_stable_ids, take_rows_byte_source, take_rows_object_store},
-            superfile_reader::{OpenTierCounts, superfile_reader_tiered},
+            superfile_reader::{OpenTierCounts, superfile_reader_tiered, superfile_rows_tiered},
             vector::row_id_from_manifest_entry,
         },
         reader_cache::{
@@ -98,6 +98,29 @@ pub(crate) async fn open_reader(
     open_reader_tiered(store, disk_cache, storage, entry, intent)
         .await
         .map(|(reader, _)| reader)
+}
+
+/// [`open_reader`] for a caller that reads only rows: the reader's vector
+/// index may be unopened (see [`superfile_rows_tiered`]).
+pub(crate) async fn open_rows(
+    store: &Arc<dyn SuperfileReaderCache>,
+    disk_cache: Option<&Arc<DiskCacheStore>>,
+    storage: Option<&Arc<dyn StorageProvider>>,
+    entry: &SuperfileEntry,
+    intent: ReadIntent,
+) -> Result<Arc<SuperfileReader>, QueryError> {
+    superfile_rows_tiered(
+        store,
+        disk_cache,
+        storage,
+        &entry.uri,
+        &entry.storage_path(),
+        entry.subsection_offsets.as_ref(),
+        intent,
+    )
+    .await
+    .map(|(reader, _)| reader)
+    .map_err(QueryError::store)
 }
 
 /// [`open_reader`], also saying which cache tier served the file, for a
