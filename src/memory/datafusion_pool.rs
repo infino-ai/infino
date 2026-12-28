@@ -352,9 +352,9 @@ pub(crate) fn budgeted_session_context(
     //  - `ReadAheadUnderLimit` last, once DataFusion has placed every limit,
     //    to mark the scans a `LIMIT` or top-k can stop early, so their
     //    read-ahead holds to what they read.
-    // And one of DataFusion's replaced in its place: `AggregateStatistics` by
-    // `AggregateStatisticsWithoutJoins`, which keeps it from answering an
-    // aggregate over a join from statistics the join copied from its inputs.
+    // And one of DataFusion's is swapped for our own: `AggregateStatistics`
+    // becomes `AggregateStatisticsWithoutJoins`, so an aggregate over a join
+    // is not answered from statistics the join copied from its inputs.
     let mut rules = PhysicalOptimizer::new().rules;
     let replaced = AggregateStatistics::new();
     if let Some(rule) = rules.iter_mut().find(|rule| rule.name() == replaced.name()) {

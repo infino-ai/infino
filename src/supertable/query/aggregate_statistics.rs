@@ -70,13 +70,20 @@ impl PhysicalOptimizerRule for AggregateStatisticsWithoutJoins {
         context: &dyn PhysicalOptimizerContext,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         // Below a node that stops it, each input may hold an aggregate of its own. DataFusion's
-        // walks guard their recursion, so a deep plan does not run out of stack here.
+        // walks guard their recursion, so a deep plan does not run out of stack here. Each node
+        // checks its whole subtree, so a plan is walked once per level; plans are tens of nodes.
         plan.transform_down(|node| {
             if !statistics_describe_rows(&node)? {
                 return Ok(Transformed::no(node));
             }
-            let answered = AggregateStatistics::new().optimize_with_context(node, context)?;
-            Ok(Transformed::new(answered, true, TreeNodeRecursion::Jump))
+            let answered =
+                AggregateStatistics::new().optimize_with_context(Arc::clone(&node), context)?;
+            let replaced = !Arc::ptr_eq(&node, &answered);
+            Ok(Transformed::new(
+                answered,
+                replaced,
+                TreeNodeRecursion::Jump,
+            ))
         })
         .data()
     }
@@ -100,7 +107,9 @@ fn statistics_describe_rows(plan: &Arc<dyn ExecutionPlan>) -> DfResult<bool> {
 }
 
 /// Whether `node`'s statistics describe its rows when its inputs' do: a leaf whose statistics
-/// are its own, a node with one input, or a union.
+/// are its own, a node with one input, or a union. A node with one input either passes its
+/// input's statistics on or reports them as unknown or inexact, which no aggregate is answered
+/// from.
 fn statistics_stay_true(node: &dyn ExecutionPlan) -> bool {
     match node.children().len() {
         0 => {
@@ -200,7 +209,7 @@ mod tests {
     }
 
     /// The physical plan DataFusion runs for `sql`, as `EXPLAIN` prints it.
-    fn physical_plan(reader: &SupertableReader, sql: &str) -> String {
+    fn explained_plan(reader: &SupertableReader, sql: &str) -> String {
         reader
             .query_sql(&format!("EXPLAIN {sql}"))
             .expect("explain")
@@ -216,7 +225,7 @@ mod tests {
     /// Whether DataFusion answered `sql`'s aggregate from statistics: it replaces the aggregate
     /// and its input with a one-row placeholder.
     fn answered_from_statistics(reader: &SupertableReader, sql: &str) -> bool {
-        physical_plan(reader, sql).contains("PlaceholderRowExec")
+        explained_plan(reader, sql).contains("PlaceholderRowExec")
     }
 
     /// Aggregates over joins that drop or repeat rows read those rows: each answer is the join's,
@@ -255,6 +264,29 @@ mod tests {
                 "SELECT sum(a.v), sum(b.v), count(b.v) \
                  FROM supertable a LEFT JOIN supertable b ON a.k = b.k AND b.v > 3",
                 vec![10, 4, 1],
+            ),
+            // A semi join keeps c and d.
+            (
+                "SELECT count(*), sum(v) FROM supertable \
+                 WHERE k IN (SELECT k FROM supertable WHERE v > 2)",
+                vec![2, 7],
+            ),
+            (
+                "SELECT count(*), sum(a.v) FROM supertable a \
+                 WHERE EXISTS (SELECT 1 FROM supertable b WHERE b.k = a.k AND b.v > 3)",
+                vec![1, 4],
+            ),
+            // An anti join keeps a and b.
+            (
+                "SELECT count(*), sum(v) FROM supertable \
+                 WHERE k NOT IN (SELECT k FROM supertable WHERE v > 2)",
+                vec![2, 3],
+            ),
+            // A union with a join in one branch: the table's 4 rows, and d once from the join.
+            (
+                "SELECT count(*), sum(v) FROM (SELECT v FROM supertable UNION ALL \
+                 SELECT a.v FROM supertable a JOIN supertable b ON a.k = b.k AND b.v > 3)",
+                vec![5, 14],
             ),
         ] {
             assert_eq!(one_row(&reader, sql), want, "{sql}");
