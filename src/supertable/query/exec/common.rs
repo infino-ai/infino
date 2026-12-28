@@ -131,7 +131,7 @@ use crate::{
             read_ahead::BUDGET_SHARE_PERCENT,
             sql::SqlSchemas,
             store_reader::StoreReader,
-            superfile_reader::superfile_reader,
+            superfile_reader::superfile_rows_tiered,
             vector::row_id_from_manifest_entry,
             widening::{OVER_FETCH_GROWTH_NONE_PASSED, next_want},
         },
@@ -2015,7 +2015,7 @@ async fn resolve_columns(
                         ))
                     })?;
                 let options = &manifest.options;
-                let rd = superfile_reader(
+                let (rd, _) = superfile_rows_tiered(
                     &options.store,
                     options.disk_cache.as_ref(),
                     options.storage.as_ref(),

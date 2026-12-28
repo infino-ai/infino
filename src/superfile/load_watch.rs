@@ -32,6 +32,14 @@ impl LoadWatch {
         let _ = self.0.set(Arc::clone(listener));
     }
 
+    /// Hand the listener, when one is set, to `watch`: for a part of the
+    /// reader opened after the reader was watched.
+    pub(crate) fn share_with(&self, watch: impl FnOnce(&LoadListener)) {
+        if let Some(listener) = self.0.get() {
+            watch(listener);
+        }
+    }
+
     /// Heap bytes of the listener slot: one allocation, shared by every clone. A vector column
     /// counts its own, one per cell of a multi-cell blob.
     pub(crate) const SLOT_BYTES: usize = ARC_COUNTS_BYTES + size_of::<OnceLock<LoadListener>>();
