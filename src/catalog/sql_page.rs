@@ -15,8 +15,9 @@
 //! Rows of equal sort values come in any order, which may differ from page to
 //! page.
 //!
-//! `SELECT k, SUM(a) FROM t WHERE p GROUP BY k` reads its few rows the same way
-//! and hands them to the aggregate a plan would run.
+//! `SELECT k, SUM(a) FROM t WHERE p GROUP BY k [ORDER BY k] [LIMIT n]` reads its
+//! few rows the same way and hands them to the aggregate and the sort a plan
+//! would run.
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -39,11 +40,18 @@ use datafusion::{
         expr_rewriter::unnormalize_col,
         lit,
         physical_planning_context::PhysicalPlanningContext,
+        simplify::SimplifyContext,
     },
-    physical_expr::{aggregate::LoweredAggregateBuilder, create_physical_expr},
+    optimizer::simplify_expressions::ExprSimplifier,
+    physical_expr::{
+        LexOrdering, PhysicalExpr, PhysicalSortExpr, aggregate::LoweredAggregateBuilder,
+        create_physical_expr, expressions::Column,
+    },
     physical_plan::{
         ExecutionPlan,
         aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy},
+        projection::ProjectionExec,
+        sorts::sort::SortExec,
     },
     sql::{
         parser::Statement as DFStatement,
@@ -183,7 +191,8 @@ pub(crate) struct PlainCount {
 }
 
 /// What `SELECT keys and aggregates FROM table [WHERE predicate] [GROUP BY keys]
-/// [LIMIT most]` asks for.
+/// [ORDER BY outputs] [LIMIT most]` asks for, or `SELECT * FROM (groups) derived
+/// [ORDER BY values] [LIMIT most]`.
 #[derive(Debug)]
 pub(crate) struct PlainGroups {
     table: String,
@@ -191,6 +200,10 @@ pub(crate) struct PlainGroups {
     outputs: Vec<(SqlExpr, Option<String>)>,
     keys: Vec<GroupKey>,
     predicate: Option<SqlExpr>,
+    /// The name of the derived table, when the order and the limit are of one.
+    derived: Option<String>,
+    /// Its `ORDER BY`, over the outputs, empty without one.
+    order: Vec<(SqlExpr, SortOptions)>,
     most: Option<u64>,
 }
 
@@ -531,13 +544,65 @@ fn plain_page(select: &PlainSelect<'_>, normalizer: &IdentNormalizer) -> Option<
     })
 }
 
-/// `select` as [`PlainGroups`], when it has a `GROUP BY` or selects nothing but
-/// calls that may aggregate, from one table named by a single plain name, with no
-/// order.
+/// `select` as [`PlainGroups`], when it selects groups or totals from one table
+/// named by a single plain name, or all of what such a statement with no order and
+/// no limit selects.
 fn plain_groups(select: &PlainSelect<'_>, normalizer: &IdentNormalizer) -> Option<PlainGroups> {
-    if select.order_by.is_some() {
+    let inner;
+    let (grouped, derived) = match select.relation {
+        TableFactor::Derived {
+            lateral: false,
+            subquery,
+            alias: Some(alias),
+            sample: None,
+        } => {
+            inner = plain_select(subquery)?;
+            let selects_all = matches!(
+                select.projection,
+                [SelectItem::Wildcard(options)] if *options == plain_wildcard(options)
+            );
+            let is_plain = selects_all
+                && select.predicate.is_none()
+                && select.group_by.is_empty()
+                && alias.columns.is_empty()
+                && alias.at.is_none()
+                && inner.order_by.is_none()
+                && inner.limit.is_none();
+            if !is_plain {
+                return None;
+            }
+            (&inner, Some(normalizer.normalize(alias.name.clone())))
+        }
+        _ => (select, None),
+    };
+    let order = match select.order_by {
+        Some(order_by) => sort_values(order_by)?,
+        None => Vec::new(),
+    };
+    // Only over a derived table do the names in a value mean outputs alone.
+    let is_output =
+        |(by, _): &(&SqlExpr, _)| matches!(by, SqlExpr::Identifier(_) | SqlExpr::Value(_));
+    if derived.is_none() && !order.iter().all(is_output) {
         return None;
     }
+    let limit = select.limit.map(literal_limit);
+    Some(PlainGroups {
+        derived,
+        order: order
+            .into_iter()
+            .map(|(by, options)| (by.clone(), options))
+            .collect(),
+        most: match limit {
+            Some(limit) => Some(limit?),
+            None => None,
+        },
+        ..groups_of(grouped, normalizer)?
+    })
+}
+
+/// The groups or totals of `select`, whatever its order and limit: it has a
+/// `GROUP BY` or selects nothing but calls that may aggregate.
+fn groups_of(select: &PlainSelect<'_>, normalizer: &IdentNormalizer) -> Option<PlainGroups> {
     let outputs = select
         .projection
         .iter()
@@ -575,17 +640,27 @@ fn plain_groups(select: &PlainSelect<'_>, normalizer: &IdentNormalizer) -> Optio
         outputs,
         keys,
         predicate: select.predicate.cloned(),
-        most: match select.limit {
-            Some(limit) => Some(literal_limit(limit)?),
-            None => None,
-        },
+        derived: None,
+        order: Vec::new(),
+        most: None,
     })
 }
 
-/// The columns `order_by` sorts by, when it names nothing but columns. A
-/// direction that does not say where nulls sort puts them where the planner
-/// does: as larger than every value.
+/// The columns `order_by` sorts by, when it names nothing but columns.
 fn sort_keys(order_by: &OrderBy, normalizer: &IdentNormalizer) -> Option<Vec<SortKey>> {
+    let columns = sort_values(order_by)?.into_iter().map(|(by, options)| {
+        let SqlExpr::Identifier(column) = by else {
+            return None;
+        };
+        let column = normalizer.normalize(column.clone());
+        Some(SortKey { column, options })
+    });
+    columns.collect()
+}
+
+/// The values `order_by` sorts by. A direction that does not say where nulls sort
+/// puts them where the planner does: as larger than every value.
+fn sort_values(order_by: &OrderBy) -> Option<Vec<(&SqlExpr, SortOptions)>> {
     let OrderBy {
         kind: OrderByKind::Expressions(keys),
         interpolate: None,
@@ -596,7 +671,7 @@ fn sort_keys(order_by: &OrderBy, normalizer: &IdentNormalizer) -> Option<Vec<Sor
     keys.iter()
         .map(|key| {
             let OrderByExpr {
-                expr: SqlExpr::Identifier(column),
+                expr,
                 options: OrderByOptions { sort, nulls_first },
                 with_fill: None,
             } = key
@@ -608,13 +683,11 @@ fn sort_keys(order_by: &OrderBy, normalizer: &IdentNormalizer) -> Option<Vec<Sor
                 Some(OrderBySort::Desc) => true,
                 Some(OrderBySort::Using(_)) => return None,
             };
-            Some(SortKey {
-                column: normalizer.normalize(column.clone()),
-                options: SortOptions {
-                    descending,
-                    nulls_first: nulls_first.unwrap_or(descending),
-                },
-            })
+            let options = SortOptions {
+                descending,
+                nulls_first: nulls_first.unwrap_or(descending),
+            };
+            Some((expr, options))
         })
         .collect()
 }
@@ -745,6 +818,8 @@ struct GroupPlan {
     calls: Vec<Expr>,
     /// Each output's place among the keys and then the calls, and its name.
     outputs: Vec<(usize, String)>,
+    /// What the outputs are sorted by.
+    order: Vec<PhysicalSortExpr>,
 }
 
 impl GroupPlan {
@@ -818,16 +893,60 @@ impl GroupPlan {
         {
             return None;
         }
-        (!schema.fields().is_empty()).then_some(Self {
+        if schema.fields().is_empty() {
+            return None;
+        }
+        let mut planned = Self {
             reads: schema,
             keys,
             calls,
             outputs,
-        })
+            order: Vec::new(),
+        };
+        if !groups.order.is_empty() {
+            planned.order = planned.sorted_by(state, groups)?;
+        }
+        Some(planned)
     }
 
-    /// The first `most` groups of `rows`, in no set order, as the statement
-    /// returns them.
+    /// The order of `groups` over the outputs, each read as the planner reads it.
+    fn sorted_by(
+        &self,
+        state: &SessionState,
+        groups: &PlainGroups,
+    ) -> Option<Vec<PhysicalSortExpr>> {
+        let fields = self.outputs.iter().map(|(place, name)| {
+            let output = self.keys.iter().chain(&self.calls).nth(*place)?;
+            Some(Field::new(name, output.get_type(&self.reads).ok()?, true))
+        });
+        let outputs = Schema::new(fields.collect::<Option<Vec<_>>>()?);
+        let schema = match &groups.derived {
+            Some(name) => {
+                DFSchema::try_from_qualified_schema(TableReference::bare(name.as_str()), &outputs)
+            }
+            None => DFSchema::try_from(outputs),
+        };
+        let schema = Arc::new(schema.ok()?);
+        let context = SimplifyContext::builder().with_schema(Arc::clone(&schema));
+        let simplifier = ExprSimplifier::new(context.build());
+        let order = groups.order.iter().map(|(by, options)| {
+            let by = match by {
+                SqlExpr::Value(_) => {
+                    let place = usize::try_from(literal_limit(by)?).ok()?.checked_sub(1)?;
+                    (place < self.outputs.len()).then(|| Expr::from(schema.qualified_field(place)))
+                }
+                by => logical(state, by, &schema).filter(is_row_value),
+            };
+            let by = simplifier.coerce(by?, &schema);
+            let by = by.and_then(|by| simplifier.simplify(by)).ok()?;
+            let expr = state.create_physical_expr(by, &schema).ok()?;
+            Some(PhysicalSortExpr::new(expr, *options))
+        });
+        order.collect()
+    }
+
+    /// The first `most` groups of `rows`, in the statement's order if it has one,
+    /// as the statement returns them.
     async fn answer(
         self,
         rows: RecordBatch,
@@ -850,7 +969,7 @@ impl GroupPlan {
         });
         let (calls, filters) = calls.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
         let input = MemorySourceConfig::try_new_exec(&[vec![rows]], Arc::clone(reads), None)?;
-        let grouped: Arc<dyn ExecutionPlan> = Arc::new(AggregateExec::try_new(
+        let grouped = Arc::new(AggregateExec::try_new(
             AggregateMode::Single,
             PhysicalGroupBy::new_single(keys),
             calls,
@@ -859,22 +978,33 @@ impl GroupPlan {
             Arc::clone(reads),
         )?);
         let schema = grouped.schema();
-        let fields = self.outputs.iter().map(|(place, name)| {
-            let field = schema.field(*place).clone();
+        let outputs = self.outputs.into_iter().map(|(place, name)| {
+            let output = Column::new(schema.field(place).name(), place);
+            (Arc::new(output) as Arc<dyn PhysicalExpr>, name)
+        });
+        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            outputs.collect::<Vec<_>>(),
+            grouped,
+        )?);
+        let schema = plan.schema();
+        let fields = schema.fields().iter().map(|field| {
             let data_type = output_type(field.data_type())?;
-            Some(field.with_name(name).with_data_type(data_type))
+            Some(field.as_ref().clone().with_data_type(data_type))
         });
         let output = fields.collect::<Option<Vec<_>>>();
         let output =
             output.ok_or_else(|| DataFusionError::Internal("no output type".to_owned()))?;
         let output = Arc::new(Schema::new(output));
-        let places: Vec<usize> = self.outputs.iter().map(|(place, _)| *place).collect();
+        if let Some(order) = LexOrdering::new(self.order) {
+            let fetch = (1..usize::MAX).contains(&most).then_some(most);
+            plan = Arc::new(SortExec::new(order, plan).with_fetch(fetch));
+        }
         let mut left = most;
         let mut answer = Vec::new();
-        for batch in collect_plan_metered(&grouped, task, stats).await? {
+        for batch in collect_plan_metered(&plan, task, stats).await? {
             let batch = batch.slice(0, batch.num_rows().min(left));
             left -= batch.num_rows();
-            answer.push(batch.project(&places)?);
+            answer.push(batch);
         }
         typed_as(&output, answer)
             .ok_or_else(|| DataFusionError::Internal("groups did not cast".to_owned()))
@@ -1434,11 +1564,7 @@ mod tests {
             (false, "SELECT s, COUNT(*) AS s FROM t GROUP BY 1"),
             (false, "SELECT s, COUNT(*) AS c FROM t GROUP BY 3"),
             (false, "SELECT SUM(n) AS k FROM t GROUP BY k"),
-            // Left to the planner: an order, a filter on the groups, other functions.
-            (
-                false,
-                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY c DESC, s LIMIT 3",
-            ),
+            // Left to the planner: a filter on the groups, other functions.
             (
                 false,
                 "SELECT s, COUNT(*) AS c FROM t GROUP BY s HAVING COUNT(*) > 1",
@@ -1460,12 +1586,13 @@ mod tests {
         assert_eq!(rows, 4);
     }
 
-    /// [`walked_as_planned_in`] of groups or totals. The planned schema says a
+    /// [`walked_as_planned_in`] of groups or totals, whose order leaves no two
+    /// groups equal. The planned schema says a
     /// total holds no null when statistics answer some of it, which the rows read
     /// here cannot tell: every column of a total is compared as nullable.
     fn grouped_as_planned(conn: &Connection, sql: &str) -> bool {
         if sql.contains(" GROUP BY ") {
-            return walked_as_planned_in(conn, sql, false);
+            return walked_as_planned_in(conn, sql, sql.contains(" ORDER BY "));
         }
         let nullable = |rows: Vec<RecordBatch>| {
             let schema = rows[0].schema();
@@ -1484,6 +1611,127 @@ mod tests {
             (got, want) => assert!(got.is_err() && want.is_err(), "{sql}: {got:?} / {want:?}"),
         }
         walked
+    }
+
+    /// Groups in an order answer as their statements, whichever names the order
+    /// reads and whichever table they come from.
+    #[test]
+    fn sorted_groups_read_as_the_statement() {
+        let (conn, _dir) = catalog();
+        conn.query_sql("SELECT * FROM t ORDER BY n").expect("open");
+        for (direct, sql) in [
+            (
+                true,
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY c DESC, s LIMIT 3",
+            ),
+            (
+                true,
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY 2, 1 DESC",
+            ),
+            (
+                true,
+                "SELECT s, COUNT(*) FROM t GROUP BY s ORDER BY s NULLS FIRST LIMIT 0",
+            ),
+            // An output name comes before the table's own column.
+            (
+                true,
+                "SELECT n % 10 AS late, SUM(n) AS n FROM t GROUP BY 1 ORDER BY late LIMIT 4",
+            ),
+            (
+                true,
+                "SELECT n % 10 AS k, MIN(-n) AS n FROM t GROUP BY 1 ORDER BY n, k",
+            ),
+            (
+                true,
+                "SELECT SUM(n) AS a FROM t WHERE n > 3 ORDER BY a LIMIT 1",
+            ),
+            // What is no output, or a value of several, is left to the planner.
+            (
+                false,
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY COUNT(*), s",
+            ),
+            (
+                false,
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY c + 1, s",
+            ),
+            (false, "SELECT COUNT(*) AS c FROM t GROUP BY s ORDER BY s"),
+            (
+                false,
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY 3",
+            ),
+            (
+                false,
+                "SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY s LIMIT 3 OFFSET 1",
+            ),
+            // Groups of a derived table.
+            (
+                true,
+                "SELECT * FROM (SELECT s AS k0, COUNT(*) AS c, SUM(n) FROM t WHERE TRUE GROUP BY 1) t \
+                    ORDER BY (k0 IS NULL), k0 LIMIT 5",
+            ),
+            (
+                true,
+                "SELECT * FROM (SELECT s, COUNT(*) AS c FROM t GROUP BY s) x \
+                    ORDER BY x.c % 7 DESC, length(s) DESC NULLS LAST, x.s",
+            ),
+            (
+                true,
+                "SELECT * FROM (SELECT s, MAX(n) AS \"C\" FROM t GROUP BY s) \"X\" \
+                    ORDER BY \"X\".\"C\" DESC, S LIMIT 9",
+            ),
+            (
+                true,
+                "SELECT * FROM (SELECT n % 10 AS late, f AS n FROM t GROUP BY 1, 2) x ORDER BY 2, late",
+            ),
+            (
+                true,
+                "SELECT * FROM (SELECT SUM(n) FROM t WHERE n > 3) x LIMIT 1",
+            ),
+            (
+                true,
+                "SELECT * FROM (SELECT s, COUNT(*) AS c FROM t GROUP BY s) \"x.y\" \
+                    ORDER BY NVL2(s, 1, 0), arrow_cast(c, 'Int32') DESC, \"x.y\".s LIMIT 3",
+            ),
+            // Two outputs with each other's column names.
+            (
+                true,
+                "SELECT s AS b, b AS s, SUM(n) FROM t GROUP BY 1, 2 ORDER BY s, b DESC",
+            ),
+            (
+                true,
+                "SELECT * FROM (SELECT s, COUNT(*) AS c FROM t WHERE n < 0 GROUP BY s) x ORDER BY c",
+            ),
+            (
+                false,
+                "SELECT * FROM (SELECT s, COUNT(*) AS c FROM t GROUP BY s) x ORDER BY late",
+            ),
+            (
+                false,
+                "SELECT * FROM (SELECT s, COUNT(*) AS c FROM t GROUP BY s) x ORDER BY t.s",
+            ),
+            (
+                false,
+                "SELECT * FROM (SELECT s, COUNT(*) FROM t GROUP BY s) x ORDER BY COUNT(*), s",
+            ),
+            (
+                false,
+                "SELECT * FROM (SELECT s, COUNT(*) AS c FROM t GROUP BY s ORDER BY s LIMIT 3) x ORDER BY s",
+            ),
+            (
+                false,
+                "SELECT * FROM (SELECT s, COUNT(*) AS c FROM t GROUP BY s) x (a, b) ORDER BY a",
+            ),
+            (
+                false,
+                "SELECT * FROM (SELECT s, COUNT(*) AS c FROM t GROUP BY s) x WHERE c > 2 ORDER BY s",
+            ),
+            (
+                false,
+                "SELECT s FROM (SELECT s, COUNT(*) AS c FROM t GROUP BY s) x ORDER BY s",
+            ),
+        ] {
+            assert_eq!(grouped_as_planned(&conn, sql), direct, "{sql}");
+        }
     }
 
     /// Values of every kind, over several files, group and total as the statement
@@ -1583,6 +1831,8 @@ mod tests {
             for sql in [
                 "SELECT v, COUNT(*) AS c FROM \"T\" GROUP BY v",
                 "SELECT v AS k, COUNT(v), MIN(v), MAX(v) FROM \"T\" GROUP BY 1",
+                "SELECT v AS k, COUNT(*) FROM \"T\" GROUP BY 1 ORDER BY k DESC LIMIT 3",
+                "SELECT n % 4 AS k, MAX(v) AS m FROM \"T\" GROUP BY 1 ORDER BY m, k",
                 "SELECT n % 4, MIN(v), MAX(\"T\".v), COUNT(DISTINCT v) FROM \"T\" GROUP BY 1",
                 "SELECT COUNT(DISTINCT v) FROM \"T\" WHERE n > 1",
                 "SELECT COUNT(DISTINCT struct(v)) FROM \"T\" WHERE n > 1",
@@ -1794,6 +2044,12 @@ mod tests {
             proptest::sample::subsequence(KEYS.to_vec(), 0..=3),
             proptest::sample::subsequence(CALLS.to_vec(), 1..=4),
             proptest::sample::select(CONDITIONS.to_vec()),
+            // Whether of a derived table, what of its outputs it sorts by, and a limit.
+            proptest::option::of((
+                proptest::bool::ANY,
+                proptest::collection::vec((0..6usize, 0..4usize), 0..3),
+                proptest::option::of(0..12u32),
+            )),
         );
         let mut runner = TestRunner::new(Config {
             cases: 200,
@@ -1801,7 +2057,7 @@ mod tests {
             ..Config::default()
         });
         runner
-            .run(&statement, |(keys, calls, condition)| {
+            .run(&statement, |(keys, calls, condition, order)| {
                 let selected = keys.iter().chain(&calls).enumerate();
                 let selected: Vec<String> = selected.map(|(i, e)| format!("{e} AS c{i}")).collect();
                 let places: Vec<String> = (1..=keys.len()).map(|place| place.to_string()).collect();
@@ -1810,7 +2066,26 @@ mod tests {
                     false => format!(" GROUP BY {}", places.join(", ")),
                 };
                 let selected = selected.join(", ");
-                let sql = format!("SELECT {selected} FROM t WHERE {condition}{by}");
+                let mut sql = format!("SELECT {selected} FROM t WHERE {condition}{by}");
+                if let Some((is_derived, sorts, limit)) = order {
+                    let sorts = sorts.iter().map(|(output, way)| {
+                        let output = output % (keys.len() + calls.len());
+                        match (way, is_derived) {
+                            (0, _) => format!("c{output}"),
+                            (1, _) => format!("{} DESC", output + 1),
+                            (2, true) => format!("(x.c{output} IS NULL) DESC"),
+                            _ => format!("c{output} DESC NULLS LAST"),
+                        }
+                    });
+                    // Every key last, so no two groups are equal.
+                    let keys = (0..keys.len().max(1)).map(|key| format!("c{key}"));
+                    let sorts = sorts.chain(keys).collect::<Vec<_>>().join(", ");
+                    if is_derived {
+                        sql = format!("SELECT * FROM ({sql}) x");
+                    }
+                    let limit = limit.map_or(String::new(), |limit| format!(" LIMIT {limit}"));
+                    sql = format!("{sql} ORDER BY {sorts}{limit}");
+                }
                 direct.set(direct.get() + u32::from(grouped_as_planned(&conn, &sql)));
                 Ok(())
             })

@@ -13909,7 +13909,9 @@ mod tests {
         let rows = pretty_format_batches(&conn.query_sql(sql).expect(sql))
             .expect("format")
             .to_string();
-        let (_, plan) = conn.inner.statement_plans.get(sql).expect("kept");
+        // The first two asks hold back the plan of a statement that may be read without one.
+        let mut asks = (0..3).filter_map(|_| conn.inner.statement_plans.get(sql));
+        let (_, plan) = asks.next().expect("kept");
         let mut scans = Vec::new();
         plan.apply_with_subqueries(|node| {
             if let LogicalPlan::TableScan(scan) = node {

@@ -801,7 +801,10 @@ set is known per superfile, not per query.
 Planning a statement can cost more than reading its rows. Three shapes over
 one table are therefore tried without a plan: a page
 (`SELECT columns [WHERE …] [ORDER BY columns] LIMIT k`), a `COUNT(*)`, and
-groups or totals (`SELECT keys, aggregates [WHERE …] [GROUP BY keys] [LIMIT k]`).
+groups or totals
+(`SELECT keys, aggregates [WHERE …] [GROUP BY keys] [ORDER BY outputs] [LIMIT k]`).
+Groups with no order and no limit of their own may also be a named derived
+table, as in `SELECT * FROM (groups) d [ORDER BY values] [LIMIT k]`.
 A key may be any expression over one row's columns, and the aggregates are
 `COUNT`, `SUM`, `MIN`, `MAX` and `AVG`, with `DISTINCT` or `FILTER`.
 The superfiles are pruned as for any statement, and the rows come from:
@@ -830,7 +833,9 @@ The direct read declines, and the statement is planned as usual, when:
   leaves out of its sort;
 - groups or totals keep more than 4,096 rows, or an index finds more for them,
   meet a superfile that is not open here, or read columns of more than 4 MiB;
-- groups are ordered or filtered by `HAVING`, or a key names no column;
+- groups are filtered by `HAVING`, or a key names no column;
+- groups are ordered by anything but an output's name or place, or, of a derived
+  table, by anything but values of its outputs;
 - a total has no condition, as the statistics answer it, or names no column
   in its aggregates;
 - a `DISTINCT` aggregate reads a float, alone or inside a list or struct;
