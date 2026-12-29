@@ -486,7 +486,7 @@ fn drain_index_mode_for_test(epoch_id: &str) -> Option<config::VectorSearchMode>
         .and_then(|modes| modes.remove(epoch_id))
 }
 
-/// Most uploaded shards one checkpoint save covers: all `n_shards` of them.
+/// Uploaded shards one checkpoint save covers: all `n_shards` of them.
 /// A drain told to stop after some shard saves one at a time, so it stops there.
 fn drain_save_group(_epoch_id: &str, n_shards: usize) -> usize {
     #[cfg(test)]
@@ -10135,11 +10135,12 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             });
         let upload_t0 = time::Instant::now();
         let upload_span = detail_span!("drain.upload", superfiles = entry_by_key.len());
-        // A save writes every finished shard's entry again, centroids included,
-        // so each save covers all the uploads finished by then.
+        // A save writes the whole vector state again, which grows with the
+        // table, and no upload moves while it runs. So one save covers the
+        // whole group, taken once every upload in it has finished.
         let mut uploads = stream::iter(put_futures)
             .buffer_unordered(commit_write_concurrency().get())
-            .ready_chunks(drain_save_group(
+            .chunks(drain_save_group(
                 &remote_state.checkpoint.epoch_id,
                 entry_by_key.len(),
             ));
@@ -24340,12 +24341,64 @@ mod tests {
         );
     }
 
+    /// Local storage whose overwriting PUTs each take [`Self::STEP`] longer than the one before.
+    #[derive(Debug)]
+    struct StaggeredPuts {
+        inner: LocalFsStorageProvider,
+        puts: AtomicU32,
+    }
+
+    impl StaggeredPuts {
+        const STEP: Duration = Duration::from_millis(50);
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for StaggeredPuts {
+        async fn head(&self, uri: &str) -> Result<ObjectMeta, StorageError> {
+            self.inner.head(uri).await
+        }
+        async fn get(&self, uri: &str) -> Result<(Bytes, ObjectMeta), StorageError> {
+            self.inner.get(uri).await
+        }
+        async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError> {
+            self.inner.get_range(uri, range).await
+        }
+        async fn put_atomic(
+            &self,
+            uri: &str,
+            bytes: Bytes,
+        ) -> Result<Option<String>, StorageError> {
+            self.inner.put_atomic(uri, bytes).await
+        }
+        async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+            let earlier = self.puts.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Self::STEP * earlier).await;
+            self.inner.put_overwrite(uri, bytes).await
+        }
+        async fn put_if_match(
+            &self,
+            uri: &str,
+            bytes: Bytes,
+            expected_etag: Option<&str>,
+        ) -> Result<Option<String>, StorageError> {
+            self.inner.put_if_match(uri, bytes, expected_etag).await
+        }
+        async fn put_multipart(&self, uri: &str) -> Result<Box<dyn MultipartUpload>, StorageError> {
+            self.inner.put_multipart(uri).await
+        }
+        async fn delete(&self, uri: &str) -> Result<(), StorageError> {
+            self.inner.delete(uri).await
+        }
+    }
+
     /// How many versions of the vector index's manifest one drain into `superfiles` superfiles
-    /// writes.
+    /// writes, each superfile's upload finishing at a different time.
     async fn manifest_versions_of_a_drain(superfiles: usize) -> u64 {
         let directory = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let storage: Arc<dyn StorageProvider> = Arc::new(StaggeredPuts {
+            inner: LocalFsStorageProvider::new(directory.path()).expect("provider"),
+            puts: AtomicU32::new(0),
+        });
         let table = Supertable::create(
             options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
                 .with_storage(storage)
@@ -24365,10 +24418,10 @@ mod tests {
         hidden.manifest_id() - before
     }
 
-    /// Superfiles whose uploads finish together are recorded in the drain's checkpoint by one
-    /// save, so a drain into three writes as many manifest versions as a drain into one.
+    /// One save records every superfile of a drain in its checkpoint, whenever each upload
+    /// finishes, so a drain into three writes as many manifest versions as a drain into one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn uploads_finished_together_share_one_checkpoint_save() {
+    async fn uploads_of_a_drain_share_one_checkpoint_save() {
         assert_eq!(
             manifest_versions_of_a_drain(3).await,
             manifest_versions_of_a_drain(1).await
