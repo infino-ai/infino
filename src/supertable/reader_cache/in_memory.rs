@@ -959,6 +959,44 @@ mod tests {
         assert_eq!(shed.query_data_bytes(), 0, "its unreported data went");
     }
 
+    /// Readers loading unreported in the next test: more than a keep looks at.
+    const LOADING: usize = SWEEP_PER_SHED + 2;
+
+    #[tokio::test]
+    async fn the_budget_asking_for_memory_back_sheds_every_unreported_load() {
+        // More readers loading unreported than a keep looks at, all newer than a clean one. The
+        // budget asks the readers for a byte:
+        //  - none of the loads is charged, so nothing knows they hold query data;
+        //  - every one of them is still shed, past the couple a keep looks at, and each reader
+        //    stays kept with its metadata.
+        // This test pins that memory pressure reaches every reader's unreported data.
+        let bytes = minimal_superfile_bytes();
+        let older = lazy_reader(&Superfile::new(bytes.clone(), false)).await;
+        let elsewhere = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
+        kept.keep(fresh_uri(), older);
+        let mut loading = Vec::with_capacity(LOADING);
+        for _ in 0..LOADING {
+            let reader = lazy_reader(&Superfile::new(bytes.clone(), false)).await;
+            elsewhere.keep(fresh_uri(), Arc::clone(&reader));
+            let uri = fresh_uri();
+            kept.keep(uri, Arc::clone(&reader));
+            loading.push((uri, reader));
+        }
+        let before = kept.bytes();
+
+        for (_, reader) in &loading {
+            load_id_blocks(reader).await;
+        }
+        assert_eq!(kept.bytes(), before, "not reported here, so not charged");
+        kept.release_oldest(1);
+        for (uri, reader) in &loading {
+            let shed = kept.get(uri).expect("stays kept");
+            assert!(!Arc::ptr_eq(&shed, reader), "replaced");
+            assert_eq!(shed.query_data_bytes(), 0, "its unreported data went");
+        }
+    }
+
     /// A keep past the bound costs what it sheds: with ten thousand readers holding no query
     /// data kept, each further keep drops the oldest after looking at a couple, not the rest.
     #[test]
