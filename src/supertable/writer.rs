@@ -132,7 +132,7 @@ use crate::{
         op_stats::{self, OpStatsCollector, timed_kernel},
         rss::{available_memory_bytes, status_anon_rss_bytes, total_memory_bytes},
     },
-    storage::{ContentPut, StorageError, StorageProvider, hedged},
+    storage::{ContentPut, ObjectMeta, StorageError, StorageProvider, hedged},
     superfile::{
         BuildError as SuperfileBuildError, FtsError, ReadError, SuperfileReader,
         builder::{
@@ -209,8 +209,8 @@ use crate::{
             part::{self as part_mod, PartId},
             superfile_stem,
             term_index::{
-                self, Contribution as TermContribution, ReservedLayer, ReservedSegment, Root,
-                RootObjects, RootToWrite, TermIndexError,
+                self, Contribution as TermContribution, KeptFold, ReservedLayer, ReservedSegment,
+                Root, RootObjects, RootToWrite, TermIndexError,
             },
         },
         mutations::{
@@ -264,8 +264,17 @@ use crate::{
     },
 };
 
-/// Multipart chunk size for large superfile uploads.
+/// Smallest multipart chunk of a large superfile upload.
 const SUPERFILE_MULTIPART_PART_BYTES: usize = 8 * (1 << 20);
+
+/// Most parts one multipart upload may have: the limit S3 and GCS set.
+const SUPERFILE_MULTIPART_MAX_PARTS: usize = 10_000;
+
+/// Oldest a stored copy may be for a commit to name it without uploading it again. An object no
+/// manifest names can be deleted once the reclaim grace has passed since it was dropped, so the
+/// rest of that grace is what the commit has left to land. Not zero, so writers that keep cutting
+/// the same small object do not all upload it on every commit.
+pub(in crate::supertable) const REUSABLE_COPY_AGE: time::Duration = time::Duration::from_secs(30);
 
 /// Stable IDs fed to the streamed shard Parquet builder per Arrow batch.
 const DRAIN_ID_BATCH_ROWS: usize = 64 * 1024;
@@ -8458,6 +8467,11 @@ fn drain_batch_layout(batches: &[(Vec<u64>, Vec<Arc<SuperfileEntry>>)]) -> Vec<V
 /// Drain replica factor at or below which no boundary replicas are added.
 const DEFAULT_DRAIN_REPLICA_TARGET_FACTOR: f32 = 1.0;
 
+/// Whether rows are also placed in cells other than their own.
+pub(crate) fn places_replicas() -> bool {
+    drain_replica_target_factor() > DEFAULT_DRAIN_REPLICA_TARGET_FACTOR
+}
+
 /// Target storage amplification for boundary-only drain replication. For
 /// example, `1.2` means the drain may add at most `0.2 * rows` extra row copies,
 /// selected from rows closest to a Voronoi boundary. Values `<= 1.0` disable
@@ -8482,7 +8496,7 @@ fn refuse_rows_without_a_vector_under_replicas(split: &SplitBatch<'_>) -> Result
         .nulls
         .iter()
         .any(|nulls| nulls.as_ref().is_some_and(|n| n.null_count() > 0));
-    if any_null && drain_replica_target_factor() > DEFAULT_DRAIN_REPLICA_TARGET_FACTOR {
+    if any_null && places_replicas() {
         return Err(BuildError::Unsupported(
             "a row without a vector is refused while vector.drain_replica_target_factor is \
              above 1"
@@ -9892,10 +9906,25 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     .map(move |(cell_id, source)| (shard_idx, cell_id, source))
             })
             .collect();
+        let threads = drain_pool.current_num_threads();
+        // Cells scoring or building now. A large cell's scoring takes its
+        // even share of the threads among them, rechecked at every chunk, so
+        // fewer cells than threads leave no thread idle and more never
+        // oversubscribe. Its workers past the share wait, and score again
+        // once it grows.
+        let cells_running = AtomicUsize::new(0);
+        struct Running<'a>(&'a AtomicUsize);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         let build_one = |&(shard_idx, cell_id, source): &(usize, &u32, &DrainCellSource)| {
             let cell = match source {
                 DrainCellSource::Packed(cell) => cell.clone(),
                 DrainCellSource::Rows(spill) => {
+                    cells_running.fetch_add(1, Ordering::AcqRel);
+                    let _running = Running(&cells_running);
                     let _cell_span = detail_span!(
                         "drain_cell",
                         parent: &cell_build_span,
@@ -9906,8 +9935,6 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                         score_read_ms = tracing::field::Empty,
                         score_estimate_ms = tracing::field::Empty,
                         score_exact_ms = tracing::field::Empty,
-                        score_trim_ms = tracing::field::Empty,
-                        score_merge_ms = tracing::field::Empty,
                         sample_ms = tracing::field::Empty,
                         train_ms = tracing::field::Empty,
                         n_cent = tracing::field::Empty,
@@ -9922,20 +9949,27 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     // about to read anyway (before remove_files).
                     if let Some(cal) = width_law_ref {
                         let score_t0 = time::Instant::now();
-                        let profile = cal.score_cell(*cell_id, spill)?;
+                        let rows = spill.n_rows();
+                        let most = opann::width_law_score_workers(rows, threads, 1);
+                        let profile = cal.score_cell(*cell_id, spill, most, || {
+                            let cells = cells_running.load(Ordering::Acquire);
+                            opann::width_law_score_workers(rows, threads, cells)
+                        })?;
                         record("score_ms", score_t0.elapsed().as_millis() as u64);
                         record("score_pool_queries", profile.pool_queries as u64);
                         record("score_read_ms", profile.read.as_millis() as u64);
                         record("score_estimate_ms", profile.estimate.as_millis() as u64);
                         record("score_exact_ms", profile.exact.as_millis() as u64);
-                        record("score_trim_ms", profile.trim.as_millis() as u64);
-                        record("score_merge_ms", profile.merge.as_millis() as u64);
                     }
+                    let existing = fine_router
+                        .as_ref()
+                        .and_then(|router| router.existing_cell_centroids(*cell_id));
                     let cell = build_spilled_packed_cell_from_rows(
                         scratch,
                         *cell_id,
                         spill,
                         &vector_config,
+                        existing.as_deref(),
                     )?;
                     // The checkpoint below reopens these files on
                     // resume, so they must reach disk first. Its
@@ -9975,9 +10009,10 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
         // the page cache keeps charged to this process, so a pool's worth of
         // large cells can pass the process's memory limit and stall every
         // thread reclaiming pages.
-        // A cell calibrated before it builds holds its calibration's read
-        // wave first, on threads of the same pool.
-        let calibration_threads = width_law_ref.map(|_| drain_pool.current_num_threads());
+        // A cell calibrated before it builds is scored first, from its own
+        // task's thread and up to its share of the others, charged per
+        // worker.
+        let score_threads = width_law_ref.map(|_| threads);
         let built_cells: Vec<(usize, u32, SpilledPackedCell)> = match drain_memory_budget() {
             Some(budget) => {
                 info!(
@@ -9989,9 +10024,7 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                     drain_pool,
                     &cell_tasks,
                     budget,
-                    |&(_, _, source)| {
-                        drain_cell_build_bytes(source, &vector_config, calibration_threads)
-                    },
+                    |&(_, _, source)| drain_cell_build_bytes(source, &vector_config, score_threads),
                     build_one,
                 )?
             }
@@ -10854,11 +10887,15 @@ fn spill_packed_cell(
     })
 }
 
+/// Pack one cell's spilled rows. `existing` holds the fine centroids the cell
+/// already has in the hidden index, when it has any: the rows join those
+/// clusters instead of a set trained on this drain's rows alone.
 fn build_spilled_packed_cell_from_rows(
     scratch: &Path,
     cell_id: u32,
     spill: &SpilledCellRows,
     vector_config: &VectorConfig,
+    existing: Option<&[f32]>,
 ) -> Result<SpilledPackedCell, BuildError> {
     let subsection_path = scratch.join(format!("cell-{cell_id}.ivf"));
     let subsection_temp = scratch.join(format!("cell-{cell_id}.ivf.tmp"));
@@ -10872,6 +10909,7 @@ fn build_spilled_packed_cell_from_rows(
         &subsection_temp,
         &stable_ids_temp,
         scratch,
+        existing,
     )?;
     fs::rename(&subsection_temp, &subsection_path)
         .map_err(|error| BuildError::Store(format!("cell subsection rename: {error}")))?;
@@ -10985,7 +11023,7 @@ fn load_merged_from_spilled(
     let ids = read_spilled_stable_ids(cell)?;
     Ok((
         MergedIvfSubsection {
-            bytes,
+            bytes: bytes.into(),
             n_cent,
             n_docs: cell.n_docs,
             rerank_codec: cell.rerank_codec,
@@ -11244,13 +11282,13 @@ fn drain_memory_budget() -> Option<u64> {
 
 /// The most memory building `source` holds at once (see
 /// [`cell_build_peak_bytes`]); a cell already packed costs nothing. A cell
-/// the width law is calibrated on (`calibration_threads` is the scoring
-/// pool's width) first holds a read wave of decoded rows
-/// ([`opann::width_law_wave_rows`]), so it costs the larger of the two.
+/// the width law is calibrated on is scored first, by as many workers as
+/// `score_threads` allow ([`opann::width_law_scoring_bytes`] each), so it
+/// costs the larger of the two.
 fn drain_cell_build_bytes(
     source: &DrainCellSource,
     vector_config: &VectorConfig,
-    calibration_threads: Option<usize>,
+    score_threads: Option<usize>,
 ) -> u64 {
     match source {
         DrainCellSource::Packed(_) => 0,
@@ -11263,11 +11301,16 @@ fn drain_cell_build_bytes(
                 spill.rerank_codec(),
             );
             let build = cell_build_peak_bytes(cell_config.dim, n_cent, rows, row_bytes);
-            let calibration = calibration_threads.map_or(0, |threads| {
-                (opann::width_law_wave_rows(rows, threads) as u64)
-                    .saturating_mul(materialized_row_bytes(spill.dim(), spill.rerank_codec()))
+            let scoring = score_threads.map_or(0, |threads| {
+                let workers = opann::width_law_score_workers(rows, threads, 1) as u64;
+                opann::width_law_scoring_bytes(
+                    rows,
+                    spill.dim(),
+                    materialized_row_bytes(spill.dim(), spill.rerank_codec()),
+                )
+                .saturating_mul(workers)
             });
-            build.max(calibration)
+            build.max(scoring)
         }
     }
 }
@@ -13275,7 +13318,7 @@ async fn stream_split_cell(
                 };
                 let spill = writer.finish()?;
                 let packed_cell =
-                    build_spilled_packed_cell_from_rows(&scratch, child_id, &spill, &vector_config)?;
+                    build_spilled_packed_cell_from_rows(&scratch, child_id, &spill, &vector_config, None)?;
                 spill.remove_files();
                 packed.push((child_id, packed_cell));
             }
@@ -14143,6 +14186,7 @@ pub(in crate::supertable) async fn split_repack_bulk(
                                 child_id,
                                 &spill,
                                 &wave_cfg,
+                                None,
                             )?;
                             spill.remove_files();
                             packed.push((child_id, packed_cell));
@@ -16304,13 +16348,6 @@ impl Drop for Prefetch {
     }
 }
 
-/// A fold kept across its publish's retries: the root it was made of, and
-/// the folded root (see `term_index::rebase`).
-struct KeptFold {
-    prior: Root,
-    folded: Root,
-}
-
 /// Keep the table-level term index (see `manifest::term_index`) whole and
 /// its layers few, with the machinery commits use, in steps of bounded
 /// size, each published on a successor manifest. Maintenance-only: optimize
@@ -16442,11 +16479,11 @@ pub(in crate::supertable) async fn stamp_term_index(
                 budget.get_or_init(|| 2 * batches + root.layers.len() + 1);
                 if missing.is_empty() {
                     let kept = kept_fold.lock().expect("kept fold").take();
-                    if let Some(rebased) =
-                        kept.and_then(|kept| term_index::rebase(&kept.folded, &kept.prior, &root))
+                    if let Some(kept) = kept
+                        && let Some(stacked) = kept.stack_on(storage, &root).await
                     {
                         info!("term index: a fold lost its publish to commits; stacked them on it");
-                        let reference = write_fold(storage, kept_fold, root, rebased).await?;
+                        let reference = write_fold(storage, kept_fold, stacked).await?;
                         published.store(true, Ordering::Relaxed);
                         return Ok(Some(old.with_term_index(reference, true)));
                     }
@@ -16564,6 +16601,8 @@ pub(in crate::supertable) async fn stamp_term_index(
                             "term index fold plan"
                         );
                         let output_at = fold.run().start;
+                        // Before the first upload, so no object is older than this says.
+                        let checked_at = Instant::now();
                         let span = detail_span!("term_index.fold", layers = root.layers.len());
                         let result = term_index::fold_at_optimize(storage, &root, fold, &policy, &io, pool)
                             .instrument(span)
@@ -16582,7 +16621,12 @@ pub(in crate::supertable) async fn stamp_term_index(
                                     .flat_map(|slice| [Some(slice.content_hash), slice.tier])
                                     .flatten()
                                     .collect();
-                                let reference = write_fold(storage, kept_fold, root, folded).await?;
+                                let made = KeptFold {
+                                    prior: root,
+                                    folded,
+                                    checked_at,
+                                };
+                                let reference = write_fold(storage, kept_fold, made).await?;
                                 seen.lock().expect("term-index objects seen").extend(written);
                                 renumbered.fetch_or(renumbers, Ordering::Relaxed);
                                 published.store(true, Ordering::Relaxed);
@@ -16681,17 +16725,16 @@ fn unlisted(root: &Root, entries: &[Arc<SuperfileEntry>]) -> Vec<Arc<SuperfileEn
         .collect()
 }
 
-/// Write `folded`, a fold made of `prior`, and keep both in `kept` for a
-/// retry should its publish lose to a commit.
+/// Write the root of `fold`, and keep the fold in `kept` for a retry should
+/// its publish lose to a commit.
 #[cfg_attr(feature = "detailed-tracing", tracing::instrument(skip_all))]
 async fn write_fold(
     storage: &Arc<dyn StorageProvider>,
     kept: &Mutex<Option<KeptFold>>,
-    prior: Root,
-    folded: Root,
+    fold: KeptFold,
 ) -> Result<RoutingRef, TermIndexError> {
-    let reference = term_index::write_root(storage.as_ref(), &folded).await?;
-    *kept.lock().expect("kept fold") = Some(KeptFold { prior, folded });
+    let reference = term_index::write_root(storage.as_ref(), &fold.folded).await?;
+    *kept.lock().expect("kept fold") = Some(fold);
     Ok(reference)
 }
 
@@ -19058,7 +19101,7 @@ async fn put_new_hedged(
     storage: &dyn StorageProvider,
     uri: &str,
     bytes: Bytes,
-) -> Result<(), StorageError> {
+) -> Result<ContentPut, StorageError> {
     let len = bytes.len() as u64;
     let attempts = AtomicUsize::new(0);
     let hedge_sent = || attempts.load(Ordering::Relaxed) > 1;
@@ -19069,11 +19112,13 @@ async fn put_new_hedged(
         let (held, hedge_sent) = (&held, &hedge_sent);
         async move {
             match storage.put_content(uri, bytes).await? {
-                ContentPut::Created => Ok(()),
+                ContentPut::Created => Ok(ContentPut::Created),
                 // Once a hedge is out, a held answer is checked at once: an
                 // object that is there ends the race, rather than waiting out
                 // a stuck attempt whose PUT landed.
-                ContentPut::Held if hedge_sent() && is_stored(storage, uri, len).await => Ok(()),
+                ContentPut::Held if hedge_sent() && is_stored(storage, uri, len).await => {
+                    Ok(ContentPut::Held)
+                }
                 ContentPut::Held => {
                     held.store(true, Ordering::Relaxed);
                     Err(StorageError::PreconditionFailed { uri: uri.into() })
@@ -19082,19 +19127,20 @@ async fn put_new_hedged(
         }
     })
     .await;
-    let Err(error) = raced else {
-        return Ok(());
+    let error = match raced {
+        Ok(found) => return Ok(found),
+        Err(error) => error,
     };
     if !held.load(Ordering::Relaxed) {
         return Err(error);
     }
     if !hedge_sent() || is_stored(storage, uri, len).await {
-        return Ok(());
+        return Ok(ContentPut::Held);
     }
     // The key was just seen empty, so a held answer here is checked too.
     match storage.put_content(uri, bytes).await? {
-        ContentPut::Created => Ok(()),
-        ContentPut::Held if is_stored(storage, uri, len).await => Ok(()),
+        ContentPut::Created => Ok(ContentPut::Created),
+        ContentPut::Held if is_stored(storage, uri, len).await => Ok(ContentPut::Held),
         ContentPut::Held => Err(StorageError::PreconditionFailed { uri: uri.into() }),
     }
 }
@@ -19122,6 +19168,64 @@ pub(in crate::supertable) async fn put_content_at(
     reference: RoutingRef,
     bytes: Bytes,
 ) -> Result<RoutingRef, StorageError> {
+    let (reference, _) = put_or_find(storage, reference, bytes).await?;
+    Ok(reference)
+}
+
+/// [`put_content_at`] for an object no manifest may name. A copy found stored may be one another
+/// process dropped and is about to delete, so one older than [`REUSABLE_COPY_AGE`] is uploaded
+/// again: a sweep keeps a copy uploaded after its drop.
+pub(in crate::supertable) async fn put_content_fresh(
+    storage: &dyn StorageProvider,
+    reference: RoutingRef,
+    bytes: Bytes,
+) -> Result<RoutingRef, StorageError> {
+    let (reference, found) = put_or_find(storage, reference, bytes.clone()).await?;
+    // A copy that cannot be checked is uploaded again too.
+    if found == ContentPut::Held
+        && storage
+            .head(&reference.uri)
+            .await
+            .map_or(true, |stored| is_old_copy(&stored))
+    {
+        overwrite_content(storage, &reference.uri, bytes).await?;
+    }
+    Ok(reference)
+}
+
+/// Whether a stored copy is older than [`REUSABLE_COPY_AGE`]. One dated ahead of this clock was
+/// uploaded just now.
+pub(in crate::supertable) fn is_old_copy(stored: &ObjectMeta) -> bool {
+    stored
+        .last_modified
+        .elapsed()
+        .is_ok_and(|age| age > REUSABLE_COPY_AGE)
+}
+
+/// Write content-named `bytes` at `uri` whether or not a copy is there. A stuck PUT is hedged as
+/// in [`put_new_hedged`]; both attempts write the same bytes.
+pub(in crate::supertable) async fn overwrite_content(
+    storage: &dyn StorageProvider,
+    uri: &str,
+    bytes: Bytes,
+) -> Result<(), StorageError> {
+    match bytes.len() as u64 >= CONTENT_ADDRESSED_MULTIPART_THRESHOLD_BYTES {
+        true => put_superfile_multipart(storage, uri, bytes).await,
+        false => {
+            hedged(bytes.len() as u64, None, || {
+                storage.put_overwrite(uri, bytes.clone())
+            })
+            .await
+        }
+    }
+}
+
+/// Store `bytes` at `reference`, or find them stored there, and say which.
+async fn put_or_find(
+    storage: &dyn StorageProvider,
+    reference: RoutingRef,
+    bytes: Bytes,
+) -> Result<(RoutingRef, ContentPut), StorageError> {
     let RoutingRef { uri, content_hash } = reference;
     let len = bytes.len() as u64;
     let span = detail_span!("put_content_addressed", len = len);
@@ -19131,17 +19235,20 @@ pub(in crate::supertable) async fn put_content_at(
                 // A multipart upload overwrites unconditionally, so skip it when
                 // the hash-named object is already there.
                 if is_stored(storage, &uri, len).await {
-                    return Ok(());
+                    return Ok(ContentPut::Held);
                 }
-                put_superfile_multipart(storage, &uri, bytes).await
+                put_superfile_multipart(storage, &uri, bytes)
+                    .await
+                    .map(|()| ContentPut::Created)
             }
             false => put_new_hedged(storage, &uri, bytes).await,
         }
     };
     match put.instrument(span).await {
-        Ok(()) => Ok(RoutingRef { uri, content_hash }),
+        Ok(found) => Ok((RoutingRef { uri, content_hash }, found)),
+        // Perhaps by the PUT that failed, perhaps before it.
         Err(StorageError::TransientExhausted { .. }) if is_stored(storage, &uri, len).await => {
-            Ok(RoutingRef { uri, content_hash })
+            Ok((RoutingRef { uri, content_hash }, ContentPut::Held))
         }
         Err(e) => Err(e),
     }
@@ -19150,6 +19257,14 @@ pub(in crate::supertable) async fn put_content_at(
 /// Whether the object at `uri` is stored and `len` bytes long.
 async fn is_stored(storage: &dyn StorageProvider, uri: &str, len: u64) -> bool {
     storage.head(uri).await.is_ok_and(|meta| meta.size == len)
+}
+
+/// The multipart chunk size for a superfile of `total` bytes: larger for one
+/// that would otherwise need more than [`SUPERFILE_MULTIPART_MAX_PARTS`].
+fn superfile_multipart_part_bytes(total: usize) -> usize {
+    total
+        .div_ceil(SUPERFILE_MULTIPART_MAX_PARTS)
+        .max(SUPERFILE_MULTIPART_PART_BYTES)
 }
 
 async fn put_superfile_multipart(
@@ -19163,11 +19278,12 @@ async fn put_superfile_multipart(
     // superseded attempt that nothing references.
     let mut upload = storage.put_multipart(path).await?;
     let total = bytes.len();
+    let part_bytes = superfile_multipart_part_bytes(total);
     let part_concurrency = commit_write_concurrency().get();
     let mut parts: Vec<UploadPart> = Vec::with_capacity(part_concurrency);
     let mut offset = 0;
     while offset < total {
-        let end = cmp::min(offset + SUPERFILE_MULTIPART_PART_BYTES, total);
+        let end = cmp::min(offset + part_bytes, total);
         let chunk = bytes.slice(offset..end);
         parts.push(upload.put_part(PutPayload::from_bytes(chunk)));
         offset = end;
@@ -19327,6 +19443,21 @@ pub(crate) fn read_vector_layout_from_bytes(bytes: &Bytes) -> VectorLayout {
 mod tests {
     use crate::supertable::manifest::ScalarStats;
     #[test]
+    fn a_large_superfile_uploads_within_the_part_limit() {
+        let smallest = SUPERFILE_MULTIPART_PART_BYTES;
+        let max_parts = SUPERFILE_MULTIPART_MAX_PARTS;
+        let full = smallest * max_parts;
+        for total in [1, smallest + 1, full] {
+            assert_eq!(superfile_multipart_part_bytes(total), smallest);
+        }
+        for total in [full + 1, full * 3 + 7] {
+            let part = superfile_multipart_part_bytes(total);
+            assert!(part > smallest);
+            assert!(total.div_ceil(part) <= max_parts);
+        }
+    }
+
+    #[test]
     fn open_blob_inlines_each_open_range_only_while_it_is_small() {
         // A 16 MiB "superfile": the parquet tail is the last 64 KiB; an
         // FTS open range of 512 KiB inlines, one of 8 MiB does not (the
@@ -19371,7 +19502,7 @@ mod tests {
             mpsc::{self, RecvTimeoutError},
         },
         thread,
-        time::{Duration, Instant, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     use arrow::{compute::concat_batches, ipc::reader::StreamReader};
@@ -20544,6 +20675,8 @@ mod tests {
         held_puts: &'static [usize],
         /// A HEAD of an object named with `held` fails.
         head_fails: bool,
+        /// Every `put_atomic` of an object named with `held` fails, retries spent.
+        puts_fail: bool,
     }
 
     impl HeldFirstPutStorage {
@@ -20559,6 +20692,7 @@ mod tests {
                 first_fails: false,
                 held_puts: &[],
                 head_fails: false,
+                puts_fail: false,
             }
         }
     }
@@ -20583,6 +20717,12 @@ mod tests {
             bytes: Bytes,
         ) -> Result<Option<String>, StorageError> {
             if uri.contains(self.held) {
+                if self.puts_fail {
+                    return Err(StorageError::TransientExhausted {
+                        uri: uri.into(),
+                        source: "PUT refused by the test".into(),
+                    });
+                }
                 let nth = self.puts.fetch_add(1, Ordering::SeqCst) + 1;
                 let first = self.first.swap(false, Ordering::SeqCst);
                 match (first, self.first_lands_after) {
@@ -20607,6 +20747,12 @@ mod tests {
             self.inner.put_atomic(uri, bytes).await
         }
         async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
+            if uri.contains(self.held) {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                if self.first.swap(false, Ordering::SeqCst) {
+                    pending::<()>().await;
+                }
+            }
             self.inner.put_overwrite(uri, bytes).await
         }
         async fn put_if_match(
@@ -20623,6 +20769,79 @@ mod tests {
         async fn delete(&self, uri: &str) -> Result<(), StorageError> {
             self.inner.delete(uri).await
         }
+    }
+
+    /// Store an object as [`put_content_fresh`] finds it: under `dir`, `age` old.
+    async fn stored_copy(dir: &TempDir, bytes: &'static [u8], age: Duration) -> RoutingRef {
+        let local = LocalFsStorageProvider::new(dir.path()).expect("provider");
+        let uri_for = |hash: &part_mod::ContentHash| format!("hedged/{hash}");
+        let reference = put_content_addressed(&local, uri_for, Bytes::from_static(bytes))
+            .await
+            .expect("stored");
+        File::options()
+            .write(true)
+            .open(dir.path().join(&reference.uri))
+            .expect("open")
+            .set_modified(SystemTime::now() - age)
+            .expect("age the copy");
+        reference
+    }
+
+    /// A copy found stored after a failed PUT may be an old one another process is about to delete,
+    /// so its age counts too.
+    #[tokio::test(start_paused = true)]
+    async fn an_old_copy_found_after_a_failed_put_is_uploaded_again() {
+        let dir = TempDir::new().expect("tempdir");
+        let bytes = b"bytes";
+        let reference = stored_copy(&dir, bytes, REUSABLE_COPY_AGE * 2).await;
+        let storage = HeldFirstPutStorage {
+            first: AtomicBool::new(false),
+            puts_fail: true,
+            ..HeldFirstPutStorage::new(&dir, "hedged")
+        };
+
+        put_content_fresh(&storage, reference.clone(), Bytes::from_static(bytes))
+            .await
+            .expect("the object is stored");
+
+        let stored = storage.inner.head(&reference.uri).await.expect("stored");
+        assert!(!is_old_copy(&stored), "the old copy is uploaded again");
+    }
+
+    /// A stored copy whose age cannot be read may be an old one, so it is uploaded again.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_that_cannot_be_checked_is_uploaded_again() {
+        let dir = TempDir::new().expect("tempdir");
+        let bytes = b"bytes";
+        let reference = stored_copy(&dir, bytes, REUSABLE_COPY_AGE * 2).await;
+        let storage = HeldFirstPutStorage {
+            first: AtomicBool::new(false),
+            head_fails: true,
+            ..HeldFirstPutStorage::new(&dir, "hedged")
+        };
+
+        put_content_fresh(&storage, reference.clone(), Bytes::from_static(bytes))
+            .await
+            .expect("the object is stored");
+
+        let stored = storage.inner.head(&reference.uri).await.expect("stored");
+        assert!(!is_old_copy(&stored), "the copy is uploaded again");
+    }
+
+    /// Uploading an old copy again is hedged like its first upload.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_overwrite_is_answered_by_its_hedge() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage = HeldFirstPutStorage::new(&dir, "hedged");
+        overwrite_content(&storage, "hedged/copy", Bytes::from_static(b"bytes"))
+            .await
+            .expect("the hedge answers");
+        assert_eq!(
+            storage.puts.load(Ordering::SeqCst),
+            2,
+            "one attempt held, one hedge"
+        );
+        storage.inner.head("hedged/copy").await.expect("stored");
     }
 
     /// A content-addressed PUT the store never answers is answered by its

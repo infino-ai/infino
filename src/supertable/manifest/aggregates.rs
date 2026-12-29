@@ -14,8 +14,8 @@
 //!   bytes (same encoding `ManifestPartEntry` uses).
 //! - `fts_summary_agg`: per FTS column, the union of the superfiles'
 //!   [`FtsSummaryAgg`]s — bloom bit-OR union + `(min(min_term),
-//!   max(max_term))` term-range union — folded via
-//!   [`FtsSummaryAgg::merge`].
+//!   max(max_term))` term-range union — folded over the part's
+//!   superfiles.
 //!
 //! The bloom union is exact for "any superfile contained this term"
 //! (the block-and-mask scheme is positional). `n_terms_distinct` is a
@@ -24,7 +24,7 @@
 
 use std::{
     cmp::{max, min},
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -35,6 +35,7 @@ use crate::{
     supertable::{
         manifest::{
             SuperfileEntry,
+            bloom::Bloom,
             encoding::detach_bound,
             list::{FtsSummaryAgg, ManifestPartEntry, ScalarStatsAgg},
         },
@@ -218,27 +219,48 @@ fn scalar_stats_agg(superfiles: &[Arc<SuperfileEntry>]) -> ScalarRollup {
 // FTS summary aggregate: fold the superfiles' summaries.
 // ---------------------------------------------------------
 
-/// The per-column full-text summaries of a part holding `superfiles`.
+/// The per-column full-text summaries of a part holding `superfiles`:
+/// ranges widen through `FtsSummaryAgg::merge_with`, and blooms union in one
+/// pass, or none if a superfile has none. A column is indexed from the
+/// moment it is added, so a superfile with no summary for it holds no value
+/// in it. The flag index is the one exception, and part pruning does not
+/// read it.
 pub fn fts_summary_agg(superfiles: &[Arc<SuperfileEntry>]) -> BTreeMap<FieldId, FtsSummaryAgg> {
-    // Fold each superfile's per-column summary together via
-    // `FtsSummaryAgg::merge` — bloom bit-OR union (exact for the "any
-    // superfile contained this term" semantic, since the block-and-mask
-    // scheme is positional) + term-range union — sharing one code path with
-    // the per-column merge instead of a hand-rolled fold.
-    let mut out: BTreeMap<FieldId, FtsSummaryAgg> = BTreeMap::new();
+    // Folding blooms pairwise would copy the growing union once per
+    // superfile, so they are kept aside and unioned once; with no bloom on
+    // the left, merge_with skips them.
+    let mut folded: BTreeMap<FieldId, (FtsSummaryAgg, Option<Vec<&Bloom>>)> = BTreeMap::new();
     for seg in superfiles {
         for (col, summary) in &seg.fts_summary {
-            out.entry(*col)
-                .and_modify(|acc| acc.merge_with(summary))
-                // The average one file was built at says nothing about a
-                // part, and the list does not store it.
-                .or_insert_with(|| FtsSummaryAgg {
-                    baked_avgdl: None,
-                    ..summary.clone()
-                });
+            match folded.entry(*col) {
+                Entry::Occupied(mut entry) => {
+                    let (acc, blooms) = entry.get_mut();
+                    acc.merge_with(summary);
+                    *blooms = blooms.take().and_then(|mut blooms| {
+                        blooms.push(summary.term_bloom.as_ref()?);
+                        Some(blooms)
+                    });
+                }
+                Entry::Vacant(entry) => {
+                    // The average one file was built at says nothing about a
+                    // part, and the list does not store it.
+                    let acc = FtsSummaryAgg {
+                        term_bloom: None,
+                        baked_avgdl: None,
+                        ..summary.clone()
+                    };
+                    entry.insert((acc, summary.term_bloom.as_ref().map(|bloom| vec![bloom])));
+                }
+            }
         }
     }
-    out
+    folded
+        .into_iter()
+        .map(|(col, (mut acc, blooms))| {
+            acc.term_bloom = blooms.and_then(|blooms| Bloom::union_all(&blooms));
+            (col, acc)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -259,6 +281,7 @@ mod tests {
             manifest::{
                 ConstantColumns, FtsSummaryAgg, ScalarStats, ScalarStatsAgg, SuperfileEntry,
                 SuperfileUri,
+                bloom::BloomBuilder,
                 part::{ContentHash, PartId},
                 summaries::{SummariesSection, rows_from_entries},
             },
@@ -687,5 +710,96 @@ mod tests {
         let m = aggs.scalar_stats_agg.get(&fid("m")).expect("m from base");
         assert_eq!(i64_val(&m.min), 1);
         assert_eq!(i64_val(&m.max), 2);
+    }
+
+    /// A superfile written to storage, with no bloom, whose `title` terms run
+    /// from `min` to `max`.
+    fn titled(min: &str, max: &str) -> Arc<SuperfileEntry> {
+        let mut entry = (*seg_with_i64("n", vec![1])).clone();
+        entry.fts_summary = HashMap::from([(
+            fid("title"),
+            FtsSummaryAgg {
+                term_bloom: None,
+                n_terms_distinct: 2,
+                term_range: Some((min.into(), max.into())),
+                length_stats: Some(ColumnLengthStats {
+                    total_tokens: 2,
+                    n_scored_docs: 1,
+                }),
+                baked_avgdl: None,
+            },
+        )]);
+        Arc::new(entry)
+    }
+
+    /// A superfile titled `term`, its bloom `n_blocks` wide, or none.
+    fn bloomed(term: &str, n_blocks: Option<usize>) -> Arc<SuperfileEntry> {
+        let mut entry = (*titled(term, term)).clone();
+        let summary = entry.fts_summary.get_mut(&fid("title")).expect("titled");
+        summary.term_bloom = n_blocks.map(|n| {
+            let mut bloom = BloomBuilder::with_n_blocks(n);
+            bloom.insert(term.as_bytes());
+            bloom.finish()
+        });
+        Arc::new(entry)
+    }
+
+    /// The one-pass bloom union matches folding the superfiles pairwise, at
+    /// mixed sizes, and a superfile with no bloom leaves the part none.
+    #[test]
+    fn a_part_bloom_is_the_union_of_its_superfiles_blooms() {
+        let superfiles = [
+            bloomed("alpha", Some(16)),
+            bloomed("bravo", Some(4)),
+            bloomed("charlie", Some(8)),
+        ];
+        let rollup = fts_summary_agg(&superfiles);
+        let bloom = rollup[&fid("title")]
+            .term_bloom
+            .as_ref()
+            .expect("all bloomed");
+
+        let mut pairwise = superfiles[0].fts_summary[&fid("title")].clone();
+        for seg in &superfiles[1..] {
+            pairwise.merge_with(&seg.fts_summary[&fid("title")]);
+        }
+        let expected = pairwise.term_bloom.expect("pairwise union");
+        assert_eq!(bloom.to_bytes(), expected.to_bytes());
+        for term in ["alpha", "bravo", "charlie"] {
+            assert!(
+                bloom.contains(term.as_bytes()),
+                "{term} is in the part bloom"
+            );
+        }
+
+        let mut unbloomed = superfiles.to_vec();
+        unbloomed.push(bloomed("delta", None));
+        assert!(
+            fts_summary_agg(&unbloomed)[&fid("title")]
+                .term_bloom
+                .is_none()
+        );
+    }
+
+    /// A superfile whose column holds no terms still summarizes it: folded
+    /// first or last, the part keeps the column and its range widens by
+    /// nothing.
+    #[test]
+    fn a_superfile_with_no_terms_keeps_the_column_and_widens_nothing() {
+        let mut empty = (*titled("x", "x")).clone();
+        let summary = empty.fts_summary.get_mut(&fid("title")).expect("titled");
+        summary.term_range = None;
+        let (empty, ranged) = (Arc::new(empty), titled("echo", "golf"));
+
+        for superfiles in [
+            [Arc::clone(&empty), Arc::clone(&ranged)],
+            [Arc::clone(&ranged), Arc::clone(&empty)],
+        ] {
+            let rollup = fts_summary_agg(&superfiles);
+            assert_eq!(
+                rollup.get(&fid("title")).map(|s| s.term_range.clone()),
+                Some(Some(("echo".into(), "golf".into())))
+            );
+        }
     }
 }

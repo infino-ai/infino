@@ -761,12 +761,6 @@ impl SupertableInner {
         }
     }
 
-    /// The table's cached SQL schemas, built once from the immutable options.
-    /// Cheap `Arc` clone on every call after the first.
-    pub(super) fn sql_schemas(&self) -> Arc<SqlSchemas> {
-        self.sql_schemas_of(&self.manifest.load())
-    }
-
     /// The SQL schemas of `manifest`, a snapshot of this table, cached by its schema id.
     pub(super) fn sql_schemas_of(&self, manifest: &ManifestSnapshot) -> Arc<SqlSchemas> {
         let schema_id = manifest.table_schema().schema_id();
@@ -2486,9 +2480,7 @@ pub(crate) const GLOBAL_VECTOR_KMEANS_ITERS: usize = 8;
 /// Fixed PRNG seed for global centroid training.
 pub(crate) const GLOBAL_VECTOR_KMEANS_SEED: u64 = 0x51ED_2A11;
 
-/// Aggressive compaction profile for the hidden vector-index table: keep
-/// ~one compact packed shard object per partition key instead of many
-/// small delta files.
+/// Compaction settings of the hidden vector-index table.
 pub(crate) fn hidden_vector_index_compaction_settings(
     max_concurrent_jobs: Option<usize>,
     steps: CompactionSteps,
@@ -2496,13 +2488,8 @@ pub(crate) fn hidden_vector_index_compaction_settings(
     let cfg = crate::config::global();
     let vector = &cfg.vector;
     crate::config::CompactionSettings {
-        target_superfile_size_mb: vector.compaction_target_mb,
-        // The hidden index keeps no byte floor of its own: it derives
-        // `min_fill_percent` from the user table's `compaction` settings so the
-        // floor lives in one place. The fragment-count trigger below dominates
-        // it here (a cell merges on any two shards regardless of the floor).
-        min_fill_percent: cfg.compaction.min_fill_percent,
-        min_superfiles_for_merge: vector.compaction_min_superfiles_for_merge,
+        // Merges are planned by size tier, which reads no target size, fill
+        // floor or fragment count.
         max_merge_input_mb: vector.compaction_max_memory_mb,
         // The width the user table's pass runs at, so an operator who asked for
         // one merge at a time gets one here too: this pass runs on the same
@@ -3515,14 +3502,9 @@ impl SupertableReader {
         cfg!(feature = "detailed-tracing") && self.manifest.superfiles.len() > 1
     }
 
-    /// Cached per-table SQL schemas (scan view + scalar schema).
-    pub(crate) fn sql_schemas(&self) -> Arc<SqlSchemas> {
-        self.inner.sql_schemas()
-    }
-
     /// The SQL schemas of this reader's pinned snapshot, which a later schema change leaves as
     /// they were.
-    pub(crate) fn snapshot_sql_schemas(&self) -> Arc<SqlSchemas> {
+    pub(crate) fn sql_schemas(&self) -> Arc<SqlSchemas> {
         self.inner.sql_schemas_of(&self.manifest)
     }
 

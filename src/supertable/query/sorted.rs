@@ -386,7 +386,7 @@ impl SupertableReader {
         // to the stored types of this reader's snapshot, as a statement's `Utf8View` compares as
         // the stored string does and a later schema change does not move them.
         let schema = Arc::new(
-            DFSchema::try_from(self.snapshot_sql_schemas().scalar().as_ref().clone())
+            DFSchema::try_from(self.sql_schemas().scalar().as_ref().clone())
                 .map_err(QueryError::DataFusion)?,
         );
         let simplifier = ExprSimplifier::new(
@@ -571,7 +571,7 @@ impl SupertableReader {
             share: 1.0,
             none: false,
         };
-        let schemas = self.snapshot_sql_schemas();
+        let schemas = self.sql_schemas();
         let (column, literals): (String, Vec<ScalarValue>) = match conjunct {
             // An equality, or the `OR` of equalities the simplifier makes of a short `IN`.
             Expr::BinaryExpr(_) => match flatten_or_eq(conjunct, schemas.scalar()) {
