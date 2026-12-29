@@ -9076,8 +9076,9 @@ mod tests {
         assert_eq!(raced.len(), 1, "`r0l0a`");
         assert!(raced.is_subset(&live));
 
-        // Reopen, as the optimizer does each pass. The next optimize still knows commits race this
-        // table, so its first fold leaves them their layers and lands with none refused.
+        // Reopen, as the optimizer does each pass, and add 8 big then 8 small layers again. The next
+        // optimize still knows commits race this table, so its first fold leaves them the small
+        // layers and lands with none refused; without that memory it takes them and loses.
         drop(st);
         let st = crate::supertable::Supertable::open(options(&storage)).expect("reopen");
         for layer in FOLD_FAN_OUT..2 * FOLD_FAN_OUT {
@@ -9085,6 +9086,9 @@ mod tests {
                 .map(|doc| format!("shared big{layer}w{doc} big{layer}x{doc} big{layer}y{doc}"))
                 .collect();
             commit_titles(&st, &titles);
+        }
+        for layer in 0..FOLD_FAN_OUT {
+            commit_small(&st, &format!("t{layer}"));
         }
         *seen.lock().expect("seen") = slices();
         folds.store(0, Ordering::SeqCst);
