@@ -1793,7 +1793,10 @@ impl BuilderOptions {
     /// The field id of `column`: the one recorded for a column outside
     /// the schema, else the one stamped on the schema's field.
     pub(crate) fn field_id_of_column(&self, column: &str) -> Option<FieldId> {
-        self.field_id_with(column, self.schema.field_with_name(column).ok())
+        // Not arrow's `field_with_name`: its error for a column the schema
+        // does not hold spells out every column that it does.
+        let field = self.schema.fields().find(column).map(|(_, f)| f.as_ref());
+        self.field_id_with(column, field)
     }
 
     /// The field id of `column`, whose field in the schema is `field`: an id
@@ -2127,11 +2130,11 @@ impl BuilderOptions {
             .unwrap_or_default();
         let own: Vec<&FtsConfig> = self.text_columns().collect();
         let mut matched = 0usize;
-        for own in &own {
-            let Some(other) = remote.iter().find(|other| self.same_fts_column(own, other)) else {
+        for (own, other) in own.iter().zip(self.fts_columns_matching(&own, &remote)) {
+            let Some(other) = other else {
                 continue;
             };
-            check_fts_column_pair(own, other)?;
+            check_fts_column_pair(own, remote[other])?;
             matched += 1;
         }
         if matched == own.len() && matched == remote.len() {
@@ -2139,6 +2142,46 @@ impl BuilderOptions {
         } else {
             Ok(FtsCarry::Reanalyze)
         }
+    }
+
+    /// For each of `own`, the place in `remote` of the first column that is
+    /// the same one ([`Self::same_fts_column`]).
+    ///
+    /// Each list and the schema are read once. Tested pair by pair, with the
+    /// schema searched for every pair, the work grows with the cube of the
+    /// table's width: a merge of 60 one-row files took 0.8 s over 200 columns
+    /// and 4.4 s over 400, with their updates waiting on it.
+    fn fts_columns_matching(
+        &self,
+        own: &[&FtsConfig],
+        remote: &[&ColumnMeta],
+    ) -> Vec<Option<usize>> {
+        let mut fields: HashMap<&str, &Field> = HashMap::new();
+        for field in self.schema.fields() {
+            fields.entry(field.name()).or_insert(field);
+        }
+        let mut by_id: HashMap<FieldId, usize> = HashMap::new();
+        let mut by_name: HashMap<&str, usize> = HashMap::new();
+        let mut by_name_without_id: HashMap<&str, usize> = HashMap::new();
+        for (at, other) in remote.iter().enumerate() {
+            by_name.entry(&other.name).or_insert(at);
+            match other.field_id {
+                Some(id) => by_id.entry(id).or_insert(at),
+                None => by_name_without_id.entry(&other.name).or_insert(at),
+            };
+        }
+        own.iter()
+            .map(|own| {
+                let column = own.column.as_str();
+                match self.field_id_with(column, fields.get(column).copied()) {
+                    Some(id) => {
+                        let named = by_name_without_id.get(column).copied();
+                        by_id.get(&id).copied().into_iter().chain(named).min()
+                    }
+                    None => by_name.get(column).copied(),
+                }
+            })
+            .collect()
     }
 
     /// The full-text columns other than the flag index.
@@ -10707,6 +10750,69 @@ mod tests {
         let merged =
             assert_same_merge(narrow, wide, "an input of no rows mid-group").expect("rows survive");
         assert_eq!(merged.n_docs(), 19);
+    }
+
+    /// Matching every full-text column at once gives the column a pair by pair
+    /// search finds, whatever has an id and whichever names repeat: the first
+    /// one of the file with the same id, or, where either side has no id, name.
+    #[test]
+    fn full_text_columns_are_matched_as_pair_by_pair() {
+        const CASES: u64 = 400;
+        const NAMES: u32 = 5;
+        let titled = BuilderOptions::new(
+            schema_with_fts(),
+            "doc_id",
+            vec![FtsConfig::new("title")],
+            vec![],
+        );
+        let file = merge_input(&titled, 0, &sorted_merge_docs(0, 0, 1));
+        let fts = file.fts().expect("full-text index");
+        let any_column = fts.fts_columns_config().next().expect("a column").clone();
+        let mut rng = StdRng::seed_from_u64(0xC01);
+        for _ in 0..CASES {
+            let name = |n: u32| format!("c{n}");
+            let id = |rng: &mut StdRng| rng.random_bool(0.6).then(|| rng.random_range(1..=NAMES));
+            let fields: Vec<Field> = (0..NAMES)
+                .filter_map(|n| {
+                    let field = Field::new(name(n), DataType::LargeUtf8, true);
+                    match rng.random_range(0..3) {
+                        0 => None,
+                        1 => Some(field),
+                        _ => Some(with_field_id(&field, FieldId(rng.random_range(1..=NAMES)))),
+                    }
+                })
+                .collect();
+            let own: Vec<FtsConfig> = (0..NAMES).map(|n| FtsConfig::new(&name(n))).collect();
+            let mut opts =
+                BuilderOptions::new(Arc::new(Schema::new(fields)), "doc_id", own, vec![]);
+            if let Some(outside) = id(&mut rng) {
+                opts.field_ids_outside_schema
+                    .insert(name(rng.random_range(0..NAMES)), FieldId(outside));
+            }
+            let remote: Vec<ColumnMeta> = (0..rng.random_range(0..8))
+                .map(|_| {
+                    let mut column = any_column.clone();
+                    column.name = name(rng.random_range(0..NAMES));
+                    column.field_id = id(&mut rng).map(FieldId);
+                    column
+                })
+                .collect();
+            let remote: Vec<&ColumnMeta> = remote.iter().collect();
+            let own: Vec<&FtsConfig> = opts.text_columns().collect();
+            let pair_by_pair: Vec<Option<usize>> = own
+                .iter()
+                .map(|own| {
+                    remote
+                        .iter()
+                        .position(|other| opts.same_fts_column(own, other))
+                })
+                .collect();
+            assert_eq!(
+                opts.fts_columns_matching(&own, &remote),
+                pair_by_pair,
+                "{own:?} in {remote:?}"
+            );
+        }
     }
 
     /// A merge that re-analyzes its inputs' text, because one was written
