@@ -1677,10 +1677,21 @@ enum BucketRecordPayload<'a> {
     Fp32(&'a [f32]),
 }
 
+impl BucketRecordPayload<'_> {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::FixedSq8 { codes, residuals } => codes.len() + residuals.len(),
+            Self::FixedPlane(plane) => plane.len(),
+            Self::Fp32(fp) => size_of_val(*fp),
+        }
+    }
+}
+
 /// A cell build's rows grouped by cluster, in one temporary file however many
-/// clusters the cell has. Each cluster gathers its rows in memory and appends
-/// them to the file once it holds [`BUCKET_BUF_SIZE`] bytes; reading a cluster
-/// walks its pieces in the order they were written.
+/// clusters the cell has. Each cluster gathers its rows in a buffer of
+/// [`BUCKET_BUF_SIZE`] bytes and appends them to the file when the next row
+/// does not fit; reading a cluster walks its pieces in the order they were
+/// written.
 struct ClusterRowsFile {
     file: File,
     /// Bytes appended to `file` so far.
@@ -1701,15 +1712,24 @@ impl ClusterRowsFile {
         })
     }
 
-    fn append_if_full(&mut self, cluster: usize) -> Result<(), BuildError> {
+    /// The buffer of `cluster`, with room for one row of `row_bytes`. It stays
+    /// at [`BUCKET_BUF_SIZE`] bytes unless one row alone is larger.
+    fn buffer_for_row(
+        &mut self,
+        cluster: usize,
+        row_bytes: usize,
+    ) -> Result<&mut Vec<u8>, BuildError> {
         let pending = &mut self.pending[cluster];
-        if pending.len() >= BUCKET_BUF_SIZE {
+        if pending.capacity() == 0 {
+            pending.reserve_exact(BUCKET_BUF_SIZE);
+        }
+        if !pending.is_empty() && pending.len() + row_bytes > BUCKET_BUF_SIZE {
             self.file.write_all(pending)?;
             self.pieces[cluster].push((self.len, pending.len()));
             self.len += pending.len() as u64;
             pending.clear();
         }
-        Ok(())
+        Ok(pending)
     }
 
     /// Append what every cluster still holds and free the memory. Call once,
@@ -1778,7 +1798,8 @@ fn write_bucket_record(
     min_max: &mut Option<(&mut [f32], &mut [f32])>,
 ) -> Result<(), BuildError> {
     stable_ids.write_all(&stable_id.to_le_bytes())?;
-    let writer = &mut cluster_rows.pending[cluster];
+    let row_bytes = size_of_val(&local_doc_id) + rabitq_code.len() + payload.byte_len();
+    let writer = cluster_rows.buffer_for_row(cluster, row_bytes)?;
     writer.write_all(&local_doc_id.to_le_bytes())?;
     writer.write_all(rabitq_code)?;
     match payload {
@@ -1802,7 +1823,7 @@ fn write_bucket_record(
         }
     }
     bucket_counts[cluster] = bucket_counts[cluster].saturating_add(1);
-    cluster_rows.append_if_full(cluster)
+    Ok(())
 }
 
 fn sample_spilled_materialized_rows(
@@ -4664,7 +4685,7 @@ mod tests {
 
     /// Rows of the clusters come back whole and in order, from clusters that
     /// filled their buffer several times, one that never did, and one with no
-    /// rows, all out of one file.
+    /// rows, all out of one file, and no cluster's buffer outgrows its size.
     #[test]
     fn cluster_rows_read_back_in_order_from_one_file() {
         const RECORD_BYTES: usize = 1_000;
@@ -4676,8 +4697,13 @@ mod tests {
             for cluster in 0..RECORDS.len() {
                 if record < RECORDS[cluster] {
                     let bytes = [(record * RECORDS.len() + cluster) as u8; RECORD_BYTES];
-                    rows.pending[cluster].extend_from_slice(&bytes);
-                    rows.append_if_full(cluster).expect("append");
+                    rows.buffer_for_row(cluster, RECORD_BYTES)
+                        .expect("buffer")
+                        .extend_from_slice(&bytes);
+                    assert!(
+                        rows.pending[cluster].capacity() <= BUCKET_BUF_SIZE,
+                        "cluster {cluster} holds more than its buffer"
+                    );
                     expected[cluster].extend_from_slice(&bytes);
                 }
             }
