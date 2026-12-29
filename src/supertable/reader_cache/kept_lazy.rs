@@ -22,12 +22,13 @@
 //! metadata ([`SuperfileReader::without_query_data`]), and only then are
 //! dropped whole. Data a reader loaded without reporting it is in no weight,
 //! so a keep looks a couple of readers further for it each time, and the
-//! budget asking for memory back looks at every reader. The metadata is what
-//! saves a later read its round trips: a reader dropped whole is opened
-//! again, its footer read again, before anything else of the file can be
-//! read, while the data is what any query reading the file reads anyway. A
-//! caller holding a reader keeps it, with what it loaded, alive until it is
-//! done, and a load into a reader no longer kept does not keep it again.
+//! budget asking for memory back walks every reader, oldest first, until they
+//! let go of enough. The metadata is what saves a later read its round trips:
+//! a reader dropped whole is opened again, its footer read again, before
+//! anything else of the file can be read, while the data is what any query
+//! reading the file reads anyway. A caller holding a reader keeps it, with
+//! what it loaded, alive until it is done, and a load into a reader no longer
+//! kept does not keep it again.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -328,7 +329,7 @@ impl State {
             }
         }
         self.note_query_data(uri);
-        drop(self.drop_oldest_to(max_bytes, SWEEP_PER_SHED));
+        drop(self.drop_oldest_to(max_bytes));
     }
 
     /// Index `uri`'s reader in `holding_data` by whether it holds query data now.
@@ -399,12 +400,11 @@ impl State {
     ///
     /// Only the readers in `holding_data` are looked at for query data, so a keep past the bound
     /// costs what it sheds, not a walk of every kept reader. Query data loaded without a report
-    /// ([`SuperfileReader::watch_loads`]) is in no reader's weight, so the next `sweep` readers
-    /// are looked at for it ([`Self::sweep_unreported`]).
-    fn drop_oldest_to(&mut self, target: usize, sweep: usize) -> LetGo {
+    /// ([`SuperfileReader::watch_loads`]) is in no reader's weight, so the sweep finds it.
+    fn drop_oldest_to(&mut self, target: usize) -> LetGo {
         let mut let_go = LetGo::default();
         if self.bytes > target {
-            self.sweep_unreported(sweep, &mut let_go);
+            self.sweep_unreported(&mut let_go);
         }
         while self.bytes > target {
             let Some(&used) = self.holding_data.first() else {
@@ -417,20 +417,42 @@ impl State {
             };
             let_go.replaced.extend(self.keep_metadata_of(&uri));
         }
+        self.drop_whole_to(target, &mut let_go);
+        let_go
+    }
+
+    /// Shed the readers' memory until they weigh at most `target`, as [`Self::drop_oldest_to`]
+    /// does, but looking at every reader oldest first, whether or not it reported its query data,
+    /// so what a reader never reported goes in last-use order before any reader is dropped whole.
+    /// A walk of every kept reader: for the budget asking for memory back, not for each keep.
+    fn walk_oldest_to(&mut self, target: usize) -> LetGo {
+        let mut let_go = LetGo::default();
+        let oldest_first: Vec<SuperfileUri> = self.recency.values().copied().collect();
+        for uri in oldest_first {
+            if self.bytes <= target {
+                break;
+            }
+            let_go.replaced.extend(self.keep_metadata_of(&uri));
+        }
+        self.drop_whole_to(target, &mut let_go);
+        let_go
+    }
+
+    /// Drop the oldest readers whole until they weigh at most `target`.
+    fn drop_whole_to(&mut self, target: usize, let_go: &mut LetGo) {
         while self.bytes > target {
             let Some(oldest) = self.recency.first_key_value().map(|(_, uri)| *uri) else {
                 break;
             };
             let_go.dropped.extend(self.take_reader(&oldest));
         }
-        let_go
     }
 
-    /// Look at the next `readers` kept readers after the last one looked at, in recency order and
-    /// round again from the oldest, and shed the query data of those outside `holding_data`: a
-    /// load a reader does not report leaves it out, and this is what sheds it.
-    fn sweep_unreported(&mut self, readers: usize, let_go: &mut LetGo) {
-        for _ in 0..readers.min(self.recency.len()) {
+    /// Look at the next [`SWEEP_PER_SHED`] kept readers after the last one looked at, in recency
+    /// order and round again from the oldest, and shed the query data of those outside
+    /// `holding_data`: a load a reader does not report leaves it out, and this is what sheds it.
+    fn sweep_unreported(&mut self, let_go: &mut LetGo) {
+        for _ in 0..SWEEP_PER_SHED {
             let next = self
                 .recency
                 .range(self.swept_to + 1..)
@@ -473,10 +495,7 @@ impl KeptMemory for KeptLazyReaders {
         let dropped = {
             let mut state = self.state();
             let target = state.bytes.saturating_sub(bytes);
-            // Under the budget's pressure every reader gives up what it never reported before any
-            // is dropped whole, as a walk of them all did: this is rare, unlike a keep.
-            let readers = state.recency.len();
-            state.drop_oldest_to(target, readers)
+            state.walk_oldest_to(target)
         };
         // Freed outside the lock.
         drop(dropped);

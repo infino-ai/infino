@@ -963,37 +963,81 @@ mod tests {
     const LOADING: usize = SWEEP_PER_SHED + 2;
 
     #[tokio::test]
-    async fn the_budget_asking_for_memory_back_sheds_every_unreported_load() {
-        // More readers loading unreported than a keep looks at, all newer than a clean one. The
+    async fn the_budget_asking_for_memory_back_walks_the_readers_oldest_first() {
+        // An older reader, then more readers loading unreported than a keep looks at. The
         // budget asks the readers for a byte:
-        //  - none of the loads is charged, so nothing knows they hold query data;
-        //  - every one of them is still shed, past the couple a keep looks at, and each reader
-        //    stays kept with its metadata.
-        // This test pins that memory pressure reaches every reader's unreported data.
-        let bytes = minimal_superfile_bytes();
-        let older = lazy_reader(&Superfile::new(bytes.clone(), false)).await;
-        let elsewhere = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
-        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
-        kept.keep(fresh_uri(), older);
-        let mut loading = Vec::with_capacity(LOADING);
-        for _ in 0..LOADING {
-            let reader = lazy_reader(&Superfile::new(bytes.clone(), false)).await;
-            elsewhere.keep(fresh_uri(), Arc::clone(&reader));
-            let uri = fresh_uri();
-            kept.keep(uri, Arc::clone(&reader));
-            loading.push((uri, reader));
-        }
-        let before = kept.bytes();
-
-        for (_, reader) in &loading {
-            load_id_blocks(reader).await;
-        }
-        assert_eq!(kept.bytes(), before, "not reported here, so not charged");
+        //  - with reported query data in the older, it gives that up, which is enough, so the
+        //    newer keep theirs;
+        //  - with none, every newer reader gives up what it never reported before the older is
+        //    dropped whole.
+        // This test pins that memory pressure sheds in last-use order, reaching every reader.
+        let with_data = UnreportedLoads::after(true).await;
+        let kept = &with_data.kept;
         kept.release_oldest(1);
-        for (uri, reader) in &loading {
+        let shed = kept.get(&with_data.older.0).expect("the older stays kept");
+        assert!(
+            !Arc::ptr_eq(&shed, &with_data.older.1),
+            "the older gave up its data"
+        );
+        for (uri, reader) in &with_data.loading {
+            let same = kept.get(uri).expect("stays kept");
+            assert!(Arc::ptr_eq(&same, reader), "the newer keep theirs");
+        }
+
+        let without = UnreportedLoads::after(false).await;
+        let kept = &without.kept;
+        kept.release_oldest(1);
+        assert!(
+            kept.get(&without.older.0).is_none(),
+            "the older is dropped whole"
+        );
+        for (uri, reader) in &without.loading {
             let shed = kept.get(uri).expect("stays kept");
             assert!(!Arc::ptr_eq(&shed, reader), "replaced");
             assert_eq!(shed.query_data_bytes(), 0, "its unreported data went");
+        }
+    }
+
+    /// Kept readers: an older one, then [`LOADING`] readers that loaded query data reported only
+    /// to `elsewhere`, which watched them first.
+    struct UnreportedLoads {
+        kept: Arc<KeptLazyReaders>,
+        older: (SuperfileUri, Arc<SuperfileReader>),
+        loading: Vec<(SuperfileUri, Arc<SuperfileReader>)>,
+        _elsewhere: Arc<KeptLazyReaders>,
+    }
+
+    impl UnreportedLoads {
+        /// The older reader holds query data when `older_loaded`.
+        async fn after(older_loaded: bool) -> Self {
+            let bytes = minimal_superfile_bytes();
+            let source = Superfile::new(bytes.clone(), false);
+            let older = if older_loaded {
+                loaded_lazy_reader(&source).await
+            } else {
+                lazy_reader(&source).await
+            };
+            let elsewhere = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
+            let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
+            let uo = fresh_uri();
+            kept.keep(uo, Arc::clone(&older));
+            let mut loading = Vec::with_capacity(LOADING);
+            for _ in 0..LOADING {
+                let reader = lazy_reader(&Superfile::new(bytes.clone(), false)).await;
+                elsewhere.keep(fresh_uri(), Arc::clone(&reader));
+                let uri = fresh_uri();
+                kept.keep(uri, Arc::clone(&reader));
+                loading.push((uri, reader));
+            }
+            for (_, reader) in &loading {
+                load_id_blocks(reader).await;
+            }
+            Self {
+                kept,
+                older: (uo, older),
+                loading,
+                _elsewhere: elsewhere,
+            }
         }
     }
 
