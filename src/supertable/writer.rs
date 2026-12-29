@@ -137,7 +137,7 @@ use crate::{
         BuildError as SuperfileBuildError, FtsError, ReadError, SuperfileReader,
         builder::{
             BuilderOptions, FLAGS_COLUMN, FlagColumns, SuperfileBuilder, VectorConfig,
-            index_fts_rows, project_to,
+            columns_by_name, index_fts_rows, project_to,
         },
         format::{
             CRC_BYTES,
@@ -966,10 +966,11 @@ fn superfiles_per_commit(
 /// text the build indexes from the row, which is what a piece's build time
 /// follows. A table that indexes no text weighs every row the same.
 fn piece_row_weights(scalar: &RecordBatch, options: &SupertableOptions, out: &mut Vec<u64>) {
+    let columns = columns_by_name(scalar.schema_ref());
     let text: Vec<&LargeStringArray> = options
         .fts_columns
         .iter()
-        .filter_map(|fc| scalar.schema().index_of(&fc.column).ok())
+        .filter_map(|fc| columns.get(fc.column.as_str()).map(|&(at, _)| at))
         .filter_map(|idx| {
             scalar
                 .column(idx)
@@ -7029,10 +7030,11 @@ fn ingested_byte_legs(
         .map(|c| visible_array_bytes(c.as_ref()))
         .sum::<u64>();
     let vector_bytes = (vector_elems * mem::size_of::<f32>()) as u64;
+    let columns = columns_by_name(scalar.schema_ref());
     let fts_bytes = options
         .fts_columns
         .iter()
-        .filter_map(|fc| scalar.schema().index_of(&fc.column).ok())
+        .filter_map(|fc| columns.get(fc.column.as_str()).map(|&(at, _)| at))
         .map(|idx| visible_array_bytes(scalar.column(idx).as_ref()))
         .sum::<u64>();
     (scalar_bytes, vector_bytes, fts_bytes)
