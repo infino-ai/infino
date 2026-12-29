@@ -687,6 +687,7 @@ async fn a_record_catches_up_when_another_writer_moved_the_hidden_index() {
     let one_attempt = CommitRetryBudget {
         max_attempts: 1,
         deadline: None,
+        while_progressing: false,
     };
     record_hidden_deleted_ids(
         hidden_index(&peer).inner(),
@@ -737,6 +738,7 @@ async fn a_record_starts_no_attempt_past_its_deadline() {
     let budget = CommitRetryBudget {
         max_attempts: u32::MAX,
         deadline: Some(deadline),
+        while_progressing: false,
     };
     let err = record_hidden_deleted_ids(hidden_index(&table).inner(), &[PEER_RECORDED_ID], budget)
         .await
@@ -778,6 +780,7 @@ async fn deletes_under_a_concurrent_hidden_index_writer_report_their_rows() {
             let budget = CommitRetryBudget {
                 max_attempts: u32::MAX,
                 deadline: None,
+                while_progressing: false,
             };
             let mut next_id = PEER_RECORDED_ID;
             while !stop.load(Ordering::SeqCst) {

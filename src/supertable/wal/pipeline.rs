@@ -1621,6 +1621,7 @@ fn hidden_deleted_record_budget(inner: &SupertableInner, wal: &WalStateDoc) -> C
             .max(1)
             .saturating_mul(HIDDEN_DELETED_RECORD_RETRY_FACTOR),
         deadline,
+        while_progressing: false,
     }
 }
 

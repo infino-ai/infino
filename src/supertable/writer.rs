@@ -16130,11 +16130,15 @@ async fn build_hnsw_graph_ref(
 
 /// How long a publish under [`stamp_within`] keeps going after losing the
 /// commit race: at most `max_attempts` lost races, and no further attempt
-/// once one could not be expected to finish by `deadline`.
+/// once one could not be expected to finish by `deadline`. With
+/// `while_progressing`, a race lost to a commit that landed does not count
+/// against `max_attempts`, only one lost with no commit landing since the
+/// last does; [`MAX_COMMIT_ATTEMPTS`] lost races then bound the publish.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::supertable) struct CommitRetryBudget {
     pub(in crate::supertable) max_attempts: u32,
     pub(in crate::supertable) deadline: Option<Instant>,
+    pub(in crate::supertable) while_progressing: bool,
 }
 
 impl CommitRetryBudget {
@@ -16143,6 +16147,17 @@ impl CommitRetryBudget {
         Self {
             max_attempts: inner.options.max_commit_retries.max(1),
             deadline: None,
+            while_progressing: false,
+        }
+    }
+
+    /// The table's own commit retry budget, kept while other commits land:
+    /// for a publish whose retry is cheap, such as a term-index fold, which
+    /// stacks the layers it lost to on itself rather than folding again.
+    pub(in crate::supertable) fn of_table_while_progressing(inner: &SupertableInner) -> Self {
+        Self {
+            while_progressing: true,
+            ..Self::of_table(inner)
         }
     }
 }
@@ -16169,6 +16184,7 @@ pub(in crate::supertable) enum Swept {
 /// Publish one maintenance artifact under the commit-race protocol every
 /// stamp shares, within the table's own commit retry budget. See
 /// [`stamp_within`].
+#[cfg(any(test, feature = "graph-index"))]
 pub(in crate::supertable) async fn stamp_with_retries<F, Fut>(
     inner: &SupertableInner,
     storage: &Arc<dyn StorageProvider>,
@@ -16222,6 +16238,11 @@ where
     let ticket = inner.reclaim_fence.ticket();
     let mut next_id_floor: u64 = 0;
     let mut lost_races: u32 = 0;
+    // Lost races in a row with no commit landing between them: what counts
+    // against `max_attempts` under `while_progressing`, where losing to a
+    // table other writers keep publishing to is no sign the publish is stuck.
+    let mut stalled: u32 = 0;
+    let mut seen_at_last_loss = inner.manifest.load().get_manifest_id();
     let mut reloads: u32 = 0;
     let mut swept = Swept::Nothing;
     // The longest one attempt has taken, so the deadline check can tell
@@ -16299,13 +16320,25 @@ where
         slowest_attempt = slowest_attempt.max(attempt_started.elapsed());
         let delay = backoff_delay(lost_races);
         lost_races += 1;
+        let seen_now = inner.manifest.load().get_manifest_id();
+        if seen_now > seen_at_last_loss {
+            stalled = 0;
+        } else {
+            stalled += 1;
+        }
+        seen_at_last_loss = seen_now;
         let out_of_time = budget
             .deadline
             .is_some_and(|deadline| Instant::now() + delay + slowest_attempt > deadline);
-        if lost_races >= max_attempts || out_of_time {
+        let out_of_attempts = if budget.while_progressing {
+            stalled >= max_attempts || lost_races >= MAX_COMMIT_ATTEMPTS.max(max_attempts)
+        } else {
+            lost_races >= max_attempts
+        };
+        if out_of_attempts || out_of_time {
             debug!(
                 what,
-                lost_races, "publish lost every commit race in its budget"
+                lost_races, stalled, "publish lost every commit race in its budget"
             );
             return Err(BuildError::WriteContention);
         }
@@ -16423,7 +16456,12 @@ pub(in crate::supertable) async fn stamp_term_index(
         let published = AtomicBool::new(false);
         let kept_batch: Mutex<Option<KeptBatch>> = Mutex::new(None);
         let kept_fold: Mutex<Option<KeptFold>> = Mutex::new(None);
-        stamp_with_retries(inner, &storage, "term-index", |old, swept| {
+        stamp_within(
+            inner,
+            &storage,
+            "term-index",
+            CommitRetryBudget::of_table_while_progressing(inner),
+            |old, swept| {
             let (storage, published, budget, reuse, reuse_path, prefetch, disk_per_slice) = (
                 &storage,
                 &published,
@@ -19775,6 +19813,78 @@ mod tests {
                 .len(),
             2,
             "the retry built on the other commit"
+        );
+    }
+
+    /// Losing to commits that keep landing is no sign a stamp is stuck: it
+    /// keeps going past the table's retry limit for as long as each lost race
+    /// was to a commit that published, and lands once they stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stamp_outlasts_the_retry_limit_while_commits_keep_landing() {
+        const RETRIES: u32 = 2;
+        // A commit seen before the swap is a free reload, up to
+        // `MAX_CONSECUTIVE_RELOADS` in a row; each one past that is a lost race.
+        // Enough that `RETRIES` races are lost to landed commits.
+        const LOST_RACES: usize = (MAX_CONSECUTIVE_RELOADS as usize + 1) * RETRIES as usize + 1;
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let options = || {
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_max_commit_retries(RETRIES)
+        };
+        let table = Supertable::create(options()).expect("create");
+        {
+            let mut writer = table.writer().expect("writer");
+            writer
+                .append(&build_title_batch(&["alpha"]))
+                .expect("append");
+            writer.commit().expect("commit");
+        }
+        let other = Supertable::open(options()).expect("open");
+
+        let attempts = AtomicUsize::new(0);
+        let budget = CommitRetryBudget::of_table_while_progressing(table.inner());
+        stamp_within(table.inner(), &storage, "test", budget, |old, _| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            let other = &other;
+            async move {
+                if attempt < LOST_RACES {
+                    let mut writer = other.writer().expect("writer");
+                    writer
+                        .append(&build_title_batch(&["beta"]))
+                        .expect("append");
+                    writer.commit().expect("commit");
+                }
+                let reference = old
+                    .term_index_ref()
+                    .cloned()
+                    .expect("the commits publish a term index");
+                Ok(Some(old.with_term_index(reference, true)))
+            }
+        })
+        .await
+        .expect("a stamp losing only to landed commits keeps going");
+
+        assert!(
+            LOST_RACES > RETRIES as usize,
+            "the stamp lost more races than the limit"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            LOST_RACES + 1,
+            "every race lost to a landed commit, then a win"
+        );
+        assert_eq!(
+            table
+                .inner()
+                .manifest
+                .load_full()
+                .get_all_superfiles()
+                .len(),
+            1 + LOST_RACES,
+            "the stamp landed on every commit that beat it"
         );
     }
 
