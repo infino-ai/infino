@@ -4313,6 +4313,14 @@ impl SupertableWriter {
     /// it (staging builds from the buffer) and never flushes the buffer into
     /// a commit of its own, however large the batch.
     pub(crate) fn stage_batch(&mut self, batch: &RecordBatch) -> Result<StagedAppend, BuildError> {
+        // The staging of one batch, with its build and upload as the child
+        // spans `stage.build` and `stage.upload`.
+        let _span = detail_span!(
+            "stage",
+            rows = batch.num_rows(),
+            columns = batch.num_columns(),
+        )
+        .entered();
         self.live_disabled = true;
         // A table that cannot stage at all is refused before the rows are
         // buffered; a batch that adds a column is refused once buffered,
@@ -4387,7 +4395,17 @@ impl SupertableWriter {
             scratch.vector_bytes,
             scratch.fts_bytes,
         )?;
-        let mut batch = self.build_scalar_superfiles(&buffer, &manifest, None, stem)?;
+        // The build starts some superfiles' uploads itself, so this span can
+        // include upload time; `stage.upload` is the wait for the rest.
+        let mut batch = {
+            let _span = detail_span!(
+                "stage.build",
+                table_columns = manifest.scalar_schema().fields().len(),
+                superfiles = manifest.get_all_superfiles().len(),
+            )
+            .entered();
+            self.build_scalar_superfiles(&buffer, &manifest, None, stem)?
+        };
         // Held until the commit, the superfiles' bytes would keep a whole
         // load in memory: the reads after it fetch them from storage.
         batch.skip_memory_fill();
@@ -4398,6 +4416,12 @@ impl SupertableWriter {
         let uploads = mem::take(&mut batch.uploads);
         let pending = &mut batch.pending_storage_writes;
         let mut replaces = Vec::new();
+        let upload_span = detail_span!(
+            "stage.upload",
+            started = uploads.len(),
+            left = pending.len(),
+            left_bytes = pending.iter().map(|(_, bytes)| bytes.len()).sum::<usize>(),
+        );
         bridge_on_runtime(
             async {
                 let (written, uploaded) = tokio::join!(
@@ -4405,7 +4429,8 @@ impl SupertableWriter {
                     await_uploads(uploads),
                 );
                 written.and(uploaded)
-            },
+            }
+            .instrument(upload_span),
             &self.inner.query_runtime(),
         )?;
         debug_assert!(batch.pending_storage_writes.is_empty());
@@ -33561,5 +33586,91 @@ mod pointer_reread_tests {
         storage.slow_pointer.store(true, Ordering::SeqCst);
         attempt(&st, &CommitContention::default()).expect("the attempt publishes");
         assert_eq!(*storage.pointer_reads.borrow() - before, 1);
+    }
+}
+
+/// The spans one staged batch opens: what a trace of a slow stage breaks its
+/// time down by.
+#[cfg(all(test, feature = "detailed-tracing"))]
+mod stage_span_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tempfile::TempDir;
+    use tracing::{
+        Subscriber,
+        callsite::rebuild_interest_cache,
+        field::{Field, Visit},
+        span,
+        subscriber::{set_global_default, with_default},
+    };
+    use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
+
+    use crate::{
+        storage::{LocalFsStorageProvider, StorageProvider},
+        supertable::Supertable,
+        test_helpers::{build_title_batch, default_supertable_options},
+    };
+
+    /// Each `stage*` span opened: its name, its parent's name, and its
+    /// `rows` field when it has one.
+    #[derive(Clone, Default)]
+    struct Opened(Arc<Mutex<Vec<(&'static str, Option<&'static str>, Option<u64>)>>>);
+
+    struct Rows(Option<u64>);
+
+    impl Visit for Rows {
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            if field.name() == "rows" {
+                self.0 = Some(value);
+            }
+        }
+        fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Opened {
+        fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+            let Some(span) = ctx.span(id) else {
+                return;
+            };
+            if !span.name().starts_with("stage") {
+                return;
+            }
+            let mut rows = Rows(None);
+            attrs.record(&mut rows);
+            let parent = span.parent().map(|p| p.name());
+            self.0
+                .lock()
+                .expect("opened lock")
+                .push((span.name(), parent, rows.0));
+        }
+    }
+
+    #[test]
+    fn a_staged_batch_opens_its_build_and_upload_spans_under_one_stage_span() {
+        let _ = set_global_default(tracing_subscriber::registry());
+        let opened = Opened::default();
+        with_default(tracing_subscriber::registry().with(opened.clone()), || {
+            rebuild_interest_cache();
+            let dir = TempDir::new().expect("tempdir");
+            let storage: Arc<dyn StorageProvider> =
+                Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+            let st =
+                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                    .expect("create");
+            let staged = st
+                .stage(&build_title_batch(&["alpha", "beta"]))
+                .expect("stage");
+            st.commit_staged(&[staged]).expect("commit");
+        });
+        let opened = opened.0.lock().expect("opened lock").clone();
+        assert_eq!(
+            opened,
+            [
+                ("stage", None, Some(2)),
+                ("stage.build", Some("stage"), None),
+                ("stage.upload", Some("stage"), None),
+            ],
+            "one stage span with the batch's rows, its build and upload under it"
+        );
     }
 }
