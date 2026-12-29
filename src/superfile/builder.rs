@@ -10782,7 +10782,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let own: Vec<FtsConfig> = (0..NAMES).map(|n| FtsConfig::new(&name(n))).collect();
+            let own: Vec<FtsConfig> = (0..NAMES).map(|n| FtsConfig::new(name(n))).collect();
             let mut opts =
                 BuilderOptions::new(Arc::new(Schema::new(fields)), "doc_id", own, vec![]);
             if let Some(outside) = id(&mut rng) {
