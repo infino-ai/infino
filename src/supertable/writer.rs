@@ -19888,6 +19888,63 @@ mod tests {
         );
     }
 
+    /// A stamp that keeps losing with no commit landing is stuck, not
+    /// outpaced: it gives up after the table's retry limit even under a
+    /// budget that keeps going while commits land.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stamp_gives_up_at_the_retry_limit_when_no_commit_lands() {
+        const RETRIES: u32 = 3;
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(local);
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let table = Supertable::create(
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage))
+                .with_max_commit_retries(RETRIES),
+        )
+        .expect("create");
+        {
+            let mut writer = table.writer().expect("writer");
+            writer
+                .append(&build_title_batch(&["alpha"]))
+                .expect("append");
+            writer.commit().expect("commit");
+        }
+        // Every pointer swap loses, and no other writer commits.
+        faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            usize::MAX,
+        );
+
+        let attempts = AtomicUsize::new(0);
+        let budget = CommitRetryBudget::of_table_while_progressing(table.inner());
+        let outcome = stamp_within(table.inner(), &storage, "test", budget, |old, _| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let reference = old
+                    .term_index_ref()
+                    .cloned()
+                    .expect("the commit publishes a term index");
+                Ok(Some(old.with_term_index(reference, true)))
+            }
+        })
+        .await;
+
+        assert!(
+            matches!(outcome, Err(BuildError::WriteContention)),
+            "a stamp that loses with no commit landing gives up: {outcome:?}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            RETRIES as usize,
+            "one attempt per lost race, up to the table's limit"
+        );
+    }
+
     /// Small fixed vector dimension accepted by the vector builder.
     /// A committed entry carries the physical schema the writer derived
     /// from the file it wrote, and that schema survives the part codec: a
