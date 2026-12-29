@@ -16414,6 +16414,11 @@ pub(in crate::supertable) async fn stamp_term_index(
     // stacked on it past nil padding, which would call for another at once;
     // the next optimize's drops it.
     let renumbered = AtomicBool::new(false);
+    // Set once commits folded a layer a fold of this call read: from then on
+    // its folds leave the layers commits fold to them, so the next one still
+    // applies after commits land (see `term_index::commit_layer_max`). Until
+    // then a fold takes every layer, as on a table no commit is writing to.
+    let racing_commits = AtomicBool::new(false);
     let mut passes = 0;
     loop {
         // Memory is measured again each pass, as free disk is: a long call
@@ -16434,7 +16439,8 @@ pub(in crate::supertable) async fn stamp_term_index(
                 &disk_per_slice,
             );
             let tier_lens = &tier_lens;
-            let (kept_batch, kept_fold, renumbered) = (&kept_batch, &kept_fold, &renumbered);
+            let (kept_batch, kept_fold, renumbered, racing_commits) =
+                (&kept_batch, &kept_fold, &renumbered, &racing_commits);
             async move {
                 published.store(false, Ordering::Relaxed);
                 // What the attempt before uploaded is not named as stored once a sweep
@@ -16476,15 +16482,24 @@ pub(in crate::supertable) async fn stamp_term_index(
                 budget.get_or_init(|| 2 * batches + root.layers.len() + 1);
                 if missing.is_empty() {
                     let kept = kept_fold.lock().expect("kept fold").take();
-                    if let Some(kept) = kept
-                        && let Some(stacked) = kept.stack_on(storage, &root).await
-                    {
-                        info!("term index: a fold lost its publish to commits; stacked them on it");
-                        let reference = write_fold(storage, kept_fold, stacked).await?;
-                        published.store(true, Ordering::Relaxed);
-                        return Ok(Some(old.with_term_index(reference, true)));
+                    if let Some(kept) = kept {
+                        match kept.stack_on(storage, &root).await {
+                            Some(stacked) => {
+                                info!("term index: a fold lost its publish to commits; applied it to theirs");
+                                let reference = write_fold(storage, kept_fold, stacked).await?;
+                                published.store(true, Ordering::Relaxed);
+                                return Ok(Some(old.with_term_index(reference, true)));
+                            }
+                            None => {
+                                info!("term index: commits folded a layer the fold read; folding again without the layers commits fold");
+                                racing_commits.store(true, Ordering::Relaxed);
+                            }
+                        }
                     }
                     let renumber = !renumbered.load(Ordering::Relaxed);
+                    let commit_tail_max = racing_commits
+                        .load(Ordering::Relaxed)
+                        .then(|| term_index::commit_layer_max(policy.slice_target_bytes));
                     // Objects no layer names any more go; the rest are read in
                     // place by the folds that name them, so they count as room.
                     // Only when no fold fits even so does every kept object go.
@@ -16501,6 +16516,7 @@ pub(in crate::supertable) async fn stamp_term_index(
                             max_bytes,
                             fold_budget,
                             renumber,
+                            commit_tail_max,
                         )
                     };
                     let mut fold_max_bytes = term_index::fold_disk_bound(reuse_path, disk_per_slice, held)
@@ -16532,6 +16548,7 @@ pub(in crate::supertable) async fn stamp_term_index(
                             fold_max_bytes,
                             fold_budget,
                             renumber,
+                            commit_tail_max,
                         ) && term_index::fold_disk_bound(reuse_path, disk_per_slice, 0)
                             .is_some_and(|bound| bound >= fold_bytes.saturating_mul(2));
                         let downloaded = Arc::new(Notify::new());
@@ -16543,6 +16560,7 @@ pub(in crate::supertable) async fn stamp_term_index(
                                 fold_max_bytes,
                                 fold_budget,
                                 renumber,
+                                commit_tail_max,
                             ),
                             false => Vec::new(),
                         };

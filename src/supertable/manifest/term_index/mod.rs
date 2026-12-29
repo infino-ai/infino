@@ -1602,14 +1602,14 @@ pub(crate) struct KeptFold {
 }
 
 impl KeptFold {
-    /// The fold with the commits that landed since stacked on it (see [`rebase`]), its own old
-    /// objects uploaded again. `None` when it has to be folded again.
+    /// The fold applied to `current`, the root commits published since (see [`apply_fold`]), its
+    /// own old objects uploaded again. `None` when it has to be folded again.
     pub(crate) async fn stack_on(
         mut self,
         storage: &Arc<dyn StorageProvider>,
         current: &Root,
     ) -> Option<Self> {
-        let folded = rebase(&self.folded, &self.prior, current)?;
+        let folded = apply_fold(&self.folded, &self.prior, current)?;
         // What the current root names is live, so no sweep deletes it.
         let live: HashSet<String> = object_uris(current).collect();
         let own = objects(&folded).filter(|(uri, _)| !live.contains(uri));
@@ -1867,7 +1867,12 @@ fn tail_folds(
     // is found. A merged layer never folds again here, so a placeholder
     // stands in for it: its size is never read.
     let mut layers = Cow::Borrowed(layers);
-    let mut foldable: Vec<bool> = (0..layers.len()).map(|i| i < named).collect();
+    // A layer past what a commit's fold may take is optimize's: a commit
+    // never folds it, nor across it (see [`commit_layer_max`]).
+    let commit_max = commit_layer_max(policy.slice_target_bytes);
+    let mut foldable: Vec<bool> = (0..layers.len())
+        .map(|i| i < named && layer_bytes(&layers[i]) <= commit_max)
+        .collect();
     let (mut runs, mut folded) = (Vec::new(), Vec::new());
     while let Some(run) = next_fold(&layers, &foldable, policy) {
         folded.extend(
@@ -2159,12 +2164,18 @@ fn cursor_limit() -> Option<usize> {
 /// the budget holds them all. A fold that does not renumber drops its run's dead
 /// postings but keeps their ordinals, so no layer outside the run is
 /// rewritten.
+///
+/// With `commit_tail_max`, a fold that does not take every layer leaves out
+/// the newest run of layers up to that size, the ones commits fold (see
+/// [`commit_layer_max`]), so commits landing while it is built never fold a
+/// layer it reads.
 pub(crate) fn plan_fold_at_optimize(
     root: &Root,
     live: &HashSet<Uuid>,
     max_bytes: u64,
     budget: FoldBudget,
     renumber: bool,
+    commit_tail_max: Option<u64>,
 ) -> Option<OptimizeFold> {
     let (max_layers, ranges) = budget.shape();
     let mut claimed: HashSet<Uuid> = HashSet::new();
@@ -2203,7 +2214,14 @@ pub(crate) fn plan_fold_at_optimize(
     let run = match (whole_fits && renumber && mostly_dead, n) {
         (true, _) => 0..n,
         (false, 0..=1) => return None,
-        (false, _) => fold_window(&costs, max_layers.min(FOLD_LAYERS_MAX), max_bytes)?,
+        (false, _) => {
+            let tail = commit_tail_max.map_or(0, |max| commit_tail(&root.layers, max));
+            fold_window(
+                &costs[..n - tail],
+                max_layers.min(FOLD_LAYERS_MAX),
+                max_bytes,
+            )?
+        }
     };
     if renumber && dead > 0 && run == (0..n) {
         let mut fold = OptimizeFold {
@@ -2317,6 +2335,7 @@ pub(crate) fn layers_after(
     max_bytes: u64,
     budget: FoldBudget,
     renumber: bool,
+    commit_tail_max: Option<u64>,
 ) -> Vec<Layer> {
     if fold.renumbers {
         return Vec::new();
@@ -2325,7 +2344,14 @@ pub(crate) fn layers_after(
     let output = stand_in(ContentHash::of(b""), run_bytes(root, fold));
     let at = fold.run.start;
     predicted.layers.splice(fold.run.clone(), [output]);
-    let Some(next) = plan_fold_at_optimize(&predicted, live, max_bytes, budget, renumber) else {
+    let Some(next) = plan_fold_at_optimize(
+        &predicted,
+        live,
+        max_bytes,
+        budget,
+        renumber,
+        commit_tail_max,
+    ) else {
         return Vec::new();
     };
     next.run
@@ -2373,6 +2399,7 @@ pub(crate) fn output_reread(
     max_bytes: u64,
     budget: FoldBudget,
     renumber: bool,
+    commit_tail_max: Option<u64>,
 ) -> bool {
     if fold.renumbers || fold.run == (0..root.layers.len()) {
         return false;
@@ -2384,8 +2411,14 @@ pub(crate) fn output_reread(
         .layers
         .splice(fold.run.clone(), [stand_in(ours, run_bytes(root, fold))]);
     for _ in 0..REREAD_LOOKAHEAD_FOLDS {
-        let Some(next) = plan_fold_at_optimize(&predicted, live, max_bytes, budget, renumber)
-        else {
+        let Some(next) = plan_fold_at_optimize(
+            &predicted,
+            live,
+            max_bytes,
+            budget,
+            renumber,
+            commit_tail_max,
+        ) else {
             return false;
         };
         if predicted.layers[next.run.clone()]
@@ -2865,7 +2898,7 @@ fn merged_ordinals(layers: &[Layer], ordinals: &[Option<u32>]) -> Option<Range<u
 /// A run lies within one stretch of consecutive `foldable` layers, the
 /// ones the root this publish replaces named, so the slices a fold retires
 /// are exactly the ones the sweep reclaims from that root (see
-/// [`tail_folds`]).
+/// [`tail_folds`]), and none larger than [`commit_layer_max`].
 fn next_fold(layers: &[Layer], foldable: &[bool], policy: &BuildPolicy) -> Option<Range<usize>> {
     let mut start = 0;
     while start < layers.len() {
@@ -3121,6 +3154,84 @@ pub(crate) fn rebase(base: &Root, prior: &Root, current: &Root) -> Option<Root> 
     root.id_mins.extend(repeat_n(0, padding));
     root.id_mins.extend_from_slice(&current.id_mins[len..]);
     root.layers.extend_from_slice(deltas);
+    Some(root)
+}
+
+/// The largest layer a commit's fold takes when slices are cut at
+/// `slice_target_bytes`: a commit folds [`FOLD_FAN_OUT`] layers whose bytes
+/// fit one slice, each within [`FOLD_LEVEL_SPAN`] of the largest one's level.
+///
+/// Layers up to this size are the commits' to fold, and a larger one is
+/// optimize's: a commit never folds it or across it, and an optimize fold
+/// racing commits leaves the newest run of layers up to this size to them
+/// (see [`plan_fold_at_optimize`]). So neither rewrites a layer the other is
+/// folding, and an optimize fold that lost its publish to commits applies to
+/// whatever they published (see [`apply_fold`]).
+pub(crate) fn commit_layer_max(slice_target_bytes: usize) -> u64 {
+    let smallest_share = (FOLD_FAN_OUT as f64).powf(-FOLD_LEVEL_SPAN);
+    let shares = 1.0 + (FOLD_FAN_OUT - 1) as f64 * smallest_share;
+    (slice_target_bytes as f64 / shares) as u64
+}
+
+/// How many of `layers`, counted from the newest, are at most `max` bytes
+/// each: the run an optimize fold leaves to commits.
+fn commit_tail(layers: &[Layer], max: u64) -> usize {
+    layers
+        .iter()
+        .rev()
+        .take_while(|layer| layer_bytes(layer) <= max)
+        .count()
+}
+
+/// `base`, a fold optimize made of `prior`, applied to `current`, the root
+/// commits published since. A fold that renumbers nothing is applied as an
+/// edit ([`fold_as_edit`]); one that renumbers is [`rebase`]d. `None` when it
+/// no longer applies and has to be folded again.
+pub(crate) fn apply_fold(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
+    if base.superfiles != prior.superfiles || base.id_mins != prior.id_mins {
+        return rebase(base, prior, current);
+    }
+    fold_as_edit(base, prior, current)
+}
+
+/// A fold that renumbers nothing, as an edit: the layers of `prior` it
+/// replaced (those `base` does not keep at its front or back) give way to its
+/// output wherever they now sit in `current`, and every other layer of
+/// `current` stays as it is, whatever commits added or folded around them.
+/// The superfiles are `current`'s: commits only append to the list, and the
+/// fold's output names ordinals `prior` already held. `None` when a replaced
+/// layer is gone from `current` or no longer next to the others, as when a
+/// commit folded it.
+fn fold_as_edit(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
+    if !current.superfiles.starts_with(&prior.superfiles)
+        || !current.id_mins.starts_with(&prior.id_mins)
+    {
+        return None;
+    }
+    let head = prior
+        .layers
+        .iter()
+        .zip(&base.layers)
+        .take_while(|(was, is)| was == is)
+        .count();
+    let tail = prior.layers[head..]
+        .iter()
+        .rev()
+        .zip(base.layers[head..].iter().rev())
+        .take_while(|(was, is)| was == is)
+        .count();
+    let replaced = &prior.layers[head..prior.layers.len() - tail];
+    let output = &base.layers[head..base.layers.len() - tail];
+    if replaced.is_empty() {
+        return Some(current.clone());
+    }
+    let at = current
+        .layers
+        .windows(replaced.len())
+        .position(|run| run == replaced)?;
+    let mut root = current.clone();
+    root.layers
+        .splice(at..at + replaced.len(), output.iter().cloned());
     Some(root)
 }
 
@@ -8770,6 +8881,98 @@ mod tests {
             .map(|p| index.superfile_id(p.superfile).expect("ordinal resolves"))
             .collect();
         assert_eq!(found, live, "`shared` is found in every live superfile");
+    }
+
+    /// Slice bytes for [`an_optimize_fold_lands_while_commits_keep_folding_their_layers`]:
+    /// small enough that a few hundred titles make a layer past what a
+    /// commit folds, and a pair of titles one a commit folds.
+    const RACING_SLICE_BYTES: usize = 16 << 10;
+
+    /// One small layer: two titles, each holding `shared`.
+    fn commit_small(st: &crate::supertable::Supertable, tag: &str) {
+        commit_titles(st, &[format!("shared {tag}a"), format!("shared {tag}b")]);
+    }
+
+    /// An optimize fold racing commits that keep folding the layers it read,
+    /// as loaders writing without pause do, still lands: once commits have
+    /// folded a layer it read, it folds again without the small layers
+    /// commits fold, and applies to whatever they published since. Here
+    /// another process lands nine commits before every root the fold
+    /// writes; the ninth folds the eight small layers before it. A fold that
+    /// read any of them could never publish. The index answers as before.
+    #[test]
+    fn an_optimize_fold_lands_while_commits_keep_folding_their_layers() {
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("local fs"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::clone(&faults) as Arc<dyn StorageProvider>;
+        let options = |storage: &Arc<dyn StorageProvider>| {
+            let mut options = fresh_options(storage);
+            options.term_index_slice_target_bytes = Some(RACING_SLICE_BYTES);
+            options
+        };
+        let st = crate::supertable::Supertable::create(options(&storage)).expect("create");
+        // Eight layers past what a commit folds, then eight small ones.
+        for layer in 0..FOLD_FAN_OUT {
+            let titles: Vec<String> = (0..600)
+                .map(|doc| format!("shared big{layer}w{doc} big{layer}x{doc} big{layer}y{doc}"))
+                .collect();
+            commit_titles(&st, &titles);
+        }
+        for layer in 0..FOLD_FAN_OUT {
+            commit_small(&st, &format!("s{layer}"));
+        }
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (_, before) = live_and_covered(&st, &storage, &rt);
+        let commit_max = commit_layer_max(RACING_SLICE_BYTES);
+        let large = |root: &Root| {
+            root.layers
+                .iter()
+                .filter(|layer| layer_bytes(layer) > commit_max)
+                .count()
+        };
+        assert_eq!(before.layers.len(), 2 * FOLD_FAN_OUT, "no commit folded");
+        assert_eq!(
+            large(&before),
+            FOLD_FAN_OUT,
+            "{:?}",
+            before.layers.iter().map(layer_bytes).collect::<Vec<_>>()
+        );
+
+        let other = Arc::new(crate::supertable::Supertable::open(options(&local)).expect("open"));
+        let rounds = Arc::new(AtomicUsize::new(0));
+        // More rounds than a publish retries, so a fold that never stops
+        // reading what commits fold runs out of retries first.
+        let retries = options(&local).max_commit_retries as usize;
+        for round in 0..2 * retries {
+            let (other, rounds) = (Arc::clone(&other), Arc::clone(&rounds));
+            faults.before(FaultOp::PutAtomic, "term-index/root-", move || {
+                thread::spawn(move || {
+                    for layer in 0..=FOLD_FAN_OUT {
+                        commit_small(&other, &format!("r{round}l{layer}"));
+                    }
+                })
+                .join()
+                .expect("peer commits");
+                rounds.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        maintenance_only_optimize(&st);
+
+        let (live, root) = live_and_covered(&st, &storage, &rt);
+        assert!(rounds.load(Ordering::SeqCst) > 0, "commits raced the fold");
+        assert!(
+            large(&root) < FOLD_FAN_OUT,
+            "the fold of the large layers landed: {:?}",
+            root.layers.iter().map(layer_bytes).collect::<Vec<_>>()
+        );
+        assert_eq!(root.superfiles.len(), live.len(), "each listed once");
+        assert_eq!(
+            term_superfiles(&root, &storage, &rt, "shared"),
+            live,
+            "`shared` is found in every live superfile"
+        );
     }
 
     /// Superfile objects end with this, whatever their stem.
@@ -15559,11 +15762,18 @@ mod tests {
             .filter(|id| *id != removed)
             .collect();
         assert!(
-            plan_fold_at_optimize(&root, &live, 1, budget_for(FOLD_FAN_OUT), false).is_none(),
+            plan_fold_at_optimize(&root, &live, 1, budget_for(FOLD_FAN_OUT), false, None).is_none(),
             "a run past the byte bound waits"
         );
-        let fold = plan_fold_at_optimize(&root, &live, run_bytes, budget_for(FOLD_FAN_OUT), false)
-            .expect("a fold is due");
+        let fold = plan_fold_at_optimize(
+            &root,
+            &live,
+            run_bytes,
+            budget_for(FOLD_FAN_OUT),
+            false,
+            None,
+        )
+        .expect("a fold is due");
         let listed = root.superfiles.clone();
 
         let root = fold_at_optimize(&local, &root, fold, &policy, &FoldIo::default(), None)
@@ -15572,8 +15782,15 @@ mod tests {
 
         assert_eq!(root.layers.len(), 1, "the run folds into one layer");
         assert!(
-            plan_fold_at_optimize(&root, &live, run_bytes, budget_for(FOLD_FAN_OUT), false)
-                .is_none()
+            plan_fold_at_optimize(
+                &root,
+                &live,
+                run_bytes,
+                budget_for(FOLD_FAN_OUT),
+                false,
+                None
+            )
+            .is_none()
         );
         assert_eq!(root.superfiles, listed, "ordinals are untouched");
         let expected: Vec<Uuid> = (1..=commits)
@@ -15625,17 +15842,31 @@ mod tests {
         let kept: Vec<Uuid> = (1..=LIVE_AFTER_REMOVALS).map(Uuid::from_u128).collect();
         let live: HashSet<Uuid> = kept.iter().copied().collect();
         assert!(
-            plan_fold_at_optimize(&root, &live, 1, budget_for(FOLD_FAN_OUT), true).is_none(),
+            plan_fold_at_optimize(&root, &live, 1, budget_for(FOLD_FAN_OUT), true, None).is_none(),
             "an index past the byte bound is neither renumbered nor folded"
         );
-        let run = plan_fold_at_optimize(&root, &live, index_bytes, budget_for(FOLD_FAN_OUT), false)
-            .expect("a run is due");
+        let run = plan_fold_at_optimize(
+            &root,
+            &live,
+            index_bytes,
+            budget_for(FOLD_FAN_OUT),
+            false,
+            None,
+        )
+        .expect("a run is due");
         assert!(
             !run.renumbers(),
             "without leave to renumber, the run folds alone"
         );
-        let fold = plan_fold_at_optimize(&root, &live, index_bytes, budget_for(FOLD_FAN_OUT), true)
-            .expect("a fold is due");
+        let fold = plan_fold_at_optimize(
+            &root,
+            &live,
+            index_bytes,
+            budget_for(FOLD_FAN_OUT),
+            true,
+            None,
+        )
+        .expect("a fold is due");
         assert!(fold.renumbers());
         assert_eq!(
             fold.superfiles(),
@@ -15653,8 +15884,15 @@ mod tests {
             "the list holds the live superfiles alone"
         );
         assert!(
-            plan_fold_at_optimize(&root, &live, index_bytes, budget_for(FOLD_FAN_OUT), true)
-                .is_none()
+            plan_fold_at_optimize(
+                &root,
+                &live,
+                index_bytes,
+                budget_for(FOLD_FAN_OUT),
+                true,
+                None
+            )
+            .is_none()
         );
         assert_eq!(posted_superfiles(&root, &local, "shared").await, kept);
         for id in 2..=commits {
@@ -16114,8 +16352,9 @@ mod tests {
     fn optimize_renumbers_a_whole_fold_and_rewrites_a_lone_old_layer() {
         let root = bare_root(FOLD_FAN_OUT, 8);
         let live: HashSet<Uuid> = (2..=8).map(Uuid::from_u128).collect();
-        let fold = plan_fold_at_optimize(&root, &live, u64::MAX, budget_for(FOLD_FAN_OUT), true)
-            .expect("a fold is due");
+        let fold =
+            plan_fold_at_optimize(&root, &live, u64::MAX, budget_for(FOLD_FAN_OUT), true, None)
+                .expect("a fold is due");
         assert_eq!(fold.run(), 0..FOLD_FAN_OUT);
         assert!(
             fold.renumbers(),
@@ -16124,7 +16363,7 @@ mod tests {
 
         let lone = bare_root(1, 2);
         let all: HashSet<Uuid> = lone.superfiles.iter().copied().collect();
-        assert!(plan_fold_at_optimize(&lone, &all, u64::MAX, budget_for(2), false).is_none());
+        assert!(plan_fold_at_optimize(&lone, &all, u64::MAX, budget_for(2), false, None).is_none());
     }
 
     /// A root listing `ids` (each its own `id_min`; `0` is padding) over
@@ -16200,6 +16439,112 @@ mod tests {
         let longer = tagged_root(&[1, 2, 7], &[9]);
         let current = tagged_root(&[1, 2, 5], &[0, 1]);
         assert_eq!(rebase(&longer, &prior, &current), None);
+    }
+
+    /// A fold that renumbers nothing replaces its layers wherever commits
+    /// left them: layers commits added after them, or folded among
+    /// themselves after them, stay as they are.
+    #[test]
+    fn a_fold_applies_as_an_edit_around_what_commits_added_and_folded() {
+        let prior = tagged_root(&[1, 2, 3, 4], &[0, 1, 2, 3]);
+        // The fold took layers 1 and 2.
+        let base = tagged_root(&[1, 2, 3, 4], &[0, 9, 3]);
+        // Commits added 4 and 5 since.
+        let added = tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            apply_fold(&base, &prior, &added),
+            Some(tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 9, 3, 4, 5]))
+        );
+        // Commits folded 3, 4 and 5 into 8, past the fold's layers.
+        let folded_after = tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 1, 2, 8]);
+        assert_eq!(
+            apply_fold(&base, &prior, &folded_after),
+            Some(tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 9, 8]))
+        );
+        // Commits folded 0 into 7 before the fold's layers.
+        let folded_before = tagged_root(&[1, 2, 3, 4, 5], &[7, 1, 2, 3, 4]);
+        assert_eq!(
+            apply_fold(&base, &prior, &folded_before),
+            Some(tagged_root(&[1, 2, 3, 4, 5], &[7, 9, 3, 4]))
+        );
+        // Nothing committed: the fold as it is.
+        assert_eq!(apply_fold(&base, &prior, &prior), Some(base));
+    }
+
+    /// A fold whose layers commits folded, or that a root not built on its
+    /// prior no longer lists, has to be folded again.
+    #[test]
+    fn a_fold_does_not_apply_once_commits_folded_its_layers() {
+        let prior = tagged_root(&[1, 2, 3, 4], &[0, 1, 2, 3]);
+        let base = tagged_root(&[1, 2, 3, 4], &[0, 9, 3]);
+        // Commits folded 2 and 3 into 8: layer 2, one the fold read, is gone.
+        let took_ours = tagged_root(&[1, 2, 3, 4, 5], &[0, 1, 8]);
+        assert_eq!(apply_fold(&base, &prior, &took_ours), None);
+        // 1 and 2 still there, but no longer next to each other.
+        let split = tagged_root(&[1, 2, 3, 4, 5], &[0, 1, 7, 2, 3]);
+        assert_eq!(apply_fold(&base, &prior, &split), None);
+        // The superfile list was rebuilt rather than appended to.
+        let rebuilt = tagged_root(&[1, 3, 4, 5], &[0, 1, 2, 3]);
+        assert_eq!(apply_fold(&base, &prior, &rebuilt), None);
+    }
+
+    /// A fold that renumbered is stacked as before: commits only add
+    /// layers on top of it.
+    #[test]
+    fn a_renumbering_fold_is_rebased() {
+        let prior = tagged_root(&[1, 2, 3, 4], &[0, 1]);
+        let base = tagged_root(&[2, 3], &[9]);
+        let current = tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 1, 2, 3]);
+        assert_eq!(
+            apply_fold(&base, &prior, &current),
+            rebase(&base, &prior, &current)
+        );
+        assert!(apply_fold(&base, &prior, &current).is_some());
+    }
+
+    /// Commits fold layers up to [`commit_layer_max`] and never one past
+    /// it, nor across one: seven small layers behind a larger one stay as
+    /// they are, though eight layers of these sizes fit one slice.
+    #[test]
+    fn commits_never_fold_a_layer_past_the_commit_size() {
+        let policy = BuildPolicy::default();
+        let max = commit_layer_max(policy.slice_target_bytes);
+        let small = |i: u64| sized_layer(1024 + i);
+        let mut behind_large: Vec<Layer> = (0..7).map(small).collect();
+        behind_large.push(sized_layer(max + 1));
+        let (runs, _) = tail_folds(&behind_large, behind_large.len(), &policy);
+        assert!(
+            runs.is_empty(),
+            "a commit folded a layer past {max} bytes: {runs:?}"
+        );
+        // The same layers with the last at the size line: a commit folds them.
+        let mut at_line: Vec<Layer> = (0..7).map(small).collect();
+        at_line.push(sized_layer(max));
+        let (runs, _) = tail_folds(&at_line, at_line.len(), &policy);
+        assert_eq!(runs, vec![0..FOLD_FAN_OUT]);
+    }
+
+    /// An optimize fold racing commits leaves them the newest run of
+    /// layers up to [`commit_layer_max`], and folds the ones before it.
+    #[test]
+    fn an_optimize_fold_racing_commits_leaves_them_their_layers() {
+        let max = commit_layer_max(SLICE_TARGET_BYTES);
+        let mut layers: Vec<Layer> = (0..10).map(|i| sized_layer(max + 1 + i)).collect();
+        layers.extend((0..12).map(|i| sized_layer(1024 + i)));
+        let root = Root {
+            superfiles: vec![Uuid::from_u128(1)],
+            id_mins: vec![1],
+            layers,
+        };
+        let live: HashSet<Uuid> = root.superfiles.iter().copied().collect();
+        let budget = budget_for(FOLD_LAYERS_MAX);
+        let racing = plan_fold_at_optimize(&root, &live, u64::MAX, budget, false, Some(max))
+            .expect("a fold is due");
+        assert_eq!(racing.run, 0..10);
+        // Alone on the table, it may take the small layers too.
+        let alone = plan_fold_at_optimize(&root, &live, u64::MAX, budget, false, None)
+            .expect("a fold is due");
+        assert!(alone.run.end > 10, "{:?}", alone.run);
     }
 
     /// The slice bytes all of `root`'s layers hold.
@@ -18513,8 +18858,8 @@ mod tests {
             cursors: usize::MAX,
             cache_bytes: u64::MAX,
         };
-        let fold =
-            plan_fold_at_optimize(&root, &live, u64::MAX, wide, false).expect("a fold is due");
+        let fold = plan_fold_at_optimize(&root, &live, u64::MAX, wide, false, None)
+            .expect("a fold is due");
         assert!(fold.ranges() > 1, "the budget allows more than one range");
         let root = fold_at_optimize(&local, &root, fold, &policy, &FoldIo::default(), None)
             .await
@@ -18723,16 +19068,16 @@ mod tests {
         };
         let live = HashSet::new();
         let narrow = budget_for(FOLD_FAN_OUT);
-        let fold =
-            plan_fold_at_optimize(&root, &live, u64::MAX, narrow, false).expect("a fold is due");
+        let fold = plan_fold_at_optimize(&root, &live, u64::MAX, narrow, false, None)
+            .expect("a fold is due");
         assert_eq!(
-            layers_after(&root, &fold, &live, u64::MAX, narrow, false),
+            layers_after(&root, &fold, &live, u64::MAX, narrow, false, None),
             root.layers[FOLD_FAN_OUT..].to_vec()
         );
         let wide = budget_for(root.layers.len());
-        let whole =
-            plan_fold_at_optimize(&root, &live, u64::MAX, wide, false).expect("a fold is due");
-        assert!(layers_after(&root, &whole, &live, u64::MAX, wide, false).is_empty());
+        let whole = plan_fold_at_optimize(&root, &live, u64::MAX, wide, false, None)
+            .expect("a fold is due");
+        assert!(layers_after(&root, &whole, &live, u64::MAX, wide, false, None).is_empty());
     }
 
     /// Two layers can name one slice over different tier objects: a slice's
@@ -18846,15 +19191,31 @@ mod tests {
         };
         let live = HashSet::new();
         let narrow = budget_for(FOLD_FAN_OUT);
-        let fold =
-            plan_fold_at_optimize(&root, &live, u64::MAX, narrow, false).expect("a fold is due");
+        let fold = plan_fold_at_optimize(&root, &live, u64::MAX, narrow, false, None)
+            .expect("a fold is due");
         assert_eq!(fold.run(), 0..FOLD_FAN_OUT);
-        assert!(output_reread(&root, &fold, &live, u64::MAX, narrow, false));
+        assert!(output_reread(
+            &root,
+            &fold,
+            &live,
+            u64::MAX,
+            narrow,
+            false,
+            None
+        ));
         let wide = budget_for(root.layers.len());
-        let whole =
-            plan_fold_at_optimize(&root, &live, u64::MAX, wide, false).expect("a fold is due");
+        let whole = plan_fold_at_optimize(&root, &live, u64::MAX, wide, false, None)
+            .expect("a fold is due");
         assert_eq!(whole.run(), 0..root.layers.len());
-        assert!(!output_reread(&root, &whole, &live, u64::MAX, wide, false));
+        assert!(!output_reread(
+            &root,
+            &whole,
+            &live,
+            u64::MAX,
+            wide,
+            false,
+            None
+        ));
 
         let dir = TempDir::new().expect("dir");
         let tier = ContentHash::of(b"tier 0");

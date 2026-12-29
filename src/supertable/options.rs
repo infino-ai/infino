@@ -711,6 +711,11 @@ pub struct SupertableOptions {
     /// files. Shared by every copy of the options, as the flag above.
     #[cfg(test)]
     pub(crate) writes_json_path_without_positions: Arc<std::sync::atomic::AtomicBool>,
+    /// Bytes the term index cuts its slices at, in place of the default,
+    /// so a test reaches layers past what a commit folds with a few
+    /// hundred titles.
+    #[cfg(test)]
+    pub(crate) term_index_slice_target_bytes: Option<usize>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
     /// once per manifest generation from the FULL manifest parts on the
     /// first stripped-summary rescore (consumers open with routing parts,
@@ -1108,6 +1113,8 @@ impl SupertableOptions {
             writes_without_flag_index: Arc::default(),
             #[cfg(test)]
             writes_json_path_without_positions: Arc::default(),
+            #[cfg(test)]
+            term_index_slice_target_bytes: None,
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
             partition_strategy: None,
@@ -1347,6 +1354,10 @@ impl SupertableOptions {
             pool: Some(Arc::clone(&self.writer_pool)),
             spill_to_disk: true,
             scratch_root: self.disk_cache.as_ref().map(|c| c.run_scratch_dir()),
+            #[cfg(test)]
+            slice_target_bytes: self
+                .term_index_slice_target_bytes
+                .unwrap_or(BuildPolicy::default().slice_target_bytes),
             ..BuildPolicy::default()
         }
     }
