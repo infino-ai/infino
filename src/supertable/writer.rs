@@ -16363,11 +16363,9 @@ impl Drop for Prefetch {
 ///   what the scratch disk holds together ([`term_index::fold_disk_bound`],
 ///   or `unmeasured_fold_max_bytes` when the disk cannot be read), and as
 ///   many layers as the host's free
-///   memory and open-file limit hold. A fold that loses its publish to commits
-///   is applied to the root they published, so a retry writes one root; once
-///   a commit folds a layer it read, later folds, in this optimize and the
-///   ones after it, leave commits the layers they fold
-///   ([`term_index::commit_layer_max`]) until the table goes quiet.
+///   memory and open-file limit hold. A fold that loses to commits is applied to the index they
+///   published, so a retry writes one root. Once commits fold a layer it read, folds leave commits
+///   their layers ([`term_index::commit_layer_max`]) until the table goes quiet.
 /// - A root that will never load (gone, corrupt, or in a layout this engine
 ///   no longer reads), that names a slice or tier object that will not
 ///   ([`term_index::check_objects`]), or whose layers a fold cannot read,
@@ -16416,11 +16414,8 @@ pub(in crate::supertable) async fn stamp_term_index(
     // stacked on it past nil padding, which would call for another at once;
     // the next optimize's drops it.
     let renumbered = AtomicBool::new(false);
-    // Set once commits folded a layer a fold read, in this call or an earlier
-    // one (`term_index::commits_racing`): from then on folds leave the layers
-    // commits fold to them, so the next one still applies after commits land
-    // (see `term_index::commit_layer_max`). On a table no commit wrote to
-    // since the last fold, a fold takes every layer.
+    // Whether commits race this table, seen in this optimize or an earlier one
+    // (`term_index::commits_racing`). While they do, folds leave commits their layers.
     let racing_commits = AtomicBool::new(false);
     let mut passes = 0;
     loop {
@@ -16759,8 +16754,7 @@ fn unlisted(root: &Root, entries: &[Arc<SuperfileEntry>]) -> Vec<Arc<SuperfileEn
         .collect()
 }
 
-/// Notes the root a fold published at `reference` while commits raced it
-/// (see `term_index::commits_racing`).
+/// Remembers the root a fold published while commits raced it (see `term_index::commits_racing`).
 fn note_racing_fold(racing: &AtomicBool, kept: &Mutex<Option<KeptFold>>, reference: &RoutingRef) {
     if !racing.load(Ordering::Relaxed) {
         return;

@@ -1597,25 +1597,25 @@ async fn refresh_old_copies(
 pub(crate) struct KeptFold {
     pub(crate) prior: Root,
     pub(crate) folded: Root,
-    /// Whether the fold numbered the live superfiles afresh.
+    /// True when the fold rebuilt the superfile list without the removed superfiles, which moves
+    /// every superfile to a new position in it.
     pub(crate) renumbers: bool,
     /// When the fold's own objects were last known to be recent.
     pub(crate) checked_at: Instant,
 }
 
-/// Why a kept fold has to be folded again.
+/// Why a fold that lost to commits can't be reused and has to be made again.
 #[derive(Debug)]
 pub(crate) enum Refold {
-    /// The root published since no longer holds a layer it read, as when
-    /// commits folded one.
+    /// Commits folded a layer the fold read, so it no longer fits the index.
     NoLongerApplies,
-    /// One of its own objects could not be uploaded again.
+    /// One of the fold's own files could not be uploaded again.
     ObjectsNotRefreshed,
 }
 
 impl KeptFold {
-    /// The fold applied to `current`, the root commits published since (see [`apply_fold`]), its
-    /// own old objects uploaded again.
+    /// The fold applied to `current`, the index commits published since (see [`apply_fold`]),
+    /// with its own older files uploaded again.
     pub(crate) async fn apply_to(
         mut self,
         storage: &Arc<dyn StorageProvider>,
@@ -1859,16 +1859,12 @@ async fn fold_for_publish(
 ///
 /// This is what keeps a lookup cheap on a table taking a stream of
 /// commits: each commit appends one layer and a lookup opens one slice per
-/// layer. Folded this way the count of layers up to [`commit_layer_max`]
-/// stays logarithmic in the bytes committed, whatever mix of sizes the
-/// commits come in, and optimize folds the larger ones; the merge work a
-/// commit pays is amortized to the same logarithm, as each posting is
+/// layer. Folded this way the count of small layers stays logarithmic in the bytes
+/// committed, whatever mix of sizes the commits come in, and optimize folds the larger ones; the
+/// merge work a commit pays is amortized to the same logarithm, as each posting is
 /// rewritten about once per level it climbs.
 ///
-/// Only layers up to [`commit_layer_max`] fold here, and a commit folds
-/// none across a larger one, which optimize folds instead: a stream of
-/// like-sized commits folds as if there were no limit, as eight like
-/// layers fit one slice only when each is at most that size.
+/// Commits only fold layers up to [`commit_layer_max`], and never across a bigger one.
 ///
 /// Only the first `named` layers, the ones the root this publish replaces
 /// named, are folded, and a layer a fold made here is not folded again.
@@ -1889,8 +1885,7 @@ fn tail_folds(
     // is found. A merged layer never folds again here, so a placeholder
     // stands in for it: its size is never read.
     let mut layers = Cow::Borrowed(layers);
-    // A layer past what a commit's fold may take is optimize's: a commit
-    // never folds it, nor across it (see [`commit_layer_max`]).
+    // A layer bigger than `commit_layer_max` is optimize's: a commit never folds it, or across it.
     let commit_max = commit_layer_max(policy.slice_target_bytes);
     let mut foldable: Vec<bool> = (0..layers.len())
         .map(|i| i < named && layer_bytes(&layers[i]) <= commit_max)
@@ -2187,11 +2182,9 @@ fn cursor_limit() -> Option<usize> {
 /// postings but keeps their ordinals, so no layer outside the run is
 /// rewritten.
 ///
-/// With `commit_tail_max`, a fold leaves out the newest run of layers up to
-/// that size, the ones commits fold (see [`commit_layer_max`]), so commits
-/// landing while it is built seldom fold a layer it reads; when one does,
-/// the fold is made again. It folds every layer into one only when there is
-/// no such run.
+/// With `commit_tail_max`, it leaves out the newest layers up to that size, which commits fold,
+/// so commits rarely fold a layer it reads (if one does, the fold is made again). It folds every
+/// layer into one only when there are none.
 pub(crate) fn plan_fold_at_optimize(
     root: &Root,
     live: &HashSet<Uuid>,
@@ -2915,7 +2908,7 @@ fn merged_ordinals(layers: &[Layer], ordinals: &[Option<u32>]) -> Option<Range<u
 /// A run lies within one stretch of consecutive `foldable` layers, the
 /// ones the root this publish replaces named, so the slices a fold retires
 /// are exactly the ones the sweep reclaims from that root (see
-/// [`tail_folds`]), and none larger than [`commit_layer_max`].
+/// [`tail_folds`]), and holds no layer bigger than [`commit_layer_max`].
 fn next_fold(layers: &[Layer], foldable: &[bool], policy: &BuildPolicy) -> Option<Range<usize>> {
     let mut start = 0;
     while start < layers.len() {
@@ -3143,10 +3136,9 @@ fn layers_since<'a>(prior: &Root, current: &'a Root) -> Option<&'a [Layer]> {
     .then(|| &current.layers[prior.layers.len()..])
 }
 
-/// `base`, a fold optimize made of `prior` that numbered its superfiles
-/// afresh, with the delta layers committed on top of `prior` to reach
-/// `current` appended as they are. No slice is read or written, so a retry
-/// costs one root, as long as no commit folded a layer of `prior`.
+/// `base`, a renumbering fold optimize made of `prior`, with the layers commits added on top of
+/// `prior` to reach `current` appended as they are. No slice is read or written, so a retry costs
+/// one root.
 ///
 /// The deltas name ordinals at or past `prior`'s length (see
 /// [`layers_since`]), so `base` is padded with nil entries up to that
@@ -3174,26 +3166,27 @@ fn rebase(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
     Some(root)
 }
 
-/// The largest layer a commit's fold takes when slices are cut at
-/// `slice_target_bytes`: an eighth of a slice, as a commit folds
-/// [`FOLD_FAN_OUT`] layers into one slice. A run of like-sized layers fits
-/// one slice only when each is at most this, so a stream of like-sized
-/// commits folds as if there were no limit.
+/// The biggest layer a commit folds: an eighth of a slice (1 MiB by default), as a commit folds
+/// 8 layers into one slice. 8 like-sized layers fit a slice only when each is at most this, so
+/// like-sized commits fold exactly as they would with no limit.
 ///
-/// Layers up to this size are the commits' to fold, and a larger one is
-/// optimize's: a commit never folds it or across it, and an optimize fold
-/// racing commits leaves the newest run of layers up to this size to them
-/// (see [`plan_fold_at_optimize`]). So neither rewrites a layer the other is
-/// folding, and an optimize fold that lost its publish to commits applies to
-/// whatever they published (see [`apply_fold`]). Every layer left to commits
-/// is one they fold, so the run stays short: a few layers of each size
-/// level, and their folds that come out larger than this are optimize's.
+/// ```text
+///  oldest                                                    newest
+///  [ 40 MiB ][ 12 MiB ][ 3 MiB ]  |  [ 900 KiB ][ 120 KiB ][ 8 KiB ]
+///  <------ optimize folds ------>    <-------- commits fold -------->
+/// ```
+///
+/// - A commit never folds a layer above the line, or across one; its folds that come out
+///   above the line are optimize's from then on.
+/// - While commits race optimize, optimize leaves them the newest layers below the line (see
+///   [`commit_tail`]), so neither folds a layer the other is reading.
+/// - With no commits racing, optimize folds every layer.
 pub(crate) fn commit_layer_max(slice_target_bytes: usize) -> u64 {
     (slice_target_bytes / FOLD_FAN_OUT) as u64
 }
 
-/// How many of `layers`, counted from the newest, are at most `max` bytes
-/// each: the run an optimize fold leaves to commits.
+/// How many of the newest `layers` are at most `max` bytes each: the ones optimize leaves to
+/// commits while they race it.
 fn commit_tail(layers: &[Layer], max: u64) -> usize {
     layers
         .iter()
@@ -3202,22 +3195,16 @@ fn commit_tail(layers: &[Layer], max: u64) -> usize {
         .count()
 }
 
-/// Tables whose optimize folds commits raced, by the first superfile their
-/// root lists, to the root the last such fold left or met. Kept for the
-/// process rather than on a handle: an optimizer may open a table afresh
-/// for every pass. A root lists its superfiles until a renumbering fold, so
-/// the key outlives the compactions between passes; superfile ids are
-/// random, so no two tables share one.
+/// Tables where commits raced optimize, keyed by the first superfile in their index, with the index
+/// root the last such optimize saw. Kept for the process, not on the table handle, as an optimizer
+/// opens the table again every pass. Superfile ids are random, so two tables never share a key.
 static RACING_COMMITS: LazyLock<Mutex<HashMap<Uuid, String>>> = LazyLock::new(Mutex::default);
 
-/// At most this many tables are remembered; past it one is forgotten for
-/// each new one, which costs that table one fold commits refuse.
+/// Past this many tables, one is forgotten for each new one; that table then loses one fold.
 const RACING_COMMITS_MAX: usize = 4096;
 
-/// Whether commits raced the last optimize folds of the table whose root
-/// is `root`, stored at `at`. A root those folds left or met unchanged
-/// means no commit landed since: the table is quiet again and forgotten.
-/// Otherwise `at` is noted, so a later call that finds it unchanged knows.
+/// Whether commits raced this table's last optimize. If its index root is still at `at`, the one
+/// last seen, no commit landed since: the table is quiet, so it is forgotten. Else `at` is noted.
 pub(crate) fn commits_racing(root: &Root, at: Option<&str>) -> bool {
     let (Some(table), Some(at)) = (racing_key(root), at) else {
         return false;
@@ -3238,8 +3225,7 @@ pub(crate) fn commits_racing(root: &Root, at: Option<&str>) -> bool {
     }
 }
 
-/// Notes that commits race the folds of the table whose root is `root`,
-/// stored at `at` (see [`commits_racing`]).
+/// Remembers that commits race this table, as of its index root at `at` (see [`commits_racing`]).
 pub(crate) fn note_commits_racing(root: &Root, at: &str) {
     let Some(table) = racing_key(root) else {
         return;
@@ -3256,18 +3242,15 @@ pub(crate) fn note_commits_racing(root: &Root, at: &str) {
     racing.insert(table, at.to_owned());
 }
 
-/// The key a table's root is remembered by: its first superfile, unless
-/// that is padding (nil), as in every root a fold that kept no superfile
-/// left: those all start alike.
+/// The table's key: the first superfile in its index. `None` when that is a blank (nil) slot, which
+/// every index rebuilt from an empty fold starts with, so those would all share one key.
 fn racing_key(root: &Root) -> Option<Uuid> {
     root.superfiles.first().copied().filter(|id| !id.is_nil())
 }
 
-/// `base`, a fold optimize made of `prior`, applied to `current`, the root
-/// commits published since. A fold that renumbers nothing is applied as an
-/// edit ([`fold_as_edit`]); one that `renumbers` every ordinal can only have
-/// the commits' layers added after it ([`rebase`]). `None` when it no longer
-/// applies and has to be folded again.
+/// `base`, a fold optimize made of `prior`, applied to `current`, the index commits published
+/// since: as an edit ([`fold_as_edit`]), or for a renumbering fold with the commits' layers
+/// appended ([`rebase`]). `None` when it no longer applies and has to be made again.
 fn apply_fold(base: &Root, prior: &Root, current: &Root, renumbers: bool) -> Option<Root> {
     match renumbers {
         true => rebase(base, prior, current),
@@ -3275,16 +3258,18 @@ fn apply_fold(base: &Root, prior: &Root, current: &Root, renumbers: bool) -> Opt
     }
 }
 
-/// A fold that renumbers nothing, as an edit: the layers of `prior` it
-/// replaced (those `base` does not keep at its front or back) give way to its
-/// output wherever they now sit in `current`, and every other layer of
-/// `current` stays as it is, whatever commits added or folded around them.
-/// The superfiles are `current`'s: commits only append to the list, and the
-/// fold's output names ordinals `prior` already held. `None` when a replaced
-/// layer is gone from `current` or no longer next to the others, as when a
-/// commit folded it. A layer is found by its whole entry, so one a commit
-/// changed in any way counts as gone: the fold is made again, never applied
-/// to a layer it did not read.
+/// The fold as an edit: its output replaces the layers it folded wherever they now sit in
+/// `current`, and every layer commits added or folded around them stays.
+///
+/// ```text
+///  prior:    [0][1][2][3]          the fold took 1 and 2 -> F
+///  current:  [0][1][2][3][4][5]    commits added 4 and 5
+///  result:   [0][F][3][4][5]
+/// ```
+///
+/// The superfile list is `current`'s, as commits only append to it. `None` when a folded layer is
+/// gone from `current` or no longer next to the others; layers are compared whole, so any change
+/// counts as gone.
 fn fold_as_edit(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
     if !current.superfiles.starts_with(&prior.superfiles)
         || !current.id_mins.starts_with(&prior.id_mins)
@@ -8966,26 +8951,22 @@ mod tests {
         assert_eq!(found, live, "`shared` is found in every live superfile");
     }
 
-    /// Slice bytes for [`an_optimize_fold_lands_while_commits_keep_folding_their_layers`]:
-    /// small enough that a few hundred titles make a layer past what a
-    /// commit folds, and a pair of titles one a commit folds.
+    /// Small slices, so 600 titles make a layer too big for commits to fold, and 2 a small one.
     const RACING_SLICE_BYTES: usize = 32 << 10;
 
-    /// One small layer: two titles, each holding `shared`.
+    /// Commits one small layer: two titles, both holding `shared`.
     fn commit_small(st: &crate::supertable::Supertable, tag: &str) {
         commit_titles(st, &[format!("shared {tag}a"), format!("shared {tag}b")]);
     }
 
-    /// An optimize fold racing commits that keep folding the layers it read,
-    /// as loaders writing without pause do, still lands: once commits have
-    /// folded a layer it read, it folds again without the small layers
-    /// commits fold, and applies to whatever they published since. Here
-    /// another process lands nine commits after every fold, before its root
-    /// is written; the ninth folds the eight small layers before it. A fold
-    /// that read any of them could never publish, and folded again after
-    /// each loss until it ran out of retries. The index answers as before.
     #[test]
     fn an_optimize_fold_lands_while_commits_keep_folding_their_layers() {
+        // 8 big layers and 8 small ones; another process lands 9 small commits each time optimize
+        // writes a fold, before its root is published:
+        //  - the 9th commit folds the 8 small layers before it,
+        //  - so a fold that read those can never land, and retries until it gives up,
+        //  - the first fold loses once; the next leaves the small layers out, and lands.
+        // This test pins that optimize lands under nonstop commits and the index answers as before.
         let dir = TempDir::new().expect("tempdir");
         let local: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("local fs"));
@@ -8997,7 +8978,7 @@ mod tests {
             options
         };
         let st = crate::supertable::Supertable::create(options(&storage)).expect("create");
-        // Eight layers past what a commit folds, then eight small ones.
+        // 8 layers too big for commits to fold, then 8 small ones.
         for layer in 0..FOLD_FAN_OUT {
             let titles: Vec<String> = (0..600)
                 .map(|doc| format!("shared big{layer}w{doc} big{layer}x{doc} big{layer}y{doc}"))
@@ -9025,8 +9006,7 @@ mod tests {
         );
 
         let other = Arc::new(crate::supertable::Supertable::open(options(&local)).expect("open"));
-        // The slice objects on storage: a fold writes new ones, a retry that
-        // applies a kept fold writes none.
+        // Slice files on storage: a fold writes new ones, reapplying a kept fold writes none.
         let slices = {
             let dir = dir.path().to_path_buf();
             move || slice_objects(&dir)
@@ -9034,8 +9014,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(slices()));
         let folds = Arc::new(AtomicUsize::new(0));
         let racing = Arc::new(AtomicBool::new(true));
-        // More rounds than a fold that never stops reading what commits fold
-        // takes to run out of retries, each loss reloading a few times first.
+        // More rounds than a fold that keeps losing needs to run out of retries.
         let retries = options(&local).max_commit_retries as usize;
         for _ in 0..8 * retries {
             let (other, seen, folds, racing, slices) = (
@@ -9092,14 +9071,13 @@ mod tests {
                 "`{term}`"
             );
         }
-        // And a term of a commit made during it, in the superfile it landed in.
+        // And a term committed during the race, in the superfile it landed in.
         let raced = term_superfiles(&root, &storage, &rt, "r0l0a");
         assert_eq!(raced.len(), 1, "`r0l0a`");
         assert!(raced.is_subset(&live));
 
-        // The next optimize, on the table opened afresh as an optimizer does
-        // each pass, knows commits race it: its first fold leaves them their
-        // layers, and lands with no fold refused.
+        // Reopen, as the optimizer does each pass. The next optimize still knows commits race this
+        // table, so its first fold leaves them their layers and lands with none refused.
         drop(st);
         let st = crate::supertable::Supertable::open(options(&storage)).expect("reopen");
         for layer in FOLD_FAN_OUT..2 * FOLD_FAN_OUT {
@@ -9112,8 +9090,7 @@ mod tests {
         folds.store(0, Ordering::SeqCst);
         maintenance_only_optimize(&st);
         assert_eq!(folds.load(Ordering::SeqCst), 1, "the fold that knew lands");
-        // Remembered by the first superfile the root lists, which a quiet
-        // fold that numbers the superfiles afresh may change.
+        // Take the key now: a later quiet fold may renumber and change the first superfile.
         let table = live_and_covered(&st, &storage, &rt).1.superfiles[0];
         let remembered = || {
             RACING_COMMITS
@@ -9122,9 +9099,10 @@ mod tests {
                 .contains_key(&table)
         };
         assert!(remembered(), "commits raced the fold");
-        // Commits stop after one more. The optimize after it still races and
-        // has only their layers to fold, so it folds nothing; the one after
-        // finds no commit since: the table is quiet and the race forgotten.
+        // Commits stop after one more:
+        //  - the next optimize still treats the table as racing and, with only their layers due,
+        //    folds nothing,
+        //  - the one after sees no commit since, so the table is quiet and forgotten.
         racing.store(false, Ordering::SeqCst);
         commit_small(&st, "last");
         let at = |st: &crate::supertable::Supertable| {
@@ -16608,11 +16586,10 @@ mod tests {
         assert_eq!(rebase(&longer, &prior, &current), None);
     }
 
-    /// A fold that renumbers nothing replaces its layers wherever commits
-    /// left them: layers commits added after them, or folded among
-    /// themselves after them, stay as they are.
     #[test]
     fn a_fold_applies_as_an_edit_around_what_commits_added_and_folded() {
+        // A fold of layers 1 and 2 into 9, applied after commits changed the index around them.
+        // This test pins that only 1 and 2 are replaced, whatever commits did around them.
         let prior = tagged_root(&[1, 2, 3, 4], &[0, 1, 2, 3]);
         // The fold took layers 1 and 2.
         let base = tagged_root(&[1, 2, 3, 4], &[0, 9, 3]);
@@ -16638,10 +16615,10 @@ mod tests {
         assert_eq!(apply_fold(&base, &prior, &prior, false), Some(base));
     }
 
-    /// A fold that dropped a layer of dead superfiles unread, or left the
-    /// layer at its run's edge as it was, replaces only the layers it changed.
     #[test]
     fn a_fold_applies_as_an_edit_of_only_the_layers_it_changed() {
+        // A fold that left its first layer as it was and dropped a layer of removed superfiles.
+        // This test pins that only the dropped layer goes.
         let prior = tagged_root(&[1, 2, 3, 4], &[0, 1, 2, 3]);
         // The fold kept layer 1 as it was and dropped layer 2.
         let base = tagged_root(&[1, 2, 3, 4], &[0, 1, 3]);
@@ -16658,10 +16635,10 @@ mod tests {
         );
     }
 
-    /// A fold whose layers commits folded, or that a root not built on its
-    /// prior no longer lists, has to be folded again.
     #[test]
     fn a_fold_does_not_apply_once_commits_folded_its_layers() {
+        // This test pins that a fold is made again once its layers are gone, split, or the
+        // superfile list was rebuilt.
         let prior = tagged_root(&[1, 2, 3, 4], &[0, 1, 2, 3]);
         let base = tagged_root(&[1, 2, 3, 4], &[0, 9, 3]);
         // Commits folded 2 and 3 into 8: layer 2, one the fold read, is gone.
@@ -16675,10 +16652,10 @@ mod tests {
         assert_eq!(apply_fold(&base, &prior, &rebuilt, false), None);
     }
 
-    /// A fold that renumbered applies only with the commits' layers added
-    /// after it, its list padded so their ordinals hold.
     #[test]
     fn a_renumbering_fold_applies_with_the_commits_layers_after_it() {
+        // A renumbering fold gets the commits' layers appended, its superfile list padded with
+        // blanks so their positions still point at the right superfiles.
         let prior = tagged_root(&[1, 2, 3, 4], &[0, 1]);
         let base = tagged_root(&[2, 3], &[9]);
         let current = tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 1, 2, 3]);
@@ -16691,11 +16668,10 @@ mod tests {
         assert_eq!(apply_fold(&base, &prior, &folded, true), None);
     }
 
-    /// Commits fold layers up to [`commit_layer_max`] and never one past
-    /// it, nor across one: seven small layers behind a larger one stay as
-    /// they are, though eight layers of these sizes fit one slice.
     #[test]
     fn commits_never_fold_a_layer_past_the_commit_size() {
+        // 7 small layers and one just above `commit_layer_max`, which together fit one slice.
+        // This test pins that commits fold up to the line and never above or across it.
         let policy = BuildPolicy::default();
         let max = commit_layer_max(policy.slice_target_bytes);
         let small = |i: u64| sized_layer(1024 + i);
@@ -16711,8 +16687,7 @@ mod tests {
         at_line.push(sized_layer(max));
         let (runs, _) = tail_folds(&at_line, at_line.len(), &policy);
         assert_eq!(runs, vec![0..FOLD_FAN_OUT]);
-        // Small layers on both sides of a larger one fold only among their
-        // own side's: eight after it fold, four and four do not.
+        // Small layers on both sides of a bigger one: 8 after it fold, 4 and 4 do not.
         let mut eight_after = vec![sized_layer(max + 1)];
         eight_after.extend((0..8).map(small));
         let (runs, _) = tail_folds(&eight_after, eight_after.len(), &policy);
@@ -16727,12 +16702,12 @@ mod tests {
         );
     }
 
-    /// A stream of like-sized commits folds as it did before commits had a
-    /// size limit: layer for layer, after every commit. And the newest run of
-    /// layers an optimize fold racing them leaves to commits stays short,
-    /// as commits fold every layer in it.
     #[test]
     fn like_sized_commits_fold_as_without_a_size_limit() {
+        // 2000 commits of one size, for sizes below, at and above `commit_layer_max`.
+        //  - after every commit, the layers match folding with no size limit,
+        //  - the small layers left to commits stay at most 8 per size level.
+        // This test pins that the limit changes nothing for like-sized commits.
         let policy = BuildPolicy::default();
         let max = commit_layer_max(policy.slice_target_bytes);
         // The fold `tail_folds` makes without the size limit.
@@ -16762,8 +16737,7 @@ mod tests {
             3 << 20,
         ] {
             let (mut with, mut without) = (Vec::new(), Vec::new());
-            // Levels of like-sized layers commits fold: up to 8 each, and the
-            // commit's own layer.
+            // Size levels commits fold: each holds up to 8 layers, plus the commit's own layer.
             let levels = (0..).take_while(|&k| commit << (3 * k) <= max).count();
             for _ in 0..2000 {
                 with.push(sized_layer(commit));
@@ -16781,10 +16755,10 @@ mod tests {
         }
     }
 
-    /// An optimize fold racing commits leaves them the newest run of
-    /// layers up to [`commit_layer_max`], and folds the ones before it.
     #[test]
     fn an_optimize_fold_racing_commits_leaves_them_their_layers() {
+        // 10 big layers, then 12 small ones.
+        // This test pins that optimize folds only the big ones while commits race it.
         let max = commit_layer_max(SLICE_TARGET_BYTES);
         let mut layers: Vec<Layer> = (0..10).map(|i| sized_layer(max + 1 + i)).collect();
         layers.extend((0..12).map(|i| sized_layer(1024 + i)));
@@ -16798,7 +16772,7 @@ mod tests {
         let racing = plan_fold_at_optimize(&root, &live, u64::MAX, budget, false, Some(max))
             .expect("a fold is due");
         assert_eq!(racing.run, 0..10);
-        // Alone on the table, it may take the small layers too.
+        // With no commits racing, it may take the small layers too.
         let alone = plan_fold_at_optimize(&root, &live, u64::MAX, budget, false, None)
             .expect("a fold is due");
         assert!(alone.run.end > 10, "{:?}", alone.run);

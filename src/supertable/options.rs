@@ -711,9 +711,7 @@ pub struct SupertableOptions {
     /// files. Shared by every copy of the options, as the flag above.
     #[cfg(test)]
     pub(crate) writes_json_path_without_positions: Arc<std::sync::atomic::AtomicBool>,
-    /// Bytes the term index cuts its slices at, in place of the default,
-    /// so a test reaches layers past what a commit folds with a few
-    /// hundred titles.
+    /// Term index slice size for tests, so a few hundred titles make a layer too big for commits.
     #[cfg(test)]
     pub(crate) term_index_slice_target_bytes: Option<usize>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
