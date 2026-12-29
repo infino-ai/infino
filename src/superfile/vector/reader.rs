@@ -2812,7 +2812,7 @@ impl VectorReader {
             })
             .transpose()?;
         Ok(Sq8IvfMergeInput {
-            sub: sub.as_ref().to_vec(),
+            sub,
             dim,
             n_cent: col.n_cent as usize,
             n_docs: col.n_docs,
@@ -2834,6 +2834,7 @@ impl VectorReader {
 
     /// Sync materialize of one packed cell's IVF rows (eager / resident
     /// sources only — compaction opens inputs eagerly).
+    #[cfg(test)]
     pub(crate) fn materialized_cell_rows_at(
         &self,
         col_idx: usize,

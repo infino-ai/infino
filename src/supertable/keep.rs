@@ -246,7 +246,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c(
         "SupertableOptions",
         "gapped_id_placement_cache",
-        Dropped("each superfile's ids, read from it and sorted for lookup; emptied"),
+        Dropped("how each superfile's rows are found by id, its ids included; emptied"),
     ),
     c(
         "SupertableOptions",

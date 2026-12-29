@@ -27,14 +27,12 @@
 //! re-spliced with [`encode_encoded_rows`], never decoded to full fp32 corpora.
 
 use std::{
-    cell::RefCell,
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashMap, HashSet},
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicU32, Ordering as AtomicOrdering},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -1083,18 +1081,12 @@ const WIDTH_LAW_QUERY_SLOT_BYTES: usize =
 /// a thread starts and a second accumulator merges.
 const WIDTH_LAW_ROWS_PER_SCORE_WORKER: usize = 64 * 1024;
 
-/// How many workers score a cell of `rows` rows while `cells_running`
-/// cells, this one included, score or build on `threads`: one per
-/// [`WIDTH_LAW_ROWS_PER_SCORE_WORKER`] rows, at least one and at most the
-/// cell's even share of the threads.
-pub(crate) fn width_law_score_workers(rows: usize, threads: usize, cells_running: usize) -> usize {
-    let share = threads / cells_running.max(1);
-    (rows / WIDTH_LAW_ROWS_PER_SCORE_WORKER).clamp(1, share.max(1))
+/// How many workers score a cell of `rows` rows on a pool of `threads`:
+/// one per [`WIDTH_LAW_ROWS_PER_SCORE_WORKER`] rows, at least one and at
+/// most `threads`.
+pub(crate) fn width_law_score_workers(rows: usize, threads: usize) -> usize {
+    (rows / WIDTH_LAW_ROWS_PER_SCORE_WORKER).clamp(1, threads.max(1))
 }
-
-/// How long a scoring worker past its cell's share waits before it looks
-/// again.
-const WIDTH_LAW_SCORE_PAUSE: Duration = Duration::from_millis(5);
 
 /// Most memory one worker of [`WidthLawCalibration::score_cell`] holds at
 /// once, scoring a cell of `rows` rows of `dim` dimensions decoded at
@@ -1883,6 +1875,8 @@ pub(crate) struct ScoreProfile {
     pub(crate) estimate: Duration,
     /// Dequantize plus one exact distance per query, per row.
     pub(crate) exact: Duration,
+    /// Workers that found rows to score.
+    pub(crate) workers: usize,
 }
 
 /// A clock read for [`ScoreProfile`]; `None` unless detailed tracing is
@@ -1932,21 +1926,6 @@ impl SpillChunks {
             rows: spill.n_rows(),
             remaining: spill.n_rows(),
         }))
-    }
-}
-
-/// Leaves no rows for the other scoring workers when its worker unwinds, so
-/// none waits for rows nobody will score.
-struct ReleaseOnPanic<'a>(&'a Mutex<SpillChunks>);
-
-impl Drop for ReleaseOnPanic<'_> {
-    fn drop(&mut self) {
-        if thread::panicking() {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remaining = 0;
-        }
     }
 }
 
@@ -2132,20 +2111,18 @@ impl WidthLawCalibration {
     /// merge the cell into [`Self::tops`]. Returns where the time went,
     /// summed over the workers.
     ///
-    /// The calling thread scores, and before each of its chunks asks `share`
-    /// how many workers may: it starts more, up to `most`, when the share has
-    /// grown. A worker past the share waits and asks again, so the cell takes
-    /// back threads other cells give up. The extra workers are plain threads,
-    /// not the pool's, and it makes no rayon call, so no thread of it waits
-    /// in the pool and picks up another cell's build. Beside the spill
+    /// `workers` workers score it in parallel on the calling thread's rayon
+    /// pool. One runs only when a thread of the pool is free, so scoring
+    /// never runs on more threads than the pool has, and one that starts
+    /// after the rows run out scores nothing. Beside the spill
     /// reader's own buffers, each worker holds [`width_law_scoring_bytes`] at
-    /// most, waiting or not.
+    /// most. While the calling thread waits for the last chunks it may run
+    /// other work of the pool, whose memory its caller has already charged.
     pub(crate) fn score_cell(
         &self,
         cell: u32,
         spill: &SpilledCellRows,
-        most: usize,
-        share: impl Fn() -> usize + Sync,
+        workers: usize,
     ) -> Result<ScoreProfile, BuildError> {
         let Some(frozen) = self.frozen.as_ref() else {
             return Err(BuildError::Store(
@@ -2159,47 +2136,25 @@ impl WidthLawCalibration {
         let members = self.pool_members(cell);
         profile.pool_queries = members.len();
         let chunks = SpillChunks::new(spill)?;
-        let share = &share;
-        let score = |turn: &dyn Fn() -> bool| {
+        let score = || {
             let mut worker_profile = ScoreProfile::default();
-            self.score_spill(frozen, cell, &chunks, &members, &mut worker_profile, turn)
+            self.score_spill(frozen, cell, &chunks, &members, &mut worker_profile)
                 .map(|scored| (scored, worker_profile))
         };
-        let scored: Vec<Result<(ScoreAccumulator, ScoreProfile), BuildError>> =
-            thread::scope(|scope| {
-                let extra = RefCell::new(Vec::new());
-                // The calling thread always scores. A thread the system
-                // cannot start leaves its rows to the workers that did.
-                let grow = || {
-                    let mut extra = extra.borrow_mut();
-                    let allowed = share().clamp(1, most.max(1));
-                    while extra.len() + 1 < allowed {
-                        let index = extra.len() + 1;
-                        let active = move || index < share().max(1);
-                        let Ok(worker) = thread::Builder::new()
-                            .name("width-law-score".into())
-                            .spawn_scoped(scope, move || score(&active))
-                        else {
-                            break;
-                        };
-                        extra.push(worker);
-                    }
-                    true
-                };
-                let mut scored = vec![score(&grow)];
-                scored.extend(extra.into_inner().into_iter().map(|worker| {
-                    worker
-                        .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                }));
-                scored
-            });
-        // Merge only a cell every worker scored to its end.
-        let scored = scored.into_iter().collect::<Result<Vec<_>, _>>()?;
+        // Merge only a cell every worker scored to its end: an error or a
+        // panic re-raised by the collect leaves nothing merged.
+        let scored = (0..workers.max(1))
+            .into_par_iter()
+            .map(|_| score())
+            .collect::<Result<Vec<_>, _>>()?;
         for (accumulator, worker_profile) in scored {
             profile.read += worker_profile.read;
             profile.estimate += worker_profile.estimate;
             profile.exact += worker_profile.exact;
+            let Some(accumulator) = accumulator else {
+                continue;
+            };
+            profile.workers += 1;
             let partial = accumulator
                 .partial
                 .into_iter()
@@ -2211,9 +2166,9 @@ impl WidthLawCalibration {
     }
 
     /// One [`Self::score_cell`] worker: takes chunks from `chunks` until none
-    /// are left, and scores them into an accumulator of its own. It asks
-    /// `turn` before each chunk, outside the lock, and while it says no takes
-    /// none and waits. A worker that fails leaves no rows for the others.
+    /// are left, and scores them into an accumulator of its own, made at its
+    /// first chunk. `None` if it found no rows left. A worker that fails
+    /// leaves no rows for the others.
     fn score_spill(
         &self,
         frozen: &WidthLawQueries,
@@ -2221,22 +2176,14 @@ impl WidthLawCalibration {
         chunks: &Mutex<SpillChunks>,
         members: &[usize],
         profile: &mut ScoreProfile,
-        turn: &dyn Fn() -> bool,
-    ) -> Result<ScoreAccumulator, BuildError> {
-        let _release = ReleaseOnPanic(chunks);
-        let mut accumulator = ScoreAccumulator::new(frozen.ids.len(), self.dim);
+    ) -> Result<Option<ScoreAccumulator>, BuildError> {
+        let mut scored: Option<ScoreAccumulator> = None;
         let mut prefix_partial: Vec<Vec<PrefixCand>> = Vec::new();
         loop {
-            let takes = turn();
             let rows = {
                 let mut chunks = chunks.lock().unwrap_or_else(PoisonError::into_inner);
                 if chunks.remaining == 0 {
                     break;
-                }
-                if !takes {
-                    drop(chunks);
-                    thread::sleep(WIDTH_LAW_SCORE_PAUSE);
-                    continue;
                 }
                 let read_t0 = profile_clock();
                 let want = WIDTH_LAW_SCORE_CHUNK.min(chunks.remaining);
@@ -2259,6 +2206,8 @@ impl WidthLawCalibration {
                 chunks.remaining -= rows.len();
                 rows
             };
+            let accumulator =
+                scored.get_or_insert_with(|| ScoreAccumulator::new(frozen.ids.len(), self.dim));
             let mut sink = ScoreSink {
                 partial: &mut accumulator.partial,
                 hist_local: &mut accumulator.hist_local,
@@ -2275,7 +2224,7 @@ impl WidthLawCalibration {
                 None,
             );
         }
-        Ok(accumulator)
+        Ok(scored)
     }
 
     /// [`Self::score_cell`] for already-materialized rows: an exhaustive fp32
@@ -3558,7 +3507,7 @@ mod tests {
     use std::{
         fs,
         path::Path,
-        sync::{Arc, atomic::AtomicUsize, mpsc},
+        sync::{Arc, Barrier, Condvar},
     };
 
     use bytes::Bytes;
@@ -3782,31 +3731,12 @@ mod tests {
             for workers in [1, 3, 8] {
                 let chunked = build();
                 chunked
-                    .score_cell(cell, &spill, workers, || workers)
+                    .score_cell(cell, &spill, workers)
                     .expect("score_cell");
                 let case = format!("{metric:?}, {workers} workers");
                 assert_eq!(sorted_tops(&single), sorted_tops(&chunked), "{case}");
                 assert_eq!(hists, estimate_hists(&chunked), "{case}");
             }
-            // A share that drops to one and comes back while the cell
-            // scores: the workers past it wait, then score again.
-            let asked = AtomicUsize::new(0);
-            let varying = build();
-            varying
-                .score_cell(cell, &spill, 3, || {
-                    if asked.fetch_add(1, AtomicOrdering::Relaxed) % 8 < 4 {
-                        1
-                    } else {
-                        3
-                    }
-                })
-                .expect("score_cell");
-            assert_eq!(
-                sorted_tops(&single),
-                sorted_tops(&varying),
-                "{metric:?} varying"
-            );
-            assert_eq!(hists, estimate_hists(&varying), "{metric:?} varying");
         }
     }
 
@@ -3961,9 +3891,7 @@ mod tests {
                         let workers = if reversed { 3 } else { 1 };
                         pool.install(|| {
                             order.par_iter().try_for_each(|(cell, spill)| {
-                                scored
-                                    .score_cell(*cell, spill, workers, || workers)
-                                    .map(|_| ())
+                                scored.score_cell(*cell, spill, workers).map(|_| ())
                             })
                         })
                         .expect("score_cell");
@@ -3999,26 +3927,59 @@ mod tests {
     }
 
     /// A cell is split only past a worker's worth of rows, and never across
-    /// more than its even share of the threads, so the cells running at once
-    /// hold no more threads than there are, or one each when they outnumber
-    /// the threads.
+    /// more workers than the pool has threads.
     #[test]
-    fn a_cell_takes_a_worker_per_share_of_rows() {
+    fn a_cell_takes_a_worker_per_rows_up_to_the_pool() {
         let rows = WIDTH_LAW_ROWS_PER_SCORE_WORKER;
-        assert_eq!(width_law_score_workers(rows - 1, 16, 1), 1);
-        assert_eq!(width_law_score_workers(4 * rows, 16, 1), 4);
-        assert_eq!(width_law_score_workers(64 * rows, 16, 1), 16);
-        assert_eq!(width_law_score_workers(64 * rows, 16, 2), 8);
-        assert_eq!(width_law_score_workers(64 * rows, 16, 3), 5);
-        assert_eq!(width_law_score_workers(64 * rows, 16, 40), 1);
-        assert_eq!(width_law_score_workers(64 * rows, 0, 0), 1);
-        for cells_running in 1..=40 {
-            let held = cells_running * width_law_score_workers(64 * rows, 16, cells_running);
-            assert!(
-                held <= 16.max(cells_running),
-                "{cells_running} cells hold {held}"
-            );
+        assert_eq!(width_law_score_workers(rows - 1, 16), 1);
+        assert_eq!(width_law_score_workers(4 * rows, 16), 4);
+        assert_eq!(width_law_score_workers(64 * rows, 16), 16);
+        assert_eq!(width_law_score_workers(64 * rows, 0), 1);
+    }
+
+    /// A cell scores only on threads of its pool that are free: with every
+    /// other thread busy, the calling thread scores every chunk itself.
+    #[test]
+    fn a_cell_scores_only_on_free_threads_of_its_pool() {
+        const DIM: usize = 8;
+        const ROWS: usize = WIDTH_LAW_SCORE_CHUNK * 16;
+        let query_rows = calibration_query_rows(DIM, 4);
+        let grid = axis_grid(4, DIM, ROWS);
+        let rows: Vec<MaterializedIvfRow> = (0..ROWS)
+            .map(|i| calibration_row(DIM, (i + 1) as i128, 0, (i * 13) as u32))
+            .collect();
+        let mut cal = WidthLawCalibration::new(DIM, Metric::L2Sq, shipped_target_recall());
+        for qr in &query_rows {
+            cal.offer(qr);
         }
+        cal.freeze(&grid, 0x1234_5678, RERANK_LAW_POOL_CELLS);
+        let directory = tempdir().expect("tempdir");
+        let spill = spill_cell(directory.path(), 0, DIM, &rows);
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+        // Three of the four threads run jobs that wait, as compaction's would,
+        // until the cell is scored. The barrier holds until all three run.
+        let started = Arc::new(Barrier::new(4));
+        let released = Arc::new((Mutex::new(false), Condvar::new()));
+        for _ in 0..3 {
+            let (started, released) = (Arc::clone(&started), Arc::clone(&released));
+            pool.spawn(move || {
+                started.wait();
+                let (done, wake) = &*released;
+                let mut done = done.lock().expect("released");
+                while !*done {
+                    done = wake.wait(done).expect("released");
+                }
+            });
+        }
+        started.wait();
+        let profile = pool.install(|| cal.score_cell(0, &spill, 4));
+        let (done, wake) = &*released;
+        *done.lock().expect("released") = true;
+        wake.notify_all();
+        assert_eq!(profile.expect("score_cell").workers, 1);
     }
 
     /// A cell holds at most what is set aside for its rows, a small cell is
@@ -4057,15 +4018,9 @@ mod tests {
             let spill = spill_cell(directory.path(), 0, DIM, &rows);
             let chunks = SpillChunks::new(&spill).expect("spill reader");
             let accumulator = cal
-                .score_spill(
-                    frozen,
-                    0,
-                    &chunks,
-                    &members,
-                    &mut ScoreProfile::default(),
-                    &|| true,
-                )
-                .expect("score_spill");
+                .score_spill(frozen, 0, &chunks, &members, &mut ScoreProfile::default())
+                .expect("score_spill")
+                .expect("the cell has rows");
             assert_eq!(accumulator.partial.len(), WIDTH_LAW_QUERY_SAMPLE);
             let per_query = width_law_query_score_bytes(n_rows) as u64;
             // The map's buckets, at most twice its capacity, each an entry and
@@ -4103,53 +4058,6 @@ mod tests {
                 "{n_rows} rows: the accumulator holds {held_in_all} bytes, {set_aside} set aside"
             );
         }
-    }
-
-    /// A worker that panics while the others wait for their share frees them,
-    /// so the panic reaches the caller instead of the cell hanging.
-    #[test]
-    fn a_panicking_worker_frees_the_waiting_ones() {
-        const DIM: usize = 8;
-        const ROWS: usize = WIDTH_LAW_SCORE_CHUNK * 4;
-        let query_rows = calibration_query_rows(DIM, 4);
-        let grid = axis_grid(4, DIM, ROWS);
-        let rows: Vec<MaterializedIvfRow> = (0..ROWS)
-            .map(|i| calibration_row(DIM, (i + 1) as i128, 0, (i * 13) as u32))
-            .collect();
-        let mut cal = WidthLawCalibration::new(DIM, Metric::L2Sq, shipped_target_recall());
-        for qr in &query_rows {
-            cal.offer(qr);
-        }
-        cal.freeze(&grid, 0x1234_5678, RERANK_LAW_POOL_CELLS);
-        let directory = tempdir().expect("tempdir");
-        let spill = spill_cell(directory.path(), 0, DIM, &rows);
-        // The calling thread, worker 0, starts two workers on its first turn,
-        // then panics on its next. A share of one keeps the two waiting.
-        // On its own thread with a timeout, so a hang fails with a message.
-        let (done, finished) = mpsc::channel();
-        thread::spawn(move || {
-            let turns = AtomicUsize::new(0);
-            let share = || {
-                if thread::current().name() == Some("width-law-score") {
-                    1
-                } else if turns.fetch_add(1, AtomicOrdering::Relaxed) == 0 {
-                    3
-                } else {
-                    panic!("worker 0 fails")
-                }
-            };
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                cal.score_cell(0, &spill, 3, share)
-            }));
-            let merged_nothing = sorted_tops(&cal).iter().all(Vec::is_empty);
-            drop(directory);
-            done.send((outcome.is_err(), merged_nothing)).expect("send");
-        });
-        assert_eq!(
-            finished.recv_timeout(Duration::from_secs(30)),
-            Ok((true, true)),
-            "the panic reaches the caller with nothing merged, not a hang"
-        );
     }
 
     /// A spill that cannot be opened, or that ends before its rows do, is an
@@ -4191,10 +4099,7 @@ mod tests {
                     spill.remove_files();
                 }
                 let case = format!("truncated {truncated}, {workers} workers");
-                assert!(
-                    cal.score_cell(0, &spill, workers, || workers).is_err(),
-                    "{case}"
-                );
+                assert!(cal.score_cell(0, &spill, workers).is_err(), "{case}");
                 assert!(
                     sorted_tops(&cal).iter().all(Vec::is_empty),
                     "{case}: nothing of the cell is merged"
@@ -4476,9 +4381,7 @@ mod tests {
                     writer.append(row).expect("spill row");
                 }
                 let spill = writer.finish().expect("finish spill");
-                let profile = cal_c
-                    .score_cell(*cell, &spill, 1, || 1)
-                    .expect("score_cell");
+                let profile = cal_c.score_cell(*cell, &spill, 1).expect("score_cell");
                 assert_eq!(profile.pool_queries, cal_c.pool_members(*cell).len());
                 pooled_cells += usize::from(profile.pool_queries > 0);
             }

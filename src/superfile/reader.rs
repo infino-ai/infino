@@ -577,7 +577,7 @@ struct RangeRegionLocation {
 /// Parquet row order (every writer builds it from the same rows, in the same
 /// order, as the Parquet body). Decoding it is CPU over the rows asked for,
 /// so it is a step of its own that the caller runs where CPU work belongs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct IdSidecar {
     bytes: Bytes,
     packed: bool,
@@ -646,6 +646,33 @@ impl IdSidecar {
             i128::from_le_bytes(raw)
         }));
         Ok(out)
+    }
+
+    /// The lowest row holding each of `wanted` (ascending, distinct), `None`
+    /// for an id the file does not hold. Packed sidecars only: a raw one, or
+    /// a block that does not decode, is [`ReadError::MalformedKv`].
+    pub(crate) fn find(&self, wanted: &[i128]) -> Result<Vec<Option<u32>>, ReadError> {
+        if !self.packed {
+            return Err(ReadError::MalformedKv(
+                "a raw stable-id sidecar has no blocks to search".into(),
+            ));
+        }
+        PackedIds::open(&self.bytes, self.n_docs as usize)
+            .map_err(ReadError::MalformedKv)?
+            .find(wanted)
+            .ok_or_else(|| {
+                ReadError::MalformedKv("a block of the stable-id sidecar is malformed".into())
+            })
+    }
+
+    /// This sidecar over a copy of its bytes, so holding it does not hold
+    /// the buffer or mapping it was cut from.
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            bytes: Bytes::copy_from_slice(&self.bytes),
+            packed: self.packed,
+            n_docs: self.n_docs,
+        }
     }
 
     /// Every row's `_id`, in row order, checked against what the footer
@@ -2603,6 +2630,12 @@ impl SuperfileReader {
             });
         }
         Ok(Some(loc.with_bytes(bytes, self.n_docs)))
+    }
+
+    /// Whether the stable-id sidecar can be read again without a download.
+    pub(crate) fn id_sidecar_is_local(&self) -> bool {
+        self.id_sidecar
+            .is_some_and(|loc| self.byte_source().is_local(loc.offset, loc.len))
     }
 
     /// Whether a read of `local_doc_ids` from `id_column` should fetch the

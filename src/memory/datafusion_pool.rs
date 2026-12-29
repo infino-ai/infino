@@ -48,8 +48,8 @@ use datafusion::{
         session_state::SessionStateBuilder,
     },
     physical_optimizer::{
-        PhysicalOptimizerRule, optimizer::PhysicalOptimizer,
-        projection_pushdown::ProjectionPushdown,
+        PhysicalOptimizerRule, aggregate_statistics::AggregateStatistics,
+        optimizer::PhysicalOptimizer, projection_pushdown::ProjectionPushdown,
     },
     prelude::{SessionConfig, SessionContext},
 };
@@ -60,6 +60,7 @@ use crate::{
     storage::error_chain,
     supertable::{
         query::{
+            aggregate_statistics::AggregateStatisticsWithoutJoins,
             filter_in_scan::FilterIntoCachedScan,
             id_order::IdOrderUnderTopK,
             join_build_size::{RightSizeJoinBuild, RightSizeSortInput},
@@ -360,7 +361,14 @@ pub(crate) fn budgeted_session_context(
     //  - `ReadAheadUnderLimit` last, once DataFusion has placed every limit,
     //    to mark the scans a `LIMIT` or top-k can stop early, so their
     //    read-ahead holds to what they read.
+    // And one of DataFusion's is swapped for our own: `AggregateStatistics`
+    // becomes `AggregateStatisticsWithoutJoins`, so an aggregate over a join
+    // is not answered from statistics the join copied from its inputs.
     let mut rules = PhysicalOptimizer::new().rules;
+    let replaced = AggregateStatistics::new();
+    if let Some(rule) = rules.iter_mut().find(|rule| rule.name() == replaced.name()) {
+        *rule = Arc::new(AggregateStatisticsWithoutJoins);
+    }
     let pushdown = ProjectionPushdown::new();
     let pushed = rules.iter().position(|rule| rule.name() == pushdown.name());
     let pushed = pushed.ok_or_else(|| {

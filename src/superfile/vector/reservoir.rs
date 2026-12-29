@@ -106,11 +106,14 @@ const PARTITION_SAMPLE_ROW_FRACTION_DIVISOR: usize = 4;
 
 /// K-means training sample for a **per-partition sub-build** (the drain's
 /// per-cell IVF build): *points per centroid* (`mult × n_cent`), floored
-/// at one `mult` for tiny `n_cent` and sharing the upper cap; the caller
-/// bounds it by the row count (`.min(n_docs)`). Partitions past
+/// at one `mult` for tiny `n_cent`; the caller bounds it by the row count
+/// (`.min(n_docs)`). Partitions past
 /// [`PARTITION_SAMPLE_ROW_FRACTION_THRESHOLD_ROWS`] raise the sample to a
 /// quarter of their rows so the fine-run distribution stays balanced at
 /// 100M-scale cell sizes (see the threshold's doc for both measurements).
+/// The upper cap bounds that quarter, not the points per centroid: a cell
+/// of tens of thousands of clusters trains each on as many rows as a small
+/// cell does.
 ///
 /// Unlike [`default_kmeans_sample_size`] there is no absolute
 /// representativeness floor — that floor suits the global build over the
@@ -126,11 +129,19 @@ pub fn partition_kmeans_sample_size(n_cent: usize, n_rows: usize) -> usize {
     };
     let per_centroid = mult.saturating_mul(n_cent);
     let sample = if n_rows > PARTITION_SAMPLE_ROW_FRACTION_THRESHOLD_ROWS {
-        per_centroid.max(n_rows / PARTITION_SAMPLE_ROW_FRACTION_DIVISOR)
+        let fraction = n_rows / PARTITION_SAMPLE_ROW_FRACTION_DIVISOR;
+        per_centroid.max(fraction.min(KMEANS_SAMPLE_SIZE_CAP))
     } else {
         per_centroid
     };
-    sample.clamp(mult, KMEANS_SAMPLE_SIZE_CAP)
+    sample.max(mult)
+}
+
+/// About the most rows that training the cells of a `n_rows`-row merge samples
+/// at once: the row fraction an oversized partition trains on. Small cells
+/// sample less.
+pub(crate) fn training_rows_at_most(n_rows: usize) -> usize {
+    n_rows / PARTITION_SAMPLE_ROW_FRACTION_DIVISOR
 }
 
 /// Online reservoir for f32 vector samples.
@@ -327,10 +338,15 @@ mod tests {
         assert_eq!(partition_kmeans_sample_size(92, 97_656), 97_656 / 4);
         // Just under the threshold: still flat.
         assert_eq!(partition_kmeans_sample_size(64, 65_536), 64 * 64);
-        // Enormous partitions still cap.
+        // The row fraction of an enormous partition is capped.
         assert_eq!(
             partition_kmeans_sample_size(4_096, 40_000_000),
             KMEANS_SAMPLE_SIZE_CAP
+        );
+        // Rows per centroid are not: many clusters train on as many each.
+        assert_eq!(
+            partition_kmeans_sample_size(31_000, 40_000_000),
+            31_000 * KMEANS_SAMPLE_NCENT_MULT
         );
     }
 
