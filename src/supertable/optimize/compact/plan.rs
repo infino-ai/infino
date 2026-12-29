@@ -1382,7 +1382,18 @@ pub(in crate::supertable::optimize::compact) mod tests {
             };
             select_size_tiered(&segs, &cfg, &memory)
         };
-        let rows_take = 2 * ROWS * INDEXED_MERGE_ROW_BYTES;
+        let mapped = MergeMemory {
+            indexed: true,
+            reclaimable: true,
+            ..MergeMemory::default()
+        };
+        let input_bytes: u64 = segs.iter().map(|s| s.size_bytes).sum();
+        let output_bytes = segs.iter().map(SuperfileStats::live_bytes).sum();
+        let rows_take = mapped.footprint(input_bytes, output_bytes, 2 * ROWS, 2 * ROWS, segs.len());
+        assert!(
+            rows_take < input_bytes,
+            "guard: the rows take less than the files"
+        );
         let jobs = plan(rows_take);
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].inputs, vec![Uuid::from_u128(0), Uuid::from_u128(1)]);
@@ -2496,6 +2507,87 @@ pub(in crate::supertable::optimize::compact) mod tests {
         assert_eq!(jobs.len(), 1, "the rewrite is planned: {jobs:?}");
         assert_eq!(jobs[0].inputs, vec![file.superfile_id]);
         assert_eq!(expected_merge_footprint(&jobs[0], &memory), by_stored);
+    }
+
+    /// A size-tiered merge of mostly deleted superfiles is counted by every row it stores, as
+    /// the planner counted it, not by its live rows alone.
+    #[test]
+    fn a_size_tiered_merge_of_mostly_deleted_files_is_sized_by_its_stored_rows() {
+        let segs = [seg(1, 2, 1_000, 950), seg(2, 2, 1_000, 950)];
+        let memory = MergeMemory::default();
+        let jobs = select_size_tiered(&segs, &default_cfg(), &memory);
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        let job = &jobs[0];
+        let held = |rows| {
+            memory.footprint(
+                job.input_bytes,
+                job.estimated_output_bytes,
+                job.live_docs,
+                rows,
+                job.inputs.len(),
+            )
+        };
+        let stored = segs.iter().map(|s| s.n_docs).sum();
+        assert!(
+            held(job.live_docs) > held(stored),
+            "guard: live rows alone size it larger"
+        );
+        assert_eq!(expected_merge_footprint(job, &memory), held(stored));
+    }
+
+    /// A vector table's merge through mapped files holds its cells' training rows and what it
+    /// charges the connection budget, each once, and not its files.
+    #[test]
+    fn a_mapped_merge_holds_its_training_rows_and_its_charge_but_not_its_files() {
+        /// One full-precision vector.
+        const VECTOR_BYTES: u64 = 3_072;
+        /// Live rows of the merge.
+        const ROWS: u64 = 4_000_000;
+        /// Rows its inputs store, deleted ones among them.
+        const STORED_ROWS: u64 = 2 * ROWS;
+        /// What its inputs store.
+        const INPUT_BYTES: u64 = 1 << 30;
+        /// What it writes.
+        const OUTPUT_BYTES: u64 = 1 << 29;
+        let indexed = MergeMemory {
+            indexed: true,
+            ..MergeMemory::default()
+        };
+        let training = MergeMemory {
+            training_row_bytes: VECTOR_BYTES,
+            ..indexed
+        };
+        let mapped = MergeMemory {
+            reclaimable: true,
+            ..indexed
+        };
+        let both = MergeMemory {
+            reclaimable: true,
+            ..training
+        };
+        let held =
+            |memory: MergeMemory| memory.footprint(INPUT_BYTES, OUTPUT_BYTES, ROWS, STORED_ROWS, 1);
+        let widths = InputWidths {
+            input_rows: Some(STORED_ROWS),
+            ..InputWidths::default()
+        };
+        let charged = indexed.charge(ROWS, 1, INPUT_BYTES, None, widths);
+        assert!(charged > 0, "guard: an indexed merge charges its maps");
+        assert_eq!(
+            held(mapped),
+            charged,
+            "a mapped merge holds its charge alone"
+        );
+        assert_eq!(
+            held(indexed) - held(mapped),
+            INPUT_BYTES + OUTPUT_BYTES,
+            "and not its files"
+        );
+        assert_eq!(
+            held(both) - held(mapped),
+            ROWS / 4 * VECTOR_BYTES,
+            "beside its training rows"
+        );
     }
 
     /// What a reclaim writes has no deleted rows, so the next pass never
