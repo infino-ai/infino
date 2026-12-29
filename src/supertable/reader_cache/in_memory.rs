@@ -936,16 +936,19 @@ mod tests {
     /// the reader reports its loads to another table's readers, which watched it first.
     #[tokio::test]
     async fn past_the_bound_a_load_not_reported_is_shed() {
-        // Two readers, the newer loading its bounds unreported. A byte asked of the readers:
+        // Two readers, the newer loading its bounds unreported, then a third kept past a bound
+        // of two readers and a half:
         //  - the load is not charged, so nothing knows the newer holds query data;
-        //  - the release still sheds it, and the newer stays kept with its metadata.
+        //  - the keep still sheds it, and the newer stays kept with its metadata.
         let bytes = minimal_superfile_bytes();
-        let sources = [(); 2].map(|()| Superfile::new(bytes.clone(), false));
+        let sources = [(); 3].map(|()| Superfile::new(bytes.clone(), false));
         let older = lazy_reader(&sources[0]).await;
         let newer = lazy_reader(&sources[1]).await;
+        let third = lazy_reader(&sources[2]).await;
+        let whole = older.held_bytes();
         let elsewhere = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
         elsewhere.keep(fresh_uri(), Arc::clone(&newer));
-        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
+        let kept = KeptLazyReaders::new(2 * whole + whole / 2);
         let (uo, un) = (fresh_uri(), fresh_uri());
         kept.keep(uo, Arc::clone(&older));
         kept.keep(un, Arc::clone(&newer));
@@ -953,7 +956,7 @@ mod tests {
 
         load_id_blocks(&newer).await;
         assert_eq!(kept.bytes(), before, "not reported here, so not charged");
-        kept.release_oldest(1);
+        kept.keep(fresh_uri(), third);
         let shed = kept.get(&un).expect("the newer stays kept");
         assert!(!Arc::ptr_eq(&shed, &newer), "replaced");
         assert_eq!(shed.query_data_bytes(), 0, "its unreported data went");
