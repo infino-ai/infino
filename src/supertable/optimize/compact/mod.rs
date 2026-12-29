@@ -91,7 +91,7 @@ use crate::{
     utils::{
         disk::disk_space,
         nulls::null_row_bytes,
-        trace::{RegionUsage, detail_span, record},
+        trace::{RegionUsage, TableRole, detail_span, record},
     },
 };
 
@@ -525,7 +525,7 @@ pub(crate) mod plan;
 #[cfg(test)]
 pub(crate) use plan::select;
 pub(crate) use plan::{CompactionJob, SuperfileStats, max_merge_input_bytes};
-use plan::{MIB, MergeMemory, select_within, split_stats_by_drain_state};
+use plan::{MIB, MergeMemory, select_size_tiered, select_within, split_stats_by_drain_state};
 
 /// Cap on compaction input opens in flight, counted across the whole process
 /// rather than per merge. Several merges run at once, and it is their combined
@@ -810,8 +810,12 @@ impl Supertable {
             .await
             .unwrap_or_else(|_| memory_budget());
             let memory = table.merge_memory(host);
+            let by_size_tier = table.merges_by_size_tier();
             for stats in &stat_groups {
-                let jobs = select_within(stats, cfg, &memory);
+                let jobs = match by_size_tier {
+                    true => select_size_tiered(stats, cfg, &memory),
+                    false => select_within(stats, cfg, &memory),
+                };
                 info!(
                     role = table.role().as_str(),
                     jobs = jobs.len(),
@@ -1904,6 +1908,25 @@ impl Supertable {
             .await
     }
 
+    /// Whether this table merges by size tier rather than packing to a target
+    /// size: the hidden vector index does, so a cell's clusters keep being
+    /// retrained as it grows.
+    fn merges_by_size_tier(&self) -> bool {
+        self.role() == TableRole::VectorIndex
+    }
+
+    /// Whether merges read their inputs from this host's disk: the table is
+    /// stored there, or has a disk cache. Otherwise a merge holds each input in
+    /// memory whole.
+    fn maps_merge_inputs(&self) -> bool {
+        let options = &self.inner().options;
+        options.disk_cache.is_some()
+            || options
+                .storage
+                .as_ref()
+                .is_some_and(|storage| storage.local_path("").is_some())
+    }
+
     /// What this table's merges hold (see [`MergeMemory`]), and, from the
     /// host reading `host` (`(available, total)` bytes), the most one may be
     /// planned to: what the host has free beyond the share the runner keeps
@@ -1916,6 +1939,13 @@ impl Supertable {
             fields: scalar_schema.fields().len() as u64,
             indexed: !manifest.fts_configs().is_empty() || !manifest.vector_configs().is_empty(),
             gathered: !manifest.vector_configs().is_empty(),
+            training_row_bytes: manifest
+                .vector_configs()
+                .iter()
+                .map(|config| (config.dim * size_of::<f32>()) as u64)
+                .max()
+                .unwrap_or(0),
+            reclaimable: self.merges_by_size_tier() && self.maps_merge_inputs(),
             limit: host.map(|(available, _)| {
                 available.saturating_mul(100 - MERGE_MEMORY_RESERVE_PERCENT) / 100
             }),
@@ -3490,7 +3520,7 @@ mod tests {
         superfile::{
             builder::{
                 DEFAULT_ROW_GROUP_ROWS, FtsConfig, MERGE_COLUMN_BYTES, MERGE_DECODED_WINDOW_BYTES,
-                MERGE_GATHERED_READ_BYTES, PASS_FIELDS, VectorConfig,
+                MERGE_GATHERED_READ_BYTES, PARALLEL_MERGE_MAX_ROWS, PASS_FIELDS, VectorConfig,
             },
             fts::{bm25::Bm25Params, reader::Bm25SearchOptions},
             reader::SuperfileReader,
@@ -3532,6 +3562,8 @@ mod tests {
         fields: 0,
         indexed: true,
         gathered: false,
+        training_row_bytes: 0,
+        reclaimable: false,
         limit: None,
     };
 
@@ -8367,6 +8399,24 @@ mod tests {
         charges.batch_started([0].into_iter());
         charges.batch_done();
         assert!(charges.temp_files_fit(&job, OUTPUT_BYTES * MERGE_TEMP_FILES_PER_OUTPUT_BYTE));
+    }
+
+    /// A vector table's merge is charged the rows its cells train on, up to
+    /// the most rows whose cells train at once.
+    #[test]
+    fn a_merge_is_charged_the_rows_its_cells_train_on() {
+        const VECTOR_BYTES: u64 = 3_072;
+        const ROWS: u64 = 4_000_000;
+        let memory = MergeMemory {
+            training_row_bytes: VECTOR_BYTES,
+            ..MergeMemory::default()
+        };
+        let held = |live_docs| memory.footprint(0, 0, live_docs, 1);
+        assert_eq!(held(0), 0);
+        assert_eq!(held(ROWS), ROWS / 4 * VECTOR_BYTES);
+        let most = PARALLEL_MERGE_MAX_ROWS as u64;
+        assert_eq!(held(10 * most), held(most));
+        assert_eq!(MergeMemory::default().footprint(0, 0, ROWS, 1), 0);
     }
 
     #[test]

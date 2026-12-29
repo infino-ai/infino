@@ -6254,6 +6254,114 @@ mod tests {
         );
     }
 
+    /// A read of no column counts its rows from a file written before the
+    /// table gained a column, as from one written after: in one table, by
+    /// each search function, and in a union.
+    #[test]
+    fn a_read_of_no_column_keeps_its_row_count_across_a_schema_change() {
+        const ROWS: usize = 40;
+        const MATCHES: i64 = 3;
+        let words: Vec<&str> = (0..ROWS)
+            .map(|i| {
+                if i < MATCHES as usize {
+                    "rare word"
+                } else {
+                    "word"
+                }
+            })
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        for conn in [
+            connect("memory://").expect("memory"),
+            connect(dir.path().to_str().expect("utf8 path")).expect("local"),
+        ] {
+            for name in ["grown", "plain"] {
+                let table = conn
+                    .create_table(name, schema_id_title(), IndexSpec::new().fts("title"))
+                    .expect("create");
+                for _ in 0..2 {
+                    table
+                        .append(&build_title_batch(&words), None)
+                        .expect("append");
+                }
+            }
+            conn.apply_schema(
+                "grown",
+                &SchemaPatch::new(vec![FieldPatch::named("tag").with_type(DataType::Int64)]),
+                None,
+            )
+            .expect("add tag");
+            let count = |from: &str| {
+                let sql = format!("SELECT COUNT(*) AS n FROM {from}");
+                let rows = conn
+                    .query_sql(&sql)
+                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                rows[0].column(0).as_primitive::<Int64Type>().value(0)
+            };
+            let (matches, all) = (2 * MATCHES, 2 * ROWS as i64);
+            for table in ["grown", "plain"] {
+                for (call, rows) in [
+                    (
+                        format!("token_match('{table}', 'title', 'rare', 'or')"),
+                        matches,
+                    ),
+                    (
+                        format!("exact_match('{table}', 'title', 'rare word')"),
+                        matches,
+                    ),
+                    (
+                        format!("bm25_search('{table}', 'title', 'rare', 100)"),
+                        matches,
+                    ),
+                    (
+                        format!("bm25_search_prefix('{table}', 'title', 'rar', 100)"),
+                        matches,
+                    ),
+                    (table.to_string(), all),
+                ] {
+                    assert_eq!(count(&call), rows, "{call}");
+                    assert_eq!(count(&format!("{call} WHERE TRUE")), rows, "{call}");
+                    let nulls =
+                        format!("(SELECT NULL AS gone, title FROM {call}) WHERE gone IS NULL");
+                    assert_eq!(count(&nulls), rows, "{nulls}");
+                }
+            }
+            let union = "(SELECT tag, title FROM token_match('grown', 'title', 'rare', 'or') \
+                         UNION ALL \
+                         SELECT arrow_cast(NULL, 'Int64') AS tag, title \
+                         FROM token_match('plain', 'title', 'rare', 'or')) WHERE tag IS NULL";
+            assert_eq!(count(union), 2 * matches, "{union}");
+        }
+
+        let conn = conn_with_vector_table();
+        conn.apply_schema(
+            "vecs",
+            &SchemaPatch::new(vec![FieldPatch::named("tag").with_type(DataType::Int64)]),
+            None,
+        )
+        .expect("add tag");
+        let v = one_hot_csv(0);
+        let fields = r#"'[{"query": "rust", "fields": ["title"]}]'"#;
+        for call in [
+            format!("vector_search('vecs', 'emb', '{v}', 1)"),
+            format!("hybrid_search('vecs', 'title', 'rust', 'emb', '{v}', 1)"),
+            format!("bm25_search_fields('vecs', {fields}, 1)"),
+        ] {
+            let sql = format!(
+                "SELECT COUNT(*) AS n FROM (SELECT NULL AS gone, title FROM {call}) \
+                 WHERE gone IS NULL"
+            );
+            let rows = conn
+                .query_sql(&sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+            assert_eq!(
+                rows[0].column(0).as_primitive::<Int64Type>().value(0),
+                1,
+                "{sql}"
+            );
+        }
+    }
+
     /// A table another connection drops without purging is no longer served
     /// from a warm handle, and every file of it but its pointer is kept.
     #[test]
@@ -10858,6 +10966,55 @@ mod tests {
         );
     }
 
+    /// A grouping counted from the postings finds its keys by exact name: one
+    /// with a dot is no table's column, and upper case letters stay.
+    #[test]
+    fn a_grouping_counted_from_the_postings_takes_any_column_name() {
+        const ROWS: usize = 40;
+        let (conn, _dir) = storage_conn();
+        let keys = ["o.a", "o.b", "Sev"];
+        let mut fields: Vec<Field> = keys
+            .iter()
+            .map(|key| Field::new(*key, DataType::LargeUtf8, false))
+            .collect();
+        fields.push(Field::new("body", DataType::LargeUtf8, false));
+        let schema = Arc::new(Schema::new(fields));
+        let index = keys
+            .iter()
+            .fold(IndexSpec::new().fts("body"), |index, key| {
+                index.fts(FtsField::new(*key).analyzer("keyword"))
+            });
+        let table = conn
+            .create_table("logs", Arc::clone(&schema), index)
+            .expect("create");
+        let text = |of: &dyn Fn(usize) -> String| -> ArrayRef {
+            Arc::new(LargeStringArray::from_iter_values((0..ROWS).map(of)))
+        };
+        let columns = vec![
+            text(&|row| format!("a{}", row % 2)),
+            text(&|row| format!("b{}", row % 3)),
+            text(&|row| format!("S{}", row % 5)),
+            text(&|row| ["error", "fine"][row % 4 / 3].to_string()),
+        ];
+        table
+            .append(&RecordBatch::try_new(schema, columns).expect("batch"), None)
+            .expect("append");
+        for keys in [r#""o.a""#, r#""o.a", "o.b""#, r#""Sev""#, r#""Sev", "o.b""#] {
+            let counts = |filter: &str| {
+                format!("SELECT {keys}, COUNT(*) FROM logs WHERE {filter} GROUP BY {keys}")
+            };
+            let indexed = counts("text_match(body, 'error')");
+            let scanned = counts("regexp_like(body, 'error')");
+            assert!(grouped_from_postings(&conn, &indexed), "{indexed}");
+            assert!(!grouped_from_postings(&conn, &scanned), "{scanned}");
+            assert_eq!(
+                group_rows(&conn.query_sql(&indexed).expect("from the postings")),
+                group_rows(&conn.query_sql(&scanned).expect("from the rows")),
+                "{indexed}"
+            );
+        }
+    }
+
     /// A statement that calls a search function reads no catalog to resolve the
     /// call, and a table named like a search function still resolves when read
     /// by name.
@@ -12507,6 +12664,90 @@ mod tests {
         );
         let again = table.reindex(&ReindexOptions::default()).expect("reindex");
         assert_eq!(again.rewritten, 0, "{shape}: nothing is left to repair");
+    }
+
+    /// A reader made before a rename knows a column by the name it had then: the later name is an
+    /// error to every call, never a column of nulls.
+    #[test]
+    fn a_reader_does_not_know_a_name_given_after_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema = Arc::new(Schema::new(vec![Field::new("old", DataType::Int64, false)]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let twos: ArrayRef = Arc::new(Int64Array::from(vec![2, 2, 2]));
+        let batch = RecordBatch::try_new(schema, vec![twos]).expect("batch");
+        table.append(&batch, None).expect("append");
+        let reader = table.local_handle().reader().expect("reader");
+        let known = table
+            .apply_schema(&SchemaPatch::new(vec![]), None)
+            .expect("schema");
+        table
+            .apply_schema(
+                &SchemaPatch::new(vec![FieldPatch::named("new").with_id(known.fields()[0].id)]),
+                None,
+            )
+            .expect("rename");
+
+        let is_two = |name: &str| col(name).eq(lit(2_i64));
+        assert!(reader.count_where(&[is_two("new")]).is_err());
+        assert!(reader.may_match(&is_two("new")).is_err());
+        assert!(reader.value_counts("new").is_err());
+        assert!(
+            reader
+                .query_sql("SELECT COUNT(new) FROM supertable")
+                .is_err()
+        );
+        assert_eq!(reader.count_where(&[is_two("old")]).expect("count"), [3]);
+        assert!(reader.may_match(&is_two("old")).expect("may_match"));
+        assert_eq!(reader.value_counts("old").expect("counts").num_rows(), 1);
+
+        let newest = table.local_handle().reader().expect("reader");
+        assert_eq!(newest.count_where(&[is_two("new")]).expect("count"), [3]);
+    }
+
+    /// A reader made before a change of schema plans with the columns it sees, though the table's
+    /// handle has moved on.
+    #[test]
+    fn a_reader_plans_with_the_columns_it_sees() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        ];
+        let batch = RecordBatch::try_new(schema, columns).expect("batch");
+        table.append(&batch, None).expect("append");
+        // One reader for each statement: a reader keeps its first statement's context.
+        let statements = [
+            ("SELECT b FROM supertable ORDER BY b LIMIT 1", 10),
+            ("SELECT a FROM supertable WHERE b = 20", 2),
+            ("SELECT SUM(b) FROM supertable WHERE a > 1", 50),
+            ("SELECT MAX(a) FROM supertable", 3),
+        ]
+        .map(|(sql, want)| (sql, want, table.local_handle().reader().expect("reader")));
+        table
+            .apply_schema(
+                &SchemaPatch::new(vec![FieldPatch::named("a").dropped()]),
+                None,
+            )
+            .expect("drop a");
+        for (sql, want, reader) in statements {
+            let rows = reader.query_sql(sql).expect(sql);
+            let got: Vec<i64> = rows
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+                .collect();
+            assert_eq!(got, [want], "{sql}");
+        }
     }
 
     /// A repair derives a file's flag index by column id, not name: after a rename the flag

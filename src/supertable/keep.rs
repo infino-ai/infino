@@ -246,7 +246,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     c(
         "SupertableOptions",
         "gapped_id_placement_cache",
-        Dropped("each superfile's ids, read from it and sorted for lookup; emptied"),
+        Dropped("how each superfile's rows are found by id, its ids included; emptied"),
     ),
     c(
         "SupertableOptions",
@@ -572,6 +572,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Dropped("a scored view sharing the doc map and norms; not carried over"),
     ),
     c("SuperfileReader", "vec", Holds("VectorReader")),
+    c(
+        "SuperfileReader",
+        "unopened_vec",
+        Metadata("where the vector blob lies and its columns, from the footer"),
+    ),
     c("SuperfileReader", "id_sidecar", NotACache),
     c("SuperfileReader", "id_sidecar_broken", NotACache),
     c(

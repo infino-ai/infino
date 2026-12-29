@@ -46,6 +46,7 @@ use std::{
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashSet},
+    mem::replace,
     sync::{Mutex, RwLock},
 };
 
@@ -55,11 +56,12 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::superfile::vector::{
     distance::{
-        Metric, SQ4_CODE_MAX, SQ4_LOADING_SIGMAS, SQ4_RESIDUAL_CENTER, SQ4_RESIDUAL_DIVISOR,
-        SQ4_ROW_BLOCK, Sq4Kernel, Sq16Kernel, dequantize_sq16_adaptive_into, dequantize_sq16_into,
-        distance, encode_sq16_adaptive_row, encode_sq16_row, quantize_query_i8, sq8_walk_dot,
-        sq16_adaptive_norm_sq,
+        COSINE_DISTANCE_BASE, Metric, SQ4_CODE_MAX, SQ4_LOADING_SIGMAS, SQ4_RESIDUAL_CENTER,
+        SQ4_RESIDUAL_DIVISOR, SQ4_ROW_BLOCK, Sq4Kernel, Sq16Kernel, dequantize_sq16_adaptive_into,
+        dequantize_sq16_into, distance, encode_sq16_adaptive_row, encode_sq16_row,
+        quantize_query_i8, sq8_walk_dot, sq16_adaptive_norm_sq,
     },
+    quant::BitQuantizer,
     rerank_codec::SQ16_CODE_MAX,
     rotation::RandomRotation,
 };
@@ -433,6 +435,116 @@ impl NodeScorer for Sq16Scorer {
             .then(|| self.adaptive.as_ref().map(|a| a.norms[node as usize]))
             .flatten();
         q.distance_with_norm(self.row(node), norm)
+    }
+}
+
+/// Seed of the rotation [`SignScorer`] applies to nodes and queries.
+const SIGN_ROTATION_SEED: u64 = 0x_1B17_CE27_0A9D_51CE;
+
+/// Scorer over one sign bit per rotated coordinate of each node. The query
+/// keeps its full values, so a score is an estimate of the cosine distance
+/// that reads `dim / 8` bytes per node. For unit-length nodes and queries.
+pub(crate) struct SignScorer {
+    rotation: RandomRotation,
+    quant: BitQuantizer,
+    /// `len × code_bytes` sign codes, in node order.
+    codes: Vec<u8>,
+    /// Per node, what turns a query's dot with the node's signs into an
+    /// estimate of its dot with the node.
+    scale: Vec<f32>,
+}
+
+/// A query prepared for [`SignScorer`]: its rotated values and their sum.
+pub(crate) struct SignQuery {
+    rotated: Box<[f32]>,
+    total: f32,
+}
+
+impl SignScorer {
+    /// The sign codes of the nodes `exact` holds.
+    pub(crate) fn from_fp32(exact: &Fp32Scorer) -> Self {
+        let dim = exact.dim();
+        let rotation = RandomRotation::new(dim, SIGN_ROTATION_SEED);
+        let quant = BitQuantizer::new(dim);
+        let code_bytes = quant.code_bytes();
+        // The rotation spreads a vector over `padded_dim` coordinates and
+        // returns `dim` of them, so a dot over those is short by this factor.
+        let kept = rotation.padded_dim() as f32 / dim as f32;
+        let mut codes = vec![0u8; exact.len() * code_bytes];
+        let scale = codes
+            .par_chunks_mut(code_bytes)
+            .enumerate()
+            .map_init(
+                || vec![0.0f32; dim],
+                |rotated, (node, code)| {
+                    rotation.apply(exact.row(node as u32), rotated);
+                    quant.encode_rotated_into(rotated, code);
+                    let abs_sum: f32 = rotated.iter().map(|x| x.abs()).sum();
+                    let sq_sum: f32 = rotated.iter().map(|x| x * x).sum();
+                    if abs_sum > 0.0 {
+                        kept * sq_sum / abs_sum
+                    } else {
+                        0.0
+                    }
+                },
+            )
+            .collect();
+        Self {
+            rotation,
+            quant,
+            codes,
+            scale,
+        }
+    }
+
+    #[inline]
+    fn code(&self, node: u32) -> &[u8] {
+        let code_bytes = self.quant.code_bytes();
+        &self.codes[node as usize * code_bytes..][..code_bytes]
+    }
+}
+
+impl NodeScorer for SignScorer {
+    type Prepared = SignQuery;
+
+    fn len(&self) -> usize {
+        self.scale.len()
+    }
+
+    fn dim(&self) -> usize {
+        self.quant.dim
+    }
+
+    fn prepare(&self, query: &[f32]) -> SignQuery {
+        let mut rotated = vec![0.0f32; self.quant.dim].into_boxed_slice();
+        self.rotation.apply(query, &mut rotated);
+        SignQuery {
+            total: rotated.iter().sum(),
+            rotated,
+        }
+    }
+
+    /// The node's own signs stand in for its values.
+    fn prepare_node(&self, node: u32) -> SignQuery {
+        let code = self.code(node);
+        let rotated: Box<[f32]> = (0..self.quant.dim)
+            .map(|d| match code[d / 8] >> (d % 8) & 1 {
+                1 => self.scale[node as usize],
+                _ => -self.scale[node as usize],
+            })
+            .collect();
+        SignQuery {
+            total: rotated.iter().sum(),
+            rotated,
+        }
+    }
+
+    #[inline]
+    fn score(&self, q: &SignQuery, node: u32) -> f32 {
+        let dot = self
+            .quant
+            .estimate_dot_rotated_with_total(&q.rotated, self.code(node), q.total);
+        COSINE_DISTANCE_BASE - self.scale[node as usize] * dot
     }
 }
 
@@ -932,6 +1044,9 @@ impl Default for HnswParams {
 /// Hard cap on the layer tower so a pathological RNG draw can't allocate
 /// an absurd number of empty adjacency levels for one node.
 const MAX_LEVEL: u32 = 63;
+
+/// Nearest nodes [`Hnsw::link_unreached`] looks at for one with a free slot.
+const RELINK_CANDIDATES: usize = 128;
 
 /// A built HNSW graph. Node-major adjacency: `neighbors[node][level]` is
 /// node `node`'s neighbor list at `level`, present for
@@ -1658,23 +1773,104 @@ impl Hnsw {
         if self.len == 0 || k == 0 || self.is_hole(self.entry) {
             return Vec::new();
         }
-        let prepared = scorer.prepare(query);
+        self.search_prepared(scorer, &scorer.prepare(query), k, ef, visited)
+    }
+
+    /// The walk of [`search`](Self::search) for an already-prepared query over
+    /// a graph with a live entry.
+    fn search_prepared<S: NodeScorer>(
+        &self,
+        scorer: &S,
+        prepared: &S::Prepared,
+        k: usize,
+        ef: usize,
+        visited: &mut VisitedSet,
+    ) -> Vec<(u32, f32)> {
         let mut ep = self.entry;
         let top = self.node_level[self.entry as usize];
         let mut l = top;
         while l >= 1 {
-            ep = self.greedy_nearest(scorer, &prepared, ep, l);
+            ep = self.greedy_nearest(scorer, prepared, ep, l);
             l -= 1;
         }
         // `search_layer` resets `visited` (O(1) epoch bump) before use, so a
         // reused scratch set needs no clear here.
         let ef = ef.max(k);
-        let found = self.search_layer(scorer, &prepared, &[ep], ef, 0, visited);
+        let found = self.search_layer(scorer, prepared, &[ep], ef, 0, visited);
         found
             .into_iter()
             .take(k)
             .map(|s| (s.node, s.dist))
             .collect()
+    }
+
+    /// Mark in `reached` every node the base layer leads to from `start`.
+    fn mark_reached(&self, start: u32, reached: &mut [bool]) {
+        reached[start as usize] = true;
+        let mut open = vec![start];
+        while let Some(node) = open.pop() {
+            for &nb in self.neighbors[node as usize].first().into_iter().flatten() {
+                if !reached[nb as usize] {
+                    reached[nb as usize] = true;
+                    open.push(nb);
+                }
+            }
+        }
+    }
+
+    /// Link every live node the base layer does not lead to from the entry.
+    /// Copies of one vector fill each other's lists, so a group of them can
+    /// end up with no link in from the rest of the graph. Each such node joins
+    /// the list of the nearest node that has a free slot. When none has one,
+    /// it takes over the last link of the nearest node and links on to where
+    /// that led, so every node reached before still is. Nodes are taken in id
+    /// order, so the result is the same for the same graph.
+    pub(crate) fn link_unreached<S: NodeScorer>(mut self, scorer: &S) -> Hnsw {
+        if self.len == 0 || self.is_hole(self.entry) {
+            return self;
+        }
+        let mut reached = vec![false; self.len];
+        self.mark_reached(self.entry, &mut reached);
+        let mut visited = VisitedSet::new(self.len);
+        for node in 0..self.len as u32 {
+            if reached[node as usize] || self.is_hole(node) {
+                continue;
+            }
+            let near = self.search_prepared(
+                scorer,
+                &scorer.prepare_node(node),
+                RELINK_CANDIDATES,
+                RELINK_CANDIDATES,
+                &mut visited,
+            );
+            // The upper levels can lead the walk to nodes that are cut off too.
+            let near: Vec<u32> = near
+                .into_iter()
+                .map(|(nb, _)| nb)
+                .filter(|&nb| reached[nb as usize])
+                .collect();
+            let open = near
+                .iter()
+                .copied()
+                .find(|&nb| self.neighbors[nb as usize][0].len() < self.m0);
+            match (open, near.first()) {
+                (Some(nb), _) => self.neighbors[nb as usize][0].push(node),
+                (None, Some(&nearest)) => {
+                    let Some(moved) = self.neighbors[nearest as usize][0].last_mut() else {
+                        continue;
+                    };
+                    let onward = replace(moved, node);
+                    let own = &mut self.neighbors[node as usize][0];
+                    if !own.contains(&onward) {
+                        own.truncate(self.m0 - 1);
+                        own.push(onward);
+                    }
+                }
+                (None, None) => continue,
+            }
+            self.mark_reached(node, &mut reached);
+        }
+        self
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -4598,6 +4794,59 @@ mod tests {
             .collect()
     }
 
+    /// Dimension, nodes, clusters and noise of the sign-code test data.
+    const SIGN_DIM: usize = 768;
+    const SIGN_NODES: usize = 3_000;
+    const SIGN_CLUSTERS: usize = 60;
+    const SIGN_NOISE: f32 = 0.03;
+
+    #[test]
+    fn sign_code_walk_finds_the_nearest_node() {
+        let queries = 200usize;
+        let mut nodes = clustered_unit_vectors(
+            SIGN_NODES + queries,
+            SIGN_CLUSTERS,
+            SIGN_DIM,
+            SIGN_NOISE,
+            0x51617,
+        );
+        let queries = nodes.split_off(SIGN_NODES);
+        let exact = Fp32Scorer::from_vectors(&nodes, SIGN_DIM, Metric::Cosine);
+        let signs = SignScorer::from_fp32(&exact);
+        let graph = Hnsw::build_serial(&exact, HnswParams::default());
+        let found = queries
+            .iter()
+            .filter(|q| {
+                let nearest = brute_force(&exact, q, 1)[0];
+                graph
+                    .search(&signs, q, 32, 128)
+                    .iter()
+                    .any(|&(node, _)| node == nearest)
+            })
+            .count();
+        assert!(
+            found * 100 >= queries.len() * 95,
+            "{found} of {}",
+            queries.len()
+        );
+    }
+
+    #[test]
+    fn sign_codes_estimate_the_cosine_distance() {
+        // 200 keeps 200 of the 256 coordinates its rotation works in.
+        for dim in [SIGN_DIM, 200] {
+            let nodes = clustered_unit_vectors(500, 10, dim, SIGN_NOISE, 0xE57);
+            let exact = Fp32Scorer::from_vectors(&nodes, dim, Metric::Cosine);
+            let signs = SignScorer::from_fp32(&exact);
+            let (real, near) = (exact.prepare(&nodes[0]), signs.prepare(&nodes[0]));
+            let error: f32 = (0..500)
+                .map(|n| (exact.score(&real, n) - signs.score(&near, n)).abs())
+                .sum::<f32>()
+                / 500.0;
+            assert!(error < 0.1, "dim {dim}: mean error {error}");
+        }
+    }
+
     /// Exhaustive nearest-`k` node ids under a scorer, for recall truth.
     fn brute_force<S: NodeScorer>(scorer: &S, query: &[f32], k: usize) -> Vec<u32> {
         let prepared = scorer.prepare(query);
@@ -5327,6 +5576,48 @@ mod tests {
                 assert!(!unlinked.is_hole(node), "search returned hole {node}");
             }
         }
+    }
+
+    /// Copies of each vector that the relinking test adds, one round at a time.
+    const COPY_ROUNDS: usize = 40;
+
+    #[test]
+    fn copies_of_a_vector_stay_reachable_after_relinking() {
+        let n = 400usize;
+        let base = random_unit_vectors(n, CHURN_DIM, 0xC0B1E5);
+        let mut slots = base.clone();
+        let scorer = Fp32Scorer::from_vectors(&slots, CHURN_DIM, Metric::Cosine);
+        let mut plain = Hnsw::build_serial(&scorer, HnswParams::default());
+        let mut linked = plain.clone();
+        for _ in 0..COPY_ROUNDS {
+            slots.extend(base.iter().step_by(4).cloned());
+            let scorer = Fp32Scorer::from_vectors(&slots, CHURN_DIM, Metric::Cosine);
+            plain = plain.extend_serial(&scorer, HnswParams::default());
+            linked = linked
+                .extend_serial(&scorer, HnswParams::default())
+                .link_unreached(&scorer);
+        }
+        let unreached = |graph: &Hnsw| {
+            let mut reached = vec![false; graph.len()];
+            graph.mark_reached(graph.entry, &mut reached);
+            reached.iter().filter(|&&r| !r).count()
+        };
+        assert!(unreached(&plain) > 0, "the data must strand some copies");
+        assert_holes_unreachable(&linked);
+        assert!(
+            linked
+                .neighbors
+                .iter()
+                .all(|lists| lists[0].len() <= linked.m0),
+            "no list outgrows its slots"
+        );
+        let scorer = Fp32Scorer::from_vectors(&slots, CHURN_DIM, Metric::Cosine);
+        let before = linked.to_bytes();
+        assert_eq!(
+            linked.link_unreached(&scorer).to_bytes(),
+            before,
+            "a graph with every node reached is left alone"
+        );
     }
 
     #[test]

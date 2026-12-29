@@ -15,6 +15,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt,
     ops::Range,
+    slice::from_ref,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
@@ -107,6 +108,19 @@ pub(super) enum Sq8ColumnMeta {
     },
 }
 
+impl Sq8ColumnMeta {
+    /// The metadata of a fixed-grid column, whose `codec_meta` is its per-doc norm table alone.
+    /// The table holds four bytes per row of the column and a rerank reads a few rows of it, so
+    /// it is read in place and never parsed whole.
+    fn norm_table_at(abs_off: usize) -> Self {
+        Self::Lazy {
+            scale_abs_off: abs_off,
+            offset_abs_off: abs_off,
+            norms_abs_off: Some(abs_off),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Sq8ParsedMeta {
     scale: Vec<f32>,
@@ -148,10 +162,10 @@ pub struct ColumnReader {
     /// docs / column). Materialising here amortizes the parse
     /// across every search call.
     /// Per-doc-norm carrier, shared by the residual family (`Sq8*`) and
-    /// the flat `Sq16` codec. For `Sq16` the `scale`/`offset` arrays are
-    /// empty (fixed grid) and only `per_doc_norms` is populated, so the
-    /// reader's `cand.pos` norm indexing is byte-for-byte the residual
-    /// family's. `None` for `Fp32` / `RabitqOnly`.
+    /// the flat `Sq16` codec. `Sq16` has a fixed grid and no `scale`/`offset`
+    /// arrays, so only where its norm table starts is kept, and a rerank
+    /// reads the entries it needs from there by `cand.pos`, the residual
+    /// family's index. `None` for `Fp32` / `RabitqOnly`.
     pub(super) sq8_meta: Option<Sq8ColumnMeta>,
     lazy_sq8_parsed: OnceLock<Arc<Sq8ParsedMeta>>,
     /// Told when a read parses `lazy_sq8_parsed`.
@@ -248,6 +262,20 @@ impl ColumnReader {
             + size_of::<TransposedCodeCache>()
             + LoadWatch::SLOT_BYTES
             + quant
+    }
+
+    /// Where the norms of `count` rows from row `first` sit in the blob, for a column whose norm
+    /// table is read in place.
+    fn norm_table_rows(&self, first: u32, count: u32) -> Option<Range<usize>> {
+        let Some(Sq8ColumnMeta::Lazy {
+            norms_abs_off: Some(table),
+            ..
+        }) = &self.sq8_meta
+        else {
+            return None;
+        };
+        let start = table + first as usize * size_of::<f32>();
+        Some(start..start + count as usize * size_of::<f32>())
     }
 
     /// This column without what reads loaded from the blob's data: its lazily parsed quantizer
@@ -591,19 +619,22 @@ impl VectorReader {
         })
     }
 
-    /// Test-only accessor: the per-doc dequantized-norm table this
-    /// reader loaded from a column's `codec_meta` region (residual
-    /// family or `Sq16`). Returns `None` for a codec that carries no
-    /// norms, an unknown column, or a lazily-open source that has not
-    /// materialised the norms eagerly. Used by the Sq16 store/read
-    /// localization test to compare the loaded table against the norms
-    /// recomputed from the on-disk `u16` codes.
+    /// Test-only accessor: the per-doc dequantized-norm table of a column,
+    /// from the array parsed at open or, for `Sq16`, from its place in the
+    /// blob. `None` for a codec that carries no norms, an unknown column, or
+    /// a table not in memory. Used by the Sq16 store/read localization test to
+    /// compare the table against the norms recomputed from the on-disk `u16`
+    /// codes.
     #[cfg(test)]
-    pub(crate) fn per_doc_norms_for_test(&self, column: &str) -> Option<std::sync::Arc<[f32]>> {
+    pub(crate) fn per_doc_norms_for_test(&self, column: &str) -> Option<Arc<[f32]>> {
         let col = self.columns.iter().find(|c| c.name == column)?;
         match col.sq8_meta.as_ref()? {
             Sq8ColumnMeta::Eager { per_doc_norms, .. } => per_doc_norms.clone(),
-            Sq8ColumnMeta::Lazy { .. } => None,
+            Sq8ColumnMeta::Lazy { .. } => {
+                let table = col.norm_table_rows(0, col.n_docs)?;
+                let bytes = self.source.try_get_range_sync(table)?;
+                Some(Arc::from(parse_f32_le_vec(&bytes)))
+            }
         }
     }
 
@@ -1394,23 +1425,10 @@ impl VectorReader {
                 // carrier + `cand.pos` indexing verbatim; the only layout
                 // difference is that the per-doc norm table starts at the
                 // codec_meta head (no scale/offset arrays precede it), so
-                // `scale`/`offset` stay empty.
-                let meta_abs_start = subsection_off + codec_meta_off;
-                let norms_end = meta_abs_start + (col_n_docs as usize) * 4;
-                debug_assert_eq!(norms_end - meta_abs_start, actual_codec_meta_size);
-                if let Some(meta_bytes) = source.try_get_range_sync(meta_abs_start..norms_end) {
-                    Some(Sq8ColumnMeta::Eager {
-                        scale: Vec::new(),
-                        offset: Vec::new(),
-                        per_doc_norms: Some(Arc::from(parse_f32_le_vec(&meta_bytes))),
-                    })
-                } else {
-                    Some(Sq8ColumnMeta::Lazy {
-                        scale_abs_off: meta_abs_start,
-                        offset_abs_off: meta_abs_start,
-                        norms_abs_off: Some(meta_abs_start),
-                    })
-                }
+                // both arrays have no bytes.
+                Some(Sq8ColumnMeta::norm_table_at(
+                    subsection_off + codec_meta_off,
+                ))
             } else {
                 None
             };
@@ -2016,21 +2034,9 @@ impl VectorReader {
             // Sq16: per-doc norm table only (no scale/offset), carried in
             // the shared `Sq8ColumnMeta` so norm indexing matches the
             // residual family. See the main open path for the rationale.
-            let meta_abs_start = subsection_off + codec_meta_off;
-            let norms_end = meta_abs_start + (col_n_docs as usize) * 4;
-            if let Some(meta_bytes) = source.try_get_range_sync(meta_abs_start..norms_end) {
-                Some(Sq8ColumnMeta::Eager {
-                    scale: Vec::new(),
-                    offset: Vec::new(),
-                    per_doc_norms: Some(Arc::from(parse_f32_le_vec(&meta_bytes))),
-                })
-            } else {
-                Some(Sq8ColumnMeta::Lazy {
-                    scale_abs_off: meta_abs_start,
-                    offset_abs_off: meta_abs_start,
-                    norms_abs_off: Some(meta_abs_start),
-                })
-            }
+            Some(Sq8ColumnMeta::norm_table_at(
+                subsection_off + codec_meta_off,
+            ))
         } else {
             None
         };
@@ -2806,7 +2812,7 @@ impl VectorReader {
             })
             .transpose()?;
         Ok(Sq8IvfMergeInput {
-            sub: sub.as_ref().to_vec(),
+            sub,
             dim,
             n_cent: col.n_cent as usize,
             n_docs: col.n_docs,
@@ -2828,6 +2834,7 @@ impl VectorReader {
 
     /// Sync materialize of one packed cell's IVF rows (eager / resident
     /// sources only — compaction opens inputs eagerly).
+    #[cfg(test)]
     pub(crate) fn materialized_cell_rows_at(
         &self,
         col_idx: usize,
@@ -2924,6 +2931,10 @@ impl VectorReader {
         let so_block_bytes = (col.n_cent as usize) * dim * size_of::<f32>();
         let (scale, offset) = match &col.sq8_meta {
             Some(Sq8ColumnMeta::Eager { scale, offset, .. }) => (scale.clone(), offset.clone()),
+            // A fixed-grid codec has no per-cluster quantizer block to read.
+            Some(Sq8ColumnMeta::Lazy { .. }) if !col.rerank_codec.carries_cluster_quant_meta() => {
+                (Vec::new(), Vec::new())
+            }
             Some(Sq8ColumnMeta::Lazy {
                 scale_abs_off,
                 offset_abs_off,
@@ -4517,6 +4528,12 @@ impl VectorReader {
                 // back to the coalesced remote plan, as before.
                 // Start reading each survivor's row, not its cluster's whole span.
                 self.will_need(&ranges);
+                // And the norms of the clusters they are in, where those are read in place.
+                let norm_ranges: Vec<Range<usize>> = extent_by_cid
+                    .values()
+                    .filter_map(|&(off, cnt)| col.norm_table_rows(off, cnt))
+                    .collect();
+                self.will_need(&norm_ranges);
                 let span_by_cluster = survivor_cluster_spans(&rerank_cands, &ranges);
                 let spans: Option<HashMap<u32, (usize, Bytes)>> = span_by_cluster
                     .iter()
@@ -6114,13 +6131,12 @@ pub(crate) fn read_cluster_entry(cluster_idx_slice: &[u8], c: usize) -> (u32, u3
 /// - **Sq8Residual**: builds one [`Sq8ResidualKernel`] per selected cluster and
 ///   scores every RaBitQ shortlist survivor with both stored bytes. The
 ///   per-doc decoded norm cached at encode time short-circuits `Σx²` for L2Sq.
-/// Per-doc norm access for the Sq16 rerank arm: eager tables index the
-/// resident array; lazy tables read one little-endian f32 per candidate
-/// straight from the raw norm-table bytes (never a full-table parse on
-/// the query path). `Absent` covers NegDot, where the norm term cancels.
+/// Per-doc norm access for the Sq16 rerank arm: one little-endian f32 per
+/// candidate, straight from the raw norm-table bytes (never a full-table
+/// parse on the query path). `Absent` covers NegDot, where the norm term
+/// cancels.
 #[derive(Clone)]
 enum NormLookup {
-    Arr(Option<Arc<[f32]>>),
     Raw(Bytes),
     Absent,
 }
@@ -6129,7 +6145,6 @@ impl NormLookup {
     #[inline]
     fn get(&self, pos: u32) -> Option<f32> {
         match self {
-            Self::Arr(arr) => arr.as_ref().map(|n| n[pos as usize]),
             Self::Raw(bytes) => {
                 let p = pos as usize * 4;
                 let b: [u8; 4] = bytes[p..p + 4].try_into().expect("norm entry in range");
@@ -6299,30 +6314,20 @@ async fn rerank_candidates_from_blocks(
             // same expression the residual family uses
             // (`score_sq8_residual_candidates`), so a candidate's norm is
             // guaranteed to be its own — no parallel Sq16 norm path.
-            let norms: NormLookup = match col.sq8_meta.as_ref() {
-                Some(Sq8ColumnMeta::Eager { per_doc_norms, .. }) => {
-                    NormLookup::Arr(per_doc_norms.clone())
-                }
-                Some(Sq8ColumnMeta::Lazy { norms_abs_off, .. }) => {
-                    if let Some(meta_bytes) = lazy_sq8_meta_bytes {
-                        // Sq16's codec_meta region IS the norm table. Read
-                        // per-candidate 4-byte entries straight from the
-                        // raw bytes: parsing the whole table costs one
-                        // f32-decode per STORED row per rerank call
-                        // (measured on Cohere-1M defaults: 2.6 ms/query),
-                        // for the handful of positions a call touches.
-                        NormLookup::Raw(meta_bytes.clone())
-                    } else if let Some(norms_abs_off) = norms_abs_off {
-                        let range = *norms_abs_off..*norms_abs_off + col.n_docs as usize * 4;
-                        let mut fetched =
-                            source.get_ranges_parallel(std::slice::from_ref(&range))?;
-                        NormLookup::Raw(fetched.swap_remove(0))
-                    } else {
-                        NormLookup::Absent
-                    }
+            let norms: NormLookup = match (lazy_sq8_meta_bytes, col.norm_table_rows(0, col.n_docs))
+            {
+                // Sq16's codec_meta region IS the norm table. Read
+                // per-candidate 4-byte entries straight from the raw bytes:
+                // parsing the whole table costs one f32-decode per STORED
+                // row per rerank call (measured on Cohere-1M defaults:
+                // 2.6 ms/query), for the handful of positions a call touches.
+                (Some(meta_bytes), Some(_)) => NormLookup::Raw(meta_bytes.clone()),
+                (None, Some(table)) => {
+                    let mut fetched = source.get_ranges_parallel(from_ref(&table))?;
+                    NormLookup::Raw(fetched.swap_remove(0))
                 }
                 // NegDot (Sq16 is cosine-only in practice) → no norms.
-                None => NormLookup::Absent,
+                (_, None) => NormLookup::Absent,
             };
             let kernel = Sq16Kernel::new(col.metric, query);
             if candidates.len() >= PARALLEL_SCAN_MIN {
@@ -13939,12 +13944,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// An Sq16 reader keeps its norm table in the blob: what it holds does not grow with the
+    /// rows, before or after a search.
+    #[tokio::test]
+    async fn an_sq16_reader_holds_no_norm_table() {
+        const DIM: usize = 32;
+        const N_CENT: usize = 4;
+        const FEW_ROWS: u32 = 256;
+        const MANY_ROWS: u32 = 4096;
+        let mut held = Vec::new();
+        for n_docs in [FEW_ROWS, MANY_ROWS] {
+            let (blob, json, all) =
+                build_small_superfile(DIM, N_CENT, n_docs, RerankCodec::Sq16, Metric::Cosine);
+            let reader = VectorReader::open(blob, &json).expect("open");
+            let at_open = reader.columns[0].held_bytes();
+            let hits = reader
+                .search("v", &all[7], 5, N_CENT, 20)
+                .await
+                .expect("search");
+            assert_eq!(hits[0].0, 7, "a row is its own nearest");
+            assert_eq!(
+                reader.columns[0].held_bytes(),
+                at_open,
+                "a search loads no table"
+            );
+            let norms = reader.per_doc_norms_for_test("v").expect("norm table");
+            assert_eq!(norms.len(), n_docs as usize);
+            held.push(at_open);
+        }
+        assert_eq!(held[0], held[1], "held bytes grow with the rows");
+    }
+
     /// `NormLookup::Raw` (per-candidate 4-byte reads off the raw norm
-    /// table) must return bit-exactly what the eager arm returns over a
-    /// parsed copy of the same table, at every position — the lazy arm
-    /// replaced a parse-whole-table path and a norm off by one position
-    /// silently corrupts every cosine rerank score. `Absent` stays
-    /// `None`.
+    /// table) must return each stored norm bit for bit, at every position: a
+    /// norm off by one position silently corrupts every cosine rerank score.
+    /// `Absent` stays `None`.
     #[test]
     fn norm_lookup_raw_matches_parsed_table() {
         let norms = [
@@ -13958,13 +13992,10 @@ pub(crate) mod tests {
         ];
         let raw: Vec<u8> = norms.iter().flat_map(|n| n.to_le_bytes()).collect();
         let raw_lookup = NormLookup::Raw(Bytes::from(raw));
-        let arr_lookup = NormLookup::Arr(Some(Arc::from(norms.as_slice())));
-        for pos in 0..norms.len() as u32 {
-            let raw_val = raw_lookup.get(pos).expect("raw norm");
-            let arr_val = arr_lookup.get(pos).expect("arr norm");
-            assert_eq!(raw_val.to_bits(), arr_val.to_bits(), "pos {pos}");
+        for (pos, norm) in norms.iter().enumerate() {
+            let raw_val = raw_lookup.get(pos as u32).expect("raw norm");
+            assert_eq!(raw_val.to_bits(), norm.to_bits(), "pos {pos}");
         }
         assert_eq!(NormLookup::Absent.get(0), None);
-        assert_eq!(NormLookup::Arr(None).get(0), None);
     }
 }

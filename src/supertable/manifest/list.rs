@@ -2006,7 +2006,8 @@ pub struct FtsSummaryAgg {
     /// count, so no separate `n_blocks` field is needed.
     pub term_bloom: Option<Bloom>,
     /// HyperLogLog-estimated distinct term count. `0` for the `Default`
-    /// shape and currently for the part-level rollup (deferred).
+    /// shape; a part-level rollup takes its largest superfile's count, a
+    /// lower bound for the part.
     pub n_terms_distinct: u64,
     /// `(min, max)` lex term range. `None` if the term dictionary was empty for
     /// this column (per-superfile) or every superfile's term dictionary was
@@ -2053,9 +2054,8 @@ impl FtsSummaryAgg {
     /// Merge `other` into `self` — the union the part-level aggregate forms
     /// across a part's superfiles:
     ///
-    /// - **bloom**: bit-OR of the two filters (a term in either is in the
-    ///   union). Both must share a shape; a mismatch can't be unioned soundly,
-    ///   so the merged bloom drops to `None`.
+    /// - **bloom**: bit-OR of the two filters at the smaller one's block count
+    ///   (see [`Bloom::union_all`]); a term in either is in the union.
     /// - **term range**: widened to span both — `(min(mins), max(maxes))` lex.
     /// - **distinct count**: a deferred planner hint; takes the larger side.
     ///
@@ -2069,13 +2069,12 @@ impl FtsSummaryAgg {
     /// bloom-less superfiles. The term range keeps the identity rule: an
     /// absent range means an empty column, which widens nothing.
     ///
-    /// Folding `merge` over a part's superfiles yields the same bloom-union and
-    /// range-union as [`crate::supertable::manifest::aggregates`]'s rollup; the
-    /// `n_terms_distinct` hint differs (here the larger side, vs. the rollup's
-    /// current placeholder `0`).
+    /// The rollup in [`crate::supertable::manifest::aggregates`] folds a
+    /// part's superfiles through this, so `n_terms_distinct` there is the
+    /// largest side's too.
     pub fn merge_with(&mut self, other: &FtsSummaryAgg) {
         self.term_bloom = match (self.term_bloom.take(), other.term_bloom.as_ref()) {
-            (Some(a), Some(b)) => union_blooms(&a, b),
+            (Some(a), Some(b)) => Bloom::union_all(&[&a, b]),
             _ => None,
         };
         self.term_range = match (self.term_range.take(), other.term_range.as_ref()) {
@@ -2181,24 +2180,6 @@ impl FtsSummaryAgg {
             None => false,
         }
     }
-}
-
-/// Bit-OR two blooms into their union. Per-superfile blooms are sized to their
-/// own distinct-term count, so a part can hold heterogeneous sizes; fold both
-/// down to the smaller block count first (block-blooms down-fold losslessly for
-/// may-contain) so the union is still valid. This preserves part-level skip
-/// even when a part mixes bloom sizes.
-fn union_blooms(a: &Bloom, b: &Bloom) -> Option<Bloom> {
-    let target = a.n_blocks().min(b.n_blocks());
-    let mut ab = a.folded_to(target)?.to_bytes();
-    let bb = b.folded_to(target)?.to_bytes();
-    if ab.len() != bb.len() {
-        return None;
-    }
-    for (x, y) in ab.iter_mut().zip(bb.iter()) {
-        *x |= *y;
-    }
-    Bloom::from_bytes(&ab)
 }
 
 // ---------- Errors ----------

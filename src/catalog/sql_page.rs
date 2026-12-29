@@ -262,7 +262,7 @@ pub(crate) fn read_page(
         return None;
     }
     let reader = table.pinned_reader();
-    let scan = Arc::clone(reader.snapshot_sql_schemas().scan());
+    let scan = Arc::clone(reader.sql_schemas().scan());
     let columns: Vec<String> = match &page.columns {
         Some(columns) => columns.clone(),
         None => scan.fields().iter().map(|f| f.name().clone()).collect(),
