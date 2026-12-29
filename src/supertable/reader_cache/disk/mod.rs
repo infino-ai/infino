@@ -508,6 +508,9 @@ pub struct DiskCacheStore {
     live_tables: LiveTables,
     /// Global cap on concurrent background full-superfile fills.
     prefetch_semaphore: Arc<Semaphore>,
+    /// Background fills waiting for memory to start, at most one per download slot; the rest
+    /// queue here in order without polling.
+    fill_memory_waiters: Arc<Semaphore>,
     /// Background fills waiting for a query to let go of their file.
     fill_waiters: FillWaiters,
     /// Each file's background download, running or failed (see [`BackgroundFill`]). A cancelled
@@ -519,6 +522,9 @@ pub struct DiskCacheStore {
     /// Download tasks still running, cancelled ones included; what `wait_until_fills_settled`
     /// waits for.
     fills_running: AtomicUsize,
+    /// Times a download waiting to start has checked for memory.
+    #[cfg(test)]
+    fill_memory_checks: AtomicUsize,
     /// A test's own budget for decoded metadata, in place of the process's.
     #[cfg(test)]
     heap_budget: OnceLock<&'static HeapBudget>,
@@ -615,6 +621,7 @@ impl DiskCacheStore {
         let interval_secs = config.mmap_sweep_interval_secs.max(1);
         let configured_budget = config.disk_budget_bytes;
         let prefetch_semaphore = Arc::new(Semaphore::new(config.prefetch_concurrency.max(1)));
+        let fill_memory_waiters = Arc::new(Semaphore::new(config.prefetch_concurrency.max(1)));
         let store = Arc::new(Self {
             storage,
             config,
@@ -644,9 +651,12 @@ impl DiskCacheStore {
             pinned_fn: std::sync::Mutex::new(pinned_fn),
             live_tables: LiveTables::default(),
             prefetch_semaphore,
+            fill_memory_waiters,
             fill_waiters: FillWaiters::default(),
             fills: DashMap::new(),
             fills_running: AtomicUsize::new(0),
+            #[cfg(test)]
+            fill_memory_checks: AtomicUsize::new(0),
             #[cfg(test)]
             heap_budget: OnceLock::new(),
         });
