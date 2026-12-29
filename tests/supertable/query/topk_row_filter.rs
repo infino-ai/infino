@@ -68,12 +68,25 @@ const PREDICATE_CACHE_ROWS: &str = "predicate_cache_records=";
 const SMALL_BUDGET_BYTES: u64 = 8 << 20;
 /// What the predicate-cache allowance of [`partitions_budget`] comes to for each
 /// partition: more than a row group of `n` takes decoded (20,000 rows of 8
-/// bytes, plus a string view's 16 bytes a row), less than one of `n` and `s`
-/// together (`s` adds about 90 bytes a row), and enough for a batch of each.
+/// bytes), less than one of `n` and `s` together (`s` adds about 90 bytes a
+/// row, plus a string view's 16), and enough for a batch of each.
 const ALLOWANCE_PER_PARTITION_BYTES: u64 = 1 << 20;
 /// A connection budget enforces nine tenths of itself and lets its predicate
 /// caches hold a twentieth of that: the configured bytes per allowance byte.
 const BUDGET_PER_ALLOWANCE_BYTE: u64 = 20 * 10 / 9 + 1;
+/// Rows of the table of repeated strings.
+const REPEATED_ROWS: i64 = 20_000;
+/// The distinct values its `s` repeats, each [`REPEATED_LEN`] bytes, so the
+/// file stores `s` as a dictionary of about 500 KB, where the rows decode to
+/// 20 MB.
+const DISTINCT_STRINGS: i64 = 500;
+/// The length of each of those values.
+const REPEATED_LEN: usize = 1_000;
+/// What "most" of the rows a cache serves without a limit is: three quarters.
+const MOST: f64 = 0.75;
+/// A connection budget whose predicate-cache allowance, about 370 MiB, holds a
+/// row group of every column of the table of repeated strings many times over.
+const LARGE_BUDGET_BYTES: u64 = 8 << 30;
 /// How `EXPLAIN ANALYZE` scales a large count: `8.19 K` is 8,190.
 const COUNT_UNITS: [(&str, f64); 3] = [("K", 1e3), ("M", 1e6), ("B", 1e9)];
 
@@ -102,8 +115,13 @@ fn batch(lo: i64) -> RecordBatch {
 
 /// Rows with these `n`, in this order, and `m`, `s`, `l` as in [`batch`].
 fn batch_of(n: Vec<i64>) -> RecordBatch {
+    let s = n.iter().map(|v| format!("r{v}{PAD}")).collect();
+    batch_with(n, s)
+}
+
+/// Rows with these `n` and `s`, and `m`, `l` as in [`batch`].
+fn batch_with(n: Vec<i64>, s: Vec<String>) -> RecordBatch {
     let m: Vec<i64> = n.iter().map(|v| v % 10).collect();
-    let s: Vec<String> = n.iter().map(|v| format!("r{v}{PAD}")).collect();
     let l = ListArray::from_iter_primitive::<Int64Type, _, _>(n.iter().map(|v| Some([Some(*v)])));
     RecordBatch::try_new(
         schema(),
@@ -629,6 +647,43 @@ fn a_failed_statement_gives_its_cache_allowance_back() {
     assert!(after > 0.0, "the scan caches after a failed statement");
 }
 
+#[test]
+fn a_column_of_repeated_strings_gets_a_cap_for_its_values() {
+    // A top-k scan whose row filter reads `s`, over one superfile whose `s` repeats a few long
+    // values, so the file stores it as a dictionary, many times smaller than its values.
+    //  - the cache holds `s` as plain values, so a cap sized from the dictionary would serve only
+    //    a part of the rows.
+    //  - under a budget whose allowance holds every row group many times over, the cache serves
+    //    most of what it serves without a limit: the cap is an estimate, and a batch's buffers
+    //    can take a little more than its values, so the last batch may not fit. Capped at the
+    //    dictionary's bytes, it serves `m` alone, half as many rows.
+    // The sort is on `m`, which stores in a few bits a row, so that `s` stored is still enough
+    // bytes to skip for the rule to turn the row filter on. Rows tie on `m`, so the test checks
+    // that each row returned meets the query rather than which ones.
+    // The table is one superfile, so the scan runs on one partition, as in the bounded test.
+    // This test pins that the cap counts a string column's values, not its stored bytes.
+    let value = |v: i64| format!("{:-<REPEATED_LEN$}", format!("v{}", v % DISTINCT_STRINGS));
+    let n: Vec<i64> = (0..REPEATED_ROWS).collect();
+    let s = n.iter().map(|&v| value(v)).collect();
+    let (dir, db) = one_file_fixture_of(&batch_with(n, s));
+    let sql = format!("SELECT n, s FROM t WHERE s LIKE '%{DIGIT}%' ORDER BY m LIMIT {FETCH}");
+    let budgeted = connect_budgeted(&dir, LARGE_BUDGET_BYTES);
+    for db in [&db, &budgeted] {
+        let got = n_values(&db.query_sql(&sql).expect("sql"));
+        assert!(
+            got.len() == FETCH && got.iter().all(|&v| v % 10 == 0 && value(v).contains(DIGIT)),
+            "{sql}: {got:?}"
+        );
+        assert!(row_filter_ran(db, &sql), "no row filter for: {sql}");
+    }
+    let unbounded = predicate_cache_rows(&db, &sql);
+    let capped = predicate_cache_rows(&budgeted, &sql);
+    assert!(
+        capped >= unbounded * MOST,
+        "cached rows: {capped} with a large budget, {unbounded} without a limit"
+    );
+}
+
 /// Asserts `sql` returns `FETCH` distinct rows, each in `all`.
 fn assert_fetch_of(db: &Connection, sql: &str, all: &[i64]) {
     let mut got = n_values(&db.query_sql(sql).expect("sql"));
@@ -851,6 +906,11 @@ fn a_plain_limit_whose_where_reads_the_wide_column_keeps_its_filter_above() {
 /// A no-index table `t` of one superfile, `n` from 0 to [`ONE_FILE_ROWS`] in
 /// file order, in two row groups split at [`SECOND_GROUP`].
 fn one_file_fixture() -> (TempDir, Connection) {
+    one_file_fixture_of(&batch_of((0..ONE_FILE_ROWS).collect()))
+}
+
+/// A no-index table `t` of one superfile holding `batch`.
+fn one_file_fixture_of(batch: &RecordBatch) -> (TempDir, Connection) {
     let dir = TempDir::new().expect("tempdir");
     let db = connect_with(
         dir.path().join("db").to_str().expect("utf-8 path"),
@@ -860,9 +920,7 @@ fn one_file_fixture() -> (TempDir, Connection) {
     let table = db
         .create_table("t", schema(), IndexSpec::new())
         .expect("create_table");
-    table
-        .append(&batch_of((0..ONE_FILE_ROWS).collect()), None)
-        .expect("append");
+    table.append(batch, None).expect("append");
     (dir, db)
 }
 
