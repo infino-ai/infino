@@ -4247,10 +4247,20 @@ fn rebuild_part_and_entry(
     let size_compressed = compressed.len() as u64;
     let content_hash = ContentHash::of(&compressed);
     let size_uncompressed = frame_content_size(&compressed, size_compressed);
+    let compressed = Bytes::from(compressed);
+    // The routing form differs from the full one only in vector summaries,
+    // so a part with none is the same bytes in both: encoded and hashed once.
     let routing = if hidden {
         None
+    } else if part
+        .superfiles
+        .iter()
+        .all(|entry| entry.vector_summary.is_empty())
+    {
+        Some((compressed.clone(), content_hash))
     } else {
-        let routing_encoded = part::encode_with_mode(&part, SummaryWireMode::RoutingOnly);
+        let routing_encoded =
+            Bytes::from(part::encode_with_mode(&part, SummaryWireMode::RoutingOnly));
         let routing_hash = ContentHash::of(&routing_encoded);
         Some((routing_encoded, routing_hash))
     };
@@ -4280,8 +4290,10 @@ fn rebuild_part_and_entry(
         entry,
         EncodedPart {
             part,
-            encoded: Bytes::from(compressed),
-            routing_encoded: routing.map(|(bytes, _)| Bytes::from(bytes)),
+            encoded: compressed,
+            encoded_hash: content_hash,
+            routing_hash: routing.as_ref().map(|(_, hash)| *hash),
+            routing_encoded: routing.map(|(bytes, _)| bytes),
             summaries,
             rollups: rollups_object,
         },
@@ -11941,6 +11953,13 @@ mod tests {
             rebuild_part_and_entry(vec![], vec![make_new_entry(10)], None, false).expect("rebuild");
         let routing = entry.routing.expect("sibling stamped");
         assert_eq!(routing.uri, entry.uri, "no vector summaries: one encoding");
+        // The sibling is taken from the full form rather than encoded: it
+        // must be the bytes the routing form would encode to.
+        assert_eq!(
+            part::encode_with_mode(&encoded_part.part, SummaryWireMode::RoutingOnly),
+            encoded_part.encoded.as_ref(),
+        );
+        assert_eq!(entry.content_hash, ContentHash::of(&encoded_part.encoded));
         let keys: Vec<String> = encoded_part.objects().into_iter().map(|(k, _)| k).collect();
         let distinct: HashSet<&String> = keys.iter().collect();
         assert_eq!(distinct.len(), keys.len(), "each object PUT once: {keys:?}");
@@ -11999,6 +12018,12 @@ mod tests {
                 .expect("rebuild");
         let routing = entry.routing.expect("sibling stamped");
         assert_ne!(routing.uri, entry.uri, "vector summaries: two encodings");
+        // Each object is keyed by the hash of the bytes written under it.
+        for (key, bytes) in encoded_part.objects() {
+            if key.starts_with(commit::MANIFEST_PARTS_DIR) {
+                assert_eq!(key, part_uri(&ContentHash::of(&bytes)));
+            }
+        }
         let keys: Vec<String> = encoded_part.objects().into_iter().map(|(k, _)| k).collect();
         assert!(keys.contains(&entry.uri), "the part is written: {keys:?}");
         assert!(
