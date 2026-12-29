@@ -16,8 +16,12 @@ categories = ["database", "database-implementations"]
 # `cargo publish` packages the package directory; the workspace `exclude`
 # below does NOT keep the standalone Python bindings out of the crate
 # tarball, so exclude them from the package explicitly.
+# crates.io takes a crate of at most 10 MiB. `docs/` (design notes and the
+# README's images) is read only on GitHub: no build, test, crates.io page or
+# docs.rs page uses it, so it stays out of the package.
 exclude = [
     "infino-python/",
+    "docs/",
 ]
 # Disable cargo's auto-discovery of `benches/*.rs` as bench
 # binaries — every bench target is declared explicitly via
