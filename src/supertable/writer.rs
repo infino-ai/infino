@@ -17701,6 +17701,7 @@ async fn persist_commit_with_layer_async(
                 Arc::new(list_metadata.apply_listed(&old).await?)
             };
             let attempted_id = base.get_next_manifest_id();
+            let stamped_ms = idempotency::now_ms();
             // The token lands in the same list as the rows, so the pointer
             // swap publishes both or neither.
             let base = match &list_metadata.idempotency_token {
@@ -17708,7 +17709,7 @@ async fn persist_commit_with_layer_async(
                     base.with_idempotency_token_recorded(
                         token,
                         attempted_id,
-                        idempotency::now_ms(),
+                        stamped_ms,
                         opts.idempotency_token_ttl,
                     )
                     .ok_or_else(|| {
@@ -17770,11 +17771,27 @@ async fn persist_commit_with_layer_async(
                     // answer; see `settled_by_this_attempt`.
                     let landed = list_put
                         .landed
-                        .filter(|_| matches!(e, SupertableCommitError::WriteContentionExhausted));
+                        .filter(|_| matches!(e, SupertableCommitError::WriteContentionExhausted))
+                        // A commit that adds no superfiles cannot list rows twice, so it
+                        // never needs to settle its swap.
+                        .filter(|_| !new_entries.is_empty());
                     // Paused before the reload, not after it; see `backoff_delay`.
                     sleep(backoff_delay(lost)).await;
                     let floor =
-                        refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?;
+                        match refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id)
+                            .await
+                        {
+                            Ok(floor) => floor,
+                            // After a swap that may have landed, a failed read leaves
+                            // the outcome open: the rows may be in the table.
+                            Err(error) if landed.is_some() && !error.is_permission_denied() => {
+                                return Err(SupertableCommitError::OutcomeUnknown(format!(
+                                    "the table could not be read back after a pointer swap \
+                                     whose answer was lost: {error}"
+                                )));
+                            }
+                            Err(error) => return Err(error),
+                        };
                     next_id_floor = next_id_floor.max(floor);
                     // Progress since the last lost race, not since this
                     // attempt's base: a writer that published while this one
@@ -17832,6 +17849,18 @@ async fn persist_commit_with_layer_async(
                         }
                         Err(superseded) => return Err(superseded),
                     }
+                    // The token rides in the same list as the rows, so a reloaded list
+                    // that lacks it rules the publish out without reading the history,
+                    // unless retention has since dropped a token as new as this one.
+                    let landed = landed.filter(|_| {
+                        !list_metadata
+                            .idempotency_token
+                            .as_ref()
+                            .is_some_and(|token| {
+                                token.absence_rules_out_publish()
+                                    && !refreshed.idempotency_dropped_since(stamped_ms)
+                            })
+                    });
                     // Nothing is recorded for the deferred sweep here: the attempt that landed was
                     // an earlier one, whose base this loop no longer holds, and `published` may be
                     // several commits past it. What that commit replaced is left to the listing sweep.
@@ -19800,6 +19829,8 @@ mod tests {
     const BOUNDARY_STUB_TARGET_FACTOR: f32 = 2.0;
     /// Rows in the append whose pointer response is lost.
     const LOST_RESPONSE_ROWS: usize = 8;
+    /// A token time to live that is up by the time a merge writes its list.
+    const SHORT_TOKEN_TTL: Duration = Duration::from_millis(1);
 
     /// End-to-end coverage of the opt-in `hnsw_ivf` drain-build path, which the
     /// default `ivf` mode no longer exercises (the caller now gates the build).
@@ -26195,6 +26226,46 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_pointer_response_settles_after_retention_dropped_its_token() {
+        // As above, under a keyed token whose time to live is up by the
+        // merge, so the merge's list drops it. A list without the token
+        // does not rule out the publish then: the commit still finds its own
+        // list in the history, reports Ok, and commits nothing again.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(
+            part_per_commit_over(Arc::<FaultStorage>::clone(&faults))
+                .with_idempotency_token_ttl(SHORT_TOKEN_TTL),
+        )
+        .expect("open");
+        merge_after_lost_pointer_response(&faults, &local, |_| {});
+        st.append_idempotent(
+            &build_simple_batch(0, LOST_RESPONSE_ROWS),
+            None,
+            Some(IdempotencyToken::Key("expired")),
+        )
+        .expect("the append that landed returns Ok");
+        assert_eq!(faults.fired(), 1, "only the pointer response was lost");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert!(
+            !reopened
+                .inner()
+                .manifest
+                .load()
+                .holds_idempotency_token(
+                    &IdempotencyToken::Key("expired")
+                        .to_owned_token(u64::try_from(LOST_RESPONSE_ROWS).expect("rows")),
+                )
+                .expect("token check"),
+            "the merge dropped the token"
+        );
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
     fn a_lost_pointer_response_it_cannot_settle_is_reported_unavailable() {
         // As above, and a peer appends after the merge, so the commit has to
         // read the merge's list to reach its own, and that read fails. It
@@ -26221,6 +26292,136 @@ mod tests {
             .expect_err("the commit cannot tell whether it landed");
         assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
         let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 4 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    /// What an append reports when its pointer PUT lands, the response is
+    /// lost, and every read of the pointer after that fails with `kind`.
+    /// Checks the rows are listed once either way.
+    fn append_whose_reload_fails(kind: FaultKind) -> InfinoError {
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        faults.fail_with(
+            FaultKind::ResponseLost,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            1,
+        );
+        let unreadable = Arc::clone(&faults);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            unreadable.fail_with(kind, FaultOp::Get, POINTER_PATH, usize::MAX);
+        });
+        let err = st
+            .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect_err("the commit cannot read the table back");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+        err
+    }
+
+    #[test]
+    fn a_failed_reload_after_a_lost_pointer_response_is_reported_unavailable() {
+        // The read of the table after the lost response fails, so the commit
+        // cannot tell whether it published: it says the write may have
+        // landed rather than reporting a storage error.
+        let err = append_whose_reload_fails(FaultKind::Transient);
+        assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_refused_reload_after_a_lost_pointer_response_stays_permission_denied() {
+        // A refused credential is the caller's to fix, so it is reported as
+        // such, not as a write that may have landed.
+        let err = append_whose_reload_fails(FaultKind::PermissionDenied);
+        assert!(matches!(err, InfinoError::PermissionDenied(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_token_the_reloaded_list_lacks_retries_without_reading_the_history() {
+        // The commit's list lands, then two peers publish before its pointer
+        // swap, so the swap loses for real. The reloaded list does not hold
+        // the commit's token, which rides in the same list as its rows, so it
+        // was not published: the commit retries without walking the history,
+        // whose one list it would need to read is unreadable.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        let attempted = st.inner().manifest.load().get_next_manifest_id();
+        let unreadable = Arc::clone(&faults);
+        let peer_local = Arc::clone(&local);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            thread::spawn(move || {
+                let peer =
+                    Supertable::open(part_per_commit_over(peer_local)).expect("open the peer");
+                for _ in 0..2 {
+                    peer.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                        .expect("the peer appends");
+                }
+            })
+            .join()
+            .expect("peer thread");
+            unreadable.fail(FaultOp::Get, &manifest_uri(attempted + 1), usize::MAX);
+        });
+        st.append_idempotent(
+            &build_simple_batch(0, LOST_RESPONSE_ROWS),
+            None,
+            Some(IdempotencyToken::Key("lost-race")),
+        )
+        .expect("the commit retries and lands");
+        assert_eq!(faults.fired(), 0, "the history was not read");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 5 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_commit_that_adds_no_superfiles_retries_without_reading_the_history() {
+        // A schema change adds no superfiles, so it cannot list rows twice.
+        // Its list lands, then two peers publish before its pointer swap, so
+        // the swap loses for real: it retries without walking the history,
+        // whose one list it would need to read is unreadable.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        let attempted = st.inner().manifest.load().get_next_manifest_id();
+        let unreadable = Arc::clone(&faults);
+        let peer_local = Arc::clone(&local);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            thread::spawn(move || {
+                let peer =
+                    Supertable::open(part_per_commit_over(peer_local)).expect("open the peer");
+                for _ in 0..2 {
+                    peer.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                        .expect("the peer appends");
+                }
+            })
+            .join()
+            .expect("peer thread");
+            unreadable.fail(FaultOp::Get, &manifest_uri(attempted + 1), usize::MAX);
+        });
+        st.apply_schema(
+            &SchemaPatch::new(vec![FieldPatch::named("n").with_type(DataType::Int64)]),
+            None,
+        )
+        .expect("the schema change retries and lands");
+        assert_eq!(faults.fired(), 0, "the history was not read");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert!(
+            reopened.schema().field_with_name("n").is_ok(),
+            "the schema change landed once"
+        );
         assert_lists_superfiles_once_holding(&reopened, 4 * LOST_RESPONSE_ROWS, "reopened");
     }
 

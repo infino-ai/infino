@@ -499,10 +499,10 @@ pub enum CommitError {
     SweptObject { uri: String },
 
     /// The commit cannot tell whether it published: a list it wrote landed
-    /// and the answer to its pointer swap was lost, and the table's history
-    /// could not be read back far enough to find that list or rule it out.
-    /// Its rows may be in the table; committing them again could list them
-    /// twice, so the commit stops here.
+    /// and the answer to its pointer swap was lost, and a read of the table
+    /// or its history failed, so the commit could not find that list or rule
+    /// it out. Its rows may be in the table, and committing them again could
+    /// list them twice, so the commit stops here.
     #[error("commit outcome unknown: {0}")]
     OutcomeUnknown(String),
 }
@@ -560,6 +560,10 @@ impl CommitError {
         match self {
             CommitError::Storage(e) => e.is_permission_denied(),
             CommitError::Build(b) => b.is_permission_denied(),
+            // A reload of the table, as a commit retrying after a lost race does.
+            CommitError::ManifestError(ManifestError::ManifestLoadError(e)) => {
+                e.is_permission_denied()
+            }
             _ => false,
         }
     }

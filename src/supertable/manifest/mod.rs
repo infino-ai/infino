@@ -2387,6 +2387,14 @@ impl ManifestSnapshot {
         }
     }
 
+    /// Whether this snapshot's list dropped a token committed at or after
+    /// `since_ms` (see [`idempotency::Idempotency::dropped_since`]).
+    pub(crate) fn idempotency_dropped_since(&self, since_ms: u64) -> bool {
+        self.list
+            .as_ref()
+            .is_some_and(|list| list.idempotency.dropped_since(since_ms))
+    }
+
     /// Whether this snapshot's list records that a mutation was planned on
     /// the table under a token (see [`idempotency::Idempotency::mutation_tokens`]).
     /// A snapshot with no list keeps no tokens, so it needs no such record.

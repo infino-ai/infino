@@ -162,6 +162,9 @@ pub enum InfinoError {
     /// connection that failed or broke, a timeout, or a 502, 503 or 504.
     /// It says nothing about the request itself, so the same request may
     /// succeed later. A write that timed out may still have been committed.
+    ///
+    /// An embedded write also returns this when it cannot tell whether it
+    /// committed. Check the table before writing the rows again.
     #[error("unavailable: {0}")]
     Unavailable(String),
 }
