@@ -965,6 +965,10 @@ mod tests {
     /// Readers loading unreported in the next test: more than a keep looks at.
     const LOADING: usize = SWEEP_PER_SHED + 2;
 
+    /// Readers kept up to the bound in the test of a keep's work, and the keeps past it.
+    const KEPT: usize = 10_000;
+    const MORE: usize = 100;
+
     #[tokio::test]
     async fn the_budget_asking_for_memory_back_walks_the_readers_oldest_first() {
         // An older reader, then more readers loading unreported than a keep looks at. The
@@ -1048,8 +1052,6 @@ mod tests {
     /// data kept, each further keep drops the oldest after looking at a couple, not the rest.
     #[test]
     fn a_keep_past_the_bound_does_not_walk_the_kept_readers() {
-        const KEPT: usize = 10_000;
-        const MORE: usize = 100;
         // One reader under every file, so the test holds one footer, not ten thousand.
         let shared = reader();
         let weight = shared.held_bytes();
@@ -1066,7 +1068,7 @@ mod tests {
         assert_eq!(kept.len(), KEPT, "each keep dropped one");
         assert!(kept.get(&uris[MORE - 1]).is_none(), "the oldest went");
         assert!(kept.get(&uris[MORE]).is_some());
-        // Walking every kept reader, as shedding used to, looks at KEPT per keep.
+        // At most SWEEP_PER_SHED readers looked at per keep, not KEPT.
         let probes = kept.probes() - before;
         assert!(
             probes <= SWEEP_PER_SHED * MORE,

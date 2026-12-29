@@ -84,7 +84,7 @@ struct State {
     last_used: Option<Instant>,
     /// The budget the readers are charged to, once the table attached one.
     budget: Option<Arc<ConnectionMemoryBudget>>,
-    /// Readers [`Self::keep_metadata_of`] looked at, for a test of the work a keep does.
+    /// Calls to [`Self::keep_metadata_of`], for a test of the work a keep does.
     #[cfg(test)]
     probes: usize,
 }
@@ -258,7 +258,7 @@ impl KeptLazyReaders {
         self.state().readers.len()
     }
 
-    /// How many readers shedding query data has looked at so far.
+    /// How many times a reader was looked at to shed its query data.
     #[cfg(test)]
     pub(super) fn probes(&self) -> usize {
         self.state().probes
@@ -369,8 +369,8 @@ impl State {
     /// metadata ([`SuperfileReader::without_query_data`]) in place of the one
     /// kept, weighed again and watched for loads; when the budget refuses
     /// even that, the reader is dropped. Returns the replaced reader, for the
-    /// caller to free; `None`, changing nothing, when no reader is kept for
-    /// `uri` or it holds nothing a query loaded from the file's data.
+    /// caller to free; `None`, keeping the reader as it is, when no reader is
+    /// kept for `uri` or it holds nothing a query loaded from the file's data.
     fn keep_metadata_of(&mut self, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
         let kept = self.readers.get_mut(uri)?;
         #[cfg(test)]
@@ -403,6 +403,8 @@ impl State {
     /// ([`SuperfileReader::watch_loads`]) is in no reader's weight, so the sweep finds it.
     fn drop_oldest_to(&mut self, target: usize) -> LetGo {
         let mut let_go = LetGo::default();
+        // Swept first: when reported data alone covers the bound, unreported loads would
+        // otherwise stay until the budget asks.
         if self.bytes > target {
             self.sweep_unreported(&mut let_go);
         }
@@ -421,10 +423,8 @@ impl State {
         let_go
     }
 
-    /// Shed the readers' memory until they weigh at most `target`, as [`Self::drop_oldest_to`]
-    /// does, but looking at every reader oldest first, whether or not it reported its query data,
-    /// so what a reader never reported goes in last-use order before any reader is dropped whole.
-    /// A walk of every kept reader: for the budget asking for memory back, not for each keep.
+    /// [`Self::drop_oldest_to`] for the budget asking for memory back: looks at every reader
+    /// oldest first, so unreported data also goes in last-use order before any is dropped whole.
     fn walk_oldest_to(&mut self, target: usize) -> LetGo {
         let mut let_go = LetGo::default();
         let oldest_first: Vec<SuperfileUri> = self.recency.values().copied().collect();
