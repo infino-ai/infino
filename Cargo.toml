@@ -16,8 +16,12 @@ categories = ["database", "database-implementations"]
 # `cargo publish` packages the package directory; the workspace `exclude`
 # below does NOT keep the standalone Python bindings out of the crate
 # tarball, so exclude them from the package explicitly.
+# The published crate is limited to 10 MiB. Test fixtures and the design docs
+# are needed only in the repository: no build of the library reads them.
 exclude = [
     "infino-python/",
+    "tests/fixtures/",
+    "docs/",
 ]
 # Disable cargo's auto-discovery of `benches/*.rs` as bench
 # binaries — every bench target is declared explicitly via
