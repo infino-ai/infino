@@ -533,6 +533,15 @@ mod tests {
     /// A configured budget too small for any reader's footer.
     const TINY_BUDGET_BYTES: u64 = 16;
 
+    /// Readers loading unreported in the test of the budget's walk: more than a sweep looks at.
+    const LOADING: usize = SWEEP_PER_SHED + 2;
+
+    /// Readers kept up to the bound in the test of a keep's work.
+    const KEPT: usize = 10_000;
+
+    /// Keeps past the bound in that test.
+    const MORE: usize = 100;
+
     /// A reader over the minimal superfile, as the storage-only tier would
     /// keep one.
     fn reader() -> Arc<SuperfileReader> {
@@ -962,13 +971,7 @@ mod tests {
         assert_eq!(shed.query_data_bytes(), 0, "its unreported data went");
     }
 
-    /// Readers loading unreported in the next test: more than a keep looks at.
-    const LOADING: usize = SWEEP_PER_SHED + 2;
-
-    /// Readers kept up to the bound in the test of a keep's work, and the keeps past it.
-    const KEPT: usize = 10_000;
-    const MORE: usize = 100;
-
+    /// The budget asking for memory back walks the kept readers oldest first, reported data or not.
     #[tokio::test]
     async fn the_budget_asking_for_memory_back_walks_the_readers_oldest_first() {
         // An older reader, then more readers loading unreported than a keep looks at. The
@@ -1048,11 +1051,11 @@ mod tests {
         }
     }
 
-    /// A keep past the bound costs what it sheds: with ten thousand readers holding no query
-    /// data kept, each further keep drops the oldest after looking at a couple, not the rest.
+    /// A keep past the bound costs what it sheds: with [`KEPT`] readers holding no query data
+    /// kept, each further keep drops the oldest after looking at a couple, not the rest.
     #[test]
     fn a_keep_past_the_bound_does_not_walk_the_kept_readers() {
-        // One reader under every file, so the test holds one footer, not ten thousand.
+        // One reader under every file, so the test holds one footer, not KEPT.
         let shared = reader();
         let weight = shared.held_bytes();
         let kept = KeptLazyReaders::new(KEPT * weight);
@@ -1068,7 +1071,6 @@ mod tests {
         assert_eq!(kept.len(), KEPT, "each keep dropped one");
         assert!(kept.get(&uris[MORE - 1]).is_none(), "the oldest went");
         assert!(kept.get(&uris[MORE]).is_some());
-        // At most SWEEP_PER_SHED readers looked at per keep, not KEPT.
         let probes = kept.probes() - before;
         assert!(
             probes <= SWEEP_PER_SHED * MORE,
