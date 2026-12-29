@@ -131,16 +131,23 @@ mod tests {
     use arrow_array::{Array, Int64Array, RecordBatch, StringArray, cast::AsArray};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::{
-        common::{Statistics, stats::Precision, utils::expr::COUNT_STAR_EXPANSION},
+        common::{ScalarValue, Statistics, stats::Precision, utils::expr::COUNT_STAR_EXPANSION},
         config::ConfigOptions,
         functions_aggregate::count::count_udaf,
-        physical_expr::{aggregate::AggregateExprBuilder, expressions::lit},
+        physical_expr::{
+            aggregate::AggregateExprBuilder,
+            expressions::{Literal, col, lit},
+        },
         physical_optimizer::PhysicalOptimizerRule,
         physical_plan::{
-            ExecutionPlan,
+            ExecutionPlan, Partitioning,
             aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy},
             empty::EmptyExec,
             materialized_cte::MaterializedCteScanExec,
+            placeholder_row::PlaceholderRowExec,
+            projection::ProjectionExec,
+            repartition::RepartitionExec,
+            union::InterleaveExec,
         },
     };
     use tempfile::TempDir;
@@ -149,7 +156,10 @@ mod tests {
         storage::{LocalFsStorageProvider, StorageProvider},
         supertable::{
             Supertable, SupertableOptions, SupertableReader,
-            query::aggregate_statistics::AggregateStatisticsWithoutJoins,
+            query::{
+                aggregate_statistics::AggregateStatisticsWithoutJoins,
+                column_cache::DecodedColumnCache,
+            },
         },
     };
 
@@ -159,19 +169,29 @@ mod tests {
     const VALUES: [i64; 4] = [1, 2, 3, 4];
     /// The rows a materialized CTE's body reports in the plan-level test.
     const CTE_BODY_ROWS: usize = 7;
+    /// Bytes of decoded columns a table may keep: room for all of [`small_table`]'s.
+    const DECODED_KEPT_BYTES: usize = 1 << 20;
+    /// Inputs to the plan-level interleave, one row each.
+    const INTERLEAVED_INPUTS: usize = 2;
+    /// Partitions of each input to the plan-level interleave.
+    const INTERLEAVED_PARTITIONS: usize = 2;
 
     /// A table of `k` and `v`, one row per entry of [`KEYS`] and [`VALUES`], in one file with no
-    /// deletes, so its scan's statistics are exact.
-    fn small_table(dir: &TempDir) -> Supertable {
+    /// deletes, so its scan's statistics are exact. With `keep_decoded`, the table keeps decoded
+    /// columns between statements, and its scan is a `CachedScanExec`.
+    fn small_table(dir: &TempDir, keep_decoded: bool) -> Supertable {
         let schema = Arc::new(Schema::new(vec![
             Field::new("k", DataType::Utf8, false),
             Field::new("v", DataType::Int64, false),
         ]));
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
+        let mut options = SupertableOptions::new(Arc::clone(&schema), vec![], vec![])
             .expect("options")
             .with_storage(storage);
+        if keep_decoded {
+            options.decoded_columns = Some(Arc::new(DecodedColumnCache::new(DECODED_KEPT_BYTES)));
+        }
         let st = Supertable::create(options).expect("create");
         let batch = RecordBatch::try_new(
             schema,
@@ -233,7 +253,7 @@ mod tests {
     #[test]
     fn aggregates_over_joins_read_the_rows_the_join_keeps() {
         let dir = TempDir::new().expect("tempdir");
-        let st = small_table(&dir);
+        let st = small_table(&dir, false);
         let reader = st.reader().expect("reader");
         for (sql, want) in [
             // No key equals a value, so the join keeps no row.
@@ -296,29 +316,36 @@ mod tests {
 
     /// Where every row comes from a scan through single inputs or unions, DataFusion still
     /// answers from statistics: over the table alone, over a `UNION ALL`, and inside a join's
-    /// input. A union's distinct count, which no statistic gives exactly, reads its rows.
+    /// input, whether the table's scan reads its files or the columns it keeps decoded. A
+    /// union's distinct count, which no statistic gives exactly, reads its rows.
     #[test]
     fn aggregates_without_a_join_below_still_answer_from_statistics() {
-        let dir = TempDir::new().expect("tempdir");
-        let st = small_table(&dir);
-        let reader = st.reader().expect("reader");
-        let alone = "SELECT count(*), min(v), max(v), sum(v) FROM supertable";
-        assert_eq!(one_row(&reader, alone), vec![4, 1, 4, 10]);
-        assert!(answered_from_statistics(&reader, alone));
-        let union = "SELECT count(*), min(v), max(v), sum(v) \
-                     FROM (SELECT v FROM supertable UNION ALL SELECT v FROM supertable)";
-        assert_eq!(one_row(&reader, union), vec![8, 1, 4, 20]);
-        assert!(answered_from_statistics(&reader, union));
-        // A union's distinct count is not the sum of its inputs': both hold the same 4 ids.
-        let distinct = "SELECT count(DISTINCT _id) \
-                        FROM (SELECT _id FROM supertable UNION ALL SELECT _id FROM supertable)";
-        assert_eq!(one_row(&reader, distinct), vec![4]);
-        assert!(!answered_from_statistics(&reader, distinct));
-        // The subquery's maximum is answered from statistics; the join reads its rows.
-        let inside = "SELECT a.v FROM supertable a \
-                      JOIN (SELECT max(v) AS m FROM supertable) s ON a.v = s.m";
-        assert_eq!(one_row(&reader, inside), vec![4]);
-        assert!(answered_from_statistics(&reader, inside));
+        for keep_decoded in [false, true] {
+            let dir = TempDir::new().expect("tempdir");
+            let st = small_table(&dir, keep_decoded);
+            let reader = st.reader().expect("reader");
+            assert_eq!(
+                explained_plan(&reader, "SELECT v FROM supertable").contains("CachedScanExec"),
+                keep_decoded
+            );
+            let alone = "SELECT count(*), min(v), max(v), sum(v) FROM supertable";
+            assert_eq!(one_row(&reader, alone), vec![4, 1, 4, 10]);
+            assert!(answered_from_statistics(&reader, alone), "{alone}");
+            let union = "SELECT count(*), min(v), max(v), sum(v) \
+                         FROM (SELECT v FROM supertable UNION ALL SELECT v FROM supertable)";
+            assert_eq!(one_row(&reader, union), vec![8, 1, 4, 20]);
+            assert!(answered_from_statistics(&reader, union), "{union}");
+            // A union's distinct count is not the sum of its inputs': both hold the same 4 ids.
+            let distinct = "SELECT count(DISTINCT _id) \
+                            FROM (SELECT _id FROM supertable UNION ALL SELECT _id FROM supertable)";
+            assert_eq!(one_row(&reader, distinct), vec![4]);
+            assert!(!answered_from_statistics(&reader, distinct));
+            // The subquery's maximum is answered from statistics; the join reads its rows.
+            let inside = "SELECT a.v FROM supertable a \
+                          JOIN (SELECT max(v) AS m FROM supertable) s ON a.v = s.m";
+            assert_eq!(one_row(&reader, inside), vec![4]);
+            assert!(answered_from_statistics(&reader, inside), "{inside}");
+        }
     }
 
     /// `COUNT(*)` over `input`, as DataFusion plans it in one step.
@@ -362,11 +389,38 @@ mod tests {
             "a CTE scan's count reads its rows"
         );
         let over_empty = rule
-            .optimize(count_over(Arc::new(EmptyExec::new(schema))), &config)
+            .optimize(
+                count_over(Arc::new(EmptyExec::new(Arc::clone(&schema)))),
+                &config,
+            )
             .expect("optimize");
         assert!(
             !over_empty.is::<AggregateExec>(),
             "no rows' count is answered"
         );
+        // An interleave of inputs partitioned alike is a union: its count is its inputs' rows,
+        // one each, added up.
+        let partitioned = || -> Arc<dyn ExecutionPlan> {
+            let key = col("v", &schema).expect("v");
+            Arc::new(
+                RepartitionExec::try_new(
+                    Arc::new(PlaceholderRowExec::new(Arc::clone(&schema))),
+                    Partitioning::Hash(vec![key], INTERLEAVED_PARTITIONS),
+                )
+                .expect("repartition"),
+            )
+        };
+        let interleave =
+            InterleaveExec::try_new((0..INTERLEAVED_INPUTS).map(|_| partitioned()).collect())
+                .expect("interleave");
+        let over_interleave = rule
+            .optimize(count_over(Arc::new(interleave)), &config)
+            .expect("optimize");
+        let answer = over_interleave
+            .downcast_ref::<ProjectionExec>()
+            .and_then(|projection| projection.expr()[0].expr.downcast_ref::<Literal>())
+            .map(Literal::value);
+        let rows = i64::try_from(INTERLEAVED_INPUTS).expect("rows");
+        assert_eq!(answer, Some(&ScalarValue::Int64(Some(rows))));
     }
 }
