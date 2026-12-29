@@ -453,9 +453,13 @@ some superfile is dead, numbers the live superfiles afresh once per pass,
 which is the only way the list shortens; once at least half of the list
 is dead, the pass folds every layer into one when the budget holds them
 all.
-Deltas committed while a fold runs are stacked after it as they were
-committed, padded so their ordinals hold, so its retry writes one root;
-a later renumbering drops the padding. A posting is followed only if
+A fold that loses its publish to commits is applied to the root they
+published, so its retry writes one root: the layers it replaced give way
+to its output wherever they now sit. A fold that renumbered has the
+commits' layers added after it instead, padded so their ordinals hold; a
+later renumbering drops the padding. Commits fold only layers up to an
+eighth of a slice, and once one folds a layer an optimize fold read, the
+optimize's later folds leave commits the newest run of those layers. A posting is followed only if
 its superfile is still live in the reader's manifest, so a removal never
 invalidates the index.
 

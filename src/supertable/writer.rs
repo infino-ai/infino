@@ -16364,8 +16364,9 @@ impl Drop for Prefetch {
 ///   or `unmeasured_fold_max_bytes` when the disk cannot be read), and as
 ///   many layers as the host's free
 ///   memory and open-file limit hold. A fold that loses its publish to commits
-///   has their layers stacked on it ([`term_index::rebase`]), so a retry
-///   writes one root.
+///   is applied to the root they published, so a retry writes one root; once
+///   a commit folds a layer it read, the call's later folds leave commits the
+///   layers they fold ([`term_index::commit_layer_max`]).
 /// - A root that will never load (gone, corrupt, or in a layout this engine
 ///   no longer reads), that names a slice or tier object that will not
 ///   ([`term_index::check_objects`]), or whose layers a fold cannot read,
@@ -16414,10 +16415,11 @@ pub(in crate::supertable) async fn stamp_term_index(
     // stacked on it past nil padding, which would call for another at once;
     // the next optimize's drops it.
     let renumbered = AtomicBool::new(false);
-    // Set once commits folded a layer a fold of this call read: from then on
-    // its folds leave the layers commits fold to them, so the next one still
-    // applies after commits land (see `term_index::commit_layer_max`). Until
-    // then a fold takes every layer, as on a table no commit is writing to.
+    // Set once commits folded a layer a fold read, in this call or an earlier
+    // one (`term_index::commits_racing`): from then on folds leave the layers
+    // commits fold to them, so the next one still applies after commits land
+    // (see `term_index::commit_layer_max`). On a table no commit wrote to
+    // since the last fold, a fold takes every layer.
     let racing_commits = AtomicBool::new(false);
     let mut passes = 0;
     loop {
@@ -16476,6 +16478,14 @@ pub(in crate::supertable) async fn stamp_term_index(
                     }
                     None => (Root::default(), true, false),
                 };
+                if !racing_commits.load(Ordering::Relaxed)
+                    && term_index::commits_racing(
+                        &root,
+                        old.term_index_ref().map(|at| at.uri.as_str()),
+                    )
+                {
+                    racing_commits.store(true, Ordering::Relaxed);
+                }
                 let pool = Some(&*old.options.reader_pool);
                 let mut missing = unlisted(&root, &entries);
                         let batches = missing.len().div_ceil(TERM_INDEX_BATCH_SUPERFILES);
@@ -16483,17 +16493,23 @@ pub(in crate::supertable) async fn stamp_term_index(
                 if missing.is_empty() {
                     let kept = kept_fold.lock().expect("kept fold").take();
                     if let Some(kept) = kept {
-                        match kept.stack_on(storage, &root).await {
-                            Some(stacked) => {
-                                info!("term index: a fold lost its publish to commits; applied it to theirs");
+                        match kept.apply_to(storage, &root).await {
+                            Ok(stacked) => {
+                                info!("term index: a fold lost its publish to commits; applied it to the root they published");
                                 let reference = write_fold(storage, kept_fold, stacked).await?;
+                                note_racing_fold(racing_commits, kept_fold, &reference);
                                 published.store(true, Ordering::Relaxed);
                                 return Ok(Some(old.with_term_index(reference, true)));
                             }
-                            None => {
-                                info!("term index: commits folded a layer the fold read; folding again without the layers commits fold");
+                            Err(term_index::Refold::NoLongerApplies) => {
+                                info!("term index: a fold no longer applies to the root commits published; folding again, leaving them the layers they fold");
                                 racing_commits.store(true, Ordering::Relaxed);
+                                if let Some(at) = old.term_index_ref() {
+                                    term_index::note_commits_racing(&root, &at.uri);
+                                }
                             }
+                            // `refresh_old_copies` logged why.
+                            Err(term_index::Refold::ObjectsNotRefreshed) => {}
                         }
                     }
                     let renumber = !renumbered.load(Ordering::Relaxed);
@@ -16639,9 +16655,11 @@ pub(in crate::supertable) async fn stamp_term_index(
                                 let made = KeptFold {
                                     prior: root,
                                     folded,
+                                    renumbers,
                                     checked_at,
                                 };
                                 let reference = write_fold(storage, kept_fold, made).await?;
+                                note_racing_fold(racing_commits, kept_fold, &reference);
                                 seen.lock().expect("term-index objects seen").extend(written);
                                 renumbered.fetch_or(renumbers, Ordering::Relaxed);
                                 published.store(true, Ordering::Relaxed);
@@ -16738,6 +16756,17 @@ fn unlisted(root: &Root, entries: &[Arc<SuperfileEntry>]) -> Vec<Arc<SuperfileEn
         .filter(|e| listed.insert(e.superfile_id))
         .cloned()
         .collect()
+}
+
+/// Notes the root a fold published at `reference` while commits raced it
+/// (see `term_index::commits_racing`).
+fn note_racing_fold(racing: &AtomicBool, kept: &Mutex<Option<KeptFold>>, reference: &RoutingRef) {
+    if !racing.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(fold) = kept.lock().expect("kept fold").as_ref() {
+        term_index::note_commits_racing(&fold.folded, &reference.uri);
+    }
 }
 
 /// Write the root of `fold`, and keep the fold in `kept` for a retry should
