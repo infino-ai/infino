@@ -816,10 +816,17 @@ impl Supertable {
                     true => select_size_tiered(stats, cfg, &memory),
                     false => select_within(stats, cfg, &memory),
                 };
+                // The table's superfile and column counts tell one table's
+                // pass from another's in a log that mixes several, and the
+                // jobs' input bytes and rows are the backlog this pass merges.
                 info!(
                     role = table.role().as_str(),
                     jobs = jobs.len(),
                     concurrency,
+                    superfiles = listed.len(),
+                    columns = memory.fields,
+                    input_mib = jobs.iter().map(|job| job.input_bytes).sum::<u64>() / MIB,
+                    rows = jobs.iter().map(|job| job.live_docs).sum::<u64>(),
                     "compaction jobs planned"
                 );
                 if phase_timers {
@@ -1681,6 +1688,20 @@ impl Supertable {
                 Ok(new_manifest) => {
                     record("attempts", attempt + 1);
                     record("committed", batch.len());
+                    // One line per landed merge commit, so a log can count how
+                    // fast a table's merges land against how fast it is loaded.
+                    info!(
+                        jobs = batch.len(),
+                        attempts = attempt + 1,
+                        superfiles_added = new_entries.len(),
+                        superfiles_removed = entries_to_remove.len(),
+                        rows = entries_to_remove
+                            .iter()
+                            .map(|entry| entry.n_docs)
+                            .sum::<u64>(),
+                        secs = started.elapsed().as_secs_f64(),
+                        "compaction committed"
+                    );
                     // This attempt's own removals, resolved against its own base above, so a
                     // retry that found fewer inputs records only those.
                     inner.note_superseded(&current, &new_manifest, &entries_to_remove);
