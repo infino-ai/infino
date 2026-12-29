@@ -686,20 +686,84 @@ fn reorder_plan(
     })
 }
 
-/// What a reordering run charged and held while it built its forward index, for tests.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-struct ForwardIndexCharge {
-    /// The run's part of its charge.
-    charged: usize,
-    /// What the run held: slots, picks, the docs table, the forward index and its renumbering.
-    held: usize,
-    /// The slots and picks part of `held`.
-    slots_and_picks: usize,
-    /// Docs in the run.
-    run: usize,
-    /// Slots each doc keeps.
-    terms_per_doc: usize,
+/// Bytes a run's forward index takes, estimated before it is built from the terms it copies and
+/// each doc's start. Its renumbering table is sized by term ids, known only once it is built.
+fn forward_index_estimate(docs: &[&[u32]]) -> usize {
+    let postings: usize = docs.iter().map(|doc| doc.len()).sum();
+    (postings + docs.len() + 1) * size_of::<u32>()
+}
+
+/// A run's forward index over `docs`, with `held` charging `run_held` and the index: its
+/// estimate while it is built, then at least what the built index holds.
+fn charged_forward_index(docs: &[&[u32]], run_held: usize, held: &mut Charge) -> ForwardIndex {
+    held.to(run_held + forward_index_estimate(docs));
+    let fwd = ForwardIndex::from_docs(docs);
+    held.at_least(run_held + fwd.bytes_with_renumbering());
+    fwd
+}
+
+/// What a merge holds to place its rows in the output: each row's doc id there, each column's
+/// doc lengths, and the charges for them.
+struct ReorderMaps {
+    /// Each row's doc id in the output, when the merge sets one.
+    new_of_row: Option<Vec<u32>>,
+    /// Each column's doc lengths, scattered into place when the merge sets doc ids.
+    out_lengths: Vec<Vec<u32>>,
+    /// The maps and the rows they map, given back where they are freed, before the finish.
+    held: Charge,
+    /// The order, which the blob keeps as its doc map through the finish.
+    order_held: Charge,
+}
+
+/// The maps of a merge over `rows_of` that sets doc ids, given `Some` chosen `order` (itself
+/// `None` for arrival order), or `None` for one that keeps them, charged to `budget`.
+fn reorder_maps(
+    order: Option<&Option<Vec<u32>>>,
+    n_out_docs: u32,
+    n_fts_columns: u32,
+    rows_of: &[Vec<Option<RowId>>],
+    budget: Option<&Arc<ConnectionMemoryBudget>>,
+) -> ReorderMaps {
+    // The inverse, which is what the per-input remap needs: the doc id a row is stored under.
+    // Without a chosen order a row is stored under its own number.
+    let new_of_row: Option<Vec<u32>> = order.map(|order| match order {
+        Some(order) => {
+            let mut inv = vec![0u32; order.len()];
+            for (new_id, &row) in order.iter().enumerate() {
+                inv[row as usize] = new_id as u32;
+            }
+            inv
+        }
+        None => (0..n_out_docs).collect(),
+    });
+    let order_held = Charge::of(budget, || {
+        order.and_then(Option::as_ref).map_or(0, Vec::capacity) * size_of::<u32>()
+    });
+    // Doc lengths are scattered rather than appended when the order moves, so they are
+    // collected per column and pushed once.
+    let out_lengths: Vec<Vec<u32>> = match new_of_row.is_some() {
+        true => (0..n_fts_columns)
+            .map(|_| vec![0u32; n_out_docs as usize])
+            .collect(),
+        false => Vec::new(),
+    };
+    let held = Charge::of(budget, || {
+        let lengths: usize = out_lengths.iter().map(Vec::capacity).sum();
+        let rows: usize = rows_of.iter().map(Vec::capacity).sum();
+        (new_of_row.as_ref().map_or(0, Vec::capacity) + lengths) * size_of::<u32>()
+            + rows * size_of::<Option<RowId>>()
+    });
+    ReorderMaps {
+        new_of_row,
+        out_lengths,
+        held,
+        order_held,
+    }
+}
+
+/// Charge the decoded rows of `batches` to a merge's `budget` while they are held.
+fn charge_rows(budget: Option<&Arc<ConnectionMemoryBudget>>, batches: &[RecordBatch]) -> Charge {
+    Charge::of(budget, || batches.iter().map(decoded_bytes).sum())
 }
 
 /// What the term picking knows about one output row: how many of its
@@ -4050,33 +4114,12 @@ impl SuperfileBuilder {
                         by_depth = tracing::field::Empty,
                     )
                     .entered();
-                    // The forward index copies the run's terms while its slots and picks are
-                    // still held, and renumbering it takes a table as wide as its term ids.
-                    let slots_and_picks = slots.capacity() * size_of::<u32>()
-                        + picks.capacity() * size_of::<RowPick>();
-                    let docs_bytes = docs.capacity() * size_of::<&[u32]>();
-                    let postings = docs.iter().map(|d| d.len()).sum::<usize>();
-                    held.to(held_throughout
-                        + slots_and_picks
-                        + docs_bytes
-                        + (postings + run + 1) * size_of::<u32>());
-                    let fwd = ForwardIndex::from_docs(&docs);
-                    let fwd_held = slots_and_picks + docs_bytes + fwd.bytes_with_renumbering();
-                    held.at_least(held_throughout + fwd_held);
-                    #[cfg(test)]
-                    if let Some(budget) = budget {
-                        tests::record_forward_index_charge(
-                            budget,
-                            ForwardIndexCharge {
-                                charged: held.size().saturating_sub(held_throughout),
-                                held: fwd_held,
-                                slots_and_picks,
-                                run,
-                                terms_per_doc,
-                            },
-                        );
-                    }
-                    let fwd = fwd.renumbered();
+                    // The forward index is built while the run's slots, picks and docs are held.
+                    let run_held = held_throughout
+                        + slots.capacity() * size_of::<u32>()
+                        + picks.capacity() * size_of::<RowPick>()
+                        + docs.capacity() * size_of::<&[u32]>();
+                    let fwd = charged_forward_index(&docs, run_held, &mut held).renumbered();
                     // Held at peak through the bisection, over by the docs list and renumbering
                     // table (at most 16 MiB); the next run's `held.to` resets it.
                     drop(docs);
@@ -4620,11 +4663,7 @@ impl SuperfileBuilder {
             }
             firsts.push(input_firsts);
         }
-        let _rows_held = self
-            .opts
-            .merge_budget
-            .as_ref()
-            .map(|budget| budget.charge(batches.iter().map(decoded_bytes).sum()));
+        let _rows_held = charge_rows(self.opts.merge_budget.as_ref(), &batches);
         out.timings.read_parquet += start.elapsed();
         let locate = |&(input, index): &(u32, u32)| -> Result<(usize, usize), BuildError> {
             let (input, index) = (input as usize, index as usize);
@@ -4686,12 +4725,10 @@ impl SuperfileBuilder {
         let schema = &superfile_builder.parquet_schema;
         // The preordered batches a held merge keeps until its body finishes.
         let held_rows = match &rows {
-            MergeRows::Held(batches, _) => superfile_builder
-                .opts
-                .merge_budget
-                .as_ref()
-                .map(|budget| budget.charge(batches.iter().map(decoded_bytes).sum())),
-            _ => None,
+            MergeRows::Held(batches, _) => {
+                charge_rows(superfile_builder.opts.merge_budget.as_ref(), batches)
+            }
+            _ => Charge::default(),
         };
         let (mut body, stats) = match rows {
             MergeRows::InputOrder if wide && passable => (
@@ -4866,54 +4903,18 @@ impl SuperfileBuilder {
         let order = order?;
         copied?;
         drop(readers);
-        // The inverse, which is what the per-input remap needs: the doc
-        // id a row is stored under. Without a chosen order a row is
-        // stored under its own number.
-        let new_of_row: Option<Vec<u32>> = match reorder {
-            false => None,
-            true => Some(match &order {
-                Some(order) => {
-                    let mut inv = vec![0u32; order.len()];
-                    for (new_id, &row) in order.iter().enumerate() {
-                        inv[row as usize] = new_id as u32;
-                    }
-                    inv
-                }
-                None => (0..n_out_docs).collect(),
-            }),
-        };
-        // The order outlives the merge's maps: the blob keeps it as its
-        // doc map through the finish.
-        let _order_held = reorder_budget.as_ref().map(|budget| {
-            budget.charge(order.as_ref().map_or(0, Vec::capacity) * size_of::<u32>())
-        });
-
-        // Doc lengths are scattered rather than appended when the order
-        // moves, so they are collected per column and pushed once.
-        let mut out_lengths: Vec<Vec<u32>> = match new_of_row.is_some() {
-            true => (0..n_fts_columns)
-                .map(|_| vec![0u32; n_out_docs as usize])
-                .collect(),
-            false => Vec::new(),
-        };
-        // The per-row maps, given back where they are freed, before the
-        // finish.
-        let maps_held = reorder_budget.as_ref().map(|budget| {
-            let lengths: usize = out_lengths.iter().map(Vec::capacity).sum();
-            let rows: usize = rows_of.iter().map(Vec::capacity).sum();
-            budget.charge(
-                (new_of_row.as_ref().map_or(0, Vec::capacity) + lengths) * size_of::<u32>()
-                    + rows * size_of::<Option<RowId>>(),
-            )
-        });
-        #[cfg(test)]
-        if let Some(budget) = reorder_budget.as_ref() {
-            tests::record_reorder_charges(
-                budget,
-                _order_held.as_ref().map_or(0, |order| order.size()),
-                maps_held.as_ref().map_or(0, |maps| maps.size()),
-            );
-        }
+        let ReorderMaps {
+            new_of_row,
+            mut out_lengths,
+            held: maps_held,
+            order_held: _order_held,
+        } = reorder_maps(
+            reorder.then_some(&order),
+            n_out_docs,
+            n_fts_columns,
+            &rows_of,
+            reorder_budget.as_ref(),
+        );
         #[cfg(test)]
         if merge == PostingMerge::Accumulator && new_of_row.is_some() {
             // A feed that is not ascending per term is only sorted by the
@@ -7514,68 +7515,10 @@ mod tests {
         io::empty,
         iter::once,
         slice,
-        sync::{Arc, Mutex, PoisonError},
+        sync::Arc,
         thread::{self, LocalKey},
         time::{Duration, UNIX_EPOCH},
     };
-
-    /// The order and per-row map charges of each reordering merge, keyed by
-    /// its budget's address, so a test reads them whichever thread merged.
-    static REORDER_CHARGES: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
-
-    /// Note what a reordering merge charging `budget` charged for its order
-    /// and for its per-row maps.
-    pub(super) fn record_reorder_charges(
-        budget: &Arc<ConnectionMemoryBudget>,
-        order: usize,
-        maps: usize,
-    ) {
-        REORDER_CHARGES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((Arc::as_ptr(budget) as usize, order, maps));
-    }
-
-    /// What each reordering run charged while it built its forward index, keyed by its budget's
-    /// address.
-    static FORWARD_INDEX_CHARGES: Mutex<Vec<(usize, ForwardIndexCharge)>> = Mutex::new(Vec::new());
-
-    /// Note what a run charging `budget` charged and held to build its forward index.
-    pub(super) fn record_forward_index_charge(
-        budget: &Arc<ConnectionMemoryBudget>,
-        charge: ForwardIndexCharge,
-    ) {
-        FORWARD_INDEX_CHARGES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((Arc::as_ptr(budget) as usize, charge));
-    }
-
-    /// Each run's forward-index charge, for the reordering merges that charged `budget`, which
-    /// is alive, so a stale entry at its address is older; the last merge's runs come last.
-    fn forward_index_charges_of(budget: &Arc<ConnectionMemoryBudget>) -> Vec<ForwardIndexCharge> {
-        let at = Arc::as_ptr(budget) as usize;
-        FORWARD_INDEX_CHARGES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|(key, _)| *key == at)
-            .map(|&(_, charge)| charge)
-            .collect()
-    }
-
-    /// The order and map charges of the last reordering merge that charged
-    /// `budget`, which is alive, so a stale entry at its address is older.
-    fn reorder_charges_of(budget: &Arc<ConnectionMemoryBudget>) -> Option<(usize, usize)> {
-        let at = Arc::as_ptr(budget) as usize;
-        REORDER_CHARGES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .rev()
-            .find(|&&(key, ..)| key == at)
-            .map(|&(_, order, maps)| (order, maps))
-    }
 
     thread_local! {
         /// Set by [`with_reorder_budget`] for the thread running a merge.
@@ -11117,85 +11060,158 @@ mod tests {
     fn full_slot_docs(_input: u32, first_id: u32, docs: u32) -> Vec<(String, String)> {
         (first_id..first_id + docs)
             .map(|id| {
-                let words: Vec<String> = (0..FULL_SLOT_TERMS)
-                    .map(|k| format!("w{}", (id * 7 + k * 13) % FULL_SLOT_VOCABULARY))
+                let words: Vec<String> = full_slot_terms(id, FULL_SLOT_TERMS)
+                    .map(|term| format!("w{term}"))
                     .collect();
                 (words.join(" "), format!("z{id}"))
             })
             .collect()
     }
 
-    /// A reordering merge charges each run's forward index, within 1x to 2x of what it holds,
-    /// and gives it back.
-    #[test]
-    fn a_reordering_merge_charges_its_forward_index() {
-        let sizes = [2_600, 2_600];
-        let docs: usize = sizes.iter().map(|&n| n as usize).sum();
-        assert!(docs > REORDER_MIN_DOCS, "premise: the merge reorders");
-        let inputs = same_shape_inputs(&merge_inputs_of_sizes(&sizes, false, &[], full_slot_docs));
-        let budget = ConnectionMemoryBudget::measured();
-        let opts = BuilderOptions::new_from_reader(&inputs[0].reader)
-            .with_merge_budget(Arc::clone(&budget));
-        let mut merged = Vec::new();
-        SuperfileBuilder::fts_merge_to(&inputs, opts, &mut merged, PostingMerge::TermByTerm, None)
-            .expect("merge");
-        let runs = forward_index_charges_of(&budget);
-        assert!(!runs.is_empty(), "the merge built a forward index");
-        for run in runs {
-            let (charged, held) = (run.charged, run.held);
-            assert!(
-                (held..=FORWARD_INDEX_CHARGE_MARGIN * held).contains(&charged),
-                "forward index charged {charged} for {held} held"
-            );
-            assert_eq!(
-                run.slots_and_picks,
-                run.run * (run.terms_per_doc * size_of::<u32>() + size_of::<RowPick>()),
-                "one slot array and the picks: the second array is gone once picking ends"
-            );
-        }
-        assert_eq!(budget.used(), 0, "and given back");
+    /// The first `n` terms of doc `id` in [`full_slot_docs`], as word numbers.
+    fn full_slot_terms(id: u32, n: u32) -> impl Iterator<Item = u32> {
+        (0..n).map(move |k| (id * 7 + k * 13) % FULL_SLOT_VOCABULARY)
     }
 
-    /// A merge large enough to choose its own doc order charges the order,
-    /// and separately its per-row maps, while it holds them, and gives
-    /// everything back.
+    /// Rows in the charge tests.
+    const CHARGED_ROWS: u32 = 500;
+    /// Text columns in the maps charge test.
+    const CHARGED_COLUMNS: u32 = 2;
+
+    /// The maps a merge places its rows with are charged while held, the order apart and
+    /// through the finish, and given back when dropped.
     #[test]
-    fn a_reordering_merge_charges_its_order_and_maps() {
+    fn the_maps_a_merge_places_rows_with_are_charged_until_dropped() {
+        let n = CHARGED_ROWS as usize;
+        let rows_of = vec![vec![None; n]];
+        let rows_bytes = rows_of[0].capacity() * size_of::<Option<RowId>>();
+        let order = Some((0..CHARGED_ROWS).rev().collect::<Vec<u32>>());
+        let budget = ConnectionMemoryBudget::measured();
+        let maps = reorder_maps(
+            Some(&order),
+            CHARGED_ROWS,
+            CHARGED_COLUMNS,
+            &rows_of,
+            Some(&budget),
+        );
+        assert_eq!(
+            maps.new_of_row.as_deref(),
+            order.as_deref(),
+            "a reversed order is its own inverse"
+        );
+        let order_bytes = n * size_of::<u32>();
+        let maps_bytes = (1 + CHARGED_COLUMNS as usize) * n * size_of::<u32>() + rows_bytes;
+        assert_eq!(budget.charged(), order_bytes + maps_bytes);
+        drop(maps.held);
+        assert_eq!(budget.charged(), order_bytes, "the order outlives the maps");
+        drop(maps.order_held);
+        assert_eq!(budget.charged(), 0);
+
+        let kept = reorder_maps(None, CHARGED_ROWS, CHARGED_COLUMNS, &rows_of, Some(&budget));
+        assert!(kept.new_of_row.is_none() && kept.out_lengths.is_empty());
+        assert_eq!(
+            budget.charged(),
+            rows_bytes,
+            "a merge that keeps doc ids holds its rows"
+        );
+        drop(kept);
+        assert_eq!((budget.charged(), budget.used()), (0, 0));
+    }
+
+    /// Decoded rows a merge holds are charged while held and given back when dropped.
+    #[test]
+    fn decoded_rows_are_charged_until_dropped() {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let column = Int64Array::from_iter_values(0..i64::from(CHARGED_ROWS));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(column)]).expect("batch");
+        let batches = vec![batch.clone(), batch];
+        let budget = ConnectionMemoryBudget::measured();
+        let held = charge_rows(Some(&budget), &batches);
+        let bytes: usize = batches.iter().map(decoded_bytes).sum();
+        assert!(bytes > 0);
+        assert_eq!(budget.charged(), bytes);
+        drop(held);
+        assert_eq!((budget.charged(), budget.used()), (0, 0));
+    }
+
+    /// A run's forward index is estimated before it is built within 2x of what the built index
+    /// holds, either way, and charged the estimate, then at least what it holds.
+    #[test]
+    fn a_forward_index_estimate_covers_what_the_index_holds() {
+        /// Docs in the run.
+        const RUN: u32 = 2_600;
+        /// What the run holds besides its forward index.
+        const RUN_HELD: usize = 1_000;
+        let terms: Vec<Vec<u32>> = (0..RUN)
+            .map(|id| full_slot_terms(id, REORDER_TERMS_PER_DOC as u32).collect())
+            .collect();
+        let docs: Vec<&[u32]> = terms.iter().map(Vec::as_slice).collect();
+        let held = ForwardIndex::from_docs(&docs).bytes_with_renumbering();
+        let estimate = forward_index_estimate(&docs);
+        assert!(
+            estimate <= FORWARD_INDEX_CHARGE_MARGIN * held
+                && held <= FORWARD_INDEX_CHARGE_MARGIN * estimate,
+            "forward index estimated {estimate} for {held} held"
+        );
+        let budget = ConnectionMemoryBudget::measured();
+        let mut charge = Charge::on(Some(&budget));
+        charged_forward_index(&docs, RUN_HELD, &mut charge);
+        assert_eq!(
+            budget.charged(),
+            RUN_HELD + estimate.max(held),
+            "charged the estimate, then at least what the index holds"
+        );
+        drop(charge);
+        assert_eq!(budget.charged(), 0);
+    }
+
+    /// A reordering merge's peak charge covers at least what its order and per-row maps take,
+    /// or, where every doc fills its slots, a run's slots and forward index together, and it
+    /// gives everything back.
+    #[test]
+    fn a_reordering_merge_peaks_at_least_at_what_it_holds_and_gives_it_back() {
         /// A doc's entry in the order: one `u32`.
         const ORDER_BYTES_PER_DOC: usize = size_of::<u32>();
         /// A doc's entries in the maps: its inverse and one column's doc
         /// length, a `u32` each, and its row.
         const MAPS_BYTES_PER_DOC: usize = 2 * size_of::<u32>() + size_of::<Option<RowId>>();
-        let sizes = [2_600, 2_600];
-        let docs: usize = sizes.iter().map(|&n| n as usize).sum();
-        assert!(docs > REORDER_MIN_DOCS, "premise: the merge reorders");
-        let inputs = same_shape_inputs(&merge_inputs_of_sizes(
-            &sizes,
-            false,
-            &[],
-            sorted_merge_docs,
-        ));
-        let budget = ConnectionMemoryBudget::measured();
-        let opts = BuilderOptions::new_from_reader(&inputs[0].reader)
-            .with_merge_budget(Arc::clone(&budget));
-        let mut merged = Vec::new();
-        SuperfileBuilder::fts_merge_to(&inputs, opts, &mut merged, PostingMerge::TermByTerm, None)
+        /// A full doc's slots and its copy in the forward index, a `u32` per kept term each.
+        const FORWARD_BYTES_PER_DOC: usize = 2 * REORDER_TERMS_PER_DOC * size_of::<u32>();
+        for (make, bytes_per_doc) in [
+            (
+                sorted_merge_docs as fn(u32, u32, u32) -> Vec<(String, String)>,
+                ORDER_BYTES_PER_DOC + MAPS_BYTES_PER_DOC,
+            ),
+            (full_slot_docs, FORWARD_BYTES_PER_DOC),
+        ] {
+            let sizes = [2_600, 2_600];
+            let docs: usize = sizes.iter().map(|&n| n as usize).sum();
+            assert!(docs > REORDER_MIN_DOCS, "premise: the merge reorders");
+            let inputs = same_shape_inputs(&merge_inputs_of_sizes(&sizes, false, &[], make));
+            let budget = ConnectionMemoryBudget::measured();
+            let opts = BuilderOptions::new_from_reader(&inputs[0].reader)
+                .with_merge_budget(Arc::clone(&budget));
+            let mut merged = Vec::new();
+            SuperfileBuilder::fts_merge_to(
+                &inputs,
+                opts,
+                &mut merged,
+                PostingMerge::TermByTerm,
+                None,
+            )
             .expect("merge");
-        assert!(
-            SuperfileReader::open(Bytes::from(merged))
-                .expect("open")
-                .fts()
-                .expect("fts")
-                .has_doc_map(),
-            "premise: the merge chose its own order"
-        );
-        let (order, maps) = reorder_charges_of(&budget).expect("the merge charged its order");
-        assert!(
-            order >= docs * ORDER_BYTES_PER_DOC,
-            "order charged: {order}"
-        );
-        assert!(maps >= docs * MAPS_BYTES_PER_DOC, "maps charged: {maps}");
-        assert_eq!(budget.used(), 0, "and given back");
+            assert!(
+                SuperfileReader::open(Bytes::from(merged))
+                    .expect("open")
+                    .fts()
+                    .expect("fts")
+                    .has_doc_map(),
+                "premise: the merge chose its own order"
+            );
+            let peak = budget.peak();
+            assert!(peak >= docs * bytes_per_doc, "peak charge {peak}");
+            assert_eq!(budget.used(), 0, "and given back");
+        }
     }
 
     #[tokio::test]

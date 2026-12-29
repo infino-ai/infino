@@ -36,7 +36,7 @@ use bytes::Bytes;
 use rayon::{current_num_threads, prelude::*};
 
 use crate::{
-    memory::{Charge, ConnectionMemoryBudget, Reservation},
+    memory::{Charge, ConnectionMemoryBudget},
     superfile::{
         BuildError, FtsError, SuperfileReader,
         fts::{positions::TermRuns, reader::FtsReader},
@@ -144,18 +144,8 @@ pub(crate) fn merge_column<S: Send, T: Send>(
         .map_err(read_error)?;
     let ranges = walk_ranges(&readers, &dicts, column_id)?;
 
-    let remaps: Vec<Vec<u32>> = inputs
-        .iter()
-        .map(|input| packed_remap(&input.remap))
-        .collect();
-    let _remaps_held = budget.map(|budget| {
-        budget.charge(
-            remaps
-                .iter()
-                .map(|remap| remap.capacity() * size_of::<u32>())
-                .sum(),
-        )
-    });
+    let (remaps, _remaps_held) =
+        packed_remaps(inputs.iter().map(|input| input.remap.as_slice()), budget);
     let work = BatchWork {
         readers: &readers,
         remaps: &remaps,
@@ -182,13 +172,13 @@ pub(crate) fn merge_column<S: Send, T: Send>(
     // for the writer.
     let (mut waited, mut encoded, mut written) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let (encoded_tx, encoded_rx) =
-        sync_channel::<(Batch, Vec<Option<T>>, Option<Reservation>)>(ENCODED_BATCHES_AHEAD);
+        sync_channel::<(Batch, Vec<Option<T>>, Charge)>(ENCODED_BATCHES_AHEAD);
     thread::scope(|scope| -> Result<(), BuildError> {
         let (readers, dicts) = (&readers, &dicts);
         for ((start, end), sender) in ranges.into_iter().zip(senders) {
             scope.spawn(move || {
                 let walk = walk_range(readers, dicts, column_id, start, end, |mut batch| {
-                    batch.held = budget.map(|budget| budget.charge(batch.held_bytes()));
+                    batch.charge(budget);
                     sender.send(Ok(batch)).is_ok()
                 });
                 if let Err(e) = walk {
@@ -216,8 +206,7 @@ pub(crate) fn merge_column<S: Send, T: Send>(
             let batch = batch?;
             let started = Instant::now();
             let merged = work.encode(&batch)?;
-            let held =
-                budget.map(|budget| budget.charge(merged.iter().flatten().map(&held_bytes).sum()));
+            let held = charge_encoded(&merged, &held_bytes, budget);
             encoded += started.elapsed();
             // The writer is gone only after an error of its own, which the
             // join below reports.
@@ -249,6 +238,30 @@ pub(crate) fn merge_column<S: Send, T: Send>(
 /// A dropped row in a packed remap. No output doc id takes it: a blob
 /// holds fewer than `u32::MAX` documents.
 const DROPPED: u32 = u32::MAX;
+
+/// Each input's remap packed one `u32` a row, charged to `budget` while the merge holds them.
+fn packed_remaps<'a>(
+    remaps: impl IntoIterator<Item = &'a [Option<FtsDocId>]>,
+    budget: Option<&Arc<ConnectionMemoryBudget>>,
+) -> (Vec<Vec<u32>>, Charge) {
+    let packed: Vec<Vec<u32>> = remaps.into_iter().map(packed_remap).collect();
+    let held = Charge::of(budget, || {
+        packed
+            .iter()
+            .map(|remap| remap.capacity() * size_of::<u32>())
+            .sum()
+    });
+    (packed, held)
+}
+
+/// Charge an encoded batch's terms to `budget`, `held_bytes` each, until they are written.
+fn charge_encoded<T>(
+    merged: &[Option<T>],
+    held_bytes: impl Fn(&T) -> usize,
+    budget: Option<&Arc<ConnectionMemoryBudget>>,
+) -> Charge {
+    Charge::of(budget, || merged.iter().flatten().map(held_bytes).sum())
+}
 
 /// `remap` as the walk reads it, one `u32` a row: the output doc id, or
 /// [`DROPPED`]. Every posting the walk reads looks its doc up here, and a
@@ -422,10 +435,15 @@ struct Batch {
     inputs: Vec<(usize, DictEntry)>,
     postings: u64,
     /// The batch's charge, from its walk until it is written.
-    held: Option<Reservation>,
+    held: Charge,
 }
 
 impl Batch {
+    /// Charge the batch to `budget` until it is written.
+    fn charge(&mut self, budget: Option<&Arc<ConnectionMemoryBudget>>) {
+        self.held = Charge::of(budget, || self.held_bytes());
+    }
+
     /// Heap bytes the batch's terms and dictionary values hold.
     fn held_bytes(&self) -> usize {
         self.terms.capacity() * size_of::<PendingTerm>()
@@ -871,6 +889,39 @@ mod tests {
         },
         test_helpers::decimal128_ids,
     };
+
+    /// Rows in each remap of the charge test.
+    const REMAP_ROWS: u32 = 300;
+    /// Term bytes in the charge test's walked batch.
+    const BATCH_TERM_BYTES: usize = 1_000;
+
+    /// What the merge holds is charged while it is held and given back when it is dropped: the
+    /// packed remaps, a walked batch and an encoded batch.
+    #[test]
+    fn what_the_merge_holds_is_charged_until_dropped() {
+        let budget = ConnectionMemoryBudget::measured();
+        let remap: Vec<Option<FtsDocId>> =
+            (0..REMAP_ROWS).map(|n| Some(FtsDocId::new(n))).collect();
+        let (packed, remaps_held) = packed_remaps([remap.as_slice(), &remap], Some(&budget));
+        let remap_bytes: usize = packed.iter().map(|p| p.capacity() * size_of::<u32>()).sum();
+        assert!(remap_bytes >= 2 * REMAP_ROWS as usize * size_of::<u32>());
+        assert_eq!(budget.charged(), remap_bytes, "the remaps");
+        drop(remaps_held);
+
+        let mut batch = Batch {
+            term_bytes: vec![0; BATCH_TERM_BYTES],
+            ..Batch::default()
+        };
+        batch.charge(Some(&budget));
+        assert_eq!(budget.charged(), batch.held_bytes(), "a walked batch");
+        drop(batch);
+
+        let merged = vec![Some(vec![0u8; BATCH_TERM_BYTES]), None];
+        let encoded_held = charge_encoded(&merged, Vec::capacity, Some(&budget));
+        assert_eq!(budget.charged(), BATCH_TERM_BYTES, "an encoded batch");
+        drop(encoded_held);
+        assert_eq!((budget.charged(), budget.used()), (0, 0), "all given back");
+    }
 
     /// Inputs in the walk test, each holding a different stretch of terms
     /// with some shared by all.

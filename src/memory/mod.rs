@@ -257,7 +257,6 @@ impl ConnectionMemoryBudget {
         let mut held = Reservation {
             budget: Arc::clone(self),
             size: 0,
-            background: false,
         };
         // A request past the room asks those holders first.
         while held
@@ -363,7 +362,6 @@ impl ConnectionMemoryBudget {
         Ok(Reservation {
             budget: Arc::clone(self),
             size: n,
-            background: false,
         })
     }
 
@@ -373,12 +371,11 @@ impl ConnectionMemoryBudget {
     /// foreground sees the bytes in [`Self::used`]. Shares are measured
     /// beside them ([`Self::fits_share`]), so caches keep their room while
     /// the work runs.
-    pub(crate) fn charge(self: &Arc<Self>, n: usize) -> Reservation {
+    pub(crate) fn charge(self: &Arc<Self>, n: usize) -> Charge {
         self.grow_charged(n);
-        Reservation {
-            budget: Arc::clone(self),
+        Charge {
+            budget: Some(Arc::clone(self)),
             size: n,
-            background: true,
         }
     }
 
@@ -415,15 +412,11 @@ impl ConnectionMemoryBudget {
 
     /// Reserve `n` bytes if they fit under the ceiling as things stand: no
     /// reclaim, and a refusal is not counted as a denial.
-    pub(crate) fn reserve_within_limit(
-        self: &Arc<Self>,
-        n: usize,
-    ) -> Result<Reservation, OverBudget> {
+    fn reserve_within_limit(self: &Arc<Self>, n: usize) -> Result<Reservation, OverBudget> {
         self.grow_within_limit(n)?;
         Ok(Reservation {
             budget: Arc::clone(self),
             size: n,
-            background: false,
         })
     }
 
@@ -612,12 +605,18 @@ impl ConnectionMemoryBudget {
 
     /// Give back `n` bytes of background work without waking waiting cold
     /// reads: a merge's buffers move down and up as it runs, and only its
-    /// end ([`Reservation`]'s drop) frees room worth waking them for.
+    /// end ([`Charge`]'s drop) frees room worth waking them for.
     /// `charged` shrinks first, for the same reason as in
     /// [`Self::grow_charged`].
     fn release_charged_quietly(&self, n: usize) {
         self.charged.fetch_sub(n, Ordering::Relaxed);
         self.used.fetch_sub(n, Ordering::Relaxed);
+    }
+
+    /// Give back `n` bytes of background work at its end, waking waiting cold reads.
+    fn release_charged(&self, n: usize) {
+        self.charged.fetch_sub(n, Ordering::Relaxed);
+        self.release(n);
     }
 
     /// Raise the recorded peak to `used_now` if it's a new maximum.
@@ -627,9 +626,9 @@ impl ConnectionMemoryBudget {
 
     /// Return `n` bytes to the budget.
     ///
-    /// Never underflows: a [`Reservation`] only releases the exact bytes it
-    /// added (its `size` grows only by what it adds to `used`), so `used` is
-    /// always at least `n` when this runs.
+    /// Never underflows: a [`Reservation`] or [`Charge`] only releases the exact
+    /// bytes it added (its `size` grows only by what it adds to `used`), so
+    /// `used` is always at least `n` when this runs.
     pub(crate) fn release(&self, n: usize) {
         self.used.fetch_sub(n, Ordering::Relaxed);
         // Room came back, whoever held it: let waiting cold reads try again.
@@ -639,10 +638,10 @@ impl ConnectionMemoryBudget {
     }
 
     /// Reserve `n` bytes for something held only to save work later, read
-    /// ahead of its use, or `None` if that takes the budget past `percent` of
-    /// its limit. Checked before and after reserving, so holders racing for
-    /// the last of the share can't all get through. Never asks the others to
-    /// give memory back.
+    /// ahead of its use, or `None` if that takes the foreground past `percent`
+    /// of the room background charges leave ([`Self::fits_share`]). Checked
+    /// before and after reserving, so holders racing for the last of the
+    /// share can't all get through. Never asks the others to give memory back.
     pub(crate) fn try_reserve_within_share(
         self: &Arc<Self>,
         n: usize,
@@ -657,8 +656,9 @@ impl ConnectionMemoryBudget {
 
     /// Reserve `n` bytes for a background download (a cache fill), or `None` if it does not fit.
     ///
-    /// - All downloads together hold at most `percent` of the limit.
-    /// - A download never takes the connection past `100 - percent`, so queries keep room.
+    /// - All downloads together hold at most `percent` of the room background charges leave.
+    /// - A download never takes the foreground past `100 - percent` of that room, so queries
+    ///   keep theirs.
     /// - It is held as a cold read, so a cold read refused for room waits for it instead of
     ///   failing.
     ///
@@ -672,7 +672,7 @@ impl ConnectionMemoryBudget {
         self.background_bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 let next = held.checked_add(n)?;
-                self.within(next, percent).then_some(next)
+                self.within(next, self.charged(), percent).then_some(next)
             })
             .ok()?;
         let mut held = self.lock_cold_read_bytes();
@@ -689,12 +689,9 @@ impl ConnectionMemoryBudget {
     /// Whether [`Self::try_admit_background`] would admit `n` bytes right now. Always true for a
     /// measure-only budget.
     pub(crate) fn fits_background(&self, n: usize, percent: usize) -> bool {
-        self.within(
-            self.background_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(n),
-            percent,
-        ) && self.fits_share(n, 100usize.saturating_sub(percent))
+        let downloads = self.background_bytes.load(Ordering::Relaxed);
+        self.within(downloads.saturating_add(n), self.charged(), percent)
+            && self.fits_share(n, 100usize.saturating_sub(percent))
     }
 
     /// Whether `n` bytes fit in a download share of `percent` at all, with nothing else held, a
@@ -705,26 +702,21 @@ impl ConnectionMemoryBudget {
             .is_none_or(|limit| n.saturating_mul(100) <= limit.saturating_mul(percent))
     }
 
-    /// Whether `n` more bytes keep the budget within `percent` of its limit, as things stand.
-    /// Measured beside background charges: what the foreground holds against the room they leave,
-    /// so a merge running does not switch caches off. The ceiling itself still counts them.
-    /// Always true for a measure-only budget.
+    /// Whether `n` more bytes keep the foreground within `percent` of the room background charges
+    /// leave, so a merge does not switch caches off. True for a measure-only budget.
     pub(crate) fn fits_share(&self, n: usize, percent: usize) -> bool {
         // `charged` before `used`: a charge growing between the reads then shows less room, not
         // more. One given back between them can show up to what it gave back as room, briefly.
         let charged = self.charged();
-        self.within(
-            self.used().saturating_sub(charged).saturating_add(n),
-            percent,
-        )
+        let foreground = self.used().saturating_sub(charged).saturating_add(n);
+        self.within(foreground, charged, percent)
     }
 
-    /// Whether `bytes` are at most `percent` of the room background charges leave under the
-    /// limit. Always true for a measure-only budget.
-    fn within(&self, bytes: usize, percent: usize) -> bool {
+    /// Whether `bytes` are at most `percent` of the room `charged` leaves under the limit. Always
+    /// true for a measure-only budget.
+    fn within(&self, bytes: usize, charged: usize, percent: usize) -> bool {
         self.limit.is_none_or(|limit| {
-            bytes.saturating_mul(100)
-                <= limit.saturating_sub(self.charged()).saturating_mul(percent)
+            bytes.saturating_mul(100) <= limit.saturating_sub(charged).saturating_mul(percent)
         })
     }
 
@@ -809,16 +801,12 @@ pub(crate) struct Reservation {
     budget: Arc<ConnectionMemoryBudget>,
     // memory in bytes, which is to be reserved
     size: usize,
-    // Held by background work ([`ConnectionMemoryBudget::charge`]): counted in `charged` too.
-    background: bool,
 }
 
 impl Reservation {
     // Grow the reservation as a buffer accumulates. On failure the reservation
     // keeps its current size.
     pub(crate) fn try_grow(&mut self, extra: usize) -> Result<(), OverBudget> {
-        // A charge grows only through `charge_to`, which keeps `charged` in step.
-        debug_assert!(!self.background, "a charge grows through charge_to");
         self.budget.try_grow(extra)?;
 
         self.size += extra;
@@ -830,8 +818,6 @@ impl Reservation {
     /// to give memory back, so one holder can't take another's (nor ask
     /// itself while it is changing what it holds).
     pub(crate) fn try_grow_without_reclaim(&mut self, extra: usize) -> Result<(), OverBudget> {
-        // A charge grows only through `charge_to`, which keeps `charged` in step.
-        debug_assert!(!self.background, "a charge grows through charge_to");
         self.budget.grow_within_limit(extra).inspect_err(|_| {
             self.budget.denials.fetch_add(1, Ordering::Relaxed);
         })?;
@@ -844,43 +830,18 @@ impl Reservation {
     pub(crate) fn shrink(&mut self, by: usize) {
         let by = by.min(self.size);
         self.size -= by;
-        if self.background {
-            self.budget.release_charged_quietly(by);
-        } else {
-            self.budget.release(by);
-        }
+        self.budget.release(by);
     }
 
     /// Bytes currently held.
     pub(crate) fn size(&self) -> usize {
         self.size
     }
-
-    /// Hold exactly `n` bytes, growing without a check or shrinking, so a
-    /// [`ConnectionMemoryBudget::charge`] follows a buffer as it changes.
-    pub(crate) fn charge_to(&mut self, n: usize) {
-        if n > self.size {
-            let more = n - self.size;
-            if self.background {
-                self.budget.grow_charged(more);
-            } else {
-                self.budget.grow_unchecked(more);
-            }
-            self.size = n;
-        } else if n < self.size {
-            self.shrink(self.size - n);
-        }
-    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if self.background {
-            self.budget.charged.fetch_sub(self.size, Ordering::Relaxed);
-            self.budget.release(self.size);
-        } else {
-            self.budget.release(self.size);
-        }
+        self.budget.release(self.size);
     }
 }
 
@@ -917,41 +878,68 @@ impl Drop for PredicateCacheHold {
 /// Never refused (see [`ConnectionMemoryBudget::charge`]); the bytes are
 /// given back on drop.
 #[derive(Debug, Default)]
-pub(crate) struct Charge(Option<Reservation>);
+pub(crate) struct Charge {
+    budget: Option<Arc<ConnectionMemoryBudget>>,
+    // Bytes held, counted in the budget's `used` and `charged`; 0 without a budget.
+    size: usize,
+}
 
 impl Charge {
     /// Charged to `budget`, from 0 bytes, or uncharged without one.
     pub(crate) fn on(budget: Option<&Arc<ConnectionMemoryBudget>>) -> Self {
-        Self(budget.map(|budget| budget.charge(0)))
+        Self::of(budget, || 0)
     }
 
-    /// Hold exactly `n` bytes.
+    /// Charged to `budget` for the bytes `size` returns, called only with a budget, so work
+    /// outside a merge does not pay to measure them.
+    pub(crate) fn of(
+        budget: Option<&Arc<ConnectionMemoryBudget>>,
+        size: impl FnOnce() -> usize,
+    ) -> Self {
+        budget.map_or_else(Self::default, |budget| budget.charge(size()))
+    }
+
+    /// Hold exactly `n` bytes, growing without a check or shrinking.
     pub(crate) fn to(&mut self, n: usize) {
-        if let Some(held) = &mut self.0 {
-            held.charge_to(n);
+        let Some(budget) = &self.budget else {
+            return;
+        };
+        if n > self.size {
+            budget.grow_charged(n - self.size);
+        } else if n < self.size {
+            budget.release_charged_quietly(self.size - n);
         }
+        self.size = n;
     }
 
     /// Hold the bytes `size` returns, called only when charged, so work
     /// outside a merge does not pay to measure them.
     pub(crate) fn set_with(&mut self, size: impl FnOnce() -> usize) {
-        if let Some(held) = &mut self.0 {
-            held.charge_to(size());
+        if self.budget.is_some() {
+            self.to(size());
         }
     }
 
     /// Hold at least `n` bytes: a high-water, raised only when it covers
     /// less, so it moves with a buffer's growth rather than with each use.
     pub(crate) fn at_least(&mut self, n: usize) {
-        if let Some(held) = self.0.as_mut().filter(|held| held.size() < n) {
-            held.charge_to(n);
+        if self.size < n {
+            self.to(n);
         }
     }
 
     /// Bytes held; 0 when uncharged.
     #[cfg(test)]
     pub(crate) fn size(&self) -> usize {
-        self.0.as_ref().map_or(0, Reservation::size)
+        self.size
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.release_charged(self.size);
+        }
     }
 }
 
@@ -1169,8 +1157,8 @@ mod tests {
             (2000, 2000, 0)
         );
         budget.try_reserve(1).expect_err("a charge holds the room");
-        held.charge_to(3000);
-        held.charge_to(100);
+        held.to(3000);
+        held.to(100);
         assert_eq!(
             (held.size(), budget.used(), budget.peak()),
             (100, 100, 3000)
@@ -1190,6 +1178,7 @@ mod tests {
         let budget = ConnectionMemoryBudget::measured();
         let mut held = Charge::on(Some(&budget));
         held.to(300);
+        assert_eq!(budget.charged(), 300, "a charge grows as background work");
         held.at_least(200);
         assert_eq!(
             (held.size(), budget.used()),
@@ -1247,7 +1236,7 @@ mod tests {
         let mut merge = budget.charge(800);
         let mut woken = Box::pin(budget.released.notified());
         woken.as_mut().enable();
-        merge.charge_to(10);
+        merge.to(10);
         assert!(
             woken.as_mut().now_or_never().is_none(),
             "a shrink wakes nobody"

@@ -1574,17 +1574,11 @@ impl PassWriter<'_> {
     }
 }
 
-/// The bytes `writers` buffer: their pages and what their encoders hold.
-///
-/// In parquet 58, `memory_size` leaves out the data pages a dictionary
-/// column keeps until it closes, which `get_estimated_total_bytes` counts,
-/// so a writer is charged the larger of the two. Parquet 59 counts them in
-/// `memory_size` ([apache/arrow-rs#10020](https://github.com/apache/arrow-rs/pull/10020)):
-/// with arrow and parquet at 59, `memory_size` alone is the charge.
+/// The bytes `writers` hold on the heap: their buffered pages and what their encoders hold.
 fn writers_bytes<'a>(writers: impl IntoIterator<Item = &'a ArrowColumnWriter>) -> usize {
     writers
         .into_iter()
-        .map(|writer| writer.memory_size().max(writer.get_estimated_total_bytes()))
+        .map(ArrowColumnWriter::memory_size)
         .sum()
 }
 
