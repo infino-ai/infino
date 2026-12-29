@@ -4180,7 +4180,7 @@ mod tests {
         BoolMode, Stemmer, Stopwords, VectorSearchOptions,
         config::{
             CompactionSteps, DEFAULT_GC_SAFETY_GAP, DEFAULT_STALE_SEAL_TIMEOUT_MS, GcSettings,
-            OptimizeOptions, OptimizeSteps, scratch_root,
+            OptimizeOptions, OptimizeSteps, ReindexMode, scratch_root,
         },
         memory::{Charge as BudgetCharge, ConnectionMemoryBudget},
         storage::{ObjectMeta, StorageError},
@@ -4189,7 +4189,10 @@ mod tests {
                 DEFAULT_ROW_GROUP_ROWS, FtsConfig, MERGE_COLUMN_BYTES, MERGE_DECODED_WINDOW_BYTES,
                 MERGE_GATHERED_READ_BYTES, PARALLEL_MERGE_MAX_ROWS, PASS_FIELDS, VectorConfig,
             },
-            fts::{bm25::Bm25Params, reader::Bm25SearchOptions},
+            fts::{
+                bm25::Bm25Params,
+                reader::{Bm25SearchOptions, FtsStaleness},
+            },
             reader::SuperfileReader,
             vector::{distance::Metric, layout::VectorLayout, rerank_codec::RerankCodec},
         },
@@ -4204,6 +4207,7 @@ mod tests {
                 term_index::{self, STORAGE_PREFIX as TERM_INDEX_PREFIX, slice_uri, tier_uri},
             },
             reader_cache::{DiskCacheConfig, DiskCacheStore, LruPolicy},
+            reindex::{StaleSuperfile, plan_jobs},
             schema::{
                 ColumnIndex,
                 change::{FieldPatch, SchemaPatch},
@@ -12120,7 +12124,7 @@ mod tests {
         }
     }
 
-    /// A merge run on its own, as a reindex step runs one, is admitted as a pass admits one: it
+    /// A reindex step's merge, planned as reindex plans it, is admitted as a pass admits one: it
     /// runs counted, its expected peak held out of the merge room so no other merge is admitted
     /// into it, and it stops counting once it has run.
     #[tokio::test(flavor = "multi_thread")]
@@ -12137,12 +12141,25 @@ mod tests {
             .manifest()
             .get_all_superfiles()
             .to_vec();
-        let job = whole_table_job(&superfiles);
+        let entry = &superfiles[0];
+        let stale = StaleSuperfile {
+            superfile_id: entry.superfile_id,
+            partition_key: entry.partition_key.clone(),
+            live_bytes: stored_bytes(entry),
+            rows: entry.n_docs,
+            fts: FtsStaleness::default(),
+            has_duplicated_region_keys: true,
+            lacks_flag_index: false,
+        };
+        let (job, _) = plan_jobs(&[stale], ReindexMode::Rewrite).remove(0);
         let memory = st.merge_memory(None);
         let shapes = footer_shapes(&st, &job, &memory).await;
         let expected = memory.admission_charge(&job, combined_widths(&shapes)) as usize;
         let room = budget.merge_room().expect("bounded");
-        assert!(0 < expected && expected < room, "guard: the merge fits");
+        assert!(
+            0 < expected && expected < room,
+            "the step is charged and fits"
+        );
 
         let merge = Arc::new(SeesBudget {
             budget: Arc::clone(&budget),

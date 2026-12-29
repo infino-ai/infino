@@ -76,6 +76,8 @@ pub(crate) struct StaleSuperfile {
     pub(crate) partition_key: Vec<u8>,
     /// Live bytes, for the job's size estimate.
     pub(crate) live_bytes: u64,
+    /// Rows the file holds, all of which a repair carries, for the job's size estimate.
+    pub(crate) rows: u64,
     pub(crate) fts: FtsStaleness,
     /// The footer stores a blob region key more than once. The copy this
     /// engine reads is sound, and a rewrite lays the footer out afresh
@@ -124,6 +126,7 @@ impl StaleSuperfile {
         superfile_id: Uuid,
         partition_key: Vec<u8>,
         live_bytes: u64,
+        rows: u64,
         reader: &SuperfileReader,
         has_duplicated_region_keys: bool,
         lacks_flag_index: bool,
@@ -133,6 +136,7 @@ impl StaleSuperfile {
             superfile_id,
             partition_key,
             live_bytes,
+            rows,
             fts,
             has_duplicated_region_keys,
             lacks_flag_index,
@@ -390,13 +394,11 @@ pub(crate) fn plan_jobs(
                 partition_key: s.partition_key.clone(),
                 inputs: vec![s.superfile_id],
                 estimated_output_bytes: s.live_bytes,
-                // A repair runs one job at a time through its own runner
-                // and is never admitted against the host like a planned
-                // merge, so the plan's footprint is not read here.
-                input_bytes: 0,
-                live_docs: 0,
-                input_live_docs: Vec::new(),
-                input_rows: None,
+                // Sized like a planned merge, so the merge is charged its expected peak.
+                input_bytes: s.live_bytes,
+                live_docs: s.rows,
+                input_live_docs: vec![s.rows],
+                input_rows: Some(s.rows),
                 // A repair is not a planned compaction run, so there are no
                 // per-run settings to honour.
                 merge_input_mb: None,
@@ -495,6 +497,7 @@ impl Supertable {
                     entry.superfile_id,
                     entry.partition_key.clone(),
                     offsets.map_or(0, |o| o.total_size),
+                    entry.n_docs,
                     &reader,
                     has_duplicated_region_keys,
                     keeps_flags && !entry.fts_summary.contains_key(&FieldId::FLAGS),
@@ -1113,6 +1116,7 @@ mod tests {
             superfile_id: Uuid::from_u128(id),
             partition_key: vec![7],
             live_bytes: 1_024,
+            rows: 4,
             fts,
             has_duplicated_region_keys: false,
             lacks_flag_index: false,
