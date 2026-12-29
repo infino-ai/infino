@@ -10146,8 +10146,17 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
             ));
         while let Some(uploaded) = uploads.next().instrument(upload_span.clone()).await {
             let mut uploaded_cells: Vec<u32> = Vec::new();
+            // The first upload to fail, returned once the uploads that landed
+            // are saved, so the next run sends only the missing files.
+            let mut failure: Option<BuildError> = None;
             for storage_key in uploaded {
-                let storage_key = storage_key?;
+                let storage_key = match storage_key {
+                    Ok(storage_key) => storage_key,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        continue;
+                    }
+                };
                 let entry = entry_by_key.get(&storage_key).cloned().ok_or_else(|| {
                     BuildError::Store(format!("uploaded drain shard {storage_key} has no entry"))
                 })?;
@@ -10199,6 +10208,9 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 }
             }
             save_drain_local_checkpoint(&drain_folder, &local_checkpoint)?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
         }
         trace::end(upload_span);
         upload_ms += upload_t0.elapsed().as_secs_f64() * 1e3;
@@ -24346,10 +24358,33 @@ mod tests {
     struct StaggeredPuts {
         inner: LocalFsStorageProvider,
         puts: AtomicU32,
+        /// Set to refuse the next overwriting PUT.
+        refuse_next: AtomicBool,
     }
 
     impl StaggeredPuts {
         const STEP: Duration = Duration::from_millis(50);
+
+        fn new(directory: &TempDir) -> Arc<Self> {
+            Arc::new(Self {
+                inner: LocalFsStorageProvider::new(directory.path()).expect("provider"),
+                puts: AtomicU32::new(0),
+                refuse_next: AtomicBool::new(false),
+            })
+        }
+    }
+
+    /// A table over `storage` with rows its next drain moves into `superfiles` superfiles.
+    fn table_to_drain(storage: Arc<StaggeredPuts>, superfiles: usize) -> Supertable {
+        let table = Supertable::create(
+            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
+                .with_storage(storage)
+                .with_writer_pool(writer_pool_with(superfiles))
+                .with_drain_batch_superfiles(1),
+        )
+        .expect("create");
+        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        table
     }
 
     #[async_trait::async_trait]
@@ -24372,6 +24407,9 @@ mod tests {
         }
         async fn put_overwrite(&self, uri: &str, bytes: Bytes) -> Result<(), StorageError> {
             let earlier = self.puts.fetch_add(1, Ordering::SeqCst);
+            if self.refuse_next.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::PermissionDenied { uri: uri.into() });
+            }
             tokio::time::sleep(Self::STEP * earlier).await;
             self.inner.put_overwrite(uri, bytes).await
         }
@@ -24395,18 +24433,7 @@ mod tests {
     /// writes, each superfile's upload finishing at a different time.
     async fn manifest_versions_of_a_drain(superfiles: usize) -> u64 {
         let directory = TempDir::new().expect("tempdir");
-        let storage: Arc<dyn StorageProvider> = Arc::new(StaggeredPuts {
-            inner: LocalFsStorageProvider::new(directory.path()).expect("provider"),
-            puts: AtomicU32::new(0),
-        });
-        let table = Supertable::create(
-            options_title_emb_serial(COMMIT_AS_DRAIN_TEST_DIM)
-                .with_storage(storage)
-                .with_writer_pool(writer_pool_with(superfiles))
-                .with_drain_batch_superfiles(1),
-        )
-        .expect("create");
-        commit_axis_vectors(&table, GRAPH_DRAIN_TEST_ROWS);
+        let table = table_to_drain(StaggeredPuts::new(&directory), superfiles);
         let (hidden, _) = current_drain_epoch(&table).await;
         let before = hidden.manifest_id();
         drain_once(&table).await.expect("drain");
@@ -24425,6 +24452,34 @@ mod tests {
         assert_eq!(
             manifest_versions_of_a_drain(3).await,
             manifest_versions_of_a_drain(1).await
+        );
+    }
+
+    /// A drain with one failed upload stops with that error, and the next drain sends only the
+    /// superfile that is missing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_upload_keeps_the_uploads_that_landed() {
+        const SUPERFILES: usize = 3;
+        let directory = TempDir::new().expect("tempdir");
+        let storage = StaggeredPuts::new(&directory);
+        let table = table_to_drain(Arc::clone(&storage), SUPERFILES);
+        let (hidden, _) = current_drain_epoch(&table).await;
+
+        storage.refuse_next.store(true, Ordering::SeqCst);
+        drain_once(&table).await.expect_err("one upload fails");
+        let saved = load_drain_remote_checkpoint(hidden.inner())
+            .await
+            .expect("load the drain checkpoint")
+            .expect("a pending drain");
+        assert_eq!(saved.checkpoint.completed_shards.len(), SUPERFILES - 1);
+
+        let before = storage.puts.load(Ordering::SeqCst);
+        drain_once(&table).await.expect("the next drain finishes");
+        assert_eq!(storage.puts.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(
+            hidden.reader().expect("reader").n_superfiles(),
+            SUPERFILES,
+            "every superfile is in the index"
         );
     }
 
