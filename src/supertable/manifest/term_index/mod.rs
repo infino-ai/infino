@@ -3281,7 +3281,9 @@ fn apply_fold(base: &Root, prior: &Root, current: &Root, renumbers: bool) -> Opt
 /// The superfiles are `current`'s: commits only append to the list, and the
 /// fold's output names ordinals `prior` already held. `None` when a replaced
 /// layer is gone from `current` or no longer next to the others, as when a
-/// commit folded it.
+/// commit folded it. A layer is found by its whole entry, so one a commit
+/// changed in any way counts as gone: the fold is made again, never applied
+/// to a layer it did not read.
 fn fold_as_edit(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
     if !current.superfiles.starts_with(&prior.superfiles)
         || !current.id_mins.starts_with(&prior.id_mins)
