@@ -375,7 +375,7 @@ pub(crate) fn budgeted_session_context(
         DataFusionError::Internal(format!("no optimizer rule is named {}", pushdown.name()))
     })?;
     rules.insert(pushed + 1, Arc::new(RestoreRequirements));
-    rules.insert(0, Arc::new(RowFilterUnderTopK));
+    rules.insert(0, Arc::new(RowFilterUnderTopK::new(Arc::clone(budget))));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
     let bounds_pushed = rules
         .iter()

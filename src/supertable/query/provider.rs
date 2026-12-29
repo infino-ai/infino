@@ -116,8 +116,9 @@ use parquet::{
         },
         async_reader::AsyncFileReader,
     },
+    basic::Type as PhysicalType,
     errors::{ParquetError, Result as ParquetResult},
-    file::metadata::ParquetMetaData,
+    file::metadata::{ColumnChunkMetaData, ParquetMetaData},
 };
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
@@ -181,8 +182,8 @@ use crate::{
             dispatch::tag_hits,
             exec::{
                 cached_scan_exec::{
-                    CachedFile, CachedScanExec, RowGroupFilter, as_scan_type, has_columns,
-                    projected_schema,
+                    CachedFile, CachedScanExec, RowGroupFilter, VIEW_BYTES_PER_ROW, as_scan_type,
+                    has_columns, projected_schema,
                 },
                 columnless_rows_exec::ColumnlessRowsExec,
                 common::{
@@ -382,6 +383,7 @@ fn register_scan_file(
         Arc::new(ScanFooter::new(
             Arc::clone(&prepared.footer),
             Arc::clone(&prepared.shape.leaf_bytes),
+            Arc::clone(&prepared.shape.leaf_row_group_bytes),
         )),
     );
 }
@@ -407,6 +409,7 @@ fn scan_shape(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> ScanS
         rows_end: rows_end(reader, parquet_meta),
         pages,
         leaf_bytes: leaf_bytes(parquet_meta),
+        leaf_row_group_bytes: leaf_row_group_bytes(parquet_meta),
         footer_bytes: parquet_meta.memory_size() as u64,
     }
 }
@@ -428,6 +431,50 @@ fn leaf_bytes(meta: &ParquetMetaData) -> Arc<[u64]> {
         }
     }
     bytes.into()
+}
+
+/// An estimate of what each column part of `meta` takes decoded in the row
+/// group where it takes most: its bytes before compression, or what its values
+/// take as Arrow holds them if that is more, as it is for a dictionary column,
+/// which the cache holds as plain values. A string or binary column's values
+/// are their full length as the footer records it, and a file written without
+/// that keeps the estimate from its stored bytes. A string or binary column
+/// also takes a view's bytes a row.
+fn leaf_row_group_bytes(meta: &ParquetMetaData) -> Arc<[u64]> {
+    let mut bytes = vec![0; meta.file_metadata().schema_descr().num_columns()];
+    for row_group in meta.row_groups() {
+        let views = VIEW_BYTES_PER_ROW as u64 * row_group.num_rows().max(0) as u64;
+        for (largest, chunk) in bytes.iter_mut().zip(row_group.columns()) {
+            let (values, views) = if chunk.column_type() == PhysicalType::BYTE_ARRAY {
+                (chunk.unencoded_byte_array_data_bytes().unwrap_or(0), views)
+            } else {
+                (chunk.num_values() * fixed_width(chunk), 0)
+            };
+            let decoded = chunk.uncompressed_size().max(values).max(0) as u64;
+            *largest = (*largest).max(decoded + views);
+        }
+    }
+    bytes.into()
+}
+
+/// The bytes one value of `chunk` takes decoded when its Parquet type has a
+/// fixed width: that width, `INT96` as an `i64` timestamp, and fixed-length
+/// bytes at least a decimal's 16. A decimal stored as an `INT32` or `INT64`,
+/// or in more than 16 bytes, counts at its stored width, though Arrow decodes
+/// it to 16 or 32 bytes. 0 for booleans,
+/// which Arrow packs into bits, and for strings and binary, whose values vary
+/// in length. It is counted for each of the chunk's values, nulls included,
+/// since Arrow keeps a slot for each null too.
+fn fixed_width(chunk: &ColumnChunkMetaData) -> i64 {
+    let width = match chunk.column_type() {
+        PhysicalType::INT32 | PhysicalType::FLOAT => size_of::<i32>(),
+        PhysicalType::INT64 | PhysicalType::DOUBLE | PhysicalType::INT96 => size_of::<i64>(),
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => usize::try_from(chunk.column_descr().type_length())
+            .unwrap_or(0)
+            .max(size_of::<i128>()),
+        PhysicalType::BOOLEAN | PhysicalType::BYTE_ARRAY => 0,
+    };
+    width as i64
 }
 
 /// The footer a scan of `entry` hands DataFusion: `parquet_meta`, the page-indexed footer of
@@ -6533,11 +6580,22 @@ pub(crate) struct ScanFooter {
     /// Bytes per column before compression. Added up once per file and kept on
     /// its reader, so planning a query doesn't have to.
     leaf_bytes: Arc<[u64]>,
+    /// Per column, an estimate of its bytes decoded in its largest row group,
+    /// kept beside `leaf_bytes` for the same reason.
+    leaf_row_group_bytes: Arc<[u64]>,
 }
 
 impl ScanFooter {
-    fn new(meta: Arc<ParquetMetaData>, leaf_bytes: Arc<[u64]>) -> Self {
-        Self { meta, leaf_bytes }
+    fn new(
+        meta: Arc<ParquetMetaData>,
+        leaf_bytes: Arc<[u64]>,
+        leaf_row_group_bytes: Arc<[u64]>,
+    ) -> Self {
+        Self {
+            meta,
+            leaf_bytes,
+            leaf_row_group_bytes,
+        }
     }
 
     /// `(column name, bytes)` for each column in the file. A list or struct
@@ -6558,6 +6616,18 @@ impl ScanFooter {
             .peekable();
         leaves.peek()?;
         Some(leaves.map(|(_, bytes)| bytes).sum())
+    }
+
+    /// An estimate of the most the columns `cached` picks out take decoded in
+    /// one row group: the sum of each one's largest, which is at least that.
+    pub(crate) fn largest_row_group_bytes(&self, cached: impl Fn(&str) -> bool) -> u64 {
+        let leaves = self.meta.file_metadata().schema_descr().columns();
+        leaves
+            .iter()
+            .zip(self.leaf_row_group_bytes.iter())
+            .filter(|(leaf, _)| leaf.path().parts().first().is_some_and(|c| cached(c)))
+            .map(|(_, &bytes)| bytes)
+            .sum()
     }
 }
 
@@ -9339,8 +9409,8 @@ pub(crate) mod tests {
         },
     };
     use arrow_array::{
-        Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray,
-        RecordBatch, RecordBatchIterator, StringArray, TimestampNanosecondArray,
+        Array, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int64Array,
+        LargeStringArray, RecordBatch, RecordBatchIterator, StringArray, TimestampNanosecondArray,
         TimestampSecondArray, cast::AsArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -9361,7 +9431,10 @@ pub(crate) mod tests {
     use futures::StreamExt;
     use object_store::OBJECT_STORE_COALESCE_DEFAULT;
     use parquet::{
-        arrow::arrow_reader::{RowSelection, RowSelector},
+        arrow::{
+            ArrowWriter,
+            arrow_reader::{RowSelection, RowSelector},
+        },
         file::statistics::Statistics as ParquetStatistics,
     };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -11789,7 +11862,11 @@ pub(crate) mod tests {
         let footers: Arc<ScanFooters> = Arc::new(DashMap::new());
         footers.insert(
             path.clone(),
-            Arc::new(ScanFooter::new(Arc::clone(&meta), leaf_bytes(&meta))),
+            Arc::new(ScanFooter::new(
+                Arc::clone(&meta),
+                leaf_bytes(&meta),
+                leaf_row_group_bytes(&meta),
+            )),
         );
         let schema = fixture::schema();
         let budget = ConnectionMemoryBudget::measured();
@@ -17734,6 +17811,78 @@ pub(crate) mod tests {
                 ("body".to_owned(), (0..LONG_OR_OF_TEXTS).map(word).collect()),
                 ("note".to_owned(), Vec::new()),
             ]
+        );
+    }
+
+    /// Rows of the file [`a_column_is_estimated_at_what_arrow_holds`] writes.
+    const ESTIMATE_ROWS: usize = 1_000;
+    /// The distinct values of that file's integer column, few enough that
+    /// Parquet stores it as a dictionary of a few bits a row.
+    const ESTIMATE_DISTINCT: i64 = 10;
+    /// A decimal precision past what an `Int64` holds, so Parquet stores the
+    /// column as fixed-length bytes.
+    const FIXED_LEN_DECIMAL_PRECISION: u8 = 38;
+
+    #[test]
+    fn a_column_is_estimated_at_what_arrow_holds() {
+        // A file of one row group with an integer column of a few distinct values, a decimal,
+        // which Parquet stores as fixed-length bytes, and a string column.
+        //  - the integer is stored as a dictionary, far smaller than the `i64`s Arrow decodes it
+        //    to, and its estimate is those `i64`s.
+        //  - the decimal's estimate is its 16 bytes a row, with no view bytes.
+        //  - the string's adds a view's bytes a row.
+        // This test pins that the cap counts what the cache holds, not the stored bytes, and view
+        // bytes only for a string or binary column.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int64, false),
+            Field::new(
+                "d",
+                DataType::Decimal128(FIXED_LEN_DECIMAL_PRECISION, 0),
+                false,
+            ),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let rows = 0..ESTIMATE_ROWS as i64;
+        let i = Int64Array::from_iter_values(rows.clone().map(|v| v % ESTIMATE_DISTINCT));
+        let d = Decimal128Array::from_iter_values(rows.clone().map(i128::from))
+            .with_precision_and_scale(FIXED_LEN_DECIMAL_PRECISION, 0)
+            .expect("decimal");
+        let s = StringArray::from_iter_values(rows.map(|v| format!("s{v}")));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(i), Arc::new(d), Arc::new(s)],
+        )
+        .expect("batch");
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).expect("writer");
+        writer.write(&batch).expect("write");
+        writer.close().expect("close");
+        let meta = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buf))
+            .expect("footer")
+            .metadata()
+            .clone();
+        let estimate = leaf_row_group_bytes(&meta);
+        let stored = |c: usize| meta.row_group(0).column(c).uncompressed_size() as u64;
+        let per_row = |width: usize| (width * ESTIMATE_ROWS) as u64;
+        assert!(
+            stored(0) < per_row(size_of::<i64>()),
+            "the integer is stored small"
+        );
+        assert_eq!(estimate[0], per_row(size_of::<i64>()), "integer");
+        assert_eq!(
+            meta.row_group(0).column(1).column_type(),
+            PhysicalType::FIXED_LEN_BYTE_ARRAY
+        );
+        assert_eq!(
+            estimate[1],
+            stored(1).max(per_row(size_of::<i128>())),
+            "decimal"
+        );
+        assert!(
+            estimate[2] >= stored(2) + per_row(VIEW_BYTES_PER_ROW),
+            "string: {} for {} stored bytes",
+            estimate[2],
+            stored(2)
         );
     }
 }

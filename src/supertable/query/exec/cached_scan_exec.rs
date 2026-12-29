@@ -156,7 +156,7 @@ use crate::{
 /// Bytes a decoded string or binary value takes per row beside its data: a
 /// view, as the scan reads non-indexed strings, and the most any of Arrow's
 /// variable-width layouts takes.
-const VIEW_BYTES_PER_ROW: usize = 16;
+pub(crate) const VIEW_BYTES_PER_ROW: usize = 16;
 
 /// Bytes per row a string column kept as a dictionary takes: its `Int16` key.
 const DICTIONARY_KEY_BYTES_PER_ROW: usize = 2;
