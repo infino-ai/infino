@@ -2189,8 +2189,9 @@ fn cursor_limit() -> Option<usize> {
 ///
 /// With `commit_tail_max`, a fold leaves out the newest run of layers up to
 /// that size, the ones commits fold (see [`commit_layer_max`]), so commits
-/// landing while it is built never fold a layer it reads. It folds every
-/// layer into one only when there is no such run.
+/// landing while it is built seldom fold a layer it reads; when one does,
+/// the fold is made again. It folds every layer into one only when there is
+/// no such run.
 pub(crate) fn plan_fold_at_optimize(
     root: &Root,
     live: &HashSet<Uuid>,
@@ -3185,8 +3186,8 @@ fn rebase(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
 /// (see [`plan_fold_at_optimize`]). So neither rewrites a layer the other is
 /// folding, and an optimize fold that lost its publish to commits applies to
 /// whatever they published (see [`apply_fold`]). Every layer left to commits
-/// is one they fold, so the run stays short: their folds of it come out
-/// larger than this and are optimize's.
+/// is one they fold, so the run stays short: a few layers of each size
+/// level, and their folds that come out larger than this are optimize's.
 pub(crate) fn commit_layer_max(slice_target_bytes: usize) -> u64 {
     (slice_target_bytes / FOLD_FAN_OUT) as u64
 }

@@ -16365,8 +16365,9 @@ impl Drop for Prefetch {
 ///   many layers as the host's free
 ///   memory and open-file limit hold. A fold that loses its publish to commits
 ///   is applied to the root they published, so a retry writes one root; once
-///   a commit folds a layer it read, the call's later folds leave commits the
-///   layers they fold ([`term_index::commit_layer_max`]).
+///   a commit folds a layer it read, later folds, in this optimize and the
+///   ones after it, leave commits the layers they fold
+///   ([`term_index::commit_layer_max`]) until the table goes quiet.
 /// - A root that will never load (gone, corrupt, or in a layout this engine
 ///   no longer reads), that names a slice or tier object that will not
 ///   ([`term_index::check_objects`]), or whose layers a fold cannot read,
@@ -16494,9 +16495,9 @@ pub(in crate::supertable) async fn stamp_term_index(
                     let kept = kept_fold.lock().expect("kept fold").take();
                     if let Some(kept) = kept {
                         match kept.apply_to(storage, &root).await {
-                            Ok(stacked) => {
+                            Ok(applied) => {
                                 info!("term index: a fold lost its publish to commits; applied it to the root they published");
-                                let reference = write_fold(storage, kept_fold, stacked).await?;
+                                let reference = write_fold(storage, kept_fold, applied).await?;
                                 note_racing_fold(racing_commits, kept_fold, &reference);
                                 published.store(true, Ordering::Relaxed);
                                 return Ok(Some(old.with_term_index(reference, true)));

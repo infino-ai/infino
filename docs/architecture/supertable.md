@@ -458,8 +458,9 @@ published, so its retry writes one root: the layers it replaced give way
 to its output wherever they now sit. A fold that renumbered has the
 commits' layers added after it instead, padded so their ordinals hold; a
 later renumbering drops the padding. Commits fold only layers up to an
-eighth of a slice, and once one folds a layer an optimize fold read, the
-optimize's later folds leave commits the newest run of those layers. A posting is followed only if
+eighth of a slice, and once one folds a layer an optimize fold read, later
+optimize folds leave commits the newest run of those layers, until an
+optimize finds no commit since the last one. A posting is followed only if
 its superfile is still live in the reader's manifest, so a removal never
 invalidates the index.
 
