@@ -265,7 +265,9 @@ mod tests {
             LazyByteSource,
             builder::{BuilderOptions, SuperfileBuilder},
         },
-        supertable::query::read_ahead::fixture::Superfile,
+        supertable::{
+            query::read_ahead::fixture::Superfile, reader_cache::kept_lazy::SWEEP_PER_SHED,
+        },
         test_helpers::{decimal128_id_field, decimal128_ids},
     };
 
@@ -768,12 +770,24 @@ mod tests {
     /// directory, which describes the file, and the sidecar blocks' bounds,
     /// which a query read from the file's data.
     async fn loaded_lazy_reader(source: &Arc<Superfile>) -> Arc<SuperfileReader> {
+        let reader = lazy_reader(source).await;
+        load_id_blocks(&reader).await;
+        reader
+    }
+
+    /// A reader opened lazily over `source` holding its file's metadata alone.
+    async fn lazy_reader(source: &Arc<Superfile>) -> Arc<SuperfileReader> {
         let bytes: Arc<dyn LazyByteSource> = Arc::clone(source) as _;
         let reader = Arc::new(SuperfileReader::open_lazy(bytes).await.expect("open lazy"));
         reader.prewarm_id_directory().await;
+        assert_eq!(reader.query_data_bytes(), 0, "the directory is metadata");
+        reader
+    }
+
+    /// Load the id sidecar's block bounds into `reader`: query data.
+    async fn load_id_blocks(reader: &SuperfileReader) {
         assert!(reader.id_blocks().await.is_some(), "the sidecar is packed");
         assert!(reader.query_data_bytes() > 0, "the bounds are query data");
-        reader
     }
 
     /// Readers past the bound give up what queries loaded into them before
@@ -829,6 +843,149 @@ mod tests {
             older_source.reads().len() <= 1,
             "the row's block at most: {:?}",
             older_source.reads()
+        );
+    }
+
+    /// Past the bound, query data goes from the reader used least recently, wherever the data was
+    /// loaded: a reader that loads after it is kept sheds before an older one used since.
+    #[tokio::test]
+    async fn past_the_bound_query_data_goes_by_last_use() {
+        // Three readers, the second loading its bounds only once kept, the first used again
+        // after. A bound that holds two whole and one with its metadata alone:
+        //  - the second, now the least recently used holding query data, gives it up;
+        //  - the first and third stay as they were, and no reader is dropped.
+        let bytes = minimal_superfile_bytes();
+        let sources = [(); 3].map(|()| Superfile::new(bytes.clone(), false));
+        let first = loaded_lazy_reader(&sources[0]).await;
+        let second = lazy_reader(&sources[1]).await;
+        let third = loaded_lazy_reader(&sources[2]).await;
+        let (whole, metadata) = (first.held_bytes(), first.without_query_data().held_bytes());
+        let kept = KeptLazyReaders::new(2 * whole + metadata);
+        let uris = [(); 3].map(|()| fresh_uri());
+        kept.keep(uris[0], Arc::clone(&first));
+        kept.keep(uris[1], Arc::clone(&second));
+        assert!(kept.get(&uris[0]).is_some());
+        load_id_blocks(&second).await;
+        assert_eq!(kept.bytes(), 2 * whole, "the load is charged as it lands");
+        kept.keep(uris[2], Arc::clone(&third));
+
+        assert_eq!(kept.len(), 3, "no reader is dropped");
+        let shed = kept.get(&uris[1]).expect("kept");
+        assert!(!Arc::ptr_eq(&shed, &second), "the second gave up its data");
+        assert_eq!(shed.query_data_bytes(), 0);
+        assert!(Arc::ptr_eq(&kept.get(&uris[0]).expect("kept"), &first));
+        assert!(Arc::ptr_eq(&kept.get(&uris[2]).expect("kept"), &third));
+        assert_eq!(kept.bytes(), 2 * whole + metadata);
+    }
+
+    /// The readers holding query data stay tracked through a hit, a removal and a reclaim: past
+    /// the bound, the least recently used of those still kept sheds its data.
+    #[tokio::test]
+    async fn readers_holding_data_stay_tracked_through_hits_removals_and_reclaims() {
+        // Readers all holding query data, under a bound of three whole and one with its
+        // metadata alone:
+        //  - after a hit on the first and the second's removal, a fifth reader past the bound
+        //    sheds the third's data, the least recently used still kept;
+        //  - after a reclaim, the same holds for readers kept from empty.
+        let bytes = minimal_superfile_bytes();
+        let sources = [(); 5].map(|()| Superfile::new(bytes.clone(), false));
+        let mut readers = Vec::new();
+        for source in &sources {
+            readers.push(loaded_lazy_reader(source).await);
+        }
+        let (whole, metadata) = (
+            readers[0].held_bytes(),
+            readers[0].without_query_data().held_bytes(),
+        );
+        let kept = KeptLazyReaders::new(3 * whole + metadata);
+        for round in ["first", "after a reclaim"] {
+            let uris = [(); 5].map(|()| fresh_uri());
+            for (uri, reader) in uris.iter().zip(&readers).take(3) {
+                kept.keep(*uri, Arc::clone(reader));
+            }
+            assert!(kept.get(&uris[0]).is_some());
+            kept.remove(&uris[1]);
+            kept.keep(uris[3], Arc::clone(&readers[3]));
+            kept.keep(uris[4], Arc::clone(&readers[4]));
+
+            assert_eq!(kept.len(), 4, "{round}: no reader is dropped");
+            let shed = kept.get(&uris[2]).expect("kept");
+            assert_eq!(
+                shed.query_data_bytes(),
+                0,
+                "{round}: the third shed its data"
+            );
+            for i in [0, 3, 4] {
+                let reader = kept.get(&uris[i]).expect("kept");
+                assert!(
+                    Arc::ptr_eq(&reader, &readers[i]),
+                    "{round}: reader {i} as it was"
+                );
+            }
+            assert_eq!(kept.bytes(), 3 * whole + metadata, "{round}");
+            kept.reclaim();
+            assert_eq!(
+                (kept.len(), kept.bytes()),
+                (0, 0),
+                "{round}: all taken back"
+            );
+        }
+    }
+
+    /// Past the bound, query data a kept reader loaded without reporting it is shed too: here
+    /// the reader reports its loads to another table's readers, which watched it first.
+    #[tokio::test]
+    async fn past_the_bound_a_load_not_reported_is_shed() {
+        // Two readers, the newer loading its bounds unreported. A byte asked of the readers:
+        //  - the load is not charged, so nothing knows the newer holds query data;
+        //  - the release still sheds it, and the newer stays kept with its metadata.
+        let bytes = minimal_superfile_bytes();
+        let sources = [(); 2].map(|()| Superfile::new(bytes.clone(), false));
+        let older = lazy_reader(&sources[0]).await;
+        let newer = lazy_reader(&sources[1]).await;
+        let elsewhere = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
+        elsewhere.keep(fresh_uri(), Arc::clone(&newer));
+        let kept = KeptLazyReaders::new(KEPT_LAZY_MAX_BYTES);
+        let (uo, un) = (fresh_uri(), fresh_uri());
+        kept.keep(uo, Arc::clone(&older));
+        kept.keep(un, Arc::clone(&newer));
+        let before = kept.bytes();
+
+        load_id_blocks(&newer).await;
+        assert_eq!(kept.bytes(), before, "not reported here, so not charged");
+        kept.release_oldest(1);
+        let shed = kept.get(&un).expect("the newer stays kept");
+        assert!(!Arc::ptr_eq(&shed, &newer), "replaced");
+        assert_eq!(shed.query_data_bytes(), 0, "its unreported data went");
+    }
+
+    /// A keep past the bound costs what it sheds: with ten thousand readers holding no query
+    /// data kept, each further keep drops the oldest after looking at a couple, not the rest.
+    #[test]
+    fn a_keep_past_the_bound_does_not_walk_the_kept_readers() {
+        const KEPT: usize = 10_000;
+        const MORE: usize = 100;
+        // One reader under every file, so the test holds one footer, not ten thousand.
+        let shared = reader();
+        let weight = shared.held_bytes();
+        let kept = KeptLazyReaders::new(KEPT * weight);
+        let uris: Vec<SuperfileUri> = (0..KEPT + MORE).map(|_| fresh_uri()).collect();
+        for uri in &uris[..KEPT] {
+            kept.keep(*uri, Arc::clone(&shared));
+        }
+        assert_eq!(kept.len(), KEPT, "the bound holds them all");
+        let before = kept.probes();
+        for uri in &uris[KEPT..] {
+            kept.keep(*uri, Arc::clone(&shared));
+        }
+        assert_eq!(kept.len(), KEPT, "each keep dropped one");
+        assert!(kept.get(&uris[MORE - 1]).is_none(), "the oldest went");
+        assert!(kept.get(&uris[MORE]).is_some());
+        // Walking every kept reader, as shedding used to, looks at KEPT per keep.
+        let probes = kept.probes() - before;
+        assert!(
+            probes <= SWEEP_PER_SHED * MORE,
+            "{probes} readers looked at over {MORE} keeps: a few per keep"
         );
     }
 
