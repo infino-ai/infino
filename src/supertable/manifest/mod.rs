@@ -18041,4 +18041,34 @@ mod tests {
         let reclaimed = walk().await;
         assert!(matches!(reclaimed, Ok(false)), "{reclaimed:?}");
     }
+
+    #[tokio::test]
+    async fn the_walk_stops_at_a_list_whose_parent_is_not_older() {
+        // A list built on itself, or on a later list, would send the walk
+        // round the same lists for ever; the commit cannot tell instead.
+        const BROKEN_ID: u64 = 33;
+        for (case, broken_parent) in [("itself", BROKEN_ID), ("a later list", BROKEN_ID + 3)] {
+            let directory = TempDir::new().expect("tempdir");
+            let (faults, _meter, current) = stored_history(
+                &directory,
+                |id| {
+                    Some(if id == BROKEN_ID {
+                        broken_parent
+                    } else {
+                        id - 1
+                    })
+                },
+                |_| PEER_TOKEN,
+                WALK_HISTORY_LISTS,
+            )
+            .await;
+            match landed_list_published(faults.as_ref(), Some(current), landed()).await {
+                Err(CommitError::OutcomeUnknown(message)) => assert!(
+                    message.contains(&format!("list {BROKEN_ID}: its parent is not older")),
+                    "{case}: {message}"
+                ),
+                other => panic!("{case}: expected an unknown outcome, got {other:?}"),
+            }
+        }
+    }
 }
