@@ -22,12 +22,12 @@
 //! metadata ([`SuperfileReader::without_query_data`]), and only then are
 //! dropped whole. Data a reader loaded without reporting it is in no weight,
 //! so a keep looks a couple of readers further for it each time, and the
-//! budget asking for memory back looks at every reader. The metadata is what saves a later read its round trips: a
-//! reader dropped whole is opened again, its footer read again, before
-//! anything else of the file can be read, while the data is what any query
-//! reading the file reads anyway. A caller holding a reader keeps it, with
-//! what it loaded, alive until it is done, and a load into a reader no longer
-//! kept does not keep it again.
+//! budget asking for memory back looks at every reader. The metadata is what
+//! saves a later read its round trips: a reader dropped whole is opened
+//! again, its footer read again, before anything else of the file can be
+//! read, while the data is what any query reading the file reads anyway. A
+//! caller holding a reader keeps it, with what it loaded, alive until it is
+//! done, and a load into a reader no longer kept does not keep it again.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
