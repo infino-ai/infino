@@ -49,7 +49,10 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::{
     common::{Statistics, config::ConfigOptions, tree_node::TreeNodeRecursion},
-    datasource::{physical_plan::FileScanConfig, source::DataSourceExec},
+    datasource::{
+        physical_plan::{FileScanConfig, ParquetSource},
+        source::DataSourceExec,
+    },
     error::{DataFusionError, Result as DfResult},
     execution::TaskContext,
     physical_expr::{PhysicalExpr, PhysicalSortExpr},
@@ -453,6 +456,9 @@ impl ExecutionPlan for MeteredExec {
             && let Some((predicate, adapter)) = scan_predicate(&self.input)
         {
             read_ahead.set_predicate(predicate, adapter);
+            if pushes_row_filter(&self.input) {
+                read_ahead.set_row_filter();
+            }
         }
         let statement = context.session_config().get_extension::<StatementMemory>();
         let inner = self.input.execute(partition, context)?;
@@ -477,6 +483,14 @@ fn scan_predicate(
     let config = scan.data_source().downcast_ref::<FileScanConfig>()?;
     let predicate = config.file_source().filter()?;
     Some((predicate, config.expr_adapter_factory.clone()))
+}
+
+/// Whether the file scan `plan` pushes its filter down as a row filter.
+fn pushes_row_filter(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    plan.downcast_ref::<DataSourceExec>()
+        .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+        .and_then(|config| config.file_source().downcast_ref::<ParquetSource>())
+        .is_some_and(|parquet| parquet.table_parquet_options().global.pushdown_filters)
 }
 
 /// Per-poll CPU bracket around one partition's stream.

@@ -8047,7 +8047,7 @@ impl ParquetFileReaderFactory for ScanReaderFactory {
     /// missing one is our bug.
     fn create_reader(
         &self,
-        _partition_index: usize,
+        partition_index: usize,
         partitioned_file: PartitionedFile,
         metadata_size_hint: Option<usize>,
         _metrics: &ExecutionPlanMetricsSet,
@@ -8057,6 +8057,7 @@ impl ParquetFileReaderFactory for ScanReaderFactory {
             let open = Arc::clone(deferred).open(location.clone()).boxed();
             return Ok(Box::new(DeferredFileReader {
                 read_ahead: Arc::clone(&self.read_ahead),
+                partition: partition_index,
                 pending: Some((partitioned_file, open)),
                 reader: None,
                 held: None,
@@ -8067,7 +8068,10 @@ impl ParquetFileReaderFactory for ScanReaderFactory {
             .get(location)
             .map(|footer| Arc::clone(&footer.meta));
         Ok(match footer {
-            Some(meta) => Box::new(self.read_ahead.reader(partitioned_file, meta)),
+            Some(meta) => Box::new(
+                self.read_ahead
+                    .reader(partition_index, partitioned_file, meta),
+            ),
             // No footer from open: read it like DataFusion's own reader does.
             // Without it there's no plan, so no read-ahead.
             None => Box::new(
@@ -8178,6 +8182,8 @@ struct DeferredFile {
 /// the partition first asks for anything, then reads it through read-ahead like any other.
 struct DeferredFileReader {
     read_ahead: Arc<ScanReadAhead>,
+    /// The scan partition that reads the file.
+    partition: usize,
     pending: Option<(PartitionedFile, BoxFuture<'static, DfResult<DeferredFile>>)>,
     // Declared before `held`: read-ahead goes before the hold on the file it reads.
     reader: Option<ReadAhead>,
@@ -8192,7 +8198,11 @@ impl DeferredFileReader {
             let opened = open.await;
             if let Some((file, _)) = self.pending.take() {
                 let held = opened.map_err(|error| ParquetError::External(Box::new(error)))?;
-                self.reader = Some(self.read_ahead.reader(file, Arc::clone(&held.footer)));
+                self.reader = Some(self.read_ahead.reader(
+                    self.partition,
+                    file,
+                    Arc::clone(&held.footer),
+                ));
                 self.held = Some(held);
             }
         }
@@ -11914,6 +11924,9 @@ pub(crate) mod tests {
         if let Some((predicate, row_filter)) = predicate {
             // The way the meter hands it over when the scan runs.
             read_ahead_state.set_predicate(Arc::clone(&predicate), None);
+            if row_filter {
+                read_ahead_state.set_row_filter();
+            }
             parquet = parquet
                 .with_predicate(predicate)
                 .with_pushdown_filters(row_filter)
@@ -11991,9 +12004,9 @@ pub(crate) mod tests {
         // Each shape below is scanned twice, read-ahead off and on, through
         // DataFusion's own opener and the real disk cache:
         //  - the rows must match;
-        //  - the bytes downloaded must match, within the cache's own slack,
-        //    except that a LIMIT shape may fetch up to twice the bytes and
-        //    the top-k shape one cache window more;
+        //  - the bytes downloaded must not exceed the scan's own, within the
+        //    cache's slack, except that a LIMIT shape may fetch up to twice
+        //    the bytes and the top-k shape one cache window more;
         //  - the GETs must not grow beyond `GET_SLACK`, or for a LIMIT shape
         //    beyond twice the GETs plus `GET_SLACK`.
         // This test pins that read-ahead downloads nothing the scan wouldn't,
@@ -12111,10 +12124,13 @@ pub(crate) mod tests {
                         "{name}: GETs: {on:?} vs {off:?}"
                     );
                 }
+                // No more bytes than the scan alone. A narrowed row group's
+                // pages can come down in fewer, larger reads ahead than the
+                // scan's own short reads, each rounded to a cache window.
                 (None, None) => {
                     assert!(
-                        on.fetched.abs_diff(off.fetched) <= partition_slack(shape.partitions),
-                        "{name}: same bytes from storage: {on:?} vs {off:?}"
+                        on.fetched <= off.fetched + partition_slack(shape.partitions),
+                        "{name}: no more bytes from storage: {on:?} vs {off:?}"
                     );
                     assert!(
                         on.gets <= off.gets + GET_SLACK,
