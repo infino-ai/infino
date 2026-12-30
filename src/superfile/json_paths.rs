@@ -1642,22 +1642,71 @@ impl PathsDirectory {
         Ok(Some(b))
     }
 
-    /// Every entry of the region `bytes`, in key order.
+    /// The blocks that can hold paths of `field_id`. They are next to each
+    /// other, as keys sort by column. The first may hold only another
+    /// column's paths.
     #[cfg(any(test, feature = "test-helpers"))]
-    pub(crate) fn entries(&self, region: &[u8]) -> Result<Vec<PathEntry>, Malformed> {
-        let mut out = Vec::new();
-        for b in &self.blocks {
-            let range = b.offset as usize..(b.offset + u64::from(b.length)) as usize;
-            let bytes = region
-                .get(range)
-                .ok_or(Malformed("block out of the region"))?;
-            if crc32c(bytes) != b.crc {
-                return Err(Malformed("block checksum mismatch"));
-            }
-            out.extend(decode_block(bytes, b.entries)?);
-        }
-        Ok(out)
+    fn column_blocks(&self, field_id: u32) -> &[BlockRef] {
+        let prefix = key(field_id, "");
+        let start = self
+            .blocks
+            .partition_point(|b| b.first_key.as_slice() < prefix.as_slice());
+        let own = self.blocks[start..].partition_point(|b| b.first_key.starts_with(&prefix));
+        &self.blocks[start.saturating_sub(1)..start + own]
     }
+
+    /// The range of the region the paths of `field_id` are in, if any: the
+    /// bytes [`PathsDirectory::column_entries`] reads.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub(crate) fn column_range(&self, field_id: u32) -> Option<Range<u64>> {
+        let blocks = self.column_blocks(field_id);
+        let (first, last) = (blocks.first()?, blocks.last()?);
+        Some(first.offset..last.offset + u64::from(last.length))
+    }
+
+    /// Every entry of `field_id`, in key order, from `bytes`, the range
+    /// [`PathsDirectory::column_range`] located.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub(crate) fn column_entries(
+        &self,
+        bytes: &[u8],
+        field_id: u32,
+    ) -> Result<Vec<PathEntry>, Malformed> {
+        let blocks = self.column_blocks(field_id);
+        let start = blocks.first().map_or(0, |b| b.offset);
+        let mut entries = decode_blocks(blocks, bytes, start)?;
+        entries.retain(|entry| entry.field_id == field_id);
+        Ok(entries)
+    }
+
+    /// Every entry of the region `bytes`, in key order.
+    #[cfg(test)]
+    pub(crate) fn entries(&self, region: &[u8]) -> Result<Vec<PathEntry>, Malformed> {
+        decode_blocks(&self.blocks, region, 0)
+    }
+}
+
+/// Check and decode `blocks` from `bytes`, which start at `start` in the
+/// region.
+#[cfg(any(test, feature = "test-helpers"))]
+fn decode_blocks(
+    blocks: &[BlockRef],
+    bytes: &[u8],
+    start: u64,
+) -> Result<Vec<PathEntry>, Malformed> {
+    let mut out = Vec::new();
+    for b in blocks {
+        let block = b
+            .offset
+            .checked_sub(start)
+            .and_then(|at| bytes.get(at as usize..)?.get(..b.length as usize))
+            .ok_or(Malformed("block out of the region"))?;
+        if crc32c(block) != b.crc {
+            return Err(Malformed("block checksum mismatch"));
+        }
+        out.extend(decode_block(block, b.entries)?);
+    }
+    Ok(out)
 }
 
 /// Decode the `n` entries of one block.
