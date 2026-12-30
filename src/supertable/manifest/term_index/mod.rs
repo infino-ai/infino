@@ -3775,6 +3775,44 @@ async fn fetch_verified(
     {
         return Ok(Bytes::from(cached));
     }
+    let bytes = fetch_from_storage(storage, uri, hash).await?;
+    if let Some(cache) = disk_cache {
+        cache.put(*hash, bytes.clone()).await;
+    }
+    Ok(bytes)
+}
+
+/// [`fetch_verified`] for a root, which every commit writes anew, so the
+/// first read or write after one always misses the disk cache. That caller
+/// has the bytes, so it does not wait for the copy to be written and synced
+/// to the local disk: the copy is saved by a task of its own. A read that
+/// comes before it lands fetches the root from storage, as on any miss. At
+/// most one small root per load is held for it; a slice, which can be
+/// megabytes, is still written before [`fetch_verified`] returns.
+async fn fetch_root(
+    storage: &dyn StorageProvider,
+    disk_cache: Option<&Arc<MetadataDiskCache>>,
+    uri: &str,
+    hash: &ContentHash,
+) -> Result<Bytes, TermIndexError> {
+    let Some(cache) = disk_cache else {
+        return fetch_from_storage(storage, uri, hash).await;
+    };
+    if let Some(cached) = cache.get(hash).await {
+        return Ok(Bytes::from(cached));
+    }
+    let bytes = fetch_from_storage(storage, uri, hash).await?;
+    let (cache, hash, copy) = (Arc::clone(cache), *hash, bytes.clone());
+    task::spawn(async move { cache.put(hash, copy).await });
+    Ok(bytes)
+}
+
+/// Fetch a content-addressed object from storage and check its hash.
+async fn fetch_from_storage(
+    storage: &dyn StorageProvider,
+    uri: &str,
+    hash: &ContentHash,
+) -> Result<Bytes, TermIndexError> {
     let (bytes, _meta) = storage.get(uri).await?;
     // Hashing a slice of several megabytes on the async worker would
     // stall every other unit that worker polls, so it runs off-thread.
@@ -3786,9 +3824,6 @@ async fn fetch_verified(
             .map_err(|e| TermIndexError::Build(format!("hash task: {e}")))?;
     if !matches {
         return Err(TermIndexError::HashMismatch);
-    }
-    if let Some(cache) = disk_cache {
-        cache.put(*hash, bytes.clone()).await;
     }
     Ok(bytes)
 }
@@ -3808,8 +3843,7 @@ pub(crate) async fn load_root_through(
     disk_cache: Option<&Arc<MetadataDiskCache>>,
     reference: &RoutingRef,
 ) -> Result<Root, TermIndexError> {
-    let bytes =
-        fetch_verified(storage, disk_cache, &reference.uri, &reference.content_hash).await?;
+    let bytes = fetch_root(storage, disk_cache, &reference.uri, &reference.content_hash).await?;
     Root::decode(&bytes)
 }
 
@@ -4260,7 +4294,7 @@ impl TermIndex {
         disk_cache: Option<Arc<MetadataDiskCache>>,
         reference: &RoutingRef,
     ) -> Result<Self, TermIndexError> {
-        let bytes = fetch_verified(
+        let bytes = fetch_root(
             storage.as_ref(),
             disk_cache.as_ref(),
             &reference.uri,
@@ -10221,6 +10255,42 @@ mod tests {
             .expect("entries")
             .superfile_id;
         assert!(index.is_indexed(&newest), "the new superfile is listed");
+    }
+
+    #[tokio::test]
+    async fn a_root_load_does_not_wait_for_its_copy_on_local_disk() {
+        // A root loaded from the object store with an empty disk cache.
+        //  - the load returns before the copy is on local disk: this runtime
+        //    runs one task at a time, and the load ends without letting the
+        //    one that saves the copy run;
+        //  - the copy lands by itself, and the next load reads it from there.
+        // This test pins that the first read or write after a commit does not
+        // wait for a sync of the local disk.
+        let (_dir, storage, reference) = task::spawn_blocking(|| {
+            let (dir, storage, st) = fresh_table();
+            commit_layer(&st, 0);
+            let reader = st.reader().expect("reader");
+            let reference = reader.manifest().term_index_ref().cloned();
+            (dir, storage, reference.expect("a root"))
+        })
+        .await
+        .expect("table");
+        let cache_dir = TempDir::new().expect("cache dir");
+        let disk = MetadataDiskCache::new(cache_dir.path().to_path_buf(), DISK_CACHE_BYTES, None)
+            .expect("cache");
+        let faults = FaultStorage::wrap(storage);
+        let load = || load_root_through(faults.as_ref(), Some(&disk), &reference);
+        load().await.expect("load from storage");
+        assert!(!disk.contains(&reference.content_hash), "not waited for");
+        for _ in 0..PROMOTION_WAIT_POLLS {
+            if disk.contains(&reference.content_hash) {
+                break;
+            }
+            sleep(PROMOTION_WAIT_POLL).await;
+        }
+        assert!(disk.contains(&reference.content_hash), "the copy lands");
+        faults.fail(FaultOp::Get, ROOT_URI_FRAGMENT, usize::MAX);
+        load().await.expect("load from local disk");
     }
 
     /// A slice fetched whole once (its ranged reads failing) is served from
