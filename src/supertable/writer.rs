@@ -70,7 +70,7 @@ use std::{
     path::{Path, PathBuf},
     str::from_utf8,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver as StdReceiver, sync_channel as std_sync_channel},
     },
@@ -16503,7 +16503,7 @@ pub(in crate::supertable) async fn stamp_term_index(
                 let policy = term_index::BuildPolicy {
                     // Every listed superfile, not the flat view: on a lazily
                     // loaded handle that holds only the parts read so far.
-                    scoring_by_superfile: Arc::new(scoring_by_superfile(&old, &entries)),
+                    scoring_by_superfile: lazy_scoring(&old, entries.to_vec()),
                     ..old.options.term_index_build_policy()
                 };
                 let live: HashSet<Uuid> = entries.iter().map(|e| e.superfile_id).collect();
@@ -16903,6 +16903,26 @@ impl term_index::ScoringSource for ListedScoring {
     }
 }
 
+/// The full-text columns of `manifest`, each with the parameters it scores at.
+fn scored_columns(manifest: &ManifestSnapshot) -> Vec<(FieldId, Bm25Params)> {
+    manifest
+        .fts_configs()
+        .iter()
+        .filter_map(|c| Some((manifest.field_id(&c.column)?, c.bm25)))
+        .collect()
+}
+
+/// [`scoring_by_superfile`], laid out when a fold first reads it.
+fn lazy_scoring(
+    manifest: &ManifestSnapshot,
+    listed: Vec<Arc<SuperfileEntry>>,
+) -> Arc<term_index::LazyScoring> {
+    let columns = scored_columns(manifest);
+    Arc::new(LazyLock::new(Box::new(move || {
+        scoring_of_columns(&columns, &listed)
+    })))
+}
+
 /// Each superfile of `listed`'s scoring facts per full-text column of
 /// `manifest`, by superfile id: what [`scoring_by_ordinal`] lays out by a
 /// root's ordinals, and what a commit hands the fold that may follow it,
@@ -16910,12 +16930,15 @@ impl term_index::ScoringSource for ListedScoring {
 fn scoring_by_superfile(
     manifest: &ManifestSnapshot,
     listed: &[Arc<SuperfileEntry>],
-) -> HashMap<Uuid, BTreeMap<FieldId, term_index::ColumnScoring>> {
-    let columns: Vec<(FieldId, Bm25Params)> = manifest
-        .fts_configs()
-        .iter()
-        .filter_map(|c| Some((manifest.field_id(&c.column)?, c.bm25)))
-        .collect();
+) -> term_index::SuperfileScoring {
+    scoring_of_columns(&scored_columns(manifest), listed)
+}
+
+/// [`scoring_by_superfile`] over the columns [`scored_columns`] names.
+fn scoring_of_columns(
+    columns: &[(FieldId, Bm25Params)],
+    listed: &[Arc<SuperfileEntry>],
+) -> term_index::SuperfileScoring {
     listed
         .iter()
         .map(|entry| {
@@ -18844,10 +18867,10 @@ async fn commit_attempt(
                 as Arc<dyn term_index::ScoringSource>
         });
         let policy = term_index::BuildPolicy {
-            scoring_by_superfile: Arc::new(scoring_by_superfile(
+            scoring_by_superfile: lazy_scoring(
                 &new_manifest,
-                new_manifest.get_all_superfiles(),
-            )),
+                new_manifest.get_all_superfiles().to_vec(),
+            ),
             scoring_source,
             ..current_manifest.options.term_index_build_policy()
         };
