@@ -2130,11 +2130,12 @@ impl BuilderOptions {
             .unwrap_or_default();
         let own: Vec<&FtsConfig> = self.text_columns().collect();
         let mut matched = 0usize;
-        for (own, other) in own.iter().zip(self.fts_columns_matching(&own, &remote)) {
-            let Some(other) = other else {
+        let matching = self.fts_columns_matching(&own, &remote);
+        for (config, at) in own.iter().zip(matching) {
+            let Some(at) = at else {
                 continue;
             };
-            check_fts_column_pair(own, remote[other])?;
+            check_fts_column_pair(config, remote[at])?;
             matched += 1;
         }
         if matched == own.len() && matched == remote.len() {
@@ -10753,8 +10754,9 @@ mod tests {
     }
 
     /// Matching every full-text column at once gives the column a pair by pair
-    /// search finds, whatever has an id and whichever names repeat: the first
-    /// one of the file with the same id, or, where either side has no id, name.
+    /// search finds, whatever has an id and whichever names repeat, in the file
+    /// or in the schema: the first one of the file with the same id, or, where
+    /// either side has no id, name.
     #[test]
     fn full_text_columns_are_matched_as_pair_by_pair() {
         const CASES: u64 = 400;
@@ -10772,7 +10774,10 @@ mod tests {
         for _ in 0..CASES {
             let name = |n: u32| format!("c{n}");
             let id = |rng: &mut StdRng| rng.random_bool(0.6).then(|| rng.random_range(1..=NAMES));
+            // Every name twice, so that some fields repeat one, under
+            // another id or none.
             let fields: Vec<Field> = (0..NAMES)
+                .chain(0..NAMES)
                 .filter_map(|n| {
                     let field = Field::new(name(n), DataType::LargeUtf8, true);
                     match rng.random_range(0..3) {
