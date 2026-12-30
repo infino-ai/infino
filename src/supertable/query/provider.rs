@@ -9744,7 +9744,10 @@ pub(crate) mod tests {
             ArrowWriter,
             arrow_reader::{RowSelection, RowSelector},
         },
-        file::{properties::WriterProperties, statistics::Statistics as ParquetStatistics},
+        file::{
+            metadata::RowGroupMetaData, properties::WriterProperties,
+            statistics::Statistics as ParquetStatistics,
+        },
     };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rayon::ThreadPoolBuilder;
@@ -11674,12 +11677,15 @@ pub(crate) mod tests {
     }
 
     /// A list or struct column's size is that of all its parts, over every row group, under the
-    /// column's own name; a part's name finds nothing.
+    /// column's own name; a part's name finds nothing. Its largest row group adds up each part's
+    /// largest.
     #[test]
     fn a_nested_column_is_sized_by_all_its_parts() {
         const ROWS_PER_GROUP: usize = 100;
+        // The last row group is the smallest.
+        const ROWS: i64 = 250;
         let part = |name: &str| Arc::new(Field::new(name, DataType::Int64, false));
-        let numbers = || Arc::new(Int64Array::from_iter_values(0..300)) as ArrayRef;
+        let numbers = || Arc::new(Int64Array::from_iter_values(0..ROWS)) as ArrayRef;
         let pair = StructArray::from(vec![(part("n"), numbers()), (part("other"), numbers())]);
         let batch =
             RecordBatch::try_from_iter([("n", numbers()), ("pair", Arc::new(pair) as ArrayRef)])
@@ -11700,7 +11706,17 @@ pub(crate) mod tests {
                 .map(|chunk| chunk.uncompressed_size() as u64)
                 .sum()
         };
+        let largest = |leaves: Range<usize>| -> u64 {
+            let decoded = |group: &RowGroupMetaData, leaf| {
+                decoded_bytes(group.column(leaf), group.num_rows())
+            };
+            leaves
+                .filter_map(|leaf| meta.row_groups().iter().map(|g| decoded(g, leaf)).max())
+                .sum()
+        };
         let footer = ScanFooter::new(Arc::new(meta.clone()), column_shapes(&meta));
+        assert_eq!(footer.largest_row_group_bytes(&["n"]), largest(0..1));
+        assert_eq!(footer.largest_row_group_bytes(&["pair"]), largest(1..3));
         assert_eq!(footer.column_bytes("n"), Some(stored(0..1)));
         assert_eq!(footer.column_bytes("pair"), Some(stored(1..3)));
         assert_eq!(footer.column_bytes("other"), None);
