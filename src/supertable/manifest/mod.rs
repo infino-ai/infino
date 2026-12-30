@@ -55,7 +55,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     f32::consts::PI,
-    fmt,
+    fmt::{self, Display},
     num::NonZeroUsize,
     ops::Deref,
     ptr,
@@ -126,14 +126,14 @@ use crate::{
         idempotency::{self, IdempotencyToken, OwnedToken, TokenStatus},
         manifest::{
             commit::{
-                EncodedPart, PointerFile, frame_content_size, part_uri, read_pointer,
+                EncodedPart, PointerFile, frame_content_size, manifest_uri, part_uri, read_pointer,
                 translate_contention, write_manifest, write_object_bytes, write_pointer,
             },
             disk_cache::{KeptWhole, MetadataDiskCache},
             encoding::{SummaryWireMode, decode_constant_columns, encode_constant_columns},
             list::{
-                FORMAT_VERSION as LIST_FORMAT_VERSION, Manifest, ManifestPartEntry,
-                PartitionStrategy,
+                FORMAT_VERSION as LIST_FORMAT_VERSION, ListLineage, Manifest, ManifestPartEntry,
+                PartitionStrategy, decode_lineage,
             },
             part::{ContentHash, ManifestPart, OpenBlobBudget, PartId, share_physical_schemas},
             partition::{assign_partition, encode_partition_key},
@@ -714,6 +714,7 @@ impl ManifestSnapshot {
             schema: Some(Arc::clone(&options.table_schema)),
             id_column: options.id_column.clone(),
             commit_token: Uuid::new_v4(),
+            parent_manifest_id: None,
             partition_strategy: strategy,
             vector_index_storage_prefix,
             companions,
@@ -738,6 +739,12 @@ impl ManifestSnapshot {
 
     pub fn get_manifest_id(&self) -> u64 {
         self.superfile_list.manifest_id
+    }
+
+    /// This snapshot's list id, the id it was built on, and its commit token;
+    /// `None` for an in-process manifest, which persists no list.
+    pub(crate) fn lineage(&self) -> Option<ListLineage> {
+        self.list.as_ref().map(ListLineage::of)
     }
 
     pub fn get_next_manifest_id(&self) -> u64 {
@@ -1842,8 +1849,8 @@ impl ManifestSnapshot {
         expected_prev_etag: Option<&str>,
         parts_to_write: &[(String, Bytes)],
         beside: impl Future<Output = Result<(), CommitError>>,
-        // Out: set when the list PUT lost its conditional create.
-        lost_at_list: Option<&mut bool>,
+        // Out: what the list PUT did.
+        list_put: Option<&mut ListPut>,
     ) -> Result<(), CommitError> {
         let Some(list_to_write) = self.list.as_ref() else {
             return beside.await;
@@ -1869,12 +1876,19 @@ impl ManifestSnapshot {
         // into `WriteContentionExhausted` so callers (and the
         // writer's OCC retry loop) can match on one variant
         // regardless of which CAS lost the race — list or pointer.
-        let list_res = list_res.map_err(translate_contention).inspect_err(|e| {
+        let list_res = list_res.map_err(translate_contention);
+        if let Some(list_put) = list_put {
+            match &list_res {
+                Ok(_) => {
+                    list_put.landed = Some((list_to_write.manifest_id, list_to_write.commit_token))
+                }
+                Err(CommitError::WriteContentionExhausted) => list_put.lost = true,
+                Err(_) => {}
+            }
+        }
+        let list_res = list_res.inspect_err(|e| {
             if matches!(e, CommitError::WriteContentionExhausted) {
                 record("lost", "list");
-                if let Some(lost_at_list) = lost_at_list {
-                    *lost_at_list = true;
-                }
             }
         })?;
         // A list that landed beside a failed part or root stays behind,
@@ -2371,6 +2385,14 @@ impl ManifestSnapshot {
             Some(list) => list.idempotency.committed(token),
             None => Ok(false),
         }
+    }
+
+    /// Whether this snapshot's list dropped a token committed at or after
+    /// `since_ms` (see [`idempotency::Idempotency::dropped_since`]).
+    pub(crate) fn idempotency_dropped_since(&self, since_ms: u64) -> bool {
+        self.list
+            .as_ref()
+            .is_some_and(|list| list.idempotency.dropped_since(since_ms))
     }
 
     /// Whether this snapshot's list records that a mutation was planned on
@@ -3869,6 +3891,7 @@ impl ManifestSnapshot {
             schema: Some(self.table_schema()),
             id_column: opts.id_column.clone(),
             commit_token: Uuid::new_v4(),
+            parent_manifest_id: Some(self.get_manifest_id()),
             partition_strategy: strategy,
             // Never stamp a sibling prefix onto a hidden VectorCell manifest:
             // the prefix is only ever resolved off the USER manifest to locate
@@ -4057,6 +4080,100 @@ impl ManifestSnapshot {
 
         Ok((new_manifest, parts_to_write))
     }
+}
+
+/// What one commit attempt's list PUT did, for the commit's retry loop.
+#[derive(Debug, Default)]
+pub(crate) struct ListPut {
+    /// The PUT lost its conditional create: another list holds the id.
+    pub(crate) lost: bool,
+    /// The id and commit token of the list the PUT wrote, once it landed.
+    /// Such a list is published if the pointer swap after it went through,
+    /// whatever answer the swap returned.
+    pub(crate) landed: Option<(u64, Uuid)>,
+}
+
+/// Whether `landed`, the list a commit attempt wrote and saw land before its
+/// pointer swap reported a lost race, was published after all: the swap's
+/// answer may have been lost. Asked once the attempt has returned and the
+/// manifest has been reloaded, with `current` the lineage of the list the
+/// pointer named then. The answer is final by then: a pointer's etag never
+/// returns to an earlier value and a read sees the last write, so a reissue
+/// refused by the etag it expected means the first swap already landed or
+/// never will.
+///
+/// The walk follows the table's published history, the lists the pointer has
+/// named, back from `current` through each list's parent. `current` settles the
+/// usual cases with no read: it is `landed`, it was built on `landed`, it is
+/// older than `landed`, or it was built on a list older than `landed`, as when a
+/// peer's commit stepped over it. Otherwise each step reads one list and decodes
+/// only its id, parent and token. The walk ends at a list built on `landed`'s
+/// id, so published, or at a parent older than it, when the history stepped
+/// over it. A list built on `landed`'s id settles it without reading `landed`
+/// back: the pointer named the list at that id, and that list is `landed`, since
+/// the commit created it there and no commit takes an id a list already holds.
+///
+/// Where the table's own history ends first, at a list an older engine wrote
+/// without naming its parent or one a sweep has reclaimed, or where there is no
+/// list at all, the answer is no, and the commit retries as it did before lists
+/// named their parent. [`CommitError::OutcomeUnknown`] when storage fails a
+/// read: whether the commit published is then unknown.
+pub(crate) async fn landed_list_published(
+    storage: &dyn StorageProvider,
+    current: Option<ListLineage>,
+    landed: (u64, Uuid),
+) -> Result<bool, CommitError> {
+    let (landed_id, _) = landed;
+    let Some(mut list) = current else {
+        return Ok(false);
+    };
+    loop {
+        if (list.manifest_id, list.commit_token) == landed {
+            return Ok(true);
+        }
+        let parent = match list.parent_manifest_id {
+            _ if list.manifest_id < landed_id => return Ok(false),
+            Some(parent) if parent < landed_id => return Ok(false),
+            Some(parent) if parent == landed_id => return Ok(true),
+            // A list is built on an older one, so a healthy table never names
+            // a parent at or past the list's own id; stop rather than loop.
+            Some(parent) if parent < list.manifest_id => parent,
+            Some(_) => {
+                return Err(outcome_unknown(
+                    list.manifest_id,
+                    &"its parent is not older",
+                ));
+            }
+            None => return Ok(history_ends(list.manifest_id, &"it names no parent")),
+        };
+        let bytes = match storage.get(&manifest_uri(parent)).await {
+            Ok((bytes, _)) => bytes,
+            Err(StorageError::NotFound { .. }) => {
+                return Ok(history_ends(parent, &"it was reclaimed"));
+            }
+            Err(e) => return Err(outcome_unknown(parent, &e)),
+        };
+        list = decode_lineage(&bytes).map_err(|e| outcome_unknown(parent, &e))?;
+    }
+}
+
+/// A [`landed_list_published`] walk's answer where the history it follows ends
+/// at list `id` short of the landed list: not published, as a commit judged
+/// before lists named their parent.
+fn history_ends(id: u64, why: &dyn Display) -> bool {
+    warn!(
+        manifest_id = id,
+        %why,
+        "a commit's history check ended early; retrying as for a lost race"
+    );
+    false
+}
+
+/// The error a [`landed_list_published`] walk ends with when list `id` stops it.
+fn outcome_unknown(id: u64, why: &dyn Display) -> CommitError {
+    CommitError::OutcomeUnknown(format!(
+        "the table's history could not be followed past list {id}: {why}"
+    ))
 }
 
 /// Parts a commit rebuilt for its removals, kept across its retries.
@@ -9506,6 +9623,7 @@ mod tests {
                 schema: None,
                 id_column: "doc_id".into(),
                 commit_token: Uuid::nil(),
+                parent_manifest_id: None,
                 partition_strategy: PartitionStrategy::Hash {
                     column: "doc_id".into(),
                     n_buckets: 64,
@@ -10464,6 +10582,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -10658,6 +10777,7 @@ mod tests {
                 schema: None,
                 id_column: "_id".into(),
                 commit_token: Uuid::nil(),
+                parent_manifest_id: None,
                 partition_strategy: PartitionStrategy::Hash {
                     column: "_id".into(),
                     n_buckets: 1,
@@ -10841,6 +10961,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -10926,6 +11047,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -11607,6 +11729,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -11826,6 +11949,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13549,6 +13673,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13733,6 +13858,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13902,6 +14028,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -14123,6 +14250,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -14239,6 +14367,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -14382,6 +14511,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -14515,6 +14645,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -14667,6 +14798,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -14829,6 +14961,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -15005,6 +15138,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -15249,6 +15383,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15362,6 +15497,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15491,6 +15627,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -15646,6 +15783,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15798,6 +15936,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15901,6 +16040,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -16023,6 +16163,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -16174,6 +16315,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -17726,6 +17868,240 @@ mod tests {
             &good[..good.len() - 1],
         ] {
             assert!(IdSet::from_bytes(bytes).is_err(), "{bytes:?}");
+        }
+    }
+
+    /// Lists in the history the walk tests build, so a walk from the newest
+    /// back to the landed list takes many steps.
+    const WALK_HISTORY_LISTS: u64 = 40;
+    /// The id of the list a commit attempt landed in those tests.
+    const LANDED_ID: u64 = 5;
+    /// Commit tokens of the lists in those tests: the commit's own, and every
+    /// other writer's.
+    const OWN_TOKEN: u128 = 0xA11CE;
+    const PEER_TOKEN: u128 = 0xB0B;
+
+    /// The list the walk tests' commit landed.
+    fn landed() -> (u64, Uuid) {
+        (LANDED_ID, Uuid::from_u128(OWN_TOKEN))
+    }
+
+    /// A list at `id`, built on `parent`, carrying `token`.
+    fn lineage_list(id: u64, parent: Option<u64>, token: u128) -> list::Manifest {
+        let mut list = list_with_parts(0);
+        list.manifest_id = id;
+        list.parent_manifest_id = parent;
+        list.commit_token = Uuid::from_u128(token);
+        list
+    }
+
+    /// Lists 1..=`WALK_HISTORY_LISTS`, each built on the one before except
+    /// where `parent_of` says otherwise and carrying `token_of` its id, on
+    /// metered local storage behind a [`FaultStorage`]. Returns the lineage of
+    /// the list at `current_at`, as a reload would hold it in memory; the meter
+    /// traces the reads from then on.
+    async fn stored_history(
+        directory: &TempDir,
+        parent_of: impl Fn(u64) -> Option<u64>,
+        token_of: impl Fn(u64) -> u128,
+        current_at: u64,
+    ) -> (Arc<FaultStorage>, Arc<UsageMeter>, ListLineage) {
+        let meter = UsageMeter::new();
+        let local: Arc<dyn StorageProvider> = Arc::new(
+            LocalFsStorageProvider::new_with_meter(directory.path(), Arc::clone(&meter))
+                .expect("provider"),
+        );
+        for id in 1..=WALK_HISTORY_LISTS {
+            let list = lineage_list(id, parent_of(id), token_of(id));
+            write_manifest(local.as_ref(), &list)
+                .await
+                .expect("write list");
+        }
+        let current = ListLineage::of(&lineage_list(
+            current_at,
+            parent_of(current_at),
+            token_of(current_at),
+        ));
+        meter.start_trace();
+        (FaultStorage::wrap(local), meter, current)
+    }
+
+    /// The token of every list but the landed one.
+    fn peer_token_but_landed(id: u64) -> u128 {
+        if id == LANDED_ID {
+            OWN_TOKEN
+        } else {
+            PEER_TOKEN
+        }
+    }
+
+    /// The objects read since the last call, in order.
+    fn reads(meter: &UsageMeter) -> Vec<String> {
+        meter.take_trace().into_iter().map(|get| get.uri).collect()
+    }
+
+    #[tokio::test]
+    async fn the_walk_finds_the_landed_list_far_back_past_lists_off_the_history() {
+        // Lists 6 and 20 landed but lost their swaps, so the history steps
+        // over both. From the reloaded list at the head, the walk reaches the
+        // list built on the landed list at 5 reading one list per step on the
+        // history, and neither of those nor the landed list itself.
+        const ORPHANS: [u64; 2] = [LANDED_ID + 1, 20];
+        let directory = TempDir::new().expect("tempdir");
+        let (faults, meter, current) = stored_history(
+            &directory,
+            |id| {
+                let stepped_over = ORPHANS
+                    .iter()
+                    .any(|&orphan| id == orphan || id == orphan + 1);
+                id.checked_sub(if stepped_over { 2 } else { 1 })
+            },
+            peer_token_but_landed,
+            WALK_HISTORY_LISTS,
+        )
+        .await;
+        for unread in ORPHANS.into_iter().chain([LANDED_ID]) {
+            faults.fail(FaultOp::Get, &manifest_uri(unread), usize::MAX);
+        }
+        assert!(
+            landed_list_published(faults.as_ref(), Some(current), landed())
+                .await
+                .expect("the history is whole")
+        );
+        assert_eq!(
+            faults.fired(),
+            0,
+            "no list off the history, nor the landed one, was read"
+        );
+        let expected: Vec<String> = (LANDED_ID + 1..WALK_HISTORY_LISTS)
+            .filter(|id| !ORPHANS.contains(id))
+            .rev()
+            .map(manifest_uri)
+            .collect();
+        assert_eq!(reads(&meter), expected);
+    }
+
+    #[tokio::test]
+    async fn the_reloaded_list_settles_the_usual_cases_without_a_read() {
+        // A reload holding no list, or one short of the landed list, means
+        // nothing was published; the landed list itself, or one built on it,
+        // means the commit's own swap went through; a list built on one older
+        // than the landed list means a peer stepped over it. None of these
+        // reads a list.
+        let built_on_one_before = |id: u64| id.checked_sub(1);
+        let peer_stepped_over = |id: u64| id.checked_sub(if id == LANDED_ID + 1 { 2 } else { 1 });
+        let cases: [(&str, &dyn Fn(u64) -> Option<u64>, Option<u64>, bool); 5] = [
+            ("no list loaded", &built_on_one_before, None, false),
+            (
+                "loaded short of the landed list",
+                &built_on_one_before,
+                Some(LANDED_ID - 1),
+                false,
+            ),
+            (
+                "loaded the landed list",
+                &built_on_one_before,
+                Some(LANDED_ID),
+                true,
+            ),
+            (
+                "built on the landed list",
+                &built_on_one_before,
+                Some(LANDED_ID + 1),
+                true,
+            ),
+            (
+                "a peer stepped over it",
+                &peer_stepped_over,
+                Some(LANDED_ID + 1),
+                false,
+            ),
+        ];
+        for (case, parent_of, current_at, published) in cases {
+            let directory = TempDir::new().expect("tempdir");
+            let (faults, meter, current) = stored_history(
+                &directory,
+                parent_of,
+                peer_token_but_landed,
+                current_at.unwrap_or(LANDED_ID),
+            )
+            .await;
+            let current = current_at.map(|_| current);
+            let answer = landed_list_published(faults.as_ref(), current, landed())
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(answer, published, "{case}");
+            assert_eq!(reads(&meter), Vec::<String>::new(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_walk_answers_where_the_history_stops() {
+        // Where the table's history ends short of the landed list, at a list
+        // written before lists named their parent or at one a sweep reclaimed,
+        // the walk says not published, so the commit retries as it did before
+        // lists named their parent. Where storage fails a list read, the
+        // commit cannot tell.
+        const PARENTLESS_ID: u64 = 30;
+        const UNREADABLE_ID: u64 = 35;
+        const RECLAIMED_ID: u64 = 38;
+        let directory = TempDir::new().expect("tempdir");
+        let (faults, _meter, current) = stored_history(
+            &directory,
+            |id| (id != PARENTLESS_ID).then(|| id - 1),
+            |_| PEER_TOKEN,
+            WALK_HISTORY_LISTS,
+        )
+        .await;
+        let walk = || landed_list_published(faults.as_ref(), Some(current), landed());
+        let parentless = walk().await;
+        assert!(matches!(parentless, Ok(false)), "{parentless:?}");
+        faults.fail(FaultOp::Get, &manifest_uri(UNREADABLE_ID), usize::MAX);
+        match walk().await {
+            Err(CommitError::OutcomeUnknown(message)) => {
+                assert!(
+                    message.contains(&format!("list {UNREADABLE_ID}")),
+                    "{message}"
+                )
+            }
+            other => panic!("expected an unknown outcome at {UNREADABLE_ID}, got {other:?}"),
+        }
+        faults.clear();
+        faults
+            .delete(&manifest_uri(RECLAIMED_ID))
+            .await
+            .expect("reclaim a list");
+        let reclaimed = walk().await;
+        assert!(matches!(reclaimed, Ok(false)), "{reclaimed:?}");
+    }
+
+    #[tokio::test]
+    async fn the_walk_stops_at_a_list_whose_parent_is_not_older() {
+        // A list built on itself, or on a later list, would send the walk
+        // round the same lists for ever; the commit cannot tell instead.
+        const BROKEN_ID: u64 = 33;
+        for (case, broken_parent) in [("itself", BROKEN_ID), ("a later list", BROKEN_ID + 3)] {
+            let directory = TempDir::new().expect("tempdir");
+            let (faults, _meter, current) = stored_history(
+                &directory,
+                |id| {
+                    Some(if id == BROKEN_ID {
+                        broken_parent
+                    } else {
+                        id - 1
+                    })
+                },
+                |_| PEER_TOKEN,
+                WALK_HISTORY_LISTS,
+            )
+            .await;
+            match landed_list_published(faults.as_ref(), Some(current), landed()).await {
+                Err(CommitError::OutcomeUnknown(message)) => assert!(
+                    message.contains(&format!("list {BROKEN_ID}: its parent is not older")),
+                    "{case}: {message}"
+                ),
+                other => panic!("{case}: expected an unknown outcome, got {other:?}"),
+            }
         }
     }
 }

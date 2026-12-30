@@ -246,6 +246,14 @@ enum OwnedKind {
 }
 
 impl OwnedToken {
+    /// Whether a list that does not record this token shows the token's
+    /// commit was not published. A mutation step never reads as committed
+    /// (see [`Idempotency::committed`]), so its absence shows nothing,
+    /// though no commit carries one today.
+    pub(crate) fn absence_rules_out_publish(&self) -> bool {
+        self.role != TokenRole::MutationStep
+    }
+
     pub(crate) fn as_token(&self) -> IdempotencyToken<'_> {
         match &self.kind {
             OwnedKind::Key(key) => IdempotencyToken::Key(key),
@@ -668,6 +676,12 @@ impl Idempotency {
         }
     }
 
+    /// Whether retention dropped an entry committed at or after `since_ms`,
+    /// so a token committed then may be gone from the list.
+    pub(crate) fn dropped_since(&self, since_ms: u64) -> bool {
+        self.expired_through_ms.is_some_and(|w| w >= since_ms)
+    }
+
     /// What the list knows of `token`, for a caller whose write could not
     /// have committed before `since_ms`.
     ///
@@ -703,7 +717,7 @@ impl Idempotency {
         };
         Ok(match held {
             Some(status) => status,
-            None if self.expired_through_ms.is_some_and(|w| w >= since_ms) => TokenStatus::Expired,
+            None if self.dropped_since(since_ms) => TokenStatus::Expired,
             None => TokenStatus::Absent,
         })
     }
@@ -851,6 +865,20 @@ mod tests {
 
         map.record(&fence("s", 2, 0, 0), 4, 40, WEEK);
         assert!(matches!(map.committed(&step), Err(TokenRefused::Fenced(_))));
+    }
+
+    /// A list that does not hold a token rules its commit out, except for a
+    /// mutation step, which reads as not committed even when held.
+    #[test]
+    fn only_a_mutation_steps_absence_shows_nothing() {
+        let mut map = Idempotency::default();
+        let step = seq("q", 1, 1).for_mutation_step();
+        map.record(&step, 1, 10, WEEK);
+        assert_eq!(map.committed(&step), Ok(false), "held, still not committed");
+        assert!(!step.absence_rules_out_publish());
+        for token in [seq("q", 1, 1), fence("s", 1, 1, 1), key("k", 1)] {
+            assert!(token.absence_rules_out_publish(), "{token:?}");
+        }
     }
 
     /// A fence entry past epoch zero outlives the token retention: an

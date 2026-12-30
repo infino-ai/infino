@@ -162,6 +162,9 @@ pub enum InfinoError {
     /// connection that failed or broke, a timeout, or a 502, 503 or 504.
     /// It says nothing about the request itself, so the same request may
     /// succeed later. A write that timed out may still have been committed.
+    ///
+    /// An embedded write also returns this when it cannot tell whether it
+    /// committed. Check the table before writing the rows again.
     #[error("unavailable: {0}")]
     Unavailable(String),
 }
@@ -728,6 +731,9 @@ impl From<SupertableBuildError> for InfinoError {
             // A commit that found its table dropped and purged: the name no
             // longer resolves, the same answer the read path gives.
             SupertableBuildError::TableGone => InfinoError::NotFound(message),
+            // A commit whose pointer swap lost its answer and whose table
+            // history could not settle it: the rows may be committed.
+            SupertableBuildError::OutcomeUnknown(_) => InfinoError::Unavailable(message),
             // Decided by the checks above, named here for completeness.
             SupertableBuildError::OverBudget(_) => InfinoError::OverBudget(message),
             SupertableBuildError::PermissionDenied(_) => InfinoError::PermissionDenied(message),
@@ -763,6 +769,7 @@ impl From<SupertableCommitError> for InfinoError {
             // Reached by commit paths that surface the typed error directly
             // (the append path converts to `BuildError::TableGone` first).
             SupertableCommitError::PointerVanished => InfinoError::NotFound(msg),
+            SupertableCommitError::OutcomeUnknown(_) => InfinoError::Unavailable(msg),
             // The OCC retry budget ran out on a contended pointer / part CAS.
             e if e.is_conflict() => InfinoError::Conflict(msg),
             _ => InfinoError::Backend(msg),
@@ -793,6 +800,10 @@ impl From<MutationError> for InfinoError {
         }
         if e.is_permission_denied() {
             return InfinoError::PermissionDenied(msg);
+        }
+        // As for an append: the update's rows may be in the table.
+        if e.is_outcome_unknown() {
+            return InfinoError::Unavailable(msg);
         }
         match e {
             // Routes over-budget through From<QueryError> when the predicate
@@ -849,6 +860,12 @@ impl From<MutationCommitError> for InfinoError {
         ) = e
         {
             return InfinoError::from(reused);
+        }
+        // A commit that cannot tell whether it published, its append flush or
+        // the mutation it stopped at: the rows may be in the table, as after a
+        // write that timed out.
+        if e.is_outcome_unknown() {
+            return InfinoError::Unavailable(e.to_string());
         }
         InfinoError::Backend(e.to_string())
     }
@@ -1793,6 +1810,45 @@ mod tests {
             )),
             InfinoError::Conflict(_)
         ));
+    }
+
+    /// A commit that cannot tell whether it published is `Unavailable`, which
+    /// says its rows may be in the table, by whichever write reached it: an
+    /// append, a buffered append flush, an update's append phase, or a
+    /// mutation a batched commit stopped at.
+    #[test]
+    fn an_unknown_commit_outcome_is_unavailable_from_every_write() {
+        let unknown = || SupertableCommitError::OutcomeUnknown("lost".into());
+        let update =
+            || MutationError::AppendPhase(AppendPhaseError::ManifestCommit(Box::new(unknown())));
+        for (path, public) in [
+            ("append commit", InfinoError::from(unknown())),
+            (
+                "append build",
+                InfinoError::from(SupertableBuildError::OutcomeUnknown("lost".into())),
+            ),
+            (
+                "append flush",
+                InfinoError::from(MutationCommitError::AppendFlush(
+                    SupertableBuildError::OutcomeUnknown("lost".into()),
+                )),
+            ),
+            ("update", InfinoError::from(update())),
+            (
+                "stopped mutation",
+                InfinoError::from(MutationCommitError::PartialCommit {
+                    committed_wal_ids: Vec::new(),
+                    committed: 0,
+                    total: 1,
+                    cause: Box::new(update()),
+                }),
+            ),
+        ] {
+            assert!(
+                matches!(public, InfinoError::Unavailable(_)),
+                "{path}: {public}"
+            );
+        }
     }
 
     /// The classifier has to stay narrow: failures that retrying cannot fix

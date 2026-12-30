@@ -183,6 +183,7 @@ fn empty_list(manifest_id: u64, parts: Vec<ManifestPartEntry>) -> Manifest {
         schema: None,
         id_column: "doc_id".into(),
         commit_token: Uuid::nil(),
+        parent_manifest_id: None,
         partition_strategy: PartitionStrategy::Hash {
             column: "doc_id".into(),
             n_buckets: DEFAULT_HASH_N_BUCKETS,
