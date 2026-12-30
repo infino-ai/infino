@@ -58,6 +58,7 @@ mod reindex_crash;
 mod reindex_fixture;
 mod reindex_invariance;
 mod schema;
+mod sim_store;
 mod storage;
 mod unreadable_index;
 mod update_crash_property;

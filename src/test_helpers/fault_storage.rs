@@ -82,6 +82,12 @@ pub enum FaultKind {
     /// 500 or a timeout which the storage client's own retries never got
     /// past.
     LandedThenFailed,
+    /// A create of a key the store already holds comes back as
+    /// [`StorageError::TransientExhausted`], a dropped connection, instead
+    /// of [`StorageError::PreconditionFailed`], so the caller cannot tell
+    /// whether its create landed. Armed here, it fails the call as
+    /// [`FaultKind::Transient`] does.
+    DroppedCreate,
 }
 
 /// What an armed rule does to a call, as [`FaultStorage::check`] finds it.
@@ -286,10 +292,12 @@ impl FaultStorage {
                             source: Box::new(IoError::other("injected fault after landing")),
                         },
                     )),
-                    FaultKind::Transient => Err(StorageError::TransientExhausted {
-                        uri: uri.to_string(),
-                        source: Box::new(IoError::other("injected fault")),
-                    }),
+                    FaultKind::Transient | FaultKind::DroppedCreate => {
+                        Err(StorageError::TransientExhausted {
+                            uri: uri.to_string(),
+                            source: Box::new(IoError::other("injected fault")),
+                        })
+                    }
                     FaultKind::Precondition => Err(StorageError::PreconditionFailed {
                         uri: uri.to_string(),
                     }),
@@ -310,7 +318,7 @@ impl FaultStorage {
 /// failures-as-clean-errors, so a panic elsewhere must not turn every later
 /// storage call into a second panic. The state is safe to reuse — mutations
 /// under the locks are single-field writes or one push or remove.
-fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
