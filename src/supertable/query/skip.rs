@@ -118,8 +118,8 @@ pub fn fts_bloom_skip(
 /// against the term dictionary.
 ///
 /// An empty `prefix` (every term matches) short-circuits to
-/// all-keep. The prefix's upper bound is computed once for every
-/// superfile.
+/// all-keep. The prefix's upper bound is computed once and shared by
+/// every superfile.
 ///
 /// [`FtsSummaryAgg::may_match_prefix`]: crate::supertable::manifest::FtsSummaryAgg::may_match_prefix
 pub fn fts_prefix_skip(
