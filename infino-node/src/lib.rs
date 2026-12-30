@@ -555,7 +555,8 @@ pub struct ConnectOptions {
     /// Disk-cache budget in bytes (a JS number; up to 2^53).
     pub cache_budget_bytes: Option<f64>,
     /// Per-connection heap budget in bytes (a JS number; up to 2^53). `0` or
-    /// omitted measures usage without enforcing.
+    /// omitted measures usage without enforcing. Partly counts the merges
+    /// `optimize` runs, and never refuses them.
     pub connection_memory_budget_bytes: Option<f64>,
     /// Cold-miss strategy: `"hybrid_with_prefetch"` | `"range_only"` |
     /// `"lazy_foreground_with_background_fill"`.

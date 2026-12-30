@@ -99,7 +99,10 @@ use crate::{
         range::{BLOCK_VALUES, KeyKind, RangeDirectory, same_keys, signed_key},
         vector::{
             layout::VectorLayout,
-            reader::{self as vector_reader, ProbeTally, ScanCandidate, ScanOutcome, VectorReader},
+            reader::{
+                self as vector_reader, ProbeTally, ScanCandidate, ScanOutcome, VectorColumnConfig,
+                VectorReader,
+            },
         },
     },
     supertable::{
@@ -181,6 +184,36 @@ pub struct OpenOptions {
 impl Default for OpenOptions {
     fn default() -> Self {
         Self { verify_crc: true }
+    }
+}
+
+/// Whether an open opens the vector blob. An eager open of a copy saved without
+/// it skips it, and so does a lazy open for a caller that reads only rows (see
+/// [`SuperfileReader::open_vectors`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Vectors {
+    Open,
+    Skip,
+}
+
+/// A vector blob whose index opens on demand: where its bytes are read from
+/// and the footer's column list, as text for the open and parsed for a caller
+/// that asks which columns the file holds.
+#[derive(Clone)]
+struct UnopenedVectors {
+    source: Arc<dyn LazyByteSource>,
+    columns_json: String,
+    columns: Arc<[VectorColumnConfig]>,
+}
+
+impl UnopenedVectors {
+    async fn open(&self) -> Result<VectorReader, ReadError> {
+        Ok(VectorReader::open_lazy(
+            Arc::clone(&self.source),
+            &self.columns_json,
+            vector_reader::OpenOptions::for_object_store(),
+        )
+        .await?)
     }
 }
 
@@ -338,7 +371,12 @@ pub struct SuperfileReader {
     /// hits on all but the first. A table alternating between two FTS
     /// columns thrashes it and simply pays what it paid before.
     scored_fts: RwLock<Option<(ScoringKey, Arc<FtsReader>)>>,
-    vec: Option<VectorReader>,
+    /// The vector index, once opened. Stays empty on a file without one.
+    vec: OnceCell<VectorReader>,
+    /// Set when the file has a vector index that the open left for
+    /// [`open_vectors`](Self::open_vectors): opening it reads a header per
+    /// cell, spread over the whole blob, which a read of rows never uses.
+    unopened_vec: Option<UnopenedVectors>,
     /// Where the stable-id sidecar sits in the file, when the superfile
     /// carries one (absent on superfiles written before it existed). The
     /// sidecar holds every row's `_id` in row order, so it answers `_id`
@@ -483,7 +521,7 @@ struct RangeRegionLocation {
 /// Parquet row order (every writer builds it from the same rows, in the same
 /// order, as the Parquet body). Decoding it is CPU over the rows asked for,
 /// so it is a step of its own that the caller runs where CPU work belongs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct IdSidecar {
     bytes: Bytes,
     packed: bool,
@@ -552,6 +590,33 @@ impl IdSidecar {
             i128::from_le_bytes(raw)
         }));
         Ok(out)
+    }
+
+    /// The lowest row holding each of `wanted` (ascending, distinct), `None`
+    /// for an id the file does not hold. Packed sidecars only: a raw one, or
+    /// a block that does not decode, is [`ReadError::MalformedKv`].
+    pub(crate) fn find(&self, wanted: &[i128]) -> Result<Vec<Option<u32>>, ReadError> {
+        if !self.packed {
+            return Err(ReadError::MalformedKv(
+                "a raw stable-id sidecar has no blocks to search".into(),
+            ));
+        }
+        PackedIds::open(&self.bytes, self.n_docs as usize)
+            .map_err(ReadError::MalformedKv)?
+            .find(wanted)
+            .ok_or_else(|| {
+                ReadError::MalformedKv("a block of the stable-id sidecar is malformed".into())
+            })
+    }
+
+    /// This sidecar over a copy of its bytes, so holding it does not hold
+    /// the buffer or mapping it was cut from.
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            bytes: Bytes::copy_from_slice(&self.bytes),
+            packed: self.packed,
+            n_docs: self.n_docs,
+        }
     }
 
     /// Every row's `_id`, in row order, checked against what the footer
@@ -896,7 +961,7 @@ impl fmt::Debug for SuperfileReader {
             .field("id_column", &self.id_column)
             .field("n_docs", &self.n_docs)
             .field("has_fts", &self.fts.is_some())
-            .field("has_vec", &self.vec.is_some())
+            .field("has_vec", &self.has_vectors())
             .field("bytes_len", &self.bytes.as_ref().map(|b| b.len()))
             .finish()
     }
@@ -916,6 +981,10 @@ pub(crate) struct ScanShape {
     /// Bytes of each column before compression. A list or struct column is stored as several
     /// parts; bytes are kept per part, in the file's order.
     pub(crate) leaf_bytes: Arc<[u64]>,
+    /// An estimate of what each column part takes decoded in the row group
+    /// where it takes most, per part in the file's order (see
+    /// `leaf_row_group_bytes`).
+    pub(crate) leaf_row_group_bytes: Arc<[u64]>,
     /// The decoded size of the page-indexed footer this shape was read from.
     pub(crate) footer_bytes: u64,
 }
@@ -974,6 +1043,17 @@ impl SuperfileReader {
     pub async fn open_lazy_with(
         source: Arc<dyn LazyByteSource>,
         _opts: OpenOptions,
+    ) -> Result<Self, ReadError> {
+        Self::open_lazy_as(source, Vectors::Open).await
+    }
+
+    /// [`open_lazy_with`](Self::open_lazy_with), opening the vector index only
+    /// when `vectors` says so: a caller that only reads rows never pays for it,
+    /// and one that searches vectors later opens it with
+    /// [`open_vectors`](Self::open_vectors).
+    pub(crate) async fn open_lazy_as(
+        source: Arc<dyn LazyByteSource>,
+        vectors: Vectors,
     ) -> Result<Self, ReadError> {
         // 1. Fetch the Parquet footer (≤ 2 GETs).
         let metadata =
@@ -1053,25 +1133,25 @@ impl SuperfileReader {
         }
 
         let vec_layout = vector_layout_from_kv(&kv_map);
-        let vec_fut = async {
-            if !vec_present {
-                return Ok::<_, ReadError>(None);
-            }
-            if vec_layout == VectorLayout::CellPosting {
-                return Ok(None);
-            }
+        let unopened_vec = if vec_present && vec_layout != VectorLayout::CellPosting {
             let off = parse_u64(&kv_map, kv::VEC_OFFSET)?;
             let len = parse_u64(&kv_map, kv::VEC_LENGTH)?;
-            let cols_json = kv_map.get(kv::VEC_COLUMNS).expect("checked");
-            let sub: Arc<dyn LazyByteSource> =
-                Arc::new(LazySubSource::new(Arc::clone(&source), off, len));
-            let reader = VectorReader::open_lazy(
-                sub,
-                cols_json,
-                vector_reader::OpenOptions::for_object_store(),
-            )
-            .await?;
-            Ok(Some(reader))
+            let columns_json = kv_map.get(kv::VEC_COLUMNS).expect("checked").clone();
+            let columns: Vec<VectorColumnConfig> = serde_json::from_str(&columns_json)
+                .map_err(|e| ReadError::Malformed(format!("inf.vec.columns JSON: {e}")))?;
+            Some(UnopenedVectors {
+                source: Arc::new(LazySubSource::new(Arc::clone(&source), off, len)),
+                columns_json,
+                columns: columns.into(),
+            })
+        } else {
+            None
+        };
+        let vec_fut = async {
+            match &unopened_vec {
+                Some(blob) if vectors == Vectors::Open => blob.open().await.map(Some),
+                _ => Ok(None),
+            }
         };
 
         let fts_fut = async {
@@ -1125,7 +1205,8 @@ impl SuperfileReader {
             packed_without_vectors: packed_without_vectors(&kv_map),
             fts,
             scored_fts: RwLock::new(None),
-            vec,
+            vec: OnceCell::new_with(vec),
+            unopened_vec,
             // No resident bytes to slice on the lazy path; a read of a few
             // `_id`s goes through the Parquet id column, and a read of every
             // one fetches the sidecar through `fetch_id_sidecar`.
@@ -1146,7 +1227,7 @@ impl SuperfileReader {
     /// Tell `hint` which ranges of the vector blob a query reads next. Only for
     /// a reader whose bytes are a slice of the mapping `hint` advises.
     pub(crate) fn set_range_hint(&mut self, hint: Arc<dyn RangeHint>) {
-        if let Some(vec) = self.vec.as_mut() {
+        if let Some(vec) = self.vec.get_mut() {
             vec.set_range_hint(hint);
         }
     }
@@ -1157,9 +1238,24 @@ impl SuperfileReader {
     /// the underlying storage is trusted or CRC verification is
     /// performed elsewhere.
     pub fn open_with(bytes: Bytes, opts: OpenOptions) -> Result<Self, ReadError> {
+        Self::open_parsing_footer(bytes, opts, Vectors::Open)
+    }
+
+    /// Check a copy saved without its vector blob as a whole file is checked as it lands, by
+    /// [`Self::open_with`] with `verify_crc`: the same checks, the vector blob aside.
+    pub(crate) fn check_without_vectors(bytes: Bytes) -> Result<(), ReadError> {
+        Self::open_parsing_footer(bytes, OpenOptions { verify_crc: true }, Vectors::Skip).map(drop)
+    }
+
+    /// [`Self::open_with`], opening the vector blob as `vectors` says.
+    fn open_parsing_footer(
+        bytes: Bytes,
+        opts: OpenOptions,
+        vectors: Vectors,
+    ) -> Result<Self, ReadError> {
         // 1. Read all KV metadata via the footer module.
         let kv_map = footer::read_kv_metadata(&bytes)?;
-        Self::open_resident(bytes, kv_map, opts, |bytes| {
+        Self::open_resident(bytes, kv_map, opts, vectors, |bytes| {
             ArrowReaderMetadata::load(bytes, ArrowReaderOptions::new())
                 .map_err(|e| ReadError::Footer(footer::FooterError::Parquet(e)))
         })
@@ -1176,15 +1272,18 @@ impl SuperfileReader {
     ) -> Result<Self, ReadError> {
         footer::footer_range(&bytes).map_err(ReadError::Footer)?;
         let kv_map = footer::extract_kv_map(&parquet).map_err(ReadError::Footer)?;
-        Self::open_resident(bytes, kv_map, opts, |_| resolve_arrow(parquet))
+        Self::open_resident(bytes, kv_map, opts, Vectors::Open, |_| {
+            resolve_arrow(parquet)
+        })
     }
 
     /// The eager open after its key-value metadata is read; `parse_footer` gives the parsed footer
-    /// once the keys check out.
+    /// once the keys check out. The vector blob is opened as `vectors` says.
     fn open_resident(
         bytes: Bytes,
         kv_map: footer::KvMap,
         opts: OpenOptions,
+        vectors: Vectors,
         parse_footer: impl FnOnce(&Bytes) -> Result<ArrowReaderMetadata, ReadError>,
     ) -> Result<Self, ReadError> {
         // 2. Validate required keys + format version.
@@ -1267,13 +1366,18 @@ impl SuperfileReader {
                 let len = parse_u64(&kv_map, kv::VEC_LENGTH)?;
                 let cols_json = kv_map.get(kv::VEC_COLUMNS).expect("checked");
                 let blob = slice_or_err(&bytes, off, len, "vector")?;
-                Some(VectorReader::open_with(
-                    blob,
-                    cols_json,
-                    vector_reader::OpenOptions {
-                        verify_crc: opts.verify_crc,
-                    },
-                )?)
+                // The footer's keys and bounds are checked either way; only the blob is skipped.
+                (vectors == Vectors::Open)
+                    .then(|| {
+                        VectorReader::open_with(
+                            blob,
+                            cols_json,
+                            vector_reader::OpenOptions {
+                                verify_crc: opts.verify_crc,
+                            },
+                        )
+                    })
+                    .transpose()?
             }
         } else if any_present(&kv_map, kv::VEC_KEYS) && !packed_without_vectors(&kv_map) {
             return Err(ReadError::MalformedKv(
@@ -1324,7 +1428,8 @@ impl SuperfileReader {
             packed_without_vectors: packed_without_vectors(&kv_map),
             fts,
             scored_fts: RwLock::new(None),
-            vec,
+            vec: OnceCell::new_with(vec),
+            unopened_vec: None,
             id_sidecar,
             id_sidecar_broken: AtomicBool::new(false),
             id_blocks: OnceCell::new(),
@@ -1403,7 +1508,7 @@ impl SuperfileReader {
             fts.held_buffers(&mut buffers);
             fts.held_tables(&mut tables);
         }
-        if let Some(vec) = &self.vec {
+        if let Some(vec) = self.vec.get() {
             vec.held_buffers(&mut buffers);
             vec.held_tables(&mut tables);
         }
@@ -1415,7 +1520,7 @@ impl SuperfileReader {
             + held_buffer_bytes(&mut buffers)
             + held_table_bytes(&mut tables)
             + self.fts.as_ref().map_or(0, FtsReader::held_bytes)
-            + self.vec.as_ref().map_or(0, VectorReader::held_bytes)
+            + self.vec.get().map_or(0, VectorReader::held_bytes)
             + self
                 .range_directory
                 .get()
@@ -1445,7 +1550,7 @@ impl SuperfileReader {
         if let Some(fts) = &self.fts {
             fts.watch_loads(&listener);
         }
-        if let Some(vec) = &self.vec {
+        if let Some(vec) = self.vec.get() {
             vec.watch_loads(&listener);
         }
     }
@@ -1494,7 +1599,8 @@ impl SuperfileReader {
             packed_without_vectors: self.packed_without_vectors,
             fts: self.fts.as_ref().map(FtsReader::without_query_data),
             scored_fts: RwLock::new(None),
-            vec: self.vec.as_ref().map(VectorReader::without_query_data),
+            vec: OnceCell::new_with(self.vec.get().map(VectorReader::without_query_data)),
+            unopened_vec: self.unopened_vec.clone(),
             id_sidecar: self.id_sidecar,
             id_sidecar_broken: AtomicBool::new(self.id_sidecar_broken.load(Ordering::Relaxed)),
             id_blocks: OnceCell::new(),
@@ -1534,7 +1640,7 @@ impl SuperfileReader {
         scored
             + id_blocks
             + self.fts.as_ref().map_or(0, FtsReader::query_data_bytes)
-            + self.vec.as_ref().map_or(0, VectorReader::query_data_bytes)
+            + self.vec.get().map_or(0, VectorReader::query_data_bytes)
     }
 
     /// Where in the file the metadata this reader keeps after reads loaded it
@@ -2086,15 +2192,77 @@ impl SuperfileReader {
 
     /// Vector column names in declaration order, or empty.
     pub fn vector_columns(&self) -> Vec<&str> {
-        match &self.vec {
+        match self.vec() {
             Some(r) => r.vector_columns().collect(),
             None => Vec::new(),
         }
     }
 
     /// Underlying vector reader. `None` if this superfile has no vector index.
+    /// A reader opened without its vector index must have been through
+    /// [`open_vectors`](Self::open_vectors) first.
     pub fn vec(&self) -> Option<&VectorReader> {
-        self.vec.as_ref()
+        debug_assert!(
+            self.vectors_opened(),
+            "the vector index of this superfile was not opened"
+        );
+        self.vec.get()
+    }
+
+    /// Name, stable id and dimension of each vector column, whether or not
+    /// the index is open.
+    pub(crate) fn vector_column_shapes(&self) -> Vec<(&str, Option<FieldId>, usize)> {
+        match (self.vec.get(), &self.unopened_vec) {
+            (Some(vec), _) => vec
+                .vector_columns_config()
+                .map(|c| (c.name.as_str(), c.field_id, c.dim))
+                .collect(),
+            (None, Some(blob)) => blob
+                .columns
+                .iter()
+                .map(|c| (c.column.as_str(), c.field_id.map(FieldId), c.dim))
+                .collect(),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// Whether the file has a vector index, opened or not.
+    fn has_vectors(&self) -> bool {
+        self.vec.get().is_some() || self.unopened_vec.is_some()
+    }
+
+    /// Whether [`vec`](Self::vec) can answer: the index is open, or the file
+    /// has none.
+    pub(crate) fn vectors_opened(&self) -> bool {
+        self.vec.get().is_some() || self.unopened_vec.is_none()
+    }
+
+    /// Open the vector index if the open of this reader left it. Concurrent
+    /// callers share one open; a failed one leaves the index unopened, so the
+    /// next caller tries again.
+    pub(crate) async fn open_vectors(&self) -> Result<(), ReadError> {
+        let Some(blob) = &self.unopened_vec else {
+            return Ok(());
+        };
+        if self.vec.initialized() {
+            return Ok(());
+        }
+        let mut opened_here = false;
+        let vec = self
+            .vec
+            .get_or_try_init(|| async {
+                let vec = blob.open().await?;
+                opened_here = true;
+                Ok::<_, ReadError>(vec)
+            })
+            .await?;
+        // Both once the cell holds the index: a listener set meanwhile reaches
+        // it here or through `watch_loads`, and the listener weighs it.
+        if opened_here {
+            self.loads.share_with(|listener| vec.watch_loads(listener));
+            self.loads.loaded();
+        }
+        Ok(())
     }
 
     /// Pass-through to the raw Parquet bytes — the superfile is a
@@ -2365,6 +2533,12 @@ impl SuperfileReader {
             });
         }
         Ok(Some(loc.with_bytes(bytes, self.n_docs)))
+    }
+
+    /// Whether the stable-id sidecar can be read again without a download.
+    pub(crate) fn id_sidecar_is_local(&self) -> bool {
+        self.id_sidecar
+            .is_some_and(|loc| self.byte_source().is_local(loc.offset, loc.len))
     }
 
     /// Whether a read of `local_doc_ids` from `id_column` should fetch the
@@ -5325,7 +5499,8 @@ mod tests {
             vector::distance::normalize,
         },
         supertable::query::{
-            df_object_store::EXACT_MERGE_GAP_BYTES, read_ahead::fixture::Superfile,
+            df_object_store::EXACT_MERGE_GAP_BYTES, exec::common::take_rows_byte_source,
+            read_ahead::fixture::Superfile,
         },
         test_helpers::{capture_logs, decimal128_ids, default_vector_config},
     };
@@ -6189,6 +6364,99 @@ mod tests {
         assert!(r.fts().is_none());
         assert!(r.vec().is_some());
         assert_eq!(r.vector_columns(), vec!["emb"]);
+    }
+
+    /// A lazy source over a whole file that counts the reads made of the
+    /// vector blob: those that lie inside it, so the read of the file's tail,
+    /// which spans a file this small, is not one.
+    struct VectorBlobReads {
+        inner: BytesLazyByteSource,
+        blob: Range<u64>,
+        reads: AtomicU64,
+    }
+
+    impl VectorBlobReads {
+        fn new(bytes: Bytes) -> Self {
+            let kvs = footer::read_kv_metadata(&bytes).expect("footer");
+            let start = parse_u64(&kvs, kv::VEC_OFFSET).expect("blob offset");
+            let len = parse_u64(&kvs, kv::VEC_LENGTH).expect("blob length");
+            Self {
+                inner: BytesLazyByteSource::new(bytes),
+                blob: start..start + len,
+                reads: AtomicU64::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LazyByteSource for VectorBlobReads {
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
+            if self.blob.contains(&start) && start + len <= self.blob.end {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.range(start, len).await
+        }
+    }
+
+    /// An open without the vector index reads nothing of the vector blob, and
+    /// neither does a read of rows. The column names still come from the
+    /// footer, and the index opens on request, once for every caller.
+    #[tokio::test]
+    async fn the_vector_index_opens_only_when_asked_for() {
+        let source = Arc::new(VectorBlobReads::new(build_vector_only_superfile()));
+        let shared: Arc<dyn LazyByteSource> = Arc::clone(&source) as _;
+        let reader = SuperfileReader::open_lazy_as(shared, Vectors::Skip)
+            .await
+            .expect("open without vectors");
+        assert!(!reader.vectors_opened());
+        assert_eq!(reader.vector_column_shapes(), vec![("emb", None, 16)]);
+        let rows = take_rows_byte_source(&reader, &[2, 0], &["title"], None, None)
+            .await
+            .expect("read rows");
+        assert_eq!(rows.num_rows(), 2);
+        assert_eq!(
+            source.reads.load(Ordering::Relaxed),
+            0,
+            "rows need nothing of the vector blob"
+        );
+
+        let (first, second) = join!(reader.open_vectors(), reader.open_vectors());
+        first.expect("open vectors");
+        second.expect("open vectors");
+        let opened = source.reads.load(Ordering::Relaxed);
+        assert!(opened > 0, "opening the index reads the blob");
+        assert_eq!(reader.vector_columns(), vec!["emb"]);
+        assert_eq!(reader.vector_column_shapes(), vec![("emb", None, 16)]);
+        reader.open_vectors().await.expect("already open");
+        assert_eq!(
+            source.reads.load(Ordering::Relaxed),
+            opened,
+            "an open index is not read again"
+        );
+    }
+
+    /// A reader watched before its vector index opens reports the open, so a
+    /// cache that weighed the reader without the index weighs it again.
+    #[tokio::test]
+    async fn opening_the_vector_index_reports_a_load() {
+        let source: Arc<dyn LazyByteSource> =
+            Arc::new(BytesLazyByteSource::new(build_vector_only_superfile()));
+        let reader = SuperfileReader::open_lazy_as(source, Vectors::Skip)
+            .await
+            .expect("open without vectors");
+        let loads = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&loads);
+        reader.watch_loads(Arc::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }));
+        let before = reader.held_bytes();
+        reader.open_vectors().await.expect("open vectors");
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+        assert!(reader.held_bytes() > before, "the index weighs something");
     }
 
     #[test]
@@ -7557,6 +7825,41 @@ mod tests {
             .await
             .expect_err("partial fts");
         assert!(matches!(err, ReadError::MalformedKv(_)));
+    }
+
+    /// A copy checked without its vector blob still has the footer's vector keys checked: partial
+    /// keys, or a blob past the end, are refused as a whole-file open refuses them.
+    #[test]
+    fn a_check_without_vectors_still_checks_the_vector_keys() {
+        for (extra, case) in [
+            (vec![(kv::VEC_OFFSET, "0")], "partial keys"),
+            (
+                vec![
+                    (kv::VEC_OFFSET, "0"),
+                    (kv::VEC_LENGTH, "1000000000"),
+                    (kv::VEC_COLUMNS, "[]"),
+                ],
+                "blob past the end",
+            ),
+        ] {
+            let mut kvs = required_kv();
+            kvs.extend(extra.into_iter().map(|(k, v)| (k.into(), v.into())));
+            let bytes = superfile_with_kv(&kvs);
+            assert!(
+                matches!(
+                    SuperfileReader::open(bytes.clone()),
+                    Err(ReadError::MalformedKv(_))
+                ),
+                "{case}: a whole-file open refuses it"
+            );
+            assert!(
+                matches!(
+                    SuperfileReader::check_without_vectors(bytes),
+                    Err(ReadError::MalformedKv(_))
+                ),
+                "{case}"
+            );
+        }
     }
 
     #[tokio::test]

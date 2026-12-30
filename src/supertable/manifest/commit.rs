@@ -292,11 +292,15 @@ pub struct EncodedPart {
     /// hidden manifests, whose fp32 lives in the slow-CAS centroid
     /// section instead.
     pub encoded: Bytes,
+    /// `encoded`'s content hash, taken when it was encoded.
+    pub encoded_hash: ContentHash,
     /// Routing-only sibling (counts + admit slab, no fp32) — what
     /// consumer opens fetch. `None` for hidden manifests: their primary
     /// form IS routing-shaped, so a sibling would be a byte-identical
     /// duplicate. PUT together with `encoded` in the same commit.
     pub routing_encoded: Option<Bytes>,
+    /// `routing_encoded`'s content hash, taken when it was encoded.
+    pub routing_hash: Option<ContentHash>,
     /// The part's summaries section and its content hash: every entry's
     /// per-column statistics, which the part itself then omits. `None` for
     /// hidden manifests, whose entries keep their statistics inline.
@@ -312,18 +316,13 @@ impl EncodedPart {
     /// routing sibling, its summaries section and its rollups. All
     /// content-addressed.
     pub fn objects(&self) -> Vec<(String, Bytes)> {
-        let mut out = vec![(
-            part_uri(&ContentHash::of(&self.encoded)),
-            self.encoded.clone(),
-        )];
+        let mut out = vec![(part_uri(&self.encoded_hash), self.encoded.clone())];
         // A part with no vector summaries encodes the same bytes in both
         // forms, so the sibling is the part's own object: PUT once.
-        if let Some(routing) = self
-            .routing_encoded
-            .as_ref()
-            .filter(|r| **r != self.encoded)
+        if let (Some(routing), Some(hash)) = (&self.routing_encoded, self.routing_hash)
+            && hash != self.encoded_hash
         {
-            out.push((part_uri(&ContentHash::of(routing)), routing.clone()));
+            out.push((part_uri(&hash), routing.clone()));
         }
         if let Some((bytes, hash)) = &self.summaries {
             out.push((summaries_uri(hash), bytes.clone()));
@@ -914,6 +913,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::TimeRange {
                 column: "_id".into(),
                 granularity_secs: 86_400,

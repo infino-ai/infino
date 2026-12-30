@@ -15,14 +15,16 @@ use std::{
     cmp::Ordering,
     fs::{self, File, OpenOptions, metadata},
     io::{self, BufReader, BufWriter, Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write},
-    mem::size_of,
+    mem::{size_of, take},
     path::{Path, PathBuf},
+    slice::Iter,
     sync::Arc,
     time::Instant,
 };
 
+use bytes::Bytes;
 use rayon::prelude::*;
-use tempfile::{Builder, TempDir, tempdir_in};
+use tempfile::{Builder, NamedTempFile, TempDir, tempfile_in};
 
 use crate::{
     config::scratch_root,
@@ -30,7 +32,7 @@ use crate::{
         BuildError,
         format::{
             self, RESERVED_PREFIX,
-            checksum::{crc32c, crc32c_append},
+            checksum::{crc32c, crc32c_append, crc32c_combine},
             vec::{
                 CELL_DIR_ENTRY_SIZE, CLUSTER_IDX_COUNT_OFFSET, CLUSTER_IDX_ENTRY_BYTES,
                 MAGIC_BYTES, U32_BYTES, U64_BYTES, cell_dir_entry, sub_hdr,
@@ -45,7 +47,7 @@ use crate::{
             },
             ivf_merge::MergedIvfSubsection,
             kmeans::{
-                assign_to_centroids, assign_to_transposed_centroids, emeans,
+                CentroidAssigner, assign_to_centroids, assign_to_transposed_centroids, emeans,
                 emeans_with_assignments,
             },
             quant::BitQuantizer,
@@ -59,6 +61,7 @@ use crate::{
             sq8_simd::{Sq8EncodeConsts, encode_sq8_residual_row, update_min_max},
         },
     },
+    supertable::reader_cache::disk::mmap_temp_file_bytes,
     utils::{terms::validate_column_name, trace::record},
 };
 
@@ -137,6 +140,10 @@ const PASS2_CHUNK_MEM_BUDGET_BYTES: usize = 128 << 20;
 /// Floor on pass-2 chunk rows, keeping chunks wide enough to stay
 /// SIMD-friendly even at extreme dimensions.
 const PASS2_CHUNK_ROWS_MIN: usize = 1024;
+
+/// Size from which [`finish_ivf_subsection`] writes a subsection to a file
+/// rather than hold it in memory.
+const SUBSECTION_IN_MEMORY_MAX_BYTES: usize = 8 << 20;
 
 /// Ceiling on pass-2 chunk rows, capping per-chunk RAM at small dims.
 const PASS2_CHUNK_ROWS_MAX: usize = 65_536;
@@ -1116,10 +1123,11 @@ where
     Ok(())
 }
 
-/// In-memory convenience wrapper used by normal commit builds.
-pub(crate) fn finish_multi_cell_blob(
+/// Stream finished cells to `output` as one multi-cell vector blob, a cell at a time.
+pub(crate) fn finish_merged_cells_to<W: Write>(
     cells: &[(u32, MergedIvfSubsection)],
-) -> Result<Vec<u8>, BuildError> {
+    output: W,
+) -> Result<(), BuildError> {
     let sources: Vec<BorrowedMultiCellSubsection<'_>> = cells
         .iter()
         .map(|(cell_id, subsection)| BorrowedMultiCellSubsection {
@@ -1127,6 +1135,14 @@ pub(crate) fn finish_multi_cell_blob(
             subsection,
         })
         .collect();
+    finish_multi_cell_blob_to(&sources, output)
+}
+
+/// [`finish_merged_cells_to`] into memory.
+#[cfg(test)]
+pub(crate) fn finish_multi_cell_blob(
+    cells: &[(u32, MergedIvfSubsection)],
+) -> Result<Vec<u8>, BuildError> {
     let capacity = OUTER_HEADER_SIZE
         + cells.len() * CELL_DIR_ENTRY_SIZE
         + 2 * format::CRC_BYTES
@@ -1135,13 +1151,13 @@ pub(crate) fn finish_multi_cell_blob(
             .map(|(_, subsection)| subsection.bytes.len())
             .sum::<usize>();
     let mut output = Vec::with_capacity(capacity);
-    finish_multi_cell_blob_to(&sources, &mut output)?;
+    finish_merged_cells_to(cells, &mut output)?;
     Ok(output)
 }
 
 /// Builder output for one column's subsection.
 struct SubsectionBytes {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     /// Physical IVF centroid count written into this subsection.
     /// May be lower than the configured `n_cent` for tiny shards
     /// where `n_docs < n_cent`.
@@ -1288,6 +1304,7 @@ fn materialized_centroids(
     requested_n_cent: usize,
     n_docs: usize,
     sample: &[f32],
+    existing: Option<&[f32]>,
 ) -> (usize, Vec<f32>) {
     let dim = cfg.dim;
     if let Some(global) = cfg.provided_centroids.as_ref() {
@@ -1303,10 +1320,27 @@ fn materialized_centroids(
     // `CONSOLIDATED_CELL_ROWS_THRESHOLD`): consolidated cells take the
     // row-derived byte-target uncapped; everything below keeps the
     // legacy row-count cap so the 1M/10M cold-GET layout stays on the
-    // measured shape. Oversized fine-run splitting always runs — the
-    // cap alone does not stop k-means from parking 2×-skewed runs that
-    // flatten fine-first p=1 recall below 0.99.
+    // measured shape.
     let requested = effective_cell_n_cent(requested_n_cent, n_docs);
+    // Rows joining a cell that already has fine clusters go to those clusters'
+    // centroids instead of a set trained on these rows alone: a set trained per
+    // batch covers the same space with clusters 1/batch as dense, and queries
+    // routing by centroid then miss the rows. Only a centroid these rows overfill
+    // is split, locally, on its own rows.
+    if let Some(existing) = existing.filter(|e| e.len() >= dim && !sample.is_empty()) {
+        return append_to_existing_centroids(
+            existing,
+            sample,
+            dim,
+            n_docs,
+            requested,
+            cfg.rot_seed,
+        );
+    }
+    // A freshly trained set always has its oversized runs split: the cap alone
+    // does not stop k-means from leaving runs twice the target size, which
+    // drops recall below 0.99 when one cluster is read.
+    //
     // Keep the final assignments: `split_oversized_fine_runs`
     // consumes them for the first bound check so a balanced pack (the
     // common commit-cell case) does not pay a redundant full sample
@@ -1324,6 +1358,55 @@ fn materialized_centroids(
     );
     order_centroids_geometrically(&mut centroids, dim, n_cent);
     (n_cent, centroids)
+}
+
+/// Centroids for rows joining a cell that already has `existing` fine clusters.
+///
+/// Each sampled row goes to its nearest existing centroid, which is kept as is,
+/// so the new cluster and the old one are the same cluster and a query reaching
+/// one reaches both. The rows already in an existing cluster cannot move, so a
+/// cluster these rows would overfill (more than one run's worth of new rows) is
+/// not grown: its new rows get children trained on those rows alone. Centroids no
+/// sampled row reaches are left out. Returns `(n_cent, centroids)`.
+fn append_to_existing_centroids(
+    existing: &[f32],
+    sample: &[f32],
+    dim: usize,
+    n_docs: usize,
+    requested: usize,
+    seed: u64,
+) -> (usize, Vec<f32>) {
+    let n_existing = existing.len() / dim;
+    let sample_n = sample.len() / dim;
+    let mut assignments = vec![0u32; sample_n];
+    assign_to_centroids(sample, existing, dim, n_existing, &mut assignments);
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); n_existing];
+    for (row, &c) in assignments.iter().enumerate() {
+        members[c as usize].push(row);
+    }
+    // Rows of this batch per sampled row, and the rows one run holds.
+    let rows_per_sample = n_docs as f64 / sample_n as f64;
+    let run_rows = n_docs.div_ceil(requested.max(1)).max(1) as f64;
+    let mut centroids = Vec::new();
+    for (c, rows) in members.iter().enumerate() {
+        if rows.is_empty() {
+            continue;
+        }
+        let new_rows = rows.len() as f64 * rows_per_sample;
+        let children = (new_rows / run_rows).ceil() as usize;
+        if children <= 1 || rows.len() < children {
+            centroids.extend_from_slice(&existing[c * dim..(c + 1) * dim]);
+            continue;
+        }
+        let local: Vec<f32> = rows
+            .iter()
+            .flat_map(|&r| sample[r * dim..(r + 1) * dim].iter().copied())
+            .collect();
+        let (trained, _) =
+            emeans_with_assignments(&local, dim, children, KMEANS_ITERS, seed ^ c as u64);
+        centroids.extend_from_slice(&trained);
+    }
+    (centroids.len() / dim, centroids)
 }
 
 /// Enforce the fine-run size bound on trained centroids: while any run's
@@ -1594,6 +1677,109 @@ enum BucketRecordPayload<'a> {
     Fp32(&'a [f32]),
 }
 
+impl BucketRecordPayload<'_> {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::FixedSq8 { codes, residuals } => codes.len() + residuals.len(),
+            Self::FixedPlane(plane) => plane.len(),
+            Self::Fp32(fp) => size_of_val(*fp),
+        }
+    }
+}
+
+/// A cell build's rows grouped by cluster, in one temporary file however many
+/// clusters the cell has. Each cluster gathers its rows in a buffer of
+/// [`BUCKET_BUF_SIZE`] bytes and appends them to the file when the next row
+/// does not fit; reading a cluster walks its pieces in the order they were
+/// written.
+struct ClusterRowsFile {
+    file: File,
+    /// Bytes appended to `file` so far.
+    len: u64,
+    /// Rows of each cluster not yet in `file`.
+    pending: Vec<Vec<u8>>,
+    /// Offset and length in `file` of each cluster's pieces.
+    pieces: Vec<Vec<(u64, usize)>>,
+}
+
+impl ClusterRowsFile {
+    fn create(scratch: &Path, n_clusters: usize) -> Result<Self, BuildError> {
+        Ok(Self {
+            file: tempfile_in(scratch)?,
+            len: 0,
+            pending: vec![Vec::new(); n_clusters],
+            pieces: vec![Vec::new(); n_clusters],
+        })
+    }
+
+    /// The buffer of `cluster`, with room for one row of `row_bytes`. It stays
+    /// at [`BUCKET_BUF_SIZE`] bytes unless one row alone is larger.
+    fn buffer_for_row(
+        &mut self,
+        cluster: usize,
+        row_bytes: usize,
+    ) -> Result<&mut Vec<u8>, BuildError> {
+        let pending = &mut self.pending[cluster];
+        if pending.capacity() == 0 {
+            pending.reserve_exact(BUCKET_BUF_SIZE);
+        }
+        if !pending.is_empty() && pending.len() + row_bytes > BUCKET_BUF_SIZE {
+            self.file.write_all(pending)?;
+            self.pieces[cluster].push((self.len, pending.len()));
+            self.len += pending.len() as u64;
+            pending.clear();
+        }
+        Ok(pending)
+    }
+
+    /// Append what every cluster still holds and free the memory. Call once,
+    /// after the last row and before the first [`Self::reader`].
+    fn finish(&mut self) -> Result<(), BuildError> {
+        let mut file = BufWriter::with_capacity(MATERIALIZED_BUCKET_CHUNK_BYTES, &mut self.file);
+        for (pending, pieces) in take(&mut self.pending).into_iter().zip(&mut self.pieces) {
+            if !pending.is_empty() {
+                file.write_all(&pending)?;
+                pieces.push((self.len, pending.len()));
+                self.len += pending.len() as u64;
+            }
+        }
+        file.flush()?;
+        Ok(())
+    }
+
+    /// One cluster's rows, in the order they were written.
+    fn reader(&mut self, cluster: usize) -> ClusterRowsReader<'_> {
+        ClusterRowsReader {
+            file: &mut self.file,
+            pieces: self.pieces[cluster].iter(),
+            left: 0,
+        }
+    }
+}
+
+struct ClusterRowsReader<'a> {
+    file: &'a mut File,
+    pieces: Iter<'a, (u64, usize)>,
+    /// Bytes of the current piece not read yet.
+    left: usize,
+}
+
+impl Read for ClusterRowsReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.left == 0 {
+            let Some(&(offset, len)) = self.pieces.next() else {
+                return Ok(0);
+            };
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.left = len;
+        }
+        let want = buf.len().min(self.left);
+        let read = self.file.read(&mut buf[..want])?;
+        self.left -= read;
+        Ok(read)
+    }
+}
+
 /// Append one bucket record (`local id ‖ RaBitQ code ‖ payload`) plus its
 /// stable-id entry, and bump the bucket count. The single owner of the
 /// bucket record layout — every feeder (spilled, in-RAM encoded, fp32) goes
@@ -1606,13 +1792,14 @@ fn write_bucket_record(
     rabitq_code: &[u8],
     payload: BucketRecordPayload<'_>,
     dim: usize,
-    bucket_writers: &mut [BufWriter<File>],
+    cluster_rows: &mut ClusterRowsFile,
     bucket_counts: &mut [u32],
     stable_ids: &mut BufWriter<File>,
     min_max: &mut Option<(&mut [f32], &mut [f32])>,
 ) -> Result<(), BuildError> {
     stable_ids.write_all(&stable_id.to_le_bytes())?;
-    let writer = &mut bucket_writers[cluster];
+    let row_bytes = size_of_val(&local_doc_id) + rabitq_code.len() + payload.byte_len();
+    let writer = cluster_rows.buffer_for_row(cluster, row_bytes)?;
     writer.write_all(&local_doc_id.to_le_bytes())?;
     writer.write_all(rabitq_code)?;
     match payload {
@@ -1705,9 +1892,8 @@ fn bucket_encoded_rows_chunk(
     rows: &[MaterializedIvfRow],
     base_local: u32,
     cfg: &VectorConfig,
-    transposed: &[f32],
-    n_cent: usize,
-    bucket_writers: &mut [BufWriter<File>],
+    assigner: &CentroidAssigner,
+    cluster_rows: &mut ClusterRowsFile,
     bucket_counts: &mut [u32],
     stable_ids: &mut BufWriter<File>,
     min_max: &mut Option<(&mut [f32], &mut [f32])>,
@@ -1747,7 +1933,7 @@ fn bucket_encoded_rows_chunk(
             );
         });
     let mut assignments = vec![0u32; rows.len()];
-    assign_to_transposed_centroids(&decoded, transposed, dim, n_cent, &mut assignments);
+    assigner.assign(&decoded, dim, &mut assignments);
     for (row_idx, (row, &cluster)) in rows.iter().zip(&assignments).enumerate() {
         let payload = if fixed_single_plane {
             BucketRecordPayload::FixedPlane(&row.encoded.codes)
@@ -1766,7 +1952,7 @@ fn bucket_encoded_rows_chunk(
             &row.rabitq_code,
             payload,
             dim,
-            bucket_writers,
+            cluster_rows,
             bucket_counts,
             stable_ids,
             min_max,
@@ -1781,7 +1967,7 @@ fn stream_materialized_rows_to_buckets(
     cfg: &VectorConfig,
     centroids: &[f32],
     n_cent: usize,
-    bucket_writers: &mut [BufWriter<File>],
+    cluster_rows: &mut ClusterRowsFile,
     bucket_counts: &mut [u32],
     stable_ids: &mut BufWriter<File>,
     sq8_min_max: Option<(&mut [f32], &mut [f32])>,
@@ -1789,7 +1975,7 @@ fn stream_materialized_rows_to_buckets(
     let chunk_rows = materialized_chunk_rows_for_dim(cfg.dim);
     let mut min_max = sq8_min_max;
     // Once per cell, not per chunk: the table is n_cent × dim.
-    let transposed = transpose_centroids_cluster_major(centroids, n_cent, cfg.dim);
+    let assigner = CentroidAssigner::new(centroids, cfg.dim, n_cent);
     let mut reader = spill.reader()?;
     let mut next_local = 0u32;
     while next_local < spill.n_rows() as u32 {
@@ -1801,9 +1987,8 @@ fn stream_materialized_rows_to_buckets(
             &rows,
             next_local,
             cfg,
-            &transposed,
-            n_cent,
-            bucket_writers,
+            &assigner,
+            cluster_rows,
             bucket_counts,
             stable_ids,
             &mut min_max,
@@ -1827,22 +2012,21 @@ fn stream_ram_rows_to_buckets(
     cfg: &VectorConfig,
     centroids: &[f32],
     n_cent: usize,
-    bucket_writers: &mut [BufWriter<File>],
+    cluster_rows: &mut ClusterRowsFile,
     bucket_counts: &mut [u32],
     stable_ids: &mut BufWriter<File>,
     sq8_min_max: Option<(&mut [f32], &mut [f32])>,
 ) -> Result<(), BuildError> {
     let chunk_rows = materialized_chunk_rows_for_dim(cfg.dim);
     let mut min_max = sq8_min_max;
-    let transposed = transpose_centroids_cluster_major(centroids, n_cent, cfg.dim);
+    let assigner = CentroidAssigner::new(centroids, cfg.dim, n_cent);
     for (chunk_idx, chunk) in rows.chunks(chunk_rows).enumerate() {
         bucket_encoded_rows_chunk(
             chunk,
             (chunk_idx * chunk_rows) as u32,
             cfg,
-            &transposed,
-            n_cent,
-            bucket_writers,
+            &assigner,
+            cluster_rows,
             bucket_counts,
             stable_ids,
             &mut min_max,
@@ -1863,7 +2047,7 @@ fn stream_fp32_rows_to_buckets(
     cfg: &VectorConfig,
     centroids: &[f32],
     n_cent: usize,
-    bucket_writers: &mut [BufWriter<File>],
+    cluster_rows: &mut ClusterRowsFile,
     bucket_counts: &mut [u32],
     stable_ids: &mut BufWriter<File>,
     sq8_min_max: Option<(&mut [f32], &mut [f32])>,
@@ -1932,7 +2116,7 @@ fn stream_fp32_rows_to_buckets(
     } else {
         Vec::new()
     };
-    let transposed = transpose_centroids_cluster_major(centroids, n_cent, dim);
+    let assigner = CentroidAssigner::new(centroids, dim, n_cent);
     let mut row_base = 0usize;
     while row_base < n_docs {
         let take = (n_docs - row_base).min(chunk_rows);
@@ -1950,7 +2134,7 @@ fn stream_fp32_rows_to_buckets(
             raw
         };
         let mut assignments = vec![0u32; take];
-        assign_to_transposed_centroids(chunk, &transposed, dim, n_cent, &mut assignments);
+        assigner.assign(chunk, dim, &mut assignments);
         chunk_rotated[..take * dim]
             .par_chunks_mut(dim)
             .zip(chunk.par_chunks(dim))
@@ -2003,7 +2187,7 @@ fn stream_fp32_rows_to_buckets(
                 &chunk_codes[i * code_bytes..(i + 1) * code_bytes],
                 payload,
                 dim,
-                bucket_writers,
+                cluster_rows,
                 bucket_counts,
                 stable_ids,
                 &mut min_max,
@@ -2023,7 +2207,7 @@ fn write_at(file: &mut File, offset: usize, bytes: &[u8]) -> Result<(), BuildErr
 #[allow(clippy::too_many_arguments)]
 fn stream_bucket_into_subsection(
     output: &mut File,
-    bucket_path: &Path,
+    rows: &mut impl Read,
     block: &ClusterBlock,
     code_bytes: usize,
     dim: usize,
@@ -2051,7 +2235,6 @@ fn stream_bucket_into_subsection(
     };
     let record_bytes = format::vec::DOC_ID_BYTES + code_bytes + payload_bytes;
     let chunk_rows = (MATERIALIZED_BUCKET_CHUNK_BYTES / record_bytes.max(1)).max(1);
-    let mut reader = BufReader::new(File::open(bucket_path)?);
     let mut rows_done = 0usize;
     // Only the two-plane residual encode path reads these reciprocals; the
     // fitted single-plane codec encodes via encode_sq16_adaptive_row instead.
@@ -2062,7 +2245,7 @@ fn stream_bucket_into_subsection(
     while rows_done < block.count {
         let take = (block.count - rows_done).min(chunk_rows);
         let mut records = vec![0u8; take * record_bytes];
-        reader.read_exact(&mut records)?;
+        rows.read_exact(&mut records)?;
         let mut ids = vec![0u8; take * format::vec::DOC_ID_BYTES];
         let mut codes = vec![0u8; take * code_bytes];
         let mut rerank = vec![0u8; take * dim * 2];
@@ -2219,8 +2402,8 @@ fn sample_fp32_rows(vectors: &[f32], sample_size: usize, dim: usize, seed: u64) 
 
 /// The most memory a [`build_cell_subsection_from_source`] over `n_docs`
 /// rows of `row_bytes` each holds at once, page cache included: its fp32
-/// training sample, a bucket writer and an Sq8 ruler per cluster, and the
-/// bytes it writes. Each row is written twice, to its cluster's bucket file
+/// training sample, a row buffer and an Sq8 ruler per cluster, and the
+/// bytes it writes. Each row is written twice, to the cell's temporary file
 /// and to the finished subsection, and written bytes sit in the page cache,
 /// charged to the process's memory, until they reach disk. A caller running
 /// many cell builds at once sizes them by this.
@@ -2253,6 +2436,7 @@ pub(crate) fn build_cell_subsection_from_source(
     subsection_path: &Path,
     stable_ids_path: &Path,
     scratch: &Path,
+    existing: Option<&[f32]>,
 ) -> Result<StreamedIvfSubsection, BuildError> {
     let dim = cfg.dim;
     if dim == 0 {
@@ -2340,21 +2524,16 @@ pub(crate) fn build_cell_subsection_from_source(
     };
     end_phase("sample_ms");
     let (n_cent, centroids) = build_phase_timers::timed(&build_phase_timers::TRAIN_US, || {
-        materialized_centroids(&cfg, requested_n_cent, n_docs, &sample)
+        materialized_centroids(&cfg, requested_n_cent, n_docs, &sample, existing)
     });
+    // The rest of the build reads rows from `source`; a large cell's sample is
+    // gigabytes.
+    drop(sample);
     end_phase("train_ms");
     record("n_cent", n_cent);
     let summary_centroid = mean_f32_cluster_major(&centroids, dim, n_cent);
     let code_bytes = dim.div_ceil(u8::BITS as usize);
-    let bucket_dir = tempdir_in(scratch)?;
-    let mut bucket_writers = Vec::with_capacity(n_cent);
-    for centroid in 0..n_cent {
-        let path = bucket_dir.path().join(format!("cluster-{centroid}.bin"));
-        bucket_writers.push(BufWriter::with_capacity(
-            BUCKET_BUF_SIZE,
-            File::create(path)?,
-        ));
-    }
+    let mut cluster_rows = ClusterRowsFile::create(scratch, n_cent)?;
     let mut bucket_counts = vec![0u32; n_cent];
     let fit_quantizer = cfg.rerank_codec.fits_per_cluster_ruler();
     let (mut sq8_min, mut sq8_max) = if fit_quantizer {
@@ -2373,7 +2552,7 @@ pub(crate) fn build_cell_subsection_from_source(
             &cfg,
             &centroids,
             n_cent,
-            &mut bucket_writers,
+            &mut cluster_rows,
             &mut bucket_counts,
             &mut stable_ids,
             min_max,
@@ -2383,7 +2562,7 @@ pub(crate) fn build_cell_subsection_from_source(
             &cfg,
             &centroids,
             n_cent,
-            &mut bucket_writers,
+            &mut cluster_rows,
             &mut bucket_counts,
             &mut stable_ids,
             min_max,
@@ -2397,18 +2576,16 @@ pub(crate) fn build_cell_subsection_from_source(
             &cfg,
             &centroids,
             n_cent,
-            &mut bucket_writers,
+            &mut cluster_rows,
             &mut bucket_counts,
             &mut stable_ids,
             min_max,
         ),
     })?;
     stable_ids.flush()?;
-    // Buckets are read back in this call and dropped with the temp dir, so a
-    // flush to the page cache is enough.
-    for mut writer in bucket_writers {
-        writer.flush()?;
-    }
+    // The rows are read back in this call and the file goes with it, so the
+    // page cache is enough.
+    cluster_rows.finish()?;
     end_phase("bucket_ms");
     let quantizers: Vec<(Vec<f32>, Vec<f32>)> = if fit_quantizer {
         (0..n_cent)
@@ -2456,13 +2633,7 @@ pub(crate) fn build_cell_subsection_from_source(
         &summary_centroid,
         &centroids,
     );
-    for planned_block in &planned {
-        let idx = planned_block.cluster_idx_offset;
-        open_region[idx..idx + CLUSTER_IDX_COUNT_OFFSET]
-            .copy_from_slice(&(planned_block.doc_offset as u32).to_le_bytes());
-        open_region[idx + CLUSTER_IDX_COUNT_OFFSET..idx + CLUSTER_IDX_ENTRY_BYTES]
-            .copy_from_slice(&(planned_block.count as u32).to_le_bytes());
-    }
+    write_cluster_index(&mut open_region, &planned);
     let meta_layout = codec
         .ops()
         .expect("build-from-source uses a quantized-rerank codec")
@@ -2504,13 +2675,10 @@ pub(crate) fn build_cell_subsection_from_source(
         let Some(block) = planned_block.block.as_ref() else {
             continue;
         };
-        let path = bucket_dir
-            .path()
-            .join(format!("cluster-{}.bin", planned_block.centroid_id));
         let (scale, offset) = &quantizers[planned_block.centroid_id];
         stream_bucket_into_subsection(
             &mut output,
-            &path,
+            &mut cluster_rows.reader(planned_block.centroid_id),
             block,
             code_bytes,
             dim,
@@ -2554,6 +2722,9 @@ pub(crate) fn build_cell_subsection_from_source(
 /// Build one complete cell IVF from a cross-batch materialized-row spill,
 /// writing the subsection and stable-id stream directly to disk. Thin
 /// wrapper over the shared cell-pack core.
+///
+/// `existing` holds the fine centroids the cell already has, when it has any:
+/// the rows join those clusters instead of a set trained on them alone.
 pub(crate) fn build_merged_subsection_from_spilled_materialized(
     cfg: VectorConfig,
     requested_n_cent: usize,
@@ -2561,6 +2732,7 @@ pub(crate) fn build_merged_subsection_from_spilled_materialized(
     subsection_path: &Path,
     stable_ids_path: &Path,
     scratch: &Path,
+    existing: Option<&[f32]>,
 ) -> Result<StreamedIvfSubsection, BuildError> {
     build_cell_subsection_from_source(
         cfg,
@@ -2569,6 +2741,7 @@ pub(crate) fn build_merged_subsection_from_spilled_materialized(
         subsection_path,
         stable_ids_path,
         scratch,
+        existing,
     )
 }
 
@@ -2593,8 +2766,9 @@ fn build_cell_subsection_in_memory(
         &subsection_path,
         &stable_ids_path,
         scratch_dir.path(),
+        None,
     )?;
-    let bytes = fs::read(&subsection_path)?;
+    let bytes = Bytes::from(fs::read(&subsection_path)?);
     if bytes.len() as u64 != built.subsection_len {
         return Err(BuildError::VectorSchemaMismatch(format!(
             "cell subsection read-back {} bytes != built {}",
@@ -3100,7 +3274,7 @@ fn build_subsection_streaming(
     out.extend_from_slice(&crc.to_le_bytes());
 
     Ok(SubsectionBytes {
-        bytes: out,
+        bytes: out.into(),
         n_cent,
         summary_offset_in_sub: layout.summary_off,
         codec_meta_offset_in_sub: if codec_meta_size == 0 {
@@ -3321,6 +3495,26 @@ pub(crate) fn alloc_ivf_subsection_with_header(
     bytes
 }
 
+/// The bytes of a subsection before its cluster blocks, with the fixed prefix
+/// of [`alloc_ivf_subsection_with_header`] written, for
+/// [`finish_ivf_subsection`].
+pub(crate) fn ivf_subsection_head(
+    layout: &IvfSubsectionLayout,
+    codec_meta_size: usize,
+    summary_centroid: &[f32],
+    centroids: &[f32],
+) -> Vec<u8> {
+    let mut head = vec![0u8; layout.per_cluster_blocks_off];
+    write_ivf_subsection_header(
+        &mut head,
+        layout,
+        codec_meta_size,
+        summary_centroid,
+        centroids,
+    );
+    head
+}
+
 /// Write the fixed subsection header and centroid regions into an already
 /// allocated destination. Shared by the in-memory and direct-to-file builders.
 fn write_ivf_subsection_header(
@@ -3375,6 +3569,17 @@ struct PlannedClusterBlock {
     doc_offset: usize,
     count: usize,
     block: Option<ClusterBlock>,
+}
+
+/// Write each cluster's `(first row, row count)` slot of the cluster index.
+fn write_cluster_index(bytes: &mut [u8], planned: &[PlannedClusterBlock]) {
+    for cluster in planned {
+        let at = cluster.cluster_idx_offset;
+        bytes[at..at + CLUSTER_IDX_COUNT_OFFSET]
+            .copy_from_slice(&(cluster.doc_offset as u32).to_le_bytes());
+        bytes[at + CLUSTER_IDX_COUNT_OFFSET..at + CLUSTER_IDX_ENTRY_BYTES]
+            .copy_from_slice(&(cluster.count as u32).to_le_bytes());
+    }
 }
 
 fn plan_ivf_cluster_blocks(
@@ -3436,23 +3641,95 @@ pub(crate) fn write_ivf_cluster_blocks<F>(
 where
     F: FnMut(&mut [u8], usize, &ClusterBlock) -> Result<(), BuildError>,
 {
-    for planned in plan_ivf_cluster_blocks(
+    let planned = plan_ivf_cluster_blocks(
         layout,
         cluster_order,
         cluster_counts,
         code_bytes,
         per_vec_bytes,
-    ) {
-        let idx_base = planned.cluster_idx_offset;
-        bytes[idx_base..idx_base + CLUSTER_IDX_COUNT_OFFSET]
-            .copy_from_slice(&(planned.doc_offset as u32).to_le_bytes());
-        bytes[idx_base + CLUSTER_IDX_COUNT_OFFSET..idx_base + CLUSTER_IDX_ENTRY_BYTES]
-            .copy_from_slice(&(planned.count as u32).to_le_bytes());
+    );
+    write_cluster_index(bytes, &planned);
+    for planned in planned {
         if let Some(block) = planned.block {
             write_cluster(bytes, planned.centroid_id, &block)?;
         }
     }
     Ok(())
+}
+
+/// Finish an IVF subsection from its started `head`, the bytes before its
+/// cluster blocks ([`ivf_subsection_head`]): fill the cluster index, have
+/// `write_cluster(head, block, cluster, place)` fill each cluster's own
+/// `block` (`place` counts from its start), and append the CRC. With a
+/// `scratch` folder a large subsection is written to a mapped file there, one
+/// cluster at a time.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_ivf_subsection<F>(
+    mut head: Vec<u8>,
+    layout: &IvfSubsectionLayout,
+    cluster_order: &[usize],
+    cluster_counts: &[u32],
+    code_bytes: usize,
+    per_vec_bytes: usize,
+    scratch: Option<&Path>,
+    mut write_cluster: F,
+) -> Result<Bytes, BuildError>
+where
+    F: FnMut(&mut [u8], &mut [u8], usize, &ClusterBlock) -> Result<(), BuildError>,
+{
+    let planned = plan_ivf_cluster_blocks(
+        layout,
+        cluster_order,
+        cluster_counts,
+        code_bytes,
+        per_vec_bytes,
+    );
+    write_cluster_index(&mut head, &planned);
+    let blocks_off = layout.per_cluster_blocks_off;
+    let total = layout.total_size_before_crc;
+    let stride = code_bytes + format::vec::DOC_ID_BYTES + per_vec_bytes;
+    let blocks = planned.iter().filter_map(|p| {
+        let block = p.block?;
+        let place = ClusterBlock {
+            codes_base: 0,
+            ids_base: block.ids_base - block.codes_base,
+            rerank_base: block.rerank_base - block.codes_base,
+            ..block
+        };
+        Some((p.centroid_id, block.codes_base, place))
+    });
+
+    let Some(scratch) = scratch.filter(|_| total >= SUBSECTION_IN_MEMORY_MAX_BYTES) else {
+        let mut bytes = head;
+        bytes.reserve_exact(total + format::CRC_BYTES - blocks_off);
+        bytes.resize(total, 0);
+        let (head, body) = bytes.split_at_mut(blocks_off);
+        for (cluster, at, place) in blocks {
+            let at = at - blocks_off;
+            let block = &mut body[at..at + place.count * stride];
+            write_cluster(head, block, cluster, &place)?;
+        }
+        let crc = crc32c(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        return Ok(bytes.into());
+    };
+
+    let mut output = NamedTempFile::new_in(scratch)?;
+    output.seek(SeekFrom::Start(blocks_off as u64))?;
+    let mut block = Vec::new();
+    let mut blocks_crc = crc32c(&[]);
+    for (cluster, _, place) in blocks {
+        block.clear();
+        block.resize(place.count * stride, 0);
+        write_cluster(&mut head, &mut block, cluster, &place)?;
+        output.write_all(&block)?;
+        blocks_crc = crc32c_append(blocks_crc, &block);
+    }
+    let crc = crc32c_combine(crc32c(&head), blocks_crc, (total - blocks_off) as u64);
+    output.write_all(&crc.to_le_bytes())?;
+    output.seek(SeekFrom::Start(0))?;
+    output.write_all(&head)?;
+    Ok(mmap_temp_file_bytes(output)?)
 }
 
 /// Pass 2 of `build_subsection_streaming`: walk the input
@@ -3576,6 +3853,54 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    /// A subsection written to a file one cluster at a time holds the same
+    /// bytes as one assembled in memory.
+    #[test]
+    fn a_subsection_finished_on_disk_matches_one_in_memory() {
+        const DIM: usize = 64;
+        const CODE_BYTES: usize = 8;
+        const ROW_BYTES: usize = 128;
+        const COUNTS: [u32; 4] = [30_000, 0, 1, 40_000];
+        const ORDER: [usize; 4] = [3, 1, 0, 2];
+        let n_docs: usize = COUNTS.iter().sum::<u32>() as usize;
+        let layout = IvfSubsectionLayout::compute(
+            DIM,
+            COUNTS.len(),
+            n_docs,
+            CODE_BYTES + format::vec::DOC_ID_BYTES + ROW_BYTES,
+            n_docs * size_of::<f32>(),
+            0,
+        );
+        assert!(layout.total_size_before_crc >= SUBSECTION_IN_MEMORY_MAX_BYTES);
+        let finish = |scratch: Option<&Path>| {
+            let centroids = vec![1.0; COUNTS.len() * DIM];
+            let head = ivf_subsection_head(&layout, 0, &[0.5; DIM], &centroids);
+            finish_ivf_subsection(
+                head,
+                &layout,
+                &ORDER,
+                &COUNTS,
+                CODE_BYTES,
+                ROW_BYTES,
+                scratch,
+                |head, block, cluster, place| {
+                    block[..place.ids_base].fill(cluster as u8 + 1);
+                    block[place.ids_base..place.rerank_base].fill(cluster as u8 + 11);
+                    block[place.rerank_base..].fill(cluster as u8 + 21);
+                    let norm = layout.codec_meta_off + place.first_row * size_of::<f32>();
+                    head[norm] = cluster as u8 + 31;
+                    Ok(())
+                },
+            )
+            .expect("finish")
+        };
+        let scratch = tempfile::tempdir().expect("scratch");
+        let in_memory = finish(None);
+        assert_eq!(finish(Some(scratch.path())), in_memory);
+        let (body, crc) = in_memory.split_at(layout.total_size_before_crc);
+        assert_eq!(crc, crc32c(body).to_le_bytes());
+    }
 
     #[test]
     fn a_cell_build_counts_its_sample_and_what_it_writes() {
@@ -4073,6 +4398,56 @@ mod tests {
         counts
     }
 
+    /// Rows joining a cell keep the cell's existing centroids, bit for bit, for
+    /// every centroid they reach without overfilling it, and leave out the ones
+    /// they do not reach: the new cluster is the old cluster.
+    #[test]
+    fn append_keeps_existing_centroids_the_rows_reach() {
+        let sample = two_blob_sample();
+        let mut existing = vec![0.0f32; 3 * SPLIT_DIM];
+        existing[SPLIT_DIM..2 * SPLIT_DIM].fill(10.0);
+        existing[2 * SPLIT_DIM..].fill(-50.0);
+        let n_docs = sample.len() / SPLIT_DIM;
+        let (n_cent, centroids) =
+            append_to_existing_centroids(&existing, &sample, SPLIT_DIM, n_docs, 1, 7);
+        assert_eq!(n_cent, 2, "the centroid no row reaches is left out");
+        assert_eq!(
+            &centroids[..2 * SPLIT_DIM],
+            &existing[..2 * SPLIT_DIM],
+            "reached centroids come back unchanged"
+        );
+    }
+
+    /// A centroid that would take more than one run's worth of new rows is not
+    /// grown: those rows get children trained on them alone, and the overfilled
+    /// centroid is not among the outputs.
+    #[test]
+    fn append_splits_a_centroid_the_rows_would_overfill() {
+        let sample = two_blob_sample();
+        let mut existing = vec![0.0f32; 2 * SPLIT_DIM];
+        existing[SPLIT_DIM..].fill(10.0);
+        let n_docs = sample.len() / SPLIT_DIM;
+        // Six runs of 100 rows: the 500-row blob needs five, the 100-row blob one.
+        let (n_cent, centroids) =
+            append_to_existing_centroids(&existing, &sample, SPLIT_DIM, n_docs, 6, 7);
+        assert_eq!(
+            n_cent, 6,
+            "five children for the overfilled centroid, one kept"
+        );
+        assert!(
+            centroids
+                .chunks_exact(SPLIT_DIM)
+                .all(|c| c != &existing[..SPLIT_DIM]),
+            "the overfilled centroid is replaced by its children"
+        );
+        assert!(
+            centroids
+                .chunks_exact(SPLIT_DIM)
+                .any(|c| c == &existing[SPLIT_DIM..]),
+            "the centroid that fits keeps its value"
+        );
+    }
+
     /// A centroid set that dumps every row into one run (one centroid on
     /// the data, the rest far away) must come back with every run at or
     /// under the bound, growing `n_cent` as needed.
@@ -4193,7 +4568,7 @@ mod tests {
                 rerank_codec: RerankCodec::Sq8Residual,
                 provided_centroids: None,
             };
-            materialized_centroids(&cfg, requested, n_docs, &sample).0
+            materialized_centroids(&cfg, requested, n_docs, &sample, None).0
         };
         let below = mk(CONSOLIDATED_CELL_ROWS_THRESHOLD);
         let above = mk(CONSOLIDATED_CELL_ROWS_THRESHOLD + 1);
@@ -4232,6 +4607,7 @@ mod tests {
             SPLIT_REQUESTED,
             CONSOLIDATED_CELL_ROWS_THRESHOLD,
             &sample,
+            None,
         );
         assert!(
             n_cent >= SPLIT_REQUESTED,
@@ -4295,6 +4671,7 @@ mod tests {
             SKEW_REQUESTED,
             CONSOLIDATED_CELL_ROWS_THRESHOLD,
             &sample,
+            None,
         );
         let mut counts = run_counts(&sample, &centroids, n_cent);
         counts.sort_unstable();
@@ -4304,6 +4681,43 @@ mod tests {
             counts[counts.len() - 1] <= p50 * SKEW_MAX_OVER_P50,
             "largest run over {SKEW_MAX_OVER_P50}x the median {p50}: {counts:?}"
         );
+    }
+
+    /// Rows of the clusters come back whole and in order, from clusters that
+    /// filled their buffer several times, one that never did, and one with no
+    /// rows, all out of one file, and no cluster's buffer outgrows its size.
+    #[test]
+    fn cluster_rows_read_back_in_order_from_one_file() {
+        const RECORD_BYTES: usize = 1_000;
+        const RECORDS: [usize; 4] = [300, 7, 0, 150];
+        let scratch = tempdir().expect("scratch");
+        let mut rows = ClusterRowsFile::create(scratch.path(), RECORDS.len()).expect("create");
+        let mut expected = vec![Vec::new(); RECORDS.len()];
+        for record in 0..RECORDS[0] {
+            for cluster in 0..RECORDS.len() {
+                if record < RECORDS[cluster] {
+                    let bytes = [(record * RECORDS.len() + cluster) as u8; RECORD_BYTES];
+                    rows.buffer_for_row(cluster, RECORD_BYTES)
+                        .expect("buffer")
+                        .extend_from_slice(&bytes);
+                    assert!(
+                        rows.pending[cluster].capacity() <= BUCKET_BUF_SIZE,
+                        "cluster {cluster} holds more than its buffer"
+                    );
+                    expected[cluster].extend_from_slice(&bytes);
+                }
+            }
+        }
+        rows.finish().expect("finish");
+        assert!(
+            rows.pieces[0].len() > 1,
+            "the largest cluster is in several pieces"
+        );
+        for cluster in (0..RECORDS.len()).rev() {
+            let mut read = Vec::new();
+            rows.reader(cluster).read_to_end(&mut read).expect("read");
+            assert_eq!(read, expected[cluster], "cluster {cluster}");
+        }
     }
 
     /// Same inputs and seed produce identical output centroids.
@@ -5047,6 +5461,7 @@ mod tests {
             &subsection_path,
             &stable_ids_path,
             directory.path(),
+            None,
         )
         .expect("streamed materialized build");
         assert_eq!(built.n_docs, rows.len() as u32);

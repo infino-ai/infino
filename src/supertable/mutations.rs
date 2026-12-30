@@ -250,6 +250,12 @@ impl MutationError {
         }
     }
 
+    /// True when the mutation's append phase cannot tell whether it published
+    /// the update's rows: they may be in the table.
+    pub(crate) fn is_outcome_unknown(&self) -> bool {
+        matches!(self, MutationError::AppendPhase(e) if e.is_outcome_unknown())
+    }
+
     /// The over-budget message if a budget-refused predicate eval caused this,
     /// else `None`. The append phase isn't budget-gated, so it never carries one.
     pub(crate) fn over_budget(&self) -> Option<&str> {
@@ -388,6 +394,16 @@ impl CommitError {
         match self {
             CommitError::AppendFlush(b) => b.is_conflict(),
             CommitError::PartialCommit { cause, .. } => cause.is_conflict(),
+        }
+    }
+
+    /// True when the commit cannot tell whether its append flush, or the
+    /// mutation it stopped at, published: those rows may be in the table. On
+    /// `PartialCommit` this reports the cause of the stop.
+    pub(crate) fn is_outcome_unknown(&self) -> bool {
+        match self {
+            CommitError::AppendFlush(b) => matches!(b, BuildError::OutcomeUnknown(_)),
+            CommitError::PartialCommit { cause, .. } => cause.is_outcome_unknown(),
         }
     }
 

@@ -1496,6 +1496,8 @@ pub struct FtsBuilder {
     /// instead of reading the accumulator (the compaction merge). Empty
     /// for every other build.
     sorted_inputs: Vec<SortedInput>,
+    /// The budget the merge of `sorted_inputs` charges its buffers to.
+    merge_budget: Option<Arc<ConnectionMemoryBudget>>,
     /// Where each written term's facts go — its document frequency, score
     /// bound, dictionary entry and best documents — when a caller wants
     /// them as the blob is written rather than read back from it.
@@ -2161,6 +2163,7 @@ impl FtsBuilder {
             run_scratch: Vec::new(),
             doc_map: None,
             sorted_inputs: Vec::new(),
+            merge_budget: None,
             head_sink: None,
             head_depth: 0,
         }
@@ -2176,8 +2179,13 @@ impl FtsBuilder {
         self.head_depth = depth;
     }
 
-    pub(crate) fn set_sorted_inputs(&mut self, inputs: Vec<SortedInput>) {
+    pub(crate) fn set_sorted_inputs(
+        &mut self,
+        inputs: Vec<SortedInput>,
+        budget: Option<Arc<ConnectionMemoryBudget>>,
+    ) {
         self.sorted_inputs = inputs;
+        self.merge_budget = budget;
     }
 
     /// Override the per-column in-RAM accumulator budget. Once a
@@ -3336,6 +3344,7 @@ impl FtsBuilder {
             run_scratch: _,
             doc_map,
             sorted_inputs: _,
+            merge_budget: _,
             mut head_sink,
             head_depth,
             lane_mode: _,
@@ -3507,6 +3516,7 @@ impl FtsBuilder {
             run_scratch: _,
             doc_map,
             sorted_inputs,
+            merge_budget,
             mut head_sink,
             head_depth,
             lane_mode: _,
@@ -3677,6 +3687,7 @@ impl FtsBuilder {
                 let workers = merge_column(
                     &sorted_inputs,
                     orig_col_idx as u32,
+                    merge_budget.as_ref(),
                     || {
                         let profile = FinishProfile {
                             enabled: profiling,
@@ -3711,6 +3722,7 @@ impl FtsBuilder {
                             head: scratch.head.clone(),
                         })
                     },
+                    MergedTerm::held_bytes,
                     |term, mut merged| {
                         n_emitted += 1;
                         write_term(
@@ -5112,6 +5124,16 @@ struct MergedTerm {
     body: Vec<u8>,
     positions: Vec<u8>,
     head: HeadOut,
+}
+
+impl MergedTerm {
+    /// Heap bytes the term holds while it waits to be written.
+    fn held_bytes(&self) -> usize {
+        self.body.capacity()
+            + self.positions.capacity()
+            + self.head.facts.capacity()
+            + self.head.buckets.capacity() * size_of::<(u8, u32)>()
+    }
 }
 
 /// What [`encode_term`] made of one term. A body sits in the scratch's

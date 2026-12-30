@@ -85,6 +85,7 @@ use crate::{
         OpenOptions,
         builder::{BuilderOptions, FLAGS_COLUMN, FtsConfig, VectorConfig},
         fts::list_terms::{is_string_list, list_index_refusal},
+        reader::IdSidecar,
         vector::layout::VectorLayout,
     },
     supertable::{
@@ -110,19 +111,27 @@ use crate::{
     supertable::manifest::SuperfileEntry,
 };
 
-/// Sorted reverse index for one gapped user superfile (#556): `ids` ascending
-/// and deduped (ties broken by local so a repeated id keeps its SMALLEST local
-/// — first-wins in Parquet row order, matching the pre-cache full scan), with
-/// `locals[i]` the local Parquet row for `ids[i]`. Parallel arrays rather than
-/// a hashmap so resident cost is ~20 B/row (≈half a hash) and the build is a
-/// sort (bandwidth-bound). Any budget reservation rides along and releases on
-/// drop when the entry is evicted.
-pub(crate) struct GappedPlacementIndex {
+/// How the rows of one gapped user superfile (#556) are found by id. Both give
+/// the lowest local row of a repeated id: first-wins in Parquet row order.
+pub(crate) enum GappedPlacementIndex {
+    /// The file's packed id sidecar passed its checks and is searched in the
+    /// file. The cell stays empty while the file is on local disk or in memory;
+    /// once a lookup finds it is not, it keeps the sidecar, a few bytes a row,
+    /// so that later ones do not fetch it again.
+    Packed(OnceCell<IdSidecar>),
+    /// Every id and its row, for a file without a usable packed sidecar.
+    Sorted(SortedPlacementIndex),
+}
+
+/// `ids` ascending and deduped, with `locals[i]` the local Parquet row for
+/// `ids[i]`. Parallel arrays rather than a hashmap so resident cost is ~20
+/// B/row (≈half a hash) and the build is a sort (bandwidth-bound).
+pub(crate) struct SortedPlacementIndex {
     ids: Vec<i128>,
     locals: Vec<u32>,
 }
 
-impl GappedPlacementIndex {
+impl SortedPlacementIndex {
     pub(crate) fn new(ids: Vec<i128>, locals: Vec<u32>) -> Self {
         Self { ids, locals }
     }
@@ -140,11 +149,11 @@ impl GappedPlacementIndex {
 pub(crate) type GappedPlacementCell = Arc<OnceCell<Arc<GappedPlacementIndex>>>;
 
 /// Read-time reverse-lookup cache backing scalar projection over gapped user
-/// superfiles (#556). One immutable sorted index per (immutable) superfile uri.
+/// superfiles (#556). One immutable index per (immutable) superfile uri.
 /// Pruned MONOTONICALLY to the live read set: only a manifest generation at
 /// least as new as the last prune may evict, so an older concurrent snapshot
 /// (MVCC) never drops maps a newer one just built — which would thrash rebuilds
-/// under load. The interim of a write-time on-disk index.
+/// under load.
 #[derive(Default)]
 pub(crate) struct GappedIdPlacementCache {
     pub(crate) entries: HashMap<SuperfileUri, GappedPlacementCell>,
@@ -702,6 +711,9 @@ pub struct SupertableOptions {
     /// files. Shared by every copy of the options, as the flag above.
     #[cfg(test)]
     pub(crate) writes_json_path_without_positions: Arc<std::sync::atomic::AtomicBool>,
+    /// Term index slice size for tests, so a few hundred titles make a layer too big for commits.
+    #[cfg(test)]
+    pub(crate) term_index_slice_target_bytes: Option<usize>,
     /// Single-slot cache for the user table's fp32 fine centroids, hydrated
     /// once per manifest generation from the FULL manifest parts on the
     /// first stripped-summary rescore (consumers open with routing parts,
@@ -1099,6 +1111,8 @@ impl SupertableOptions {
             writes_without_flag_index: Arc::default(),
             #[cfg(test)]
             writes_json_path_without_positions: Arc::default(),
+            #[cfg(test)]
+            term_index_slice_target_bytes: None,
             user_centroid_cache: Arc::new(TokioMutex::new(None)),
             prepopulate_cache_on_commit: true,
             partition_strategy: None,
@@ -1338,6 +1352,10 @@ impl SupertableOptions {
             pool: Some(Arc::clone(&self.writer_pool)),
             spill_to_disk: true,
             scratch_root: self.disk_cache.as_ref().map(|c| c.run_scratch_dir()),
+            #[cfg(test)]
+            slice_target_bytes: self
+                .term_index_slice_target_bytes
+                .unwrap_or(BuildPolicy::default().slice_target_bytes),
             ..BuildPolicy::default()
         }
     }

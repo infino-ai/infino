@@ -71,8 +71,10 @@ mydb/                                     database root (the connect() path)
 │   │                                     one per part whose rollups pass the inline cap,
 │   │                                     named by the part's list entry
 │   │       ├ stores : the part's per-column bounds and null counts, folded over its
-│   │       │          superfiles, as one Arrow IPC batch, after a header with the part's id
-│   │       └ used   : the list-level pruner and the commit's fold of the latest part;
+│   │       │          superfiles, as one Arrow IPC batch, and per full-text column its
+│   │       │          term range and token totals as JSON, after a header with the
+│   │       │          part's id (version 1, bounds alone, still read)
+│   │       └ used   : the list-level pruner, full-text scoring, the commit's fold of the latest part;
 │   │                  a handle reads each once, so the list a commit rewrites stays
 │   │                  small however wide the table
 │   │
@@ -196,7 +198,7 @@ Anchored by symbol so they survive line moves:
 | `data/<stem>-<uuid>.sf.parquet` name (source-named) | `SuperfileEntry::storage_path`, `superfile_stem` | [src/supertable/manifest/mod.rs](../../src/supertable/manifest/mod.rs) |
 | manifest-part Avro schema (`superfiles[].uri`, summaries) | `SuperfileEntry` schema | [src/supertable/manifest/part.rs](../../src/supertable/manifest/part.rs) |
 | `manifest-summaries/summ-<hash>.bin` name and layout: header with the part's id, superfile ids, directory, one IPC batch per column type | `MANIFEST_SUMMARIES_DIR`, `summaries_uri`, `SummariesSection` | [src/supertable/manifest/summaries.rs](../../src/supertable/manifest/summaries.rs) |
-| `manifest-rollups/roll-<hash>.bin` name and layout: header with the part's id, the rollups as one IPC batch; the inline cap | `MANIFEST_ROLLUPS_DIR`, `rollups_uri`, `INLINE_ROLLUPS_MAX_BYTES`, `encode`, `parse` | [src/supertable/manifest/rollups.rs](../../src/supertable/manifest/rollups.rs) |
+| `manifest-rollups/roll-<hash>.bin` name and layout: header with the part's id, the bounds as one IPC batch, the full-text facts as JSON; the inline cap | `MANIFEST_ROLLUPS_DIR`, `rollups_uri`, `INLINE_ROLLUPS_MAX_BYTES`, `encode`, `parse` | [src/supertable/manifest/rollups.rs](../../src/supertable/manifest/rollups.rs) |
 | `wal/mutations/` state-doc + `.arrow` sidecar | `WAL_DIR`, `WalStore` | [src/supertable/wal/persistence.rs](../../src/supertable/wal/persistence.rs) |
 | `superfiles/<id>.tombstones` sidecar paths | `SUPERFILES_DIR`, `tombstones_path` | [src/supertable/wal/persistence.rs](../../src/supertable/wal/persistence.rs) |
 | tombstone binary format (`INFTOMB\0` + RoaringBitmap) | `MAGIC`, layout doc | [src/supertable/wal/tombstones_codec.rs](../../src/supertable/wal/tombstones_codec.rs) |

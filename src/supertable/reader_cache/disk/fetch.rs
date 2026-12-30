@@ -30,7 +30,7 @@ use futures::{
 use memmap2::Mmap;
 use tokio::{
     io::{AsyncSeekExt, AsyncWriteExt},
-    sync::oneshot,
+    sync::{AcquireError, OwnedSemaphorePermit, oneshot},
     task::{JoinHandle, JoinSet, spawn_blocking},
     time::sleep,
 };
@@ -45,7 +45,7 @@ use crate::{
     superfile::{
         BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource, ReadError,
         format::{footer, kv},
-        reader::{DEFAULT_TAIL_SPECULATIVE_BYTES, OpenOptions, SuperfileReader},
+        reader::{DEFAULT_TAIL_SPECULATIVE_BYTES, OpenOptions, SuperfileReader, Vectors},
     },
     supertable::{
         StorageRangeSource,
@@ -140,13 +140,15 @@ impl DiskCacheStore {
 
     /// [`Self::open_cached_entry`] for a copy at [`Self::hole_path`]: opened the way its fill left
     /// it, with the vector blob read through a block cache over the superfile's `.blocks` file, and
-    /// charged its size minus the hole. The hole's range comes from the copy's own footer.
+    /// charged its size minus the hole. The hole's range comes from the copy's own footer. The
+    /// vector index is opened as `vectors` says.
     pub(crate) async fn open_holed_entry(
         self: &Arc<Self>,
         uri: &SuperfileUri,
         size: u64,
         storage_key: &str,
         fetch_storage: Arc<dyn StorageProvider>,
+        vectors: Vectors,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let (mmap, bytes) =
             mmap_readonly_with_handle(&self.hole_path(uri)).map_err(DiskCacheError::Io)?;
@@ -174,7 +176,7 @@ impl DiskCacheStore {
             SourceLayout::ALL_ALIGNED,
         );
 
-        self.holed_mmap_entry(mmap, bytes, hole, vector_source, size)
+        self.holed_mmap_entry(mmap, bytes, hole, vector_source, size, vectors)
             .await
     }
 
@@ -190,6 +192,7 @@ impl DiskCacheStore {
         (hole_start, hole_len): (u64, u64),
         vector_source: Arc<BlockCachedSource>,
         size: u64,
+        vectors: Vectors,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let source: Arc<dyn LazyByteSource> = Arc::new(HoleFallbackSource {
             local: Arc::new(BytesLazyByteSource::new(bytes.clone())),
@@ -197,8 +200,7 @@ impl DiskCacheStore {
             hole_len,
             fallback: Arc::clone(&vector_source),
         });
-        let mut reader =
-            SuperfileReader::open_lazy_with(source, OpenOptions { verify_crc: false }).await?;
+        let mut reader = SuperfileReader::open_lazy_as(source, vectors).await?;
         reader.install_resident_parquet(bytes, (hole_start, hole_len))?;
 
         let charge = if vector_source.owns_accounting() {
@@ -592,7 +594,8 @@ impl DiskCacheStore {
 
     /// Tier 4: fetch from the object store, the one place a fetch shape is chosen. A
     /// [`ReadIntent::Load`] downloads the whole file and mmaps it. `Warm` and `Stream` follow the
-    /// configured cold-fetch mode; only `Warm` lets a lazy open start a background fill.
+    /// configured cold-fetch mode; only `Warm` lets a lazy open start a background fill. A lazy
+    /// open opens the vector index as `vectors` says; the others map the whole file and always do.
     pub(crate) async fn fetch_from_source(
         self: &Arc<Self>,
         uri: &SuperfileUri,
@@ -600,6 +603,7 @@ impl DiskCacheStore {
         intent: ReadIntent,
         offsets: Option<&SubsectionOffsets>,
         storage: Option<&Arc<dyn StorageProvider>>,
+        vectors: Vectors,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let fetch_storage = self.resolve_storage(storage);
 
@@ -624,6 +628,7 @@ impl DiskCacheStore {
                     offsets,
                     fetch_storage,
                     allow_background_fill,
+                    vectors,
                 )
                 .await
             }
@@ -791,6 +796,8 @@ impl DiskCacheStore {
     /// the file find it in the cache. Opening the file again for each read
     /// would cost every read the footer and column metadata over again,
     /// hundreds of small range reads a file.
+    ///
+    /// The vector index is opened as `vectors` says.
     pub(crate) async fn cold_fetch_lazy(
         self: &Arc<Self>,
         uri: &SuperfileUri,
@@ -798,6 +805,7 @@ impl DiskCacheStore {
         offsets: Option<&SubsectionOffsets>,
         fetch_storage: Arc<dyn StorageProvider>,
         allow_background_fill: bool,
+        vectors: Vectors,
     ) -> Result<Arc<CachedEntry>, DiskCacheError> {
         let storage_uri = storage_key.to_owned();
         // A Warm open reserves the whole file, which can evict other files. If the budget can
@@ -865,11 +873,7 @@ impl DiskCacheStore {
             // whole-superfile range reads, defeating the lazy/open-batch
             // path. Eager cache promotion can still verify when it
             // materializes the full superfile.
-            let lazy_reader = SuperfileReader::open_lazy_with(
-                Arc::clone(&source),
-                OpenOptions { verify_crc: false },
-            )
-            .await?;
+            let lazy_reader = SuperfileReader::open_lazy_as(Arc::clone(&source), vectors).await?;
             (lazy_reader, total_size, whole_file, block_source_arc)
         } else {
             // Unknown-size path: avoid the cold-open HEAD round-trip.
@@ -889,6 +893,7 @@ impl DiskCacheStore {
                     &fetch_storage,
                     !allow_background_fill,
                     &mut unadmitted,
+                    vectors,
                 )
                 .await?;
             let whole_file = self
@@ -904,6 +909,7 @@ impl DiskCacheStore {
                     &fetch_storage,
                     true,
                     &mut unadmitted,
+                    vectors,
                 )
                 .await?
             } else {
@@ -965,6 +971,7 @@ impl DiskCacheStore {
         fetch_storage: &Arc<dyn StorageProvider>,
         owns_accounting: bool,
         unadmitted: &mut UnadmittedBlockSources<'_>,
+        vectors: Vectors,
     ) -> Result<(SuperfileReader, u64, Arc<BlockCachedSource>), DiskCacheError> {
         let range_src: Arc<dyn LazyByteSource> = Arc::new(StorageRangeSource::with_unknown_size(
             Arc::clone(fetch_storage),
@@ -981,9 +988,7 @@ impl DiskCacheStore {
         );
         unadmitted.sources.push(Arc::clone(&block_source));
         let source: Arc<dyn LazyByteSource> = Arc::clone(&block_source) as Arc<dyn LazyByteSource>;
-        let lazy_reader =
-            SuperfileReader::open_lazy_with(Arc::clone(&source), OpenOptions { verify_crc: false })
-                .await?;
+        let lazy_reader = SuperfileReader::open_lazy_as(Arc::clone(&source), vectors).await?;
         let size = source.size();
         Ok((lazy_reader, size, block_source))
     }
@@ -1601,6 +1606,8 @@ fn reserve_fill_chunk(
 
 /// Whether a download chunk of `bytes` has memory now, as [`reserve_fill_chunk`] would find it.
 fn fill_chunk_fits(store: &DiskCacheStore, bytes: u64) -> bool {
+    #[cfg(test)]
+    store.fill_memory_checks.fetch_add(1, Ordering::Relaxed);
     fill_budget_allows(store, bytes, ConnectionMemoryBudget::fits_background)
 }
 
@@ -1703,9 +1710,61 @@ impl Drop for FillExit {
     }
 }
 
+/// Wait for memory for the first chunk, then a download slot, so a download a merge holds back
+/// takes no slot. One waiter per slot polls; the rest queue in order. `None` once unwanted.
+async fn wait_for_memory_then_slot(
+    weak_store: &Weak<DiskCacheStore>,
+    uri: &SuperfileUri,
+    fill: &BackgroundFill,
+    bytes: u64,
+) -> Result<Option<(Arc<DiskCacheStore>, OwnedSemaphorePermit)>, DiskCacheError> {
+    let wanted = || {
+        weak_store
+            .upgrade()
+            .filter(|store| store.fill_can_install(uri, fill))
+    };
+    let Some((waiters, slots)) = wanted().map(|store| {
+        (
+            Arc::clone(&store.fill_memory_waiters),
+            Arc::clone(&store.prefetch_semaphore),
+        )
+    }) else {
+        return Ok(None);
+    };
+    // A download nobody wants any more leaves this queue only at its front, costing its task's
+    // memory until then.
+    let _waiting = waiters.acquire_owned().await.map_err(semaphore_closed)?;
+    loop {
+        let Some(store) = wanted() else {
+            return Ok(None);
+        };
+        if !fill_chunk_fits(&store, bytes) {
+            drop(store);
+            sleep(FILL_MEMORY_RETRY_INTERVAL).await;
+            continue;
+        }
+        drop(store);
+        let slot = Arc::clone(&slots)
+            .acquire_owned()
+            .await
+            .map_err(semaphore_closed)?;
+        let Some(store) = wanted() else {
+            return Ok(None);
+        };
+        // Memory taken while the slot was waited for: give the slot back and wait again.
+        if fill_chunk_fits(&store, bytes) {
+            return Ok(Some((store, slot)));
+        }
+    }
+}
+
+fn semaphore_closed(error: AcquireError) -> DiskCacheError {
+    DiskCacheError::SuperfileOpen(format!("prefetch semaphore closed: {error}"))
+}
+
 /// The background download of a file (see [`BackgroundFill`]), step by step:
 /// 1. wait until no query holds the file, or `defer` runs out;
-/// 2. wait for a download slot, then for memory for its first chunk;
+/// 2. wait for memory for its first chunk, then for a download slot;
 /// 3. reserve what the file's entry has not reserved already: the file minus its vector blob when
 ///    `skip_vec` leaves the blob in the block cache (see [`HoleFallbackSource`]);
 /// 4. download, pausing while a query reads the file inside `defer`;
@@ -1734,35 +1793,19 @@ async fn lazy_background_fill(
     if !store.fill_can_install(uri, fill) {
         return Ok(());
     }
-    let semaphore = Arc::clone(&store.prefetch_semaphore);
-    drop(store);
-    let _prefetch_permit = semaphore.acquire_owned().await.map_err(|error| {
-        DiskCacheError::SuperfileOpen(format!("prefetch semaphore closed: {error}"))
-    })?;
-    let Some(store) = weak_store.upgrade() else {
-        return Ok(());
-    };
-    // Cancelled while it waited, or a whole copy landed: reserve nothing.
-    if !store.fill_can_install(uri, fill) {
-        return Ok(());
-    }
     let chunk_bytes = store.config.cold_fetch_chunk_bytes.max(1);
     let first_chunk = first_fetch_bytes(size, chunk_bytes, skip_vec);
     if !fill_chunk_could_fit(&store, first_chunk) {
         return Err(DiskCacheError::FillOverMemoryBudget);
     }
-    // Wait for memory before reserving disk, since reserving disk can evict other files. Hold the
-    // store weakly while waiting, so dropping the table ends the download. Failing instead would
-    // leave the file to range reads until a later read restarts the download.
-    let mut store = store;
-    while !fill_chunk_fits(&store, first_chunk) {
-        drop(store);
-        sleep(FILL_MEMORY_RETRY_INTERVAL).await;
-        store = match weak_store.upgrade() {
-            Some(store) if store.fill_can_install(uri, fill) => store,
-            _ => return Ok(()),
-        };
-    }
+    drop(store);
+    // Wait for memory before reserving disk, since reserving disk can evict other files. Failing
+    // instead would leave the file to range reads until a later read restarts the download.
+    let Some((store, _prefetch_permit)) =
+        wait_for_memory_then_slot(weak_store, uri, fill, first_chunk).await?
+    else {
+        return Ok(());
+    };
     // From here the idle cap keeps the file's entry, so the entry's Warm reservation covers the
     // download (see `reclaimable_lazy_entry`). With no entry, nobody has the file open: the
     // download reserves the whole file it will leave on disk, from free space only.
@@ -1823,9 +1866,8 @@ async fn lazy_background_fill(
             // first unwritten chunk. The store is dropped here, so it is not held while parked.
             BackgroundFillOutcome::Paused => {}
             BackgroundFillOutcome::Abandoned => return Ok(()),
-            // Wait without holding the store, so dropping the table ends the download. No
-            // deadline: queries give memory back when they finish, and giving up would throw
-            // away the chunks already written.
+            // Wait without the store, so dropping the table ends it; keep the slot to bound partial
+            // files. No deadline: memory comes back, and giving up would discard written chunks.
             BackgroundFillOutcome::ShortOfMemory => {
                 drop(store);
                 sleep(FILL_MEMORY_RETRY_INTERVAL).await;
@@ -1846,12 +1888,24 @@ async fn lazy_background_fill(
     } else {
         store.cache_path(uri)
     };
+    // Without its vector blob a copy can't take a whole copy's landing check below: give it the
+    // same checks, the vector blob aside.
+    if holed && store.config.crc_verification.verifies_on_landing() {
+        let (_, mapped) = mmap_readonly_with_handle(tmp)?;
+        SuperfileReader::check_without_vectors(mapped)?;
+    }
 
     // No entry holds the file: leave the download on disk, and the next read opens it from there.
     // The lazy entry's footer is already decoded: the swapped-in reader shares it.
-    let Some((block_source, lazy_footer)) = store.cached.get(uri).and_then(|entry| {
+    let Some((block_source, lazy_footer, vectors)) = store.cached.get(uri).and_then(|entry| {
         let source = entry.block_source().cloned()?;
-        Some((source, (!holed).then(|| entry.reader.parquet_metadata())))
+        let footer = (!holed).then(|| entry.reader.parquet_metadata());
+        // A file read only for its rows so far stays without its vector index.
+        let vectors = match entry.reader.vectors_opened() {
+            true => Vectors::Open,
+            false => Vectors::Skip,
+        };
+        Some((source, footer, vectors))
     }) else {
         // Check the bytes as an install would: a file under the cache name has always passed.
         if !holed && store.config.crc_verification.verifies_on_landing() {
@@ -1875,7 +1929,7 @@ async fn lazy_background_fill(
         // local.
         Some(hole) => {
             store
-                .holed_mmap_entry(mmap_arc, mapped, hole, block_source, size)
+                .holed_mmap_entry(mmap_arc, mapped, hole, block_source, size, vectors)
                 .await?
         }
         None => {
@@ -2129,6 +2183,7 @@ mod tests {
     use tracing::Level;
 
     use crate::{
+        config::CrcVerification,
         memory::{ConnectionMemoryBudget, Reservation},
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
@@ -2194,6 +2249,12 @@ mod tests {
 
     /// Memory retries a waiting download makes before a test checks it is still waiting.
     const MEMORY_RETRIES_WATCHED: u32 = 3;
+
+    /// Downloads waiting to start behind one slot in the polling test.
+    const QUEUED_DOWNLOADS: usize = 3;
+
+    /// Retry intervals over which the polling test counts memory checks.
+    const POLL_WINDOW_RETRIES: u32 = 6;
 
     /// Bytes a fill test reserves, and the size of the file it pretends to fill.
     const RESERVED_BYTES: u64 = 4096;
@@ -2665,8 +2726,20 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0, "nothing stays charged");
     }
 
+    /// Wait until a download waiting to start has checked for memory.
+    async fn until_a_download_waits_for_memory(store: &DiskCacheStore) {
+        timeout(READ_DEADLINE, async {
+            while store.fill_memory_checks.load(Ordering::Relaxed) == 0 {
+                sleep(FILL_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("the download waits for memory");
+    }
+
     /// A query holds the memory a download needs to start. The file still opens Warm, the
-    /// download waits without reserving disk or fetching, and finishes once the query lets go.
+    /// download waits without its download slot, reserving disk or fetching, and finishes once
+    /// the query lets go.
     #[tokio::test]
     async fn a_download_waits_for_memory_to_start_and_then_finishes() {
         let budget = ConnectionMemoryBudget::with_limit(BUDGET_FOR_ONE_CHUNK);
@@ -2682,21 +2755,57 @@ mod tests {
             "a busy budget still opens Warm: the download runs later"
         );
         drop(entry);
-        // It waits holding the store's only download slot.
-        timeout(READ_DEADLINE, async {
-            while store.prefetch_semaphore.available_permits() > 0 {
-                sleep(FILL_POLL_INTERVAL).await;
-            }
-        })
-        .await
-        .expect("the download takes its slot");
+        until_a_download_waits_for_memory(&store).await;
         sleep(FILL_MEMORY_RETRY_INTERVAL * MEMORY_RETRIES_WATCHED).await;
+        assert_eq!(
+            store.prefetch_semaphore.available_permits(),
+            1,
+            "it waits without the store's only download slot, so downloads that fit can start"
+        );
         let fill = fill_of(&store, &uri);
         assert!(fill.failed_at_us.get().is_none(), "it waits, not fails");
         assert_eq!(fill.reserved.load(Ordering::Acquire), 0, "no disk reserved");
         assert_eq!(first_chunks_since(&recording, from), 0, "no download GET");
 
         drop(query);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("the download finishes");
+        assert!(store.is_mmap_promoted(&uri), "the download lands");
+        assert_eq!(budget.used_bytes(), 0, "every chunk is given back");
+    }
+
+    /// A merge holds the whole memory budget. The file still opens Warm, and the download waits
+    /// for the merge, without its download slot, instead of being dropped, then lands once the
+    /// merge lets go.
+    #[tokio::test]
+    async fn a_download_waits_for_a_merge_and_then_finishes() {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_FOR_ONE_CHUNK);
+        let (_dir, store, recording) = memory_budgeted_store(&budget);
+        let (uri, _) = put_tiny_superfile(&recording).await;
+        let merge = budget.charge(budget.limit().expect("bounded"));
+
+        warm_open(&store, &uri).await;
+        let entry = store.cached.get(&uri).expect("the file is cached");
+        assert!(
+            matches!(entry.accounting, EntryAccounting::Eager),
+            "a merge running still opens Warm: the download runs after it"
+        );
+        drop(entry);
+        until_a_download_waits_for_memory(&store).await;
+        sleep(FILL_MEMORY_RETRY_INTERVAL * MEMORY_RETRIES_WATCHED).await;
+        assert!(
+            fill_of(&store, &uri).failed_at_us.get().is_none(),
+            "it waits, not fails"
+        );
+        assert_eq!(
+            store.prefetch_semaphore.available_permits(),
+            1,
+            "it waits without its download slot, which the merge may hold up for its whole run"
+        );
+
+        drop(merge);
         store
             .wait_until_fills_settled(PROMOTE_TIMEOUT)
             .await
@@ -2781,6 +2890,11 @@ mod tests {
         .expect("the download waits for memory without holding the store");
         // Let it retry a few times while the query still holds the memory.
         sleep(FILL_MEMORY_RETRY_INTERVAL * MEMORY_RETRIES_WATCHED).await;
+        assert_eq!(
+            store.prefetch_semaphore.available_permits(),
+            0,
+            "it keeps its slot, so partly written files stay bounded by the slots"
+        );
         assert!(
             fill_of(&store, &uri).failed_at_us.get().is_none(),
             "the download keeps waiting instead of failing"
@@ -2801,6 +2915,123 @@ mod tests {
             "no chunk downloaded twice: {fetched:?}"
         );
         assert_eq!(fetched.len() as u64, size.div_ceil(DOWNLOAD_CHUNK_BYTES));
+        assert_eq!(budget.used_bytes(), 0, "every chunk is given back");
+    }
+
+    /// One slot, memory held, three downloads waiting: only one polls memory, and all three land
+    /// in queue order once memory comes back.
+    #[tokio::test]
+    async fn downloads_waiting_to_start_poll_one_per_slot_and_start_in_order() {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_FOR_ONE_CHUNK);
+        let (_dir, store, recording) = memory_budgeted_store(&budget);
+        let mut files = Vec::new();
+        for _ in 0..QUEUED_DOWNLOADS {
+            files.push(put_tiny_superfile(&recording).await.0);
+        }
+        let query = query_holding_its_share(&budget);
+        for uri in &files {
+            warm_open(&store, uri).await;
+            // Let this download take its place in the queue before the next one opens.
+            sleep(FILL_MEMORY_RETRY_INTERVAL).await;
+        }
+        until_a_download_waits_for_memory(&store).await;
+
+        let checks_before = store.fill_memory_checks.load(Ordering::Relaxed);
+        sleep(FILL_MEMORY_RETRY_INTERVAL * POLL_WINDOW_RETRIES).await;
+        let checks = store.fill_memory_checks.load(Ordering::Relaxed) - checks_before;
+        assert!(
+            (1..2 * POLL_WINDOW_RETRIES as usize).contains(&checks),
+            "one download per slot checks memory: {checks} checks in {POLL_WINDOW_RETRIES} retries"
+        );
+
+        drop(query);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("every download finishes");
+        let first_gets: Vec<usize> = files
+            .iter()
+            .map(|uri| {
+                recording
+                    .ranges_containing("")
+                    .iter()
+                    .position(|(key, range)| {
+                        key.ends_with(&uri.storage_path())
+                            && range.start == 0
+                            && range.end == DOWNLOAD_CHUNK_BYTES
+                    })
+                    .expect("each download fetches its first chunk")
+            })
+            .collect();
+        assert!(
+            first_gets.is_sorted(),
+            "downloads start in the order they queued: {first_gets:?}"
+        );
+        assert!(files.iter().all(|uri| store.is_mmap_promoted(uri)));
+        assert_eq!(budget.used_bytes(), 0, "every chunk is given back");
+    }
+
+    /// One slot: a download parked on memory keeps it, so a second file waits instead of starting
+    /// another partial file. Once memory comes back, both finish in order.
+    #[tokio::test]
+    async fn a_download_parked_midway_holds_the_next_one_back_and_finishes_first() {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_FOR_ONE_CHUNK);
+        let (_dir, store, recording) = memory_budgeted_store(&budget);
+        let (first, _) = put_tiny_superfile(&recording).await;
+        let (second, _) = put_tiny_superfile(&recording).await;
+        let permit = hold_fill_slot(&store).await;
+        warm_open(&store, &first).await;
+        // Hold the first download's second chunk in flight, past its first one.
+        recording.pause_read_after(1);
+        drop(permit);
+        until_a_read_is_paused(&recording).await;
+        let query = query_holding_its_share(&budget);
+        recording.resume();
+        timeout(READ_DEADLINE, async {
+            while Arc::strong_count(&store) > 1 {
+                sleep(FILL_POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .expect("the first download parks on memory");
+
+        warm_open(&store, &second).await;
+        sleep(FILL_MEMORY_RETRY_INTERVAL * MEMORY_RETRIES_WATCHED).await;
+        assert_eq!(
+            store.prefetch_semaphore.available_permits(),
+            0,
+            "the parked download keeps the only slot"
+        );
+        // Where in the order of all GETs each of a file's reads came; `first_chunk` keeps only
+        // its download's first chunk, which no open reads.
+        let reads = |uri: &SuperfileUri, first_chunk: bool| {
+            recording
+                .ranges_containing("")
+                .iter()
+                .enumerate()
+                .filter(|(_, (key, range))| {
+                    key.ends_with(&uri.storage_path())
+                        && (!first_chunk || (range.start == 0 && range.end == DOWNLOAD_CHUNK_BYTES))
+                })
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            reads(&second, true).is_empty(),
+            "the second has not started"
+        );
+
+        drop(query);
+        store
+            .wait_until_fills_settled(PROMOTE_TIMEOUT)
+            .await
+            .expect("both downloads finish");
+        assert!(store.is_mmap_promoted(&first) && store.is_mmap_promoted(&second));
+        let (first_at, second_at) = (reads(&first, false), reads(&second, true));
+        assert!(
+            first_at.last() < second_at.first(),
+            "the parked download finishes before the next starts: {first_at:?} {second_at:?}"
+        );
         assert_eq!(budget.used_bytes(), 0, "every chunk is given back");
     }
 
@@ -3141,6 +3372,65 @@ mod tests {
         assert!(fill.failed_at_us.get().is_some(), "it failed");
         assert_eq!(leftover_tempfiles(&store), 0);
         store.assert_budget_consistent();
+    }
+
+    /// A copy missing its vector blob gets a whole copy's landing checks, the vector blob aside: a
+    /// clean one lands with its hole and one with a corrupt full-text byte does not, while with the
+    /// checks off the corrupt one lands unchecked.
+    #[tokio::test]
+    async fn a_holed_copy_gets_a_whole_copys_landing_checks() {
+        let clean = tiny_text_vector_superfile_bytes();
+        let corrupt = flip_a_byte_only_crcs_notice(&clean);
+        for (policy, bytes, lands) in [
+            (CrcVerification::Auto, corrupt.clone(), false),
+            (CrcVerification::Auto, clean, true),
+            (CrcVerification::Never, corrupt, true),
+        ] {
+            let (_dir, store, _storage) = recording_store_with(None, |cfg| {
+                cfg.cold_fetch_mode = ColdFetchMode::LazyForegroundWithBackgroundFill;
+                cfg.crc_verification = policy;
+            });
+            let uri = SuperfileUri::new_v4();
+            put_superfile(&store, &uri, bytes).await;
+            drop(
+                store
+                    .open_for_query(&uri, &uri.storage_path(), None, None, ReadIntent::Warm)
+                    .await
+                    .expect("warm open"),
+            );
+            store
+                .wait_until_fills_settled(PROMOTE_TIMEOUT)
+                .await
+                .expect("the download ends");
+            assert_eq!(
+                store.hole_path(&uri).exists(),
+                lands,
+                "{policy:?}: lands {lands}"
+            );
+            assert!(!store.cache_path(&uri).exists(), "never as a whole copy");
+            assert_eq!(leftover_tempfiles(&store), 0);
+            store.assert_budget_consistent();
+        }
+    }
+
+    /// `bytes` with one byte of its full-text blob flipped that an open without checks reads
+    /// clean: damage only the section CRCs notice.
+    fn flip_a_byte_only_crcs_notice(bytes: &Bytes) -> Bytes {
+        let kv_map = footer::read_kv_metadata(bytes).expect("key-value metadata");
+        let at = |key: &str| kv_map[key].parse::<usize>().expect("an offset");
+        let fts = at(kv::FTS_OFFSET)..at(kv::FTS_OFFSET) + at(kv::FTS_LENGTH);
+        fts.into_iter()
+            .map(|at| {
+                let mut flipped = bytes.to_vec();
+                flipped[at] ^= 0xff;
+                Bytes::from(flipped)
+            })
+            .find(|flipped| {
+                SuperfileReader::open_with(flipped.clone(), OpenOptions { verify_crc: false })
+                    .is_ok()
+                    && SuperfileReader::check_without_vectors(flipped.clone()).is_err()
+            })
+            .expect("a byte only the CRCs notice")
     }
 
     /// A download landing on disk replaces an older copy under the other name, so no file is left
@@ -3585,7 +3875,14 @@ mod tests {
         let size = bytes.len() as u64;
         seed_cache_file(&store, &uri, &bytes);
         let stranger = store
-            .fetch_from_disk_cache(&uri, &uri.storage_path(), None, ReadIntent::Warm, None)
+            .fetch_from_disk_cache(
+                &uri,
+                &uri.storage_path(),
+                None,
+                ReadIntent::Warm,
+                None,
+                Vectors::Open,
+            )
             .await
             .expect("disk probe")
             .expect("whole file admitted");
@@ -5697,6 +5994,7 @@ mod tests {
                 (hole_start, hole_len),
                 Arc::clone(&source),
                 bytes.len() as u64,
+                Vectors::Open,
             )
             .await
             .expect("holed entry");
@@ -6406,6 +6704,7 @@ mod tests {
                         Some(&offsets),
                         store.resolve_storage(None),
                         true,
+                        Vectors::Open,
                     )
                     .await
                     .map(|_| ())
@@ -6463,6 +6762,7 @@ mod tests {
                         None,
                         restarted.resolve_storage(None),
                         false,
+                        Vectors::Open,
                     )
                     .await
                     .map(|_| ())
@@ -6516,6 +6816,7 @@ mod tests {
                 Some(&offsets),
                 Arc::clone(&faults) as Arc<dyn StorageProvider>,
                 true,
+                Vectors::Open,
             )
             .await;
         assert!(opened.is_err(), "the failed read fails the open");

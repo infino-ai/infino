@@ -51,7 +51,7 @@
 
 use std::{
     cmp,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     future::Future,
     mem,
@@ -116,8 +116,9 @@ use parquet::{
         },
         async_reader::AsyncFileReader,
     },
+    basic::Type as PhysicalType,
     errors::{ParquetError, Result as ParquetResult},
-    file::metadata::ParquetMetaData,
+    file::metadata::{ColumnChunkMetaData, ParquetMetaData},
 };
 use rayon::ThreadPool;
 use roaring::RoaringBitmap;
@@ -171,9 +172,9 @@ use crate::{
             SuperfileHit,
             candidate::{
                 BranchesByWord, CandidatePlan, ExactContains, ExactFilter, ExactText, LeafKind,
-                PoolFile, RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos, exact_filter,
-                exact_range, like_prune_leaves, lowercased_column, negation_covered, range_covers,
-                scalar_str, single_range,
+                PoolFile, RangeColumns, Resolved, SelectionGate, SetSpace, TermMemos,
+                distinct_by_key, exact_filter, exact_range, like_prune_leaves, lowercased_column,
+                negation_covered, range_covers, scalar_str, single_range,
             },
             covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
             deleted_stats::DeletedStatsCache,
@@ -181,8 +182,8 @@ use crate::{
             dispatch::tag_hits,
             exec::{
                 cached_scan_exec::{
-                    CachedFile, CachedScanExec, RowGroupFilter, as_scan_type, has_columns,
-                    projected_schema,
+                    CachedFile, CachedScanExec, RowGroupFilter, VIEW_BYTES_PER_ROW, as_scan_type,
+                    has_columns, projected_schema,
                 },
                 columnless_rows_exec::ColumnlessRowsExec,
                 common::{
@@ -382,6 +383,7 @@ fn register_scan_file(
         Arc::new(ScanFooter::new(
             Arc::clone(&prepared.footer),
             Arc::clone(&prepared.shape.leaf_bytes),
+            Arc::clone(&prepared.shape.leaf_row_group_bytes),
         )),
     );
 }
@@ -407,6 +409,7 @@ fn scan_shape(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> ScanS
         rows_end: rows_end(reader, parquet_meta),
         pages,
         leaf_bytes: leaf_bytes(parquet_meta),
+        leaf_row_group_bytes: leaf_row_group_bytes(parquet_meta),
         footer_bytes: parquet_meta.memory_size() as u64,
     }
 }
@@ -428,6 +431,50 @@ fn leaf_bytes(meta: &ParquetMetaData) -> Arc<[u64]> {
         }
     }
     bytes.into()
+}
+
+/// An estimate of what each column part of `meta` takes decoded in the row
+/// group where it takes most: its bytes before compression, or what its values
+/// take as Arrow holds them if that is more, as it is for a dictionary column,
+/// which the cache holds as plain values. A string or binary column's values
+/// are their full length as the footer records it, and a file written without
+/// that keeps the estimate from its stored bytes. A string or binary column
+/// also takes a view's bytes a row.
+fn leaf_row_group_bytes(meta: &ParquetMetaData) -> Arc<[u64]> {
+    let mut bytes = vec![0; meta.file_metadata().schema_descr().num_columns()];
+    for row_group in meta.row_groups() {
+        let views = VIEW_BYTES_PER_ROW as u64 * row_group.num_rows().max(0) as u64;
+        for (largest, chunk) in bytes.iter_mut().zip(row_group.columns()) {
+            let (values, views) = if chunk.column_type() == PhysicalType::BYTE_ARRAY {
+                (chunk.unencoded_byte_array_data_bytes().unwrap_or(0), views)
+            } else {
+                (chunk.num_values() * fixed_width(chunk), 0)
+            };
+            let decoded = chunk.uncompressed_size().max(values).max(0) as u64;
+            *largest = (*largest).max(decoded + views);
+        }
+    }
+    bytes.into()
+}
+
+/// The bytes one value of `chunk` takes decoded when its Parquet type has a
+/// fixed width: that width, `INT96` as an `i64` timestamp, and fixed-length
+/// bytes at least a decimal's 16. A decimal stored as an `INT32` or `INT64`,
+/// or in more than 16 bytes, counts at its stored width, though Arrow decodes
+/// it to 16 or 32 bytes. 0 for booleans,
+/// which Arrow packs into bits, and for strings and binary, whose values vary
+/// in length. It is counted for each of the chunk's values, nulls included,
+/// since Arrow keeps a slot for each null too.
+fn fixed_width(chunk: &ColumnChunkMetaData) -> i64 {
+    let width = match chunk.column_type() {
+        PhysicalType::INT32 | PhysicalType::FLOAT => size_of::<i32>(),
+        PhysicalType::INT64 | PhysicalType::DOUBLE | PhysicalType::INT96 => size_of::<i64>(),
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => usize::try_from(chunk.column_descr().type_length())
+            .unwrap_or(0)
+            .max(size_of::<i128>()),
+        PhysicalType::BOOLEAN | PhysicalType::BYTE_ARRAY => 0,
+    };
+    width as i64
 }
 
 /// The footer a scan of `entry` hands DataFusion: `parquet_meta`, the page-indexed footer of
@@ -1211,6 +1258,13 @@ impl SupertableProvider {
         self
     }
 
+    /// A copy of this provider [narrowed](Self::narrowed) to `columns`, for one statement of a
+    /// session that outlives it. It scans through this provider's store registration, since a
+    /// session never gives one back.
+    pub(crate) fn narrowed_copy(&self, columns: &NamedColumns) -> Self {
+        self.sibling_in_place().narrowed(columns)
+    }
+
     /// This provider merging value counts through the table's `carry`, so
     /// each snapshot adds only the superfiles that changed.
     pub(crate) fn with_value_count_carry(mut self, carry: Arc<ValueCountCarry>) -> Self {
@@ -1494,6 +1548,18 @@ impl SupertableProvider {
     /// object-store registry key so the clone's scan registration cannot
     /// collide with the parent's.
     pub(crate) fn sibling(&self) -> Self {
+        self.sibling_at(unique_store_url())
+    }
+
+    /// A [`Self::sibling`] that scans through this provider's own object-store
+    /// registration, for a scan that runs in this one's place.
+    fn sibling_in_place(&self) -> Self {
+        self.sibling_at(self.store_url.clone())
+    }
+
+    /// A clone sharing this provider's snapshot and caches, whose scans
+    /// register their object store under `store_url`.
+    fn sibling_at(&self, store_url: ObjectStoreUrl) -> Self {
         Self {
             schema: Arc::clone(&self.schema),
             manifest: Arc::clone(&self.manifest),
@@ -1503,7 +1569,7 @@ impl SupertableProvider {
             statement: Arc::clone(&self.statement),
             tombstone_cache: self.tombstone_cache.clone(),
             tombstones_read: self.tombstones_read.clone(),
-            store_url: unique_store_url(),
+            store_url,
             segment_filter: self.segment_filter.clone(),
             scan_note: self.scan_note.clone(),
             prepared_scan_files: Arc::clone(&self.prepared_scan_files),
@@ -2424,24 +2490,22 @@ impl SupertableProvider {
     ) {
         let manifest = &self.manifest;
         let fts_cols = self.fts_cols_set();
-        let mut wanted: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         let exact: Vec<ExactFilter> = filters
             .iter()
             .filter_map(|filter| exact_filter_on(manifest, &self.flags_indexed, filter, &fts_cols))
             .collect();
-        for leaf in exact.iter().flat_map(ExactFilter::leaves) {
-            let key = (leaf.column.clone(), leaf.needle.clone());
-            if !leaf.whole()
-                || !is_keyword_column(manifest, &leaf.column)
-                || self.value_frequencies.contains_key(&key)
-            {
-                continue;
-            }
-            let needles = wanted.entry(leaf.column.as_str()).or_default();
-            if !needles.contains(&leaf.needle.as_str()) {
-                needles.push(&leaf.needle);
-            }
-        }
+        let wanted = distinct_by_key(
+            exact
+                .iter()
+                .flat_map(ExactFilter::leaves)
+                .filter(|leaf| {
+                    let key = (leaf.column.clone(), leaf.needle.clone());
+                    leaf.whole()
+                        && is_keyword_column(manifest, &leaf.column)
+                        && !self.value_frequencies.contains_key(&key)
+                })
+                .map(|leaf| (leaf.column.as_str(), leaf.needle.as_str())),
+        );
         if wanted.is_empty() {
             return;
         }
@@ -2802,18 +2866,10 @@ impl SupertableProvider {
             self.count_rows_checked(candidates.len(), verified.len());
             return Ok((Selected::rows(verified), work));
         }
-        // Each column's distinct needles of each kind, in first-seen order: those that must be an
-        // indexed term (`text_match`, first), those an indexed term must contain (`ILIKE`,
-        // `lower(col) LIKE`), and the word patterns an indexed term must match (`regexp_like`).
-        let mut by_column: BTreeMap<(LeafKind, &str), Vec<&str>> = BTreeMap::new();
-        for leaf in check.filter.leaves() {
-            let needles = by_column
-                .entry((leaf.kind, leaf.column.as_str()))
-                .or_default();
-            if !needles.contains(&leaf.needle.as_str()) {
-                needles.push(&leaf.needle);
-            }
-        }
+        // By kind: those that must be an indexed term (`text_match`, first), those an indexed term
+        // must contain (`ILIKE`, `lower(col) LIKE`), and the word patterns an indexed term must
+        // match (`regexp_like`).
+        let by_column = check.filter.needles_by_column();
         let budget = &self.manifest.options.connection_memory_budget;
         let mut leaf_rows: HashMap<(&str, &str, LeafKind), ContainsRows> = HashMap::new();
         for ((kind, column), needles) in by_column {
@@ -6219,30 +6275,47 @@ impl Selected {
 /// Add to `out`, by column, the whole terms `filter` looks up: its whole-term leaves' values and
 /// its texts' tokens, each once.
 fn whole_terms_of(filter: &ExactFilter, out: &mut Vec<(String, Vec<String>)>) {
+    // Grouped by column first, so a long `IN` list or `OR` of texts is one batch, not one call a
+    // value. A text with no token, a fuzzy word alone, still names its column.
+    let mut by_column: Vec<(&str, Vec<String>)> = Vec::new();
     for leaf in filter.leaves().into_iter().filter(|leaf| leaf.whole()) {
-        add_terms(out, &leaf.column, [leaf.needle.clone()]);
+        list_of(&mut by_column, &leaf.column).push(leaf.needle.clone());
     }
     for text in filter.texts() {
-        add_terms(out, &text.column, text.query.tokens().iter().cloned());
+        list_of(&mut by_column, &text.column).extend(text.query.tokens().iter().cloned());
+    }
+    for (column, terms) in by_column {
+        add_terms(out, column, terms);
     }
 }
 
-/// Add `terms` to `column`'s list in `out`, each once.
+/// `column`'s list in `lists`, added empty at the end when it has none.
+fn list_of<'l, 'c, K: AsRef<str> + From<&'c str>>(
+    lists: &'l mut Vec<(K, Vec<String>)>,
+    column: &'c str,
+) -> &'l mut Vec<String> {
+    let at = match lists.iter().position(|(seen, _)| seen.as_ref() == column) {
+        Some(at) => at,
+        None => {
+            lists.push((K::from(column), Vec::new()));
+            lists.len() - 1
+        }
+    };
+    &mut lists[at].1
+}
+
+/// Add `terms` to `column`'s list in `out`, each once. Builds a set of the list on each call, so
+/// pass a column's terms in one call, not one call a term.
 fn add_terms(
     out: &mut Vec<(String, Vec<String>)>,
     column: &str,
     terms: impl IntoIterator<Item = String>,
 ) {
-    let at = match out.iter().position(|(seen, _)| seen == column) {
-        Some(at) => at,
-        None => {
-            out.push((column.to_owned(), Vec::new()));
-            out.len() - 1
-        }
-    };
+    let list = list_of(out, column);
+    let mut seen: HashSet<String> = list.iter().cloned().collect();
     for term in terms {
-        if !out[at].1.contains(&term) {
-            out[at].1.push(term);
+        if seen.insert(term.clone()) {
+            list.push(term);
         }
     }
 }
@@ -6507,11 +6580,22 @@ pub(crate) struct ScanFooter {
     /// Bytes per column before compression. Added up once per file and kept on
     /// its reader, so planning a query doesn't have to.
     leaf_bytes: Arc<[u64]>,
+    /// Per column, an estimate of its bytes decoded in its largest row group,
+    /// kept beside `leaf_bytes` for the same reason.
+    leaf_row_group_bytes: Arc<[u64]>,
 }
 
 impl ScanFooter {
-    fn new(meta: Arc<ParquetMetaData>, leaf_bytes: Arc<[u64]>) -> Self {
-        Self { meta, leaf_bytes }
+    fn new(
+        meta: Arc<ParquetMetaData>,
+        leaf_bytes: Arc<[u64]>,
+        leaf_row_group_bytes: Arc<[u64]>,
+    ) -> Self {
+        Self {
+            meta,
+            leaf_bytes,
+            leaf_row_group_bytes,
+        }
     }
 
     /// `(column name, bytes)` for each column in the file. A list or struct
@@ -6532,6 +6616,18 @@ impl ScanFooter {
             .peekable();
         leaves.peek()?;
         Some(leaves.map(|(_, bytes)| bytes).sum())
+    }
+
+    /// An estimate of the most the columns `cached` picks out take decoded in
+    /// one row group: the sum of each one's largest, which is at least that.
+    pub(crate) fn largest_row_group_bytes(&self, cached: impl Fn(&str) -> bool) -> u64 {
+        let leaves = self.meta.file_metadata().schema_descr().columns();
+        leaves
+            .iter()
+            .zip(self.leaf_row_group_bytes.iter())
+            .filter(|(leaf, _)| leaf.path().parts().first().is_some_and(|c| cached(c)))
+            .map(|(_, &bytes)| bytes)
+            .sum()
     }
 }
 
@@ -6644,8 +6740,7 @@ impl TableProvider for SupertableProvider {
             // The same provider with deletes read once, keeping this scan's store registration.
             let once = Self {
                 tombstones_read: Some(Arc::default()),
-                store_url: self.store_url.clone(),
-                ..self.sibling()
+                ..self.sibling_in_place()
             };
             return once.scan(state, projection, filters, limit).await;
         }
@@ -7511,11 +7606,18 @@ impl TableProvider for SupertableProvider {
         // reader parsed at open — never re-read per query.
         let mut files: Vec<PartitionedFile> = Vec::with_capacity(all_survivors.len());
         let mut deferred_files: HashMap<ObjPath, Arc<SuperfileEntry>> = HashMap::new();
+        // The live rows the scan hands on: a file's candidates where the index narrowed it, its
+        // live rows elsewhere. The row count its statistics give the planner (see `scan_stats`).
+        let mut emitted_rows: u64 = 0;
         let mut planned = superfiles.iter();
         for (entry, scan_opens) in all_survivors.iter().zip(&scan_opens) {
             // A file the scan opens is handed whole, sized from the manifest, with the row
             // selection that skips its deleted rows when it has some.
             if let Some(deletes) = scan_opens {
+                let deleted = deletes
+                    .as_ref()
+                    .map_or(0, |deletes| deletes.tombstones.len());
+                emitted_rows += entry.n_docs.saturating_sub(deleted);
                 let Some(offsets) = entry.subsection_offsets.as_ref() else {
                     return Err(DataFusionError::Internal(
                         "a scan was left a file whose size the manifest does not record".into(),
@@ -7546,6 +7648,10 @@ impl TableProvider for SupertableProvider {
                 )
             } else {
                 None
+            };
+            emitted_rows += match &seg.candidates {
+                Some(candidates) => candidates.len() - candidates.intersection_len(&seg.tombstones),
+                None => entry.n_docs.saturating_sub(seg.tombstones.len()),
             };
             // A range-indexed superfile's range is its row groups (see
             // `rows_end`); any other is handed whole.
@@ -7621,19 +7727,35 @@ impl TableProvider for SupertableProvider {
         // ManifestSnapshot-derived statistics for the scan node. Exact only
         // when the scan emits exactly the survivor rows minus
         // tombstones — i.e. no filters (no index candidate bounding,
-        // no FilterExec re-verification above). With filters the scan
-        // may emit fewer rows than the manifest totals, so everything
-        // degrades to inexact estimates.
+        // no FilterExec re-verification above). With filters, or rows a
+        // top-k handed it, the scan emits fewer rows than the manifest
+        // totals: the estimate is then the rows it hands on, so a join or
+        // aggregate above sizes itself on what the index kept, not on the
+        // whole table. Each column's distinct and null counts are capped at
+        // those rows, as DataFusion's FilterExec caps them: with values spread
+        // evenly, that stays within about 1.6x of the distinct values the kept
+        // rows hold, for few common values and many rare ones alike. A
+        // conjunct the index only bounds is checked again by the FilterExec
+        // above, which applies its own default selectivity to this count, so
+        // the plan's estimate can come out lower than the rows left.
         let scan_stats = {
             let wanted = |name: &str| projected.as_ref().is_none_or(|set| set.contains(name));
             // Taken here, so what the derives copied goes with the fold.
             let recorded = derived.as_ref().map(|derived| derived.take());
             let stats = self.statistics_for(&all_survivors, &wanted, recorded.as_ref());
-            // A top-k scan emits only the rows it was handed.
             if filters.is_empty() && self.read_rows.is_none() && self.top_k.is_none() {
                 stats
             } else {
-                stats.to_inexact()
+                let rows = Precision::Inexact(emitted_rows as usize);
+                let mut narrowed = Statistics {
+                    num_rows: rows,
+                    ..stats.to_inexact()
+                };
+                for column in &mut narrowed.column_statistics {
+                    column.null_count = column.null_count.min(&rows);
+                    column.distinct_count = column.distinct_count.min(&rows);
+                }
+                narrowed
             }
         };
 
@@ -9264,7 +9386,7 @@ pub(crate) mod walk_probe {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{
-        collections::HashMap,
+        collections::{BTreeMap, HashMap},
         hash::{DefaultHasher, Hash, Hasher},
         ops::Range,
         slice::from_ref,
@@ -9287,8 +9409,8 @@ pub(crate) mod tests {
         },
     };
     use arrow_array::{
-        Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int64Array, LargeStringArray,
-        RecordBatch, RecordBatchIterator, StringArray, TimestampNanosecondArray,
+        Array, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int64Array,
+        LargeStringArray, RecordBatch, RecordBatchIterator, StringArray, TimestampNanosecondArray,
         TimestampSecondArray, cast::AsArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -9300,14 +9422,19 @@ pub(crate) mod tests {
             PhysicalExpr, create_physical_expr, expressions::DynamicFilterPhysicalExpr,
         },
         physical_expr_adapter::PhysicalExprAdapterFactory,
-        physical_plan::{collect, execute_stream},
+        physical_plan::{
+            StatisticsArgs, StatisticsContext, collect, execute_stream, joins::HashJoinExec,
+        },
         prelude::{Expr, SessionContext, cast, col, lit, lower},
         scalar::ScalarValue,
     };
     use futures::StreamExt;
     use object_store::OBJECT_STORE_COALESCE_DEFAULT;
     use parquet::{
-        arrow::arrow_reader::{RowSelection, RowSelector},
+        arrow::{
+            ArrowWriter,
+            arrow_reader::{RowSelection, RowSelector},
+        },
         file::statistics::Statistics as ParquetStatistics,
     };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -9345,6 +9472,7 @@ pub(crate) mod tests {
                     statistics_pruned,
                 },
                 sql::sql_session_context,
+                text_match::TextQuery,
             },
             reader_cache::disk::{
                 HeapBudget,
@@ -11734,7 +11862,11 @@ pub(crate) mod tests {
         let footers: Arc<ScanFooters> = Arc::new(DashMap::new());
         footers.insert(
             path.clone(),
-            Arc::new(ScanFooter::new(Arc::clone(&meta), leaf_bytes(&meta))),
+            Arc::new(ScanFooter::new(
+                Arc::clone(&meta),
+                leaf_bytes(&meta),
+                leaf_row_group_bytes(&meta),
+            )),
         );
         let schema = fixture::schema();
         let budget = ConnectionMemoryBudget::measured();
@@ -13473,6 +13605,235 @@ pub(crate) mod tests {
             count_and_filtered(&st.reader().expect("reader"), sql),
             (expected(&kept), false)
         );
+    }
+
+    /// `sql`'s physical plan.
+    fn plan_of(reader: &SupertableReader, sql: &str) -> Arc<dyn ExecutionPlan> {
+        let ctx = reader.sql_session_context().expect("context");
+        query_runtime()
+            .block_on(async { ctx.sql(sql).await?.create_physical_plan().await })
+            .expect("plan")
+    }
+
+    /// The row estimate DataFusion plans `sql` with, read off its physical plan's root.
+    fn planned_rows(reader: &SupertableReader, sql: &str) -> Precision<usize> {
+        statistics_of(plan_of(reader, sql).as_ref()).num_rows
+    }
+
+    /// The statistics of the scan in `plan`, a single-table query's: the leaf its one-input
+    /// nodes lead down to.
+    fn leaf_statistics(mut plan: Arc<dyn ExecutionPlan>) -> Arc<Statistics> {
+        loop {
+            let input = match plan.children().as_slice() {
+                [input] => Arc::clone(input),
+                _ => return statistics_of(plan.as_ref()),
+            };
+            plan = input;
+        }
+    }
+
+    /// The statistics of the scan under `sql` (see [`leaf_statistics`]).
+    fn scan_statistics(reader: &SupertableReader, sql: &str) -> Arc<Statistics> {
+        leaf_statistics(plan_of(reader, sql))
+    }
+
+    /// The row estimate of the scan under `sql` (see [`leaf_statistics`]), from within a runtime.
+    async fn scanned_rows(table: &Supertable, sql: &str) -> Precision<usize> {
+        let ctx = table
+            .reader()
+            .expect("reader")
+            .sql_session_context()
+            .expect("context");
+        let plan = ctx
+            .sql(sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        leaf_statistics(plan).num_rows
+    }
+
+    /// The statistics DataFusion computes for `plan`, over all its partitions.
+    fn statistics_of(plan: &dyn ExecutionPlan) -> Arc<Statistics> {
+        StatisticsContext::new()
+            .compute(plan, &StatisticsArgs::new())
+            .expect("statistics")
+    }
+
+    /// The hash join in `plan`, searched depth first.
+    fn hash_join(plan: &Arc<dyn ExecutionPlan>) -> Option<&HashJoinExec> {
+        plan.downcast_ref::<HashJoinExec>()
+            .or_else(|| plan.children().into_iter().find_map(hash_join))
+    }
+
+    #[test]
+    fn a_text_filtered_scan_estimates_the_rows_the_index_keeps() {
+        // A scan the index narrows tells the planner the rows it hands on, its
+        // candidates less the deleted ones, not the table's rows; one under a
+        // filter the index cannot narrow hands on every live row; an unfiltered
+        // scan's count stays exact, so `COUNT(*)` still folds.
+        let dir = TempDir::new().expect("tempdir");
+        let st = negation_table(&dir);
+        let filtered = "SELECT title FROM supertable WHERE text_match(title, 'error')";
+        let unnarrowed = "SELECT title FROM supertable WHERE length(title) > 3";
+        let whole = "SELECT title FROM supertable";
+        let holding = |rows: &[(Option<&str>, Option<&str>)]| {
+            rows.iter()
+                .filter(|(title, _)| title.is_some_and(|t| t.contains("error")))
+                .count()
+        };
+        let reader = st.reader().expect("reader");
+        assert_eq!(
+            planned_rows(&reader, filtered),
+            Precision::Inexact(holding(&NEGATION_ROWS))
+        );
+        assert_eq!(
+            planned_rows(&reader, whole),
+            Precision::Exact(NEGATION_ROWS.len())
+        );
+        // Column counts are capped at the rows handed on: `_id`, distinct per row, counts exactly
+        // those rows, not the table's.
+        let ids = "SELECT _id FROM supertable WHERE text_match(title, 'error')";
+        let scan = scan_statistics(&reader, ids);
+        assert_eq!(scan.num_rows, Precision::Inexact(holding(&NEGATION_ROWS)));
+        let within_rows = |count: &Precision<usize>| count.get_value() <= scan.num_rows.get_value();
+        assert!(
+            scan.column_statistics.iter().all(
+                |column| within_rows(&column.distinct_count) && within_rows(&column.null_count)
+            ),
+            "{scan:?}"
+        );
+        assert!(
+            scan.column_statistics
+                .iter()
+                .any(|column| column.distinct_count == scan.num_rows),
+            "{scan:?}"
+        );
+        // `late` keeps one row, fewer than the table's three NULL tags: the tag's null count is
+        // capped at that row.
+        let tags = "SELECT _id, tag FROM supertable WHERE text_match(title, 'late')";
+        let scan = scan_statistics(&reader, tags);
+        assert_eq!(scan.num_rows, Precision::Inexact(1));
+        assert!(
+            scan.column_statistics
+                .iter()
+                .all(|column| column.null_count.get_value() <= Some(&1)),
+            "{scan:?}"
+        );
+        assert!(
+            scan.column_statistics
+                .iter()
+                .any(|column| column.null_count == scan.num_rows),
+            "{scan:?}"
+        );
+        st.delete(col("title").eq(lit("error late")))
+            .expect("delete");
+        let kept: Vec<_> = NEGATION_ROWS
+            .into_iter()
+            .filter(|(title, _)| *title != Some("error late"))
+            .collect();
+        let reader = st.reader().expect("reader");
+        assert_eq!(
+            planned_rows(&reader, filtered),
+            Precision::Inexact(holding(&kept))
+        );
+        // Read off the scan: the filter above it cuts its own guess from this.
+        assert_eq!(
+            scan_statistics(&reader, unnarrowed).num_rows,
+            Precision::Inexact(kept.len())
+        );
+        assert_eq!(planned_rows(&reader, whole), Precision::Exact(kept.len()));
+    }
+
+    /// A scan counts the files it opens itself from the manifest, less their deleted rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scan_counts_the_rows_of_the_files_it_opens() {
+        // Three one-row files and no planning share: planning opens the first file and leaves the
+        // other two to the scan. The filter is one the index cannot narrow, so the estimate is
+        // every live row.
+        let budget = HeapBudget::with_budget(Some(NO_PLANNING_SHARE_BUDGET));
+        let (_storage, _cache_dir, _cache, table, _) = table_charged_to(budget);
+        budget.set_short_of_memory(false);
+        let sql = format!("SELECT title FROM {TABLE_NAME} WHERE length(title) > 3");
+        assert_eq!(
+            scanned_rows(&table, &sql).await,
+            Precision::Inexact(BUDGET_TEST_FILES)
+        );
+        table
+            .delete(col("title").eq(lit("file 2")))
+            .expect("delete");
+        assert_eq!(
+            scanned_rows(&table, &sql).await,
+            Precision::Inexact(BUDGET_TEST_FILES - 1)
+        );
+    }
+
+    #[test]
+    fn a_top_k_scan_and_a_scan_of_given_rows_estimate_the_rows_they_read() {
+        // 4 files of 100 rows, `seq` range-indexed, scanned with no filter:
+        //  - a top-k of 10 on `seq` reads the rows up to its cutoff, all in the first file: at
+        //    least the 10 and fewer than that file's 100;
+        //  - a scan handed rows 0 and 1 of the first file reads those 2.
+        // Each scan is built straight from the provider, as the planner's rules hand it the hint
+        // or the rows: run through SQL, a small table's top-k is answered before the scan. No
+        // column is read, so the top-k's rows go to the Parquet scan, not the exec that takes a
+        // few rows at once (whose count is exact).
+        let dir = TempDir::new().expect("tempdir");
+        let st = seq_table_ranged(&dir, 4, 100, &["seq".to_string()]);
+        let provider = provider_of(&st);
+        let rt = query_runtime();
+        let estimate = |provider: &SupertableProvider| -> Precision<usize> {
+            let ctx = SessionContext::new();
+            let plan = rt
+                .block_on(provider.scan(&ctx.state(), Some(&[]), &[], None))
+                .expect("scan");
+            leaf_statistics(plan).num_rows
+        };
+        let top_k = provider.with_top_k(TopKHint {
+            column: "seq".to_string(),
+            descending: false,
+            k: 10,
+            ties: false,
+            ties_by_id: false,
+            walk: None,
+            nulls_first: false,
+        });
+        let rows = estimate(&top_k);
+        assert!(
+            matches!(rows, Precision::Inexact(n) if (10..100).contains(&n)),
+            "{rows:?}"
+        );
+        let first = Arc::clone(&provider.manifest().superfiles[0]);
+        let given = provider.reading_rows(first, Arc::new(RoaringBitmap::from_iter([0, 1])));
+        assert_eq!(estimate(&given), Precision::Inexact(2));
+    }
+
+    #[test]
+    fn a_join_builds_on_the_side_its_text_match_narrows() {
+        // The text-matched side is written second, so only its estimate can make
+        // DataFusion build on it: the side it builds on is its join's left child.
+        let dir = TempDir::new().expect("tempdir");
+        let st = negation_table(&dir);
+        let reader = st.reader().expect("reader");
+        let sql = "SELECT count(*) FROM supertable b JOIN supertable a ON b.title = a.title \
+                   WHERE text_match(a.title, 'error')";
+        let plan = plan_of(&reader, sql);
+        let join = hash_join(&plan).expect("a hash join");
+        let built = statistics_of(join.left().as_ref()).num_rows;
+        let narrowed = NEGATION_ROWS
+            .iter()
+            .filter(|(title, _)| title.is_some_and(|t| t.contains("error")))
+            .count();
+        assert_eq!(built, Precision::Inexact(narrowed));
+        // The answer is the plain join's: each matched title pairs with its copies.
+        let count = reader.query_sql(sql).expect("count")[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("count")
+            .value(0);
+        assert_eq!(count, narrowed as i64);
     }
 
     #[test]
@@ -16205,6 +16566,16 @@ pub(crate) mod tests {
     }
 
     fn seq_table(dir: &TempDir, files: i64, rows: i64) -> Supertable {
+        seq_table_ranged(dir, files, rows, &[])
+    }
+
+    /// [`seq_table`] with `range_indexes` range-indexed.
+    fn seq_table_ranged(
+        dir: &TempDir,
+        files: i64,
+        rows: i64,
+        range_indexes: &[String],
+    ) -> Supertable {
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
         let schema = Arc::new(Schema::new(vec![
@@ -16214,7 +16585,8 @@ pub(crate) mod tests {
         let options =
             SupertableOptions::new(Arc::clone(&schema), vec![FtsConfig::new("title")], vec![])
                 .expect("options")
-                .with_storage(storage);
+                .with_storage(storage)
+                .with_range_indexes(range_indexes);
         let st = Supertable::create(options).expect("create");
         // One commit per file, `seq` counting up across them, `title` "even" or "odd" by `seq`.
         for file in 0..files {
@@ -17367,6 +17739,150 @@ pub(crate) mod tests {
             copied
                 .iter()
                 .all(|columns| columns.len() == 1 && columns.contains_key(&field))
+        );
+    }
+
+    /// Values in a long `IN` list: gathering them with a pass over the terms kept so far takes
+    /// minutes, one lookup a term milliseconds.
+    const LONG_IN_LIST: usize = 200_000;
+
+    /// Texts in a long `OR`, fewer than [`LONG_IN_LIST`]: one gather a text clones the column's
+    /// list each time, which at this count runs well past [`GATHER_WITHIN`] yet still finishes.
+    const LONG_OR_OF_TEXTS: usize = 30_000;
+
+    /// How long gathering [`LONG_IN_LIST`] terms may take, far over one lookup a term in any build.
+    const GATHER_WITHIN: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_long_in_list_gathers_each_whole_term_once_in_first_seen_order() {
+        let leaf = |column: &str, needle: String| {
+            ExactFilter::Contains(ExactContains {
+                column: column.into(),
+                needle,
+                kind: LeafKind::Term,
+                flag: None,
+            })
+        };
+        let id = |at: usize| format!("id{at:08}");
+        let mut leaves: Vec<ExactFilter> = (0..LONG_IN_LIST)
+            .map(|at| leaf("trace_id", id(at)))
+            .collect();
+        leaves.push(leaf("service", "api".into()));
+        leaves.push(leaf("trace_id", id(1)));
+        // A long `OR` of texts on one column, one token each, with a repeat.
+        let text = |token: String| {
+            ExactFilter::Text(ExactText {
+                column: "body".into(),
+                query: TextQuery::of_parts(vec![token], Vec::new(), Vec::new()),
+                mode: BoolMode::Or,
+            })
+        };
+        let word = |at: usize| format!("w{at:08}");
+        leaves.extend((0..LONG_OR_OF_TEXTS).map(|at| text(word(at))));
+        leaves.push(text(word(1)));
+        // A text with no token, as a fuzzy word alone is, still names its column.
+        leaves.push(ExactFilter::Text(ExactText {
+            column: "note".into(),
+            query: TextQuery::of_parts(Vec::new(), Vec::new(), Vec::new()),
+            mode: BoolMode::Or,
+        }));
+        let filter = ExactFilter::Or(leaves);
+        // Terms an earlier filter already asked for are not added again.
+        let mut terms = vec![("trace_id".to_owned(), vec![id(7)])];
+
+        let started = Instant::now();
+        whole_terms_of(&filter, &mut terms);
+        let took = started.elapsed();
+
+        assert!(
+            took < GATHER_WITHIN,
+            "{} terms took {took:?} to gather",
+            LONG_IN_LIST + LONG_OR_OF_TEXTS
+        );
+        let expected: Vec<String> = [id(7)]
+            .into_iter()
+            .chain((0..LONG_IN_LIST).filter(|&at| at != 7).map(id))
+            .collect();
+        assert_eq!(
+            terms,
+            [
+                ("trace_id".to_owned(), expected),
+                ("service".to_owned(), vec!["api".to_owned()]),
+                ("body".to_owned(), (0..LONG_OR_OF_TEXTS).map(word).collect()),
+                ("note".to_owned(), Vec::new()),
+            ]
+        );
+    }
+
+    /// Rows of the file [`a_column_is_estimated_at_what_arrow_holds`] writes.
+    const ESTIMATE_ROWS: usize = 1_000;
+    /// The distinct values of that file's integer column, few enough that
+    /// Parquet stores it as a dictionary of a few bits a row.
+    const ESTIMATE_DISTINCT: i64 = 10;
+    /// A decimal precision past what an `Int64` holds, so Parquet stores the
+    /// column as fixed-length bytes.
+    const FIXED_LEN_DECIMAL_PRECISION: u8 = 38;
+
+    #[test]
+    fn a_column_is_estimated_at_what_arrow_holds() {
+        // A file of one row group with an integer column of a few distinct values, a decimal,
+        // which Parquet stores as fixed-length bytes, and a string column.
+        //  - the integer is stored as a dictionary, far smaller than the `i64`s Arrow decodes it
+        //    to, and its estimate is those `i64`s.
+        //  - the decimal's estimate is its 16 bytes a row, with no view bytes.
+        //  - the string's adds a view's bytes a row.
+        // This test pins that the cap counts what the cache holds, not the stored bytes, and view
+        // bytes only for a string or binary column.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i", DataType::Int64, false),
+            Field::new(
+                "d",
+                DataType::Decimal128(FIXED_LEN_DECIMAL_PRECISION, 0),
+                false,
+            ),
+            Field::new("s", DataType::Utf8, false),
+        ]));
+        let rows = 0..ESTIMATE_ROWS as i64;
+        let i = Int64Array::from_iter_values(rows.clone().map(|v| v % ESTIMATE_DISTINCT));
+        let d = Decimal128Array::from_iter_values(rows.clone().map(i128::from))
+            .with_precision_and_scale(FIXED_LEN_DECIMAL_PRECISION, 0)
+            .expect("decimal");
+        let s = StringArray::from_iter_values(rows.map(|v| format!("s{v}")));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(i), Arc::new(d), Arc::new(s)],
+        )
+        .expect("batch");
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, schema, None).expect("writer");
+        writer.write(&batch).expect("write");
+        writer.close().expect("close");
+        let meta = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buf))
+            .expect("footer")
+            .metadata()
+            .clone();
+        let estimate = leaf_row_group_bytes(&meta);
+        let stored = |c: usize| meta.row_group(0).column(c).uncompressed_size() as u64;
+        let per_row = |width: usize| (width * ESTIMATE_ROWS) as u64;
+        assert!(
+            stored(0) < per_row(size_of::<i64>()),
+            "the integer is stored small"
+        );
+        assert_eq!(estimate[0], per_row(size_of::<i64>()), "integer");
+        assert_eq!(
+            meta.row_group(0).column(1).column_type(),
+            PhysicalType::FIXED_LEN_BYTE_ARRAY
+        );
+        assert_eq!(
+            estimate[1],
+            stored(1).max(per_row(size_of::<i128>())),
+            "decimal"
+        );
+        assert!(
+            estimate[2] >= stored(2) + per_row(VIEW_BYTES_PER_ROW),
+            "string: {} for {} stored bytes",
+            estimate[2],
+            stored(2)
         );
     }
 }

@@ -362,8 +362,9 @@ top-level manifest list names the parts and their per-part aggregate
 summaries used for pruning, so a query can discard whole parts before
 touching any per-superfile entry.
 
-A part's scalar rollups (each column's bounds and null count over the
-part) grow with the table's columns, and the list is rewritten whole at
+A part's rollups (each column's bounds and null count over the part, and
+each full-text column's term range and token totals) grow with the
+table's columns, and the list is rewritten whole at
 every commit and read whole again by a writer that lost a commit race.
 So rollups past a small inline cap live in an object of their own beside
 the part, content-addressed and written once with it, and the list
@@ -373,7 +374,11 @@ only the rollups of the part it rebuilds. On a narrow table the rollups
 stay inline, where they cost less than a request of their own. A
 rollups object that cannot be read leaves its part kept by every prune,
 and a commit never rewrites that part, since the rollups it would fold
-from what it sees would leave out the part's earlier superfiles.
+from what it sees would leave out the part's earlier superfiles. A
+full-text query then takes the token totals it scores with from the part
+itself, so its scores do not change. An engine that knows only the earlier
+object layout, which held the bounds alone, treats the newer object the
+same way, so it can still open and write the table.
 
 Parts load on one of two paths, selected by a threshold on part count:
 
@@ -448,9 +453,14 @@ some superfile is dead, numbers the live superfiles afresh once per pass,
 which is the only way the list shortens; once at least half of the list
 is dead, the pass folds every layer into one when the budget holds them
 all.
-Deltas committed while a fold runs are stacked after it as they were
-committed, padded so their ordinals hold, so its retry writes one root;
-a later renumbering drops the padding. A posting is followed only if
+A fold that loses its publish to commits is applied to the root they
+published, so its retry writes one root: the layers it replaced give way
+to its output wherever they now sit. A fold that renumbered has the
+commits' layers added after it instead, padded so their ordinals hold; a
+later renumbering drops the padding. Commits fold only layers up to an
+eighth of a slice, and once one folds a layer an optimize fold read, later
+optimize folds leave commits the newest run of those layers, until an
+optimize finds no commit since the last one. A posting is followed only if
 its superfile is still live in the reader's manifest, so a removal never
 invalidates the index.
 

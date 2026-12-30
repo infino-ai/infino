@@ -15,6 +15,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt,
     ops::Range,
+    slice::from_ref,
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
@@ -107,6 +108,19 @@ pub(super) enum Sq8ColumnMeta {
     },
 }
 
+impl Sq8ColumnMeta {
+    /// The metadata of a fixed-grid column, whose `codec_meta` is its per-doc norm table alone.
+    /// The table holds four bytes per row of the column and a rerank reads a few rows of it, so
+    /// it is read in place and never parsed whole.
+    fn norm_table_at(abs_off: usize) -> Self {
+        Self::Lazy {
+            scale_abs_off: abs_off,
+            offset_abs_off: abs_off,
+            norms_abs_off: Some(abs_off),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Sq8ParsedMeta {
     scale: Vec<f32>,
@@ -148,10 +162,10 @@ pub struct ColumnReader {
     /// docs / column). Materialising here amortizes the parse
     /// across every search call.
     /// Per-doc-norm carrier, shared by the residual family (`Sq8*`) and
-    /// the flat `Sq16` codec. For `Sq16` the `scale`/`offset` arrays are
-    /// empty (fixed grid) and only `per_doc_norms` is populated, so the
-    /// reader's `cand.pos` norm indexing is byte-for-byte the residual
-    /// family's. `None` for `Fp32` / `RabitqOnly`.
+    /// the flat `Sq16` codec. `Sq16` has a fixed grid and no `scale`/`offset`
+    /// arrays, so only where its norm table starts is kept, and a rerank
+    /// reads the entries it needs from there by `cand.pos`, the residual
+    /// family's index. `None` for `Fp32` / `RabitqOnly`.
     pub(super) sq8_meta: Option<Sq8ColumnMeta>,
     lazy_sq8_parsed: OnceLock<Arc<Sq8ParsedMeta>>,
     /// Told when a read parses `lazy_sq8_parsed`.
@@ -248,6 +262,20 @@ impl ColumnReader {
             + size_of::<TransposedCodeCache>()
             + LoadWatch::SLOT_BYTES
             + quant
+    }
+
+    /// Where the norms of `count` rows from row `first` sit in the blob, for a column whose norm
+    /// table is read in place.
+    fn norm_table_rows(&self, first: u32, count: u32) -> Option<Range<usize>> {
+        let Some(Sq8ColumnMeta::Lazy {
+            norms_abs_off: Some(table),
+            ..
+        }) = &self.sq8_meta
+        else {
+            return None;
+        };
+        let start = table + first as usize * size_of::<f32>();
+        Some(start..start + count as usize * size_of::<f32>())
     }
 
     /// This column without what reads loaded from the blob's data: its lazily parsed quantizer
@@ -591,19 +619,22 @@ impl VectorReader {
         })
     }
 
-    /// Test-only accessor: the per-doc dequantized-norm table this
-    /// reader loaded from a column's `codec_meta` region (residual
-    /// family or `Sq16`). Returns `None` for a codec that carries no
-    /// norms, an unknown column, or a lazily-open source that has not
-    /// materialised the norms eagerly. Used by the Sq16 store/read
-    /// localization test to compare the loaded table against the norms
-    /// recomputed from the on-disk `u16` codes.
+    /// Test-only accessor: the per-doc dequantized-norm table of a column,
+    /// from the array parsed at open or, for `Sq16`, from its place in the
+    /// blob. `None` for a codec that carries no norms, an unknown column, or
+    /// a table not in memory. Used by the Sq16 store/read localization test to
+    /// compare the table against the norms recomputed from the on-disk `u16`
+    /// codes.
     #[cfg(test)]
-    pub(crate) fn per_doc_norms_for_test(&self, column: &str) -> Option<std::sync::Arc<[f32]>> {
+    pub(crate) fn per_doc_norms_for_test(&self, column: &str) -> Option<Arc<[f32]>> {
         let col = self.columns.iter().find(|c| c.name == column)?;
         match col.sq8_meta.as_ref()? {
             Sq8ColumnMeta::Eager { per_doc_norms, .. } => per_doc_norms.clone(),
-            Sq8ColumnMeta::Lazy { .. } => None,
+            Sq8ColumnMeta::Lazy { .. } => {
+                let table = col.norm_table_rows(0, col.n_docs)?;
+                let bytes = self.source.try_get_range_sync(table)?;
+                Some(Arc::from(parse_f32_le_vec(&bytes)))
+            }
         }
     }
 
@@ -1394,23 +1425,10 @@ impl VectorReader {
                 // carrier + `cand.pos` indexing verbatim; the only layout
                 // difference is that the per-doc norm table starts at the
                 // codec_meta head (no scale/offset arrays precede it), so
-                // `scale`/`offset` stay empty.
-                let meta_abs_start = subsection_off + codec_meta_off;
-                let norms_end = meta_abs_start + (col_n_docs as usize) * 4;
-                debug_assert_eq!(norms_end - meta_abs_start, actual_codec_meta_size);
-                if let Some(meta_bytes) = source.try_get_range_sync(meta_abs_start..norms_end) {
-                    Some(Sq8ColumnMeta::Eager {
-                        scale: Vec::new(),
-                        offset: Vec::new(),
-                        per_doc_norms: Some(Arc::from(parse_f32_le_vec(&meta_bytes))),
-                    })
-                } else {
-                    Some(Sq8ColumnMeta::Lazy {
-                        scale_abs_off: meta_abs_start,
-                        offset_abs_off: meta_abs_start,
-                        norms_abs_off: Some(meta_abs_start),
-                    })
-                }
+                // both arrays have no bytes.
+                Some(Sq8ColumnMeta::norm_table_at(
+                    subsection_off + codec_meta_off,
+                ))
             } else {
                 None
             };
@@ -2016,21 +2034,9 @@ impl VectorReader {
             // Sq16: per-doc norm table only (no scale/offset), carried in
             // the shared `Sq8ColumnMeta` so norm indexing matches the
             // residual family. See the main open path for the rationale.
-            let meta_abs_start = subsection_off + codec_meta_off;
-            let norms_end = meta_abs_start + (col_n_docs as usize) * 4;
-            if let Some(meta_bytes) = source.try_get_range_sync(meta_abs_start..norms_end) {
-                Some(Sq8ColumnMeta::Eager {
-                    scale: Vec::new(),
-                    offset: Vec::new(),
-                    per_doc_norms: Some(Arc::from(parse_f32_le_vec(&meta_bytes))),
-                })
-            } else {
-                Some(Sq8ColumnMeta::Lazy {
-                    scale_abs_off: meta_abs_start,
-                    offset_abs_off: meta_abs_start,
-                    norms_abs_off: Some(meta_abs_start),
-                })
-            }
+            Some(Sq8ColumnMeta::norm_table_at(
+                subsection_off + codec_meta_off,
+            ))
         } else {
             None
         };
@@ -2806,7 +2812,7 @@ impl VectorReader {
             })
             .transpose()?;
         Ok(Sq8IvfMergeInput {
-            sub: sub.as_ref().to_vec(),
+            sub,
             dim,
             n_cent: col.n_cent as usize,
             n_docs: col.n_docs,
@@ -2828,6 +2834,7 @@ impl VectorReader {
 
     /// Sync materialize of one packed cell's IVF rows (eager / resident
     /// sources only — compaction opens inputs eagerly).
+    #[cfg(test)]
     pub(crate) fn materialized_cell_rows_at(
         &self,
         col_idx: usize,
@@ -2924,6 +2931,10 @@ impl VectorReader {
         let so_block_bytes = (col.n_cent as usize) * dim * size_of::<f32>();
         let (scale, offset) = match &col.sq8_meta {
             Some(Sq8ColumnMeta::Eager { scale, offset, .. }) => (scale.clone(), offset.clone()),
+            // A fixed-grid codec has no per-cluster quantizer block to read.
+            Some(Sq8ColumnMeta::Lazy { .. }) if !col.rerank_codec.carries_cluster_quant_meta() => {
+                (Vec::new(), Vec::new())
+            }
             Some(Sq8ColumnMeta::Lazy {
                 scale_abs_off,
                 offset_abs_off,
@@ -4517,6 +4528,12 @@ impl VectorReader {
                 // back to the coalesced remote plan, as before.
                 // Start reading each survivor's row, not its cluster's whole span.
                 self.will_need(&ranges);
+                // And the norms of the clusters they are in, where those are read in place.
+                let norm_ranges: Vec<Range<usize>> = extent_by_cid
+                    .values()
+                    .filter_map(|&(off, cnt)| col.norm_table_rows(off, cnt))
+                    .collect();
+                self.will_need(&norm_ranges);
                 let span_by_cluster = survivor_cluster_spans(&rerank_cands, &ranges);
                 let spans: Option<HashMap<u32, (usize, Bytes)>> = span_by_cluster
                     .iter()
@@ -5174,23 +5191,26 @@ fn pool_wave_cap(pool: Option<&ThreadPool>) -> usize {
         .max(1)
 }
 
+/// Most of the connection's memory budget, in percent, that may be in use when
+/// a transposed copy is kept. The copies live as long as their reader and
+/// nothing takes them back, so the rest stays free for the reads of queries.
+const TRANSPOSED_CODES_SHARE_PERCENT: usize = 50;
+
 /// Per-cell cache of cluster codes in transposed (position-major)
 /// layout for the FastScan LUT scan — the codes counterpart of the
 /// routing layer's transposed centroid cache. Built lazily per cluster
 /// on the first scan that touches it (every later query reuses the
 /// blocks) and dropped with the reader, so its lifetime and footprint
 /// ride the reader cache. Each entry holds the RAII budget reservation
-/// that admitted it; a denied reservation keeps that cluster on the
-/// row-major estimator instead of evicting anything.
+/// that admitted it; a reservation past [`TRANSPOSED_CODES_SHARE_PERCENT`]
+/// is denied, which keeps that cluster on the row-major estimator instead of
+/// evicting anything.
 #[derive(Default)]
 pub(super) struct TransposedCodeCache {
     clusters: Mutex<HashMap<u32, TransposedCluster>>,
-    /// Sticky once the budget declines a build: warm queries must not
-    /// keep knocking on the gate (the budget's denial counter is an
-    /// operator diagnostic, and warm search's contract is to reserve
-    /// nothing at steady state). Already-built entries keep serving;
-    /// a reader-cache reopen retries naturally.
-    budget_denied: AtomicBool,
+    /// Set once the budget declines a build, so a reader logs it once. Later
+    /// scans still ask, and keep copies again once the budget has room.
+    decline_logged: AtomicBool,
 }
 
 impl fmt::Debug for TransposedCodeCache {
@@ -5240,28 +5260,28 @@ impl TransposedCodeCache {
                 return Some(Arc::clone(&hit.bytes));
             }
         }
-        if self.budget_denied.load(AtomicOrdering::Relaxed) {
-            return None;
-        }
         // Build outside the lock: concurrent chunks of one cell may race
         // to build the same cluster; the first insert wins and the
         // loser's work (and reservation) is discarded — bounded waste,
         // no lock held across the transpose.
         let transposed_len = cnt.div_ceil(LUT_BLOCK_ROWS) * cb * LUT_BLOCK_ROWS;
         let reservation = match budget {
-            Some(b) => match b.try_reserve(transposed_len) {
-                Ok(r) => Some(r),
-                Err(_) => {
-                    self.budget_denied.store(true, AtomicOrdering::Relaxed);
-                    tracing::warn!(
-                        transposed_len,
-                        "vector scan: connection memory budget declined the \
-                         transposed-code cache; this reader keeps the exact \
-                         row-major estimator"
-                    );
-                    return None;
+            Some(b) => {
+                match b.try_reserve_within_share(transposed_len, TRANSPOSED_CODES_SHARE_PERCENT) {
+                    Some(r) => Some(r),
+                    None => {
+                        if !self.decline_logged.swap(true, AtomicOrdering::Relaxed) {
+                            tracing::warn!(
+                                transposed_len,
+                                "vector scan: connection memory budget declined a \
+                                 transposed-code copy; its cluster is scored from \
+                                 the row-major codes"
+                            );
+                        }
+                        return None;
+                    }
                 }
-            },
+            }
             // No budget attached: measure-only, same as the cold path.
             None => None,
         };
@@ -6111,13 +6131,12 @@ pub(crate) fn read_cluster_entry(cluster_idx_slice: &[u8], c: usize) -> (u32, u3
 /// - **Sq8Residual**: builds one [`Sq8ResidualKernel`] per selected cluster and
 ///   scores every RaBitQ shortlist survivor with both stored bytes. The
 ///   per-doc decoded norm cached at encode time short-circuits `Σx²` for L2Sq.
-/// Per-doc norm access for the Sq16 rerank arm: eager tables index the
-/// resident array; lazy tables read one little-endian f32 per candidate
-/// straight from the raw norm-table bytes (never a full-table parse on
-/// the query path). `Absent` covers NegDot, where the norm term cancels.
+/// Per-doc norm access for the Sq16 rerank arm: one little-endian f32 per
+/// candidate, straight from the raw norm-table bytes (never a full-table
+/// parse on the query path). `Absent` covers NegDot, where the norm term
+/// cancels.
 #[derive(Clone)]
 enum NormLookup {
-    Arr(Option<Arc<[f32]>>),
     Raw(Bytes),
     Absent,
 }
@@ -6126,7 +6145,6 @@ impl NormLookup {
     #[inline]
     fn get(&self, pos: u32) -> Option<f32> {
         match self {
-            Self::Arr(arr) => arr.as_ref().map(|n| n[pos as usize]),
             Self::Raw(bytes) => {
                 let p = pos as usize * 4;
                 let b: [u8; 4] = bytes[p..p + 4].try_into().expect("norm entry in range");
@@ -6296,30 +6314,20 @@ async fn rerank_candidates_from_blocks(
             // same expression the residual family uses
             // (`score_sq8_residual_candidates`), so a candidate's norm is
             // guaranteed to be its own — no parallel Sq16 norm path.
-            let norms: NormLookup = match col.sq8_meta.as_ref() {
-                Some(Sq8ColumnMeta::Eager { per_doc_norms, .. }) => {
-                    NormLookup::Arr(per_doc_norms.clone())
-                }
-                Some(Sq8ColumnMeta::Lazy { norms_abs_off, .. }) => {
-                    if let Some(meta_bytes) = lazy_sq8_meta_bytes {
-                        // Sq16's codec_meta region IS the norm table. Read
-                        // per-candidate 4-byte entries straight from the
-                        // raw bytes: parsing the whole table costs one
-                        // f32-decode per STORED row per rerank call
-                        // (measured on Cohere-1M defaults: 2.6 ms/query),
-                        // for the handful of positions a call touches.
-                        NormLookup::Raw(meta_bytes.clone())
-                    } else if let Some(norms_abs_off) = norms_abs_off {
-                        let range = *norms_abs_off..*norms_abs_off + col.n_docs as usize * 4;
-                        let mut fetched =
-                            source.get_ranges_parallel(std::slice::from_ref(&range))?;
-                        NormLookup::Raw(fetched.swap_remove(0))
-                    } else {
-                        NormLookup::Absent
-                    }
+            let norms: NormLookup = match (lazy_sq8_meta_bytes, col.norm_table_rows(0, col.n_docs))
+            {
+                // Sq16's codec_meta region IS the norm table. Read
+                // per-candidate 4-byte entries straight from the raw bytes:
+                // parsing the whole table costs one f32-decode per STORED
+                // row per rerank call (measured on Cohere-1M defaults:
+                // 2.6 ms/query), for the handful of positions a call touches.
+                (Some(meta_bytes), Some(_)) => NormLookup::Raw(meta_bytes.clone()),
+                (None, Some(table)) => {
+                    let mut fetched = source.get_ranges_parallel(from_ref(&table))?;
+                    NormLookup::Raw(fetched.swap_remove(0))
                 }
                 // NegDot (Sq16 is cosine-only in practice) → no norms.
-                None => NormLookup::Absent,
+                (_, None) => NormLookup::Absent,
             };
             let kernel = Sq16Kernel::new(col.metric, query);
             if candidates.len() >= PARALLEL_SCAN_MIN {
@@ -12676,16 +12684,10 @@ pub(crate) mod tests {
             "warm search returns hits under a tiny budget"
         );
 
-        // Resident slices reserve nothing for the scan itself. The one
-        // permitted knock on the gate is the transposed-code cache's
-        // single opportunistic reservation attempt: denied here (sticky
-        // per reader), after which warm search reserves nothing again —
-        // peak stays 0 under the tiny gate either way.
-        assert!(
-            budget.denials() <= 1,
-            "at most the cache's one sticky attempt, got {}",
-            budget.denials()
-        );
+        // Resident slices reserve nothing for the scan itself, and the
+        // transposed-code cache checks its share before it reserves, so a
+        // copy that does not fit is not a denial.
+        assert_eq!(budget.denials(), 0, "warm search is never refused");
         assert_eq!(budget.peak(), 0, "warm search commits no bytes");
         let denials_after_first = budget.denials();
         let (hits, _) = r_eager
@@ -12706,7 +12708,7 @@ pub(crate) mod tests {
         assert_eq!(
             budget.denials(),
             denials_after_first,
-            "denied cache stays off the gate on later queries"
+            "later queries are not refused either"
         );
         assert_eq!(budget.peak(), 0);
     }
@@ -13220,11 +13222,8 @@ pub(crate) mod tests {
         );
 
         // A budget too small for the transposed buffer declines the
-        // build — and the denial is sticky for the cache's lifetime:
-        // even a roomier budget on a later query is not consulted (a
-        // reader keeps one budget in production; the reopen cycle is
-        // the retry). A separate cache with room admits the build and
-        // holds the reservation for the entry's lifetime.
+        // build, and the same cache admits it once there is room,
+        // holding the reservation for the entry's lifetime.
         let denied = TransposedCodeCache::default();
         let tiny = ConnectionMemoryBudget::with_limit(64);
         assert!(
@@ -13232,25 +13231,81 @@ pub(crate) mod tests {
                 .get_or_build(9, &codes, cnt, cb, Some(&tiny))
                 .is_none()
         );
-        assert_eq!(tiny.denials(), 1);
+        assert_eq!(tiny.used(), 0, "a declined build holds nothing");
         let roomy = ConnectionMemoryBudget::with_limit(1 << 20);
         assert!(
             denied
                 .get_or_build(9, &codes, cnt, cb, Some(&roomy))
-                .is_none(),
-            "denial is sticky per cache"
-        );
-        assert_eq!(roomy.denials(), 0, "sticky path never touches the gate");
-
-        let admitted = TransposedCodeCache::default();
-        assert!(
-            admitted
-                .get_or_build(9, &codes, cnt, cb, Some(&roomy))
-                .is_some()
+                .is_some(),
+            "a declined cluster is built once the budget has room"
         );
         assert!(
             roomy.used() > 0,
             "admitted bytes stay reserved by the entry"
+        );
+    }
+
+    /// Copies of more codes than the budget holds stop at their share, and a
+    /// query's cold read still fits next to them.
+    #[tokio::test]
+    async fn transposed_codes_leave_room_for_a_cold_read() {
+        const LIMIT: u64 = 1 << 20;
+        const ROWS: usize = 1024;
+        const CODE_BYTES: usize = 96;
+        const CELLS: usize = 32;
+        let budget = ConnectionMemoryBudget::with_limit(LIMIT);
+        let codes = vec![0u8; ROWS * CODE_BYTES];
+        let cells: Vec<TransposedCodeCache> = (0..CELLS).map(|_| Default::default()).collect();
+        let kept = cells
+            .iter()
+            .filter(|cell| {
+                cell.get_or_build(0, &codes, ROWS, CODE_BYTES, Some(&budget))
+                    .is_some()
+            })
+            .count();
+        assert!(kept > 0 && kept < CELLS, "the share fills: {kept} kept");
+        budget
+            .admit_cold_read(LIMIT as usize * 2 / 5)
+            .await
+            .expect("a cold read fits next to the kept copies");
+    }
+
+    /// While a merge holds part of the budget, copies take their share of the room it leaves,
+    /// not of the whole limit, so queries keep the rest; built again once the merge ends.
+    #[test]
+    fn transposed_copies_share_the_room_a_merge_leaves() {
+        let (cnt, cb) = (70usize, 12usize);
+        let codes: Vec<u8> = (0..cnt * cb).map(|i| i as u8).collect();
+        let n = cnt.div_ceil(LUT_BLOCK_ROWS) * cb * LUT_BLOCK_ROWS;
+        let budget = ConnectionMemoryBudget::with_limit(1 << 20);
+        let limit = budget.limit().expect("a limit");
+        let merge = budget.charge(limit * 3 / 5);
+        let share = (limit - budget.charged()) * TRANSPOSED_CODES_SHARE_PERCENT / 100;
+        // One byte short of a copy's room in that share; the ceiling still has room for it.
+        let others = budget.try_reserve(share - n + 1).expect("fits");
+        let cache = TransposedCodeCache::default();
+        assert!(
+            cache
+                .get_or_build(9, &codes, cnt, cb, Some(&budget))
+                .is_none(),
+            "declined past the share of the room the merge leaves"
+        );
+        assert_eq!(
+            budget.used(),
+            budget.charged() + others.size(),
+            "nothing kept"
+        );
+        assert_eq!(
+            budget.denials(),
+            0,
+            "a copy that does not fit is not a denial"
+        );
+        drop(merge);
+        assert!(
+            cache
+                .get_or_build(9, &codes, cnt, cb, Some(&budget))
+                .is_some(),
+            "built again once the merge ends"
         );
     }
 
@@ -13928,12 +13983,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// An Sq16 reader keeps its norm table in the blob: what it holds does not grow with the
+    /// rows, before or after a search.
+    #[tokio::test]
+    async fn an_sq16_reader_holds_no_norm_table() {
+        const DIM: usize = 32;
+        const N_CENT: usize = 4;
+        const FEW_ROWS: u32 = 256;
+        const MANY_ROWS: u32 = 4096;
+        let mut held = Vec::new();
+        for n_docs in [FEW_ROWS, MANY_ROWS] {
+            let (blob, json, all) =
+                build_small_superfile(DIM, N_CENT, n_docs, RerankCodec::Sq16, Metric::Cosine);
+            let reader = VectorReader::open(blob, &json).expect("open");
+            let at_open = reader.columns[0].held_bytes();
+            let hits = reader
+                .search("v", &all[7], 5, N_CENT, 20)
+                .await
+                .expect("search");
+            assert_eq!(hits[0].0, 7, "a row is its own nearest");
+            assert_eq!(
+                reader.columns[0].held_bytes(),
+                at_open,
+                "a search loads no table"
+            );
+            let norms = reader.per_doc_norms_for_test("v").expect("norm table");
+            assert_eq!(norms.len(), n_docs as usize);
+            held.push(at_open);
+        }
+        assert_eq!(held[0], held[1], "held bytes grow with the rows");
+    }
+
     /// `NormLookup::Raw` (per-candidate 4-byte reads off the raw norm
-    /// table) must return bit-exactly what the eager arm returns over a
-    /// parsed copy of the same table, at every position — the lazy arm
-    /// replaced a parse-whole-table path and a norm off by one position
-    /// silently corrupts every cosine rerank score. `Absent` stays
-    /// `None`.
+    /// table) must return each stored norm bit for bit, at every position: a
+    /// norm off by one position silently corrupts every cosine rerank score.
+    /// `Absent` stays `None`.
     #[test]
     fn norm_lookup_raw_matches_parsed_table() {
         let norms = [
@@ -13947,13 +14031,10 @@ pub(crate) mod tests {
         ];
         let raw: Vec<u8> = norms.iter().flat_map(|n| n.to_le_bytes()).collect();
         let raw_lookup = NormLookup::Raw(Bytes::from(raw));
-        let arr_lookup = NormLookup::Arr(Some(Arc::from(norms.as_slice())));
-        for pos in 0..norms.len() as u32 {
-            let raw_val = raw_lookup.get(pos).expect("raw norm");
-            let arr_val = arr_lookup.get(pos).expect("arr norm");
-            assert_eq!(raw_val.to_bits(), arr_val.to_bits(), "pos {pos}");
+        for (pos, norm) in norms.iter().enumerate() {
+            let raw_val = raw_lookup.get(pos as u32).expect("raw norm");
+            assert_eq!(raw_val.to_bits(), norm.to_bits(), "pos {pos}");
         }
         assert_eq!(NormLookup::Absent.get(0), None);
-        assert_eq!(NormLookup::Arr(None).get(0), None);
     }
 }

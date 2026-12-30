@@ -50,7 +50,7 @@ use crate::{
     storage::StorageProvider,
     superfile::{
         LazyByteSource, PrefetchedSource, ReadError,
-        reader::{DEFAULT_TAIL_SPECULATIVE_BYTES, OpenOptions, SuperfileReader},
+        reader::{DEFAULT_TAIL_SPECULATIVE_BYTES, SuperfileReader, Vectors},
     },
     supertable::{
         lazy_source::StorageRangeSource,
@@ -117,9 +117,49 @@ pub async fn superfile_reader_tiered(
     offsets: Option<&SubsectionOffsets>,
     intent: ReadIntent,
 ) -> Result<(Arc<SuperfileReader>, OpenTier), ReaderCacheError> {
+    let file = (uri, storage_key, offsets);
+    open_tiered(store, disk_cache, storage, file, intent, Vectors::Open).await
+}
+
+/// [`superfile_reader_tiered`] for a caller that reads only rows. The reader's
+/// vector index may be unopened: opening it reads a header per cell, spread
+/// over the whole vector blob, and a read of rows uses none of it.
+pub(crate) async fn superfile_rows_tiered(
+    store: &Arc<dyn SuperfileReaderCache>,
+    disk_cache: Option<&Arc<DiskCacheStore>>,
+    storage: Option<&Arc<dyn StorageProvider>>,
+    uri: &SuperfileUri,
+    storage_key: &str,
+    offsets: Option<&SubsectionOffsets>,
+    intent: ReadIntent,
+) -> Result<(Arc<SuperfileReader>, OpenTier), ReaderCacheError> {
+    let file = (uri, storage_key, offsets);
+    open_tiered(store, disk_cache, storage, file, intent, Vectors::Skip).await
+}
+
+/// The walk behind both. With [`Vectors::Open`] the reader's vector index is
+/// open: a miss opens it with the file, and a file held for its rows alone
+/// opens it now.
+async fn open_tiered(
+    store: &Arc<dyn SuperfileReaderCache>,
+    disk_cache: Option<&Arc<DiskCacheStore>>,
+    storage: Option<&Arc<dyn StorageProvider>>,
+    (uri, storage_key, offsets): (&SuperfileUri, &str, Option<&SubsectionOffsets>),
+    intent: ReadIntent,
+    vectors: Vectors,
+) -> Result<(Arc<SuperfileReader>, OpenTier), ReaderCacheError> {
+    let held = |reader: Arc<SuperfileReader>, tier| async move {
+        if vectors == Vectors::Open {
+            reader
+                .open_vectors()
+                .await
+                .map_err(|source| ReaderCacheError::OpenFailed { source })?;
+        }
+        Ok((reader, tier))
+    };
     // 1. In-memory tier.
     match store.reader(uri) {
-        Ok(r) => return Ok((r, OpenTier::Memory)),
+        Ok(r) => return held(r, OpenTier::Memory).await,
         Err(ReaderCacheError::NotFound { .. }) => {
             // Fall through to the cache.
         }
@@ -129,10 +169,19 @@ pub async fn superfile_reader_tiered(
     // 2. Disk cache, when attached. It streams uncached when it cannot admit
     //    the file, so a budget miss never fails here.
     if let Some(cache) = disk_cache {
-        return cache
-            .open_for_query_tiered(uri, storage_key, offsets, storage, intent)
-            .await
-            .map_err(cache_open_failed);
+        let opened = match vectors {
+            Vectors::Open => {
+                cache
+                    .open_for_query_tiered(uri, storage_key, offsets, storage, intent)
+                    .await
+            }
+            Vectors::Skip => {
+                cache
+                    .open_rows_tiered(uri, storage_key, offsets, storage, intent)
+                    .await
+            }
+        };
+        return opened.map_err(cache_open_failed);
     }
 
     // 3. Storage-only fallback, for handles configured with durable storage
@@ -149,7 +198,7 @@ pub async fn superfile_reader_tiered(
         // `storage` does, so the reader reads through the caller's own
         // storage handle.
         if let Some(reader) = store.lazy(uri) {
-            return Ok((reader, OpenTier::Lazy));
+            return held(reader, OpenTier::Lazy).await;
         }
         let source: Arc<dyn LazyByteSource> = match offsets {
             // The manifest entry says how big the object is and carries its
@@ -202,14 +251,15 @@ pub async fn superfile_reader_tiered(
         };
         // No CRC check: it reads the whole file, and this path reads only
         // the ranges a query touches.
-        let reader = SuperfileReader::open_lazy_with(source, OpenOptions { verify_crc: false })
+        let reader = SuperfileReader::open_lazy_as(source, vectors)
             .await
             .map_err(|source| ReaderCacheError::OpenFailed { source })?;
         // A reader over an object store keeps the ranges it fetches; one over a local directory
         // leaves them to the page cache.
         let remote = storage.local_path(storage_key).is_none();
+        // Another open's reader may have been kept first, without vectors.
         let reader = store.keep_lazy(*uri, Arc::new(reader), remote);
-        return Ok((reader, OpenTier::Source));
+        return held(reader, OpenTier::Source).await;
     }
 
     Err(ReaderCacheError::NotFound { uri: *uri })
@@ -219,7 +269,7 @@ pub async fn superfile_reader_tiered(
 /// await: `uri`'s reader when this process already holds it, from the reader
 /// cache or as a whole file in the disk cache ([`OpenTier::Memory`]), or as
 /// the lazy reader the storage-only tier kept for it ([`OpenTier::Lazy`]),
-/// served as the full walk serves it. `None` when an open would have to read
+/// served as [`superfile_rows_tiered`] serves it. `None` when an open would have to read
 /// or map the file, or when the reader cache fails, which the full walk then
 /// reports.
 pub(crate) fn superfile_reader_in_memory(

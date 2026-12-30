@@ -57,7 +57,7 @@ use crate::{
             hll::{HLL_REGISTERS, HllSketch},
             merge_min_max_arrays,
             part::{BLAKE3_DIGEST_BYTES, BLAKE3_HEX_LEN, ContentHash, PartId},
-            rollups::{RollupsAt, RollupsRef},
+            rollups::{RollupsAt, RollupsRef, TextFacts},
             scale_sum,
             summaries::{SummariesRef, table_sketch},
             term_range::prefix_overlaps_range,
@@ -93,6 +93,9 @@ use crate::{
 /// folds the latest part's rollups from its own appends alone and rewrites
 /// the list without the rollups references: the list-level pruner then
 /// drops parts that match. So a major 3 engine must refuse the list too.
+/// The object holds the part's full-text facts too, which did not move the
+/// major: a major 4 engine from before that refuses the object itself, and
+/// answers right without it ([`super::rollups`]).
 ///
 /// A list holding idempotency tokens is written at
 /// [`FORMAT_VERSION_TOKENS`] instead; one holding none is written at this
@@ -214,6 +217,13 @@ pub struct Manifest {
     /// pointer swap went through but whose response was lost can recognise
     /// its own list on reload. Nil on a list written before tokens.
     pub commit_token: Uuid,
+    /// The id of the list this one was built on. A commit whose pointer swap
+    /// went through but whose response was lost walks these links back from
+    /// the current list to learn whether its own list was ever published:
+    /// a compaction may have merged its superfiles away since, so the current
+    /// list need not name them. `None` on a table's first list and on a list
+    /// written before lists recorded it.
+    pub parent_manifest_id: Option<u64>,
     /// How superfiles are grouped into manifest parts. Locked
     /// at supertable creation; see
     /// [`crate::supertable::options::SupertableOptions::effective_partition_strategy`]
@@ -334,6 +344,7 @@ impl Manifest {
     /// Make this list the next generation: it takes `manifest_id` and a
     /// fresh commit token.
     pub(crate) fn start_generation(&mut self, manifest_id: u64) {
+        self.parent_manifest_id = Some(self.manifest_id);
         self.manifest_id = manifest_id;
         self.commit_token = Uuid::new_v4();
     }
@@ -2003,7 +2014,8 @@ pub struct FtsSummaryAgg {
     /// count, so no separate `n_blocks` field is needed.
     pub term_bloom: Option<Bloom>,
     /// HyperLogLog-estimated distinct term count. `0` for the `Default`
-    /// shape and currently for the part-level rollup (deferred).
+    /// shape; a part-level rollup takes its largest superfile's count, a
+    /// lower bound for the part.
     pub n_terms_distinct: u64,
     /// `(min, max)` lex term range. `None` if the term dictionary was empty for
     /// this column (per-superfile) or every superfile's term dictionary was
@@ -2050,9 +2062,8 @@ impl FtsSummaryAgg {
     /// Merge `other` into `self` — the union the part-level aggregate forms
     /// across a part's superfiles:
     ///
-    /// - **bloom**: bit-OR of the two filters (a term in either is in the
-    ///   union). Both must share a shape; a mismatch can't be unioned soundly,
-    ///   so the merged bloom drops to `None`.
+    /// - **bloom**: bit-OR of the two filters at the smaller one's block count
+    ///   (see [`Bloom::union_all`]); a term in either is in the union.
     /// - **term range**: widened to span both — `(min(mins), max(maxes))` lex.
     /// - **distinct count**: a deferred planner hint; takes the larger side.
     ///
@@ -2066,13 +2077,12 @@ impl FtsSummaryAgg {
     /// bloom-less superfiles. The term range keeps the identity rule: an
     /// absent range means an empty column, which widens nothing.
     ///
-    /// Folding `merge` over a part's superfiles yields the same bloom-union and
-    /// range-union as [`crate::supertable::manifest::aggregates`]'s rollup; the
-    /// `n_terms_distinct` hint differs (here the larger side, vs. the rollup's
-    /// current placeholder `0`).
+    /// The rollup in [`crate::supertable::manifest::aggregates`] folds a
+    /// part's superfiles through this, so `n_terms_distinct` there is the
+    /// largest side's too.
     pub fn merge_with(&mut self, other: &FtsSummaryAgg) {
         self.term_bloom = match (self.term_bloom.take(), other.term_bloom.as_ref()) {
-            (Some(a), Some(b)) => union_blooms(&a, b),
+            (Some(a), Some(b)) => Bloom::union_all(&[&a, b]),
             _ => None,
         };
         self.term_range = match (self.term_range.take(), other.term_range.as_ref()) {
@@ -2097,13 +2107,16 @@ impl FtsSummaryAgg {
     ///
     /// Column **union**: a column present only in `other` is inserted; a
     /// column present in both is merged per-column via
-    /// [`FtsSummaryAgg::merge`]. Folding this over a set of per-part
-    /// tables yields the table-level aggregate.
+    /// [`FtsSummaryAgg::merge_with`], the fold
+    /// [`crate::supertable::manifest::aggregates`] runs over a part's
+    /// superfiles. Folding this over a set of per-part tables yields the
+    /// table-level aggregate.
     ///
-    /// If a shared column's bloom shapes are incompatible (merge yields `None`),
-    /// the column is **dropped** from `into` rather than kept with a `None`
-    /// bloom — an absent column is "no info" to the pruner (always keep), which
-    /// is conservative and equivalent.
+    /// A merged column whose bloom is absent stays, as `merge_with` leaves
+    /// it: the pruner reads the absent bloom as no information and still
+    /// prunes on the term range. A storage-backed table writes no blooms, so
+    /// dropping such a column took every term range out of a part the moment
+    /// a commit added a superfile to it.
     pub fn merge(
         into: &mut BTreeMap<FieldId, FtsSummaryAgg>,
         other: &BTreeMap<FieldId, FtsSummaryAgg>,
@@ -2111,9 +2124,6 @@ impl FtsSummaryAgg {
         for (col, other_agg) in other {
             if let Some(existing) = into.get_mut(col) {
                 existing.merge_with(other_agg);
-                if existing.term_bloom.is_none() {
-                    into.remove(col);
-                }
             } else {
                 into.insert(*col, other_agg.clone());
             }
@@ -2180,24 +2190,6 @@ impl FtsSummaryAgg {
     }
 }
 
-/// Bit-OR two blooms into their union. Per-superfile blooms are sized to their
-/// own distinct-term count, so a part can hold heterogeneous sizes; fold both
-/// down to the smaller block count first (block-blooms down-fold losslessly for
-/// may-contain) so the union is still valid. This preserves part-level skip
-/// even when a part mixes bloom sizes.
-fn union_blooms(a: &Bloom, b: &Bloom) -> Option<Bloom> {
-    let target = a.n_blocks().min(b.n_blocks());
-    let mut ab = a.folded_to(target)?.to_bytes();
-    let bb = b.folded_to(target)?.to_bytes();
-    if ab.len() != bb.len() {
-        return None;
-    }
-    for (x, y) in ab.iter_mut().zip(bb.iter()) {
-        *x |= *y;
-    }
-    Bloom::from_bytes(&ab)
-}
-
 // ---------- Errors ----------
 
 #[derive(Debug, Error)]
@@ -2258,6 +2250,8 @@ struct ManifestDto {
     id_column: String,
     #[serde(default)]
     commit_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_manifest_id: Option<u64>,
     #[serde(default)]
     vector_index_storage_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2464,6 +2458,8 @@ struct ManifestPartEntryDto {
     rollups_content_hash: Option<String>, // "blake3:<hex>"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rollups_size_bytes: Option<u64>,
+    /// Empty when the part's rollups object holds the full-text facts, as is
+    /// `fts_length_totals`.
     fts_summary_agg: BTreeMap<String, FtsSummaryAggDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fts_length_totals: Option<BTreeMap<String, ColumnLengthStatsDto>>,
@@ -2514,6 +2510,15 @@ struct FtsSummaryAggDto {
     length_stats: Option<ColumnLengthStatsDto>,
 }
 
+/// A part's full-text facts in its rollups object: the list entry's two
+/// fields under their own names.
+#[derive(Serialize, Deserialize)]
+struct TextFactsDto {
+    fts_summary_agg: BTreeMap<String, FtsSummaryAggDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fts_length_totals: Option<BTreeMap<String, ColumnLengthStatsDto>>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct ColumnLengthStatsDto {
     total_tokens: u64,
@@ -2558,6 +2563,137 @@ fn decode_b64(s: &str, field: &'static str) -> Result<Vec<u8>, ListParseError> {
         .map_err(|source| ListParseError::Base64 { field, source })
 }
 
+/// A part's per-column full-text summaries in their wire form, by field id.
+fn fts_summaries_to_dto(
+    summaries: &BTreeMap<FieldId, FtsSummaryAgg>,
+) -> BTreeMap<String, FtsSummaryAggDto> {
+    summaries
+        .iter()
+        .map(|(k, v)| {
+            (
+                wire_key(*k),
+                FtsSummaryAggDto {
+                    term_bloom_union: v
+                        .term_bloom
+                        .as_ref()
+                        .map(|b| encode_b64(&b.to_bytes()))
+                        .unwrap_or_default(),
+                    n_terms_distinct: v.n_terms_distinct,
+                    term_range_union: v.term_range.as_ref().map(|(mn, mx)| TermRangeUnionDto {
+                        min: encode_b64(mn),
+                        max: encode_b64(mx),
+                    }),
+                    length_stats: v.length_stats.as_ref().map(length_stats_to_dto),
+                },
+            )
+        })
+        .collect()
+}
+
+/// The reverse of [`fts_summaries_to_dto`]; a key that names no column is
+/// left out.
+fn fts_summaries_from_dto(
+    dto: BTreeMap<String, FtsSummaryAggDto>,
+    legacy: Option<&LegacyNames>,
+) -> Result<BTreeMap<FieldId, FtsSummaryAgg>, ListParseError> {
+    let mut fts_summary_agg = BTreeMap::new();
+    for (k, v) in dto {
+        let Some(id) = parse_wire_key(&k, legacy) else {
+            continue;
+        };
+        fts_summary_agg.insert(
+            id,
+            FtsSummaryAgg {
+                term_bloom: {
+                    let bytes = decode_b64(&v.term_bloom_union, "term_bloom_union")?;
+                    // Empty ⇒ no bloom (the pruner conservatively keeps the
+                    // part). Non-empty but malformed ⇒ on-disk corruption,
+                    // surfaced as a parse error rather than masked as a valid
+                    // "always-keep" summary.
+                    if bytes.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            Bloom::from_bytes(&bytes)
+                                .ok_or(ListParseError::InvalidBloom(bytes.len()))?,
+                        )
+                    }
+                },
+                n_terms_distinct: v.n_terms_distinct,
+                term_range: match v.term_range_union {
+                    None => None,
+                    Some(tr) => Some((
+                        decode_b64(&tr.min, "term_range_union.min")?,
+                        decode_b64(&tr.max, "term_range_union.max")?,
+                    )),
+                },
+                length_stats: v.length_stats.map(length_stats_from_dto),
+                baked_avgdl: None,
+            },
+        );
+    }
+    Ok(fts_summary_agg)
+}
+
+/// A part's per-column token totals in their wire form, by field id.
+fn length_totals_to_dto(
+    totals: &BTreeMap<FieldId, ColumnLengthStats>,
+) -> BTreeMap<String, ColumnLengthStatsDto> {
+    totals
+        .iter()
+        .map(|(k, ls)| (wire_key(*k), length_stats_to_dto(ls)))
+        .collect()
+}
+
+/// The reverse of [`length_totals_to_dto`]; a key that names no column is
+/// left out.
+fn length_totals_from_dto(
+    dto: BTreeMap<String, ColumnLengthStatsDto>,
+    legacy: Option<&LegacyNames>,
+) -> BTreeMap<FieldId, ColumnLengthStats> {
+    dto.into_iter()
+        .filter_map(|(k, ls)| Some((parse_wire_key(&k, legacy)?, length_stats_from_dto(ls))))
+        .collect()
+}
+
+fn length_stats_to_dto(stats: &ColumnLengthStats) -> ColumnLengthStatsDto {
+    ColumnLengthStatsDto {
+        total_tokens: stats.total_tokens,
+        n_scored_docs: stats.n_scored_docs,
+    }
+}
+
+fn length_stats_from_dto(dto: ColumnLengthStatsDto) -> ColumnLengthStats {
+    ColumnLengthStats {
+        total_tokens: dto.total_tokens,
+        n_scored_docs: dto.n_scored_docs,
+    }
+}
+
+/// A part's full-text facts as they lie in its rollups object
+/// ([`super::rollups`]): the two maps the list carries inline, one JSON
+/// value. The same facts encode to the same bytes.
+pub(super) fn encode_text_facts(
+    summaries: &BTreeMap<FieldId, FtsSummaryAgg>,
+    length_totals: Option<&BTreeMap<FieldId, ColumnLengthStats>>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&TextFactsDto {
+        fts_summary_agg: fts_summaries_to_dto(summaries),
+        fts_length_totals: length_totals.map(length_totals_to_dto),
+    })
+}
+
+/// The reverse of [`encode_text_facts`].
+pub(super) fn decode_text_facts(bytes: &[u8]) -> Result<TextFacts, ListParseError> {
+    let dto: TextFactsDto = serde_json::from_slice(bytes)?;
+    Ok(TextFacts {
+        summaries: Arc::new(fts_summaries_from_dto(dto.fts_summary_agg, None)?),
+        length_totals: dto
+            .fts_length_totals
+            .map(|totals| Arc::new(length_totals_from_dto(totals, None))),
+    })
+}
+
 fn entry_to_dto(e: &ManifestPartEntry) -> Result<ManifestPartEntryDto, ListEncodeError> {
     // Rollups that live in their own object are named, not carried: the
     // object was written with the part, and a handle that could not read
@@ -2594,45 +2730,17 @@ fn entry_to_dto(e: &ManifestPartEntry) -> Result<ManifestPartEntryDto, ListEncod
         rollups_uri: stored.map(|r| r.uri.clone()),
         rollups_content_hash: stored.map(|r| encode_hash(&r.content_hash)),
         rollups_size_bytes: stored.map(|r| r.size_bytes),
-        fts_summary_agg: e
-            .fts_summary_agg
-            .iter()
-            .map(|(k, v)| {
-                (
-                    wire_key(*k),
-                    FtsSummaryAggDto {
-                        term_bloom_union: v
-                            .term_bloom
-                            .as_ref()
-                            .map(|b| encode_b64(&b.to_bytes()))
-                            .unwrap_or_default(),
-                        n_terms_distinct: v.n_terms_distinct,
-                        term_range_union: v.term_range.as_ref().map(|(mn, mx)| TermRangeUnionDto {
-                            min: encode_b64(mn),
-                            max: encode_b64(mx),
-                        }),
-                        length_stats: v.length_stats.map(|ls| ColumnLengthStatsDto {
-                            total_tokens: ls.total_tokens,
-                            n_scored_docs: ls.n_scored_docs,
-                        }),
-                    },
-                )
-            })
-            .collect(),
-        fts_length_totals: e.fts_length_totals.as_ref().map(|totals| {
-            totals
-                .iter()
-                .map(|(k, ls)| {
-                    (
-                        wire_key(*k),
-                        ColumnLengthStatsDto {
-                            total_tokens: ls.total_tokens,
-                            n_scored_docs: ls.n_scored_docs,
-                        },
-                    )
-                })
-                .collect()
-        }),
+        // Full-text facts in the part's rollups object are named with it.
+        fts_summary_agg: if e.rollups.holds_text() {
+            BTreeMap::new()
+        } else {
+            fts_summaries_to_dto(&e.fts_summary_agg)
+        },
+        fts_length_totals: if e.rollups.holds_text() {
+            None
+        } else {
+            e.fts_length_totals.as_deref().map(length_totals_to_dto)
+        },
     })
 }
 
@@ -2738,45 +2846,6 @@ fn entry_from_dto(
             },
         );
     }
-    let mut fts_summary_agg = BTreeMap::new();
-    for (k, v) in d.fts_summary_agg {
-        let Some(id) = parse_wire_key(&k, legacy) else {
-            continue;
-        };
-        fts_summary_agg.insert(
-            id,
-            FtsSummaryAgg {
-                term_bloom: {
-                    let bytes = decode_b64(&v.term_bloom_union, "term_bloom_union")?;
-                    // Empty ⇒ no bloom (the pruner conservatively keeps the
-                    // part). Non-empty but malformed ⇒ on-disk corruption,
-                    // surfaced as a parse error rather than masked as a valid
-                    // "always-keep" summary.
-                    if bytes.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            Bloom::from_bytes(&bytes)
-                                .ok_or(ListParseError::InvalidBloom(bytes.len()))?,
-                        )
-                    }
-                },
-                n_terms_distinct: v.n_terms_distinct,
-                term_range: match v.term_range_union {
-                    None => None,
-                    Some(tr) => Some((
-                        decode_b64(&tr.min, "term_range_union.min")?,
-                        decode_b64(&tr.max, "term_range_union.max")?,
-                    )),
-                },
-                length_stats: v.length_stats.map(|ls| ColumnLengthStats {
-                    total_tokens: ls.total_tokens,
-                    n_scored_docs: ls.n_scored_docs,
-                }),
-                baked_avgdl: None,
-            },
-        );
-    }
     Ok(ManifestPartEntry {
         part_id,
         uri: d.uri,
@@ -2833,22 +2902,10 @@ fn entry_from_dto(
             (lo, hi)
         },
         scalar_stats_agg: Arc::new(scalar_stats_agg),
-        fts_summary_agg: Arc::new(fts_summary_agg),
-        fts_length_totals: d.fts_length_totals.map(|totals| {
-            totals
-                .into_iter()
-                .filter_map(|(k, ls)| {
-                    Some((
-                        parse_wire_key(&k, legacy)?,
-                        ColumnLengthStats {
-                            total_tokens: ls.total_tokens,
-                            n_scored_docs: ls.n_scored_docs,
-                        },
-                    ))
-                })
-                .collect::<BTreeMap<_, _>>()
-                .into()
-        }),
+        fts_summary_agg: Arc::new(fts_summaries_from_dto(d.fts_summary_agg, legacy)?),
+        fts_length_totals: d
+            .fts_length_totals
+            .map(|totals| Arc::new(length_totals_from_dto(totals, legacy))),
     })
 }
 
@@ -2961,6 +3018,7 @@ fn list_to_dto(l: &Manifest) -> Result<ManifestDto, ListEncodeError> {
         schema: l.schema.as_ref().map_or(Value::Null, |s| s.to_json()),
         id_column: l.id_column.clone(),
         commit_token: Some(l.commit_token.to_string()),
+        parent_manifest_id: l.parent_manifest_id,
         partition_strategy: strategy_to_dto(&l.partition_strategy),
         vector_index_storage_prefix: l.vector_index_storage_prefix.clone(),
         companions: l.companions.clone(),
@@ -3039,11 +3097,7 @@ fn list_from_dto(d: ManifestDto, legacy: &LegacyNames) -> Result<Manifest, ListP
         )),
         _ => None,
     };
-    let commit_token = match d.commit_token.as_deref() {
-        None => Uuid::nil(),
-        Some(token) => Uuid::parse_str(token)
-            .map_err(|e| ListParseError::BadFieldValue("commit_token", e.to_string()))?,
-    };
+    let commit_token = parse_commit_token(d.commit_token.as_deref())?;
     let mut parts = Vec::with_capacity(d.parts.len());
     for entry in d.parts {
         parts.push(entry_from_dto(entry, legacy)?);
@@ -3055,6 +3109,7 @@ fn list_from_dto(d: ManifestDto, legacy: &LegacyNames) -> Result<Manifest, ListP
         schema,
         id_column: d.id_column,
         commit_token,
+        parent_manifest_id: d.parent_manifest_id,
         partition_strategy: strategy_from_dto(d.partition_strategy)?,
         vector_index_storage_prefix: d.vector_index_storage_prefix,
         companions: d.companions,
@@ -3224,6 +3279,58 @@ pub fn decode_schema(bytes: &[u8]) -> Result<Option<Arc<TableSchema>>, ListParse
                 .map_err(|e| ListParseError::BadFieldValue("schema", e))?,
         ))),
         _ => Ok(None),
+    }
+}
+
+/// Where a list sits among the lists a table has published: see
+/// [`decode_lineage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ListLineage {
+    pub(crate) manifest_id: u64,
+    pub(crate) parent_manifest_id: Option<u64>,
+    pub(crate) commit_token: Uuid,
+}
+
+impl ListLineage {
+    /// The lineage of a list already decoded.
+    pub(crate) fn of(list: &Manifest) -> Self {
+        Self {
+            manifest_id: list.manifest_id,
+            parent_manifest_id: list.parent_manifest_id,
+            commit_token: list.commit_token,
+        }
+    }
+}
+
+/// A list's id, the id of the list it was built on, and its commit token,
+/// and nothing else of the list: like [`decode_schema`], it skips the part
+/// entries rather than building them. The bytes are still the whole list.
+pub(crate) fn decode_lineage(bytes: &[u8]) -> Result<ListLineage, ListParseError> {
+    #[derive(Deserialize)]
+    struct LineageDto {
+        format_version: String,
+        manifest_id: u64,
+        #[serde(default)]
+        commit_token: Option<String>,
+        #[serde(default)]
+        parent_manifest_id: Option<u64>,
+    }
+    let dto: LineageDto = serde_json::from_slice(bytes)?;
+    check_major(&dto.format_version)?;
+    Ok(ListLineage {
+        manifest_id: dto.manifest_id,
+        parent_manifest_id: dto.parent_manifest_id,
+        commit_token: parse_commit_token(dto.commit_token.as_deref())?,
+    })
+}
+
+/// A list's commit token as the wire carries it: nil when absent, on a list
+/// written before tokens.
+fn parse_commit_token(token: Option<&str>) -> Result<Uuid, ListParseError> {
+    match token {
+        None => Ok(Uuid::nil()),
+        Some(token) => Uuid::parse_str(token)
+            .map_err(|e| ListParseError::BadFieldValue("commit_token", e.to_string())),
     }
 }
 
@@ -4774,6 +4881,7 @@ mod tests {
             schema: None,
             id_column: "doc_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "doc_id".into(),
                 n_buckets: 64,
@@ -6152,6 +6260,29 @@ mod tests {
         let decoded = decode(&bytes, &LegacyNames::none()).expect("decode");
         assert_eq!(decoded.parts[0].rollups, RollupsAt::Unread(rollups_ref()));
         assert!(decoded.parts[0].scalar_stats_agg.is_empty());
+        assert!(!list.parts[0].fts_summary_agg.is_empty());
+        assert!(
+            decoded.parts[0].fts_summary_agg.is_empty()
+                && decoded.parts[0].fts_length_totals.is_none(),
+            "no full-text facts carried"
+        );
+    }
+
+    /// A part whose object holds its bounds alone keeps its full-text facts
+    /// in the list, whether or not this handle could read the object.
+    #[test]
+    fn full_text_facts_outside_the_object_stay_in_the_list() {
+        for at in [RollupsAt::StoredBounds, RollupsAt::Unread] {
+            let mut list = rich_list(1);
+            list.parts[0].rollups = at(rollups_ref());
+            let bytes = encode(&list).expect("encode");
+            let decoded = decode(&bytes, &LegacyNames::none()).expect("decode");
+            assert_eq!(decoded.parts[0].rollups, RollupsAt::Unread(rollups_ref()));
+            assert_eq!(
+                decoded.parts[0].fts_summary_agg,
+                list.parts[0].fts_summary_agg
+            );
+        }
     }
 
     /// A part naming a rollups object by some of its three fields, or one
@@ -6375,6 +6506,56 @@ mod tests {
 
         let bytes = restamped(&list, "7.0");
         let err = decode_schema(&bytes).expect_err("major 7 must reject");
+        assert!(
+            matches!(err, ListParseError::IncompatibleMajorVersion { .. }),
+            "expected IncompatibleMajorVersion, got {err:?}"
+        );
+    }
+
+    /// A new generation names the list it was built on, and the header decode
+    /// a commit's history walk uses reads the id, parent and token a full
+    /// decode reads. A list with no parent, a table's first, carries no key,
+    /// and one written before lists named parents reads with none.
+    #[test]
+    fn parent_id_round_trips_and_the_lineage_decode_matches_the_full_one() {
+        let first = rich_list(1);
+        let first_json: Value =
+            serde_json::from_slice(&encode(&first).expect("encode")).expect("json");
+        assert!(first_json.get("parent_manifest_id").is_none());
+
+        let mut list = first.clone();
+        list.start_generation(first.manifest_id + 1);
+        assert_eq!(list.parent_manifest_id, Some(first.manifest_id));
+        let bytes = encode(&list).expect("encode");
+        let decoded = decode(&bytes, &LegacyNames::none()).expect("decode");
+        assert_eq!(decoded.parent_manifest_id, Some(first.manifest_id));
+        assert_eq!(
+            decode_lineage(&bytes).expect("lineage"),
+            ListLineage {
+                manifest_id: list.manifest_id,
+                parent_manifest_id: Some(first.manifest_id),
+                commit_token: decoded.commit_token,
+            }
+        );
+
+        let mut legacy: Value = serde_json::from_slice(&bytes).expect("json");
+        legacy
+            .as_object_mut()
+            .expect("object")
+            .remove("parent_manifest_id");
+        let legacy = serde_json::to_vec(&legacy).expect("json");
+        assert_eq!(
+            decode(&legacy, &LegacyNames::none())
+                .expect("decode")
+                .parent_manifest_id,
+            None
+        );
+        assert_eq!(
+            decode_lineage(&legacy).expect("lineage").parent_manifest_id,
+            None
+        );
+
+        let err = decode_lineage(&restamped(&list, "7.0")).expect_err("major 7 must reject");
         assert!(
             matches!(err, ListParseError::IncompatibleMajorVersion { .. }),
             "expected IncompatibleMajorVersion, got {err:?}"
@@ -6706,8 +6887,36 @@ mod tests {
         into.insert(fid("col"), summary1);
         other.insert(fid("col"), summary2);
         FtsSummaryAgg::merge(&mut into, &other);
-        // Both had None blooms, result should be None (dropped)
-        assert!(into.is_empty());
+        let merged = into.get(&fid("col")).expect("the column stays");
+        assert!(merged.term_bloom.is_none(), "no bloom on either side");
+    }
+
+    /// Two bloom-less summaries, as a storage-backed table writes them, merge
+    /// into one that keeps the widened term range and the summed totals.
+    #[test]
+    fn fts_merge_without_blooms_keeps_the_term_range() {
+        let summary = |min: &[u8], max: &[u8], tokens: u64| FtsSummaryAgg {
+            term_bloom: None,
+            n_terms_distinct: 2,
+            term_range: Some((min.to_vec(), max.to_vec())),
+            length_stats: Some(ColumnLengthStats {
+                total_tokens: tokens,
+                n_scored_docs: 1,
+            }),
+            baked_avgdl: None,
+        };
+        let mut into = BTreeMap::from([(fid("col"), summary(b"b", b"d", 3))]);
+        let other = BTreeMap::from([(fid("col"), summary(b"a", b"c", 4))]);
+        FtsSummaryAgg::merge(&mut into, &other);
+        let merged = into.get(&fid("col")).expect("the column stays");
+        assert_eq!(merged.term_range, Some((b"a".to_vec(), b"d".to_vec())));
+        assert_eq!(
+            merged.length_stats,
+            Some(ColumnLengthStats {
+                total_tokens: 7,
+                n_scored_docs: 2,
+            })
+        );
     }
 
     /// The same columns counted two ways: on the native type, and with one

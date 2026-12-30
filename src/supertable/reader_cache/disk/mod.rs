@@ -508,6 +508,9 @@ pub struct DiskCacheStore {
     live_tables: LiveTables,
     /// Global cap on concurrent background full-superfile fills.
     prefetch_semaphore: Arc<Semaphore>,
+    /// Background fills waiting for memory to start, at most one per download slot; the rest
+    /// queue here in order without polling.
+    fill_memory_waiters: Arc<Semaphore>,
     /// Background fills waiting for a query to let go of their file.
     fill_waiters: FillWaiters,
     /// Each file's background download, running or failed (see [`BackgroundFill`]). A cancelled
@@ -519,6 +522,9 @@ pub struct DiskCacheStore {
     /// Download tasks still running, cancelled ones included; what `wait_until_fills_settled`
     /// waits for.
     fills_running: AtomicUsize,
+    /// Times a download waiting to start has checked for memory.
+    #[cfg(test)]
+    fill_memory_checks: AtomicUsize,
     /// A test's own budget for decoded metadata, in place of the process's.
     #[cfg(test)]
     heap_budget: OnceLock<&'static HeapBudget>,
@@ -615,6 +621,7 @@ impl DiskCacheStore {
         let interval_secs = config.mmap_sweep_interval_secs.max(1);
         let configured_budget = config.disk_budget_bytes;
         let prefetch_semaphore = Arc::new(Semaphore::new(config.prefetch_concurrency.max(1)));
+        let fill_memory_waiters = Arc::new(Semaphore::new(config.prefetch_concurrency.max(1)));
         let store = Arc::new(Self {
             storage,
             config,
@@ -644,9 +651,12 @@ impl DiskCacheStore {
             pinned_fn: std::sync::Mutex::new(pinned_fn),
             live_tables: LiveTables::default(),
             prefetch_semaphore,
+            fill_memory_waiters,
             fill_waiters: FillWaiters::default(),
             fills: DashMap::new(),
             fills_running: AtomicUsize::new(0),
+            #[cfg(test)]
+            fill_memory_checks: AtomicUsize::new(0),
             #[cfg(test)]
             heap_budget: OnceLock::new(),
         });
@@ -895,7 +905,7 @@ pub(crate) mod test_support {
         time::{Duration, Instant},
     };
 
-    use arrow_array::{LargeStringArray, RecordBatch};
+    use arrow_array::{ArrayRef, LargeStringArray, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -911,7 +921,7 @@ pub(crate) mod test_support {
         storage::{LocalFsStorageProvider, ObjectMeta, StorageError, StorageProvider},
         superfile::{
             BytesLazyByteSource, LazyByteSource, SuperfileReader,
-            builder::{BuilderOptions, SuperfileBuilder},
+            builder::{BuilderOptions, FtsConfig, SuperfileBuilder},
         },
         supertable::{
             manifest::SuperfileUri,
@@ -1363,16 +1373,37 @@ pub(crate) mod test_support {
     /// vector blob. Needed to drive the cold-fetch promote down its vector-hole path, where the
     /// blob stays on the block cache instead of the mmap.
     pub(crate) fn tiny_vector_superfile_bytes() -> Bytes {
-        let schema = Arc::new(Schema::new(vec![decimal128_id_field("doc_id")]));
+        tiny_vector_superfile(false)
+    }
+
+    /// Like [`tiny_vector_superfile_bytes`] with a full-text index on a title column too, so a copy
+    /// missing its vector blob still holds a section with CRCs of its own.
+    pub(crate) fn tiny_text_vector_superfile_bytes() -> Bytes {
+        tiny_vector_superfile(true)
+    }
+
+    /// Two rows with a 16-dim vector column, and a full-text-indexed title column if `with_title`.
+    fn tiny_vector_superfile(with_title: bool) -> Bytes {
+        let mut fields = vec![decimal128_id_field("doc_id")];
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(decimal128_ids(vec![10u64, 11]))];
+        let mut fts = Vec::new();
+        if with_title {
+            fields.push(Field::new("title", DataType::LargeUtf8, false));
+            columns.push(Arc::new(LargeStringArray::from(vec![
+                "alpha beta",
+                "beta gamma",
+            ])));
+            fts.push(FtsConfig::new("title"));
+        }
+        let schema = Arc::new(Schema::new(fields));
         let opts = BuilderOptions::new(
             schema.clone(),
             "doc_id",
-            vec![],
+            fts,
             vec![default_vector_config("emb", 7)],
         );
         let mut b = SuperfileBuilder::new(opts).expect("builder");
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(decimal128_ids(vec![10u64, 11]))])
-            .expect("batch");
+        let batch = RecordBatch::try_new(schema, columns).expect("batch");
         // Two rows on distinct axes so IVF clustering has something to place.
         let mut embeddings = vec![0.0f32; 2 * 16];
         embeddings[0] = 1.0;

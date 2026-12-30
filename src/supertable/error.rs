@@ -29,7 +29,7 @@ use crate::{
     supertable::{
         ManifestLoadError,
         idempotency::{TokenRefused, TokenReused},
-        manifest::{encoding::BoundRowsError, part, summaries, term_index::TermIndexError},
+        manifest::{part, rollups::RollupsEncodeError, summaries, term_index::TermIndexError},
         schema::error::SchemaError,
     },
 };
@@ -215,6 +215,12 @@ pub enum BuildError {
     #[error("table was dropped and purged while this handle was open")]
     TableGone,
 
+    /// See [`CommitError::OutcomeUnknown`]: the write's rows may be in the
+    /// table. Its own variant so the public mapping can say so rather than
+    /// report a backend fault.
+    #[error("commit outcome unknown: {0}")]
+    OutcomeUnknown(String),
+
     /// A concurrent writer won the manifest CAS and the commit's retry
     /// budget ran out. Carried as its own variant rather than folded into
     /// [`Self::Store`] — a stringified error can't be matched on, and the
@@ -273,6 +279,7 @@ impl BuildError {
             BuildError::WriteContention => BuildError::WriteContention,
             BuildError::SupertableInUse => BuildError::SupertableInUse,
             BuildError::Fenced(message) => BuildError::Fenced(message.clone()),
+            BuildError::OutcomeUnknown(message) => BuildError::OutcomeUnknown(message.clone()),
             other => BuildError::Store(other.to_string()),
         }
     }
@@ -399,6 +406,7 @@ impl From<CommitError> for BuildError {
                 | BuildError::Fenced(_)),
             ) => inner,
             CommitError::Fenced(message) => BuildError::Fenced(message),
+            CommitError::OutcomeUnknown(message) => BuildError::OutcomeUnknown(message),
             other if other.is_conflict() => BuildError::WriteContention,
             other if other.is_permission_denied() => {
                 BuildError::PermissionDenied(other.to_string())
@@ -489,6 +497,14 @@ pub enum CommitError {
     /// lost race so a log can tell a sweep from writers starving each other.
     #[error("a sweep deleted {uri}, which this commit names; nothing was published")]
     SweptObject { uri: String },
+
+    /// The commit cannot tell whether it published: a list it wrote landed
+    /// and the answer to its pointer swap was lost, and a read of the table
+    /// or its history failed, so the commit could not find that list or rule
+    /// it out. Its rows may be in the table, and committing them again could
+    /// list them twice, so the commit stops here.
+    #[error("commit outcome unknown: {0}")]
+    OutcomeUnknown(String),
 }
 
 impl CommitError {
@@ -498,6 +514,16 @@ impl CommitError {
         match self {
             CommitError::Fenced(_) => true,
             CommitError::Build(b) => b.is_fenced(),
+            _ => false,
+        }
+    }
+
+    /// True when the commit cannot tell whether it published: its rows may be
+    /// in the table.
+    pub(crate) fn is_outcome_unknown(&self) -> bool {
+        match self {
+            CommitError::OutcomeUnknown(_) => true,
+            CommitError::Build(b) => matches!(b, BuildError::OutcomeUnknown(_)),
             _ => false,
         }
     }
@@ -534,6 +560,10 @@ impl CommitError {
         match self {
             CommitError::Storage(e) => e.is_permission_denied(),
             CommitError::Build(b) => b.is_permission_denied(),
+            // A reload of the table, as a commit retrying after a lost race does.
+            CommitError::ManifestError(ManifestError::ManifestLoadError(e)) => {
+                e.is_permission_denied()
+            }
             _ => false,
         }
     }
@@ -578,7 +608,7 @@ pub enum ManifestError {
     /// A part's rollups hold a bound that is not one row. The commit is
     /// refused before the part or its rollups object is written.
     #[error("rollups: {0}")]
-    Rollups(#[from] BoundRowsError),
+    Rollups(#[from] RollupsEncodeError),
     /// A commit would write a superfile's statistics from a section this
     /// handle could not read, and so would record it as having none. The
     /// commit is refused instead; a fresh handle reads the section again.

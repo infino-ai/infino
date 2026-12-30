@@ -75,7 +75,8 @@ where
 /// Run tasks on `pool` like [`fanout_shards`], but only as many at a time as
 /// `budget` bytes of memory hold, by what `cost` says each task needs.
 /// Results come back in input order; the first error stops further tasks
-/// from starting and is returned once those running finish.
+/// from starting and is returned once those running finish. A panic stops
+/// them too, and is re-raised.
 ///
 /// For work whose memory, not its thread count, decides how much can run at
 /// once: tasks of very different sizes, where a full pool of large ones does
@@ -109,19 +110,25 @@ where
         tasks.iter().map(|_| Mutex::new(None)).collect();
     pool.in_place_scope(|scope| {
         for (task, slot) in tasks.iter().zip(&results) {
-            if failed.load(Ordering::Acquire) {
-                break;
-            }
             let bytes = cost(task).clamp(1, budget);
             gate.acquire(bytes, budget);
+            // Checked after waiting: the room may have come from a task that
+            // just failed.
+            if failed.load(Ordering::Acquire) {
+                gate.release(bytes);
+                break;
+            }
             let (gate, failed, run_one) = (&gate, &failed, &run_one);
             scope.spawn(move |_| {
+                let mut share = TaskShare {
+                    gate,
+                    bytes,
+                    failed,
+                    ok: false,
+                };
                 let result = run_one(task);
-                if result.is_err() {
-                    failed.store(true, Ordering::Release);
-                }
+                share.ok = result.is_ok();
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
-                gate.release(bytes);
             });
         }
     });
@@ -130,12 +137,32 @@ where
         match slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
             Some(Ok(value)) => out.push(value),
             Some(Err(error)) => return Err(error),
-            // Not started: an earlier task failed, and its error is returned
-            // above before any unstarted slot is reached.
-            None => {}
+            // A task starts unless an earlier one failed, and that one's error
+            // is returned above, or its panic re-raised by the scope.
+            None => unreachable!("a task did not start though none before it failed"),
         }
     }
     Ok(out)
+}
+
+/// A running task's share of a [`MemoryGate`], given back however the task
+/// ends. A task that ends without `ok`, by an error or a panic, stops new tasks.
+/// `ok` is the task's own: `thread::panicking()` would also count a task run
+/// while its thread unwinds from another panic.
+struct TaskShare<'a> {
+    gate: &'a MemoryGate,
+    bytes: u64,
+    failed: &'a AtomicBool,
+    ok: bool,
+}
+
+impl Drop for TaskShare<'_> {
+    fn drop(&mut self) {
+        if !self.ok {
+            self.failed.store(true, Ordering::Release);
+        }
+        self.gate.release(self.bytes);
+    }
 }
 
 /// Bytes held by running tasks, and a wake-up when some are given back.
@@ -198,8 +225,12 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::atomic::{AtomicU64, AtomicUsize},
-        thread::sleep,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{
+            atomic::{AtomicU64, AtomicUsize},
+            mpsc,
+        },
+        thread::{self, sleep},
         time::Duration,
     };
 
@@ -276,10 +307,9 @@ mod tests {
             },
         );
         assert_eq!(out, Err(3));
-        assert!(
-            started.load(Ordering::Acquire) < costs.len(),
-            "later tasks were not started"
-        );
+        // Each task fills the budget, so the tasks run one at a time and none
+        // starts after the one that failed.
+        assert_eq!(started.load(Ordering::Acquire), 4, "tasks started");
     }
 
     #[test]
@@ -302,6 +332,39 @@ mod tests {
         );
         assert_eq!(out, Ok(tasks));
         assert_eq!(most.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn a_panicking_task_reaches_the_caller_instead_of_hanging_it() {
+        // Each task fills the budget, so the second waits for the first's
+        // share, and the first panics. This test pins:
+        // - the panicked task gives its share back, so the call returns;
+        // - the panic reaches the caller;
+        // - no task starts after it.
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || {
+            let started = AtomicUsize::new(0);
+            let tasks: Vec<u64> = (0..4).collect();
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                fanout_within_memory(
+                    &pool(),
+                    &tasks,
+                    1,
+                    |_| 1,
+                    |&t| -> Result<u64, ()> {
+                        started.fetch_add(1, Ordering::AcqRel);
+                        assert_ne!(t, 0, "the first task panics");
+                        Ok(t)
+                    },
+                )
+            }));
+            let _ = send.send((outcome.is_err(), started.load(Ordering::Acquire)));
+        });
+        let (panicked, started) = receive
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the call waited for a share the panicked task never gave back");
+        assert!(panicked, "the task's panic reached the caller");
+        assert_eq!(started, 1, "tasks started");
     }
 
     #[test]

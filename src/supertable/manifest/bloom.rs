@@ -156,32 +156,30 @@ impl Bloom {
         (self.n_blocks_mask as usize) + 1
     }
 
-    /// Down-fold to `target_blocks` (a power of two ≤ the current block count)
-    /// by OR-ing every source block into its residue class mod `target_blocks`.
-    /// A key present in the original is present in the fold (its block index
-    /// reduces by the same mask), so `contains` at the smaller size never turns
-    /// a hit into a miss — only the false-positive rate rises. Lets two blooms
-    /// of different sizes be unioned by folding both to the smaller. Returns
-    /// `None` if `target_blocks` is not a power of two ≤ the current count.
-    pub fn folded_to(&self, target_blocks: usize) -> Option<Bloom> {
-        let cur = self.n_blocks();
-        if target_blocks == 0 || !target_blocks.is_power_of_two() || target_blocks > cur {
-            return None;
+    /// The union of `blooms` at the smallest one's block count, `None` for
+    /// none: each superfile sizes its bloom to its own terms, so a part mixes
+    /// sizes. Each bloom is folded down by OR-ing every block into its residue
+    /// class mod that count: a key's block index reduces by the same mask, so a
+    /// hit stays a hit and only the false-positive rate rises. One buffer for
+    /// all of them, as a part folds thousands at each commit.
+    pub fn union_all(blooms: &[&Bloom]) -> Option<Bloom> {
+        // One bloom is its own union, and its words are shared, not copied.
+        if let [one] = blooms {
+            return Some((*one).clone());
         }
-        if target_blocks == cur {
-            return Some(self.clone());
-        }
-        let mut words = vec![0u64; target_blocks * BLOCK_WORDS];
-        for src_block in 0..cur {
-            let dst = (src_block & (target_blocks - 1)) * BLOCK_WORDS;
-            let src = src_block * BLOCK_WORDS;
-            for w in 0..BLOCK_WORDS {
-                words[dst + w] |= self.words[src + w];
+        let n_blocks = blooms.iter().map(|b| b.n_blocks()).min()?;
+        let mut words = vec![0u64; n_blocks * BLOCK_WORDS];
+        for bloom in blooms {
+            for (block, src) in bloom.words.chunks_exact(BLOCK_WORDS).enumerate() {
+                let dst = (block & (n_blocks - 1)) * BLOCK_WORDS;
+                for (d, s) in words[dst..dst + BLOCK_WORDS].iter_mut().zip(src) {
+                    *d |= *s;
+                }
             }
         }
         Some(Bloom {
             words: words.into(),
-            n_blocks_mask: (target_blocks - 1) as u32,
+            n_blocks_mask: (n_blocks - 1) as u32,
         })
     }
 
@@ -528,24 +526,27 @@ mod tests {
     }
 
     #[test]
-    fn fold_preserves_membership_and_halves_blocks() {
-        let mut b = BloomBuilder::with_n_blocks(16);
-        let keys: &[&[u8]] = &[b"alpha", b"beta", b"gamma", b"delta"];
-        for k in keys {
-            b.insert(k);
-        }
-        let big = b.finish();
-        let small = big.folded_to(4).expect("fold to a smaller power of two");
-        assert_eq!(small.n_blocks(), 4);
+    fn a_union_folds_to_the_smallest_bloom_and_keeps_every_key() {
+        let bloom_of = |n_blocks: usize, keys: &[&[u8]]| {
+            let mut b = BloomBuilder::with_n_blocks(n_blocks);
+            for k in keys {
+                b.insert(k);
+            }
+            b.finish()
+        };
+        let big_keys: &[&[u8]] = &[b"alpha", b"beta", b"gamma", b"delta"];
+        let (big, small) = (bloom_of(16, big_keys), bloom_of(4, &[b"omega"]));
+        let union = Bloom::union_all(&[&big, &small]).expect("two blooms");
+        assert_eq!(union.n_blocks(), 4);
         // A fold never turns a hit into a miss.
-        for k in keys {
-            assert!(small.contains(k), "membership survives the fold");
+        for k in big_keys.iter().chain([&b"omega".as_slice()]) {
+            assert!(union.contains(k), "membership survives the fold");
         }
-        // Degenerate / invalid targets.
-        assert_eq!(big.folded_to(16).expect("same size").n_blocks(), 16);
-        assert!(big.folded_to(32).is_none(), "cannot fold up");
-        assert!(big.folded_to(3).is_none(), "target must be a power of two");
-        assert!(big.folded_to(0).is_none());
+        assert_eq!(
+            Bloom::union_all(&[&big]).expect("one bloom").to_bytes(),
+            big.to_bytes()
+        );
+        assert!(Bloom::union_all(&[]).is_none());
     }
 
     #[test]

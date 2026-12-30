@@ -52,9 +52,10 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -130,6 +131,11 @@ use crate::{
 /// Object-store directory prefix for term-index objects, sibling to the
 /// superfile data and manifest-parts prefixes.
 pub(crate) const STORAGE_PREFIX: &str = "term-index/";
+
+/// How long a retry trusts its own uploads before [`refresh_old_copies`] checks them. Longer than
+/// [`writer::REUSABLE_COPY_AGE`], so a commit that waits its turn does not upload its layer
+/// twice. Short enough to leave the commit about half of the reclaim grace to land.
+const LAYER_RECHECK_AGE: Duration = Duration::from_secs(2 * 60);
 
 /// Bytes of slices kept resident per table, whole or as block indexes,
 /// least recently used first out: about 64 whole slices, or the block
@@ -574,13 +580,18 @@ fn object_hash(uri: &str) -> Option<ContentHash> {
 
 /// Storage URIs of every slice and tier object `root` names.
 pub(crate) fn object_uris(root: &Root) -> impl Iterator<Item = String> + '_ {
+    objects(root).map(|(uri, _)| uri)
+}
+
+/// [`object_uris`], each with its content hash.
+fn objects(root: &Root) -> impl Iterator<Item = (String, ContentHash)> + '_ {
     root.layers
         .iter()
         .flat_map(|layer| &layer.slices)
         .flat_map(|slice| {
             [
-                Some(slice_uri(&slice.content_hash)),
-                slice.tier.as_ref().map(tier_uri),
+                Some((slice_uri(&slice.content_hash), slice.content_hash)),
+                slice.tier.as_ref().map(|tier| (tier_uri(tier), *tier)),
             ]
             .into_iter()
             .flatten()
@@ -1086,6 +1097,7 @@ pub(crate) fn tier_uri(hash: &ContentHash) -> String {
     object_uri("tier", hash)
 }
 
+#[cfg(test)]
 async fn put_content_addressed(
     storage: &dyn StorageProvider,
     kind: &str,
@@ -1145,7 +1157,7 @@ impl RootToWrite {
         &self,
         storage: &dyn StorageProvider,
     ) -> Result<RoutingRef, TermIndexError> {
-        Ok(writer::put_content_at(storage, self.reference.clone(), self.bytes.clone()).await?)
+        Ok(writer::put_content_fresh(storage, self.reference.clone(), self.bytes.clone()).await?)
     }
 
     /// Keep the root in `disk_cache` once a manifest naming it is published:
@@ -1212,7 +1224,7 @@ async fn write_objects(
     objects.sort_by_key(|(_, built)| Reverse(built.len()));
     let jobs = objects
         .into_iter()
-        .map(|(hash, built)| put_built(Arc::clone(storage), kind, hash, built));
+        .map(|(hash, built)| put_built(Arc::clone(storage), kind, hash, built, false));
     run_bounded(SLICE_WRITE_CONCURRENCY, "object write", jobs).await
 }
 
@@ -1270,19 +1282,28 @@ pub(crate) fn evict_kept(dir: &Path) -> u64 {
 
 /// Store one built object of `kind`, reading it back from disk when it
 /// was spilled. A spilled file goes once stored, so its pages are dropped
-/// before they are written back to the disk.
+/// before they are written back to the disk. A stored copy of an object the
+/// current root names (`named`) is reused whatever its age: a commit that
+/// drops it moves the pointer, so this publish cannot land on it.
 async fn put_built(
     storage: Arc<dyn StorageProvider>,
     kind: &'static str,
     hash: ContentHash,
     built: BuiltBytes,
+    named: bool,
 ) -> Result<(), TermIndexError> {
     let (bytes, spilled) = match built {
         BuiltBytes::Resident(bytes) => (bytes, None),
         BuiltBytes::Spilled { path, .. } => (async_fs::read(&path).await?, Some(path)),
     };
-    let reference = put_content_addressed(storage.as_ref(), kind, bytes).await?;
-    debug_assert_eq!(reference.content_hash, hash);
+    let content_hash = ContentHash::of(&bytes);
+    debug_assert_eq!(content_hash, hash);
+    let uri = object_uri(kind, &content_hash);
+    let reference = RoutingRef { uri, content_hash };
+    match named {
+        true => writer::put_content_at(storage.as_ref(), reference, bytes.into()).await?,
+        false => writer::put_content_fresh(storage.as_ref(), reference, bytes.into()).await?,
+    };
     if let Some(path) = spilled {
         let _ = async_fs::remove_file(path).await;
     }
@@ -1290,13 +1311,15 @@ async fn put_built(
 }
 
 /// Store the objects a merge or a build hands over as it cuts them, at most the tier
-/// and slice waves of [`write_tiers_and_slices`] at once. The first
+/// and slice waves of [`write_tiers_and_slices`] at once. `named` holds the
+/// objects the current root names (see [`put_built`]). The first
 /// error stops the uploads still running and closes the stream.
 async fn upload_objects(
     storage: Arc<dyn StorageProvider>,
     mut objects: UnboundedReceiver<(&'static str, ContentHash, BuiltBytes)>,
     reuse: Option<PathBuf>,
     tier_lens: Arc<Mutex<HashMap<ContentHash, u64>>>,
+    named: HashSet<ContentHash>,
 ) -> Result<(), TermIndexError> {
     let mut running: JoinSet<Result<(), TermIndexError>> = JoinSet::new();
     let outcome = async {
@@ -1330,13 +1353,14 @@ async fn upload_objects(
                 _ => None,
             };
             let storage = Arc::clone(&storage);
+            let is_named = named.contains(&hash);
             running.spawn(async move {
                 // Linked before the put: the put drops the object's last
                 // hold on its spill directory, which then goes.
                 if let Some((from, to)) = kept {
                     let _ = async_fs::hard_link(from, to).await;
                 }
-                put_built(storage, kind, hash, built).await
+                put_built(storage, kind, hash, built, is_named).await
             });
         }
         while !running.is_empty() {
@@ -1377,6 +1401,7 @@ async fn build_and_write_layer(
         objects,
         None,
         Arc::default(),
+        HashSet::new(),
     ));
     let span = detail_span!(
         "term_index.build_layer",
@@ -1522,6 +1547,95 @@ pub(crate) struct ReservedLayer {
     /// The layer's slice and tier bytes, whose spilled copies go once the
     /// layer is replaced.
     bytes: Arc<LayerBytes>,
+    /// When its stored objects were last known to be recent; see [`Self::refresh`].
+    checked_at: Instant,
+}
+
+/// Upload the object at `uri` again from its stored copy when that copy is old. An error when the
+/// copy is gone, or is not the bytes `hash` names.
+async fn refresh_old_copy(
+    storage: &dyn StorageProvider,
+    uri: &str,
+    hash: &ContentHash,
+) -> Result<(), TermIndexError> {
+    if writer::is_old_copy(&storage.head(uri).await?) {
+        let bytes = fetch_verified(storage, None, uri, hash).await?;
+        writer::overwrite_content(storage, uri, bytes).await?;
+    }
+    Ok(())
+}
+
+/// Upload again those of a retry's own `objects` that are old enough for another process's sweep to
+/// delete before a commit names them. `false` when one is gone, damaged or cannot be checked, and
+/// they have to be built again. Objects checked within [`LAYER_RECHECK_AGE`] are not checked again.
+async fn refresh_old_copies(
+    storage: &Arc<dyn StorageProvider>,
+    checked_at: &mut Instant,
+    objects: impl Iterator<Item = (String, ContentHash)>,
+) -> bool {
+    if checked_at.elapsed() < LAYER_RECHECK_AGE {
+        return true;
+    }
+    let now = Instant::now();
+    let jobs = objects.map(|(uri, hash)| {
+        let storage = Arc::clone(storage);
+        async move { refresh_old_copy(storage.as_ref(), &uri, &hash).await }
+    });
+    match run_bounded(SLICE_WRITE_CONCURRENCY, "object refresh", jobs).await {
+        Ok(()) => {
+            *checked_at = now;
+            true
+        }
+        Err(error) => {
+            warn!(%error, "term index: could not refresh a retry's old objects; building them again");
+            false
+        }
+    }
+}
+
+/// A fold kept across its publish's retries: the root it was made of, and the folded root.
+pub(crate) struct KeptFold {
+    pub(crate) prior: Root,
+    pub(crate) folded: Root,
+    /// True when the fold rebuilt the superfile list without the removed superfiles, which moves
+    /// every superfile to a new position in it.
+    pub(crate) renumbers: bool,
+    /// When the fold's own objects were last known to be recent.
+    pub(crate) checked_at: Instant,
+}
+
+/// Why a fold that lost to commits can't be reused and has to be made again.
+#[derive(Debug)]
+pub(crate) enum Refold {
+    /// Commits folded a layer the fold read, so it no longer fits the index.
+    NoLongerApplies,
+    /// One of the fold's own files could not be uploaded again.
+    ObjectsNotRefreshed,
+}
+
+impl KeptFold {
+    /// The fold applied to `current`, the index commits published since (see [`apply_fold`]),
+    /// with its own older files uploaded again.
+    pub(crate) async fn apply_to(
+        mut self,
+        storage: &Arc<dyn StorageProvider>,
+        current: &Root,
+    ) -> Result<Self, Refold> {
+        let folded = apply_fold(&self.folded, &self.prior, current, self.renumbers)
+            .ok_or(Refold::NoLongerApplies)?;
+        // What the current root names is live, so no sweep deletes it.
+        let live: HashSet<String> = object_uris(current).collect();
+        let own = objects(&folded).filter(|(uri, _)| !live.contains(uri));
+        if !refresh_old_copies(storage, &mut self.checked_at, own).await {
+            return Err(Refold::ObjectsNotRefreshed);
+        }
+        Ok(Self {
+            prior: current.clone(),
+            folded,
+            renumbers: self.renumbers,
+            checked_at: self.checked_at,
+        })
+    }
 }
 
 /// The slice and tier objects of a layer, by content hash.
@@ -1538,6 +1652,13 @@ impl ReservedLayer {
             .iter()
             .chain(&self.bytes.tiers)
             .map(|(hash, _)| *hash)
+    }
+
+    /// [`refresh_old_copies`] of the layer's objects.
+    async fn refresh(&mut self, storage: &Arc<dyn StorageProvider>) -> bool {
+        let slices = self.bytes.slices.iter().map(|(h, _)| (slice_uri(h), *h));
+        let tiers = self.bytes.tiers.iter().map(|(h, _)| (tier_uri(h), *h));
+        refresh_old_copies(storage, &mut self.checked_at, slices.chain(tiers)).await
     }
 
     /// Whether it was built from `contributions`, in their order.
@@ -1558,8 +1679,11 @@ pub(crate) async fn reserve_layer(
     contributions: &[Contribution],
     policy: &BuildPolicy,
 ) -> Result<ReservedLayer, TermIndexError> {
+    // Before the first upload, so the oldest object is no older than this says.
+    let checked_at = Instant::now();
     let built = build_and_write_layer(storage, contributions, policy).await?;
     Ok(ReservedLayer {
+        checked_at,
         superfiles: built.superfiles,
         id_mins: built.id_mins,
         layer: built.layer,
@@ -1655,7 +1779,10 @@ pub(crate) async fn prepare_reserved_run(
             continue;
         }
         let base = root.superfiles.len() as u32;
-        let reusable = segment.layer.as_ref().is_some_and(|r| r.built_from(own));
+        let reusable = match &mut segment.layer {
+            Some(reserved) if reserved.built_from(own) => reserved.refresh(storage).await,
+            _ => false,
+        };
         if !reusable {
             let next = reserve_layer(storage, own, policy).await?;
             // The replaced layer's objects are written; its spilled copies
@@ -1732,10 +1859,12 @@ async fn fold_for_publish(
 ///
 /// This is what keeps a lookup cheap on a table taking a stream of
 /// commits: each commit appends one layer and a lookup opens one slice per
-/// layer. Folded this way the count stays logarithmic in the bytes
-/// committed, whatever mix of sizes the commits come in; the merge work a
-/// commit pays is amortized to the same logarithm, as each posting is
+/// layer. Folded this way the count of small layers stays logarithmic in the bytes
+/// committed, whatever mix of sizes the commits come in, and optimize folds the larger ones; the
+/// merge work a commit pays is amortized to the same logarithm, as each posting is
 /// rewritten about once per level it climbs.
+///
+/// Commits only fold layers up to [`commit_layer_max`], and never across a bigger one.
 ///
 /// Only the first `named` layers, the ones the root this publish replaces
 /// named, are folded, and a layer a fold made here is not folded again.
@@ -1756,7 +1885,11 @@ fn tail_folds(
     // is found. A merged layer never folds again here, so a placeholder
     // stands in for it: its size is never read.
     let mut layers = Cow::Borrowed(layers);
-    let mut foldable: Vec<bool> = (0..layers.len()).map(|i| i < named).collect();
+    // A layer bigger than `commit_layer_max` is optimize's: a commit never folds it, or across it.
+    let commit_max = commit_layer_max(policy.slice_target_bytes);
+    let mut foldable: Vec<bool> = (0..layers.len())
+        .map(|i| i < named && layer_bytes(&layers[i]) <= commit_max)
+        .collect();
     let (mut runs, mut folded) = (Vec::new(), Vec::new());
     while let Some(run) = next_fold(&layers, &foldable, policy) {
         folded.extend(
@@ -1794,6 +1927,7 @@ async fn fold_runs(
             &ordinals,
             policy,
             &FoldIo::default(),
+            &HashSet::new(),
             pool,
         )
         .await?;
@@ -2047,12 +2181,17 @@ fn cursor_limit() -> Option<usize> {
 /// the budget holds them all. A fold that does not renumber drops its run's dead
 /// postings but keeps their ordinals, so no layer outside the run is
 /// rewritten.
+///
+/// With `commit_tail_max`, it leaves out the newest layers up to that size, which commits fold,
+/// so commits rarely fold a layer it reads (if one does, the fold is made again). It folds every
+/// layer into one only when there are none.
 pub(crate) fn plan_fold_at_optimize(
     root: &Root,
     live: &HashSet<Uuid>,
     max_bytes: u64,
     budget: FoldBudget,
     renumber: bool,
+    commit_tail_max: Option<u64>,
 ) -> Option<OptimizeFold> {
     let (max_layers, ranges) = budget.shape();
     let mut claimed: HashSet<Uuid> = HashSet::new();
@@ -2088,10 +2227,11 @@ pub(crate) fn plan_fold_at_optimize(
     // per byte than runs but done once.
     let whole_fits = n > 0 && whole.0 <= max_layers && whole.1 <= max_bytes;
     let mostly_dead = dead > 0 && 2 * dead >= kept.len();
-    let run = match (whole_fits && renumber && mostly_dead, n) {
+    let tail = commit_tail_max.map_or(0, |max| commit_tail(&root.layers, max));
+    let run = match (whole_fits && renumber && mostly_dead && tail == 0, n - tail) {
         (true, _) => 0..n,
         (false, 0..=1) => return None,
-        (false, _) => fold_window(&costs, max_layers.min(FOLD_LAYERS_MAX), max_bytes)?,
+        (false, ahead) => fold_window(&costs[..ahead], max_layers.min(FOLD_LAYERS_MAX), max_bytes)?,
     };
     if renumber && dead > 0 && run == (0..n) {
         let mut fold = OptimizeFold {
@@ -2205,6 +2345,7 @@ pub(crate) fn layers_after(
     max_bytes: u64,
     budget: FoldBudget,
     renumber: bool,
+    commit_tail_max: Option<u64>,
 ) -> Vec<Layer> {
     if fold.renumbers {
         return Vec::new();
@@ -2213,7 +2354,14 @@ pub(crate) fn layers_after(
     let output = stand_in(ContentHash::of(b""), run_bytes(root, fold));
     let at = fold.run.start;
     predicted.layers.splice(fold.run.clone(), [output]);
-    let Some(next) = plan_fold_at_optimize(&predicted, live, max_bytes, budget, renumber) else {
+    let Some(next) = plan_fold_at_optimize(
+        &predicted,
+        live,
+        max_bytes,
+        budget,
+        renumber,
+        commit_tail_max,
+    ) else {
         return Vec::new();
     };
     next.run
@@ -2261,6 +2409,7 @@ pub(crate) fn output_reread(
     max_bytes: u64,
     budget: FoldBudget,
     renumber: bool,
+    commit_tail_max: Option<u64>,
 ) -> bool {
     if fold.renumbers || fold.run == (0..root.layers.len()) {
         return false;
@@ -2272,8 +2421,14 @@ pub(crate) fn output_reread(
         .layers
         .splice(fold.run.clone(), [stand_in(ours, run_bytes(root, fold))]);
     for _ in 0..REREAD_LOOKAHEAD_FOLDS {
-        let Some(next) = plan_fold_at_optimize(&predicted, live, max_bytes, budget, renumber)
-        else {
+        let Some(next) = plan_fold_at_optimize(
+            &predicted,
+            live,
+            max_bytes,
+            budget,
+            renumber,
+            commit_tail_max,
+        ) else {
             return false;
         };
         if predicted.layers[next.run.clone()]
@@ -2290,15 +2445,17 @@ pub(crate) fn output_reread(
     false
 }
 
-/// Delete each object in `dir` whose slice no layer of `root` names any
-/// more, with its tier object: read by a fold already, or fetched for a fold
-/// the plan dropped. The bytes of the objects it keeps.
+/// Delete each slice or tier object in `dir` that no layer of `root` names
+/// any more: read by a fold already, or fetched for a fold the plan
+/// dropped. The bytes of the objects it keeps.
 pub(crate) fn retain_kept(dir: &Path, root: &Root) -> u64 {
     let named: HashSet<String> = root
         .layers
         .iter()
         .flat_map(|layer| &layer.slices)
-        .map(|slice| slice.content_hash.to_hex())
+        .flat_map(|slice| [Some(slice.content_hash), slice.tier])
+        .flatten()
+        .map(|hash| hash.to_hex())
         .collect();
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -2348,25 +2505,21 @@ pub(crate) async fn prefetch_layers(
     let Ok(staging) = TempDir::new_in(&reuse) else {
         return;
     };
-    let mut unique: HashSet<ContentHash> = HashSet::new();
-    let objects: Vec<(ContentHash, Option<ContentHash>)> = layers
-        .iter()
-        .flat_map(|layer| &layer.slices)
-        .filter(|slice| unique.insert(slice.content_hash))
-        .map(|slice| (slice.content_hash, slice.tier))
-        .collect();
     let dir = staging.path().to_path_buf();
-    let jobs = objects.into_iter().map(|(hash, tier)| {
+    let jobs = objects_once(&layers).into_iter().map(|(hash, tier)| {
         let (storage, dir, reuse) = (Arc::clone(&storage), dir.clone(), reuse.clone());
         async move {
-            // An earlier fold's output is kept here already.
-            if async_fs::try_exists(slice_file_path(&reuse, &hash))
-                .await
-                .unwrap_or(false)
-            {
-                return Ok(());
-            }
-            fetch_slice_and_tier(storage.as_ref(), &dir, &hash, tier.as_ref()).await
+            // An earlier fold's output may be kept here already.
+            let kept = async |path: PathBuf| async_fs::try_exists(path).await.unwrap_or(false);
+            let hash = match hash {
+                Some(hash) if !kept(slice_file_path(&reuse, &hash)).await => Some(hash),
+                _ => None,
+            };
+            let tier = match tier {
+                Some(tier) if !kept(tier_path(&reuse, &tier)).await => Some(tier),
+                _ => None,
+            };
+            fetch_slice_and_tier(storage.as_ref(), &dir, hash.as_ref(), tier.as_ref()).await
         }
     });
     if run_bounded(LAYER_FETCH_CONCURRENCY, "layer prefetch", jobs)
@@ -2488,7 +2641,28 @@ pub(crate) async fn fold_at_optimize(
             .iter()
             .any(|layer| layer_keeps_postings(layer, &fold.ordinals))
     {
-        folded.push(fold_layers(storage, &merging, &fold.ordinals, policy, io, pool).await?);
+        // One tier object can serve slices of several layers, so what the
+        // layers left in place name stays kept when the merged ones go.
+        let in_place: HashSet<ContentHash> = root.layers[..fold.run.start]
+            .iter()
+            .chain(&root.layers[fold.run.end..])
+            .chain(&folded)
+            .flat_map(|layer| &layer.slices)
+            .flat_map(|slice| [Some(slice.content_hash), slice.tier])
+            .flatten()
+            .collect();
+        folded.push(
+            fold_layers(
+                storage,
+                &merging,
+                &fold.ordinals,
+                policy,
+                io,
+                &in_place,
+                pool,
+            )
+            .await?,
+        );
     }
     let mut layers = root.layers.clone();
     layers.splice(fold.run.clone(), folded);
@@ -2503,13 +2677,15 @@ pub(crate) async fn fold_at_optimize(
 /// `ordinals` (by its ordinal in the root the layers belong to; `None`
 /// drops it), write the merged slices and tier objects, and return the
 /// merged layer. The layers are downloaded to a scratch directory and
-/// merged from there.
+/// merged from there. The copies kept of their objects go after, except
+/// those named in `in_place`, by layers the fold leaves as they are.
 async fn fold_layers(
     storage: &Arc<dyn StorageProvider>,
     layers: &[Layer],
     ordinals: &[Option<u32>],
     policy: &BuildPolicy,
     io: &FoldIo,
+    in_place: &HashSet<ContentHash>,
     pool: Option<&ThreadPool>,
 ) -> Result<Layer, TermIndexError> {
     // A layer whose every ordinal the fold drops holds nothing the merged
@@ -2588,6 +2764,12 @@ async fn fold_layers(
     }
     let ordinals = ordinals.to_vec();
     let policy = policy.clone();
+    let named = layers
+        .iter()
+        .flat_map(|layer| &layer.slices)
+        .flat_map(|slice| [Some(slice.content_hash), slice.tier])
+        .flatten()
+        .collect();
     // Each slice and tier object uploads as the merge cuts it; the root that
     // names them is written after all land.
     let (sink, objects) = unbounded_channel();
@@ -2596,22 +2778,18 @@ async fn fold_layers(
         objects,
         io.reuse_dir.clone().filter(|_| io.keep_uploads),
         Arc::clone(&io.tier_lens),
+        named,
     ));
     // The kept layers are merged away, so the copies kept of them can go.
-    let consumed: Vec<((ContentHash, Option<ContentHash>), PathBuf, PathBuf)> = match reuse {
-        Some(reuse) => kept
+    let consumed: Vec<(ContentHash, Option<ContentHash>)> = match reuse {
+        Some(_) => kept
             .iter()
             .flat_map(|layer| &layer.slices)
-            .map(|slice| {
-                (
-                    (slice.content_hash, slice.tier),
-                    slice_file_path(reuse, &slice.content_hash),
-                    tier_path(reuse, &slice.content_hash),
-                )
-            })
+            .map(|slice| (slice.content_hash, slice.tier))
             .collect(),
         None => Vec::new(),
     };
+    let reuse = reuse.map(Path::to_path_buf);
     let merged = run_on_pool(pool, "term-index fold", move || {
         let merged = merge_layers_into(&sources, &ordinals, &policy, Some(&sink));
         // The slice files are read; the scratch directory can go with the
@@ -2626,30 +2804,35 @@ async fn fold_layers(
     uploaded.map_err(|e| TermIndexError::Build(format!("term-index upload: {e}")))??;
     let merged = merged.map_err(|e| TermIndexError::Build(e.to_string()))??;
     debug_assert!(merged.tiers.is_empty() && merged.slices.is_empty());
-    // An output whose slice and tier are byte for byte an input's is the
-    // same pair of objects, and when this fold keeps its uploads the copy
-    // kept is its output now. A slice's hash does not cover its tier, so
-    // an equal slice over a different tier still drops the stale pair.
-    let outputs: HashSet<(ContentHash, Option<ContentHash>)> = match io.keep_uploads {
-        true => merged
-            .layer
-            .slices
-            .iter()
-            .map(|slice| (slice.content_hash, slice.tier))
-            .collect(),
-        false => HashSet::new(),
-    };
+    // An output slice or tier byte for byte an input's is the same object,
+    // and when this fold keeps its uploads the copy kept is its output now.
+    // Each is named by its own hash, so each is kept or dropped on its own.
+    let mut stays = in_place.clone();
+    if io.keep_uploads {
+        stays.extend(
+            merged
+                .layer
+                .slices
+                .iter()
+                .flat_map(|slice| [Some(slice.content_hash), slice.tier])
+                .flatten(),
+        );
+    }
     // One blocking task for all removals: a round trip to the blocking pool
     // per file costs tens of seconds on a fold of tens of thousands of slices.
-    let _ = task::spawn_blocking(move || {
-        for (pair, slice, tier) in consumed {
-            if !outputs.contains(&pair) {
-                let _ = fs::remove_file(slice);
-                let _ = fs::remove_file(tier);
+    if let Some(reuse) = reuse {
+        let _ = task::spawn_blocking(move || {
+            for (slice, tier) in consumed {
+                if !stays.contains(&slice) {
+                    let _ = fs::remove_file(slice_file_path(&reuse, &slice));
+                }
+                if let Some(tier) = tier.filter(|tier| !stays.contains(tier)) {
+                    let _ = fs::remove_file(tier_path(&reuse, &tier));
+                }
             }
-        }
-    })
-    .await;
+        })
+        .await;
+    }
     let mut layer = merged.layer;
     layer.ordinals = merged_ordinals;
     Ok(layer)
@@ -2725,7 +2908,7 @@ fn merged_ordinals(layers: &[Layer], ordinals: &[Option<u32>]) -> Option<Range<u
 /// A run lies within one stretch of consecutive `foldable` layers, the
 /// ones the root this publish replaces named, so the slices a fold retires
 /// are exactly the ones the sweep reclaims from that root (see
-/// [`tail_folds`]).
+/// [`tail_folds`]), and holds no layer bigger than [`commit_layer_max`].
 fn next_fold(layers: &[Layer], foldable: &[bool], policy: &BuildPolicy) -> Option<Range<usize>> {
     let mut start = 0;
     while start < layers.len() {
@@ -2946,24 +3129,23 @@ async fn list_objects(
 /// the delta writers, `prepare_delta` and `append_reserved`, number from at
 /// or past the length of the root they extend. A new root writer must keep
 /// it.
-pub(crate) fn layers_since<'a>(prior: &Root, current: &'a Root) -> Option<&'a [Layer]> {
+fn layers_since<'a>(prior: &Root, current: &'a Root) -> Option<&'a [Layer]> {
     (current.superfiles.starts_with(&prior.superfiles)
         && current.id_mins.starts_with(&prior.id_mins)
         && current.layers.starts_with(&prior.layers))
     .then(|| &current.layers[prior.layers.len()..])
 }
 
-/// `base`, a fold optimize made of `prior`, with the delta layers committed
-/// on top of `prior` to reach `current` appended as they are. For a fold
-/// that lost its publish to those commits: no slice is read or written, so
-/// a retry costs one root however fast commits land.
+/// `base`, a renumbering fold optimize made of `prior`, with the layers commits added on top of
+/// `prior` to reach `current` appended as they are. No slice is read or written, so a retry costs
+/// one root.
 ///
 /// The deltas name ordinals at or past `prior`'s length (see
 /// [`layers_since`]), so `base` is padded with nil entries up to that
 /// length and `current`'s superfiles past it are carried over. `None` when
 /// `current` was not built on `prior`, or when `base` lists more superfiles
 /// than `prior` and its ordinals would collide with the deltas'.
-pub(crate) fn rebase(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
+fn rebase(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
     let deltas = layers_since(prior, current)?;
     let len = prior.superfiles.len();
     if base.superfiles.len() > len {
@@ -2984,6 +3166,143 @@ pub(crate) fn rebase(base: &Root, prior: &Root, current: &Root) -> Option<Root> 
     Some(root)
 }
 
+/// The biggest layer a commit folds: an eighth of a slice (1 MiB by default), as a commit folds
+/// 8 layers into one slice. 8 like-sized layers fit a slice only when each is at most this, so
+/// like-sized commits fold exactly as they would with no limit.
+///
+/// ```text
+///  oldest                                                    newest
+///  [ 40 MiB ][ 12 MiB ][ 3 MiB ]  |  [ 900 KiB ][ 120 KiB ][ 8 KiB ]
+///  <------ optimize folds ------>    <-------- commits fold -------->
+/// ```
+///
+/// - A commit never folds a layer above the line, or across one; its folds that come out
+///   above the line are optimize's from then on.
+/// - While commits race optimize, optimize leaves them the newest layers below the line (see
+///   [`commit_tail`]), so neither folds a layer the other is reading.
+/// - With no commits racing, optimize folds every layer.
+pub(crate) fn commit_layer_max(slice_target_bytes: usize) -> u64 {
+    (slice_target_bytes / FOLD_FAN_OUT) as u64
+}
+
+/// How many of the newest `layers` are at most `max` bytes each: the ones optimize leaves to
+/// commits while they race it.
+fn commit_tail(layers: &[Layer], max: u64) -> usize {
+    layers
+        .iter()
+        .rev()
+        .take_while(|layer| layer_bytes(layer) <= max)
+        .count()
+}
+
+/// Tables where commits raced optimize, keyed by the first superfile in their index, with the index
+/// root the last such optimize saw. Kept for the process, not on the table handle, as an optimizer
+/// opens the table again every pass. Superfile ids are random, so two tables never share a key.
+static RACING_COMMITS: LazyLock<Mutex<HashMap<Uuid, String>>> = LazyLock::new(Mutex::default);
+
+/// Past this many tables, one is forgotten for each new one; that table then loses one fold.
+const RACING_COMMITS_MAX: usize = 4096;
+
+/// Whether commits raced this table's last optimize. If its index root is still at `at`, the one
+/// last seen, no commit landed since: the table is quiet, so it is forgotten. Else `at` is noted.
+pub(crate) fn commits_racing(root: &Root, at: Option<&str>) -> bool {
+    let (Some(table), Some(at)) = (racing_key(root), at) else {
+        return false;
+    };
+    let mut racing = RACING_COMMITS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    match racing.get_mut(&table) {
+        None => false,
+        Some(noted) if noted == at => {
+            racing.remove(&table);
+            false
+        }
+        Some(noted) => {
+            at.clone_into(noted);
+            true
+        }
+    }
+}
+
+/// Remembers that commits race this table, as of its index root at `at` (see [`commits_racing`]).
+pub(crate) fn note_commits_racing(root: &Root, at: &str) {
+    let Some(table) = racing_key(root) else {
+        return;
+    };
+    let mut racing = RACING_COMMITS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if racing.len() >= RACING_COMMITS_MAX
+        && !racing.contains_key(&table)
+        && let Some(&forgotten) = racing.keys().next()
+    {
+        racing.remove(&forgotten);
+    }
+    racing.insert(table, at.to_owned());
+}
+
+/// The table's key: the first superfile in its index. `None` when that is a blank (nil) slot, which
+/// every index rebuilt from an empty fold starts with, so those would all share one key.
+fn racing_key(root: &Root) -> Option<Uuid> {
+    root.superfiles.first().copied().filter(|id| !id.is_nil())
+}
+
+/// `base`, a fold optimize made of `prior`, applied to `current`, the index commits published
+/// since: as an edit ([`fold_as_edit`]), or for a renumbering fold with the commits' layers
+/// appended ([`rebase`]). `None` when it no longer applies and has to be made again.
+fn apply_fold(base: &Root, prior: &Root, current: &Root, renumbers: bool) -> Option<Root> {
+    match renumbers {
+        true => rebase(base, prior, current),
+        false => fold_as_edit(base, prior, current),
+    }
+}
+
+/// The fold as an edit: its output replaces the layers it folded wherever they now sit in
+/// `current`, and every layer commits added or folded around them stays.
+///
+/// ```text
+///  prior:    [0][1][2][3]          the fold took 1 and 2 -> F
+///  current:  [0][1][2][3][4][5]    commits added 4 and 5
+///  result:   [0][F][3][4][5]
+/// ```
+///
+/// The superfile list is `current`'s, as commits only append to it. `None` when a folded layer is
+/// gone from `current` or no longer next to the others; layers are compared whole, so any change
+/// counts as gone.
+fn fold_as_edit(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
+    if !current.superfiles.starts_with(&prior.superfiles)
+        || !current.id_mins.starts_with(&prior.id_mins)
+    {
+        return None;
+    }
+    let head = prior
+        .layers
+        .iter()
+        .zip(&base.layers)
+        .take_while(|(was, is)| was == is)
+        .count();
+    let tail = prior.layers[head..]
+        .iter()
+        .rev()
+        .zip(base.layers[head..].iter().rev())
+        .take_while(|(was, is)| was == is)
+        .count();
+    let replaced = &prior.layers[head..prior.layers.len() - tail];
+    let output = &base.layers[head..base.layers.len() - tail];
+    if replaced.is_empty() {
+        return output.is_empty().then(|| current.clone());
+    }
+    let at = current
+        .layers
+        .windows(replaced.len())
+        .position(|run| run == replaced)?;
+    let mut root = current.clone();
+    root.layers
+        .splice(at..at + replaced.len(), output.iter().cloned());
+    Some(root)
+}
+
 /// The slice bytes `layer` holds, as the root records them.
 fn layer_bytes(layer: &Layer) -> u64 {
     layer.slices.iter().map(|slice| slice.len).sum()
@@ -2996,9 +3315,9 @@ fn layer_level(layer: &Layer) -> f64 {
 
 /// Download every slice of `layers` into `dir`, verified against its
 /// hash, [`LAYER_FETCH_CONCURRENCY`] at a time, and return each layer's
-/// slice files in key order. A slice two layers share is fetched once.
-/// Each slice's tier object lands in `dir` too, named by [`tier_path`],
-/// so a merge finds it beside the slice. The bytes skip the manifest
+/// slice files in key order. A slice or tier object two layers share is
+/// fetched once. Each slice's tier object lands in `dir` too, named by
+/// [`tier_path`], so a merge finds it beside the slice. The bytes skip the manifest
 /// disk cache: a merge reads each object once, and filling the cache with
 /// the whole index would evict what queries use.
 pub(crate) async fn download_layers(
@@ -3007,67 +3326,86 @@ pub(crate) async fn download_layers(
     dir: &Path,
     reuse: Option<&Path>,
 ) -> Result<Vec<Vec<SliceFile>>, TermIndexError> {
-    let mut unique: HashSet<ContentHash> = HashSet::new();
-    let jobs = layers
-        .iter()
-        .flat_map(|layer| &layer.slices)
-        .filter(|slice| unique.insert(slice.content_hash))
-        .map(|slice| {
-            let storage = Arc::clone(storage);
-            let path = slice_file_path(dir, &slice.content_hash);
-            let tier_file = tier_path(dir, &slice.content_hash);
-            let (hash, tier) = (slice.content_hash, slice.tier);
-            let (dir, reuse) = (dir.to_path_buf(), reuse.map(Path::to_path_buf));
-            async move {
-                if let Some(reuse) = reuse
-                    && link_reused(&reuse, &hash, tier.is_some(), &path, &tier_file).await
-                {
-                    return Ok(());
-                }
-                fetch_slice_and_tier(storage.as_ref(), &dir, &hash, tier.as_ref()).await
+    let jobs = objects_once(layers).into_iter().map(|(hash, tier)| {
+        let storage = Arc::clone(storage);
+        let (dir, reuse) = (dir.to_path_buf(), reuse.map(Path::to_path_buf));
+        async move {
+            if let Some(reuse) = reuse
+                && link_reused(&reuse, &dir, hash.as_ref(), tier.as_ref()).await
+            {
+                return Ok(());
             }
-        });
+            fetch_slice_and_tier(storage.as_ref(), &dir, hash.as_ref(), tier.as_ref()).await
+        }
+    });
     run_bounded(LAYER_FETCH_CONCURRENCY, "layer fetch", jobs).await?;
     Ok(slice_files(dir, layers))
 }
 
-/// Link the slice named by `hash`, and its tier object when it has one,
-/// from `reuse` to `path` and `tier_file`; false, leaving neither, when
-/// `reuse` lacks either.
+/// The slices and tier objects `layers` name, each once, as `(slice, tier)`
+/// pairs with an object already listed left out. A slice's hash does not
+/// cover its tier, so two layers can name one slice over different tiers;
+/// each object is listed by its own hash.
+fn objects_once(layers: &[Layer]) -> Vec<(Option<ContentHash>, Option<ContentHash>)> {
+    let (mut slices, mut tiers) = (HashSet::new(), HashSet::new());
+    layers
+        .iter()
+        .flat_map(|layer| &layer.slices)
+        .map(|slice| {
+            (
+                slices
+                    .insert(slice.content_hash)
+                    .then_some(slice.content_hash),
+                slice.tier.filter(|tier| tiers.insert(*tier)),
+            )
+        })
+        .filter(|(hash, tier)| hash.is_some() || tier.is_some())
+        .collect()
+}
+
+/// Link the slice named by `hash` and the tier object `tier`, each when
+/// given, from `reuse` into `dir`; false, leaving neither, when `reuse`
+/// lacks either.
 async fn link_reused(
     reuse: &Path,
-    hash: &ContentHash,
-    has_tier: bool,
-    path: &Path,
-    tier_file: &Path,
+    dir: &Path,
+    hash: Option<&ContentHash>,
+    tier: Option<&ContentHash>,
 ) -> bool {
-    let linked = async_fs::hard_link(slice_file_path(reuse, hash), path)
-        .await
-        .is_ok()
-        && (!has_tier
-            || async_fs::hard_link(tier_path(reuse, hash), tier_file)
-                .await
-                .is_ok());
-    if !linked {
+    let path = hash.map(|hash| slice_file_path(dir, hash));
+    let linked = match (hash, &path) {
+        (Some(hash), Some(path)) => async_fs::hard_link(slice_file_path(reuse, hash), path)
+            .await
+            .is_ok(),
+        _ => true,
+    } && match tier {
+        Some(tier) => async_fs::hard_link(tier_path(reuse, tier), tier_path(dir, tier))
+            .await
+            .is_ok(),
+        None => true,
+    };
+    if !linked && let Some(path) = path {
         let _ = async_fs::remove_file(path).await;
     }
     linked
 }
 
-/// Fetch the slice named by `hash`, and its tier object when it has one,
-/// into `dir`, each verified against its hash. One object is resident at a
-/// time: the slice is on disk before its tier object is fetched.
+/// Fetch the slice named by `hash` and the tier object `tier`, each when
+/// given, into `dir`, each verified against its hash. One object is
+/// resident at a time: the slice is on disk before the tier is fetched.
 async fn fetch_slice_and_tier(
     storage: &dyn StorageProvider,
     dir: &Path,
-    hash: &ContentHash,
+    hash: Option<&ContentHash>,
     tier: Option<&ContentHash>,
 ) -> Result<(), TermIndexError> {
-    let bytes = fetch_verified(storage, None, &slice_uri(hash), hash).await?;
-    write_object(slice_file_path(dir, hash), bytes).await?;
+    if let Some(hash) = hash {
+        let bytes = fetch_verified(storage, None, &slice_uri(hash), hash).await?;
+        write_object(slice_file_path(dir, hash), bytes).await?;
+    }
     if let Some(tier) = tier {
         let bytes = fetch_verified(storage, None, &tier_uri(tier), tier).await?;
-        write_object(tier_path(dir, hash), bytes).await?;
+        write_object(tier_path(dir, tier), bytes).await?;
     }
     Ok(())
 }
@@ -3177,21 +3515,21 @@ async fn stream_sources(
     // beside it; a kept slice whose tier is gone is streamed whole. One
     // blocking task checks them all: a round trip to the blocking pool per
     // file costs tens of seconds on a fold of tens of thousands of slices.
-    let kept: HashMap<ContentHash, PathBuf> = match reuse {
+    let kept: HashMap<(ContentHash, Option<ContentHash>), PathBuf> = match reuse {
         Some(reuse) => {
             let (reuse, wanted) = (
                 reuse.to_path_buf(),
                 layers
                     .iter()
                     .flat_map(|layer| &layer.slices)
-                    .map(|slice| (slice.content_hash, slice.tier.is_some()))
+                    .map(|slice| (slice.content_hash, slice.tier))
                     .collect::<Vec<_>>(),
             );
             task::spawn_blocking(move || {
                 wanted
                     .into_iter()
-                    .filter(|(hash, tiered)| !tiered || tier_path(&reuse, hash).exists())
-                    .map(|(hash, _)| (hash, slice_file_path(&reuse, &hash)))
+                    .filter(|(_, tier)| tier.is_none_or(|tier| tier_path(&reuse, &tier).exists()))
+                    .map(|pair| (pair, slice_file_path(&reuse, &pair.0)))
                     .filter(|(_, path)| path.exists())
                     .collect()
             })
@@ -3205,7 +3543,7 @@ async fn stream_sources(
         layers
             .iter()
             .flat_map(|layer| &layer.slices)
-            .filter(|slice| !kept.contains_key(&slice.content_hash))
+            .filter(|slice| !kept.contains_key(&(slice.content_hash, slice.tier)))
             .filter_map(|slice| slice.tier)
             .filter(|tier| !known.contains_key(tier))
             .collect::<HashSet<_>>()
@@ -3264,7 +3602,7 @@ async fn stream_sources(
                 .slices
                 .iter()
                 .map(|slice| {
-                    let kept = kept.get(&slice.content_hash).cloned();
+                    let kept = kept.get(&(slice.content_hash, slice.tier)).cloned();
                     SliceFile {
                         source: match kept {
                             Some(path) => SliceSource::Local(path),
@@ -3283,6 +3621,7 @@ async fn stream_sources(
                         first_key: slice.first_key.clone(),
                         last_key: slice.last_key.clone(),
                         base: layer.base,
+                        tier: slice.tier,
                     }
                 })
                 .collect()
@@ -3304,6 +3643,7 @@ pub(crate) fn slice_files(dir: &Path, layers: &[Layer]) -> Vec<Vec<SliceFile>> {
                     first_key: slice.first_key.clone(),
                     last_key: slice.last_key.clone(),
                     base: layer.base,
+                    tier: slice.tier,
                 })
                 .collect()
         })
@@ -3319,20 +3659,12 @@ pub(crate) fn spill_slices(
     layer: &Layer,
     slices: Vec<(ContentHash, BuiltBytes)>,
 ) -> Result<Vec<SliceFile>, TermIndexError> {
-    let keys_of: HashMap<ContentHash, (&[u8], &[u8])> = layer
-        .slices
-        .iter()
-        .map(|r| {
-            (
-                r.content_hash,
-                (r.first_key.as_slice(), r.last_key.as_slice()),
-            )
-        })
-        .collect();
+    let refs: HashMap<ContentHash, &SliceRef> =
+        layer.slices.iter().map(|r| (r.content_hash, r)).collect();
     slices
         .into_iter()
         .map(|(hash, built)| {
-            let (first_key, last_key) = keys_of.get(&hash).ok_or_else(|| {
+            let r = refs.get(&hash).ok_or_else(|| {
                 TermIndexError::Build("a built slice its layer does not list".into())
             })?;
             let path = dir.join(format!("{}.slice", hash.to_hex()));
@@ -3340,8 +3672,9 @@ pub(crate) fn spill_slices(
             Ok(SliceFile {
                 source: SliceSource::Local(path),
                 base: layer.base,
-                first_key: first_key.to_vec(),
-                last_key: last_key.to_vec(),
+                first_key: r.first_key.clone(),
+                last_key: r.last_key.clone(),
+                tier: r.tier,
             })
         })
         .collect()
@@ -3405,24 +3738,23 @@ async fn read_span(
     Ok((fetched, chunks))
 }
 
-/// Write freshly built tier objects into `dir`, each beside the spilled
-/// slice of `slices` that names it, so a merge finds them where
-/// [`download_layers`] would have put them.
+/// Write freshly built tier objects into `dir`, each named by its own hash
+/// beside the spilled slices of `slices` that name it, so a merge finds
+/// them where [`download_layers`] would have put them.
 #[cfg(test)]
 pub(crate) fn spill_tiers(
     dir: &Path,
     slices: &[format::SliceRef],
     tiers: Vec<(ContentHash, BuiltBytes)>,
 ) -> Result<(), TermIndexError> {
-    let slice_of: HashMap<ContentHash, ContentHash> = slices
-        .iter()
-        .filter_map(|s| Some((s.tier?, s.content_hash)))
-        .collect();
+    let named: HashSet<ContentHash> = slices.iter().filter_map(|s| s.tier).collect();
     for (hash, built) in tiers {
-        let slice = slice_of
-            .get(&hash)
-            .ok_or_else(|| TermIndexError::Build("a built tier object no slice names".into()))?;
-        place_built(&tier_path(dir, slice), built)?;
+        if !named.contains(&hash) {
+            return Err(TermIndexError::Build(
+                "a built tier object no slice names".into(),
+            ));
+        }
+        place_built(&tier_path(dir, &hash), built)?;
     }
     Ok(())
 }
@@ -5821,7 +6153,7 @@ mod tests {
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         },
         thread,
-        time::Duration,
+        time::{Duration, SystemTime},
     };
 
     use async_trait::async_trait;
@@ -6647,6 +6979,59 @@ mod tests {
             merged.slices, kept.slices,
             "a merge of the spilled files rebuilds the same slices"
         );
+    }
+
+    /// Two slices whose terms keep the same entries cut the same tier
+    /// bytes, one object under one name: a spilling build hands it over
+    /// once, so storing it neither reads a file another store removed nor
+    /// stores it twice.
+    #[tokio::test]
+    async fn slices_cutting_the_same_tier_hand_it_over_once() {
+        /// Documents each of the two terms is in, the same ones for both.
+        const DOCS: u32 = 60;
+        /// Small enough that each term gets a slice of its own.
+        const ONE_TERM_PER_SLICE: usize = 48;
+        /// Large enough that no term's tier is cut shallower.
+        const ALL_ENTRIES_TIERED: u64 = 1_000;
+        /// Past every term's document count, so each head is complete.
+        const COMPLETE_UP_TO: usize = 1_000;
+        let dir = TempDir::new().expect("tempdir");
+        let docs: Vec<(u32, f32)> = (0..DOCS).map(|i| (i * 3, 1.0 + i as f32 * 0.01)).collect();
+        let contribution = contribution_with_heads(
+            &dir,
+            1,
+            &[("body", "alpha", docs.clone()), ("body", "gamma", docs)],
+            COMPLETE_UP_TO,
+        );
+        let policy = BuildPolicy {
+            slice_target_bytes: ONE_TERM_PER_SLICE,
+            tier_entries_per_term: ALL_ENTRIES_TIERED,
+            spill_to_disk: true,
+            ..BuildPolicy::default()
+        };
+        let built = build(&[contribution], &policy).expect("build");
+        let named: Vec<ContentHash> = built.root.layers[0]
+            .slices
+            .iter()
+            .filter_map(|slice| slice.tier)
+            .collect();
+        assert!(
+            named.len() > 1 && named.iter().all(|tier| *tier == named[0]),
+            "every slice names one tier: {named:?}"
+        );
+        assert_eq!(
+            built
+                .tiers
+                .iter()
+                .map(|(hash, _)| *hash)
+                .collect::<Vec<_>>(),
+            vec![named[0]],
+            "the tier is handed over once"
+        );
+        let store = TempDir::new().expect("store");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(store.path()).expect("local"));
+        write_built(&storage, built).await.expect("write");
     }
 
     #[test]
@@ -7476,6 +7861,7 @@ mod tests {
                     first_key: slice.first_key.clone(),
                     last_key: slice.last_key.clone(),
                     base: 0,
+                    tier: slice.tier,
                 }
             })
             .collect();
@@ -7510,6 +7896,7 @@ mod tests {
             base: 0,
             first_key: key.clone(),
             last_key: key.clone(),
+            tier: None,
         }]];
         let scoring = |n: u64| {
             std::collections::BTreeMap::from([(
@@ -8562,6 +8949,179 @@ mod tests {
             .map(|p| index.superfile_id(p.superfile).expect("ordinal resolves"))
             .collect();
         assert_eq!(found, live, "`shared` is found in every live superfile");
+    }
+
+    /// Small slices, so 600 titles make a layer too big for commits to fold, and 2 a small one.
+    const RACING_SLICE_BYTES: usize = 32 << 10;
+
+    /// Commits one small layer: two titles, both holding `shared`.
+    fn commit_small(st: &crate::supertable::Supertable, tag: &str) {
+        commit_titles(st, &[format!("shared {tag}a"), format!("shared {tag}b")]);
+    }
+
+    #[test]
+    fn an_optimize_fold_lands_while_commits_keep_folding_their_layers() {
+        // 8 big layers and 8 small ones; another process lands 9 small commits each time optimize
+        // writes a fold, before its root is published:
+        //  - the 9th commit folds the 8 small layers before it,
+        //  - so a fold that read those can never land, and retries until it gives up,
+        //  - the first fold loses once; the next leaves the small layers out, and lands.
+        // This test pins that optimize lands under nonstop commits and the index answers as before.
+        let dir = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("local fs"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::clone(&faults) as Arc<dyn StorageProvider>;
+        let options = |storage: &Arc<dyn StorageProvider>| {
+            let mut options = fresh_options(storage);
+            options.term_index_slice_target_bytes = Some(RACING_SLICE_BYTES);
+            options
+        };
+        let st = crate::supertable::Supertable::create(options(&storage)).expect("create");
+        // 8 layers too big for commits to fold, then 8 small ones.
+        for layer in 0..FOLD_FAN_OUT {
+            let titles: Vec<String> = (0..600)
+                .map(|doc| format!("shared big{layer}w{doc} big{layer}x{doc} big{layer}y{doc}"))
+                .collect();
+            commit_titles(&st, &titles);
+        }
+        for layer in 0..FOLD_FAN_OUT {
+            commit_small(&st, &format!("s{layer}"));
+        }
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (_, before) = live_and_covered(&st, &storage, &rt);
+        let commit_max = commit_layer_max(RACING_SLICE_BYTES);
+        let large = |root: &Root| {
+            root.layers
+                .iter()
+                .filter(|layer| layer_bytes(layer) > commit_max)
+                .count()
+        };
+        assert_eq!(before.layers.len(), 2 * FOLD_FAN_OUT, "no commit folded");
+        assert_eq!(
+            large(&before),
+            FOLD_FAN_OUT,
+            "{:?}",
+            before.layers.iter().map(layer_bytes).collect::<Vec<_>>()
+        );
+
+        let other = Arc::new(crate::supertable::Supertable::open(options(&local)).expect("open"));
+        // Slice files on storage: a fold writes new ones, reapplying a kept fold writes none.
+        let slices = {
+            let dir = dir.path().to_path_buf();
+            move || slice_objects(&dir)
+        };
+        let seen = Arc::new(Mutex::new(slices()));
+        let folds = Arc::new(AtomicUsize::new(0));
+        let racing = Arc::new(AtomicBool::new(true));
+        // More rounds than a fold that keeps losing needs to run out of retries.
+        let retries = options(&local).max_commit_retries as usize;
+        for _ in 0..8 * retries {
+            let (other, seen, folds, racing, slices) = (
+                Arc::clone(&other),
+                Arc::clone(&seen),
+                Arc::clone(&folds),
+                Arc::clone(&racing),
+                slices.clone(),
+            );
+            faults.before(FaultOp::PutAtomic, "term-index/root-", move || {
+                let mut seen = seen.lock().expect("seen");
+                if !racing.load(Ordering::SeqCst) || slices().is_subset(&seen) {
+                    return;
+                }
+                let round = folds.fetch_add(1, Ordering::SeqCst);
+                thread::spawn(move || {
+                    for layer in 0..=FOLD_FAN_OUT {
+                        commit_small(&other, &format!("r{round}l{layer}"));
+                    }
+                })
+                .join()
+                .expect("peer commits");
+                *seen = slices();
+            });
+        }
+        maintenance_only_optimize(&st);
+
+        let (live, root) = live_and_covered(&st, &storage, &rt);
+        // The first fold loses to the commits, the next one lands.
+        let made = folds.load(Ordering::SeqCst);
+        assert!((2..=3).contains(&made), "{made} folds");
+        assert!(
+            large(&root) < FOLD_FAN_OUT,
+            "the fold of the large layers landed: {:?}",
+            root.layers.iter().map(layer_bytes).collect::<Vec<_>>()
+        );
+        assert_eq!(root.superfiles.len(), live.len(), "each listed once");
+        assert_eq!(
+            term_superfiles(&root, &storage, &rt, "shared"),
+            live,
+            "`shared` is found in every live superfile"
+        );
+        // A term of each large layer is found where it was before the race.
+        for layer in 0..FOLD_FAN_OUT {
+            let term = format!("big{layer}w7");
+            assert_eq!(
+                term_superfiles(&root, &storage, &rt, &term),
+                term_superfiles(&before, &storage, &rt, &term),
+                "`{term}`"
+            );
+            assert_eq!(
+                term_superfiles(&root, &storage, &rt, &term).len(),
+                1,
+                "`{term}`"
+            );
+        }
+        // And a term committed during the race, in the superfile it landed in.
+        let raced = term_superfiles(&root, &storage, &rt, "r0l0a");
+        assert_eq!(raced.len(), 1, "`r0l0a`");
+        assert!(raced.is_subset(&live));
+
+        // Reopen, as the optimizer does each pass, and add 8 big then 8 small layers again. The next
+        // optimize still knows commits race this table, so its first fold leaves them the small
+        // layers and lands with none refused; without that memory it takes them and loses.
+        drop(st);
+        let st = crate::supertable::Supertable::open(options(&storage)).expect("reopen");
+        for layer in FOLD_FAN_OUT..2 * FOLD_FAN_OUT {
+            let titles: Vec<String> = (0..600)
+                .map(|doc| format!("shared big{layer}w{doc} big{layer}x{doc} big{layer}y{doc}"))
+                .collect();
+            commit_titles(&st, &titles);
+        }
+        for layer in 0..FOLD_FAN_OUT {
+            commit_small(&st, &format!("t{layer}"));
+        }
+        *seen.lock().expect("seen") = slices();
+        folds.store(0, Ordering::SeqCst);
+        maintenance_only_optimize(&st);
+        assert_eq!(folds.load(Ordering::SeqCst), 1, "the fold that knew lands");
+        // Take the key now: a later quiet fold may renumber and change the first superfile.
+        let table = live_and_covered(&st, &storage, &rt).1.superfiles[0];
+        let remembered = || {
+            RACING_COMMITS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&table)
+        };
+        assert!(remembered(), "commits raced the fold");
+        // Commits stop after one more:
+        //  - the next optimize still treats the table as racing and, with only their layers due,
+        //    folds nothing,
+        //  - the one after sees no commit since, so the table is quiet and forgotten.
+        racing.store(false, Ordering::SeqCst);
+        commit_small(&st, "last");
+        let at = |st: &crate::supertable::Supertable| {
+            st.inner()
+                .manifest
+                .load()
+                .term_index_ref()
+                .map(|at| at.uri.clone())
+        };
+        let last = at(&st);
+        maintenance_only_optimize(&st);
+        assert_eq!(at(&st), last, "only the commits' layers were due");
+        assert!(remembered(), "still racing");
+        maintenance_only_optimize(&st);
+        assert!(!remembered(), "a quiet table forgets the race");
     }
 
     /// Superfile objects end with this, whatever their stem.
@@ -15089,8 +15649,8 @@ mod tests {
     }
 
     /// The slice objects under `dir`, by name.
-    fn slice_objects(dir: &TempDir) -> HashSet<String> {
-        fs::read_dir(dir.path().join(STORAGE_PREFIX))
+    fn slice_objects(dir: &Path) -> HashSet<String> {
+        fs::read_dir(dir.join(STORAGE_PREFIX))
             .map(|entries| {
                 entries
                     .map(|e| {
@@ -15351,11 +15911,18 @@ mod tests {
             .filter(|id| *id != removed)
             .collect();
         assert!(
-            plan_fold_at_optimize(&root, &live, 1, budget_for(FOLD_FAN_OUT), false).is_none(),
+            plan_fold_at_optimize(&root, &live, 1, budget_for(FOLD_FAN_OUT), false, None).is_none(),
             "a run past the byte bound waits"
         );
-        let fold = plan_fold_at_optimize(&root, &live, run_bytes, budget_for(FOLD_FAN_OUT), false)
-            .expect("a fold is due");
+        let fold = plan_fold_at_optimize(
+            &root,
+            &live,
+            run_bytes,
+            budget_for(FOLD_FAN_OUT),
+            false,
+            None,
+        )
+        .expect("a fold is due");
         let listed = root.superfiles.clone();
 
         let root = fold_at_optimize(&local, &root, fold, &policy, &FoldIo::default(), None)
@@ -15364,8 +15931,15 @@ mod tests {
 
         assert_eq!(root.layers.len(), 1, "the run folds into one layer");
         assert!(
-            plan_fold_at_optimize(&root, &live, run_bytes, budget_for(FOLD_FAN_OUT), false)
-                .is_none()
+            plan_fold_at_optimize(
+                &root,
+                &live,
+                run_bytes,
+                budget_for(FOLD_FAN_OUT),
+                false,
+                None
+            )
+            .is_none()
         );
         assert_eq!(root.superfiles, listed, "ordinals are untouched");
         let expected: Vec<Uuid> = (1..=commits)
@@ -15417,17 +15991,31 @@ mod tests {
         let kept: Vec<Uuid> = (1..=LIVE_AFTER_REMOVALS).map(Uuid::from_u128).collect();
         let live: HashSet<Uuid> = kept.iter().copied().collect();
         assert!(
-            plan_fold_at_optimize(&root, &live, 1, budget_for(FOLD_FAN_OUT), true).is_none(),
+            plan_fold_at_optimize(&root, &live, 1, budget_for(FOLD_FAN_OUT), true, None).is_none(),
             "an index past the byte bound is neither renumbered nor folded"
         );
-        let run = plan_fold_at_optimize(&root, &live, index_bytes, budget_for(FOLD_FAN_OUT), false)
-            .expect("a run is due");
+        let run = plan_fold_at_optimize(
+            &root,
+            &live,
+            index_bytes,
+            budget_for(FOLD_FAN_OUT),
+            false,
+            None,
+        )
+        .expect("a run is due");
         assert!(
             !run.renumbers(),
             "without leave to renumber, the run folds alone"
         );
-        let fold = plan_fold_at_optimize(&root, &live, index_bytes, budget_for(FOLD_FAN_OUT), true)
-            .expect("a fold is due");
+        let fold = plan_fold_at_optimize(
+            &root,
+            &live,
+            index_bytes,
+            budget_for(FOLD_FAN_OUT),
+            true,
+            None,
+        )
+        .expect("a fold is due");
         assert!(fold.renumbers());
         assert_eq!(
             fold.superfiles(),
@@ -15445,8 +16033,15 @@ mod tests {
             "the list holds the live superfiles alone"
         );
         assert!(
-            plan_fold_at_optimize(&root, &live, index_bytes, budget_for(FOLD_FAN_OUT), true)
-                .is_none()
+            plan_fold_at_optimize(
+                &root,
+                &live,
+                index_bytes,
+                budget_for(FOLD_FAN_OUT),
+                true,
+                None
+            )
+            .is_none()
         );
         assert_eq!(posted_superfiles(&root, &local, "shared").await, kept);
         for id in 2..=commits {
@@ -15906,8 +16501,9 @@ mod tests {
     fn optimize_renumbers_a_whole_fold_and_rewrites_a_lone_old_layer() {
         let root = bare_root(FOLD_FAN_OUT, 8);
         let live: HashSet<Uuid> = (2..=8).map(Uuid::from_u128).collect();
-        let fold = plan_fold_at_optimize(&root, &live, u64::MAX, budget_for(FOLD_FAN_OUT), true)
-            .expect("a fold is due");
+        let fold =
+            plan_fold_at_optimize(&root, &live, u64::MAX, budget_for(FOLD_FAN_OUT), true, None)
+                .expect("a fold is due");
         assert_eq!(fold.run(), 0..FOLD_FAN_OUT);
         assert!(
             fold.renumbers(),
@@ -15916,7 +16512,7 @@ mod tests {
 
         let lone = bare_root(1, 2);
         let all: HashSet<Uuid> = lone.superfiles.iter().copied().collect();
-        assert!(plan_fold_at_optimize(&lone, &all, u64::MAX, budget_for(2), false).is_none());
+        assert!(plan_fold_at_optimize(&lone, &all, u64::MAX, budget_for(2), false, None).is_none());
     }
 
     /// A root listing `ids` (each its own `id_min`; `0` is padding) over
@@ -15992,6 +16588,198 @@ mod tests {
         let longer = tagged_root(&[1, 2, 7], &[9]);
         let current = tagged_root(&[1, 2, 5], &[0, 1]);
         assert_eq!(rebase(&longer, &prior, &current), None);
+    }
+
+    #[test]
+    fn a_fold_applies_as_an_edit_around_what_commits_added_and_folded() {
+        // A fold of layers 1 and 2 into 9, applied after commits changed the index around them.
+        // This test pins that only 1 and 2 are replaced, whatever commits did around them.
+        let prior = tagged_root(&[1, 2, 3, 4], &[0, 1, 2, 3]);
+        // The fold took layers 1 and 2.
+        let base = tagged_root(&[1, 2, 3, 4], &[0, 9, 3]);
+        // Commits added 4 and 5 since.
+        let added = tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            apply_fold(&base, &prior, &added, false),
+            Some(tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 9, 3, 4, 5]))
+        );
+        // Commits folded 3, 4 and 5 into 8, past the fold's layers.
+        let folded_after = tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 1, 2, 8]);
+        assert_eq!(
+            apply_fold(&base, &prior, &folded_after, false),
+            Some(tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 9, 8]))
+        );
+        // Commits folded 0 into 7 before the fold's layers.
+        let folded_before = tagged_root(&[1, 2, 3, 4, 5], &[7, 1, 2, 3, 4]);
+        assert_eq!(
+            apply_fold(&base, &prior, &folded_before, false),
+            Some(tagged_root(&[1, 2, 3, 4, 5], &[7, 9, 3, 4]))
+        );
+        // Nothing committed: the fold as it is.
+        assert_eq!(apply_fold(&base, &prior, &prior, false), Some(base));
+    }
+
+    #[test]
+    fn a_fold_applies_as_an_edit_of_only_the_layers_it_changed() {
+        // A fold that left its first layer as it was and dropped a layer of removed superfiles.
+        // This test pins that only the dropped layer goes.
+        let prior = tagged_root(&[1, 2, 3, 4], &[0, 1, 2, 3]);
+        // The fold kept layer 1 as it was and dropped layer 2.
+        let base = tagged_root(&[1, 2, 3, 4], &[0, 1, 3]);
+        let added = tagged_root(&[1, 2, 3, 4, 5], &[0, 1, 2, 3, 4]);
+        assert_eq!(
+            apply_fold(&base, &prior, &added, false),
+            Some(tagged_root(&[1, 2, 3, 4, 5], &[0, 1, 3, 4]))
+        );
+        // Commits folded 3 and 4 into 8 since: layer 2 still goes.
+        let folded_after = tagged_root(&[1, 2, 3, 4, 5], &[0, 1, 2, 8]);
+        assert_eq!(
+            apply_fold(&base, &prior, &folded_after, false),
+            Some(tagged_root(&[1, 2, 3, 4, 5], &[0, 1, 8]))
+        );
+    }
+
+    #[test]
+    fn a_fold_does_not_apply_once_commits_folded_its_layers() {
+        // This test pins that a fold is made again once its layers are gone, split, or the
+        // superfile list was rebuilt.
+        let prior = tagged_root(&[1, 2, 3, 4], &[0, 1, 2, 3]);
+        let base = tagged_root(&[1, 2, 3, 4], &[0, 9, 3]);
+        // Commits folded 2 and 3 into 8: layer 2, one the fold read, is gone.
+        let took_ours = tagged_root(&[1, 2, 3, 4, 5], &[0, 1, 8]);
+        assert_eq!(apply_fold(&base, &prior, &took_ours, false), None);
+        // 1 and 2 still there, but no longer next to each other.
+        let split = tagged_root(&[1, 2, 3, 4, 5], &[0, 1, 7, 2, 3]);
+        assert_eq!(apply_fold(&base, &prior, &split, false), None);
+        // The superfile list was rebuilt rather than appended to.
+        let rebuilt = tagged_root(&[1, 3, 4, 5], &[0, 1, 2, 3]);
+        assert_eq!(apply_fold(&base, &prior, &rebuilt, false), None);
+    }
+
+    #[test]
+    fn a_renumbering_fold_applies_with_the_commits_layers_after_it() {
+        // A renumbering fold gets the commits' layers appended, its superfile list padded with
+        // blanks so their positions still point at the right superfiles.
+        let prior = tagged_root(&[1, 2, 3, 4], &[0, 1]);
+        let base = tagged_root(&[2, 3], &[9]);
+        let current = tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 1, 2, 3]);
+        assert_eq!(
+            apply_fold(&base, &prior, &current, true),
+            Some(tagged_root(&[2, 3, 0, 0, 5, 6], &[9, 2, 3]))
+        );
+        // Commits folded a layer it read: it no longer applies.
+        let folded = tagged_root(&[1, 2, 3, 4, 5], &[7, 2]);
+        assert_eq!(apply_fold(&base, &prior, &folded, true), None);
+    }
+
+    #[test]
+    fn commits_never_fold_a_layer_past_the_commit_size() {
+        // 7 small layers and one just above `commit_layer_max`, which together fit one slice.
+        // This test pins that commits fold up to the line and never above or across it.
+        let policy = BuildPolicy::default();
+        let max = commit_layer_max(policy.slice_target_bytes);
+        let small = |i: u64| sized_layer(1024 + i);
+        let mut behind_large: Vec<Layer> = (0..7).map(small).collect();
+        behind_large.push(sized_layer(max + 1));
+        let (runs, _) = tail_folds(&behind_large, behind_large.len(), &policy);
+        assert!(
+            runs.is_empty(),
+            "a commit folded a layer past {max} bytes: {runs:?}"
+        );
+        // The same layers with the last at the size line: a commit folds them.
+        let mut at_line: Vec<Layer> = (0..7).map(small).collect();
+        at_line.push(sized_layer(max));
+        let (runs, _) = tail_folds(&at_line, at_line.len(), &policy);
+        assert_eq!(runs, vec![0..FOLD_FAN_OUT]);
+        // Small layers on both sides of a bigger one: 8 after it fold, 4 and 4 do not.
+        let mut eight_after = vec![sized_layer(max + 1)];
+        eight_after.extend((0..8).map(small));
+        let (runs, _) = tail_folds(&eight_after, eight_after.len(), &policy);
+        assert_eq!(runs, vec![1..1 + FOLD_FAN_OUT]);
+        let mut split: Vec<Layer> = (0..4).map(small).collect();
+        split.push(sized_layer(max + 1));
+        split.extend((4..8).map(small));
+        let (runs, _) = tail_folds(&split, split.len(), &policy);
+        assert!(
+            runs.is_empty(),
+            "a commit folded across a larger layer: {runs:?}"
+        );
+    }
+
+    #[test]
+    fn like_sized_commits_fold_as_without_a_size_limit() {
+        // 2000 commits of one size, for sizes below, at and above `commit_layer_max`.
+        //  - after every commit, the layers match folding with no size limit,
+        //  - the small layers left to commits stay at most 8 per size level.
+        // This test pins that the limit changes nothing for like-sized commits.
+        let policy = BuildPolicy::default();
+        let max = commit_layer_max(policy.slice_target_bytes);
+        // The fold `tail_folds` makes without the size limit.
+        let unlimited = |layers: &mut Vec<Layer>| {
+            let named = layers.len() - 1;
+            let mut foldable: Vec<bool> = (0..layers.len()).map(|i| i < named).collect();
+            while let Some(run) = next_fold(layers, &foldable, &policy) {
+                let bytes = layers[run.clone()].iter().map(layer_bytes).sum();
+                layers.splice(run.clone(), [sized_layer(bytes)]);
+                foldable.splice(run.clone(), [false]);
+            }
+        };
+        let limited = |layers: &mut Vec<Layer>| {
+            let (runs, _) = tail_folds(layers, layers.len() - 1, &policy);
+            for run in runs {
+                let bytes = layers[run.clone()].iter().map(layer_bytes).sum();
+                layers.splice(run, [sized_layer(bytes)]);
+            }
+        };
+        for commit in [
+            1 << 10,
+            20 << 10,
+            100 << 10,
+            130 << 10,
+            max,
+            max + 1,
+            3 << 20,
+        ] {
+            let (mut with, mut without) = (Vec::new(), Vec::new());
+            // Size levels commits fold: each holds up to 8 layers, plus the commit's own layer.
+            let levels = (0..).take_while(|&k| commit << (3 * k) <= max).count();
+            for _ in 0..2000 {
+                with.push(sized_layer(commit));
+                without.push(sized_layer(commit));
+                limited(&mut with);
+                unlimited(&mut without);
+                let sizes = |layers: &[Layer]| layers.iter().map(layer_bytes).collect::<Vec<_>>();
+                assert_eq!(sizes(&with), sizes(&without), "commits of {commit} bytes");
+                let tail = commit_tail(&with, max);
+                assert!(
+                    tail <= FOLD_FAN_OUT * levels + 1,
+                    "{tail} layers left to commits of {commit} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_optimize_fold_racing_commits_leaves_them_their_layers() {
+        // 10 big layers, then 12 small ones.
+        // This test pins that optimize folds only the big ones while commits race it.
+        let max = commit_layer_max(SLICE_TARGET_BYTES);
+        let mut layers: Vec<Layer> = (0..10).map(|i| sized_layer(max + 1 + i)).collect();
+        layers.extend((0..12).map(|i| sized_layer(1024 + i)));
+        let root = Root {
+            superfiles: vec![Uuid::from_u128(1)],
+            id_mins: vec![1],
+            layers,
+        };
+        let live: HashSet<Uuid> = root.superfiles.iter().copied().collect();
+        let budget = budget_for(FOLD_LAYERS_MAX);
+        let racing = plan_fold_at_optimize(&root, &live, u64::MAX, budget, false, Some(max))
+            .expect("a fold is due");
+        assert_eq!(racing.run, 0..10);
+        // With no commits racing, it may take the small layers too.
+        let alone = plan_fold_at_optimize(&root, &live, u64::MAX, budget, false, None)
+            .expect("a fold is due");
+        assert!(alone.run.end > 10, "{:?}", alone.run);
     }
 
     /// The slice bytes all of `root`'s layers hold.
@@ -16170,7 +16958,7 @@ mod tests {
         )
         .await
         .expect("first attempt");
-        let slices_before_retry = slice_objects(&store_dir);
+        let slices_before_retry = slice_objects(store_dir.path());
 
         let reference = append_reserved(
             &local,
@@ -16184,7 +16972,7 @@ mod tests {
         .expect("retry");
 
         assert_eq!(
-            slice_objects(&store_dir),
+            slice_objects(store_dir.path()),
             slices_before_retry,
             "the retry writes no slice"
         );
@@ -16472,6 +17260,270 @@ mod tests {
         }
     }
 
+    /// How old the tests make a stored copy: past any reclaim grace.
+    const OLD_COPY_AGE: Duration = Duration::from_secs(60 * 60);
+
+    /// Every slice and tier object of `layer`, by URI.
+    fn layer_uris(layer: &ReservedLayer) -> Vec<String> {
+        let slices = layer.bytes.slices.iter().map(|(hash, _)| slice_uri(hash));
+        let tiers = layer.bytes.tiers.iter().map(|(hash, _)| tier_uri(hash));
+        slices.chain(tiers).collect()
+    }
+
+    /// Date the stored copy of `uri` one hour back, and return that date.
+    fn age_copy(store_dir: &TempDir, uri: &str) -> SystemTime {
+        let old = SystemTime::now() - OLD_COPY_AGE;
+        fs::File::options()
+            .write(true)
+            .open(store_dir.path().join(uri))
+            .expect("open")
+            .set_modified(old)
+            .expect("age the copy");
+        old
+    }
+
+    /// A publish that cuts an object already stored uploads it again when the copy is old, as
+    /// another process may have dropped it and be about to delete it. It reuses a recent copy, and
+    /// one the current root names whatever its age.
+    #[tokio::test]
+    async fn an_old_stored_copy_is_uploaded_again_and_a_recent_or_named_one_is_not() {
+        let store_dir = TempDir::new().expect("store dir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(store_dir.path()).expect("local fs"));
+        let tier = b"the same tier".to_vec();
+        let hash = ContentHash::of(&tier);
+        let uri = tier_uri(&hash);
+        let put = async |named: bool| {
+            let built = BuiltBytes::Resident(tier.clone());
+            put_built(Arc::clone(&local), "tier", hash, built, named)
+                .await
+                .expect("put");
+            local.head(&uri).await.expect("stored").last_modified
+        };
+
+        let first = put(false).await;
+        assert_eq!(put(false).await, first, "a recent copy is reused");
+
+        let old = age_copy(&store_dir, &uri);
+        assert_eq!(put(true).await, old, "a named copy is reused");
+        assert!(
+            put(false).await.elapsed().expect("age") < writer::REUSABLE_COPY_AGE,
+            "an old copy is uploaded again"
+        );
+    }
+
+    /// A retry that cannot check its kept layer builds the layer again instead of failing the
+    /// commit.
+    #[tokio::test]
+    async fn a_retry_that_cannot_check_its_kept_layer_builds_it_again() {
+        let dir = TempDir::new().expect("tempdir");
+        let policy = BuildPolicy::default();
+        let (store_dir, local, prior) = store_with_base(&dir, &policy).await;
+        let own = [contribution(&dir, 9, &[("body", "kept", 1)])];
+        let mut kept = reserve_layer(&local, &own, &policy).await.expect("layer");
+        let uri = layer_uris(&kept).remove(0);
+        age_copy(&store_dir, &uri);
+        kept.checked_at = Instant::now()
+            .checked_sub(OLD_COPY_AGE)
+            .expect("the clock goes back");
+        let mut reserved = Some(kept);
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        faults.fail(FaultOp::Head, &uri, 1);
+        let faulty = Arc::clone(&faults) as Arc<dyn StorageProvider>;
+
+        append_reserved(&faulty, Some(prior), &own, &policy, &mut reserved, None)
+            .await
+            .expect("the commit goes on");
+
+        assert_eq!(faults.fired(), 1, "the check failed");
+        let stored = local.head(&uri).await.expect("stored");
+        assert!(!writer::is_old_copy(&stored), "written again");
+    }
+
+    /// An old stored copy of a root is uploaded again when a commit writes that root.
+    #[tokio::test]
+    async fn an_old_stored_root_is_uploaded_again() {
+        let dir = TempDir::new().expect("tempdir");
+        let (store_dir, local, root) = store_with_base(&dir, &BuildPolicy::default()).await;
+        let reference = write_root(local.as_ref(), &root).await.expect("write");
+        age_copy(&store_dir, &reference.uri);
+
+        write_root(local.as_ref(), &root)
+            .await
+            .expect("write again");
+
+        let stored = local.head(&reference.uri).await.expect("stored");
+        assert!(
+            !writer::is_old_copy(&stored),
+            "the old root is uploaded again"
+        );
+    }
+
+    /// A merge that cuts an object its inputs hold does not upload it again, however old the copy
+    /// is: the current root names it.
+    #[tokio::test]
+    async fn a_merge_does_not_upload_an_object_the_current_root_names() {
+        let dir = TempDir::new().expect("tempdir");
+        let policy = BuildPolicy::default();
+        let (store_dir, local, base) = store_with_base(&dir, &policy).await;
+        let root = commit_delta(&dir, &local, base.clone(), 2, false, &policy).await;
+        assert_eq!(root.layers.len(), 2, "nothing folded yet");
+        let old: Vec<(String, SystemTime)> = object_uris(&root)
+            .map(|uri| {
+                let old = age_copy(&store_dir, &uri);
+                (uri, old)
+            })
+            .collect();
+
+        // The second superfile is gone, so the merge cuts the first layer's objects again.
+        let merged = fold_layers(
+            &local,
+            &root.layers,
+            &[Some(0), None],
+            &policy,
+            &FoldIo::default(),
+            &HashSet::new(),
+            None,
+        )
+        .await
+        .expect("merge");
+
+        assert_eq!(merged.slices, base.layers[0].slices, "the same objects");
+        for (uri, old) in old {
+            let stored = local.head(&uri).await.expect("stored");
+            assert_eq!(stored.last_modified, old, "{uri} was uploaded again");
+        }
+    }
+
+    /// A fold whose publish is retried late uploads its own old objects again, not those the
+    /// current root names, and is folded again when one is gone.
+    #[tokio::test]
+    async fn a_late_retry_refreshes_the_old_objects_of_its_kept_fold() {
+        let dir = TempDir::new().expect("tempdir");
+        let policy = BuildPolicy::default();
+        let (store_dir, local, prior) = store_with_base(&dir, &policy).await;
+        let own =
+            build(&[contribution(&dir, 1, &[("body", "folded", 1)])], &policy).expect("build");
+        let folded = own.root.clone();
+        write_built(&local, own).await.expect("write the fold");
+        let current = commit_delta(&dir, &local, prior.clone(), 2, false, &policy).await;
+        let live: Vec<String> = object_uris(&current).collect();
+        let own: Vec<String> = object_uris(&folded).collect();
+        assert!(own.iter().all(|uri| !live.contains(uri)));
+        let old: Vec<SystemTime> = live.iter().map(|uri| age_copy(&store_dir, uri)).collect();
+        for uri in &own {
+            age_copy(&store_dir, uri);
+        }
+        let renumbers = folded.superfiles != prior.superfiles;
+        let retry = async |age| {
+            let kept = KeptFold {
+                prior: prior.clone(),
+                folded: folded.clone(),
+                renumbers,
+                checked_at: Instant::now()
+                    .checked_sub(age)
+                    .expect("the clock goes back"),
+            };
+            kept.apply_to(&local, &current).await
+        };
+
+        retry(writer::REUSABLE_COPY_AGE * 2).await.expect("kept");
+        for uri in &own {
+            let stored = local.head(uri).await.expect("stored");
+            assert!(writer::is_old_copy(&stored), "{uri} was checked too soon");
+        }
+
+        let applied = retry(OLD_COPY_AGE).await.expect("kept");
+        assert_eq!(
+            Some(&applied.folded),
+            apply_fold(&folded, &prior, &current, renumbers).as_ref()
+        );
+        assert!(
+            applied.checked_at.elapsed() < LAYER_RECHECK_AGE,
+            "checked just now"
+        );
+        for uri in &own {
+            let stored = local.head(uri).await.expect("stored");
+            assert!(!writer::is_old_copy(&stored), "{uri} is uploaded again");
+        }
+        for (uri, old) in live.iter().zip(old) {
+            let stored = local.head(uri).await.expect("stored");
+            assert_eq!(stored.last_modified, old, "{uri} is live");
+        }
+
+        local.delete(&own[0]).await.expect("another sweep");
+        assert!(
+            matches!(retry(OLD_COPY_AGE).await, Err(Refold::ObjectsNotRefreshed)),
+            "folded again"
+        );
+    }
+
+    /// A commit that retries with the layer it kept uploads the layer's objects again once they are
+    /// old, and builds the layer again when one is gone or damaged. A layer uploaded lately is not
+    /// checked.
+    #[tokio::test]
+    async fn a_retry_refreshes_the_old_objects_of_its_kept_layer() {
+        let dir = TempDir::new().expect("tempdir");
+        let policy = BuildPolicy::default();
+        let (store_dir, local, prior) = store_with_base(&dir, &policy).await;
+        let own = [contribution(&dir, 9, &[("body", "kept", 1)])];
+        let mut reserved = None;
+        let attempt = async |reserved: &mut Option<ReservedLayer>| {
+            append_reserved(&local, Some(prior.clone()), &own, &policy, reserved, None)
+                .await
+                .expect("attempt")
+        };
+        let ago = |age| {
+            Instant::now()
+                .checked_sub(age)
+                .expect("the clock goes back")
+        };
+        let long_ago = ago(OLD_COPY_AGE);
+        attempt(&mut reserved).await;
+        let uris = layer_uris(reserved.as_ref().expect("kept"));
+        assert!(!uris.is_empty(), "the layer has objects");
+
+        // The commit waited its turn for longer than a found copy may be old.
+        let old: Vec<SystemTime> = uris.iter().map(|uri| age_copy(&store_dir, uri)).collect();
+        reserved.as_mut().expect("kept").checked_at = ago(writer::REUSABLE_COPY_AGE * 2);
+        attempt(&mut reserved).await;
+        for (uri, old) in uris.iter().zip(old) {
+            let stored = local.head(uri).await.expect("stored");
+            assert_eq!(
+                stored.last_modified, old,
+                "{uri} was uploaded for this layer lately"
+            );
+        }
+
+        reserved.as_mut().expect("kept").checked_at = long_ago;
+        attempt(&mut reserved).await;
+        for uri in &uris {
+            let stored = local.head(uri).await.expect("stored");
+            assert!(
+                stored.last_modified.elapsed().expect("age") < writer::REUSABLE_COPY_AGE,
+                "{uri} is uploaded again"
+            );
+        }
+
+        local.delete(&uris[0]).await.expect("another sweep");
+        reserved.as_mut().expect("kept").checked_at = long_ago;
+        attempt(&mut reserved).await;
+        for uri in &uris {
+            local.head(uri).await.expect("built and written again");
+        }
+
+        fs::write(store_dir.path().join(&uris[0]), b"damaged").expect("damage the copy");
+        age_copy(&store_dir, &uris[0]);
+        reserved.as_mut().expect("kept").checked_at = long_ago;
+        attempt(&mut reserved).await;
+        let (bytes, _) = local.get(&uris[0]).await.expect("stored");
+        let hash = ContentHash::of(&bytes);
+        assert!(
+            [slice_uri(&hash), tier_uri(&hash)].contains(&uris[0]),
+            "a damaged copy is replaced, not uploaded again"
+        );
+    }
+
     /// A root whose list grew since the layer was built places the layer
     /// at its length as it is — the layer's ordinals are relative to the
     /// base it is given, so nothing is written again; other contributions
@@ -16499,7 +17551,7 @@ mod tests {
         let extra = LANDED_FIRST;
         outgrown.superfiles.extend(repeat_n(Uuid::nil(), extra));
         outgrown.id_mins.extend(repeat_n(0, extra));
-        let slices_before = slice_objects(&store_dir);
+        let slices_before = slice_objects(store_dir.path());
         let reference = append_reserved(
             &local,
             Some(outgrown.clone()),
@@ -16511,7 +17563,7 @@ mod tests {
         .await
         .expect("outgrown");
         assert_eq!(
-            slice_objects(&store_dir),
+            slice_objects(store_dir.path()),
             slices_before,
             "the layer is placed, not rewritten"
         );
@@ -16634,7 +17686,7 @@ mod tests {
                     .to_string()
             })
             .collect();
-        let on_disk = slice_objects(&store_dir);
+        let on_disk = slice_objects(store_dir.path());
         assert!(
             on_disk.is_subset(&named),
             "slices no root names: {:?}",
@@ -17606,6 +18658,7 @@ mod tests {
             &ordinals,
             &ranged,
             &FoldIo::default(),
+            &HashSet::new(),
             None,
         ));
         assert!(folded.is_err(), "a failed put fails the fold");
@@ -17616,6 +18669,7 @@ mod tests {
             &ordinals,
             &ranged,
             &FoldIo::default(),
+            &HashSet::new(),
             None,
         ));
         assert!(folded.is_ok(), "the same fold succeeds without the fault");
@@ -17669,6 +18723,7 @@ mod tests {
                 &ordinals,
                 &ranged,
                 io,
+                &HashSet::new(),
                 None,
             ))
             .expect("fold")
@@ -17802,6 +18857,7 @@ mod tests {
                 &ordinals,
                 &ranged,
                 io,
+                &HashSet::new(),
                 None,
             ))
             .expect("fold")
@@ -17849,6 +18905,7 @@ mod tests {
                 &ordinals,
                 &policy,
                 io,
+                &HashSet::new(),
                 None,
             ))
         };
@@ -18041,8 +19098,8 @@ mod tests {
             cursors: usize::MAX,
             cache_bytes: u64::MAX,
         };
-        let fold =
-            plan_fold_at_optimize(&root, &live, u64::MAX, wide, false).expect("a fold is due");
+        let fold = plan_fold_at_optimize(&root, &live, u64::MAX, wide, false, None)
+            .expect("a fold is due");
         assert!(fold.ranges() > 1, "the budget allows more than one range");
         let root = fold_at_optimize(&local, &root, fold, &policy, &FoldIo::default(), None)
             .await
@@ -18073,7 +19130,7 @@ mod tests {
             .expect("send");
             let uploaded = tokio::time::timeout(
                 Duration::from_secs(30),
-                upload_objects(faulty, objects, None, Arc::default()),
+                upload_objects(faulty, objects, None, Arc::default(), HashSet::new()),
             )
             .await;
             assert!(
@@ -18251,16 +19308,81 @@ mod tests {
         };
         let live = HashSet::new();
         let narrow = budget_for(FOLD_FAN_OUT);
-        let fold =
-            plan_fold_at_optimize(&root, &live, u64::MAX, narrow, false).expect("a fold is due");
+        let fold = plan_fold_at_optimize(&root, &live, u64::MAX, narrow, false, None)
+            .expect("a fold is due");
         assert_eq!(
-            layers_after(&root, &fold, &live, u64::MAX, narrow, false),
+            layers_after(&root, &fold, &live, u64::MAX, narrow, false, None),
             root.layers[FOLD_FAN_OUT..].to_vec()
         );
         let wide = budget_for(root.layers.len());
-        let whole =
-            plan_fold_at_optimize(&root, &live, u64::MAX, wide, false).expect("a fold is due");
-        assert!(layers_after(&root, &whole, &live, u64::MAX, wide, false).is_empty());
+        let whole = plan_fold_at_optimize(&root, &live, u64::MAX, wide, false, None)
+            .expect("a fold is due");
+        assert!(layers_after(&root, &whole, &live, u64::MAX, wide, false, None).is_empty());
+    }
+
+    /// Two layers can name one slice over different tier objects: a slice's
+    /// hash does not cover its tier. A download and a prefetch each place
+    /// both tiers, and each slice file finds its own beside it, so a fold
+    /// never reads one layer's best documents for another's.
+    #[tokio::test]
+    async fn one_slice_over_two_tiers_lands_both_tiers() {
+        let store = TempDir::new().expect("store");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(store.path()).expect("local"));
+        let put = async |kind: &str, bytes: &[u8]| {
+            put_content_addressed(local.as_ref(), kind, bytes.to_vec())
+                .await
+                .expect("put")
+                .content_hash
+        };
+        let slice = put("slice", b"one slice").await;
+        let tiers = [
+            put("tier", b"first tier").await,
+            put("tier", b"second tier").await,
+        ];
+        let layers: Vec<Layer> = tiers
+            .iter()
+            .map(|&tier| Layer {
+                slices: vec![SliceRef {
+                    first_key: Vec::new(),
+                    last_key: Vec::new(),
+                    content_hash: slice,
+                    tier: Some(tier),
+                    len: 0,
+                    index_end: 0,
+                }],
+                ordinals: None,
+                base: 0,
+            })
+            .collect();
+        let dir = TempDir::new().expect("dir");
+        let files = download_layers(&local, &layers, dir.path(), None)
+            .await
+            .expect("download");
+        let read: Vec<Vec<u8>> = files
+            .iter()
+            .flatten()
+            .map(|file| fs::read(tier_path(dir.path(), &file.tier.expect("tiered"))).expect("tier"))
+            .collect();
+        assert_eq!(read, [b"first tier".to_vec(), b"second tier".to_vec()]);
+        let reuse = Arc::new(TempDir::new().expect("reuse"));
+        let downloaded = Arc::new(Notify::new());
+        downloaded.notify_one();
+        prefetch_layers(
+            Arc::clone(&local),
+            layers,
+            Arc::clone(&reuse),
+            downloaded,
+            Arc::new(AtomicU64::new(0)),
+            0,
+        )
+        .await;
+        for tier in &tiers {
+            assert!(
+                tier_path(reuse.path(), tier).exists(),
+                "prefetched {tier:?}"
+            );
+        }
     }
 
     /// A prefetch fetches its layers into the reuse directory once the fold
@@ -18288,8 +19410,8 @@ mod tests {
             for slice in root.layers.iter().flat_map(|layer| &layer.slices) {
                 let hash = &slice.content_hash;
                 assert_eq!(slice_file_path(reuse.path(), hash).exists(), fetched);
-                if slice.tier.is_some() {
-                    assert_eq!(tier_path(reuse.path(), hash).exists(), fetched);
+                if let Some(tier) = &slice.tier {
+                    assert_eq!(tier_path(reuse.path(), tier).exists(), fetched);
                 }
             }
         }
@@ -18300,7 +19422,7 @@ mod tests {
     /// layer never; the sweep deletes what the root no longer names.
     #[test]
     fn only_an_output_a_later_fold_reads_is_kept() {
-        let root = Root {
+        let mut root = Root {
             superfiles: Vec::new(),
             id_mins: Vec::new(),
             layers: (0..FOLD_FAN_OUT * FOLD_FAN_OUT)
@@ -18309,20 +19431,38 @@ mod tests {
         };
         let live = HashSet::new();
         let narrow = budget_for(FOLD_FAN_OUT);
-        let fold =
-            plan_fold_at_optimize(&root, &live, u64::MAX, narrow, false).expect("a fold is due");
+        let fold = plan_fold_at_optimize(&root, &live, u64::MAX, narrow, false, None)
+            .expect("a fold is due");
         assert_eq!(fold.run(), 0..FOLD_FAN_OUT);
-        assert!(output_reread(&root, &fold, &live, u64::MAX, narrow, false));
+        assert!(output_reread(
+            &root,
+            &fold,
+            &live,
+            u64::MAX,
+            narrow,
+            false,
+            None
+        ));
         let wide = budget_for(root.layers.len());
-        let whole =
-            plan_fold_at_optimize(&root, &live, u64::MAX, wide, false).expect("a fold is due");
+        let whole = plan_fold_at_optimize(&root, &live, u64::MAX, wide, false, None)
+            .expect("a fold is due");
         assert_eq!(whole.run(), 0..root.layers.len());
-        assert!(!output_reread(&root, &whole, &live, u64::MAX, wide, false));
+        assert!(!output_reread(
+            &root,
+            &whole,
+            &live,
+            u64::MAX,
+            wide,
+            false,
+            None
+        ));
 
         let dir = TempDir::new().expect("dir");
+        let tier = ContentHash::of(b"tier 0");
+        root.layers[0].slices[0].tier = Some(tier);
         let named = root.layers[0].slices[0].content_hash.to_hex();
         fs::write(dir.path().join(format!("{named}.slice")), b"kept").expect("write");
-        fs::write(dir.path().join(format!("{named}.tier")), b"kept").expect("write");
+        fs::write(tier_path(dir.path(), &tier), b"kept").expect("write");
         fs::write(dir.path().join("00.slice"), b"read").expect("write");
         assert_eq!(retain_kept(dir.path(), &root), 8, "the named objects stay");
         assert_eq!(fs::read_dir(dir.path()).expect("read").count(), 2);
@@ -18368,6 +19508,7 @@ mod tests {
                 &ordinals,
                 &policy,
                 &io,
+                &HashSet::new(),
                 None,
             ))
             .expect("first fold");
@@ -18386,12 +19527,22 @@ mod tests {
             .iter()
             .map(|slice| slice.content_hash)
             .collect();
+        let kept_tiers: Vec<ContentHash> =
+            first.slices.iter().filter_map(|slice| slice.tier).collect();
+        assert!(!kept_tiers.is_empty(), "the folded layer has tier objects");
+        assert!(
+            kept_tiers
+                .iter()
+                .all(|tier| tier_path(reuse.path(), tier).exists()),
+            "the first fold kept its tier objects"
+        );
         let again = rt.block_on(fold_layers(
             &local,
             &[first],
             &ordinals,
             &policy,
             &linking_only,
+            &HashSet::new(),
             None,
         ));
         assert!(
@@ -18402,6 +19553,12 @@ mod tests {
             kept.iter()
                 .all(|hash| !slice_file_path(reuse.path(), hash).exists()),
             "a fold that keeps nothing still clears what it consumed"
+        );
+        assert!(
+            kept_tiers
+                .iter()
+                .all(|tier| !tier_path(reuse.path(), tier).exists()),
+            "a fold that keeps nothing still clears the tier objects it consumed"
         );
     }
 
@@ -18434,8 +19591,16 @@ mod tests {
         };
         let ordinals: Vec<Option<u32>> = (0..root.superfiles.len() as u32).map(Some).collect();
         let fold = |layers: &[Layer]| {
-            rt.block_on(fold_layers(&local, layers, &ordinals, &policy, &io, None))
-                .expect("fold")
+            rt.block_on(fold_layers(
+                &local,
+                layers,
+                &ordinals,
+                &policy,
+                &io,
+                &HashSet::new(),
+                None,
+            ))
+            .expect("fold")
         };
         let first = fold(&root.layers);
         let again = fold(std::slice::from_ref(&first));
@@ -18457,32 +19622,71 @@ mod tests {
                 .all(|hash| slice_file_path(reuse.path(), hash).exists()),
             "the kept copy of an output equal to its input stays"
         );
-        // An input naming another tier under the same slice holds a pair
-        // the output does not match: its kept copies go, whatever the slice.
-        let tiered: Vec<ContentHash> = first
-            .slices
-            .iter()
-            .filter(|slice| slice.tier.is_some())
-            .map(|slice| slice.content_hash)
-            .collect();
-        assert!(!tiered.is_empty(), "the layer has tier objects");
-        let other_tier = Layer {
-            slices: first
-                .slices
-                .iter()
-                .map(|slice| SliceRef {
-                    tier: slice.tier.map(|_| ContentHash::of(b"another tier")),
-                    ..slice.clone()
-                })
-                .collect(),
-            ..first.clone()
-        };
-        fold(std::slice::from_ref(&other_tier));
+        let tiers: Vec<ContentHash> = again.slices.iter().filter_map(|slice| slice.tier).collect();
+        assert!(!tiers.is_empty(), "the layer has tier objects");
         assert!(
-            tiered
+            tiers
                 .iter()
-                .all(|hash| !slice_file_path(reuse.path(), hash).exists()),
-            "a kept pair whose tier differs from the output's goes"
+                .all(|tier| tier_path(reuse.path(), tier).exists()),
+            "the kept copy of a tier object equal to its input's stays"
+        );
+    }
+
+    /// A tier object a folded layer and a layer the fold leaves in place
+    /// both name keeps its kept copy: the layer left in place reads it.
+    #[test]
+    fn a_fold_keeps_a_tier_a_layer_left_in_place_names() {
+        let dir = TempDir::new().expect("tempdir");
+        let built = build(&[range_contribution(&dir, 1)], &BuildPolicy::default()).expect("build");
+        let store_dir = TempDir::new().expect("store");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(store_dir.path()).expect("local"));
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let reference = rt.block_on(write_built(&local, built)).expect("write");
+        let mut root = rt
+            .block_on(load_root(local.as_ref(), &reference))
+            .expect("root");
+        let first = root.layers[0].slices[0].clone();
+        let shared = first.tier.expect("the layer has tier objects");
+        root.layers.push(Layer {
+            slices: vec![SliceRef {
+                content_hash: ContentHash::of(b"another slice"),
+                ..first
+            }],
+            ordinals: None,
+            base: 0,
+        });
+        let scratch = TempDir::new().expect("scratch");
+        let reuse = TempDir::new_in(scratch.path()).expect("reuse");
+        fs::copy(
+            store_dir.path().join(tier_uri(&shared)),
+            tier_path(reuse.path(), &shared),
+        )
+        .expect("keep the tier");
+        let policy = BuildPolicy {
+            spill_to_disk: true,
+            scratch_root: Some(scratch.path().to_path_buf()),
+            slice_target_bytes: usize::MAX,
+            ..BuildPolicy::default()
+        };
+        let io = FoldIo {
+            reuse_dir: Some(reuse.path().to_path_buf()),
+            keep_uploads: false,
+            ..FoldIo::default()
+        };
+        let fold = OptimizeFold {
+            run: 0..1,
+            ordinals: (0..root.superfiles.len() as u32).map(Some).collect(),
+            superfiles: root.superfiles.clone(),
+            id_mins: root.id_mins.clone(),
+            renumbers: false,
+            ranges: 1,
+        };
+        rt.block_on(fold_at_optimize(&local, &root, fold, &policy, &io, None))
+            .expect("fold");
+        assert!(
+            tier_path(reuse.path(), &shared).exists(),
+            "the tier the layer left in place names stays kept"
         );
     }
 }

@@ -34,13 +34,16 @@
 //! A call counts from the moment the store's method is called, so when one operation makes several
 //! at once the driver waits for all of them and lets them through in the order made.
 //!
-//! Two kinds of call are made in an order no seed decides, so a seed can replay differently where
+//! Three kinds of call are made in an order no seed decides, so a seed can replay differently where
 //! they occur:
 //! - calls an operation makes after some other wait inside a fan-out, such as a task the engine
 //!   spawns per call (a table's term-index uploads) or a CPU wave, which are made in the threads'
 //!   order;
 //! - a second attempt the engine sends once a call has been out for a while, since time a call
-//!   spends waiting for its turn counts toward that.
+//!   spends waiting for its turn counts toward that;
+//! - a call an actor makes once one of several it has in flight finishes, such as a buffered
+//!   stream pulling its next upload: the actor reads as parked until its task polls again, and the
+//!   driver may pick before then ([`ActorTurns::parked`]).
 //!
 //! An actor parks only at the store. One that waits on anything else first, such as a call it
 //! made and has not awaited, or a lock or a load another actor holds across a store call, never
@@ -302,6 +305,10 @@ impl ActorTurns {
 
     /// Whether the actor is held at the store: every call it has made is waiting, so nothing it
     /// does can change until the driver lets one through.
+    ///
+    /// Not quite so when one of several calls in flight has just finished: the rest are waiting,
+    /// but the actor's task has yet to poll again, and that poll may make a new call. The store
+    /// cannot see a task's next poll, so the driver may pick first, and timing decides that order.
     fn parked(&self) -> bool {
         !self.waiting.is_empty() && self.waiting.len() == self.made
     }
