@@ -217,6 +217,13 @@ pub struct Manifest {
     /// pointer swap went through but whose response was lost can recognise
     /// its own list on reload. Nil on a list written before tokens.
     pub commit_token: Uuid,
+    /// The id of the list this one was built on. A commit whose pointer swap
+    /// went through but whose response was lost walks these links back from
+    /// the current list to learn whether its own list was ever published:
+    /// a compaction may have merged its superfiles away since, so the current
+    /// list need not name them. `None` on a table's first list and on a list
+    /// written before lists recorded it.
+    pub parent_manifest_id: Option<u64>,
     /// How superfiles are grouped into manifest parts. Locked
     /// at supertable creation; see
     /// [`crate::supertable::options::SupertableOptions::effective_partition_strategy`]
@@ -337,6 +344,7 @@ impl Manifest {
     /// Make this list the next generation: it takes `manifest_id` and a
     /// fresh commit token.
     pub(crate) fn start_generation(&mut self, manifest_id: u64) {
+        self.parent_manifest_id = Some(self.manifest_id);
         self.manifest_id = manifest_id;
         self.commit_token = Uuid::new_v4();
     }
@@ -2242,6 +2250,8 @@ struct ManifestDto {
     id_column: String,
     #[serde(default)]
     commit_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_manifest_id: Option<u64>,
     #[serde(default)]
     vector_index_storage_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3008,6 +3018,7 @@ fn list_to_dto(l: &Manifest) -> Result<ManifestDto, ListEncodeError> {
         schema: l.schema.as_ref().map_or(Value::Null, |s| s.to_json()),
         id_column: l.id_column.clone(),
         commit_token: Some(l.commit_token.to_string()),
+        parent_manifest_id: l.parent_manifest_id,
         partition_strategy: strategy_to_dto(&l.partition_strategy),
         vector_index_storage_prefix: l.vector_index_storage_prefix.clone(),
         companions: l.companions.clone(),
@@ -3086,11 +3097,7 @@ fn list_from_dto(d: ManifestDto, legacy: &LegacyNames) -> Result<Manifest, ListP
         )),
         _ => None,
     };
-    let commit_token = match d.commit_token.as_deref() {
-        None => Uuid::nil(),
-        Some(token) => Uuid::parse_str(token)
-            .map_err(|e| ListParseError::BadFieldValue("commit_token", e.to_string()))?,
-    };
+    let commit_token = parse_commit_token(d.commit_token.as_deref())?;
     let mut parts = Vec::with_capacity(d.parts.len());
     for entry in d.parts {
         parts.push(entry_from_dto(entry, legacy)?);
@@ -3102,6 +3109,7 @@ fn list_from_dto(d: ManifestDto, legacy: &LegacyNames) -> Result<Manifest, ListP
         schema,
         id_column: d.id_column,
         commit_token,
+        parent_manifest_id: d.parent_manifest_id,
         partition_strategy: strategy_from_dto(d.partition_strategy)?,
         vector_index_storage_prefix: d.vector_index_storage_prefix,
         companions: d.companions,
@@ -3271,6 +3279,58 @@ pub fn decode_schema(bytes: &[u8]) -> Result<Option<Arc<TableSchema>>, ListParse
                 .map_err(|e| ListParseError::BadFieldValue("schema", e))?,
         ))),
         _ => Ok(None),
+    }
+}
+
+/// Where a list sits among the lists a table has published: see
+/// [`decode_lineage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ListLineage {
+    pub(crate) manifest_id: u64,
+    pub(crate) parent_manifest_id: Option<u64>,
+    pub(crate) commit_token: Uuid,
+}
+
+impl ListLineage {
+    /// The lineage of a list already decoded.
+    pub(crate) fn of(list: &Manifest) -> Self {
+        Self {
+            manifest_id: list.manifest_id,
+            parent_manifest_id: list.parent_manifest_id,
+            commit_token: list.commit_token,
+        }
+    }
+}
+
+/// A list's id, the id of the list it was built on, and its commit token,
+/// and nothing else of the list: like [`decode_schema`], it skips the part
+/// entries rather than building them. The bytes are still the whole list.
+pub(crate) fn decode_lineage(bytes: &[u8]) -> Result<ListLineage, ListParseError> {
+    #[derive(Deserialize)]
+    struct LineageDto {
+        format_version: String,
+        manifest_id: u64,
+        #[serde(default)]
+        commit_token: Option<String>,
+        #[serde(default)]
+        parent_manifest_id: Option<u64>,
+    }
+    let dto: LineageDto = serde_json::from_slice(bytes)?;
+    check_major(&dto.format_version)?;
+    Ok(ListLineage {
+        manifest_id: dto.manifest_id,
+        parent_manifest_id: dto.parent_manifest_id,
+        commit_token: parse_commit_token(dto.commit_token.as_deref())?,
+    })
+}
+
+/// A list's commit token as the wire carries it: nil when absent, on a list
+/// written before tokens.
+fn parse_commit_token(token: Option<&str>) -> Result<Uuid, ListParseError> {
+    match token {
+        None => Ok(Uuid::nil()),
+        Some(token) => Uuid::parse_str(token)
+            .map_err(|e| ListParseError::BadFieldValue("commit_token", e.to_string())),
     }
 }
 
@@ -4821,6 +4881,7 @@ mod tests {
             schema: None,
             id_column: "doc_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "doc_id".into(),
                 n_buckets: 64,
@@ -6445,6 +6506,56 @@ mod tests {
 
         let bytes = restamped(&list, "7.0");
         let err = decode_schema(&bytes).expect_err("major 7 must reject");
+        assert!(
+            matches!(err, ListParseError::IncompatibleMajorVersion { .. }),
+            "expected IncompatibleMajorVersion, got {err:?}"
+        );
+    }
+
+    /// A new generation names the list it was built on, and the header decode
+    /// a commit's history walk uses reads the id, parent and token a full
+    /// decode reads. A list with no parent, a table's first, carries no key,
+    /// and one written before lists named parents reads with none.
+    #[test]
+    fn parent_id_round_trips_and_the_lineage_decode_matches_the_full_one() {
+        let first = rich_list(1);
+        let first_json: Value =
+            serde_json::from_slice(&encode(&first).expect("encode")).expect("json");
+        assert!(first_json.get("parent_manifest_id").is_none());
+
+        let mut list = first.clone();
+        list.start_generation(first.manifest_id + 1);
+        assert_eq!(list.parent_manifest_id, Some(first.manifest_id));
+        let bytes = encode(&list).expect("encode");
+        let decoded = decode(&bytes, &LegacyNames::none()).expect("decode");
+        assert_eq!(decoded.parent_manifest_id, Some(first.manifest_id));
+        assert_eq!(
+            decode_lineage(&bytes).expect("lineage"),
+            ListLineage {
+                manifest_id: list.manifest_id,
+                parent_manifest_id: Some(first.manifest_id),
+                commit_token: decoded.commit_token,
+            }
+        );
+
+        let mut legacy: Value = serde_json::from_slice(&bytes).expect("json");
+        legacy
+            .as_object_mut()
+            .expect("object")
+            .remove("parent_manifest_id");
+        let legacy = serde_json::to_vec(&legacy).expect("json");
+        assert_eq!(
+            decode(&legacy, &LegacyNames::none())
+                .expect("decode")
+                .parent_manifest_id,
+            None
+        );
+        assert_eq!(
+            decode_lineage(&legacy).expect("lineage").parent_manifest_id,
+            None
+        );
+
+        let err = decode_lineage(&restamped(&list, "7.0")).expect_err("major 7 must reject");
         assert!(
             matches!(err, ListParseError::IncompatibleMajorVersion { .. }),
             "expected IncompatibleMajorVersion, got {err:?}"

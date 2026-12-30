@@ -1046,6 +1046,9 @@ pub(crate) struct ColumnShape {
     pub(crate) bytes: u64,
     /// Data pages; `None` without a page index.
     pub(crate) pages: Option<u64>,
+    /// An estimate of what the column takes decoded in one row group: each part's bytes in the
+    /// row group where it takes most, added up.
+    pub(crate) largest_row_group_bytes: u64,
 }
 
 impl SuperfileReader {

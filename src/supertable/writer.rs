@@ -125,7 +125,7 @@ use crate::{
     InfinoError,
     config::{self, CentroidAlignment, DrainConsolidate, ThreadCount, scratch_root},
     dynamic::rows_to_batch,
-    memory::{ConnectionMemoryBudget, Reservation},
+    memory::{ConnectionMemoryBudget, OverBudget, Reservation},
     runtime_bridge::{bridge_on_runtime, bridge_sync_to_async, catch_panic, run_on_pool},
     runtime_metrics::{
         ingest::visible_array_bytes,
@@ -196,11 +196,12 @@ use crate::{
         hidden_deleted::{self, encode_deleted_ids},
         idempotency::{self, IdempotencyToken, OwnedToken, TokenRefused, TokenStatus},
         manifest::{
-            CellVectorSummary, ClusterCentroids, ConstantColumns, FtsSummaryAgg, ManifestSnapshot,
-            PartScope, RabitqAdmitContext, RebuiltParts, RoutingRef, ScalarStatsAgg,
-            SubsectionOffsets, SuperfileEntry, SuperfileUri, VectorSummary,
+            CellVectorSummary, ClusterCentroids, ConstantColumns, FtsSummaryAgg, ListPut,
+            ManifestSnapshot, PartScope, RabitqAdmitContext, RebuiltParts, RoutingRef,
+            ScalarStatsAgg, SubsectionOffsets, SuperfileEntry, SuperfileUri, VectorSummary,
             bloom::BloomBuilder,
             commit::{get_current_manifest_etag, manifest_uri},
+            landed_list_published,
             list::{
                 CellRoutingParams, CellSplitCheck, DrainedVersionRanges, GlobalVectorIndex,
                 PartitionStrategy, WIDTH_LAW_KS,
@@ -2975,28 +2976,34 @@ impl SupertableWriter {
                     // advance past them) leave the old rows live beside
                     // them: finish the update soon rather than at the next
                     // open, and before a retry under its token is skipped.
-                    // A manifest that cannot be read to tell counts as
-                    // published.
-                    let published = pipeline::manifest_contains(
-                        &supertable.inner().manifest.load_full(),
-                        preallocated_superfile_id,
-                        PartScope::WrittenAfter(minted_after),
-                    )
-                    .await
-                    .unwrap_or_else(|error| {
-                        // Noted all the same. A WAL still in its intent
-                        // state is driven again from its append, so the
-                        // update this call reports failed can land within
-                        // seconds rather than at the next open, as recovery
-                        // would land it anyway.
-                        warn!(
-                            wal_id = ?wal_id,
-                            error = %error,
-                            "could not read whether a failed update published its rows; \
-                             finishing it as if it did"
-                        );
-                        true
-                    });
+                    // A commit that cannot tell whether it published counts
+                    // as published, and so does a manifest that cannot be
+                    // read to tell: the caller was told the write may have
+                    // landed, and recovery finishes the update either way.
+                    // Driving it finds its rows by their superfile, so one a
+                    // merge has since folded away is published again, at
+                    // the next open as here.
+                    let published = cause.is_outcome_unknown()
+                        || pipeline::manifest_contains(
+                            &supertable.inner().manifest.load_full(),
+                            preallocated_superfile_id,
+                            PartScope::WrittenAfter(minted_after),
+                        )
+                        .await
+                        .unwrap_or_else(|error| {
+                            // Noted all the same. A WAL still in its intent
+                            // state is driven again from its append, so the
+                            // update this call reports failed can land within
+                            // seconds rather than at the next open, as recovery
+                            // would land it anyway.
+                            warn!(
+                                wal_id = ?wal_id,
+                                error = %error,
+                                "could not read whether a failed update published its rows; \
+                                 finishing it as if it did"
+                            );
+                            true
+                        });
                     if published {
                         supertable.inner().unfinished_wals.note(wal_id);
                     }
@@ -4313,6 +4320,14 @@ impl SupertableWriter {
     /// it (staging builds from the buffer) and never flushes the buffer into
     /// a commit of its own, however large the batch.
     pub(crate) fn stage_batch(&mut self, batch: &RecordBatch) -> Result<StagedAppend, BuildError> {
+        // The staging of one batch, with its build and upload as the child
+        // spans `stage.build` and `stage.upload`.
+        let _span = detail_span!(
+            "stage",
+            rows = batch.num_rows(),
+            columns = batch.num_columns(),
+        )
+        .entered();
         self.live_disabled = true;
         // A table that cannot stage at all is refused before the rows are
         // buffered; a batch that adds a column is refused once buffered,
@@ -4387,7 +4402,17 @@ impl SupertableWriter {
             scratch.vector_bytes,
             scratch.fts_bytes,
         )?;
-        let mut batch = self.build_scalar_superfiles(&buffer, &manifest, None, stem)?;
+        // The build starts some superfiles' uploads itself, so this span can
+        // include upload time; `stage.upload` is the wait for the rest.
+        let mut batch = {
+            let _span = detail_span!(
+                "stage.build",
+                table_columns = manifest.scalar_schema().fields().len(),
+                superfiles = manifest.get_all_superfiles().len(),
+            )
+            .entered();
+            self.build_scalar_superfiles(&buffer, &manifest, None, stem)?
+        };
         // Held until the commit, the superfiles' bytes would keep a whole
         // load in memory: the reads after it fetch them from storage.
         batch.skip_memory_fill();
@@ -4398,6 +4423,12 @@ impl SupertableWriter {
         let uploads = mem::take(&mut batch.uploads);
         let pending = &mut batch.pending_storage_writes;
         let mut replaces = Vec::new();
+        let upload_span = detail_span!(
+            "stage.upload",
+            started = uploads.len(),
+            left = pending.len(),
+            left_bytes = pending.iter().map(|(_, bytes)| bytes.len()).sum::<usize>(),
+        );
         bridge_on_runtime(
             async {
                 let (written, uploaded) = tokio::join!(
@@ -4405,7 +4436,8 @@ impl SupertableWriter {
                     await_uploads(uploads),
                 );
                 written.and(uploaded)
-            },
+            }
+            .instrument(upload_span),
             &self.inner.query_runtime(),
         )?;
         debug_assert!(batch.pending_storage_writes.is_empty());
@@ -4910,9 +4942,17 @@ fn reserve_build_scratch(
 
     budget
         .try_reserve(estimate)
-        // Label the message "during ingest" so it can be told apart from a query
-        // or SQL over-budget error once it reaches the public InfinoError.
-        .map_err(|e| BuildError::OverBudget(format!("during ingest, {e}")))
+        .map_err(|over| ingest_refusal(budget, &over))
+}
+
+/// The error of an append's build refused by `budget`. Labelled "during ingest" so it can be
+/// told apart from a query or SQL over-budget error once it reaches the public InfinoError, and
+/// naming what merges hold, which comes back when they end.
+fn ingest_refusal(budget: &ConnectionMemoryBudget, over: &OverBudget) -> BuildError {
+    BuildError::OverBudget(match budget.charged() {
+        0 => format!("during ingest, {over}"),
+        charged => format!("during ingest, {over}, {charged} B of it held by merges"),
+    })
 }
 
 /// Lanes tokenizing a text-only commit's rows as they are appended, on the
@@ -7214,6 +7254,13 @@ pub(super) async fn persist_superfile_publish_batch_async(
         .map_err(BuildError::from)?;
         let new_manifest = match landing {
             CommitLanding::Published(manifest) => manifest,
+            // The bytes are durable in storage, and the superfiles they would
+            // be kept for may be merged away by now, so nothing is kept or
+            // warmed.
+            CommitLanding::AnswerLost(manifest) => {
+                inner.advance_manifest(manifest);
+                return Ok(true);
+            }
             CommitLanding::TokenHeld => return Ok(false),
         };
         inner.advance_manifest(new_manifest);
@@ -16363,9 +16410,9 @@ impl Drop for Prefetch {
 ///   what the scratch disk holds together ([`term_index::fold_disk_bound`],
 ///   or `unmeasured_fold_max_bytes` when the disk cannot be read), and as
 ///   many layers as the host's free
-///   memory and open-file limit hold. A fold that loses its publish to commits
-///   has their layers stacked on it ([`term_index::rebase`]), so a retry
-///   writes one root.
+///   memory and open-file limit hold. A fold that loses to commits is applied to the index they
+///   published, so a retry writes one root. Once commits fold a layer it read, folds leave commits
+///   their layers ([`term_index::commit_layer_max`]) until the table goes quiet.
 /// - A root that will never load (gone, corrupt, or in a layout this engine
 ///   no longer reads), that names a slice or tier object that will not
 ///   ([`term_index::check_objects`]), or whose layers a fold cannot read,
@@ -16414,6 +16461,9 @@ pub(in crate::supertable) async fn stamp_term_index(
     // stacked on it past nil padding, which would call for another at once;
     // the next optimize's drops it.
     let renumbered = AtomicBool::new(false);
+    // Whether commits race this table, seen in this optimize or an earlier one
+    // (`term_index::commits_racing`). While they do, folds leave commits their layers.
+    let racing_commits = AtomicBool::new(false);
     let mut passes = 0;
     loop {
         // Memory is measured again each pass, as free disk is: a long call
@@ -16434,7 +16484,8 @@ pub(in crate::supertable) async fn stamp_term_index(
                 &disk_per_slice,
             );
             let tier_lens = &tier_lens;
-            let (kept_batch, kept_fold, renumbered) = (&kept_batch, &kept_fold, &renumbered);
+            let (kept_batch, kept_fold, renumbered, racing_commits) =
+                (&kept_batch, &kept_fold, &renumbered, &racing_commits);
             async move {
                 published.store(false, Ordering::Relaxed);
                 // What the attempt before uploaded is not named as stored once a sweep
@@ -16470,21 +16521,44 @@ pub(in crate::supertable) async fn stamp_term_index(
                     }
                     None => (Root::default(), true, false),
                 };
+                if !racing_commits.load(Ordering::Relaxed)
+                    && term_index::commits_racing(
+                        &root,
+                        old.term_index_ref().map(|at| at.uri.as_str()),
+                    )
+                {
+                    racing_commits.store(true, Ordering::Relaxed);
+                }
                 let pool = Some(&*old.options.reader_pool);
                 let mut missing = unlisted(&root, &entries);
                         let batches = missing.len().div_ceil(TERM_INDEX_BATCH_SUPERFILES);
                 budget.get_or_init(|| 2 * batches + root.layers.len() + 1);
                 if missing.is_empty() {
                     let kept = kept_fold.lock().expect("kept fold").take();
-                    if let Some(kept) = kept
-                        && let Some(stacked) = kept.stack_on(storage, &root).await
-                    {
-                        info!("term index: a fold lost its publish to commits; stacked them on it");
-                        let reference = write_fold(storage, kept_fold, stacked).await?;
-                        published.store(true, Ordering::Relaxed);
-                        return Ok(Some(old.with_term_index(reference, true)));
+                    if let Some(kept) = kept {
+                        match kept.apply_to(storage, &root).await {
+                            Ok(applied) => {
+                                info!("term index: a fold lost its publish to commits; applied it to the root they published");
+                                let reference = write_fold(storage, kept_fold, applied).await?;
+                                note_racing_fold(racing_commits, kept_fold, &reference);
+                                published.store(true, Ordering::Relaxed);
+                                return Ok(Some(old.with_term_index(reference, true)));
+                            }
+                            Err(term_index::Refold::NoLongerApplies) => {
+                                info!("term index: a fold no longer applies to the root commits published; folding again, leaving them the layers they fold");
+                                racing_commits.store(true, Ordering::Relaxed);
+                                if let Some(at) = old.term_index_ref() {
+                                    term_index::note_commits_racing(&root, &at.uri);
+                                }
+                            }
+                            // `refresh_old_copies` logged why.
+                            Err(term_index::Refold::ObjectsNotRefreshed) => {}
+                        }
                     }
                     let renumber = !renumbered.load(Ordering::Relaxed);
+                    let commit_tail_max = racing_commits
+                        .load(Ordering::Relaxed)
+                        .then(|| term_index::commit_layer_max(policy.slice_target_bytes));
                     // Objects no layer names any more go; the rest are read in
                     // place by the folds that name them, so they count as room.
                     // Only when no fold fits even so does every kept object go.
@@ -16501,6 +16575,7 @@ pub(in crate::supertable) async fn stamp_term_index(
                             max_bytes,
                             fold_budget,
                             renumber,
+                            commit_tail_max,
                         )
                     };
                     let mut fold_max_bytes = term_index::fold_disk_bound(reuse_path, disk_per_slice, held)
@@ -16532,6 +16607,7 @@ pub(in crate::supertable) async fn stamp_term_index(
                             fold_max_bytes,
                             fold_budget,
                             renumber,
+                            commit_tail_max,
                         ) && term_index::fold_disk_bound(reuse_path, disk_per_slice, 0)
                             .is_some_and(|bound| bound >= fold_bytes.saturating_mul(2));
                         let downloaded = Arc::new(Notify::new());
@@ -16543,6 +16619,7 @@ pub(in crate::supertable) async fn stamp_term_index(
                                 fold_max_bytes,
                                 fold_budget,
                                 renumber,
+                                commit_tail_max,
                             ),
                             false => Vec::new(),
                         };
@@ -16621,9 +16698,11 @@ pub(in crate::supertable) async fn stamp_term_index(
                                 let made = KeptFold {
                                     prior: root,
                                     folded,
+                                    renumbers,
                                     checked_at,
                                 };
                                 let reference = write_fold(storage, kept_fold, made).await?;
+                                note_racing_fold(racing_commits, kept_fold, &reference);
                                 seen.lock().expect("term-index objects seen").extend(written);
                                 renumbered.fetch_or(renumbers, Ordering::Relaxed);
                                 published.store(true, Ordering::Relaxed);
@@ -16720,6 +16799,16 @@ fn unlisted(root: &Root, entries: &[Arc<SuperfileEntry>]) -> Vec<Arc<SuperfileEn
         .filter(|e| listed.insert(e.superfile_id))
         .cloned()
         .collect()
+}
+
+/// Remembers the root a fold published while commits raced it (see `term_index::commits_racing`).
+fn note_racing_fold(racing: &AtomicBool, kept: &Mutex<Option<KeptFold>>, reference: &RoutingRef) {
+    if !racing.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(fold) = kept.lock().expect("kept fold").as_ref() {
+        term_index::note_commits_racing(&fold.folded, &reference.uri);
+    }
 }
 
 /// Write the root of `fold`, and keep the fold in `kept` for a retry should
@@ -17626,6 +17715,10 @@ pub(in crate::supertable) async fn persist_commit_async(
 enum CommitLanding {
     /// This call published the manifest.
     Published(Arc<ManifestSnapshot>),
+    /// One of this call's attempts published, though its pointer swap's answer
+    /// was lost. Carries the manifest as reloaded after, which may not list all
+    /// of the commit's superfiles: a compaction may have merged them since.
+    AnswerLost(Arc<ManifestSnapshot>),
     /// The table already records the commit's idempotency token from an
     /// earlier call, which committed these rows; this one published nothing.
     TokenHeld,
@@ -17636,7 +17729,7 @@ impl CommitLanding {
     /// one when an earlier call held its token.
     fn into_manifest(self, inner: &SupertableInner) -> Arc<ManifestSnapshot> {
         match self {
-            CommitLanding::Published(manifest) => manifest,
+            CommitLanding::Published(manifest) | CommitLanding::AnswerLost(manifest) => manifest,
             CommitLanding::TokenHeld => inner.manifest.load_full(),
         }
     }
@@ -17723,6 +17816,7 @@ async fn persist_commit_with_layer_async(
                 Arc::new(list_metadata.apply_listed(&old).await?)
             };
             let attempted_id = base.get_next_manifest_id();
+            let stamped_ms = idempotency::now_ms();
             // The token lands in the same list as the rows, so the pointer
             // swap publishes both or neither.
             let base = match &list_metadata.idempotency_token {
@@ -17730,7 +17824,7 @@ async fn persist_commit_with_layer_async(
                     base.with_idempotency_token_recorded(
                         token,
                         attempted_id,
-                        idempotency::now_ms(),
+                        stamped_ms,
                         opts.idempotency_token_ttl,
                     )
                     .ok_or_else(|| {
@@ -17748,7 +17842,7 @@ async fn persist_commit_with_layer_async(
                 .await?;
             let pending_writes = &mut pending_storage_writes;
             let pending_replaces = &mut pending_storage_replaces;
-            let mut lost_at_list = false;
+            let mut list_put = ListPut::default();
             // Boxed, as the commit paths box it ([`try_commit_attempt`]).
             match Box::pin(try_commit_attempt(
                 Arc::clone(&storage_async),
@@ -17766,7 +17860,7 @@ async fn persist_commit_with_layer_async(
                 None,
                 Some((ticket, &committed)),
                 &inner.commit_contention,
-                Some(&mut lost_at_list),
+                Some(&mut list_put),
             ))
             .await
             {
@@ -17788,10 +17882,31 @@ async fn persist_commit_with_layer_async(
                             segment.layer = None;
                         }
                     }
+                    // A lost race whose list landed may be a swap that went through and lost its
+                    // answer; see `settled_by_this_attempt`.
+                    let landed = list_put
+                        .landed
+                        .filter(|_| matches!(e, SupertableCommitError::WriteContentionExhausted))
+                        // A commit that adds no superfiles cannot list rows twice, so it
+                        // never needs to settle its swap.
+                        .filter(|_| !new_entries.is_empty());
                     // Paused before the reload, not after it; see `backoff_delay`.
                     sleep(backoff_delay(lost)).await;
                     let floor =
-                        refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id).await?;
+                        match refresh_and_orphaned_id_floor(inner, &storage_async, attempted_id)
+                            .await
+                        {
+                            Ok(floor) => floor,
+                            // After a swap that may have landed, a failed read leaves
+                            // the outcome open: the rows may be in the table.
+                            Err(error) if landed.is_some() && !error.is_permission_denied() => {
+                                return Err(SupertableCommitError::OutcomeUnknown(format!(
+                                    "the table could not be read back after a pointer swap \
+                                     whose answer was lost: {error}"
+                                )));
+                            }
+                            Err(error) => return Err(error),
+                        };
                     next_id_floor = next_id_floor.max(floor);
                     // Progress since the last lost race, not since this
                     // attempt's base: a writer that published while this one
@@ -17802,7 +17917,7 @@ async fn persist_commit_with_layer_async(
                     seen_at_last_loss = seen_now;
                     // `floor > 0` iff the walk found a list at `attempted_id` that no
                     // pointer holds; a failed probe reads 0, a stall, by design.
-                    let lost_to_a_list = lost_at_list && floor > 0;
+                    let lost_to_a_list = list_put.lost && floor > 0;
                     if progressed {
                         stalled = 0;
                         lost_to_lists = 0;
@@ -17830,14 +17945,16 @@ async fn persist_commit_with_layer_async(
                         // this call's attempts landed and lost its answer:
                         // that attempt published, so it is reported as such.
                         Err(SupertableCommitError::Build(refused)) => {
-                            return match published_by_earlier_attempt(
+                            return match settled_by_this_attempt(
                                 inner,
+                                storage_async.as_ref(),
                                 &new_entries,
                                 list_metadata.published_scope(published_after),
+                                landed,
                             )
                             .await
                             {
-                                Ok(Some(published)) => Ok(CommitLanding::Published(published)),
+                                Ok(Some(landing)) => Ok(landing),
                                 Ok(None) => Err(SupertableCommitError::Build(refused)),
                                 Err(e) => {
                                     inner.note_commit_error(&e);
@@ -17847,12 +17964,32 @@ async fn persist_commit_with_layer_async(
                         }
                         Err(superseded) => return Err(superseded),
                     }
+                    // The token rides in the same list as the rows, so a reloaded list
+                    // that lacks it rules the publish out without reading the history,
+                    // unless retention has since dropped a token as new as this one.
+                    let landed = landed.filter(|_| {
+                        !list_metadata
+                            .idempotency_token
+                            .as_ref()
+                            .is_some_and(|token| {
+                                token.absence_rules_out_publish()
+                                    && !refreshed.idempotency_dropped_since(stamped_ms)
+                            })
+                    });
                     // Nothing is recorded for the deferred sweep here: the attempt that landed was
                     // an earlier one, whose base this loop no longer holds, and `published` may be
                     // several commits past it. What that commit replaced is left to the listing sweep.
                     let scope = list_metadata.published_scope(published_after);
-                    match published_by_earlier_attempt(inner, &new_entries, scope).await {
-                        Ok(Some(published)) => return Ok(CommitLanding::Published(published)),
+                    match settled_by_this_attempt(
+                        inner,
+                        storage_async.as_ref(),
+                        &new_entries,
+                        scope,
+                        landed,
+                    )
+                    .await
+                    {
+                        Ok(Some(landing)) => return Ok(landing),
                         Ok(None) => {}
                         Err(e) => {
                             inner.note_commit_error(&e);
@@ -17880,6 +18017,38 @@ async fn persist_commit_with_layer_async(
     // whatever the outcome. A failed commit's postings are rebuilt from the
     // superfile by the next maintenance pass.
     drive.await
+}
+
+/// How the commit settled, when the attempt that just reported a lost race, or
+/// an earlier one, published after all: the refreshed manifest lists every one
+/// of `new_entries` ([`published_by_earlier_attempt`]), or `landed`, the list
+/// the attempt wrote and saw land, is in the table's history
+/// ([`landed_list_published`]). The history settles what the listing cannot:
+/// a compaction that merged some or all of the superfiles took them off the
+/// list, while the history still shows the commit's own list.
+async fn settled_by_this_attempt(
+    inner: &SupertableInner,
+    storage: &dyn StorageProvider,
+    new_entries: &[Arc<SuperfileEntry>],
+    scope: PartScope<'_>,
+    landed: Option<(u64, Uuid)>,
+) -> Result<Option<CommitLanding>, SupertableCommitError> {
+    let listed = published_by_earlier_attempt(inner, new_entries, scope).await;
+    if let Ok(Some(published)) = listed {
+        return Ok(Some(CommitLanding::Published(published)));
+    }
+    if let Some(landed) = landed {
+        let current = inner.manifest.load_full();
+        if landed_list_published(storage, current.lineage(), landed).await? {
+            warn!(
+                manifest_id = landed.0,
+                "a commit's pointer swap went through though it reported a lost race; not \
+                 committing it again"
+            );
+            return Ok(Some(CommitLanding::AnswerLost(current)));
+        }
+    }
+    listed.map(|_| None)
 }
 
 /// The refreshed manifest, when it already lists every one of `new_entries`.
@@ -18354,8 +18523,8 @@ pub(crate) async fn try_commit_attempt(
     fence: Option<&mut dyn CommitFence>,
     ticket: Option<(&PublishTicket, &ManifestSnapshot)>,
     contention: &CommitContention,
-    // Out: set when the attempt lost at its list PUT; see `persist_commit_with_layer_async`.
-    lost_at_list: Option<&mut bool>,
+    // Out: what the attempt's list PUT did; see `persist_commit_with_layer_async`.
+    list_put: Option<&mut ListPut>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
     let outcome = commit_attempt(
         storage,
@@ -18373,7 +18542,7 @@ pub(crate) async fn try_commit_attempt(
         fence,
         ticket,
         contention.recent(),
-        lost_at_list,
+        list_put,
     )
     .await;
     contention.note(&outcome);
@@ -18418,7 +18587,7 @@ async fn commit_attempt(
     // Read the pointer again after the update, however short the uploads; see
     // [`CommitContention`].
     recheck_pointer: bool,
-    lost_at_list: Option<&mut bool>,
+    list_put: Option<&mut ListPut>,
 ) -> Result<ManifestSnapshot, SupertableCommitError> {
     // 3. Read the prior pointer's etag for the CAS, while step 1 runs:
     //    neither needs the other. Every storage-backed
@@ -18772,7 +18941,7 @@ async fn commit_attempt(
                         None => Ok(()),
                     }
                 },
-                lost_at_list,
+                list_put,
             )
             .await
     };
@@ -19863,6 +20032,8 @@ mod tests {
     const BOUNDARY_STUB_TARGET_FACTOR: f32 = 2.0;
     /// Rows in the append whose pointer response is lost.
     const LOST_RESPONSE_ROWS: usize = 8;
+    /// A token time to live that is up by the time a merge writes its list.
+    const SHORT_TOKEN_TTL: Duration = Duration::from_millis(1);
 
     /// End-to-end coverage of the opt-in `hnsw_ivf` drain-build path, which the
     /// default `ivf` mode no longer exercises (the caller now gates the build).
@@ -25432,6 +25603,28 @@ mod tests {
 
     // ---- ingest memory budget ----------------------------------------
 
+    /// An append refused while merges hold part of the budget says how much they hold; one
+    /// refused by foreground use alone names no merge.
+    #[test]
+    fn an_ingest_refusal_names_what_merges_hold() {
+        let budget = ConnectionMemoryBudget::with_limit(1000);
+        let over = budget.try_reserve(usize::MAX).expect_err("past any limit");
+        let plain = ingest_refusal(&budget, &over).to_string();
+        assert!(
+            plain.contains("during ingest") && !plain.contains("merge"),
+            "{plain}"
+        );
+        let _merge = budget.charge(300);
+        let named = ingest_refusal(&budget, &over).to_string();
+        assert!(named.contains("300 B of it held by merges"), "{named}");
+        // An append's build refused behind the merge carries the same message.
+        let _rest = budget.charge(1000);
+        let refused = reserve_build_scratch(&budget, 1000, 1000, 1000)
+            .expect_err("the merge holds the whole budget")
+            .to_string();
+        assert!(refused.contains("1300 B of it held by merges"), "{refused}");
+    }
+
     #[test]
     fn reserve_build_scratch_weights_each_input_class() {
         // Pins the per-class estimate against the constants: a measured budget
@@ -26377,6 +26570,296 @@ mod tests {
         assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
     }
 
+    /// Arm the next pointer write to land and lose its response, and the
+    /// pointer read that follows it to wait for a handle on `local` to merge
+    /// every superfile the table lists, the one the write published among
+    /// them, then run `after_merge` on `local`.
+    fn merge_after_lost_pointer_response(
+        faults: &Arc<FaultStorage>,
+        local: &Arc<dyn StorageProvider>,
+        after_merge: impl FnOnce(Arc<dyn StorageProvider>) + Send + 'static,
+    ) {
+        faults.fail_with(
+            FaultKind::ResponseLost,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            1,
+        );
+        let after_landing = Arc::clone(faults);
+        let local = Arc::clone(local);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            after_landing.before(FaultOp::Get, POINTER_PATH, move || {
+                thread::spawn(move || {
+                    Supertable::open(part_per_commit_over(Arc::clone(&local)))
+                        .expect("open the compactor")
+                        .optimize(&OptimizeOptions::compact(CompactionSettings {
+                            min_fill_percent: 1,
+                            min_superfiles_for_merge: 2,
+                            ..CompactionSettings::default()
+                        }))
+                        .expect("the compactor merges");
+                    after_merge(local);
+                })
+                .join()
+                .expect("compactor thread");
+            });
+        });
+    }
+
+    #[test]
+    fn a_lost_pointer_response_settles_after_a_merge_took_its_superfile() {
+        // The pointer PUT lands and its response is lost. Before the commit
+        // reads the table again, another handle merges every superfile, this
+        // commit's among them, so the current list no longer names it. The
+        // commit finds its own list in the table's history, reports Ok, and
+        // commits nothing again.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        merge_after_lost_pointer_response(&faults, &local, |_| {});
+        st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("the append that landed returns Ok");
+        assert_eq!(faults.fired(), 1, "only the pointer response was lost");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_eq!(
+            reopened.inner().manifest.load().get_all_superfiles().len(),
+            1,
+            "the merge took every superfile"
+        );
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_lost_pointer_response_settles_after_retention_dropped_its_token() {
+        // As above, under a keyed token whose time to live is up by the
+        // merge, so the merge's list drops it. A list without the token
+        // does not rule out the publish then: the commit still finds its own
+        // list in the history, reports Ok, and commits nothing again.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(
+            part_per_commit_over(Arc::<FaultStorage>::clone(&faults))
+                .with_idempotency_token_ttl(SHORT_TOKEN_TTL),
+        )
+        .expect("open");
+        merge_after_lost_pointer_response(&faults, &local, |_| {});
+        st.append_idempotent(
+            &build_simple_batch(0, LOST_RESPONSE_ROWS),
+            None,
+            Some(IdempotencyToken::Key("expired")),
+        )
+        .expect("the append that landed returns Ok");
+        assert_eq!(faults.fired(), 1, "only the pointer response was lost");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert!(
+            !reopened
+                .inner()
+                .manifest
+                .load()
+                .holds_idempotency_token(
+                    &IdempotencyToken::Key("expired")
+                        .to_owned_token(u64::try_from(LOST_RESPONSE_ROWS).expect("rows")),
+                )
+                .expect("token check"),
+            "the merge dropped the token"
+        );
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_lost_pointer_response_it_cannot_settle_is_reported_unavailable() {
+        // As above, and a peer appends after the merge, so the commit has to
+        // read the merge's list to reach its own, and that read fails. It
+        // cannot tell whether it published, so it commits nothing again and
+        // says the write may have landed.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        let merge_list = manifest_uri(st.inner().manifest.load().get_next_manifest_id() + 1);
+        let unreadable = Arc::clone(&faults);
+        merge_after_lost_pointer_response(&faults, &local, move |local| {
+            Supertable::open(part_per_commit_over(local))
+                .expect("open the peer")
+                .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                .expect("the peer appends");
+            unreadable.fail(FaultOp::Get, &merge_list, usize::MAX);
+        });
+        let err = st
+            .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect_err("the commit cannot tell whether it landed");
+        assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 4 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    /// What an append reports when its pointer PUT lands, the response is
+    /// lost, and every read of the pointer after that fails with `kind`.
+    /// Checks the rows are listed once either way.
+    fn append_whose_reload_fails(kind: FaultKind) -> InfinoError {
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        faults.fail_with(
+            FaultKind::ResponseLost,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            1,
+        );
+        let unreadable = Arc::clone(&faults);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            unreadable.fail_with(kind, FaultOp::Get, POINTER_PATH, usize::MAX);
+        });
+        let err = st
+            .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect_err("the commit cannot read the table back");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+        err
+    }
+
+    #[test]
+    fn a_failed_reload_after_a_lost_pointer_response_is_reported_unavailable() {
+        // The read of the table after the lost response fails, so the commit
+        // cannot tell whether it published: it says the write may have
+        // landed rather than reporting a storage error.
+        let err = append_whose_reload_fails(FaultKind::Transient);
+        assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_refused_reload_after_a_lost_pointer_response_stays_permission_denied() {
+        // A refused credential is the caller's to fix, so it is reported as
+        // such, not as a write that may have landed.
+        let err = append_whose_reload_fails(FaultKind::PermissionDenied);
+        assert!(matches!(err, InfinoError::PermissionDenied(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_token_the_reloaded_list_lacks_retries_without_reading_the_history() {
+        // The commit's list lands, then two peers publish before its pointer
+        // swap, so the swap loses for real. The reloaded list does not hold
+        // the commit's token, which rides in the same list as its rows, so it
+        // was not published: the commit retries without walking the history,
+        // whose one list it would need to read is unreadable.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        let attempted = st.inner().manifest.load().get_next_manifest_id();
+        let unreadable = Arc::clone(&faults);
+        let peer_local = Arc::clone(&local);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            thread::spawn(move || {
+                let peer =
+                    Supertable::open(part_per_commit_over(peer_local)).expect("open the peer");
+                for _ in 0..2 {
+                    peer.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                        .expect("the peer appends");
+                }
+            })
+            .join()
+            .expect("peer thread");
+            unreadable.fail(FaultOp::Get, &manifest_uri(attempted + 1), usize::MAX);
+        });
+        st.append_idempotent(
+            &build_simple_batch(0, LOST_RESPONSE_ROWS),
+            None,
+            Some(IdempotencyToken::Key("lost-race")),
+        )
+        .expect("the commit retries and lands");
+        assert_eq!(faults.fired(), 0, "the history was not read");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 5 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_commit_that_adds_no_superfiles_retries_without_reading_the_history() {
+        // A schema change adds no superfiles, so it cannot list rows twice.
+        // Its list lands, then two peers publish before its pointer swap, so
+        // the swap loses for real: it retries without walking the history,
+        // whose one list it would need to read is unreadable.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        let attempted = st.inner().manifest.load().get_next_manifest_id();
+        let unreadable = Arc::clone(&faults);
+        let peer_local = Arc::clone(&local);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            thread::spawn(move || {
+                let peer =
+                    Supertable::open(part_per_commit_over(peer_local)).expect("open the peer");
+                for _ in 0..2 {
+                    peer.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                        .expect("the peer appends");
+                }
+            })
+            .join()
+            .expect("peer thread");
+            unreadable.fail(FaultOp::Get, &manifest_uri(attempted + 1), usize::MAX);
+        });
+        st.apply_schema(
+            &SchemaPatch::new(vec![FieldPatch::named("n").with_type(DataType::Int64)]),
+            None,
+        )
+        .expect("the schema change retries and lands");
+        assert_eq!(faults.fired(), 0, "the history was not read");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert!(
+            reopened.schema().field_with_name("n").is_ok(),
+            "the schema change landed once"
+        );
+        assert_lists_superfiles_once_holding(&reopened, 4 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn an_update_whose_pointer_response_is_lost_before_a_merge_lands_once() {
+        // An update's commit lands and its pointer response is lost; a merge
+        // takes every superfile, the update's new row among them, before the
+        // update retries. The table ends with the new row once and the old
+        // one gone: the update's token, which the merge leaves in the list,
+        // settles it before any walk of the history.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let st = Supertable::create(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("create");
+        for title in ["doc kept", "doc old"] {
+            st.append(&row(title)).expect("append");
+        }
+        merge_after_lost_pointer_response(&faults, &local, |_| {});
+        st.update(col("title").eq(lit("doc old")), &row("doc new"))
+            .expect("the update that landed returns Ok");
+        assert_eq!(faults.fired(), 1, "only the pointer response was lost");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_eq!(
+            titles_with(&reopened, &[]),
+            [["doc kept"], ["doc new"]].map(|t| t.map(|t| Some(t.to_string())).to_vec()),
+        );
+    }
+
     #[test]
     fn a_token_recorded_mid_commit_settles_without_reading_older_parts() {
         // Another handle commits the same token just before this commit's
@@ -27233,6 +27716,52 @@ mod tests {
             })) => {}
             other => panic!("some listed: expected SuperfileAlreadyListed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_partly_merged_commit_settles_by_its_own_list_in_the_history() {
+        // A merge took one of a commit's two superfiles after the commit
+        // published: the manifest lists the other alone. Only the commit's
+        // own list in the history makes that a publish; without it, the
+        // partial listing is still refused.
+        let directory = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let st = Supertable::create(options_id_title_serial().with_storage(Arc::clone(&storage)))
+            .expect("create");
+        st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("append");
+        let current = st.inner().manifest.load_full();
+        let lineage = current.lineage().expect("a stored list");
+        let listed = current.get_all_superfiles()[0].clone();
+        let mut merged_entry = (*listed).clone();
+        merged_entry.superfile_id = Uuid::new_v4();
+        let entries = [listed, Arc::new(merged_entry)];
+        let settle = |landed: Option<(u64, Uuid)>| {
+            bridge_on_runtime(
+                settled_by_this_attempt(
+                    st.inner(),
+                    storage.as_ref(),
+                    &entries,
+                    PartScope::Every,
+                    landed,
+                ),
+                &st.inner().query_runtime(),
+            )
+        };
+        assert!(matches!(
+            settle(Some((lineage.manifest_id, lineage.commit_token))),
+            Ok(Some(CommitLanding::AnswerLost(_)))
+        ));
+        assert!(
+            matches!(
+                settle(None),
+                Err(SupertableCommitError::ManifestError(
+                    ManifestError::SuperfileAlreadyListed { .. }
+                ))
+            ),
+            "with no landed list the partial listing is refused"
+        );
     }
 
     #[test]
@@ -31672,6 +32201,12 @@ supertable:
             BuildError::WriteContention.for_follower(),
             BuildError::WriteContention
         ));
+        // A follower's rows rode in the leader's publish, so they may have
+        // landed just as the leader's did.
+        assert!(matches!(
+            BuildError::OutcomeUnknown("unknown".into()).for_follower(),
+            BuildError::OutcomeUnknown(message) if message == "unknown"
+        ));
         assert!(matches!(
             BuildError::NoDocsToBuild.for_follower(),
             BuildError::Store(_)
@@ -33531,5 +34066,91 @@ mod pointer_reread_tests {
         storage.slow_pointer.store(true, Ordering::SeqCst);
         attempt(&st, &CommitContention::default()).expect("the attempt publishes");
         assert_eq!(*storage.pointer_reads.borrow() - before, 1);
+    }
+}
+
+/// The spans one staged batch opens: what a trace of a slow stage breaks its
+/// time down by.
+#[cfg(all(test, feature = "detailed-tracing"))]
+mod stage_span_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tempfile::TempDir;
+    use tracing::{
+        Subscriber,
+        callsite::rebuild_interest_cache,
+        field::{Field, Visit},
+        span,
+        subscriber::{set_global_default, with_default},
+    };
+    use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
+
+    use crate::{
+        storage::{LocalFsStorageProvider, StorageProvider},
+        supertable::Supertable,
+        test_helpers::{build_title_batch, default_supertable_options},
+    };
+
+    /// Each `stage*` span opened: its name, its parent's name, and its
+    /// `rows` field when it has one.
+    #[derive(Clone, Default)]
+    struct Opened(Arc<Mutex<Vec<(&'static str, Option<&'static str>, Option<u64>)>>>);
+
+    struct Rows(Option<u64>);
+
+    impl Visit for Rows {
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            if field.name() == "rows" {
+                self.0 = Some(value);
+            }
+        }
+        fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Opened {
+        fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+            let Some(span) = ctx.span(id) else {
+                return;
+            };
+            if !span.name().starts_with("stage") {
+                return;
+            }
+            let mut rows = Rows(None);
+            attrs.record(&mut rows);
+            let parent = span.parent().map(|p| p.name());
+            self.0
+                .lock()
+                .expect("opened lock")
+                .push((span.name(), parent, rows.0));
+        }
+    }
+
+    #[test]
+    fn a_staged_batch_opens_its_build_and_upload_spans_under_one_stage_span() {
+        let _ = set_global_default(tracing_subscriber::registry());
+        let opened = Opened::default();
+        with_default(tracing_subscriber::registry().with(opened.clone()), || {
+            rebuild_interest_cache();
+            let dir = TempDir::new().expect("tempdir");
+            let storage: Arc<dyn StorageProvider> =
+                Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+            let st =
+                Supertable::create(default_supertable_options().with_storage(Arc::clone(&storage)))
+                    .expect("create");
+            let staged = st
+                .stage(&build_title_batch(&["alpha", "beta"]))
+                .expect("stage");
+            st.commit_staged(&[staged]).expect("commit");
+        });
+        let opened = opened.0.lock().expect("opened lock").clone();
+        assert_eq!(
+            opened,
+            [
+                ("stage", None, Some(2)),
+                ("stage.build", Some("stage"), None),
+                ("stage.upload", Some("stage"), None),
+            ],
+            "one stage span with the batch's rows, its build and upload under it"
+        );
     }
 }

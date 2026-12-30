@@ -253,6 +253,12 @@ impl AppendPhaseError {
         matches!(self, AppendPhaseError::ManifestCommit(e) if e.is_fenced())
     }
 
+    /// True when the append phase's commit cannot tell whether it published
+    /// the update's rows.
+    pub(crate) fn is_outcome_unknown(&self) -> bool {
+        matches!(self, AppendPhaseError::ManifestCommit(e) if e.is_outcome_unknown())
+    }
+
     /// True when the append phase's commit was refused because another
     /// attempt of the same update already published its rows under the
     /// update's token (see `OwnedToken::for_update_rows`). Nothing of this

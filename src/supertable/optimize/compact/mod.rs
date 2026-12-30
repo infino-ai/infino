@@ -816,10 +816,17 @@ impl Supertable {
                     true => select_size_tiered(stats, cfg, &memory),
                     false => select_within(stats, cfg, &memory),
                 };
+                // The table's superfile and column counts tell one table's
+                // pass from another's in a log that mixes several, and the
+                // jobs' input bytes and rows are the backlog this pass merges.
                 info!(
                     role = table.role().as_str(),
                     jobs = jobs.len(),
                     concurrency,
+                    superfiles = listed.len(),
+                    columns = memory.fields,
+                    input_mib = jobs.iter().map(|job| job.input_bytes).sum::<u64>() / MIB,
+                    rows = jobs.iter().map(|job| job.live_docs).sum::<u64>(),
                     "compaction jobs planned"
                 );
                 if phase_timers {
@@ -996,16 +1003,13 @@ impl Supertable {
         let storage = manifest.options.storage.clone();
 
         // A merge maps its inputs and streams its rows through a window
-        // bounded by bytes (see `MergeMemory`), and nothing here reserves
-        // memory for it.
-        // Deliberately not reserved from `connection_memory_budget`: that budget
-        // bounds what search and ingest may hold on behalf of a connection, and
-        // a merge is neither. Charging it here made the optimizer's footprint a
-        // function of a knob set for queries — and with several merges running,
-        // a pass could be refused for a budget a serial pass fit inside, on a
-        // machine with the memory to spare. What bounds a merge is the host:
-        // the runner admits one at a time against free memory, and
-        // `max_merge_input_mb` caps the input bytes a single job may pack.
+        // bounded by bytes (see `MergeMemory`). What bounds it is the host:
+        // the runner admits merges against free memory, and
+        // `max_merge_input_mb` caps the input bytes one job may pack. Its
+        // rows, column writers, postings and document order are charged to
+        // `connection_memory_budget` as it holds them, never refused: the
+        // merge runs as it would anyway, and ingest and queries see the memory
+        // it takes. Its vector-index buffers are not charged yet.
 
         let semaphore = input_open_permits();
         let mut superfile_readers_tasks = JoinSet::new();
@@ -1102,7 +1106,8 @@ impl Supertable {
         let builder_options = table_options
             .storing_only(&populated)
             .with_fts_corpus_stats(manifest.fts_corpus_stats(superfiles))
-            .with_merge_input_mb(merge_input_mb);
+            .with_merge_input_mb(merge_input_mb)
+            .with_merge_budget(Arc::clone(&self.inner().options.connection_memory_budget));
         // The build is long, synchronous CPU work, so it runs on the
         // maintenance pool rather than the thread driving this future.
         // `run_on_pool` needs a `'static` closure, so everything it reads —
@@ -1683,6 +1688,20 @@ impl Supertable {
                 Ok(new_manifest) => {
                     record("attempts", attempt + 1);
                     record("committed", batch.len());
+                    // One line per landed merge commit, so a log can count how
+                    // fast a table's merges land against how fast it is loaded.
+                    info!(
+                        jobs = batch.len(),
+                        attempts = attempt + 1,
+                        superfiles_added = new_entries.len(),
+                        superfiles_removed = entries_to_remove.len(),
+                        rows = entries_to_remove
+                            .iter()
+                            .map(|entry| entry.n_docs)
+                            .sum::<u64>(),
+                        secs = started.elapsed().as_secs_f64(),
+                        "compaction committed"
+                    );
                     // This attempt's own removals, resolved against its own base above, so a
                     // retry that found fewer inputs records only those.
                     inner.note_superseded(&current, &new_manifest, &entries_to_remove);
@@ -5073,14 +5092,14 @@ mod tests {
         );
     }
 
-    /// A merge is not charged to the connection memory budget.
+    /// A merge charges the buffers it holds to the connection memory budget
+    /// but is never refused by it, and gives them all back when it ends.
     ///
-    /// That budget bounds what search and ingest may hold for a connection; an
-    /// optimize is neither, and sizing it from a knob set for queries meant a
-    /// pass could be refused on a machine with the memory to spare — the more
-    /// easily the more merges ran at once. The host is what bounds a merge.
+    /// Refusing would fail a pass on a machine with the memory to spare,
+    /// which is why the host, not the budget, bounds a merge; counting it
+    /// lets search and ingest see the memory it holds.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_merge_is_not_charged_to_the_connection_budget() {
+    async fn a_merge_is_charged_to_the_connection_budget_but_never_refused() {
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
@@ -5097,15 +5116,22 @@ mod tests {
         }
 
         // Reopened with a budget that cannot admit a single byte.
+        let budget = ConnectionMemoryBudget::with_limit(1);
         let mut opts = default_supertable_options().with_storage(Arc::clone(&storage));
-        opts.connection_memory_budget = ConnectionMemoryBudget::with_limit(1);
+        opts.connection_memory_budget = Arc::clone(&budget);
         let st = Supertable::create(opts).expect("reopen supertable");
 
         let reader = st.reader().expect("reader");
         let superfiles: Vec<Arc<SuperfileEntry>> = reader.manifest().get_all_superfiles().to_vec();
+        let (before, peak_before) = (budget.used(), budget.peak());
         st.merge_superfiles(&superfiles, &no_tombstones())
             .await
-            .expect("a merge must not be refused by a budget that is not about it");
+            .expect("a merge is never refused by the budget");
+        assert!(
+            budget.peak() > peak_before,
+            "the merge charged what it held"
+        );
+        assert_eq!(budget.used(), before, "and gave it all back");
     }
 
     #[tokio::test(flavor = "multi_thread")]

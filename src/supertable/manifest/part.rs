@@ -160,11 +160,14 @@ impl ContentHash {
     /// Hex representation, lower-case, 64 chars.
     #[allow(clippy::wrong_self_convention)]
     pub fn to_hex(&self) -> String {
-        let mut out = String::with_capacity(BLAKE3_HEX_LEN);
-        for byte in self.0 {
-            out.push_str(&format!("{byte:02x}"));
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0u8; BLAKE3_HEX_LEN];
+        for (pair, byte) in out.chunks_exact_mut(2).zip(self.0) {
+            pair[0] = DIGITS[usize::from(byte >> 4)];
+            pair[1] = DIGITS[usize::from(byte & 0x0f)];
         }
-        out
+        // Every byte written is an ASCII hex digit.
+        String::from_utf8(out.to_vec()).expect("hex digits are ASCII")
     }
 
     /// Parse a lower/upper-case hex string back into a `ContentHash`.
@@ -2753,7 +2756,11 @@ mod tests {
         // Reconstruct from the raw bytes and compare.
         let same = ContentHash(h.0);
         assert_eq!(h, same);
-        assert_eq!(h.to_hex().len(), BLAKE3_HEX_LEN);
+        // BLAKE3's published digest of "abc": pins nibble order and case.
+        assert_eq!(
+            h.to_hex(),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
     }
 
     // -----------------------------------------------------------------
