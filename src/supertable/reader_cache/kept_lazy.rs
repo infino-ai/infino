@@ -56,7 +56,8 @@ use crate::{
 pub(super) const KEPT_LAZY_MAX_BYTES: usize = 1 << 30;
 
 /// How many kept readers each shed past the bound looks at for query data they never reported
-/// ([`State::sweep_unreported`]): with N readers kept, each is looked at once every N / 2 sheds.
+/// ([`State::sweep_unreported`]): with N readers kept, a full round takes about N keeps, since each
+/// keep also adds a reader at the end.
 pub(super) const SWEEP_PER_SHED: usize = 2;
 
 /// One table's kept lazy readers.
