@@ -268,6 +268,11 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
     ),
     c(
         "SupertableOptions",
+        "term_index_slice_target_bytes",
+        NotACache,
+    ),
+    c(
+        "SupertableOptions",
         "user_centroid_cache",
         Metadata("the table's fine centroids, from its manifest parts: routing"),
     ),
