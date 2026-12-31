@@ -7814,6 +7814,27 @@ mod tests {
         assert!(matches!(err, BuildError::FtsColumnMissing(_)));
     }
 
+    /// A schema that repeats a name: a lookup finds the first column of that
+    /// name, its place and its field id, as arrow's `index_of` does.
+    #[test]
+    fn a_repeated_name_finds_the_first_column() {
+        let schema = Schema::new(vec![
+            Field::new("doc_id", DataType::Decimal128(38, 0), false),
+            with_field_id(&Field::new("title", DataType::LargeUtf8, false), FieldId(7)),
+            with_field_id(&Field::new("title", DataType::LargeUtf8, false), FieldId(9)),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]);
+        let first = schema.index_of("title").expect("title");
+        let (at, field) = columns_by_name(&schema)["title"];
+        assert_eq!((at, field_id_of(field)), (first, Some(FieldId(7))));
+        let wanted = ["body", "title", "absent"].map(FtsConfig::new);
+        assert_eq!(
+            fts_column_positions(&schema, &wanted),
+            vec![Some(3), Some(first), None],
+            "in the order asked for"
+        );
+    }
+
     #[test]
     fn new_rejects_fts_column_wrong_type() {
         let schema = Arc::new(Schema::new(vec![
