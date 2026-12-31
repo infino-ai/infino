@@ -4328,7 +4328,7 @@ fn rebuild_part_and_entry(
     // count while the section written for it keeps them; the list-level
     // pruner would then skip the part for a value only that row holds.
     let _held = ensure_statistics_readable(&new_superfiles)?;
-    let mut aggregates = aggregates::compute(&new_superfiles, base_part);
+    let mut aggregates = aggregates::compute_bounds(&new_superfiles, base_part);
     let superfiles = old_superfiles
         .into_iter()
         .chain(new_superfiles)
@@ -4337,9 +4337,7 @@ fn rebuild_part_and_entry(
     // a list may record a term range that leaves out the part's earlier
     // superfiles, or none, and folding onto that would keep it. The pruner
     // would then skip the part for a prefix only those superfiles hold.
-    if base_part.is_some() {
-        aggregates.fts_summary_agg = Arc::new(aggregates::fts_summary_agg(&superfiles));
-    }
+    aggregates.fts_summary_agg = Arc::new(aggregates::fts_summary_agg(&superfiles));
     // The part's id goes into its section too, so no rebuild writes a
     // section byte-identical to one an earlier rebuild wrote.
     let part_id = PartId::new_v4();
@@ -4351,7 +4349,7 @@ fn rebuild_part_and_entry(
     // Rollups past the inline cap go to an object of their own, written
     // with the part, so the list a commit rewrites names them instead of
     // carrying them. The hidden index keeps few scalar columns, inline.
-    let fts_length_totals = aggregates::fts_length_totals(&superfiles).map(Arc::new);
+    let fts_length_totals = aggregates::length_totals_of(&aggregates.fts_summary_agg).map(Arc::new);
     let rollups_object = if hidden {
         None
     } else {

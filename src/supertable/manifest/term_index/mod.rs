@@ -62,7 +62,8 @@ use std::{
 use build::merge_layers;
 pub(crate) use build::{
     BuildPolicy, BuiltBytes, Contribution, ContributionWriter, HEAD_DEPTH, HEAD_DEPTH_MAX,
-    HeadSink, ScoringSource, SliceFile, SliceSource, build_onto, scratch_dir, tier_path,
+    HeadSink, LazyScoring, ScoringSource, SliceFile, SliceSource, SuperfileScoring, build_onto,
+    scratch_dir, tier_path,
 };
 #[cfg(test)]
 pub(crate) use build::{
@@ -1951,7 +1952,7 @@ async fn scoring_for_folds(
     if !policy.scoring_by_ordinal.is_empty() {
         return Ok(policy.clone());
     }
-    let known = &policy.scoring_by_superfile;
+    let known: &SuperfileScoring = &policy.scoring_by_superfile;
     let mut asked = HashMap::new();
     if let Some(source) = &policy.scoring_source {
         let every = 0..root.superfiles.len() as u32;
