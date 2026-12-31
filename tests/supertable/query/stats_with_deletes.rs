@@ -32,7 +32,9 @@ use datafusion::{
     prelude::{col, lit},
 };
 use infino::{
-    Connection, IndexSpec, OptimizeOptions, Supertable, connect, supertable::SupertableReader,
+    Connection, IndexSpec, OptimizeOptions, Supertable, connect,
+    runtime_metrics::op_stats::{OpStats, with_op_stats},
+    supertable::SupertableReader,
 };
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use tempfile::TempDir;
@@ -825,4 +827,53 @@ fn grouped_count_corrects_the_superfile_with_deletes() {
             "{name}"
         );
     }
+}
+
+/// Counting every row gives what `COUNT(*)` does and reads no data: on an
+/// empty table, after appends, on a connection that has just opened the
+/// table, and with some or all rows deleted.
+#[test]
+fn counting_every_row_follows_appends_and_deletes() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = dir.path().to_str().expect("utf8 path");
+    let db = connect(uri).expect("connect");
+    let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let table = db
+        .create_table(TABLE, Arc::clone(&schema), IndexSpec::new())
+        .expect("create");
+    let append = |values: Range<i64>| {
+        let column: ArrayRef = Arc::new(Int64Array::from_iter_values(values));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![column]).expect("batch");
+        table.append(&batch, None).expect("append");
+    };
+    let holds = |rows: u64, superfiles: u64| {
+        let opened = connect(uri).expect("connect again");
+        let reopened = opened.open_table(TABLE).expect("open");
+        for (db, table) in [(&db, &table), (&opened, &reopened)] {
+            let (counts, mut stats) = with_op_stats(|| table.count_where(&[lit(true), lit(true)]));
+            assert_eq!(counts.expect("counts"), [rows, rows]);
+            let mut expected = OpStats::default();
+            expected.superfiles_considered = 2 * superfiles;
+            expected.presence_pruning_survived = 2 * superfiles;
+            stats.kernel_cpu_ns = 0;
+            assert_eq!(stats, expected);
+            let beside = table.count_where(&[lit(true), col("n").lt(lit(0_i64))]);
+            assert_eq!(beside.expect("counts"), [rows, 0]);
+            let counted = db
+                .query_sql(&format!("SELECT COUNT(*) FROM {TABLE}"))
+                .expect("count");
+            let counted = counted[0].column(0).as_any().downcast_ref::<Int64Array>();
+            assert_eq!(counted.expect("a count").value(0) as u64, rows);
+        }
+    };
+    holds(0, 0);
+    append(0..10);
+    append(10..15);
+    holds(15, 2);
+    table.delete(col("n").lt(lit(4_i64))).expect("delete");
+    holds(11, 2);
+    append(15..17);
+    holds(13, 3);
+    table.delete(col("n").gt_eq(lit(0_i64))).expect("delete");
+    holds(0, 3);
 }

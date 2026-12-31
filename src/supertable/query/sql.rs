@@ -1115,6 +1115,18 @@ impl SupertableReader {
         if predicates.is_empty() {
             return Ok(Vec::new());
         }
+        if predicates.iter().all(is_true)
+            && let Some(superfiles) = self.superfiles_with_none_deleted()
+        {
+            // Each count takes in every superfile, as its pruning would.
+            if let Some(stats) = op_stats::current() {
+                let considered = (superfiles.len() * predicates.len()) as u64;
+                stats.add_superfiles_considered(considered);
+                stats.add_presence_pruning_survived(considered);
+            }
+            let rows = superfiles.iter().map(|entry| entry.n_docs).sum();
+            return Ok(vec![rows; predicates.len()]);
+        }
         let (schema, simplifier) = self.scan_simplifier(predicates)?;
         // A predicate already one interval on a range-indexed column counts
         // as it is: simplifying it, a pass of the optimizer's rules each,
@@ -1476,6 +1488,18 @@ impl SupertableReader {
         self.block_on_statement(collector, drive)
     }
 
+    /// The table's superfiles, or `None` when the manifest in memory does not
+    /// hold every one, or one of them may have deleted rows.
+    fn superfiles_with_none_deleted(&self) -> Option<&[Arc<SuperfileEntry>]> {
+        let superfiles = self.manifest().complete_flat_superfiles()?;
+        let may_have_deletes = self.tombstone_cache.as_ref().is_some_and(|cache| {
+            superfiles
+                .iter()
+                .any(|entry| cache.may_have_tombstones(entry.superfile_id))
+        });
+        (!may_have_deletes).then_some(superfiles)
+    }
+
     /// [`Self::count_where`] from the manifest's statistics, the range index
     /// and the tombstones alone. A lone `column IS NOT NULL` is the column's
     /// non-null rows, from each superfile's null count when those answer
@@ -1522,10 +1546,7 @@ impl SupertableReader {
             if count.is_some() {
                 continue;
             }
-            if matches!(
-                predicate,
-                Expr::Literal(ScalarValue::Boolean(Some(true)), _)
-            ) {
+            if is_true(predicate) {
                 counted.push((None, Vec::new()));
                 continue;
             }
@@ -2057,6 +2078,14 @@ fn leading_files(files: &[Arc<SuperfileEntry>], rows: u64) -> usize {
             held >= rows
         })
         .map_or(files.len(), |last| last + 1)
+}
+
+/// Whether `predicate` is the literal `true`.
+fn is_true(predicate: &Expr) -> bool {
+    matches!(
+        predicate,
+        Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+    )
 }
 
 #[cfg(test)]
