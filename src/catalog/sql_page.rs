@@ -16,7 +16,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, ops::ControlFlow, sync::Arc};
 
 use arrow::{compute::cast, record_batch::RecordBatch};
 use arrow_schema::{DataType, Schema, SchemaRef};
@@ -30,7 +30,8 @@ use datafusion::{
         sqlparser::ast::{
             Expr as SqlExpr, ExprWithAlias, GroupByExpr, LimitClause, ObjectNamePart, Query,
             Select, SelectFlavor, SelectItem, SetExpr, Statement as SqlStatement, TableFactor,
-            TableWithJoins, Value as SqlValue, ValueWithSpan, WildcardAdditionalOptions,
+            TableWithJoins, Value as SqlValue, ValueWithSpan, Visit, Visitor,
+            WildcardAdditionalOptions,
         },
     },
 };
@@ -48,6 +49,12 @@ use crate::{
     },
 };
 
+/// Most expressions one inside another in a statement read without a plan. Its
+/// condition is copied by recursion on the caller's stack, which in a debug build
+/// takes about 4.4 KiB for each: 64 take 280 KiB, about a quarter of the 1 MiB a
+/// caller's thread may have.
+const MAX_NESTED_EXPRS: usize = 64;
+
 #[cfg(test)]
 thread_local! {
     /// Whether this thread's statements skip the walk, so a test can read
@@ -56,6 +63,29 @@ thread_local! {
     /// The pages this thread's statements read by walking, so a test can
     /// tell which way a statement was answered.
     static PAGES_WALKED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Stops at an expression inside more than [`MAX_NESTED_EXPRS`] others.
+#[derive(Default)]
+struct NestedExprs {
+    depth: usize,
+}
+
+impl Visitor for NestedExprs {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, _: &SqlExpr) -> ControlFlow<()> {
+        self.depth += 1;
+        match self.depth > MAX_NESTED_EXPRS {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        }
+    }
+
+    fn post_visit_expr(&mut self, _: &SqlExpr) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
 }
 
 /// What `SELECT columns FROM table [WHERE predicate] LIMIT limit` asks for:
@@ -76,7 +106,8 @@ pub(crate) struct UnorderedPage {
 /// plain column names or a bare `*`, from one table named by a single plain
 /// name, with an optional `WHERE` and a literal `LIMIT`. Anything more (an
 /// order, offset, grouping, `DISTINCT`, alias, join, table function, CTE,
-/// set operation or any clause beyond these) is `None`.
+/// set operation or any clause beyond these) is `None`, and so is a
+/// condition that nests more than [`MAX_NESTED_EXPRS`].
 ///
 /// The structs are matched field by field, with no `..`, so a clause a
 /// later parser adds fails to compile here instead of being ignored.
@@ -211,6 +242,9 @@ pub(crate) fn unordered_page(statement: &DFStatement, normalize: bool) -> Option
     else {
         return None;
     };
+    if query.visit(&mut NestedExprs::default()).is_break() {
+        return None;
+    }
     Some(UnorderedPage {
         table: normalizer.normalize(table.clone()),
         columns,
@@ -435,7 +469,10 @@ mod tests {
     use super::*;
     use crate::{
         Consistency,
-        catalog::{ConnectOptions, Connection, IndexSpec, Supertable, connect, connect_with},
+        catalog::{
+            ConnectOptions, Connection, IndexSpec, MAX_PREDICATE_CONNECTIVES, Supertable, connect,
+            connect_with,
+        },
         runtime_metrics::op_stats::with_op_stats,
         supertable::{
             query::provider::walk_probe,
@@ -964,5 +1001,38 @@ mod tests {
     fn a_page_of_a_superfile_past_the_walk_is_planned() {
         let (conn, _dir) = catalog();
         assert!(!walked_as_planned(&conn, "SELECT n FROM big LIMIT 10"));
+    }
+
+    /// A condition of up to as many parts as a statement may have, and past it, is
+    /// answered as its statement is, on a thread of 1 MiB. A page is read without a
+    /// plan up to [`MAX_NESTED_EXPRS`].
+    #[test]
+    fn a_condition_of_very_many_parts_fits_the_callers_stack() {
+        const STACK_BYTES: usize = 1024 * 1024;
+        let (conn, _dir) = catalog();
+        for (parts, walked) in [
+            (10, true),
+            (MAX_NESTED_EXPRS - 1, true),
+            (MAX_NESTED_EXPRS, false),
+            (1000, false),
+            (MAX_PREDICATE_CONNECTIVES + 1, false),
+        ] {
+            let condition: Vec<String> = (0..parts)
+                .map(|n| match n % 2 {
+                    0 => format!("n < {n}"),
+                    _ => format!("f > {n}"),
+                })
+                .collect();
+            let sql = format!("SELECT n FROM u WHERE {} LIMIT 9", condition.join(" OR "));
+            let direct = thread::scope(|scope| {
+                thread::Builder::new()
+                    .stack_size(STACK_BYTES)
+                    .spawn_scoped(scope, || walked_as_planned(&conn, &sql))
+                    .expect("spawn")
+                    .join()
+                    .expect("answered")
+            });
+            assert_eq!(direct, walked, "{parts} parts");
+        }
     }
 }
