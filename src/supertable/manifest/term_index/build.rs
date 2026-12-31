@@ -31,7 +31,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, LazyLock, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
     },
     time::Instant,
@@ -98,6 +98,14 @@ pub(crate) const HEAD_DEPTH: usize = 512;
 /// Most documents a superfile keeps per term, whatever the caller asks.
 pub(crate) const HEAD_DEPTH_MAX: usize = 4096;
 
+/// Each superfile's scoring facts per full-text column, by superfile id.
+pub(crate) type SuperfileScoring = HashMap<Uuid, BTreeMap<FieldId, ColumnScoring>>;
+
+/// [`SuperfileScoring`] laid out when it is first read. It holds an entry per
+/// superfile and column, and most commits run no fold to read it.
+pub(crate) type LazyScoring =
+    LazyLock<SuperfileScoring, Box<dyn FnOnce() -> SuperfileScoring + Send>>;
+
 /// Knobs the build takes from its caller.
 #[derive(Debug, Clone)]
 pub(crate) struct BuildPolicy {
@@ -143,7 +151,7 @@ pub(crate) struct BuildPolicy {
     /// follows the commit keys the layers it merges by ordinal from this
     /// map and the root it folds. Empty, a fold keys at
     /// [`ColumnScoring::default`] like any merge without the table.
-    pub(crate) scoring_by_superfile: Arc<HashMap<Uuid, BTreeMap<FieldId, ColumnScoring>>>,
+    pub(crate) scoring_by_superfile: Arc<LazyScoring>,
     /// Where that fold finds the scoring of a superfile
     /// `scoring_by_superfile` leaves out, as a commit through a handle that
     /// holds only some of the manifest's parts does. Asked only for the
@@ -286,7 +294,7 @@ impl Default for BuildPolicy {
             scratch_root: None,
             merge_ranges: None,
             scoring_by_ordinal: Arc::new(Vec::new()),
-            scoring_by_superfile: Arc::new(HashMap::new()),
+            scoring_by_superfile: Arc::new(LazyLock::new(Box::new(HashMap::new))),
             scoring_source: None,
             tier_read_window_bytes: TIER_READ_WINDOW_BYTES,
             merge_marks_per_range: MARKS_PER_RANGE,
