@@ -194,6 +194,15 @@ pub(crate) const DEFAULT_VECTOR_INDEX_PREFIX: &str = "_vector_index";
 /// between attempts. A part past it is rebuilt on each attempt, as before.
 const REBUILT_PARTS_MAX_BYTES: usize = 256 * 1024 * 1024;
 
+/// The size (part and summaries section) at which the part commits append to
+/// stops taking them and is folded into the part before it.
+///
+/// A commit rewrites that part whole, so it writes about half of this, plus
+/// the larger part's bytes once for each time the small one fills. For
+/// commits of some 20 KB into parts of up to 10 MiB, the sum is least near
+/// 0.4 MiB.
+const TAIL_PART_FULL_BYTES: u64 = 512 * 1024;
+
 /// One immutable point-in-time view of the supertable.
 ///
 /// **Construction is copy-on-write.** Adding a superfile via
@@ -3447,6 +3456,50 @@ impl ManifestSnapshot {
         }))
     }
 
+    /// Whether `before`, `tail` and `n_new` more superfiles stay under both
+    /// caps of a manifest part when written as one.
+    fn fits_one_part(
+        &self,
+        before: &ManifestPartEntry,
+        tail: &ManifestPartEntry,
+        n_new: usize,
+    ) -> bool {
+        let options = &self.superfile_list.options;
+        let bytes = |entry: &ManifestPartEntry| {
+            let section = entry.summaries.as_ref().map_or(0, |s| s.size_bytes);
+            entry.size_bytes_compressed.saturating_add(section)
+        };
+        let n_superfiles = before.n_superfiles + tail.n_superfiles + n_new as u64;
+        n_superfiles <= options.target_superfiles_per_part
+            && bytes(before).saturating_add(bytes(tail)) < options.part_size_threshold_bytes
+    }
+
+    /// The superfiles of `before` and then `tail`, to be written as one part,
+    /// with their statistics held for that write. `None` when either part or
+    /// any of its statistics cannot be read: both parts then stay as they
+    /// are, since a part rebuilt from what could be read would record the
+    /// rest as having no statistics.
+    async fn superfiles_to_fold(
+        &self,
+        before: &ManifestPartEntry,
+        tail: &ManifestPartEntry,
+    ) -> Option<(Vec<Arc<SuperfileEntry>>, HeldGroups)> {
+        let mut superfiles = Vec::with_capacity((before.n_superfiles + tail.n_superfiles) as usize);
+        for entry in [before, tail] {
+            match self.get_part_by_id(entry.part_id).await {
+                Ok(part) => superfiles.extend(part.superfiles.iter().cloned()),
+                Err(error) => {
+                    warn!(part_id = %entry.part_id, %error, "a full manifest part was not folded");
+                    return None;
+                }
+            }
+        }
+        let held = ensure_statistics_readable(&superfiles)
+            .inspect_err(|error| warn!(%error, "a full manifest part was not folded"))
+            .ok()?;
+        Some((superfiles, held))
+    }
+
     async fn update_inner(
         &self,
         new_entries: &[Arc<SuperfileEntry>],
@@ -3547,7 +3600,8 @@ impl ManifestSnapshot {
             .map(|_| stamped_new_entries.to_vec())
             .unwrap_or_default();
 
-        for (i, entry) in list_entries.unwrap_or_default().iter().enumerate() {
+        let list_entries = list_entries.unwrap_or_default();
+        for (i, entry) in list_entries.iter().enumerate() {
             if Some(i) != latest_idx || pending_new.is_empty() {
                 out_list_entries.push(entry.clone());
                 continue;
@@ -3573,6 +3627,39 @@ impl ManifestSnapshot {
                 >= self.superfile_list.options.part_size_threshold_bytes;
             let at_cap = combined_n > self.superfile_list.options.target_superfiles_per_part
                 || latest_at_size_cap;
+            // Below the caps, a part still takes one commit after another only
+            // while it is small: each rewrites the whole part, which carries
+            // its small superfiles' bytes, so a table taking one-row commits
+            // would write megabytes for each. A full tail is folded into the
+            // part before it, once for many commits, or left as it is when
+            // the two would not fit one part.
+            let tail_full =
+                entry.size_bytes_compressed.saturating_add(section_bytes) >= TAIL_PART_FULL_BYTES;
+            if !at_cap && tail_full {
+                let folded = match i.checked_sub(1).map(|before| &list_entries[before]) {
+                    Some(before) if self.fits_one_part(before, entry, new_for_part.len()) => {
+                        self.superfiles_to_fold(before, entry).await
+                    }
+                    _ => None,
+                };
+                // The statistics read stay held until the part is encoded.
+                let (superfiles, _held) = match folded {
+                    Some((mut superfiles, held)) => {
+                        out_list_entries.pop();
+                        superfiles.extend(new_for_part);
+                        (superfiles, Some(held))
+                    }
+                    None => {
+                        out_list_entries.push(entry.clone());
+                        (new_for_part, None)
+                    }
+                };
+                let (tail_entry, tail_part) =
+                    rebuild_part_and_entry(vec![], superfiles, None, hidden_table)?;
+                out_list_entries.push(tail_entry);
+                parts_to_write.push(tail_part);
+                continue;
+            }
             // A part whose summaries section this handle could not read is
             // not rewritten either: its rebuilt section would record its
             // superfiles as having no statistics, for good. It is kept as it
@@ -16797,6 +16884,98 @@ mod tests {
             .with_storage(Arc::new(
                 LocalFsStorageProvider::new(dir.path()).expect("provider"),
             ))
+    }
+
+    /// Commits of one row, whose words make its superfile some 20 KB.
+    const SMALL_COMMITS: usize = 120;
+    /// Words of such a row.
+    const SMALL_COMMIT_WORDS: usize = 1_500;
+
+    /// Default options for a table at `dir`.
+    fn stored_at(dir: &TempDir) -> SupertableOptions {
+        default_supertable_options().with_storage(Arc::new(
+            LocalFsStorageProvider::new(dir.path()).expect("provider"),
+        ))
+    }
+
+    /// A table at `dir` that took [`SMALL_COMMITS`] commits of one row each.
+    fn table_of_small_commits(dir: &TempDir) -> Supertable {
+        let st = Supertable::create(stored_at(dir)).expect("create");
+        for i in 0..SMALL_COMMITS {
+            let words: Vec<String> = (0..SMALL_COMMIT_WORDS)
+                .map(|w| format!("w{i}x{w}"))
+                .collect();
+            commit_titles(&st, &[&words.join(" ")]);
+        }
+        st
+    }
+
+    /// A commit appends to a small part, not to one it must rewrite in
+    /// megabytes: many small commits write less than half a small part's cap
+    /// each, on average, and still leave few parts. Every superfile stays
+    /// listed once, in commit order, to a fresh open too.
+    #[test]
+    fn small_commits_rewrite_a_small_part_and_fold_it_when_full() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = table_of_small_commits(&dir);
+        let written: u64 = read_dir(dir.path().join("manifest-parts"))
+            .expect("parts dir")
+            .map(|f| f.expect("part").metadata().expect("metadata").len())
+            .sum();
+        let manifest = st.inner().manifest.load_full();
+        let parts = manifest.get_all_list_entries();
+        let listed: u64 = parts.iter().map(|p| p.size_bytes_compressed).sum();
+        assert!(
+            listed > 2 * TAIL_PART_FULL_BYTES,
+            "the commits fill the small part more than once: {listed} bytes"
+        );
+        assert!(
+            written < SMALL_COMMITS as u64 * TAIL_PART_FULL_BYTES,
+            "{SMALL_COMMITS} commits wrote {written} bytes of parts"
+        );
+        assert!(parts.len() <= 2, "{} parts", parts.len());
+
+        let versions: Vec<u64> = manifest
+            .get_all_superfiles()
+            .iter()
+            .map(|e| e.birth_version)
+            .collect();
+        assert_eq!(versions.len(), SMALL_COMMITS);
+        assert!(versions.is_sorted(), "commit order is kept: {versions:?}");
+        let fresh = Supertable::open(stored_at(&dir)).expect("open");
+        assert_eq!(
+            ids_in_order(&manifest),
+            ids_in_order(&fresh.inner().manifest.load())
+        );
+    }
+
+    /// A full part whose neighbour cannot be read is left as it is, and the
+    /// commit goes to a part of its own: nothing is dropped from the list.
+    #[test]
+    fn a_full_part_is_not_folded_into_one_that_cannot_be_read() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = table_of_small_commits(&dir);
+        let mut edited = st.inner().manifest.load().with_next_manifest_id_floor(0);
+        let list = edited.list.as_mut().expect("a stored list");
+        assert_eq!(list.parts.len(), 2, "a large part and a small one");
+        // The small part reads as full, and the large one is not to be found.
+        list.parts[1].size_bytes_compressed = TAIL_PART_FULL_BYTES;
+        let (large, small) = (list.parts[0].part_id, list.parts[1].part_id);
+        edited.parts.remove(&large);
+        edited.loader = None;
+        let before = ids_in_order(&edited);
+        let (after, written) = test_runtime()
+            .block_on(edited.update(&[make_new_entry(1)], &[]))
+            .expect("update");
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].part.superfiles.len(), 1);
+        let kept: Vec<PartId> = after
+            .get_all_list_entries()
+            .iter()
+            .map(|p| p.part_id)
+            .collect();
+        assert_eq!(kept, [large, small, written[0].part.part_id]);
+        assert_eq!(ids_in_order(&after)[..before.len()], before[..]);
     }
 
     /// A runtime for the async calls these tests make outside a handle.

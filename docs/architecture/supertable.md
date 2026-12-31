@@ -358,6 +358,12 @@ entries are grouped into manifest *parts*; a new commit's superfiles
 append to a partition's current part until that part crosses a soft
 cap on either entry count or compressed size, at which point the next
 commit starts a fresh part rather than rewriting the existing one. A
+part carries the bytes of its small superfiles, so appending to it means
+writing them again. Commits therefore append only while the part is small:
+at half a mebibyte the next commit folds it into the part before it, or
+starts a fresh part when the two would cross a cap together. A table
+taking many small commits rewrites a small part at each and a large one
+once in a while, and keeps about as few parts as before. A
 top-level manifest list names the parts and their per-part aggregate
 summaries used for pruning, so a query can discard whole parts before
 touching any per-superfile entry.
