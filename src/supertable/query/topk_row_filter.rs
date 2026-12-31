@@ -525,10 +525,10 @@ fn largest_row_group_bytes(
     cached: &FxHashSet<String>,
 ) -> u64 {
     let cap = PARQUET_PREDICATE_CACHE_BYTES as u64;
-    let is_cached = |column: &str| cached.contains(column) && read.contains(column);
+    let columns: Vec<&str> = cached.intersection(read).map(String::as_str).collect();
     let mut largest = 0;
     for footer in files {
-        largest = largest.max(footer.largest_row_group_bytes(is_cached));
+        largest = largest.max(footer.largest_row_group_bytes(&columns));
         if largest >= cap {
             return cap;
         }
@@ -537,7 +537,8 @@ fn largest_row_group_bytes(
 }
 
 /// Stored bytes of the columns `read`, as `(first_columns, the rest)`, over
-/// `files`. Each footer has its column totals, so this costs files x columns.
+/// `files`. Each footer has its column totals by name, so this costs files x
+/// columns read.
 fn column_bytes(
     files: &[Arc<ScanFooter>],
     read: &FxHashSet<String>,
@@ -545,7 +546,10 @@ fn column_bytes(
 ) -> (u64, u64) {
     let (mut first_bytes, mut skippable_bytes) = (0, 0);
     for footer in files {
-        for (column, bytes) in footer.columns().filter(|(c, _)| read.contains(*c)) {
+        for column in read {
+            let Some(bytes) = footer.column_bytes(column) else {
+                continue;
+            };
             if first_columns.contains(column) {
                 first_bytes += bytes;
             } else {

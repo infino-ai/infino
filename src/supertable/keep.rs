@@ -567,6 +567,7 @@ pub(crate) const CROSS_QUERY_CACHES: &[Cache] = &[
         Metadata("the file's open batch: its tail and the index headers"),
     ),
     c("SuperfileReader", "schema", NotACache),
+    c("SuperfileReader", "schema_bytes", NotACache),
     c("SuperfileReader", "id_column", NotACache),
     c("SuperfileReader", "n_docs", NotACache),
     c("SuperfileReader", "packed_without_vectors", NotACache),

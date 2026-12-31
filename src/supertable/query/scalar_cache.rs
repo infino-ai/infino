@@ -11,6 +11,7 @@
 
 use std::{
     hash::Hash,
+    slice,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -92,12 +93,26 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
 
     /// The value under `key`, marking it used.
     pub(crate) fn get(&self, key: &K) -> Option<V> {
+        self.get_each(slice::from_ref(key)).pop().flatten()
+    }
+
+    /// The value under each of `keys`, marking those kept used, read under
+    /// one lock.
+    pub(crate) fn get_each(&self, keys: &[K]) -> Vec<Option<V>> {
         let mut state = self.state.lock().expect("decoded cache poisoned");
-        let at = *state.index.get(key)?;
-        state.unlink(at);
-        state.link_newest(at);
-        state.last_used = Some(Instant::now());
-        state.slots[at].as_ref().map(|slot| slot.value.clone())
+        let values: Vec<Option<V>> = keys
+            .iter()
+            .map(|key| {
+                let at = *state.index.get(key)?;
+                state.unlink(at);
+                state.link_newest(at);
+                state.slots[at].as_ref().map(|slot| slot.value.clone())
+            })
+            .collect();
+        if values.iter().any(Option::is_some) {
+            state.last_used = Some(Instant::now());
+        }
+        values
     }
 
     /// Keep `value`, which holds `bytes`, under `key`.

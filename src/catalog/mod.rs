@@ -18432,7 +18432,7 @@ storage:
                 "now",
             ]
             .into_iter()
-            .filter(|column| columns.may_name(column))
+            .filter(|column| columns.iter().any(|name| name == *column))
             .collect(),
         )
     }
@@ -18501,6 +18501,68 @@ storage:
             Some(vec!["current_user"])
         );
         assert_eq!(named("SELECT now() FROM t"), Some(vec![]));
+    }
+
+    /// A statement that names a few columns answers as one that reads them all, over files older
+    /// than the table's columns: names that differ only in case, a renamed column, a column added
+    /// since, and a name written twice. A name the table lacks is an error.
+    #[test]
+    fn a_statement_over_a_few_columns_reads_what_one_over_all_does() {
+        let conn = connect("memory://").expect("connect");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("rank", DataType::Int64, false),
+            Field::new("Rank", DataType::Int64, false),
+            Field::new("before", DataType::Int64, false),
+        ]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let columns: Vec<ArrayRef> = [[1, 2, 3], [30, 20, 10], [7, 8, 9]]
+            .map(|values| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef)
+            .to_vec();
+        let batch = RecordBatch::try_new(schema, columns).expect("batch");
+        table.append(&batch, None).expect("append");
+        let known = table
+            .apply_schema(&SchemaPatch::new(vec![]), None)
+            .expect("schema");
+        table
+            .apply_schema(
+                &SchemaPatch::new(vec![
+                    FieldPatch::named("after").with_id(known.fields()[2].id),
+                    FieldPatch::named("added").with_type(DataType::Int64),
+                ]),
+                None,
+            )
+            .expect("rename and add");
+
+        let text = |sql: &str| {
+            let rows = conn.query_sql(sql).expect("rows");
+            pretty_format_batches(&rows).expect("format").to_string()
+        };
+        for columns in [
+            "rank",
+            "\"Rank\"",
+            "\"Rank\", rank",
+            "after, added",
+            "added, rank, after, \"Rank\"",
+            "rank AS r, rank",
+        ] {
+            assert_eq!(
+                text(&format!(
+                    "SELECT {columns} FROM t WHERE rank > 1 ORDER BY rank"
+                )),
+                text(&format!(
+                    "SELECT {columns} FROM (SELECT * FROM t) WHERE rank > 1 ORDER BY rank"
+                )),
+                "{columns}"
+            );
+        }
+        for missing in ["before", "RANK_", "\"After\""] {
+            assert!(
+                conn.query_sql(&format!("SELECT {missing} FROM t")).is_err(),
+                "{missing}"
+            );
+        }
     }
 
     #[test]

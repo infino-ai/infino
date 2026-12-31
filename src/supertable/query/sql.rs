@@ -115,7 +115,7 @@ use crate::{
             },
             dispatch::{tag_hits, tombstone_deny_set},
             exec::{
-                common::{collect_plan_metered, run_within_process_limit},
+                common::{SCORE_COLUMN, collect_plan_metered, run_within_process_limit},
                 fields_exec::register_bm25_fields,
                 fts_exec::register_bm25,
                 hybrid_exec::register_hybrid_search,
@@ -170,6 +170,29 @@ impl SqlSchemas {
     /// name as [`Schema::index_of`] finds it; `None` when it has none.
     pub(crate) fn scan_column(&self, name: &str) -> Option<usize> {
         self.scan_columns.get(name).copied()
+    }
+
+    /// The index of the column `name` in a search's output, which is the
+    /// stored columns, in the order [`Self::scan`] holds them, and then
+    /// `score`.
+    pub(crate) fn scored_column(&self, name: &str) -> Option<usize> {
+        self.scan_column(name)
+            .or_else(|| (name == SCORE_COLUMN).then(|| self.scan.fields().len()))
+    }
+
+    /// The indices in [`Self::scan`] of the columns `names` hold, in its
+    /// order. A name it lacks is left out.
+    pub(crate) fn scan_columns_named<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<usize> {
+        let mut found: Vec<usize> = names
+            .into_iter()
+            .filter_map(|name| self.scan_column(name))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 }
 
@@ -448,10 +471,10 @@ impl NamedColumns {
         Some(Self(names))
     }
 
-    /// Whether the statement may name `column`: the planner matches a
-    /// normalized name to a column's exactly.
-    pub(crate) fn may_name(&self, column: &str) -> bool {
-        self.0.contains(column)
+    /// The names, in no order. The planner matches a normalized name to a
+    /// column's exactly.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
     }
 
     /// Whether every name is a column of `schema`.
@@ -975,8 +998,9 @@ impl SupertableReader {
         let collector = op_stats.clone();
         let (group, aggregate) = value_count_exprs(column);
         let names = NamedColumns::of_exprs(&group);
+        let schemas = self.sql_schemas();
         let drive = async move {
-            let df = Self::narrowed_table(&ctx, names)
+            let df = Self::narrowed_table(&ctx, names, &schemas)
                 .await
                 .and_then(|table| table.aggregate(group, aggregate))
                 .map_err(QueryError::DataFusion)?;
@@ -1165,19 +1189,21 @@ impl SupertableReader {
             .and_then(|coerced| simplifier.simplify(coerced))
             .map_err(|e| QueryError::InvalidQuery(format!("may_match: {e}")))?;
         let provider = op_stats::suppressed(|| self.sql_provider());
-        self.statistics_keep_any(&provider, &predicate)
+        self.statistics_keep_any(&provider, schema.inner(), &predicate)
     }
 
     /// Whether some superfile survives the prune of `predicate`, coerced
-    /// and simplified: [`Self::may_match`]'s answer.
+    /// and simplified: [`Self::may_match`]'s answer. `schema` has at least the
+    /// columns it names.
     fn statistics_keep_any(
         &self,
         provider: &SupertableProvider,
+        schema: &SchemaRef,
         predicate: &Expr,
     ) -> Result<bool, QueryError> {
         let filters: Vec<Expr> = split_conjunction(predicate).into_iter().cloned().collect();
         let survivors = self
-            .block_on(provider.select_survivors(&filters))
+            .block_on(provider.survivors_over(schema, &filters))
             .map_err(QueryError::DataFusion)?;
         Ok(!survivors.is_empty())
     }
@@ -1204,6 +1230,10 @@ impl SupertableReader {
         filters: &[Expr],
     ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
         let provider = op_stats::suppressed(|| self.sql_provider());
+        let provider = match NamedColumns::of_exprs(filters) {
+            Some(names) => provider.narrowed(&names, &self.sql_schemas()),
+            None => provider,
+        };
         provider
             .select_survivors(filters)
             .await
@@ -1362,7 +1392,7 @@ impl SupertableReader {
         else {
             return Ok(false);
         };
-        Ok(!self.statistics_keep_any(provider, &predicate)?)
+        Ok(!self.statistics_keep_any(provider, schema.inner(), &predicate)?)
     }
 
     /// The scan's schema over the columns `predicates` read, and a
@@ -1377,7 +1407,8 @@ impl SupertableReader {
     ) -> Result<(Arc<DFSchema>, ExprSimplifier), QueryError> {
         let schemas = self.sql_schemas();
         let scan = Arc::clone(schemas.scan());
-        let read = scan_columns_read(|name| schemas.scan_column(name), predicates);
+        let columns = predicates.iter().flat_map(Expr::column_refs);
+        let read = schemas.scan_columns_named(columns.map(|column| column.name.as_str()));
         let schema = Arc::new(
             DFSchema::try_from(
                 scan.project(&read)
@@ -1402,13 +1433,14 @@ impl SupertableReader {
     async fn narrowed_table(
         ctx: &SessionContext,
         names: Option<NamedColumns>,
+        schemas: &SqlSchemas,
     ) -> Result<DataFrame, DataFusionError> {
         let table = ctx.table_provider(TABLE_NAME).await?;
         let (Some(names), Some(provider)) = (names, table.downcast_ref::<SupertableProvider>())
         else {
             return ctx.table(TABLE_NAME).await;
         };
-        let narrowed = provider.narrowed_copy(&names);
+        let narrowed = provider.narrowed_copy(&names, schemas);
         let schema = narrowed.schema();
         if !names.all_in(&schema) {
             return ctx.table(TABLE_NAME).await;
@@ -1429,8 +1461,9 @@ impl SupertableReader {
         let op_stats = op_stats::current();
         let collector = op_stats.clone();
         let names = NamedColumns::of_exprs(filter.iter().chain(&aggregates));
+        let schemas = self.sql_schemas();
         let drive = async move {
-            let df = Self::narrowed_table(&ctx, names)
+            let df = Self::narrowed_table(&ctx, names, &schemas)
                 .await
                 .and_then(|table| match filter {
                     Some(filter) => table.filter(filter),
@@ -1736,11 +1769,12 @@ impl SupertableReader {
         let id_column = self.options().id_column.clone();
         let names = NamedColumns::of_exprs([&expr]);
 
+        let schemas = self.sql_schemas();
         // Runs on this runtime's 16 MiB workers, as every statement does: predicate planning depth
         // must not hang on a caller's stack. The statement's task carries this op's collector for
         // the prune's counts and the statement's stop for the scan opens it starts.
         let drive = async move {
-            let df = Self::narrowed_table(&ctx, names)
+            let df = Self::narrowed_table(&ctx, names, &schemas)
                 .await
                 .map_err(QueryError::DataFusion)?
                 .filter(expr)
@@ -1788,7 +1822,7 @@ impl Supertable {
         };
         // A statement that can name only some columns plans over those.
         let provider = match columns {
-            Some(columns) => provider.narrowed(columns),
+            Some(columns) => provider.narrowed(columns, &reader.sql_schemas()),
             None => provider,
         };
         // Registering the table we just built is ours to get right.
@@ -1926,21 +1960,6 @@ fn count_where_name(i: usize) -> String {
     format!("count_{i}")
 }
 
-/// The indices of the columns `exprs` name, as `index_of` finds them in
-/// the schema they are planned against, in the schema's order. A name the
-/// schema does not hold is left out, for planning against the narrowed
-/// schema to report as it would against the whole one.
-fn scan_columns_read(index_of: impl Fn(&str) -> Option<usize>, exprs: &[Expr]) -> Vec<usize> {
-    let mut read: Vec<usize> = exprs
-        .iter()
-        .flat_map(Expr::column_refs)
-        .filter_map(|column| index_of(&column.name))
-        .collect();
-    read.sort_unstable();
-    read.dedup();
-    read
-}
-
 /// Whether `expr` reads another relation: an `IN`, `EXISTS`, `ANY`, `ALL` or
 /// scalar subquery anywhere in it.
 pub(crate) fn holds_subquery(expr: &Expr) -> bool {
@@ -2059,24 +2078,30 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
     use datafusion::{
         common::{Column, ScalarValue, Spans},
-        datasource::{MemTable, provider_as_source},
+        datasource::{
+            MemTable, listing::PartitionedFile, physical_plan::FileScanConfig, provider_as_source,
+            source::DataSourceExec,
+        },
         logical_expr::{
             Expr, LogicalPlan, LogicalPlanBuilder, Operator, Subquery,
             expr::{SetComparison, SetQuantifier},
         },
+        physical_plan::ExecutionPlan,
         prelude::{SessionContext, col, lit},
     };
     use tempfile::TempDir;
     use tokio::runtime::Runtime;
 
     use crate::{
-        InfinoError, QueryCancel, connect,
+        ConnectOptions, IndexSpec, InfinoError, KeepBetweenQueries, QueryCancel, connect,
+        connect_with,
         memory::ConnectionMemoryBudget,
         runtime_metrics::op_stats::with_op_stats,
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
             builder::{FtsConfig, VectorConfig},
             fts::{analysis::Stemmer, tokenize::MAX_TOKEN_CHARS},
+            json_paths::LEAF_PREFIX,
             vector::{distance::Metric, rerank_codec::RerankCodec},
         },
         supertable::{
@@ -2096,6 +2121,7 @@ mod tests {
                 text_match::register_text_match,
             },
             reader_cache::disk::{DiskCacheStore, HeapBudget},
+            schema::change::{FieldPatch, SchemaPatch},
         },
         test_helpers::default_disk_cache,
     };
@@ -2970,6 +2996,7 @@ mod tests {
                 .block_on(SupertableReader::narrowed_table(
                     &ctx,
                     NamedColumns::of_exprs([&expr]),
+                    &reader.sql_schemas(),
                 ))
                 .expect("table");
             let LogicalPlan::TableScan(scan) = planned.logical_plan().clone() else {
@@ -3078,6 +3105,143 @@ mod tests {
             Operator::Gt,
             SetQuantifier::Any,
         ))
+    }
+
+    /// The files `plan` scans.
+    fn scanned_files(plan: &Arc<dyn ExecutionPlan>) -> Vec<PartitionedFile> {
+        let own = plan
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+            .into_iter()
+            .flat_map(|config| &config.file_groups)
+            .flat_map(|group| group.files().to_vec());
+        own.chain(plan.children().into_iter().flat_map(scanned_files))
+            .collect()
+    }
+
+    #[test]
+    fn a_scan_reads_each_file_by_the_schema_its_reader_parsed() {
+        let table = three_rows_of_many_columns();
+        let reader = table.reader().expect("reader");
+        let ctx = reader.sql_session_context().expect("session");
+        let plan = reader
+            .block_on(async move {
+                ctx.table(TABLE_NAME)
+                    .await?
+                    .filter(col("rating").gt(lit(1_i64)))?
+                    .select_columns(&["rating"])?
+                    .create_physical_plan()
+                    .await
+            })
+            .expect("plan");
+        let files = scanned_files(&plan);
+        assert_eq!(files.len(), 1);
+        let schema = files[0].arrow_schema.as_ref().expect("the parsed schema");
+        // The statement reads `rating` alone; the file holds `category` too.
+        assert!(schema.field_with_name("category").is_ok(), "{schema:?}");
+    }
+
+    /// A JSON function on a path the files store typed reads the path's small column, never the
+    /// documents: the scan must read such a file by a schema that lists the typed columns.
+    #[test]
+    fn a_typed_json_path_is_read_from_its_own_column() {
+        const ROWS: i64 = 2_000;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("doc", DataType::LargeUtf8, true),
+        ]));
+        let docs: Vec<String> = (0..ROWS)
+            .map(|n| {
+                let pad: String = (0..40)
+                    .map(|i| format!("{:x}", (n * 40 + i).wrapping_mul(0x5851_F42D_4C95_7F2D)))
+                    .collect();
+                format!(r#"{{"f":{}.5,"pad":"{pad}"}}"#, n % 100)
+            })
+            .collect();
+        let text_bytes: usize = docs.iter().map(String::len).sum();
+        let dir = TempDir::new().expect("tempdir");
+        let db = connect_with(
+            dir.path().to_str().expect("utf8 path"),
+            ConnectOptions::new().with_keep_between_queries(KeepBetweenQueries::Metadata),
+        )
+        .expect("connect");
+        let table = db
+            .create_table("t", Arc::clone(&schema), IndexSpec::new().json_paths("doc"))
+            .expect("create");
+        table
+            .append(
+                &RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(0..ROWS)),
+                        Arc::new(LargeStringArray::from(docs)),
+                    ],
+                )
+                .expect("batch"),
+                None,
+            )
+            .expect("append");
+        let (rows, stats) = with_op_stats(|| {
+            db.query_sql(
+                "SELECT arrow_cast(sum(json_get_float(doc, 'f')), 'Int64') AS s \
+                     FROM t",
+            )
+            .expect("sum")
+        });
+        let sum: i64 = (0..ROWS).map(|n| n % 100).sum::<i64>() + ROWS / 2;
+        assert_eq!(
+            rows[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("sum")
+                .value(0),
+            sum
+        );
+        assert!(
+            stats.sql_page_bytes < text_bytes as u64 / 10,
+            "read {} bytes of pages, the documents hold {text_bytes}",
+            stats.sql_page_bytes
+        );
+    }
+
+    /// A column named as a file names its typed JSON paths, added after the
+    /// file was written, is null in that file's rows: the file's typed path is
+    /// not the column.
+    #[test]
+    fn a_column_named_like_a_typed_path_is_not_read_from_it() {
+        const ROWS: usize = 2_000;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "doc",
+            DataType::LargeUtf8,
+            true,
+        )]));
+        let docs = LargeStringArray::from_iter_values(
+            (0..ROWS).map(|n| format!(r#"{{"f":{n},"pad":"{}"}}"#, "x".repeat(400))),
+        );
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().to_str().expect("utf8 path");
+        let db = connect(path).expect("connect");
+        db.create_table("t", Arc::clone(&schema), IndexSpec::new().json_paths("doc"))
+            .expect("create")
+            .append(
+                &RecordBatch::try_new(schema, vec![Arc::new(docs)]).expect("batch"),
+                None,
+            )
+            .expect("append");
+        let added = FieldPatch::named(format!("{LEAF_PREFIX}0")).with_type(DataType::Int64);
+        db.apply_schema("t", &SchemaPatch::new(vec![added]), None)
+            .expect("add the column");
+        // One connection saw the table before the change, the other only after.
+        for db in [db, connect(path).expect("connect")] {
+            let sql = format!(
+                "SELECT COUNT(\"{LEAF_PREFIX}0\") AS held, SUM(json_get_int(doc, 'f')) AS s FROM t"
+            );
+            let rows = db.query_sql(&sql).expect("counts");
+            let value = |at: usize| rows[0].column(at).as_primitive::<Int64Type>().value(0);
+            assert_eq!(value(0), 0, "the column holds no value in the file");
+            assert_eq!(value(1), (0..ROWS as i64).sum::<i64>());
+        }
     }
 
     /// A correlated `ANY` subquery, which plans over every column, counts and resolves the rows

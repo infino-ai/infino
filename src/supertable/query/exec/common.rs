@@ -129,6 +129,7 @@ use crate::{
             json_functions::field_texts_of,
             provider::dictionary_walk_pays,
             read_ahead::BUDGET_SHARE_PERCENT,
+            sql::SqlSchemas,
             store_reader::StoreReader,
             superfile_reader::superfile_rows_tiered,
             vector::row_id_from_manifest_entry,
@@ -764,7 +765,8 @@ pub(crate) async fn resolve_hits_named(
     let names: &[&str] = projection.unwrap_or(&bare);
     // A field of a JSON column is read from that column, so the column is
     // what the hits are resolved for.
-    let (columns, fields) = field_projection(reader.manifest(), names, &output_schema)?;
+    let schemas = reader.sql_schemas();
+    let (columns, fields) = field_projection(reader.manifest(), names, &schemas)?;
     let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
     // Resolving a projected name to a column is caller-input validation, not
     // query execution: the single-table search methods run their own kernels
@@ -773,7 +775,8 @@ pub(crate) async fn resolve_hits_named(
     // failure. The same check runs early (before any search I/O) at the search
     // entry points via [`validate_projection`]; this call is the one source of
     // truth so the two never drift.
-    let indices = validate_projection(Some(&columns), id_column.as_str(), &output_schema)?;
+    let place = |name: &str| schemas.scored_column(name);
+    let indices = validate_projection(&columns, place, &output_schema)?;
     // Past name resolution, a failure is ours reading the projected columns;
     // keep it typed so a storage fault or budget refusal keeps its class.
     let batch = resolve_hits(reader, hits, &scalar_schema, &output_schema, Some(&indices))
@@ -791,17 +794,17 @@ pub(crate) async fn resolve_hits_named(
 fn field_projection(
     manifest: &ManifestSnapshot,
     names: &[&str],
-    output_schema: &SchemaRef,
+    schemas: &SqlSchemas,
 ) -> Result<(Vec<String>, Vec<Option<JsonField>>), QueryError> {
     let mut columns = Vec::with_capacity(names.len());
     let mut fields = Vec::with_capacity(names.len());
     for &name in names {
-        let field = match output_schema.index_of(name) {
-            Ok(_) => None,
-            Err(_) => JsonField::resolve(manifest, name)?,
+        let field = match schemas.scored_column(name) {
+            Some(_) => None,
+            None => JsonField::resolve(manifest, name)?,
         };
         if let Some(field) = &field
-            && output_schema.index_of(&field.column).is_err()
+            && schemas.scored_column(&field.column).is_none()
         {
             return Err(QueryError::InvalidQuery(format!(
                 "'{name}': the JSON column '{}' holds no stored text to read the field from",
@@ -859,8 +862,7 @@ fn with_fields(
 
 /// Resolve each projected column name to its index in the search output
 /// schema, erroring with [`unknown_column_message`] on the first name the
-/// output does not carry. `projection` of `None` is the engine-native
-/// `_id` + `score` result, whose names are always resolvable.
+/// output does not carry. `index_of` finds a name in `output_schema`.
 ///
 /// This is the single source of truth for projection-name validation. It
 /// runs at output-materialization time inside [`resolve_hits_named`], and —
@@ -871,22 +873,16 @@ fn with_fields(
 /// ([`output_schema_with_score`] over the stored scalar schema), so the
 /// early check touches no object storage.
 pub(crate) fn validate_projection(
-    projection: Option<&[&str]>,
-    id_column: &str,
+    names: &[&str],
+    index_of: impl Fn(&str) -> Option<usize>,
     output_schema: &SchemaRef,
 ) -> Result<Vec<usize>, QueryError> {
-    // `None` decodes `_id` + `score` only; both are always resolvable.
-    let bare: [&str; 2] = [id_column, SCORE_COLUMN];
-    let names: &[&str] = match projection {
-        Some(names) => names,
-        None => &bare,
-    };
     names
         .iter()
         .map(|name| {
-            output_schema
-                .index_of(name)
-                .map_err(|_| QueryError::InvalidQuery(unknown_column_message(name, output_schema)))
+            index_of(name).ok_or_else(|| {
+                QueryError::InvalidQuery(unknown_column_message(name, output_schema))
+            })
         })
         .collect()
 }
@@ -925,9 +921,10 @@ impl SupertableReader {
         let id_column = self.options().id_column.as_str();
         let bare: [&str; 2] = [id_column, SCORE_COLUMN];
         let names: &[&str] = projection.unwrap_or(&bare);
-        let (columns, _) = field_projection(self.manifest(), names, &output_schema)?;
+        let schemas = self.sql_schemas();
+        let (columns, _) = field_projection(self.manifest(), names, &schemas)?;
         let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
-        validate_projection(Some(&columns), id_column, &output_schema)?;
+        validate_projection(&columns, |name| schemas.scored_column(name), &output_schema)?;
         Ok(())
     }
 }
@@ -1946,7 +1943,7 @@ async fn resolve_columns(
     // disk-cache cold fetches), so overlapping them is the right
     // model and they cost ~microseconds when warm.
     let manifest = reader.manifest();
-    let out_schema = hit_output_schema(&manifest.stored_schema(), names)?;
+    let out_schema = hit_schema(reader, names)?;
     let decoded_cache = reader.decoded_scalar_cache();
     let schema_id = manifest.table_schema().schema_id();
     let mut slots: Vec<Option<RecordBatch>> = vec![None; seg_order.len()];
@@ -2317,13 +2314,31 @@ async fn read_row_group_byte_source(
 /// The fields a hit batch carries for `names`, in that order: the table's
 /// stored columns, which is the shape every adapted file reads into.
 pub(crate) fn hit_output_schema(stored: &Schema, names: &[&str]) -> DfResult<SchemaRef> {
+    fields_named(stored, names, |name| stored.index_of(name).ok())
+}
+
+/// [`hit_output_schema`] of the table `reader` reads, each name found
+/// without a walk over the table's columns.
+fn hit_schema(reader: &SupertableReader, names: &[&str]) -> DfResult<SchemaRef> {
+    let schemas = reader.sql_schemas();
+    fields_named(&reader.manifest().stored_schema(), names, |name| {
+        schemas.scan_column(name)
+    })
+}
+
+/// The fields of `stored` that `names` name, in that order; `index_of` finds
+/// a name in it.
+fn fields_named(
+    stored: &Schema,
+    names: &[&str],
+    index_of: impl Fn(&str) -> Option<usize>,
+) -> DfResult<SchemaRef> {
     let fields = names
         .iter()
         .map(|name| {
-            stored
-                .field_with_name(name)
-                .map(|f| Arc::new(f.clone()))
-                .map_err(|_| DataFusionError::Execution(format!("unknown column {name}")))
+            index_of(name)
+                .map(|at| Arc::clone(&stored.fields()[at]))
+                .ok_or_else(|| DataFusionError::Execution(format!("unknown column {name}")))
         })
         .collect::<DfResult<Vec<_>>>()?;
     Ok(Arc::new(Schema::new(fields)))
@@ -3038,6 +3053,8 @@ async fn take_prefetched(
             len: reader.byte_source().size(),
             spans: prefetched.clone(),
         };
+        let kept = reader.kept_arrow_footer(&metadata);
+        let newly_resolved = kept.is_none();
         let (metadata, schema, n_docs) = (
             Arc::clone(&metadata),
             Arc::clone(reader.schema()),
@@ -3052,12 +3069,33 @@ async fn take_prefetched(
                 rows,
                 whole,
             };
-            take_rows_prefetched(chunks, metadata, &schema, n_docs, hits, &ids, &names)
+            let resolved = match kept {
+                Some(kept) => kept,
+                None => {
+                    let options = ArrowReaderOptions::new().with_schema(Arc::clone(&schema));
+                    ArrowReaderMetadata::try_new(metadata, options).map_err(QueryError::store)?
+                }
+            };
+            take_rows_prefetched(
+                chunks,
+                resolved.clone(),
+                &schema,
+                n_docs,
+                hits,
+                &ids,
+                &names,
+            )
+            .map(|batch| (batch, resolved))
         })
         .await
         .map_err(QueryError::internal)?;
         match decoded {
-            Ok(batch) => return Ok(batch),
+            Ok((batch, resolved)) => {
+                if newly_resolved {
+                    reader.keep_arrow_footer(resolved);
+                }
+                return Ok(batch);
+            }
             // A read outside the prefetch: decode through the source, which
             // still serves the prefetched spans from memory.
             Err(error) => {
@@ -3142,7 +3180,7 @@ struct HitRowGroups {
 /// half of a prefetched take.
 fn take_rows_prefetched(
     chunks: PrefetchedChunks,
-    metadata: Arc<ParquetMetaData>,
+    metadata: ArrowReaderMetadata,
     file_schema: &SchemaRef,
     n_docs: u64,
     hits: HitRowGroups,
@@ -3157,8 +3195,6 @@ fn take_rows_prefetched(
     // its dictionary page, which the prefetch leaves out.
     let (_, selection) = row_selection_for_ids(&hits.rows);
     let policy = take_selection_policy(hits.whole, file_schema, &plan.col_indices);
-    let metadata = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new())
-        .map_err(QueryError::store)?;
     let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(chunks, metadata);
     let mask = ProjectionMask::roots(builder.parquet_schema(), plan.col_indices.iter().copied());
     let batches: Vec<RecordBatch> = builder
@@ -3431,8 +3467,10 @@ mod tests {
         time::Duration,
     };
 
-    use arrow_array::{Array, FixedSizeListArray, Int64Array, LargeStringArray, StructArray};
-    use arrow_schema::Field;
+    use arrow_array::{
+        Array, FixedSizeListArray, Int64Array, LargeStringArray, StructArray, new_null_array,
+    };
+    use arrow_schema::{Field, Fields, TimeUnit};
     use async_trait::async_trait;
     use bytes::Bytes;
     use datafusion::{
@@ -3745,6 +3783,12 @@ mod tests {
         );
     }
 
+    /// `metadata` with its columns typed as `schema` types them.
+    fn typed_as(metadata: Arc<ParquetMetaData>, schema: &SchemaRef) -> ArrowReaderMetadata {
+        let options = ArrowReaderOptions::new().with_schema(Arc::clone(schema));
+        ArrowReaderMetadata::try_new(metadata, options).expect("types")
+    }
+
     /// `bytes` held only at `prefetch`'s spans, as a prefetched decode reads
     /// them.
     fn chunks_of(bytes: &Bytes, prefetch: &TakePrefetch) -> PrefetchedChunks {
@@ -3832,7 +3876,7 @@ mod tests {
         assert_eq!(prefetch.row_groups, vec![0, 2]);
         let got = take_rows_prefetched(
             chunks_of(&bytes, &prefetch),
-            metadata,
+            typed_as(metadata, &schema),
             &schema,
             300,
             hits_of(&prefetch),
@@ -3883,7 +3927,7 @@ mod tests {
         let chunks = chunks_of(&bytes, &prefetch);
         let got = take_rows_prefetched(
             chunks,
-            metadata,
+            typed_as(metadata, &schema),
             &schema,
             1000,
             hits_of(&prefetch),
@@ -3900,6 +3944,115 @@ mod tests {
                 .values(),
             want.as_slice()
         );
+    }
+
+    /// A prefetched take reads by the schema the file's reader parsed, never the footer's own copy
+    /// (taken out here), and every column type and its field metadata reads back as written.
+    #[test]
+    fn a_prefetched_take_reads_every_type_by_the_schema_it_is_handed() {
+        let item = Arc::new(Field::new("item", DataType::LargeUtf8, true));
+        let point = Fields::from(vec![
+            Field::new("x", DataType::Float32, false),
+            Field::new("tag", DataType::Utf8View, true),
+        ]);
+        let entries = Fields::from(vec![
+            Field::new("keys", DataType::Utf8, false),
+            Field::new("values", DataType::Int16, true),
+        ]);
+        let types = [
+            DataType::Int8,
+            DataType::UInt32,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::LargeBinary,
+            DataType::FixedSizeBinary(3),
+            DataType::Date64,
+            DataType::Time64(TimeUnit::Nanosecond),
+            DataType::Timestamp(TimeUnit::Second, Some("+05:30".into())),
+            DataType::Duration(TimeUnit::Millisecond),
+            DataType::Decimal128(38, 0),
+            DataType::Decimal256(50, 2),
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            DataType::List(Arc::clone(&item)),
+            DataType::LargeList(Arc::clone(&item)),
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 4),
+            DataType::Struct(point),
+            DataType::Map(
+                Arc::new(Field::new("entries", DataType::Struct(entries), false)),
+                false,
+            ),
+        ];
+        let fields: Vec<Field> = types
+            .into_iter()
+            .enumerate()
+            .map(|(i, data_type)| {
+                Field::new(format!("c{i}"), data_type, true)
+                    .with_metadata([("note".to_string(), format!("m{i}"))])
+            })
+            .collect();
+        let schema = Arc::new(Schema::new(fields));
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| new_null_array(field.data_type(), 4))
+            .collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
+        let mut bytes = Vec::new();
+        let mut writer =
+            ArrowWriter::try_new(&mut bytes, Arc::clone(&schema), None).expect("writer");
+        writer.write(&batch).expect("write");
+        writer.close().expect("close");
+        let bytes = Bytes::from(bytes);
+        let metadata = Arc::new(
+            ParquetMetaDataReader::new()
+                .with_page_index_policy(PageIndexPolicy::Required)
+                .parse_and_finish(&bytes)
+                .expect("metadata"),
+        );
+        let parsed = Arc::clone(
+            ArrowReaderMetadata::try_new(Arc::clone(&metadata), ArrowReaderOptions::new())
+                .expect("the reader's parse")
+                .schema(),
+        );
+        let own = metadata.file_metadata();
+        let bare = Arc::new(ParquetMetaData::new(
+            FileMetaData::new(
+                own.version(),
+                own.num_rows(),
+                None,
+                None,
+                own.schema_descr_ptr(),
+                own.column_orders().cloned(),
+            ),
+            metadata.row_groups().to_vec(),
+        ));
+        let names: Vec<&str> = parsed.fields().iter().map(|f| f.name().as_str()).collect();
+        let roots: Vec<usize> = (0..names.len()).collect();
+        let prefetch = take_prefetch_spans(
+            &metadata,
+            &[0, 2],
+            &roots,
+            TAKE_PREFETCH_MAX_BYTES,
+            u64::MAX,
+        )
+        .expect("spans");
+        for metadata in [metadata, bare] {
+            let got = take_rows_prefetched(
+                PrefetchedChunks {
+                    len: bytes.len() as u64,
+                    spans: vec![(0..bytes.len() as u64, bytes.clone())],
+                },
+                typed_as(metadata, &parsed),
+                &parsed,
+                4,
+                hits_of(&prefetch),
+                &[0, 2],
+                &names,
+            )
+            .expect("decodes by the schema handed over");
+            assert_eq!(got.num_rows(), 2);
+            assert_eq!(got.schema().fields(), schema.fields());
+        }
     }
 
     /// A take whose rows skip a whole row group decodes from its prefetch
@@ -3954,7 +4107,7 @@ mod tests {
         let chunks = chunks_of(&bytes, &prefetch);
         let got = take_rows_prefetched(
             chunks,
-            metadata,
+            typed_as(metadata, &schema),
             &schema,
             300,
             hits_of(&prefetch),
@@ -4196,19 +4349,20 @@ mod tests {
             Field::new("_id", DataType::Int64, false),
             Field::new("title", DataType::LargeUtf8, false),
         ])));
+        let index_of = |name: &str| output_schema.index_of(name).ok();
         // score is appended after _id (0) and title (1).
         assert_eq!(
-            validate_projection(None, "_id", &output_schema).expect("default is valid"),
+            validate_projection(&["_id", "score"], index_of, &output_schema).expect("valid"),
             vec![0, 2],
-            "None resolves to the engine-native _id + score pair"
+            "the engine-native _id + score pair resolves"
         );
         assert_eq!(
-            validate_projection(Some(&["title", "_id", "score"]), "_id", &output_schema)
+            validate_projection(&["title", "_id", "score"], index_of, &output_schema)
                 .expect("known columns resolve"),
             vec![1, 0, 2],
             "known names resolve to their output-schema indices in order"
         );
-        let err = validate_projection(Some(&["title", "nope"]), "_id", &output_schema)
+        let err = validate_projection(&["title", "nope"], index_of, &output_schema)
             .expect_err("an unknown projected column must error");
         assert!(
             matches!(err, QueryError::InvalidQuery(_)),
