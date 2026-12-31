@@ -115,7 +115,10 @@ use super::{
 use crate::utils::terms::TermDictBuilder;
 use crate::{
     superfile::format::checksum::crc32c,
-    supertable::manifest::{part::ContentHash, term_range::prefix_upper_bound},
+    supertable::manifest::{
+        part::ContentHash,
+        term_range::{prefix_overlaps_range, prefix_upper_bound},
+    },
     utils::{
         bytes::{u32_le_at, u64_le_at},
         terms::{AscendingLookup, BlockIndex, DictEntry, TermBlocks, for_each_in_block},
@@ -754,19 +757,39 @@ impl Root {
     ) -> impl Iterator<Item = (u32, &'a SliceRef)> {
         let upper = prefix_upper_bound(prefix);
         self.layers.iter().flat_map(move |seg| {
-            let start = seg
-                .slices
-                .partition_point(|s| s.last_key.as_slice() < prefix);
-            let upper = upper.clone();
-            seg.slices[start..]
-                .iter()
-                .take_while(move |s| match &upper {
-                    Some(u) => s.first_key.as_slice() < u.as_slice(),
-                    None => true,
-                })
-                .map(move |s| (seg.base, s))
+            let window = prefix_window(
+                &seg.slices,
+                |s| (s.first_key.as_slice(), s.last_key.as_slice()),
+                prefix,
+                upper.as_deref(),
+            );
+            seg.slices[window].iter().map(move |s| (seg.base, s))
         })
     }
+}
+
+/// The run of `slices` whose key ranges can hold a term starting with
+/// `prefix`, given its [`prefix_upper_bound`] `upper`. `keys` gives a
+/// slice's first and last key; the slices ascend by both, as a layer's do.
+///
+/// A binary search on last keys finds the run's start and a scan of first
+/// keys its end, so a query reads only the slices
+/// [`prefix_overlaps_range`] keeps, without asking it of each.
+fn prefix_window<T>(
+    slices: &[T],
+    keys: impl Fn(&T) -> (&[u8], &[u8]),
+    prefix: &[u8],
+    upper: Option<&[u8]>,
+) -> Range<usize> {
+    let start = slices.partition_point(|s| keys(s).1 < prefix);
+    let len = slices[start..]
+        .iter()
+        .take_while(|s| {
+            let (first, last) = keys(s);
+            prefix_overlaps_range(prefix, upper, first, last)
+        })
+        .count();
+    start..start + len
 }
 
 /// Append one posting to a run.
@@ -2936,3 +2959,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(kani)]
+mod proofs;
