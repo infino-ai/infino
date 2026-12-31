@@ -6418,6 +6418,7 @@ mod tests {
     #[test]
     fn a_statement_outlives_a_drop_of_its_second_table() {
         const RUNS: u64 = 60;
+        const ROWS: usize = 100;
         const DROP_STEP: Duration = Duration::from_micros(150);
         // A fuzzy `text_match` reads the table's terms once the statement is
         // planned, and `*` keeps the tables from being registered twice.
@@ -6428,7 +6429,7 @@ mod tests {
             for name in ["a", "z"] {
                 conn.create_table(name, schema_id_title(), IndexSpec::new().fts("title"))
                     .expect("create")
-                    .append(&build_title_batch(&["common words"; 100]), None)
+                    .append(&build_title_batch(&["common words"; ROWS]), None)
                     .expect("append");
             }
             let answer = thread::scope(|scope| {
@@ -6437,11 +6438,16 @@ mod tests {
                 conn.drop_table("z", false).expect("drop");
                 running.join().expect("no panic")
             });
-            if let Err(error) = answer {
-                assert!(
+            match answer {
+                // Every row of one table joins every row of the other.
+                Ok(batches) => {
+                    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                    assert_eq!(rows, ROWS * ROWS, "run {run}");
+                }
+                Err(error) => assert!(
                     error.to_string().contains("not found"),
                     "run {run}: {error}"
-                );
+                ),
             }
         }
     }
