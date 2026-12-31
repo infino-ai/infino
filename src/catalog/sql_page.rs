@@ -249,7 +249,8 @@ pub(crate) fn unordered_page(statement: &DFStatement, normalize: bool) -> Option
         table: normalizer.normalize(table.clone()),
         columns,
         predicate: selection.clone(),
-        limit: limit.parse().ok()?,
+        // The planner refuses a count past an `i64`.
+        limit: usize::try_from(limit.parse::<i64>().ok()?).ok()?,
     })
 }
 
