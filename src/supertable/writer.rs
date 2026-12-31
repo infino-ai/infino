@@ -2272,10 +2272,9 @@ impl SupertableWriter {
     /// crosses the configured threshold (or returns immediately
     /// if `commit_threshold_size_mb == 0`).
     ///
-    /// A failed flush keeps the buffered rows for the next one, except
-    /// `BuildError::OutcomeUnknown`: those rows may be in the table, so
-    /// every row buffered since the last commit is dropped, including
-    /// batches earlier calls accepted.
+    /// A failed flush keeps the buffered rows, except on
+    /// `BuildError::OutcomeUnknown`, which drops every row buffered since the
+    /// last commit, since they may be in the table.
     ///
     /// The supplied batch's schema must match the table's user schema —
     /// i.e., it must NOT contain the id column. This method injects the
@@ -2727,10 +2726,9 @@ impl SupertableWriter {
     /// supertable open completes the listed WALs if this
     /// process dies before retrying.
     ///
-    /// A failed append flush keeps the buffered rows, except one that
-    /// cannot tell whether it published (`BuildError::OutcomeUnknown`):
-    /// those rows may be in the table, so they are dropped rather than
-    /// published a second time by the next commit.
+    /// A failed append flush keeps the buffered rows, except on
+    /// `BuildError::OutcomeUnknown`, which drops them, since they may be in
+    /// the table.
     ///
     /// [`CommitResult`]: crate::supertable::mutations::CommitResult
     /// [`MutationStats`]: crate::supertable::mutations::MutationStats
@@ -3328,7 +3326,7 @@ impl SupertableWriter {
         // `commit_appends_with_taken_buffer`).
         let live = self.live.take();
         // Take the buffer so a concurrent append can't observe a half-drained
-        // state, but keep the batches for restore on a later failure (S9).
+        // state, but keep the batches for restore on any later failure (S9).
         let taken = self.take_buffer();
 
         match self.commit_appends_rebuilding(&taken.batches, stem, live, taken.scratch()) {
@@ -3348,10 +3346,8 @@ impl SupertableWriter {
                 }
                 Ok(())
             }
-            // The rows may be in the table, and the caller is told so. Kept
-            // for the next flush, they would be published a second time if
-            // they are, with no retry of the caller's: the caller decides.
-            // Not counted as ingested, since they may not be.
+            // The rows may be in the table: kept, the next flush would publish
+            // them twice. The caller is told and decides.
             Err(e @ BuildError::OutcomeUnknown(_)) => {
                 self.live_disabled = false;
                 Err(e)
@@ -3378,10 +3374,8 @@ impl SupertableWriter {
         }
     }
 
-    /// Put back the source label a failed flush took, if the flush kept its
-    /// rows for a later one: the label belongs to those rows. A flush that
-    /// could not tell whether it published drops its rows, and the label
-    /// with them.
+    /// Put back the source label a failed flush took, only if the flush kept
+    /// the rows it names.
     fn keep_stem_with_kept_rows(&mut self, stem: Option<String>) {
         if !self.buffer.is_empty() {
             self.pending_stem = stem;
@@ -26784,17 +26778,28 @@ mod tests {
         assert!(matches!(err, InfinoError::PermissionDenied(_)), "{err:?}");
     }
 
-    /// A table whose next pointer write fails, after landing when `landed`
-    /// is set, with `peers` appends published by another handle before the
-    /// commit reads the pointer back: a commit without a token that lands and
-    /// is built on, or is stepped over. When `unreadable` is set, the first
-    /// peer's list cannot be read. The handle flushes past
-    /// [`FLUSH_THRESHOLD_MB`]. Returns the directory, the plain storage and
-    /// the faulted handle.
+    /// Whether a faulted pointer write landed before its error came back.
+    #[derive(Clone, Copy)]
+    enum PointerWrite {
+        Landed,
+        NotLanded,
+    }
+
+    /// Whether the first peer list a commit's history check reads can be read.
+    #[derive(Clone, Copy)]
+    enum PeerList {
+        Readable,
+        Unreadable,
+    }
+
+    /// A table whose next pointer write fails as `write` says, with `peers`
+    /// appends published by another handle before the commit reads the
+    /// pointer back. The handle flushes past [`FLUSH_THRESHOLD_MB`]. Returns
+    /// the directory, the plain storage and the faulted handle.
     fn peers_publish_after_a_failed_pointer_write(
-        landed: bool,
+        write: PointerWrite,
         peers: usize,
-        unreadable: bool,
+        first_peer_list: PeerList,
     ) -> (TempDir, Arc<dyn StorageProvider>, Supertable) {
         let directory = TempDir::new().expect("tempdir");
         let local: Arc<dyn StorageProvider> =
@@ -26807,10 +26812,9 @@ mod tests {
         )
         .expect("open");
         let attempted = st.inner().manifest.load().get_next_manifest_id();
-        let kind = if landed {
-            FaultKind::LandedThenFailed
-        } else {
-            FaultKind::Transient
+        let kind = match write {
+            PointerWrite::Landed => FaultKind::LandedThenFailed,
+            PointerWrite::NotLanded => FaultKind::Transient,
         };
         faults.fail_with(kind, FaultOp::PutIfMatch, POINTER_PATH, 1);
         let armed = Arc::clone(&faults);
@@ -26828,7 +26832,7 @@ mod tests {
                 })
                 .join()
                 .expect("peer thread");
-                if unreadable {
+                if matches!(first_peer_list, PeerList::Unreadable) {
                     hooked.fail(FaultOp::Get, &manifest_uri(attempted + 1), usize::MAX);
                 }
             });
@@ -26843,7 +26847,8 @@ mod tests {
         // the peer's list. The peer's list was built on this commit's, so the
         // append landed and returns `Ok`: an error would have the caller
         // write the rows again.
-        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(true, 1, false);
+        let (_directory, local, st) =
+            peers_publish_after_a_failed_pointer_write(PointerWrite::Landed, 1, PeerList::Readable);
         st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
             .expect("an append that landed returns Ok");
         let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
@@ -26856,7 +26861,11 @@ mod tests {
         // the read-back, stepping past this commit's unpublished list. The
         // peer's list was built on an older one, so the append did not land:
         // its storage error stands, and a retry is what the caller needs.
-        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(false, 1, false);
+        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(
+            PointerWrite::NotLanded,
+            1,
+            PeerList::Readable,
+        );
         let err = st
             .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
             .expect_err("the append did not land");
@@ -26890,7 +26899,11 @@ mod tests {
         // unknown. The writer drops the rows rather than keeping them for
         // its next flush, which would publish them a second time: the caller
         // was told they may be in the table.
-        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(true, 2, true);
+        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(
+            PointerWrite::Landed,
+            2,
+            PeerList::Unreadable,
+        );
         let mut writer = st.writer().expect("writer");
         writer
             .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
@@ -26909,7 +26922,11 @@ mod tests {
         // As above, through the flush an append past the threshold makes,
         // for named rows: the rows and their source name are dropped, so the
         // next commit publishes neither.
-        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(true, 2, true);
+        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(
+            PointerWrite::Landed,
+            2,
+            PeerList::Unreadable,
+        );
         let mut writer = st.writer().expect("writer");
         let err = writer
             .append_named(&build_simple_batch(0, PAST_THRESHOLD_ROWS), "loader")
