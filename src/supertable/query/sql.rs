@@ -774,25 +774,35 @@ pub(crate) fn sql_session_context(
 pub(crate) struct SessionTemplate(OnceLock<SessionState>);
 
 impl SessionTemplate {
-    /// A context for one statement, as [`sql_session_context`] builds it,
-    /// with an empty catalog of its own. `budget` and `spill` are the same
+    /// The session every statement's context is copied from, for what reads
+    /// a statement and registers nothing. `budget` and `spill` are the same
     /// on every call to one template (its connection's, or its table's), so
     /// the first call's build serves them all.
-    pub(crate) fn context(
+    pub(crate) fn state(
         &self,
         budget: &Arc<ConnectionMemoryBudget>,
         spill: Option<&SqlSpill>,
-    ) -> Result<SessionContext, DataFusionError> {
-        let template = match self.0.get() {
+    ) -> Result<&SessionState, DataFusionError> {
+        Ok(match self.0.get() {
             Some(template) => template,
             None => {
                 let built = sql_session_context(budget, spill)?.state();
                 self.0.get_or_init(|| built)
             }
-        };
+        })
+    }
+
+    /// A context for one statement, as [`sql_session_context`] builds it,
+    /// with an empty catalog of its own. `budget` and `spill` are those of
+    /// [`Self::state`].
+    pub(crate) fn context(
+        &self,
+        budget: &Arc<ConnectionMemoryBudget>,
+        spill: Option<&SqlSpill>,
+    ) -> Result<SessionContext, DataFusionError> {
         // A copy of the template shares its catalog list: a fresh list, with
         // the default catalog and schema the template was built with.
-        let mut state = template.clone();
+        let mut state = self.state(budget, spill)?.clone();
         let catalogs = MemoryCatalogProviderList::new();
         let default_catalog = SessionStateDefaults::default_catalog(
             state.config(),
@@ -1886,39 +1896,28 @@ impl SupertableReader {
 
         self.block_on_statement(collector, drive)
     }
-}
 
-impl Supertable {
-    /// Register this supertable's pushdown-aware provider into `ctx`
-    /// under `name`, applying the read-consistency policy first. The
-    /// catalog's multi-table [`Connection::query_sql`] calls this once
-    /// per referenced table. Returns the pinned reader so the caller can
-    /// later wire the same snapshot into search TVFs.
+    /// Register this reader's pushdown-aware provider into `ctx` under
+    /// `name`: what a statement reads its snapshot through.
     ///
     /// With `declared_types` the provider plans against the column types the
     /// table declares rather than the string views the scan reads, so a
-    /// statement showing the columns reports what the table holds.
-    ///
-    /// [`Connection::query_sql`]: crate::Connection::query_sql
+    /// statement showing the columns reports what the table holds. With
+    /// `columns` it plans over those alone.
     pub(crate) fn register_into(
         &self,
         ctx: &SessionContext,
         name: &str,
         declared_types: bool,
         columns: Option<&NamedColumns>,
-    ) -> Result<Arc<SupertableReader>, QueryError> {
-        // `reader()` applies the read-consistency freshness check itself (and,
-        // under Strong, fails rather than serving a stale snapshot), so no
-        // separate `ensure_fresh` call is needed here.
-        let reader = Arc::new(self.reader().map_err(QueryError::ManifestLoad)?);
+    ) -> Result<(), QueryError> {
         let provider = match declared_types {
-            true => reader.declared_sql_provider(),
+            true => self.declared_sql_provider(),
             // Provider scans the cached string-viewed schema.
-            false => reader.sql_provider(),
+            false => self.sql_provider(),
         };
-        // A statement that can name only some columns plans over those.
         let provider = match columns {
-            Some(columns) => provider.narrowed(columns, &reader.sql_schemas()),
+            Some(columns) => provider.narrowed(columns, &self.sql_schemas()),
             None => provider,
         };
         // Registering the table we just built is ours to get right.
@@ -1926,9 +1925,11 @@ impl Supertable {
         // `Docs`. A `&str` is parsed as SQL, which would fold it to `docs`.
         ctx.register_table(TableReference::bare(name), Arc::new(provider))
             .map_err(QueryError::internal)?;
-        Ok(reader)
+        Ok(())
     }
+}
 
+impl Supertable {
     /// `column`'s live rows grouped by value over the current snapshot —
     /// see [`SupertableReader::value_counts`].
     pub fn value_counts(&self, column: &str) -> Result<RecordBatch, InfinoError> {
