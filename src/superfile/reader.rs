@@ -1921,8 +1921,8 @@ impl SuperfileReader {
         /// `column`, in the dictionary's order, with what it records of each
         /// ([`PathSummary`]). `None` when the superfile keeps no dictionary
         /// for the column: the column stores no paths typed, or none of the
-        /// superfile's rows holds a path. A dictionary that cannot be read
-        /// is an error.
+        /// superfile's rows holds a path. A directory or a block of the
+        /// column that cannot be read is an error.
         #[cfg(any(test, feature = "test-helpers"))]
         async fn json_path_summaries(
             &self,
@@ -1943,8 +1943,11 @@ impl SuperfileReader {
             let malformed = |error: json_paths::Malformed| ReadError::Malformed(error.to_string());
             let head = self.paths_region_bytes(loc, 0..loc.directory_len).await?;
             let directory = PathsDirectory::parse(&head).map_err(malformed)?;
-            if directory.column(field_id.0).is_none() {
+            let Some(totals) = directory.column(field_id.0) else {
                 return Ok(None);
+            };
+            if totals.paths == 0 {
+                return Ok(Some(Vec::new()));
             }
             let Some(blocks) = directory.column_range(field_id.0) else {
                 return Ok(Some(Vec::new()));

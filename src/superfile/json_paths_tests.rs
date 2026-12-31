@@ -1006,7 +1006,10 @@ fn summaries_of_a_column_read_only_its_blocks() {
         assert_eq!(found.len(), paths, "{name}");
         assert_eq!(found, want, "{name}");
 
+        let at = offset as u64;
+        let head = at..at + directory_len as u64;
         if paths == 0 {
+            assert_eq!(reads, [head], "{name}");
             continue;
         }
 
@@ -1016,14 +1019,9 @@ fn summaries_of_a_column_read_only_its_blocks() {
         let first = all.iter().position(|e| e.field_id == id).expect("listed");
         let start = &directory.blocks[first.saturating_sub(1) / BLOCK_ENTRIES];
         let last = &directory.blocks[(first + paths - 1) / BLOCK_ENTRIES];
-        let at = offset as u64;
         let end = last.offset + u64::from(last.length);
         assert!(end <= typed.start, "{name}");
-        assert_eq!(
-            reads,
-            [at..at + directory_len as u64, at + start.offset..at + end],
-            "{name}"
-        );
+        assert_eq!(reads, [head, at + start.offset..at + end], "{name}");
         let read: u64 = reads.iter().map(|r| r.end - r.start).sum();
         assert!(read < typed.end - typed.start, "{name}: {read} bytes read");
     }
