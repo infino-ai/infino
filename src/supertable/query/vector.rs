@@ -132,7 +132,7 @@ use crate::{
     },
     supertable::{
         SupertableOptions,
-        error::QueryError,
+        error::{BuildError, QueryError},
         handle::{Supertable, SupertableReader},
         manifest::{
             CellVectorSummary, ManifestSnapshot, RABITQ_ADMIT_CELL_SHORTLIST_FRACTION,
@@ -1433,6 +1433,19 @@ impl FineAssignRouter {
             .map(|(_, cell)| cell)
     }
 
+    /// The live cell holding the centroid nearest `q` (metric-prepared), found
+    /// by scoring every one. Serves a row whose graph walk met no live cell.
+    fn nearest_cell_by_scan(&self, q: &[f32], n_cent: usize) -> Option<u32> {
+        let scorer = &self.router.graph.scorer;
+        let prepared = scorer.prepare(q);
+        (0u32..)
+            .zip(&self.node_to_cell)
+            .filter(|&(_, &cell)| (cell as usize) < n_cent)
+            .map(|(node, &cell)| (scorer.score(&prepared, node), cell))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, cell)| cell)
+    }
+
     /// The fine centroids cell `cell` already holds, as stored (not
     /// metric-prepared), each distinct centroid once; `None` when it holds none.
     pub(crate) fn existing_cell_centroids(&self, cell: u32) -> Option<Vec<f32>> {
@@ -1474,10 +1487,11 @@ impl FineAssignRouter {
     /// Voronoi-boundary margins (comparable in the shared replica budget) and
     /// the closure distance gate is applied — not raw HNSW score gaps.
     ///
-    /// `None` when no walked node resolves to a valid cell, so the caller falls
-    /// back to the coarse cell grid. Thread-safe: the HNSW search and the
-    /// `clusters` reads are read-only per call, so this runs under the writer
-    /// pool. With [`signs`](Self::signs) only the primary is found.
+    /// A row whose walk meets no valid cell takes the nearest one by a scan.
+    /// `None` only when no node of the graph has a valid cell. Thread-safe: the
+    /// HNSW search and the `clusters` reads are read-only per call, so this runs
+    /// under the writer pool. With [`signs`](Self::signs) only the primary is
+    /// found.
     pub(crate) fn assign_row_to_cells(
         &self,
         clusters: &crate::supertable::manifest::ClusterCentroids,
@@ -1489,7 +1503,10 @@ impl FineAssignRouter {
         let mut q = vector.to_vec();
         gfc_prepare_for_metric(graph.metric, &mut q);
         if let Some(signs) = &self.signs {
-            let cell = self.nearest_cell(signs, &q, clusters.n_cent as usize)?;
+            let n_cent = clusters.n_cent as usize;
+            let cell = self
+                .nearest_cell(signs, &q, n_cent)
+                .or_else(|| self.nearest_cell_by_scan(&q, n_cent))?;
             let ranked = [(cell, clusters.score_one(metric, cell as usize, vector))];
             return Some(boundary_from_ranked(clusters, metric, &ranked));
         }
@@ -1515,6 +1532,9 @@ impl FineAssignRouter {
             if cells.len() == REPLICA_CLOSURE_MAX_REPLICAS + 1 {
                 break;
             }
+        }
+        if cells.is_empty() {
+            cells.push(self.nearest_cell_by_scan(&q, n_cent)?);
         }
         let (&primary, rest) = cells.split_first()?;
         // Primary first (verbatim — placement follows the router), then the
@@ -1833,41 +1853,87 @@ struct PlacementNodes {
     owners: BTreeSet<(Uuid, Option<u32>)>,
 }
 
-/// One node per distinct centroid of a cell, keyed by the centroid's own bytes:
-/// a merge that carries it unchanged into a new superfile, or a new superfile
-/// that repeats it, leaves its node as it is.
-fn placement_nodes(
-    centroids: Vec<(Uuid, Option<u32>, Vec<f32>)>,
+/// Gathers a placement graph's nodes: one per distinct centroid of a cell,
+/// keyed by the centroid's own bytes, so a merge that carries it unchanged into
+/// a new superfile, or a new superfile that repeats it, leaves its node as it is.
+struct PlacementCollector<'a> {
     metric: Metric,
-    superseded: &BTreeMap<Uuid, BTreeSet<u32>>,
-) -> PlacementNodes {
-    let mut owners = BTreeSet::new();
-    let mut distinct: BTreeMap<FineNodeKey, (Vec<f32>, bool)> = BTreeMap::new();
-    for (superfile_id, cell_id, mut v) in centroids {
-        gfc_prepare_for_metric(metric, &mut v);
+    superseded: &'a BTreeMap<Uuid, BTreeSet<u32>>,
+    /// Most nodes whose centroids are kept.
+    max_nodes: usize,
+    owners: BTreeSet<(Uuid, Option<u32>)>,
+    distinct: BTreeMap<FineNodeKey, (Vec<f32>, bool)>,
+}
+
+impl<'a> PlacementCollector<'a> {
+    fn new(
+        metric: Metric,
+        superseded: &'a BTreeMap<Uuid, BTreeSet<u32>>,
+        max_nodes: usize,
+    ) -> Self {
+        Self {
+            metric,
+            superseded,
+            max_nodes,
+            owners: BTreeSet::new(),
+            distinct: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, superfile_id: Uuid, cell_id: Option<u32>, mut centroid: Vec<f32>) {
+        gfc_prepare_for_metric(self.metric, &mut centroid);
         let live = cell_id.is_some_and(|c| {
-            !superseded
+            !self
+                .superseded
                 .get(&superfile_id)
                 .is_some_and(|cells| cells.contains(&c))
         });
         if live {
-            owners.insert((superfile_id, cell_id));
+            self.owners.insert((superfile_id, cell_id));
         }
-        let key = (centroid_content_id(&v), cell_id, 0);
-        distinct.entry(key).or_insert((v, false)).1 |= live;
+        let key = (centroid_content_id(&centroid), cell_id, 0);
+        // Past the limit nodes are only counted, for the error to report.
+        let full = self.distinct.len() >= self.max_nodes;
+        self.distinct
+            .entry(key)
+            .or_insert_with(|| (if full { Vec::new() } else { centroid }, false))
+            .1 |= live;
     }
-    let mut nodes = PlacementNodes {
-        keys: Vec::with_capacity(distinct.len()),
-        lives: Vec::with_capacity(distinct.len()),
-        vecs: Vec::with_capacity(distinct.len()),
-        owners,
-    };
-    for (key, (v, live)) in distinct {
-        nodes.keys.push(key);
-        nodes.lives.push(live);
-        nodes.vecs.push(v);
+
+    /// The nodes in key order, or how many there are when they pass the limit.
+    fn into_nodes(self) -> Result<PlacementNodes, usize> {
+        if self.distinct.len() > self.max_nodes {
+            return Err(self.distinct.len());
+        }
+        let mut nodes = PlacementNodes {
+            keys: Vec::with_capacity(self.distinct.len()),
+            lives: Vec::with_capacity(self.distinct.len()),
+            vecs: Vec::with_capacity(self.distinct.len()),
+            owners: self.owners,
+        };
+        for (key, (v, live)) in self.distinct {
+            nodes.keys.push(key);
+            nodes.lives.push(live);
+            nodes.vecs.push(v);
+        }
+        Ok(nodes)
     }
-    nodes
+}
+
+/// Slots a placement graph can hold per centroid: an updated graph keeps the
+/// slots of removed centroids until they outnumber the ones in use.
+const PLACEMENT_SLOTS_PER_NODE: u64 = 2;
+
+/// Bytes a placement graph holds per centroid beside its vector and sign code:
+/// the links of the graph and of its cached copy (up to 32 four-byte links each
+/// on the base layer), their list headers, and the centroid's keys.
+const PLACEMENT_NODE_OVERHEAD_BYTES: u64 = 1024;
+
+/// Bytes a placement graph over `dim`-dimensional centroids holds per centroid.
+fn placement_node_bytes(dim: usize) -> u64 {
+    let vector = (dim * size_of::<f32>()) as u64;
+    let sign_code = dim.div_ceil(u8::BITS as usize) as u64;
+    PLACEMENT_SLOTS_PER_NODE * (vector + sign_code) + PLACEMENT_NODE_OVERHEAD_BYTES
 }
 
 /// An id for a centroid's exact bytes: equal centroids share it.
@@ -6054,52 +6120,67 @@ impl SupertableReader {
     /// between valid cells: a resumed drain redoes each unfinished batch whole
     /// and keeps the finished ones, so no row is placed twice or lost.
     ///
-    /// Returns `None` — so the caller keeps coarse cell-grid placement — when
-    /// there is nothing to place against yet (first drain, no centroid section,
-    /// no superfiles) or on any load failure; placement degrades to the cell
-    /// grid rather than failing the commit.
+    /// Fails when the table's centroids cannot be read, or when the graph over
+    /// them would hold more than `limit_bytes` (`0` for no limit).
     pub(crate) async fn build_global_fine_assign_router(
         &self,
         column: &str,
-    ) -> Option<FineAssignRouter> {
+        limit_bytes: u64,
+    ) -> Result<FineAssignRouter, BuildError> {
+        let unavailable = |reason: &str| {
+            BuildError::PlacementGraph(format!(
+                "cannot place rows of column '{column}' by the centroid graph: {reason}"
+            ))
+        };
         let manifest = self.manifest();
         let vc = manifest
             .options
             .vector_columns
             .iter()
-            .find(|vc| vc.column == column)?;
+            .find(|vc| vc.column == column)
+            .ok_or_else(|| unavailable("the table has no such vector column"))?;
         let dim = vc.dim;
         let metric = vc.metric;
-        // Build the router from the STANDALONE slow-state centroid section only.
-        // The section (its own blob, spilled to a temp file — never a superfile)
-        // holds every fine centroid tagged with its owning `(superfile, cell)`,
-        // so this opens NO superfile and drain-time memory stays at the (small)
-        // centroid set rather than the whole resident hidden index.
-        let section = self.centroid_section().await?;
-        let column_id = manifest.field_id(column)?;
-        let centroids = section.fine_centroids_for_column(column_id);
-        if centroids.is_empty() {
-            return None;
-        }
+        // The section holds every fine centroid tagged with its owning
+        // `(superfile, cell)`, so this opens no superfile.
+        let section = self
+            .centroid_section()
+            .await
+            .ok_or_else(|| unavailable("its centroid section is missing or could not be read"))?;
+        let column_id = manifest
+            .field_id(column)
+            .ok_or_else(|| unavailable("the table has no such column"))?;
+        let node_bytes = placement_node_bytes(dim);
+        let max_nodes = match limit_bytes {
+            0 => usize::MAX,
+            bytes => (bytes / node_bytes) as usize,
+        };
         let empty_superseded = BTreeMap::new();
         let superseded = manifest.get_superseded_cells().unwrap_or(&empty_superseded);
+        let mut collector = PlacementCollector::new(metric, superseded, max_nodes);
+        section
+            .for_each_fine_centroid(column_id, |superfile_id, cell_id, centroid| {
+                collector.add(superfile_id, cell_id, centroid)
+            })
+            .map_err(|error| unavailable(&format!("reading its centroids failed: {error}")))?;
         let PlacementNodes {
             keys,
             lives,
             mut vecs,
             owners,
-        } = placement_nodes(centroids, metric, superseded);
+        } = collector.into_nodes().map_err(|nodes| {
+            unavailable(&format!(
+                "the graph over its {nodes} centroids needs {} bytes and its limit is \
+                 {limit_bytes}; raise vector.compaction_max_memory_mb or run optimize on a \
+                 machine with more memory",
+                nodes as u64 * node_bytes
+            ))
+        })?;
         let superfiles = owners
             .iter()
             .map(|&(superfile_id, _)| superfile_id)
             .collect();
-        let pool = match maint_pool() {
-            Ok(pool) => pool,
-            Err(error) => {
-                warn!(column, %error, "placing rows by the cell grid, the maintenance pool did not open");
-                return None;
-            }
-        };
+        let pool = maint_pool()?;
         // A first build inserts every fine centroid of the table, which takes
         // minutes on one thread at billions of rows.
         let built = run_on_pool(Some(pool), "fine placement graph", move || {
@@ -6112,29 +6193,28 @@ impl SupertableReader {
                 &keys,
                 true,
                 |order| {
-                    let ordered: Vec<Vec<f32>> = order
-                        .iter()
-                        .map(|i| i.map_or_else(|| vec![0.0; dim], |i| mem::take(&mut vecs[i])))
-                        .collect();
-                    Fp32Scorer::from_vectors(&ordered, dim, metric)
+                    // Each centroid is freed once copied, so the set is held once.
+                    let mut rows = Vec::with_capacity(order.len() * dim);
+                    for i in order {
+                        match *i {
+                            Some(i) => rows.extend(mem::take(&mut vecs[i])),
+                            None => rows.resize(rows.len() + dim, 0.0),
+                        }
+                    }
+                    Fp32Scorer::from_rows(rows, dim, metric)
                 },
             );
             (keys, built)
         })
         .await;
-        let (keys, (graph, scorer, order, source)) = match built {
-            Ok(built) => built,
-            Err(error) => {
-                warn!(column, %error, "placing rows by the cell grid, the fine placement graph was not built");
-                return None;
-            }
-        };
+        let (keys, (graph, scorer, order, source)) =
+            built.map_err(|error| unavailable(&format!("building the graph failed: {error}")))?;
         debug!(column, ?source, nodes = order.len(), "fine placement graph");
         // `node_to_cell[node]` is the owning cell straight from the section. A
         // centroid only superseded cells hold is left as the `u32::MAX`
         // sentinel and skipped at assign time, so a row is never placed into a
-        // superseded parent (which every query path filters out); it falls back
-        // to a live cell instead. A hole has no cell and is never returned by a
+        // superseded parent (which every query path filters out); it takes the
+        // next live cell instead. A hole has no cell and is never returned by a
         // search; it takes the same sentinel.
         let node_to_cell: Vec<u32> = order
             .iter()
@@ -6144,7 +6224,7 @@ impl SupertableReader {
             })
             .collect();
         if node_to_cell.iter().all(|&c| c == u32::MAX) {
-            return None;
+            return Err(unavailable("no live cell holds a centroid"));
         }
         let signs = placement_signs(&scorer, metric, places_replicas());
         let stamped = Arc::new(StampedCentroidRouter {
@@ -6169,7 +6249,7 @@ impl SupertableReader {
                 .or_default()
                 .push((superfile_id, cell_id));
         }
-        Some(FineAssignRouter {
+        Ok(FineAssignRouter {
             router: stamped,
             node_to_cell,
             existing: Some(CellCentroidBlocks {
@@ -12981,6 +13061,20 @@ mod tests {
         );
     }
 
+    /// The placement nodes of `centroids`, with no limit on them.
+    fn placement_nodes(
+        centroids: Vec<(Uuid, Option<u32>, Vec<f32>)>,
+        superseded: &BTreeMap<Uuid, BTreeSet<u32>>,
+    ) -> super::PlacementNodes {
+        let mut collector = super::PlacementCollector::new(Metric::L2Sq, superseded, usize::MAX);
+        for (superfile_id, cell_id, centroid) in centroids {
+            collector.add(superfile_id, cell_id, centroid);
+        }
+        collector
+            .into_nodes()
+            .unwrap_or_else(|n| panic!("{n} nodes are over no limit"))
+    }
+
     /// Centroids carried into a new superfile keep their placement keys, a
     /// repeated one adds no node, and one only a superseded cell holds is dead.
     #[test]
@@ -12988,28 +13082,25 @@ mod tests {
         let (old, new) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let (a, b, c) = (vec![1.0, 0.0], vec![0.0, 1.0], vec![1.0, 1.0]);
         let none = BTreeMap::new();
-        let before = super::placement_nodes(
+        let before = placement_nodes(
             vec![(old, Some(3), a.clone()), (old, Some(3), b.clone())],
-            Metric::L2Sq,
             &none,
         );
-        let after = super::placement_nodes(
+        let after = placement_nodes(
             vec![(new, Some(3), b.clone()), (new, Some(3), a.clone())],
-            Metric::L2Sq,
             &none,
         );
         assert_eq!(before.keys, after.keys);
         assert_eq!(before.vecs, after.vecs);
 
         let superseded = BTreeMap::from([(old, BTreeSet::from([3]))]);
-        let both = super::placement_nodes(
+        let both = placement_nodes(
             vec![
                 (old, Some(3), a.clone()),
                 (old, Some(3), c.clone()),
                 (new, Some(3), a.clone()),
                 (new, Some(4), a.clone()),
             ],
-            Metric::L2Sq,
             &superseded,
         );
         assert_eq!(both.keys.len(), 3, "one node per centroid and cell");
@@ -13020,6 +13111,88 @@ mod tests {
             both.owners,
             BTreeSet::from([(new, Some(3)), (new, Some(4))])
         );
+    }
+
+    /// Copies of a centroid count once toward the limit, and past the limit the
+    /// error carries the number of distinct centroids.
+    #[test]
+    fn placement_limit_counts_distinct_centroids() {
+        const COPIES: u128 = 100;
+        let none = BTreeMap::new();
+        let gather = |max_nodes: usize| {
+            let mut collector = super::PlacementCollector::new(Metric::L2Sq, &none, max_nodes);
+            for superfile in 0..COPIES {
+                for centroid in [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]] {
+                    collector.add(Uuid::from_u128(superfile), Some(3), centroid.to_vec());
+                }
+            }
+            collector.into_nodes()
+        };
+        let nodes = gather(3).unwrap_or_else(|n| panic!("{n} nodes are over a limit of 3"));
+        assert_eq!(nodes.vecs.len(), 3);
+        assert!(nodes.vecs.iter().all(|v| v.len() == 2));
+        assert_eq!(nodes.owners.len(), COPIES as usize);
+        assert_eq!(gather(2).err(), Some(3));
+    }
+
+    /// A row whose walk meets only centroids without a live cell takes the
+    /// nearest live one, however far, through sign codes and without them.
+    #[test]
+    fn a_row_among_dead_centroids_takes_the_nearest_live_cell() {
+        const DEAD: usize = 400;
+        let dim = super::SIGN_PLACEMENT_MIN_DIM;
+        let axis = |d: usize| -> Vec<f32> {
+            let mut v = vec![0.0; dim];
+            v[d] = 1.0;
+            v
+        };
+        let row = axis(0);
+        let mut centroids: Vec<Vec<f32>> = (0..DEAD)
+            .map(|c| {
+                let mut v = axis(0);
+                v[1 + c] = 0.05;
+                v
+            })
+            .collect();
+        centroids.push(axis(dim - 1));
+        let vectors: Vec<(usize, u32, Vec<f32>)> = (0u32..)
+            .zip(centroids)
+            .map(|(flat, v)| (0, flat, v))
+            .collect();
+        let grid = crate::supertable::manifest::ClusterCentroids::from_fp32(
+            2,
+            dim as u32,
+            &[axis(0), axis(dim - 1)].concat(),
+            vec![1, 1],
+        );
+        for with_signs in [false, true] {
+            let graph = super::build_centroid_router_from_cluster_vectors(
+                vectors.clone(),
+                dim,
+                Metric::Cosine,
+            )
+            .expect("router builds");
+            let signs = with_signs
+                .then(|| super::placement_signs(&graph.scorer, Metric::Cosine, false))
+                .flatten();
+            assert_eq!(signs.is_some(), with_signs);
+            let mut node_to_cell = vec![u32::MAX; DEAD];
+            node_to_cell.push(1);
+            let fine = super::FineAssignRouter {
+                router: Arc::new(super::StampedCentroidRouter {
+                    generation: 0,
+                    column: "emb".into(),
+                    graph,
+                }),
+                node_to_cell,
+                existing: None,
+                signs,
+            };
+            let placed = fine
+                .assign_row_to_cells(&grid, Metric::Cosine, &row)
+                .expect("the live cell takes the row");
+            assert_eq!(placed.primary, 1, "with sign codes: {with_signs}");
+        }
     }
 
     /// Placement through sign codes picks the cell of the nearest centroid the
@@ -13135,8 +13308,7 @@ mod tests {
         );
     }
 
-    /// All walked nodes resolve out of range → no valid cell → `None`, so the
-    /// caller falls back to coarse placement rather than emitting a bad cell.
+    /// No node of the graph has a cell in range → `None`, never a bad cell.
     #[test]
     fn fine_assign_router_none_when_all_cells_out_of_range() {
         let dim = 8usize;
@@ -13168,7 +13340,7 @@ mod tests {
         assert!(
             fine.assign_row_to_cells(&grid, Metric::L2Sq, &row)
                 .is_none(),
-            "no in-range cell means no placement; caller falls back to coarse"
+            "no in-range cell means no placement"
         );
     }
 

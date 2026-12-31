@@ -177,6 +177,13 @@ pub enum BuildError {
     #[error("{0}")]
     ScratchFull(String),
 
+    /// A drain could not place rows by the centroid graph the table is
+    /// searched through: the graph is over its memory limit, or it could not
+    /// be read or built. Nothing is drained, and the rows stay searchable
+    /// from the user table for a later drain to take.
+    #[error("{0}")]
+    PlacementGraph(String),
+
     /// A superfile the build reads is in a format this engine does not read
     /// (see [`QueryError::Unsupported`]). Carried as its own variant rather
     /// than folded into [`Self::Store`] so the public mapping reports
