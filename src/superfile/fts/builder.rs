@@ -92,7 +92,7 @@
 
 use std::{
     cmp::{Ordering, Reverse},
-    collections::BinaryHeap,
+    collections::{BinaryHeap, HashSet},
     fs,
     fs::File,
     io::{self, BufReader, BufWriter, Error, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -1447,6 +1447,8 @@ pub struct FtsBuilder {
     /// Grown in lockstep with `columns`.
     column_tokenizers: Vec<Arc<dyn Tokenizer>>,
     columns: Vec<ColumnState>,
+    /// The names in `columns`, to refuse a repeated one.
+    column_names: HashSet<String>,
     /// Per-column posting accumulator. Each entry's store starts in
     /// RAM and transitions to spill files exactly once, when its
     /// accumulated bytes cross `spill_threshold_bytes`.
@@ -2147,6 +2149,7 @@ impl FtsBuilder {
         Self {
             column_tokenizers: Vec::new(),
             columns: Vec::new(),
+            column_names: HashSet::new(),
             postings: Vec::new(),
             scratch_dir,
             spill_threshold_bytes: DEFAULT_SPILL_THRESHOLD_BYTES,
@@ -2284,7 +2287,7 @@ impl FtsBuilder {
         if name.starts_with(format::RESERVED_PREFIX) && name != FLAGS_COLUMN {
             return Err(BuildError::ReservedPrefixInColumnName(name));
         }
-        if self.columns.iter().any(|c| c.name == name) {
+        if !self.column_names.insert(name.clone()) {
             return Err(BuildError::DuplicateColumnName(name));
         }
         let column_id = self.columns.len() as u32;
@@ -3333,6 +3336,7 @@ impl FtsBuilder {
         let FtsBuilder {
             column_tokenizers,
             columns,
+            column_names: _,
             postings,
             scratch_dir,
             spill_threshold_bytes: _,
@@ -3505,6 +3509,7 @@ impl FtsBuilder {
         let FtsBuilder {
             column_tokenizers,
             columns,
+            column_names: _,
             postings,
             scratch_dir,
             spill_threshold_bytes: _,

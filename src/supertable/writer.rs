@@ -84,7 +84,7 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Decimal128Array, FixedSizeListArray, Float32Array,
     LargeStringArray, RecordBatch, UInt32Array,
 };
-use arrow_schema::{Field, Schema};
+use arrow_schema::{Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use blake3::Hasher as Blake3Hasher;
 use bytes::Bytes;
@@ -137,7 +137,7 @@ use crate::{
         BuildError as SuperfileBuildError, FtsError, ReadError, SuperfileReader,
         builder::{
             BuilderOptions, FLAGS_COLUMN, FlagColumns, SuperfileBuilder, VectorConfig,
-            index_fts_rows, project_to,
+            fts_column_positions, index_fts_rows, project_to,
         },
         format::{
             CRC_BYTES,
@@ -594,6 +594,8 @@ pub struct SupertableWriter {
     /// allocation. (`buffer_vector_bytes` is the exact f32 payload on
     /// either reading; slices share nothing wider than their rows.)
     buffer_fts_bytes: usize,
+    /// Where the table's text columns sit in the caller's batches.
+    text_columns: TextColumns,
     /// Ingested work for the batches sitting in `buffer`, computed at
     /// `append` time from the caller's own batch and held here until the
     /// commit that publishes them returns `Ok`. Counting at append time is
@@ -962,15 +964,55 @@ fn superfiles_per_commit(
     by_bytes.min(pool_threads.max(1)).min(total_rows.max(1))
 }
 
+/// Where one table's text columns sit in the batches it is handed one after
+/// another. Finding them takes a pass over the schema, so they are kept for
+/// the next batch: one buffer can hold thousands of batches of one shape.
+#[derive(Default)]
+struct TextColumns {
+    /// The schema `at` was found in; `None` before the first batch.
+    schema: Option<SchemaRef>,
+    /// The places of the text columns the schema holds, in declaration order.
+    at: Vec<usize>,
+}
+
+impl TextColumns {
+    /// The places of the text columns of `options` in `scalar`. Every call on
+    /// one `TextColumns` passes the same table's options.
+    fn of(&mut self, scalar: &RecordBatch, options: &SupertableOptions) -> &[usize] {
+        if options.fts_columns.is_empty() {
+            return &[];
+        }
+        let schema = scalar.schema_ref();
+        if !self.schema.as_ref().is_some_and(|s| same_names(s, schema)) {
+            self.at = fts_column_positions(schema, &options.fts_columns)
+                .into_iter()
+                .flatten()
+                .collect();
+            self.schema = Some(Arc::clone(schema));
+        }
+        &self.at
+    }
+}
+
+/// Whether `a` and `b` hold columns of the same names in the same order,
+/// which is all a column's place depends on. Not the same schema: every
+/// buffered batch comes with one of its own.
+fn same_names(a: &Schema, b: &Schema) -> bool {
+    a.fields().len() == b.fields().len()
+        && a.fields()
+            .iter()
+            .zip(b.fields())
+            .all(|(a, b)| Arc::ptr_eq(a, b) || a.name() == b.name())
+}
+
 /// Append each row's weight for cutting a commit into pieces: the bytes of
 /// text the build indexes from the row, which is what a piece's build time
-/// follows. A table that indexes no text weighs every row the same.
-fn piece_row_weights(scalar: &RecordBatch, options: &SupertableOptions, out: &mut Vec<u64>) {
-    let text: Vec<&LargeStringArray> = options
-        .fts_columns
+/// follows. `text_columns` is where the batch holds its text ([`TextColumns`]).
+/// A table that indexes no text weighs every row the same.
+fn piece_row_weights(scalar: &RecordBatch, text_columns: &[usize], out: &mut Vec<u64>) {
+    let text: Vec<&LargeStringArray> = text_columns
         .iter()
-        .filter_map(|fc| scalar.schema().index_of(&fc.column).ok())
-        .filter_map(|idx| {
+        .filter_map(|&idx| {
             scalar
                 .column(idx)
                 .as_any()
@@ -1084,8 +1126,10 @@ fn commit_piece_bounds(buffer: &[BufferedBatch], options: &SupertableOptions) ->
     let total_rows: usize = buffer.iter().map(|b| b.scalar.num_rows()).sum();
     let n_pieces = commit_superfile_count(buffer, options);
     let mut weights = Vec::with_capacity(total_rows);
+    let mut text_columns = TextColumns::default();
     for batch in buffer {
-        piece_row_weights(&batch.scalar, options, &mut weights);
+        let text_columns = text_columns.of(&batch.scalar, options);
+        piece_row_weights(&batch.scalar, text_columns, &mut weights);
     }
     piece_bounds(&weights, n_pieces)
 }
@@ -1907,6 +1951,7 @@ impl Supertable {
             buffer_visible_scalar_bytes: 0,
             buffer_vector_bytes: 0,
             buffer_fts_bytes: 0,
+            text_columns: TextColumns::default(),
             pending_ingest: IngestTally::default(),
             live: None,
             live_disabled: false,
@@ -2396,8 +2441,11 @@ impl SupertableWriter {
         // an update and an equivalent append report identical payload bytes
         // instead of the update looking artificially cheaper.
         // A row without a vector is metered for none.
-        let (scalar_bytes_u64, vector_bytes_u64, fts_bytes_u64) =
-            ingested_byte_legs(&scalar_no_id, metered_vector_elems, options);
+        let (scalar_bytes_u64, vector_bytes_u64, fts_bytes_u64) = ingested_byte_legs(
+            &scalar_no_id,
+            metered_vector_elems,
+            self.text_columns.of(&scalar_no_id, options),
+        );
         // Buffer accounting is a different question — held memory — and the
         // buffer owns `scalar`, ids included, so it measures that instead,
         // and every row's vector slot, a null row's filler included.
@@ -2675,7 +2723,11 @@ impl SupertableWriter {
                 .map_err(MutationError::InvalidNewRows)?;
             refuse_rows_without_a_vector_under_replicas(&split)
                 .map_err(MutationError::InvalidNewRows)?;
-            ingested_byte_legs(&split.scalar, split.present_vector_elems(), options)
+            ingested_byte_legs(
+                &split.scalar,
+                split.present_vector_elems(),
+                self.text_columns.of(&split.scalar, options),
+            )
         };
 
         let ipc_bytes = encode_record_batch_ipc(&new_rows).map_err(|e| {
@@ -5477,9 +5529,10 @@ fn build_piece(
     provided_centroids: Option<Arc<[f32]>>,
 ) -> Result<ShardOutput, BuildError> {
     let scalars = rows.scalars();
+    let mut text_columns = TextColumns::default();
     let fts_text_bytes: u64 = scalars
         .iter()
-        .map(|b| ingested_byte_legs(b, 0, options).2)
+        .map(|b| text_bytes(b, text_columns.of(b, options)))
         .sum();
     // The superfile stores the columns its rows fill: a nullable column no
     // row of the piece sets is left out, and reads back as null.
@@ -7004,10 +7057,11 @@ fn collect_prepared_superfiles(
 /// columns — taken as a count rather than the arrays themselves because
 /// the two callers hold different representations of the same payload
 /// (`append` has built `Float32Array`s, `update` still has raw slices).
+/// `text_columns` is where the batch holds its text ([`TextColumns`]).
 fn ingested_byte_legs(
     scalar: &RecordBatch,
     vector_elems: usize,
-    options: &SupertableOptions,
+    text_columns: &[usize],
 ) -> (u64, u64, u64) {
     // Visible bytes, not buffer capacity. `get_array_memory_size` sums
     // `Buffer::capacity()` — the whole shared allocation — and is blind to
@@ -7029,13 +7083,16 @@ fn ingested_byte_legs(
         .map(|c| visible_array_bytes(c.as_ref()))
         .sum::<u64>();
     let vector_bytes = (vector_elems * mem::size_of::<f32>()) as u64;
-    let fts_bytes = options
-        .fts_columns
+    (scalar_bytes, vector_bytes, text_bytes(scalar, text_columns))
+}
+
+/// The visible bytes of the columns of `scalar` at `text_columns`: the FTS
+/// leg of [`ingested_byte_legs`].
+fn text_bytes(scalar: &RecordBatch, text_columns: &[usize]) -> u64 {
+    text_columns
         .iter()
-        .filter_map(|fc| scalar.schema().index_of(&fc.column).ok())
-        .map(|idx| visible_array_bytes(scalar.column(idx).as_ref()))
-        .sum::<u64>();
-    (scalar_bytes, vector_bytes, fts_bytes)
+        .map(|&idx| visible_array_bytes(scalar.column(idx).as_ref()))
+        .sum()
 }
 
 /// The bytes the flag index's postings take while a build holds them: one
@@ -31127,6 +31184,49 @@ mod tests {
         );
     }
 
+    /// The places of the text columns are kept while the batches have one
+    /// shape, and found again when a batch comes with another.
+    #[test]
+    fn text_columns_are_found_again_when_the_shape_changes() {
+        let batch = |names: &[&str]| {
+            RecordBatch::try_from_iter(names.iter().map(|&name| {
+                let text: ArrayRef = Arc::new(LargeStringArray::from(vec![name]));
+                (name, text)
+            }))
+            .expect("batch")
+        };
+        let options = options_id_title();
+        let mut text_columns = TextColumns::default();
+        assert_eq!(text_columns.of(&batch(&["title", "a"]), &options), [0]);
+        let found_in = text_columns.schema.clone().expect("a schema");
+        // The same shape under a schema of its own: nothing is looked up.
+        assert_eq!(text_columns.of(&batch(&["title", "a"]), &options), [0]);
+        assert!(Arc::ptr_eq(
+            &found_in,
+            text_columns.schema.as_ref().expect("a schema")
+        ));
+        // As many columns in another order, more of them, and no text at all.
+        assert_eq!(text_columns.of(&batch(&["a", "title"]), &options), [1]);
+        assert_eq!(text_columns.of(&batch(&["a", "b", "title"]), &options), [2]);
+        assert!(
+            text_columns
+                .of(&batch(&["a", "b", "c"]), &options)
+                .is_empty()
+        );
+        assert_eq!(text_columns.of(&batch(&["title", "a"]), &options), [0]);
+    }
+
+    /// A table without text columns never looks for them.
+    #[test]
+    fn a_table_without_text_columns_looks_for_none() {
+        let options =
+            SupertableOptions::new(schema_id_title(), vec![], vec![]).expect("valid options");
+        let scalar = RecordBatch::new_empty(schema_id_title());
+        let mut text_columns = TextColumns::default();
+        assert!(text_columns.of(&scalar, &options).is_empty());
+        assert!(text_columns.schema.is_none(), "no pass over the schema");
+    }
+
     /// The commit-time split cuts the buffer where [`piece_bounds`] puts
     /// the cuts, across batch boundaries, dropping and duplicating no row,
     /// and the live seal's slicer cuts the same rows.
@@ -31150,8 +31250,10 @@ mod tests {
             .collect();
         let options = options_id_title();
         let mut weights = Vec::new();
+        let mut text_columns = TextColumns::default();
         for batch in &buffer {
-            piece_row_weights(&batch.scalar, &options, &mut weights);
+            let text_columns = text_columns.of(&batch.scalar, &options);
+            piece_row_weights(&batch.scalar, text_columns, &mut weights);
         }
         assert_eq!(
             weights,

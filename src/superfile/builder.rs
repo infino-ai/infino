@@ -2157,10 +2157,7 @@ impl BuilderOptions {
         own: &[&FtsConfig],
         remote: &[&ColumnMeta],
     ) -> Vec<Option<usize>> {
-        let mut fields: HashMap<&str, &Field> = HashMap::new();
-        for field in self.schema.fields() {
-            fields.entry(field.name()).or_insert(field);
-        }
+        let fields = columns_by_name(&self.schema);
         let mut by_id: HashMap<FieldId, usize> = HashMap::new();
         let mut by_name: HashMap<&str, usize> = HashMap::new();
         let mut by_name_without_id: HashMap<&str, usize> = HashMap::new();
@@ -2174,7 +2171,7 @@ impl BuilderOptions {
         own.iter()
             .map(|own| {
                 let column = own.column.as_str();
-                match self.field_id_with(column, fields.get(column).copied()) {
+                match self.field_id_with(column, fields.get(column).map(|&(_, field)| field)) {
                     Some(id) => {
                         let named = by_name_without_id.get(column).copied();
                         by_id.get(&id).copied().into_iter().chain(named).min()
@@ -2516,15 +2513,12 @@ impl SuperfileBuilder {
         //    had it and its postings are carried across prebuilt; when it
         //    IS present (ingest shape) it's tokenized and then dropped
         //    from the Parquet-bound rows.
-        let mut fts_col_idxs = Vec::with_capacity(opts.fts_columns.len());
-        for fc in &opts.fts_columns {
-            let idx = match opts.schema.index_of(&fc.column) {
-                Ok(idx) => idx,
-                Err(_) if !fc.stored || opts.body_omits.contains(&fc.column) => {
-                    fts_col_idxs.push(None);
-                    continue;
-                }
-                Err(_) => return Err(BuildError::FtsColumnMissing(fc.column.clone())),
+        let fts_col_idxs = fts_column_positions(&opts.schema, &opts.fts_columns);
+        for (fc, idx) in opts.fts_columns.iter().zip(&fts_col_idxs) {
+            let idx = match *idx {
+                Some(idx) => idx,
+                None if !fc.stored || opts.body_omits.contains(&fc.column) => continue,
+                None => return Err(BuildError::FtsColumnMissing(fc.column.clone())),
             };
             let f = opts.schema.field(idx);
             if is_string_list(f.data_type()) {
@@ -2540,7 +2534,6 @@ impl SuperfileBuilder {
                     actual: format!("{:?}", f.data_type()),
                 });
             }
-            fts_col_idxs.push(Some(idx));
         }
 
         // The Parquet body keeps every ingest column except unstored FTS
@@ -5720,9 +5713,11 @@ fn superfile_kvs(
     ];
     if !options.fts_columns.is_empty() {
         // Each column records its own analysis filters, in declaration order.
+        let columns = columns_by_name(&options.schema);
+        let field_id = |c: &str| options.field_id_with(c, columns.get(c).map(|&(_, field)| field));
         kvs.push((
             kv::FTS_COLUMNS.into(),
-            fts_columns_json(&options.fts_columns, |c| options.field_id_of_column(c)),
+            fts_columns_json(&options.fts_columns, field_id),
         ));
     }
     if !options.vector_columns.is_empty() {
@@ -6122,6 +6117,35 @@ fn stable_id_locations(
         }
     }
     StableIdLocations::new(rows, refuse_shared)
+}
+
+/// `schema`'s columns by name, each with its place: the first of a repeated
+/// name, as arrow's `index_of` finds it. For looking up many of them, which
+/// one at a time costs a pass over the schema each.
+fn columns_by_name(schema: &Schema) -> HashMap<&str, (usize, &Field)> {
+    let mut columns = HashMap::with_capacity(schema.fields().len());
+    for (at, field) in schema.fields().iter().enumerate() {
+        columns
+            .entry(field.name().as_str())
+            .or_insert((at, field.as_ref()));
+    }
+    columns
+}
+
+/// Where each of `fts_columns` sits in `schema`; `None` for one it does not
+/// hold. A table without text columns does not pay for a pass over its schema.
+pub(crate) fn fts_column_positions(
+    schema: &Schema,
+    fts_columns: &[FtsConfig],
+) -> Vec<Option<usize>> {
+    if fts_columns.is_empty() {
+        return Vec::new();
+    }
+    let columns = columns_by_name(schema);
+    fts_columns
+        .iter()
+        .map(|fc| columns.get(fc.column.as_str()).map(|&(at, _)| at))
+        .collect()
 }
 
 /// The FTS builder `opts` describes, with every text column registered
@@ -7788,6 +7812,27 @@ mod tests {
         );
         let err = SuperfileBuilder::new(opts).expect_err("expected error");
         assert!(matches!(err, BuildError::FtsColumnMissing(_)));
+    }
+
+    /// A schema that repeats a name: a lookup finds the first column of that
+    /// name, its place and its field id, as arrow's `index_of` does.
+    #[test]
+    fn a_repeated_name_finds_the_first_column() {
+        let schema = Schema::new(vec![
+            Field::new("doc_id", DataType::Decimal128(38, 0), false),
+            with_field_id(&Field::new("title", DataType::LargeUtf8, false), FieldId(7)),
+            with_field_id(&Field::new("title", DataType::LargeUtf8, false), FieldId(9)),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]);
+        let first = schema.index_of("title").expect("title");
+        let (at, field) = columns_by_name(&schema)["title"];
+        assert_eq!((at, field_id_of(field)), (first, Some(FieldId(7))));
+        let wanted = ["body", "title", "absent"].map(FtsConfig::new);
+        assert_eq!(
+            fts_column_positions(&schema, &wanted),
+            vec![Some(3), Some(first), None],
+            "in the order asked for"
+        );
     }
 
     #[test]
