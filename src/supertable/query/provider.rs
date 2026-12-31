@@ -18269,9 +18269,10 @@ pub(crate) mod tests {
                 table_rows,
             ),
             (one_file.as_str(), COUNTED_FILE_ROWS),
-            // The rows the index kept for `many`'s `mild`, read from its postings.
+            // The rows the index kept for `many`'s `mild`, read from its postings, all of them
+            // `hot` in `few`.
             (
-                "SELECT n FROM supertable WHERE few = 'rare' AND many = 'mild'",
+                "SELECT n FROM supertable WHERE few = 'hot' AND many = 'mild'",
                 mild.many,
             ),
         ] {
