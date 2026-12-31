@@ -24,12 +24,14 @@
 //! **Keys.** An entry's key is `tf / (tf + norm)` with `tf` at least 1 (a
 //! posting), and `norm = k1 · (1 - b + b · len / avgdl)` with `k1` above
 //! zero and `b` in `[0, 1]`, as the table's options require. So `tf + norm`
-//! is at least `tf`, and every key is in `(0, 1]`: finite, never `-0.0`.
-//! `outside` is the largest of stored floors and tails, keys or `0.0`.
+//! is at least `tf`, and every key is in `[0, 1]`: finite, never `-0.0`,
+//! and zero only when `tf + norm` overflows. `outside` is the largest of
+//! stored floors and tails: keys, `0.0`, or `+inf` for a posting with no
+//! tier, whose tail is raised past every key.
 
 use std::array::from_fn;
 
-use kani::{any, any_where, assume};
+use kani::{any, any_where, assume, cover};
 
 use crate::supertable::manifest::term_index::{
     level_head::{CutHead, KeyedEntry, cut_head},
@@ -43,6 +45,11 @@ const MAX_CANDIDATES: usize = 4;
 /// no `tf / (tf + norm)` gives it.
 fn any_key() -> f32 {
     any_where(|key: &f32| key.is_finite() && key.is_sign_positive())
+}
+
+/// An `outside` a cut can be given: any key, or `+inf`.
+fn any_outside() -> f32 {
+    any_where(|outside: &f32| !outside.is_nan() && outside.is_sign_positive())
 }
 
 /// A candidate with any ordinal, row, term frequency, length and key.
@@ -95,7 +102,14 @@ fn check_cut<const N: usize>() {
         }
     }
     let ranks: [usize; N] = from_fn(|i| rank(&candidates, &candidates[i]));
-    let outside = any_key();
+    let outside = any_outside();
+    cover!(outside.is_infinite(), "an infinite outside");
+    if N >= 2 {
+        cover!(
+            candidates[0].key == candidates[1].key,
+            "equal keys, ordered by ordinal and row"
+        );
+    }
     for depth in 0..=N + 1 {
         check_cut_at(&candidates, &ranks, outside, depth);
     }
@@ -135,6 +149,10 @@ fn check_cut_at<const N: usize>(
         floor_is_a_bound,
         "the floor is the best key it bounds, no higher"
     );
+    if N >= 2 && depth > 0 && depth < N {
+        cover!(true, "a cut with candidates on both sides");
+        cover!(floor > outside, "a dropped key raises the floor");
+    }
 }
 
 #[kani::proof]

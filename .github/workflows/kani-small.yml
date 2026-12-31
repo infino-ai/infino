@@ -24,6 +24,8 @@ on:
       - "src/supertable/manifest/term_index/level_head.rs"
       - "src/supertable/manifest/term_index/level_head/**"
       - "src/supertable/manifest/term_index/tier.rs"
+      - "src/supertable/manifest/term_index/format.rs"
+      - "src/supertable/manifest/term_index/format/**"
       - ".github/workflows/kani-small.yml"
   workflow_dispatch:
 
@@ -53,9 +55,11 @@ jobs:
           - name: varint and range keys
             harnesses: "--harness utils::varint::proofs:: --harness superfile::range::proofs::"
             count: 10
+            covered: 0
           - name: prefix pruning and head cut
-            harnesses: "--harness supertable::manifest::term_range::proofs:: --harness supertable::manifest::term_index::level_head::proofs::"
-            count: 8
+            harnesses: "--harness supertable::manifest::term_range::proofs:: --harness supertable::manifest::term_index::level_head::proofs:: --harness supertable::manifest::term_index::format::proofs::"
+            count: 11
+            covered: 11
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -72,3 +76,14 @@ jobs:
           make kani KANI_ARGS="--output-format terse ${{ matrix.set.harnesses }}" 2>&1 | tee kani.log
           n=${{ matrix.set.count }}
           grep -q "Complete - $n successfully verified harnesses, 0 failures, $n total" kani.log
+          # A proof passes whatever its assumptions rule out, so each one's
+          # `cover!`s say the cases it is about are reached: none may be
+          # unsatisfiable, each proof with covers must satisfy one, and the
+          # set's `covered` proofs must all report theirs. A cover is
+          # unreachable only where a proof's size rules it out.
+          awk -v want=${{ matrix.set.covered }} '/cover properties satisfied/ {
+                 seen++; got = $2; total = $4
+                 unreachable = match($0, /\(([0-9]+) unreachable\)/) ? substr($0, RSTART + 1) + 0 : 0
+                 if (got + unreachable != total || got == 0) { print "unmet cover: " $0; bad = 1 }
+               }
+               END { exit bad || seen != want }' kani.log

@@ -27,15 +27,15 @@
 //! Each proof unwinds one past [`MAX_TERM`]: its longest loop compares two
 //! terms byte by byte.
 
-use kani::{any, any_where, assume};
+use kani::{any, any_where, assume, cover};
 
 use crate::supertable::manifest::term_range::{prefix_overlaps_range, prefix_upper_bound};
 
 /// Longest prefix a proof offers.
-const MAX_PREFIX: usize = 4;
+pub(crate) const MAX_PREFIX: usize = 4;
 /// Longest term a proof offers: one byte past the longest prefix, so a
 /// term can extend a prefix or differ from it after its end.
-const MAX_TERM: usize = MAX_PREFIX + 1;
+pub(crate) const MAX_TERM: usize = MAX_PREFIX + 1;
 
 /// Whether a prefix query keeps the range `[min, max]`, as both skips
 /// decide it.
@@ -44,7 +44,7 @@ fn kept(prefix: &[u8], min: &[u8], max: &[u8]) -> bool {
 }
 
 /// A byte string of any contents and any length up to `N`.
-fn any_bytes<const N: usize>(buf: &[u8; N]) -> &[u8] {
+pub(crate) fn any_bytes<const N: usize>(buf: &[u8; N]) -> &[u8] {
     &buf[..any_where(|len: &usize| *len <= N)]
 }
 
@@ -59,6 +59,14 @@ fn the_upper_bound_ends_exactly_the_strings_with_the_prefix() {
     let upper = prefix_upper_bound(prefix);
     let below_upper = upper.as_deref().is_none_or(|upper| s < upper);
     assert_eq!(prefix <= s && below_upper, s.starts_with(prefix));
+    cover!(
+        upper.is_none() && !prefix.is_empty(),
+        "an all-0xFF prefix, with no upper bound"
+    );
+    cover!(
+        s.starts_with(prefix) && s.len() > prefix.len() && !prefix.is_empty(),
+        "a string extending the prefix"
+    );
 }
 
 /// A range that holds a term starting with the prefix is kept.
@@ -79,6 +87,10 @@ fn a_range_holding_a_match_is_kept() {
     );
     assume(min <= term && term <= max && term.starts_with(prefix));
     assert!(kept(prefix, min, max));
+    cover!(
+        min < term && term < max && !prefix.is_empty(),
+        "a match strictly inside the range"
+    );
 }
 
 /// A range that is kept holds a term starting with the prefix: its least
@@ -92,5 +104,11 @@ fn a_kept_range_holds_a_match() {
     assume(min <= max);
     if kept(prefix, min, max) {
         assert!(min.starts_with(prefix) || (min <= prefix && prefix <= max));
+        cover!(
+            !min.starts_with(prefix),
+            "kept for the prefix itself, not its least term"
+        );
+    } else {
+        cover!(!prefix.is_empty(), "a range skipped");
     }
 }

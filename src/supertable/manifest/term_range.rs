@@ -12,11 +12,12 @@
 //! A prefix `p` matches some term in the superfile iff the half-open
 //! lex interval `[p, prefix_upper_bound(p))` overlaps the
 //! superfile's `[min_term, max_term]`. The helpers below, one to
-//! compute `prefix_upper_bound` and one to check overlap, are the
-//! entire skip operation. The superfile skip runs the check once per
-//! superfile and the part skip once per part, both before any byte
-//! of payload is touched, and both through one overlap check,
-//! [`prefix_overlaps_range`], with the bound computed once per query.
+//! compute `prefix_upper_bound` and one to check overlap, decide every
+//! prefix skip. The superfile skip runs the check once per superfile
+//! and the part skip once per part, both before any byte of payload is
+//! touched, with the bound computed once per query. On a table with a
+//! term index, the index picks the slices to read the same way, by a
+//! search its own proofs show keeps exactly what this check keeps.
 //!
 //! # Edge cases
 //!
@@ -318,4 +319,4 @@ mod tests {
 }
 
 #[cfg(kani)]
-mod proofs;
+pub(crate) mod proofs;
