@@ -21,12 +21,27 @@ use crate::InfinoError;
 #[derive(Debug, Clone, Default)]
 pub struct QueryCancel {
     token: CancellationToken,
+    /// Whether no caller holds this handle, so it never fires.
+    unheld: bool,
 }
 
 impl QueryCancel {
     /// A handle that has not fired.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A handle for a query its caller can't cancel.
+    pub(crate) fn unheld() -> Self {
+        Self {
+            unheld: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether this handle was made by [`Self::unheld`].
+    pub(crate) fn is_unheld(&self) -> bool {
+        self.unheld
     }
 
     /// Ask every query holding this handle to stop. Idempotent.
