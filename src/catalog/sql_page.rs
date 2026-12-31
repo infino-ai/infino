@@ -2681,6 +2681,7 @@ mod tests {
             for part in [&equal as &dyn Fn(usize) -> String, &ranges] {
                 let condition = (0..parts).map(part).collect::<Vec<_>>().join(" OR ");
                 for sql in [
+                    format!("SELECT n FROM u WHERE {condition} LIMIT 9"),
                     format!("SELECT n FROM u WHERE {condition} ORDER BY n LIMIT 9"),
                     format!("SELECT COUNT(*) FROM u WHERE {condition}"),
                 ] {
