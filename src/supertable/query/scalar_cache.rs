@@ -12,7 +12,7 @@
 use std::{
     hash::Hash,
     slice,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Instant,
 };
 
@@ -70,6 +70,19 @@ struct LruSlot<K, V> {
     older: Option<usize>,
 }
 
+impl<K: Eq + Hash, V> ByteLru<K, V> {
+    /// The state, emptied if a thread panicked while it held it: a key's own
+    /// `Hash` or `Eq` may, with a value linked and not yet indexed.
+    fn lock(&self) -> MutexGuard<'_, LruState<K, V>> {
+        self.state.lock().unwrap_or_else(|poisoned| {
+            let mut state = poisoned.into_inner();
+            state.clear();
+            self.state.clear_poison();
+            state
+        })
+    }
+}
+
 impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
     pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
@@ -99,7 +112,7 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
     /// The value under each of `keys`, marking those kept used, read under
     /// one lock.
     pub(crate) fn get_each(&self, keys: &[K]) -> Vec<Option<V>> {
-        let mut state = self.state.lock().expect("decoded cache poisoned");
+        let mut state = self.lock();
         let values: Vec<Option<V>> = keys
             .iter()
             .map(|key| {
@@ -120,7 +133,7 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
         if bytes > self.max_bytes {
             return;
         }
-        let mut state = self.state.lock().expect("decoded cache poisoned");
+        let mut state = self.lock();
         if let Some(&at) = state.index.get(&key) {
             state.remove(at);
         }
@@ -156,43 +169,33 @@ impl<K: Eq + Hash, V: Clone> ByteLru<K, V> {
 
     /// Drop every value.
     pub(crate) fn clear(&self) {
-        let mut state = self.state.lock().expect("decoded cache poisoned");
-        state.index.clear();
-        state.slots.clear();
-        state.free.clear();
-        state.newest = None;
-        state.oldest = None;
-        state.bytes = 0;
+        self.lock().clear();
     }
 
     /// The bytes the kept values hold together.
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
-        self.state.lock().expect("decoded cache poisoned").bytes
+        self.lock().bytes
     }
 
     /// How many values are kept.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.state
-            .lock()
-            .expect("decoded cache poisoned")
-            .index
-            .len()
+        self.lock().index.len()
     }
 }
 
 impl<K: Eq + Hash + Send + Sync, V: Send> KeptMemory for ByteLru<K, V> {
     fn kept_bytes(&self) -> usize {
-        self.state.lock().expect("decoded cache poisoned").bytes
+        self.lock().bytes
     }
 
     fn last_used(&self) -> Option<Instant> {
-        self.state.lock().expect("decoded cache poisoned").last_used
+        self.lock().last_used
     }
 
     fn release_oldest(&self, bytes: usize) {
-        let mut state = self.state.lock().expect("decoded cache poisoned");
+        let mut state = self.lock();
         let target = state.bytes.saturating_sub(bytes);
         while state.bytes > target {
             let Some(oldest) = state.oldest else {
@@ -204,6 +207,16 @@ impl<K: Eq + Hash + Send + Sync, V: Send> KeptMemory for ByteLru<K, V> {
 }
 
 impl<K: Eq + Hash, V> LruState<K, V> {
+    /// Drops every value.
+    fn clear(&mut self) {
+        self.index.clear();
+        self.slots.clear();
+        self.free.clear();
+        self.newest = None;
+        self.oldest = None;
+        self.bytes = 0;
+    }
+
     /// Takes slot `at` out of the recency list, joining its neighbours.
     fn unlink(&mut self, at: usize) {
         let Some((newer, older)) = self.slots[at].as_ref().map(|slot| (slot.newer, slot.older))
@@ -350,7 +363,14 @@ mod tests {
     /// it, and one generation is enough to exercise everything else.
     const SCHEMA_ID: u32 = 1;
 
-    use std::sync::Arc;
+    use std::{
+        hash::Hasher,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use arrow_array::{ArrayRef, Int64Array};
     use arrow_schema::{DataType, Field, Schema};
@@ -389,6 +409,42 @@ mod tests {
     const VALUE_BYTES: usize = 10;
     /// Values the recency tests' budget holds.
     const KEPT_VALUES: usize = 3;
+
+    /// A key whose hash panics on the ask numbered `panics_on`.
+    #[derive(Debug, PartialEq, Eq)]
+    struct PanickyKey {
+        id: u32,
+        panics_on: usize,
+    }
+
+    static HASHES: AtomicUsize = AtomicUsize::new(0);
+
+    impl Hash for PanickyKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            assert!(HASHES.fetch_add(1, Ordering::Relaxed) + 1 != self.panics_on);
+            self.id.hash(state);
+        }
+    }
+
+    /// A key that panics halfway through its insert empties the cache, which
+    /// then keeps values as a new one does.
+    #[test]
+    fn a_key_that_panics_empties_the_cache_and_no_more() {
+        let key = |id| PanickyKey { id, panics_on: 0 };
+        let lru: ByteLru<PanickyKey, u32> = ByteLru::new(VALUE_BYTES * KEPT_VALUES);
+        lru.insert(key(0), 0, VALUE_BYTES);
+        // Hashed to look for it, and again once its value is linked.
+        let panics_on = HASHES.load(Ordering::Relaxed) + 2;
+        let insert = || lru.insert(PanickyKey { id: 1, panics_on }, 1, VALUE_BYTES);
+        assert!(catch_unwind(AssertUnwindSafe(insert)).is_err());
+        assert_eq!(lru.get(&key(0)), None);
+        assert_eq!((lru.len(), lru.bytes()), (0, 0));
+        for id in 0..5 {
+            lru.insert(key(id), id, VALUE_BYTES);
+            assert_eq!(lru.get(&key(id)), Some(id));
+        }
+        assert_eq!(lru.len(), KEPT_VALUES);
+    }
 
     /// A lookup makes a value the newest, so the next eviction takes the
     /// value used longest ago instead; replacing a key frees its old bytes;

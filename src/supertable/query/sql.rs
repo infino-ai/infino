@@ -101,7 +101,10 @@ use crate::supertable::query::provider::walk_probe;
 use crate::utils::trace::OpOrigin;
 use crate::{
     InfinoError,
-    memory::{ConnectionMemoryBudget, Reclaim, Reservation, SqlSpill, budgeted_session_context},
+    memory::{
+        ConnectionMemoryBudget, Reclaim, Reservation, SqlSpill, budgeted_session_context,
+        register_kept,
+    },
     runtime_metrics::op_stats::{self, OpStatsCollector},
     superfile::SuperfileReader,
     supertable::{
@@ -689,7 +692,8 @@ impl Reclaim for StatementPlans {
 /// About the heap a kept statement holds: its text, its table names and the
 /// columns it names, and for each node of its plan, subqueries' included,
 /// the node, its output schema's fields and its expressions, a literal with
-/// its own heap (a long string, a list). A schema a node shares with its
+/// its own heap (a long string, a list), a column or alias with its name and a
+/// cast with its type. A schema a node shares with its
 /// input is counted again, so this errs high.
 pub(crate) fn statement_bytes(sql: &str, tables: &KeptTables, plan: &LogicalPlan) -> usize {
     let mut bytes = sql.len()
@@ -712,10 +716,7 @@ pub(crate) fn statement_bytes(sql: &str, tables: &KeptTables, plan: &LogicalPlan
             .sum::<usize>();
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                bytes += size_of::<Expr>();
-                if let Expr::Literal(value, _) = e {
-                    bytes += value.size().saturating_sub(size_of::<ScalarValue>());
-                }
+                bytes += expr_bytes(e).0;
                 Ok(TreeNodeRecursion::Continue)
             })
         })
@@ -1958,21 +1959,92 @@ impl Supertable {
     pub fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
         let reader = self.reader()?;
         let answers = &self.inner().may_match_answers;
-        if let Some(answer) = answers.get(reader.manifest(), predicate) {
+        let bytes = kept_predicate_bytes(predicate);
+        if let Some(answer) = bytes.and_then(|_| answers.get(reader.manifest(), predicate)) {
             return Ok(answer);
         }
         let answer = reader
             .may_match(predicate)
             .map_err(InfinoError::from)
             .map_err(|e| e.with_context("may_match", None))?;
-        answers.keep(reader.manifest(), predicate, answer);
+        if let Some(bytes) = bytes {
+            answers.keep(reader.manifest(), predicate, answer, bytes);
+        }
         Ok(answer)
     }
 }
 
-/// Most [`Supertable::may_match`] answers a handle keeps for one snapshot;
-/// past it the kept ones are dropped and keeping starts again.
-const MAX_KEPT_MAY_MATCH_ANSWERS: usize = 256;
+/// Most bytes one table keeps of its [`Supertable::may_match`] answers and
+/// their predicates: about 256 predicates of 16 KiB, thousands of short ones, or
+/// about 60 of the longest kept ([`MAX_KEPT_PREDICATE_BYTES`]).
+const MAY_MATCH_ANSWERS_BYTES: usize = 4 * 1024 * 1024;
+
+/// About what the cache holds for one answer beside its predicate.
+const KEPT_ANSWER_BYTES: usize = 200;
+
+/// Most bytes a predicate may take for its answer to be kept, since the answer keeps a copy of it.
+const MAX_KEPT_PREDICATE_BYTES: usize = 64 * 1024;
+
+/// About the bytes `predicate` holds. `None` past [`MAX_KEPT_PREDICATE_BYTES`],
+/// where counting stops, and for a node [`expr_bytes`] cannot count whole.
+fn kept_predicate_bytes(predicate: &Expr) -> Option<usize> {
+    let mut bytes = 0;
+    let end = predicate.apply(|expr| {
+        let (node, is_whole) = expr_bytes(expr);
+        bytes += node;
+        Ok(match is_whole && bytes <= MAX_KEPT_PREDICATE_BYTES {
+            true => TreeNodeRecursion::Continue,
+            false => TreeNodeRecursion::Stop,
+        })
+    });
+    end.is_ok_and(|end| end != TreeNodeRecursion::Stop)
+        .then_some(bytes)
+}
+
+/// About the bytes the node `expr` holds, its inputs left out, and whether they
+/// are all: a plan, field metadata and other parts of unknown size are not
+/// counted.
+fn expr_bytes(expr: &Expr) -> (usize, bool) {
+    let name_bytes = |relation: &Option<TableReference>, name: &str| {
+        let of_table = relation.as_ref().map_or(0, |table| {
+            let parts = [table.catalog(), table.schema(), Some(table.table())];
+            parts.into_iter().flatten().map(str::len).sum()
+        });
+        name.len() + of_table
+    };
+    let (held, is_whole) = match expr {
+        Expr::Literal(value, metadata) => (
+            value.size().saturating_sub(size_of::<ScalarValue>()),
+            metadata.is_none(),
+        ),
+        Expr::Alias(alias) => (
+            name_bytes(&alias.relation, &alias.name),
+            alias.metadata.is_none(),
+        ),
+        Expr::Column(column) => (name_bytes(&column.relation, &column.name), true),
+        Expr::Cast(cast) => (cast.field.size(), true),
+        Expr::TryCast(cast) => (cast.field.size(), true),
+        Expr::BinaryExpr(_)
+        | Expr::Like(_)
+        | Expr::SimilarTo(_)
+        | Expr::Not(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::Negative(_)
+        | Expr::Between(_)
+        | Expr::Case(_)
+        | Expr::ScalarFunction(_)
+        | Expr::InList(_) => (0, true),
+        _ => (0, false),
+    };
+    (size_of::<Expr>() + held, is_whole)
+}
 
 /// The answers a handle's [`Supertable::may_match`] gave over its latest
 /// snapshot, by predicate. An answer is a pure function of the snapshot and
@@ -1983,13 +2055,13 @@ const MAX_KEPT_MAY_MATCH_ANSWERS: usize = 256;
 /// alive; a `Weak` keeps its allocation, so another snapshot cannot take
 /// its address while the set names it.
 #[derive(Default)]
-pub(crate) struct MayMatchAnswers(Mutex<Option<KeptAnswers>>);
-
-/// [`MayMatchAnswers`] for one snapshot.
-struct KeptAnswers {
-    snapshot: Weak<ManifestSnapshot>,
-    /// Each with its predicate's [`time_literal_types`].
-    answers: HashMap<Expr, (bool, Vec<DataType>)>,
+pub(crate) struct MayMatchAnswers {
+    /// The snapshot every kept answer is of. Locked while one is read or kept,
+    /// so none is taken for another snapshot's.
+    snapshot: Mutex<Weak<ManifestSnapshot>>,
+    /// Each with its predicate's [`time_literal_types`]. Made when
+    /// the first answer is kept, so a table never asked registers nothing.
+    answers: OnceLock<Arc<ByteLru<Expr, (bool, Vec<DataType>)>>>,
 }
 
 /// The types of the literals in `predicate` that may be a time in a zone, in
@@ -2019,35 +2091,32 @@ fn time_literal_types(predicate: &Expr) -> Vec<DataType> {
 impl MayMatchAnswers {
     /// The answer kept for `predicate` over `snapshot`, if any.
     fn get(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr) -> Option<bool> {
-        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let kept = kept.as_ref()?;
-        if kept.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
-            return None;
-        }
-        let (answer, types) = kept.answers.get(predicate)?;
-        (*types == time_literal_types(predicate)).then_some(*answer)
+        let (answer, types) = {
+            let kept = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+            if kept.as_ptr() != Arc::as_ptr(snapshot) {
+                return None;
+            }
+            self.answers.get()?.get(predicate)?
+        };
+        (types == time_literal_types(predicate)).then_some(answer)
     }
 
-    /// Keep `answer` for `predicate` over `snapshot`. The answers of any
-    /// other snapshot are dropped, and so are this one's once
-    /// [`MAX_KEPT_MAY_MATCH_ANSWERS`] are kept.
-    fn keep(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr, answer: bool) {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let snapshot = Arc::downgrade(snapshot);
-        let adds_to_kept = kept.as_ref().is_some_and(|kept| {
-            Weak::ptr_eq(&kept.snapshot, &snapshot)
-                && kept.answers.len() < MAX_KEPT_MAY_MATCH_ANSWERS
+    /// Keep `answer` for `predicate`, of `bytes`, over `snapshot`. The answers
+    /// of any other snapshot are dropped.
+    fn keep(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr, answer: bool, bytes: usize) {
+        let (key, types) = (predicate.clone(), time_literal_types(predicate));
+        let bytes = bytes + KEPT_ANSWER_BYTES + types.len() * size_of::<DataType>();
+        let answers = self.answers.get_or_init(|| {
+            let answers = Arc::new(ByteLru::new(MAY_MATCH_ANSWERS_BYTES));
+            register_kept(&answers);
+            answers
         });
-        if !adds_to_kept {
-            *kept = Some(KeptAnswers {
-                snapshot,
-                answers: HashMap::new(),
-            });
+        let mut kept = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.as_ptr() != Arc::as_ptr(snapshot) {
+            answers.clear();
+            *kept = Arc::downgrade(snapshot);
         }
-        if let Some(kept) = kept.as_mut() {
-            let types = time_literal_types(predicate);
-            kept.answers.insert(predicate.clone(), (answer, types));
-        }
+        answers.insert(key, (answer, types), bytes);
     }
 }
 
@@ -2167,10 +2236,14 @@ fn is_true(predicate: &Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         slice::from_ref,
-        sync::{Arc, mpsc},
-        thread::{available_parallelism, sleep, spawn},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread::{available_parallelism, scope, sleep, spawn},
         time::{Duration, Instant},
     };
 
@@ -2182,7 +2255,7 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
     use datafusion::{
-        common::{Column, ScalarValue, Spans},
+        common::{Column, ScalarValue, Spans, metadata::FieldMetadata},
         datasource::{
             MemTable, listing::PartitionedFile, physical_plan::FileScanConfig, provider_as_source,
             source::DataSourceExec,
@@ -2190,9 +2263,10 @@ mod tests {
         logical_expr::{
             Expr, LogicalPlan, LogicalPlanBuilder, Operator, Subquery,
             expr::{SetComparison, SetQuantifier},
+            try_cast,
         },
         physical_plan::ExecutionPlan,
-        prelude::{SessionContext, col, lit},
+        prelude::{SessionContext, cast, col, lit},
     };
     use tempfile::TempDir;
     use tokio::runtime::Runtime;
@@ -2200,7 +2274,7 @@ mod tests {
     use crate::{
         ConnectOptions, IndexSpec, InfinoError, KeepBetweenQueries, QueryCancel, connect,
         connect_with,
-        memory::ConnectionMemoryBudget,
+        memory::{ConnectionMemoryBudget, KeptMemory},
         runtime_metrics::op_stats::with_op_stats,
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
@@ -2220,7 +2294,9 @@ mod tests {
                 provider::TABLE_NAME,
                 prune::PRUNE_CHUNK_GROUP_BYTES,
                 sql::{
-                    NamedColumns, VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts,
+                    KEPT_ANSWER_BYTES, KeptTables, MAX_KEPT_PREDICATE_BYTES,
+                    MAY_MATCH_ANSWERS_BYTES, MayMatchAnswers, NamedColumns, VALUE_COUNT_COLUMN,
+                    build_sql_schemas, conform_value_counts, kept_predicate_bytes, statement_bytes,
                     value_count_schema,
                 },
                 text_match::register_text_match,
@@ -3053,6 +3129,193 @@ mod tests {
                 .expect("may_match after commit"),
             "the new snapshot holds a rating past 100"
         );
+    }
+
+    /// [`Supertable::may_match`] keeps no copy of a large predicate, by its number of values or by
+    /// the size of one, and answers it the same.
+    #[test]
+    fn a_large_predicate_is_answered_and_not_kept() {
+        let table = rating_table(&[0, 5, 9]);
+        let snapshot = Arc::clone(table.reader().expect("reader").manifest());
+        let past_range = || col("rating").gt(lit(100_i64));
+        let one_of = |n: i64| col("rating").in_list((0..n).map(lit).collect(), false);
+        let long_text =
+            cast(col("rating"), DataType::Utf8).eq(lit("x".repeat(MAX_KEPT_PREDICATE_BYTES)));
+        for (predicate, kept) in [
+            (past_range().and(one_of(10)), Some(false)),
+            (past_range().and(one_of(10_000)), None),
+            (past_range().and(long_text), None),
+        ] {
+            assert!(!table.may_match(&predicate).expect("may_match"));
+            assert_eq!(
+                table.inner().may_match_answers.get(&snapshot, &predicate),
+                kept
+            );
+        }
+    }
+
+    /// A predicate as callers ask it, another for each `n`.
+    fn word_and_range(n: usize) -> Expr {
+        let word = col("category").eq(lit(format!("value {n}")));
+        word.and(col("rating").gt(lit(n as i64)))
+    }
+
+    /// Keep an answer for `predicate`, the one [`MayMatchAnswers::get`] then
+    /// has, and return whether one was there.
+    fn ask(answers: &MayMatchAnswers, of: &Arc<ManifestSnapshot>, n: usize) -> bool {
+        let predicate = word_and_range(n);
+        let kept = answers.get(of, &predicate);
+        if let Some(answer) = kept {
+            assert_eq!(answer, n.is_multiple_of(3), "{n}");
+            return true;
+        }
+        let bytes = kept_predicate_bytes(&predicate).expect("small");
+        answers.keep(of, &predicate, n.is_multiple_of(3), bytes);
+        false
+    }
+
+    fn kept_bytes(answers: &MayMatchAnswers) -> usize {
+        answers.answers.get().expect("one was kept").bytes()
+    }
+
+    /// Answers asked for in turn are all found again while they fit the bytes
+    /// a table keeps, by many threads too. Past them the least lately asked go.
+    #[test]
+    fn answers_are_kept_within_their_bytes_and_the_asked_stay() {
+        const THREADS: usize = 4;
+        let table = rating_table(&[0]);
+        let snapshot = Arc::clone(table.reader().expect("reader").manifest());
+        let answers = MayMatchAnswers::default();
+        let one = KEPT_ANSWER_BYTES + kept_predicate_bytes(&word_and_range(1000)).expect("small");
+        let fit = MAY_MATCH_ANSWERS_BYTES / one;
+        assert!(fit > 500, "{fit} answers of {one} bytes fit");
+        let in_turn = fit * 3 / 4;
+        for round in 0..3 {
+            let found = (0..in_turn).filter(|&n| ask(&answers, &snapshot, n));
+            assert_eq!(found.count(), if round == 0 { 0 } else { in_turn });
+        }
+        scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| assert!((0..in_turn).all(|n| ask(&answers, &snapshot, n))));
+            }
+        });
+
+        for n in fit..4 * fit {
+            assert!(ask(&answers, &snapshot, 0), "asked for all along, at {n}");
+            assert!(!ask(&answers, &snapshot, n));
+        }
+        assert!(!ask(&answers, &snapshot, 1), "not asked for since");
+
+        for n in (0..200 * 7919).step_by(7919) {
+            let text = "x".repeat(n % MAX_KEPT_PREDICATE_BYTES);
+            let long = word_and_range(n).and(col("category").eq(lit(text)));
+            if let Some(bytes) = kept_predicate_bytes(&long) {
+                answers.keep(&snapshot, &long, true, bytes);
+                assert_eq!(answers.get(&snapshot, &long), Some(true));
+            }
+            assert!(kept_bytes(&answers) <= MAY_MATCH_ANSWERS_BYTES);
+        }
+        assert!(kept_bytes(&answers) > MAY_MATCH_ANSWERS_BYTES / 2);
+    }
+
+    /// Two snapshots asked at once never get each other's answer.
+    #[test]
+    fn an_answer_is_only_its_own_snapshots() {
+        const ASKS: usize = 20_000;
+        let snapshots = [&[0_i64][..], &[1]].map(|ratings| {
+            let table = rating_table(ratings);
+            Arc::clone(table.reader().expect("reader").manifest())
+        });
+        let answers = MayMatchAnswers::default();
+        let predicate = word_and_range(7);
+        let bytes = kept_predicate_bytes(&predicate).expect("small");
+        for (n, answer) in [false, true].into_iter().enumerate() {
+            answers.keep(&snapshots[n], &predicate, answer, bytes);
+            assert_eq!(answers.get(&snapshots[n], &predicate), Some(answer));
+            assert_eq!(answers.get(&snapshots[1 - n], &predicate), None);
+        }
+        let hits = AtomicUsize::new(0);
+        scope(|scope| {
+            for (snapshot, answer) in snapshots.iter().zip([false, true]) {
+                let (answers, predicate, hits) = (&answers, &predicate, &hits);
+                scope.spawn(move || {
+                    for _ in 0..ASKS {
+                        let kept = answers.get(snapshot, predicate);
+                        assert!(kept.is_none_or(|kept| kept == answer));
+                        hits.fetch_add(usize::from(kept.is_some()), Ordering::Relaxed);
+                        answers.keep(snapshot, predicate, answer, bytes);
+                    }
+                });
+            }
+        });
+        assert!(hits.into_inner() > 0);
+    }
+
+    /// A table keeps the answers of many predicates, and gives the same ones
+    /// once their memory was taken back.
+    #[test]
+    fn a_table_keeps_many_answers_and_works_out_a_dropped_one_again() {
+        const PREDICATES: i64 = 1_000;
+        let table = rating_table(&[0, PREDICATES / 2]);
+        let snapshot = Arc::clone(table.reader().expect("reader").manifest());
+        let above = |n: i64| col("rating").gt(lit(n));
+        let expected = |n: i64| n < PREDICATES / 2;
+        for _ in 0..2 {
+            for n in 0..PREDICATES {
+                assert_eq!(table.may_match(&above(n)).expect("may_match"), expected(n));
+            }
+            let kept = &table.inner().may_match_answers;
+            assert!((0..PREDICATES).all(|n| kept.get(&snapshot, &above(n)) == Some(expected(n))));
+            let answers = kept.answers.get().expect("kept");
+            assert_eq!(Arc::weak_count(answers), 1, "the process limit counts it");
+            answers.release_oldest(answers.bytes());
+            assert_eq!(kept.get(&snapshot, &above(0)), None);
+        }
+    }
+
+    /// A statement's literal is counted with its text, also one with metadata.
+    #[test]
+    fn a_statements_bytes_count_a_literal_with_metadata() {
+        const TEXT_BYTES: usize = 10_000;
+        let metadata = FieldMetadata::from(HashMap::from([("k".to_owned(), "v".to_owned())]));
+        let text = ScalarValue::from("x".repeat(TEXT_BYTES));
+        let plan = LogicalPlanBuilder::empty(true)
+            .project([Expr::Literal(text, Some(metadata)).alias("t")])
+            .and_then(LogicalPlanBuilder::build)
+            .expect("plan");
+        let tables = KeptTables {
+            names: Vec::new(),
+            reads_data: false,
+            statistics: false,
+            declared_types: false,
+            describes_catalog: false,
+            columns: None,
+        };
+        assert!(statement_bytes("", &tables, &plan) > TEXT_BYTES);
+    }
+
+    /// Text in any part of a predicate is counted, or the predicate not kept.
+    #[test]
+    fn a_kept_predicates_bytes_count_all_its_text() {
+        const TEXT_BYTES: usize = 10_000;
+        let text = "x".repeat(TEXT_BYTES);
+        let zoned = DataType::Timestamp(TimeUnit::Millisecond, Some(text.as_str().into()));
+        let bytes = |predicate: Expr| kept_predicate_bytes(&predicate);
+        for predicate in [
+            col("a").alias(text.as_str()).is_null(),
+            Expr::Column(Column::new(Some(text.as_str()), "a")).is_null(),
+            col(text.as_str()).is_null(),
+            cast(col("a"), zoned.clone()).is_null(),
+            try_cast(col("a"), zoned).is_null(),
+            col("a").in_list(vec![lit(text.as_str()), lit("b")], false),
+        ] {
+            assert!(bytes(predicate.clone()) > Some(TEXT_BYTES), "{predicate}");
+        }
+        let values = |n: i64| col("a").in_list((0..n).map(lit).collect(), false);
+        assert!(bytes(values(20)) >= bytes(values(10)).map(|b| b + 10 * size_of::<Expr>()));
+        let metadata = FieldMetadata::from(HashMap::from([("k".to_owned(), text)]));
+        let named = col("a").alias_with_metadata("b", Some(metadata));
+        assert_eq!(bytes(named.is_null()), None);
     }
 
     /// Columns [`three_rows_of_many_columns`] declares beside `rating` and `category`.
