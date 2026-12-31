@@ -150,7 +150,7 @@ fn is_plain(expr: &Expr) -> bool {
         | Expr::IsNull(_)
         | Expr::IsNotNull(_)
         | Expr::Between(_) => true,
-        // A list holding more than literals copies a literal it tests for each row.
+        // Unless the whole list is literals, a tested literal is copied for each row.
         Expr::InList(list) => !matches!(*list.expr, Expr::Literal(..)),
         Expr::BinaryExpr(binary) => matches!(
             binary.op,
