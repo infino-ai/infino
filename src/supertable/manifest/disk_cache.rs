@@ -62,7 +62,7 @@ use std::{
 
 use bytes::Bytes;
 use dashmap::{DashMap, Entry};
-use tokio::task::spawn_blocking;
+use tokio::task::{JoinHandle, spawn_blocking};
 
 use crate::{
     supertable::{
@@ -169,6 +169,9 @@ pub struct MetadataDiskCache {
     /// reads in place, which eviction passes over. Kept apart from
     /// `entries`, so a pin outlives its entry being removed and put again.
     pins: DashMap<ContentHash, usize>,
+    /// Objects being written, which [`Self::get`] answers from memory until
+    /// they are on disk. The write holds their bytes anyway.
+    saving: DashMap<ContentHash, Bytes>,
     /// The newest manifest list a loader over this cache was built from.
     listed: Mutex<Option<Listed>>,
     /// Objects an older list named and the newest does not. No load of the
@@ -224,6 +227,7 @@ impl MetadataDiskCache {
             started_at: Instant::now(),
             entries: DashMap::new(),
             pins: DashMap::new(),
+            saving: DashMap::new(),
             listed: Mutex::new(None),
             unlisted: Mutex::default(),
             current_bytes: AtomicU64::new(0),
@@ -309,6 +313,14 @@ impl MetadataDiskCache {
         )
     )]
     pub async fn get(&self, hash: &ContentHash) -> Option<Vec<u8>> {
+        // A handle on the bytes, copied once the map's lock is let go.
+        let saving = self.saving.get(hash).map(|bytes| Bytes::clone(&bytes));
+        if let Some(bytes) = saving {
+            record("outcome", "saving");
+            record("bytes", bytes.len() as u64);
+            self.n_hits.fetch_add(1, Ordering::AcqRel);
+            return Some(bytes.to_vec());
+        }
         // Fast negative: not in the accounting index ⇒ not cached.
         if !self.entries.contains_key(hash) {
             record("outcome", "miss");
@@ -376,23 +388,41 @@ impl MetadataDiskCache {
     /// that can read them back from here ([`Self::read_range`]) knows it
     /// may let go of its own copy.
     pub async fn put(self: &Arc<Self>, hash: ContentHash, bytes: Bytes) -> bool {
+        match self.begin_put(hash, bytes) {
+            Ok(saving) => saving.await.unwrap_or(false),
+            Err(cached) => cached,
+        }
+    }
+
+    /// Start a [`Self::put`] on a task of its own, for a caller that does not
+    /// wait for it. A [`Self::get`] finds the object from here on, in memory
+    /// until it is on disk. `Err` when there is nothing to write, with
+    /// whether the object is cached.
+    pub(crate) fn begin_put(
+        self: &Arc<Self>,
+        hash: ContentHash,
+        bytes: Bytes,
+    ) -> Result<JoinHandle<bool>, bool> {
         if self.entries.contains_key(&hash) {
-            return true;
+            return Err(true);
         }
         let size = bytes.len() as u64;
         // A single part larger than the whole budget can never fit;
         // don't bother evicting everything for a doomed insert.
         if size > self.budget_bytes() {
-            return false;
+            return Err(false);
         }
         // One task for the whole insert, so a caller dropped midway (a
         // cancelled query) leaves the cache as if it had waited. A join
         // error is a panic or a runtime shutting down. The cache is
         // best-effort either way, so the caller carries on.
         let cache = Arc::clone(self);
-        tokio::spawn(async move { cache.insert(hash, bytes).await })
-            .await
-            .unwrap_or(false)
+        self.saving.insert(hash, bytes.clone());
+        Ok(tokio::spawn(async move {
+            let cached = Arc::clone(&cache).insert(hash, bytes).await;
+            cache.saving.remove(&hash);
+            cached
+        }))
     }
 
     /// Reserve room for `bytes`, charge the table's disk budget, and write

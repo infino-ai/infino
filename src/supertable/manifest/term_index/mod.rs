@@ -208,6 +208,14 @@ const SLICE_LOOKUP_CONCURRENCY: usize = 64;
 /// more for its blocks and runs.
 const SMALL_SLICE_BYTES: u64 = 256 * 1024;
 
+/// Small objects [`fetch_to_use`] saves to the local disk at once without
+/// their readers waiting: at most this many times [`SMALL_SLICE_BYTES`] held
+/// for it, 16 MiB.
+const BACKGROUND_SAVES: usize = 64;
+
+/// The turns of [`BACKGROUND_SAVES`], shared by every table of the process.
+static BACKGROUND_SAVE_TURNS: Semaphore = Semaphore::const_new(BACKGROUND_SAVES);
+
 /// Most slices remembered in each of `read_whole` and `unpromotable`
 /// ([`TierChunks`]), at about 100 bytes each, so about 6 MiB per set when
 /// full.
@@ -3782,14 +3790,14 @@ async fn fetch_verified(
     Ok(bytes)
 }
 
-/// [`fetch_verified`] for a root, which every commit writes anew, so the
-/// first read or write after one always misses the disk cache. That caller
-/// has the bytes, so it does not wait for the copy to be written and synced
-/// to the local disk: the copy is saved by a task of its own. A read that
-/// comes before it lands fetches the root from storage, as on any miss. At
-/// most one small root per load is held for it; a slice, which can be
-/// megabytes, is still written before [`fetch_verified`] returns.
-async fn fetch_root(
+/// [`fetch_verified`] for a caller about to use the bytes, which does not
+/// wait for the copy of a small object ([`SMALL_SLICE_BYTES`]) to be written
+/// and synced to the local disk. Every commit writes a new root and, for a few
+/// rows, a small slice, so the first read or write after one always misses
+/// the disk cache. The copy is saved by a task of its own, and the cache
+/// answers from memory until it lands. Past
+/// [`BACKGROUND_SAVES`] at once, and for a larger object, the caller waits.
+async fn fetch_to_use(
     storage: &dyn StorageProvider,
     disk_cache: Option<&Arc<MetadataDiskCache>>,
     uri: &str,
@@ -3802,8 +3810,23 @@ async fn fetch_root(
         return Ok(Bytes::from(cached));
     }
     let bytes = fetch_from_storage(storage, uri, hash).await?;
-    let (cache, hash, copy) = (Arc::clone(cache), *hash, bytes.clone());
-    task::spawn(async move { cache.put(hash, copy).await });
+    let turn = match bytes.len() as u64 <= SMALL_SLICE_BYTES {
+        true => BACKGROUND_SAVE_TURNS.try_acquire().ok(),
+        false => None,
+    };
+    match turn {
+        Some(turn) => {
+            if let Ok(saving) = cache.begin_put(*hash, bytes.clone()) {
+                task::spawn(async move {
+                    let _ = saving.await;
+                    drop(turn);
+                });
+            }
+        }
+        None => {
+            cache.put(*hash, bytes.clone()).await;
+        }
+    }
     Ok(bytes)
 }
 
@@ -3843,7 +3866,7 @@ pub(crate) async fn load_root_through(
     disk_cache: Option<&Arc<MetadataDiskCache>>,
     reference: &RoutingRef,
 ) -> Result<Root, TermIndexError> {
-    let bytes = fetch_root(storage, disk_cache, &reference.uri, &reference.content_hash).await?;
+    let bytes = fetch_to_use(storage, disk_cache, &reference.uri, &reference.content_hash).await?;
     Root::decode(&bytes)
 }
 
@@ -4294,7 +4317,7 @@ impl TermIndex {
         disk_cache: Option<Arc<MetadataDiskCache>>,
         reference: &RoutingRef,
     ) -> Result<Self, TermIndexError> {
-        let bytes = fetch_root(
+        let bytes = fetch_to_use(
             storage.as_ref(),
             disk_cache.as_ref(),
             &reference.uri,
@@ -5477,7 +5500,7 @@ impl TermIndex {
             return Ok((bytes, held));
         }
         let uri = slice_uri(hash);
-        let fetch = || fetch_verified(self.storage.as_ref(), self.disk_cache.as_ref(), &uri, hash);
+        let fetch = || fetch_to_use(self.storage.as_ref(), self.disk_cache.as_ref(), &uri, hash);
         let bytes = match self.disk_cache.as_ref().is_some_and(|c| c.contains(hash)) {
             // Lookups racing for a slice on local disk wait for one read of it
             // rather than each holding a copy.
@@ -10263,6 +10286,7 @@ mod tests {
         //  - the load returns before the copy is on local disk: this runtime
         //    runs one task at a time, and the load ends without letting the
         //    one that saves the copy run;
+        //  - a load that comes before it lands is answered from memory;
         //  - the copy lands by itself, and the next load reads it from there.
         // This test pins that the first read or write after a commit does not
         // wait for a sync of the local disk.
@@ -10282,6 +10306,8 @@ mod tests {
         let load = || load_root_through(faults.as_ref(), Some(&disk), &reference);
         load().await.expect("load from storage");
         assert!(!disk.contains(&reference.content_hash), "not waited for");
+        faults.fail(FaultOp::Get, ROOT_URI_FRAGMENT, usize::MAX);
+        load().await.expect("load from the copy being saved");
         for _ in 0..PROMOTION_WAIT_POLLS {
             if disk.contains(&reference.content_hash) {
                 break;
@@ -10289,7 +10315,6 @@ mod tests {
             sleep(PROMOTION_WAIT_POLL).await;
         }
         assert!(disk.contains(&reference.content_hash), "the copy lands");
-        faults.fail(FaultOp::Get, ROOT_URI_FRAGMENT, usize::MAX);
         load().await.expect("load from local disk");
     }
 
