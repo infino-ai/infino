@@ -2272,6 +2272,11 @@ impl SupertableWriter {
     /// crosses the configured threshold (or returns immediately
     /// if `commit_threshold_size_mb == 0`).
     ///
+    /// A failed flush keeps the buffered rows for the next one, except
+    /// `BuildError::OutcomeUnknown`: those rows may be in the table, so
+    /// every row buffered since the last commit is dropped, including
+    /// batches earlier calls accepted.
+    ///
     /// The supplied batch's schema must match the table's user schema —
     /// i.e., it must NOT contain the id column. This method injects the
     /// id column unconditionally; the buffered batch's schema therefore
@@ -2326,13 +2331,13 @@ impl SupertableWriter {
             .saturating_mul(1024);
         if threshold > 0 && self.buffered_bytes() >= threshold {
             // The threshold flush is a commit of the rows buffered so far, so
-            // it takes the label the way `commit` does — and puts it back on a
-            // failed flush, for the same reason `commit` does: the buffer is
-            // kept, so dropping the label would publish those same rows
-            // unnamed on the retry.
+            // it takes the label the way `commit` does, and puts it back on a
+            // failed flush that keeps the buffer, for the same reason `commit`
+            // does: dropping the label would publish those same rows unnamed
+            // on the retry.
             let stem = self.pending_stem.take();
             if let Err(flush) = self.commit_appends_internal(stem.as_deref()) {
-                self.pending_stem = stem;
+                self.keep_stem_with_kept_rows(stem);
                 return Err(flush);
             }
         }
@@ -2722,6 +2727,11 @@ impl SupertableWriter {
     /// supertable open completes the listed WALs if this
     /// process dies before retrying.
     ///
+    /// A failed append flush keeps the buffered rows, except one that
+    /// cannot tell whether it published (`BuildError::OutcomeUnknown`):
+    /// those rows may be in the table, so they are dropped rather than
+    /// published a second time by the next commit.
+    ///
     /// [`CommitResult`]: crate::supertable::mutations::CommitResult
     /// [`MutationStats`]: crate::supertable::mutations::MutationStats
     /// [`CommitError::PartialCommit`]: crate::supertable::mutations::CommitError::PartialCommit
@@ -2739,15 +2749,16 @@ impl SupertableWriter {
         self.finish_left_unfinished();
         // The source label the buffered appends were given, if any. Taken,
         // not read: it belongs to this commit's superfiles and to no later
-        // batch. Put back on a failed flush, since the buffer is too.
+        // batch. Put back on a failed flush that keeps the buffer.
         let stem = self.pending_stem.take();
         // Step 1: flush appends. A failure here is atomic —
-        // the buffer is preserved and no mutation WAL has
+        // the buffer is preserved (unless the flush cannot tell
+        // whether it published) and no mutation WAL has
         // landed yet.
         if !self.buffer.is_empty()
             && let Err(flush) = self.commit_appends_internal(stem.as_deref())
         {
-            self.pending_stem = stem;
+            self.keep_stem_with_kept_rows(stem);
             return Err(CommitError::AppendFlush(flush));
         }
 
@@ -3317,7 +3328,7 @@ impl SupertableWriter {
         // `commit_appends_with_taken_buffer`).
         let live = self.live.take();
         // Take the buffer so a concurrent append can't observe a half-drained
-        // state, but keep the batches for restore on any later failure (S9).
+        // state, but keep the batches for restore on a later failure (S9).
         let taken = self.take_buffer();
 
         match self.commit_appends_rebuilding(&taken.batches, stem, live, taken.scratch()) {
@@ -3336,6 +3347,14 @@ impl SupertableWriter {
                     );
                 }
                 Ok(())
+            }
+            // The rows may be in the table, and the caller is told so. Kept
+            // for the next flush, they would be published a second time if
+            // they are, with no retry of the caller's: the caller decides.
+            // Not counted as ingested, since they may not be.
+            Err(e @ BuildError::OutcomeUnknown(_)) => {
+                self.live_disabled = false;
+                Err(e)
             }
             Err(e) => {
                 self.restore_buffer(taken);
@@ -3356,6 +3375,16 @@ impl SupertableWriter {
             vector_bytes: mem::take(&mut self.buffer_vector_bytes),
             fts_bytes: mem::take(&mut self.buffer_fts_bytes),
             ingest: mem::take(&mut self.pending_ingest),
+        }
+    }
+
+    /// Put back the source label a failed flush took, if the flush kept its
+    /// rows for a later one: the label belongs to those rows. A flush that
+    /// could not tell whether it published drops its rows, and the label
+    /// with them.
+    fn keep_stem_with_kept_rows(&mut self, stem: Option<String>) {
+        if !self.buffer.is_empty() {
+            self.pending_stem = stem;
         }
     }
 
@@ -17842,7 +17871,10 @@ async fn persist_commit_with_layer_async(
                 .await?;
             let pending_writes = &mut pending_storage_writes;
             let pending_replaces = &mut pending_storage_replaces;
-            let mut list_put = ListPut::default();
+            let mut list_put = ListPut {
+                adds_superfiles: !new_entries.is_empty(),
+                ..ListPut::default()
+            };
             // Boxed, as the commit paths box it ([`try_commit_attempt`]).
             match Box::pin(try_commit_attempt(
                 Arc::clone(&storage_async),
@@ -17887,9 +17919,7 @@ async fn persist_commit_with_layer_async(
                     let landed = list_put
                         .landed
                         .filter(|_| matches!(e, SupertableCommitError::WriteContentionExhausted))
-                        // A commit that adds no superfiles cannot list rows twice, so it
-                        // never needs to settle its swap.
-                        .filter(|_| !new_entries.is_empty());
+                        .filter(|_| list_put.adds_superfiles);
                     // Paused before the reload, not after it; see `backoff_delay`.
                     sleep(backoff_delay(lost)).await;
                     let floor =
@@ -20032,6 +20062,11 @@ mod tests {
     const BOUNDARY_STUB_TARGET_FACTOR: f32 = 2.0;
     /// Rows in the append whose pointer response is lost.
     const LOST_RESPONSE_ROWS: usize = 8;
+    /// The commit threshold of a handle whose appends flush on their own.
+    const FLUSH_THRESHOLD_MB: u64 = 1;
+    /// Rows of [`build_simple_batch`] that hold more than
+    /// [`FLUSH_THRESHOLD_MB`], so one append flushes.
+    const PAST_THRESHOLD_ROWS: usize = 50_000;
     /// A token time to live that is up by the time a merge writes its list.
     const SHORT_TOKEN_TTL: Duration = Duration::from_millis(1);
 
@@ -26747,6 +26782,149 @@ mod tests {
         // such, not as a write that may have landed.
         let err = append_whose_reload_fails(FaultKind::PermissionDenied);
         assert!(matches!(err, InfinoError::PermissionDenied(_)), "{err:?}");
+    }
+
+    /// A table whose next pointer write fails, after landing when `landed`
+    /// is set, with `peers` appends published by another handle before the
+    /// commit reads the pointer back: a commit without a token that lands and
+    /// is built on, or is stepped over. When `unreadable` is set, the first
+    /// peer's list cannot be read. The handle flushes past
+    /// [`FLUSH_THRESHOLD_MB`]. Returns the directory, the plain storage and
+    /// the faulted handle.
+    fn peers_publish_after_a_failed_pointer_write(
+        landed: bool,
+        peers: usize,
+        unreadable: bool,
+    ) -> (TempDir, Arc<dyn StorageProvider>, Supertable) {
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(
+            part_per_commit_over(Arc::<FaultStorage>::clone(&faults))
+                .with_commit_threshold_size_mb(FLUSH_THRESHOLD_MB),
+        )
+        .expect("open");
+        let attempted = st.inner().manifest.load().get_next_manifest_id();
+        let kind = if landed {
+            FaultKind::LandedThenFailed
+        } else {
+            FaultKind::Transient
+        };
+        faults.fail_with(kind, FaultOp::PutIfMatch, POINTER_PATH, 1);
+        let armed = Arc::clone(&faults);
+        let peer_local = Arc::clone(&local);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            let hooked = Arc::clone(&armed);
+            armed.before(FaultOp::Get, POINTER_PATH, move || {
+                thread::spawn(move || {
+                    let peer =
+                        Supertable::open(part_per_commit_over(peer_local)).expect("open the peer");
+                    for _ in 0..peers {
+                        peer.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                            .expect("the peer appends");
+                    }
+                })
+                .join()
+                .expect("peer thread");
+                if unreadable {
+                    hooked.fail(FaultOp::Get, &manifest_uri(attempted + 1), usize::MAX);
+                }
+            });
+        });
+        (directory, local, st)
+    }
+
+    #[test]
+    fn a_failed_pointer_write_that_landed_and_was_built_on_reports_the_commit_landed() {
+        // The pointer PUT lands but answers with an error, and a peer
+        // publishes on top of it before the read-back, so the pointer names
+        // the peer's list. The peer's list was built on this commit's, so the
+        // append landed and returns `Ok`: an error would have the caller
+        // write the rows again.
+        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(true, 1, false);
+        st.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("an append that landed returns Ok");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 4 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_failed_pointer_write_a_peer_stepped_over_keeps_its_error() {
+        // The pointer PUT fails without landing, and a peer publishes before
+        // the read-back, stepping past this commit's unpublished list. The
+        // peer's list was built on an older one, so the append did not land:
+        // its storage error stands, and a retry is what the caller needs.
+        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(false, 1, false);
+        let err = st
+            .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect_err("the append did not land");
+        assert!(matches!(err, InfinoError::Backend(_)), "{err:?}");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_failed_pointer_write_whose_read_back_fails_is_reported_unavailable() {
+        // The pointer PUT lands but answers with an error, and the read-back
+        // that would settle it fails too. An append without a token cannot
+        // tell whether it published, so it says the rows may be in the table
+        // rather than reporting a storage error a caller would retry on.
+        let (_directory, faults, st) = faulted_token_table(options_id_title_serial());
+        land_pointer_write_unsettled(&faults);
+        let err = st
+            .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect_err("the append cannot tell whether it published");
+        assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
+        assert_eq!(faults.fired(), 2, "write and read-back failed");
+        manifest_id_after_refresh(&st);
+        assert_lists_superfiles_once_holding(&st, LOST_RESPONSE_ROWS, "after a refresh");
+    }
+
+    #[test]
+    fn a_buffered_writer_drops_rows_whose_flush_may_have_published() {
+        // The pointer PUT lands but answers with an error, two peers publish
+        // before the read-back, and the first peer's list cannot be read: the
+        // history cannot say whether the flush published, so the commit is
+        // unknown. The writer drops the rows rather than keeping them for
+        // its next flush, which would publish them a second time: the caller
+        // was told they may be in the table.
+        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(true, 2, true);
+        let mut writer = st.writer().expect("writer");
+        writer
+            .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("buffer");
+        let err = writer.commit().expect_err("the outcome is unknown");
+        assert!(err.is_outcome_unknown(), "{err:?}");
+        assert_eq!(writer.buffered_batches(), 0, "the rows are dropped");
+        writer.commit().expect("nothing is left to flush");
+        drop(writer);
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 5 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_threshold_flush_that_may_have_published_drops_the_rows_and_their_name() {
+        // As above, through the flush an append past the threshold makes,
+        // for named rows: the rows and their source name are dropped, so the
+        // next commit publishes neither.
+        let (_directory, local, st) = peers_publish_after_a_failed_pointer_write(true, 2, true);
+        let mut writer = st.writer().expect("writer");
+        let err = writer
+            .append_named(&build_simple_batch(0, PAST_THRESHOLD_ROWS), "loader")
+            .expect_err("the outcome is unknown");
+        assert!(matches!(err, BuildError::OutcomeUnknown(_)), "{err:?}");
+        assert_eq!(writer.buffered_batches(), 0, "the rows are dropped");
+        assert_eq!(writer.pending_stem, None, "their name with them");
+        writer.commit().expect("nothing is left to flush");
+        drop(writer);
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(
+            &reopened,
+            PAST_THRESHOLD_ROWS + 4 * LOST_RESPONSE_ROWS,
+            "reopened",
+        );
     }
 
     #[test]

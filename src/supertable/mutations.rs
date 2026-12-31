@@ -356,7 +356,9 @@ pub enum CommitError {
     /// The pending-appends flush failed. No mutation WALs have
     /// been driven yet; the buffer (mutations + remaining
     /// appends) is preserved on the writer so the caller can
-    /// retry.
+    /// retry, except the appends of a flush that cannot tell
+    /// whether it published (`BuildError::OutcomeUnknown`),
+    /// which are dropped.
     #[error("append-phase commit failed: {0}")]
     AppendFlush(BuildError),
 

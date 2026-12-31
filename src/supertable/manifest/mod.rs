@@ -1855,6 +1855,7 @@ impl ManifestSnapshot {
         let Some(list_to_write) = self.list.as_ref() else {
             return beside.await;
         };
+        let adds_superfiles = list_put.as_ref().is_some_and(|put| put.adds_superfiles);
         // Step 1+2: parallel write of (list, parts, beside). `parts_to_write` is
         // every object the touched parts publish, by key: the parts, their
         // routing siblings, their summaries sections and rollups
@@ -1921,7 +1922,16 @@ impl ManifestSnapshot {
             }
             Err(error) => {
                 let tokened = list_to_write.idempotency.recorded_in(pointer.manifest_id);
-                settle_pointer_write(storage, &pointer, expected_prev_etag, tokened, error).await
+                let history_token = adds_superfiles.then_some(list_to_write.commit_token);
+                settle_pointer_write(
+                    storage,
+                    &pointer,
+                    expected_prev_etag,
+                    tokened,
+                    history_token,
+                    error,
+                )
+                .await
             }
         };
         published?;
@@ -4091,6 +4101,10 @@ pub(crate) struct ListPut {
     /// Such a list is published if the pointer swap after it went through,
     /// whatever answer the swap returned.
     pub(crate) landed: Option<(u64, Uuid)>,
+    /// Set by the caller: the commit publishes new superfiles. Only such a
+    /// commit settles an unanswered swap from the table's history, since a
+    /// commit that adds no superfiles cannot list rows twice.
+    pub(crate) adds_superfiles: bool,
 }
 
 /// Whether `landed`, the list a commit attempt wrote and saw land before its
@@ -4123,18 +4137,45 @@ pub(crate) async fn landed_list_published(
     current: Option<ListLineage>,
     landed: (u64, Uuid),
 ) -> Result<bool, CommitError> {
-    let (landed_id, _) = landed;
-    let Some(mut list) = current else {
+    let Some(current) = current else {
         return Ok(false);
     };
+    Ok(match walk_to_landed(storage, current, landed).await? {
+        Walk::Published => true,
+        Walk::SteppedOver => false,
+        Walk::Ends { id, why } => history_ends(id, &why),
+    })
+}
+
+/// Where a walk of the table's published history back to a landed list
+/// stopped.
+enum Walk {
+    /// At the landed list, or at a list built on its id.
+    Published,
+    /// At a list older than the landed one, or one built on an older list:
+    /// the history stepped over it.
+    SteppedOver,
+    /// At list `id`, short of the landed list, for reason `why`: the history
+    /// cannot say either way.
+    Ends { id: u64, why: &'static str },
+}
+
+/// The walk [`landed_list_published`] describes, telling a history that ends
+/// early apart from one that stepped over the landed list.
+async fn walk_to_landed(
+    storage: &dyn StorageProvider,
+    mut list: ListLineage,
+    landed: (u64, Uuid),
+) -> Result<Walk, CommitError> {
+    let (landed_id, _) = landed;
     loop {
         if (list.manifest_id, list.commit_token) == landed {
-            return Ok(true);
+            return Ok(Walk::Published);
         }
         let parent = match list.parent_manifest_id {
-            _ if list.manifest_id < landed_id => return Ok(false),
-            Some(parent) if parent < landed_id => return Ok(false),
-            Some(parent) if parent == landed_id => return Ok(true),
+            _ if list.manifest_id < landed_id => return Ok(Walk::SteppedOver),
+            Some(parent) if parent < landed_id => return Ok(Walk::SteppedOver),
+            Some(parent) if parent == landed_id => return Ok(Walk::Published),
             // A list is built on an older one, so a healthy table never names
             // a parent at or past the list's own id; stop rather than loop.
             Some(parent) if parent < list.manifest_id => parent,
@@ -4144,16 +4185,39 @@ pub(crate) async fn landed_list_published(
                     &"its parent is not older",
                 ));
             }
-            None => return Ok(history_ends(list.manifest_id, &"it names no parent")),
-        };
-        let bytes = match storage.get(&manifest_uri(parent)).await {
-            Ok((bytes, _)) => bytes,
-            Err(StorageError::NotFound { .. }) => {
-                return Ok(history_ends(parent, &"it was reclaimed"));
+            None => {
+                return Ok(Walk::Ends {
+                    id: list.manifest_id,
+                    why: "it names no parent",
+                });
             }
-            Err(e) => return Err(outcome_unknown(parent, &e)),
         };
-        list = decode_lineage(&bytes).map_err(|e| outcome_unknown(parent, &e))?;
+        list = match read_lineage(storage, parent, &manifest_uri(parent)).await? {
+            Some(list) => list,
+            None => {
+                return Ok(Walk::Ends {
+                    id: parent,
+                    why: "it was reclaimed",
+                });
+            }
+        };
+    }
+}
+
+/// The lineage of list `id`, read from `uri`; `None` when it is not in
+/// storage. [`CommitError::OutcomeUnknown`] when the read or the decode fails:
+/// the walk needing it cannot go on.
+async fn read_lineage(
+    storage: &dyn StorageProvider,
+    id: u64,
+    uri: &str,
+) -> Result<Option<ListLineage>, CommitError> {
+    match storage.get(uri).await {
+        Ok((bytes, _)) => decode_lineage(&bytes)
+            .map(Some)
+            .map_err(|e| outcome_unknown(id, &e)),
+        Err(StorageError::NotFound { .. }) => Ok(None),
+        Err(e) => Err(outcome_unknown(id, &e)),
     }
 }
 
@@ -8431,16 +8495,33 @@ impl ClusterCentroids {
 ///   reported as contention: the commit loop refreshes and the token in the
 ///   list it reads settles which. A refusal, such as rejected credentials,
 ///   cannot have landed and stands as itself, so the caller sees what to
-///   fix. For any other commit `error` stands, since a retry could not tell
-///   that it landed and might apply it twice.
-/// - The read-back fails too: nothing is known, and `error` stands.
+///   fix. A commit that adds superfiles, `history_token` being its list's
+///   commit token, whose write got no answer, follows the table's history
+///   back to its list ([`walk_to_landed`]): built on, it landed and is
+///   reported as landed; stepped over, it did not land, and `error` stands.
+///   Where a read of the history fails, whether it landed is unknown:
+///   [`CommitError::OutcomeUnknown`], since a retry might list its rows
+///   twice. Where the history ends first, at a list an older engine wrote
+///   without naming its parent or one a sweep reclaimed, `error` stands, as
+///   [`landed_list_published`] answers. For any other commit `error` stands.
+/// - The read-back fails too: nothing is known. For a commit that the
+///   history would settle, [`CommitError::OutcomeUnknown`], or the read's
+///   refusal when it was refused; for any other, `error` stands.
 async fn settle_pointer_write(
     storage: &dyn StorageProvider,
     pointer: &PointerFile,
     expected_prev_etag: Option<&str>,
     tokened: bool,
+    history_token: Option<Uuid>,
     error: CommitError,
 ) -> Result<(), CommitError> {
+    // A timeout or a 5xx once retries ran out: the write may have landed.
+    let unanswered = matches!(
+        error,
+        CommitError::Storage(StorageError::TransientExhausted { .. })
+    );
+    // A tokened commit's retry tells from its token whether it landed.
+    let history_token = history_token.filter(|_| unanswered && !tokened);
     let current = match read_pointer(storage).await {
         Ok(current) => current,
         Err(read_error) => {
@@ -8450,7 +8531,16 @@ async fn settle_pointer_write(
                 %read_error,
                 "pointer write failed and the read-back failed too; the commit is uncertain"
             );
-            return Err(error);
+            if history_token.is_none() {
+                return Err(error);
+            }
+            if read_error.is_permission_denied() {
+                return Err(ManifestError::ManifestLoadError(read_error).into());
+            }
+            return Err(CommitError::OutcomeUnknown(format!(
+                "the pointer write failed ({error}) and reading the pointer back failed too \
+                 ({read_error})"
+            )));
         }
     };
     match current {
@@ -8468,16 +8558,64 @@ async fn settle_pointer_write(
         {
             Err(error)
         }
-        _ if tokened
-            && matches!(
-                error,
-                CommitError::Storage(StorageError::TransientExhausted { .. })
-            ) =>
-        {
+        _ if tokened && unanswered => {
             record("lost", "pointer");
             Err(CommitError::WriteContentionExhausted)
         }
+        Some((found, _)) => match history_token {
+            Some(commit_token) => {
+                settle_from_history(storage, &found, (pointer.manifest_id, commit_token), error)
+                    .await
+            }
+            None => Err(error),
+        },
         _ => Err(error),
+    }
+}
+
+/// [`settle_pointer_write`] for a commit whose `landed` list may be published
+/// under `found`, the list the pointer names now: the table's history back
+/// from `found` tells. `error` is what the pointer write returned.
+async fn settle_from_history(
+    storage: &dyn StorageProvider,
+    found: &PointerFile,
+    landed: (u64, Uuid),
+    error: CommitError,
+) -> Result<(), CommitError> {
+    // A list older than the landed one was not built on it: settled before
+    // any read, so a failed read cannot leave a commit that did not land
+    // unknown.
+    if found.manifest_id < landed.0 {
+        return Err(error);
+    }
+    let walk = match read_lineage(storage, found.manifest_id, &found.manifest_uri).await? {
+        Some(lineage) => walk_to_landed(storage, lineage, landed).await?,
+        None => Walk::Ends {
+            id: found.manifest_id,
+            why: "it was reclaimed",
+        },
+    };
+    match walk {
+        Walk::Published => {
+            warn!(
+                manifest_id = landed.0,
+                %error,
+                "pointer write reported an error but landed and was built on; the commit stands"
+            );
+            Ok(())
+        }
+        Walk::SteppedOver => Err(error),
+        // As `landed_list_published` answers a history that ends early: the
+        // commit is judged as before lists named their parent.
+        Walk::Ends { id, why } => {
+            warn!(
+                manifest_id = id,
+                %why,
+                %error,
+                "a commit's history check ended early; its pointer write error stands"
+            );
+            Err(error)
+        }
     }
 }
 
@@ -11181,8 +11319,10 @@ mod tests {
         // one this commit expected: it lost the slot, or landed and was
         // built on. A tokened commit whose write got no answer tells which
         // from the token on retry, so it is contention; a refusal, which
-        // cannot have landed, keeps its error, as does any other commit,
-        // since a retry could apply it twice.
+        // cannot have landed, keeps its error. A commit that adds superfiles
+        // reads the history to tell, and where it ends first, here at a list
+        // the pointer names that a sweep reclaimed, the error stands, as
+        // before lists named their parent.
         let (_dir, storage) = local_storage();
         let pointer = |manifest_id: u64| PointerFile {
             manifest_id,
@@ -11208,6 +11348,7 @@ mod tests {
             &pointer(2),
             Some("seen"),
             true,
+            Some(Uuid::nil()),
             no_answer(),
         )
         .await;
@@ -11215,9 +11356,15 @@ mod tests {
             matches!(tokened, Err(CommitError::WriteContentionExhausted)),
             "{tokened:?}"
         );
-        let tokened_refused =
-            settle_pointer_write(storage.as_ref(), &pointer(2), Some("seen"), true, refused())
-                .await;
+        let tokened_refused = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            true,
+            Some(Uuid::nil()),
+            refused(),
+        )
+        .await;
         assert!(
             matches!(
                 tokened_refused,
@@ -11230,6 +11377,7 @@ mod tests {
             &pointer(2),
             Some("seen"),
             false,
+            Some(Uuid::nil()),
             no_answer(),
         )
         .await;
@@ -11240,19 +11388,142 @@ mod tests {
                     StorageError::TransientExhausted { .. }
                 ))
             ),
-            "{plain:?}"
+            "a history that ends early leaves the error standing: {plain:?}"
+        );
+        // A write that was answered, here with a permanent fault, did not
+        // land, and a commit that adds no superfiles cannot list rows twice:
+        // neither reads the history, and the error stands.
+        let permanent = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            false,
+            Some(Uuid::nil()),
+            CommitError::Storage(StorageError::Permanent {
+                uri: "the pointer write's own fault".into(),
+                source: "bad request".into(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                permanent,
+                Err(CommitError::Storage(StorageError::Permanent { .. }))
+            ),
+            "{permanent:?}"
+        );
+        let no_superfiles = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            false,
+            None,
+            no_answer(),
+        )
+        .await;
+        assert!(
+            matches!(
+                no_superfiles,
+                Err(CommitError::Storage(
+                    StorageError::TransientExhausted { .. }
+                ))
+            ),
+            "{no_superfiles:?}"
         );
         let ours = settle_pointer_write(
             storage.as_ref(),
             &pointer(3),
             Some("seen"),
             false,
+            Some(Uuid::nil()),
             no_answer(),
         )
         .await;
         assert!(
             ours.is_ok(),
             "the pointer names this commit: it landed: {ours:?}"
+        );
+        // A history that is there to read, the pointer naming a peer's list
+        // built on this commit's: a write that got no answer landed, while
+        // one that was answered with a permanent fault did not, and keeps its
+        // error without reading the history.
+        let (_dir, storage) = local_storage();
+        let peer = lineage_list(4, Some(2), PEER_TOKEN);
+        write_manifest(storage.as_ref(), &peer)
+            .await
+            .expect("the peer's list");
+        let built_on = PointerFile {
+            manifest_id: 4,
+            manifest_uri: manifest_uri(4),
+            content_hash: ContentHash::of(&4_u64.to_le_bytes()),
+        };
+        write_pointer(storage.as_ref(), &built_on, None)
+            .await
+            .expect("the peer's pointer");
+        let landed = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            false,
+            Some(Uuid::nil()),
+            no_answer(),
+        )
+        .await;
+        assert!(landed.is_ok(), "built on, it landed: {landed:?}");
+        let answered = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            false,
+            Some(Uuid::nil()),
+            CommitError::Storage(StorageError::Permanent {
+                uri: "the pointer write's own fault".into(),
+                source: "bad request".into(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                answered,
+                Err(CommitError::Storage(StorageError::Permanent { .. }))
+            ),
+            "an answered write did not land: {answered:?}"
+        );
+        // The pointer names a list older than this commit's, which a read
+        // cannot reach: the commit did not land, so the error stands rather
+        // than an unknown outcome that would drop a buffered writer's rows.
+        let (_dir, local) = local_storage();
+        let older = lineage_list(1, None, PEER_TOKEN);
+        write_manifest(local.as_ref(), &older)
+            .await
+            .expect("the older list");
+        let behind = PointerFile {
+            manifest_id: 1,
+            manifest_uri: manifest_uri(1),
+            content_hash: ContentHash::of(&1_u64.to_le_bytes()),
+        };
+        write_pointer(local.as_ref(), &behind, None)
+            .await
+            .expect("the older pointer");
+        let faults = FaultStorage::wrap(local);
+        faults.fail(FaultOp::Get, &manifest_uri(1), usize::MAX);
+        let unread = settle_pointer_write(
+            faults.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            false,
+            Some(Uuid::nil()),
+            no_answer(),
+        )
+        .await;
+        assert!(
+            matches!(
+                unread,
+                Err(CommitError::Storage(
+                    StorageError::TransientExhausted { .. }
+                ))
+            ),
+            "an older list settles without a read: {unread:?}"
         );
     }
 
