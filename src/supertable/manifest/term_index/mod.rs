@@ -3137,12 +3137,13 @@ fn layers_since<'a>(prior: &Root, current: &'a Root) -> Option<&'a [Layer]> {
 }
 
 /// `base`, a renumbering fold optimize made of `prior`, with the layers commits added on top of
-/// `prior` to reach `current` appended as they are. No slice is read or written, so a retry costs
-/// one root.
+/// `prior` to reach `current` appended. No slice is read or written, so a retry costs one root.
 ///
 /// The deltas name ordinals at or past `prior`'s length (see
-/// [`layers_since`]), so `base` is padded with nil entries up to that
-/// length and `current`'s superfiles past it are carried over. `None` when
+/// [`layers_since`]), so they move down to where `base`'s shorter list ends:
+/// stored ordinals are relative to the layer's base, so only the base and
+/// range change. A delta cannot move below its base, nor at all when its
+/// range is unknown; nil entries then fill the gap that is left. `None` when
 /// `current` was not built on `prior`, or when `base` lists more superfiles
 /// than `prior` and its ordinals would collide with the deltas'.
 fn rebase(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
@@ -3155,14 +3156,34 @@ fn rebase(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
     if deltas.is_empty() && current.superfiles.len() == len {
         return Some(base.clone());
     }
-    let padding = len - base.superfiles.len();
+    let gap = len - base.superfiles.len();
+    // How far every delta can move down.
+    let shift = deltas
+        .iter()
+        .map(|delta| {
+            delta
+                .ordinals
+                .as_ref()
+                .map_or(0, |range| delta.base.min(range.start))
+        })
+        .fold(gap as u32, u32::min);
+    let padding = gap - shift as usize;
     let mut root = base.clone();
     root.superfiles.extend(repeat_n(Uuid::nil(), padding));
     root.superfiles
         .extend_from_slice(&current.superfiles[len..]);
     root.id_mins.extend(repeat_n(0, padding));
     root.id_mins.extend_from_slice(&current.id_mins[len..]);
-    root.layers.extend_from_slice(deltas);
+    root.layers.extend(deltas.iter().map(|delta| {
+        Layer {
+            slices: delta.slices.clone(),
+            ordinals: delta
+                .ordinals
+                .as_ref()
+                .map(|range| range.start - shift..range.end - shift),
+            base: delta.base - shift,
+        }
+    }));
     Some(root)
 }
 
@@ -3243,7 +3264,7 @@ pub(crate) fn note_commits_racing(root: &Root, at: &str) {
 }
 
 /// The table's key: the first superfile in its index. `None` when that is a blank (nil) slot, which
-/// every index rebuilt from an empty fold starts with, so those would all share one key.
+/// a padded empty fold starts with (see [`rebase`]), so those would all share one key.
 fn racing_key(root: &Root) -> Option<Uuid> {
     root.superfiles.first().copied().filter(|id| !id.is_nil())
 }
@@ -9331,14 +9352,15 @@ mod tests {
     }
 
     /// A commit that lands while optimize folds the index is stacked on the
-    /// fold as it was committed, not merged in: the retry writes no slice,
-    /// the delta's ordinals still name its superfile, and the removed
-    /// superfiles leave padding until the next optimize's fold drops it.
+    /// fold, not merged in: the retry writes no slice, the delta moves down
+    /// to where the fold's list ends, and its ordinals still name its
+    /// superfile. No empty slots are left, so the next optimize has nothing
+    /// to fold.
     #[test]
     fn a_commit_during_a_fold_is_stacked_on_it() {
         let (dir, faults, storage, st) = table_due_a_renumbering_fold();
         let rt = tokio::runtime::Runtime::new().expect("runtime");
-        let (before, prior) = live_and_covered(&st, &storage, &rt);
+        let (before, _) = live_and_covered(&st, &storage, &rt);
 
         // Another process commits just before the fold publishes. From then
         // on a slice write fails, so the retry must not write one.
@@ -9368,18 +9390,9 @@ mod tests {
         assert_eq!(faults.fired(), 0, "the retry wrote no slice");
 
         let (live, root) = live_and_covered(&st, &storage, &rt);
-        let listed: HashSet<Uuid> = root
-            .superfiles
-            .iter()
-            .copied()
-            .filter(|id| !id.is_nil())
-            .collect();
+        let listed: HashSet<Uuid> = root.superfiles.iter().copied().collect();
         assert_eq!(listed, live, "every live superfile, and nothing removed");
-        assert_eq!(
-            root.superfiles.len(),
-            prior.superfiles.len() + 1,
-            "the fold is padded to the root it was made of, the commit's superfile after"
-        );
+        assert_eq!(root.superfiles.len(), live.len(), "each listed once");
         assert_eq!(root.layers.len(), 2, "the fold, then the commit's delta");
         let peer_ref = peer_ref
             .lock()
@@ -9389,10 +9402,17 @@ mod tests {
         let peer_root = rt
             .block_on(load_root(storage.as_ref(), &peer_ref))
             .expect("peer root");
+        let delta = root.layers.last().expect("the delta");
         assert_eq!(
-            root.layers.last(),
-            peer_root.layers.last(),
-            "the delta is stacked as the peer committed it"
+            delta.slices,
+            peer_root.layers.last().expect("the peer's delta").slices,
+            "the delta keeps the slices the peer wrote"
+        );
+        let last = live.len() as u32 - 1;
+        assert_eq!(
+            (delta.base, delta.ordinals.clone()),
+            (last, Some(last..last + 1)),
+            "the delta moved to the end of the fold's list"
         );
         assert!(
             st.reader()
@@ -9411,10 +9431,10 @@ mod tests {
             "the peer's own term resolves to its superfile"
         );
 
-        maintenance_only_optimize(&st);
-        let (live, root) = live_and_covered(&st, &storage, &rt);
-        assert_eq!(root.layers.len(), 1, "the next optimize folds every layer");
-        assert_eq!(root.superfiles.len(), live.len(), "and drops the padding");
+        assert!(
+            !optimize_writes_term_index(&st, &faults),
+            "the next optimize folds nothing"
+        );
     }
 
     /// Arm `faults` so that a peer commits layer `next`, then `next + 1`,
@@ -9450,7 +9470,6 @@ mod tests {
         const ROUNDS: usize = 4;
         let (dir, faults, storage, st) = table_due_a_renumbering_fold();
         let rt = tokio::runtime::Runtime::new().expect("runtime");
-        let (_, prior) = live_and_covered(&st, &storage, &rt);
         let local: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("local fs"));
         let other = Supertable::open(fresh_options(&local)).expect("open");
@@ -9467,8 +9486,8 @@ mod tests {
         );
         assert_eq!(
             root.superfiles.len(),
-            prior.superfiles.len() + ROUNDS,
-            "the fold is padded to the root it was made of"
+            live.len(),
+            "no retry left an empty slot"
         );
         assert!(
             st.reader()
@@ -16551,11 +16570,51 @@ mod tests {
         assert_eq!(layers_since(&prior, &id_mins_differ), None);
     }
 
-    /// The fold is padded to `prior`'s length and the deltas committed
-    /// since go on top as they are, so their ordinals still name their
-    /// superfiles.
+    /// `tagged_layer(tag)` with its base and ordinal range set.
+    fn placed_layer(tag: u8, base: u32, ordinals: Range<u32>) -> Layer {
+        Layer {
+            base,
+            ordinals: Some(ordinals),
+            ..tagged_layer(tag)
+        }
+    }
+
+    /// The deltas move down to where the fold's list ends, so no empty slot
+    /// is left and their ordinals still name their superfiles.
     #[test]
-    fn rebase_stacks_the_deltas_on_the_padded_fold() {
+    fn rebase_moves_the_deltas_down_to_the_fold() {
+        let prior = tagged_root(&[1, 2, 3, 4], &[0, 1]);
+        // The fold renumbered, dropping 1 and 4, which were removed.
+        let base = tagged_root(&[2, 3], &[9]);
+        // Two commits since: 5 at ordinal 4, then 6 and 7 at 5 and 6.
+        let mut current = tagged_root(&[1, 2, 3, 4, 5, 6, 7], &[0, 1]);
+        current
+            .layers
+            .extend([placed_layer(2, 4, 4..5), placed_layer(3, 5, 5..7)]);
+        let mut expected = tagged_root(&[2, 3, 5, 6, 7], &[9]);
+        expected
+            .layers
+            .extend([placed_layer(2, 2, 2..3), placed_layer(3, 3, 3..5)]);
+        assert_eq!(rebase(&base, &prior, &current), Some(expected));
+    }
+
+    /// One delta that cannot move keeps every delta where it is, over a
+    /// padded fold: a layer commits folded, which stores absolute ordinals.
+    #[test]
+    fn rebase_pads_for_a_delta_stored_from_base_zero() {
+        let prior = tagged_root(&[1, 2, 3, 4], &[0, 1]);
+        let base = tagged_root(&[2, 3], &[9]);
+        let deltas = [placed_layer(2, 0, 4..6), placed_layer(3, 6, 6..7)];
+        let mut current = tagged_root(&[1, 2, 3, 4, 5, 6, 7], &[0, 1]);
+        current.layers.extend(deltas.clone());
+        let mut expected = tagged_root(&[2, 3, 0, 0, 5, 6, 7], &[9]);
+        expected.layers.extend(deltas);
+        assert_eq!(rebase(&base, &prior, &current), Some(expected));
+    }
+
+    /// A delta whose ordinal range is unknown cannot move either.
+    #[test]
+    fn rebase_pads_for_a_delta_of_unknown_ordinals() {
         let prior = tagged_root(&[1, 2, 3, 4], &[0, 1]);
         // The fold renumbered, dropping 1 and 4, which were removed.
         let base = tagged_root(&[2, 3], &[9]);
@@ -16658,8 +16717,8 @@ mod tests {
 
     #[test]
     fn a_renumbering_fold_applies_with_the_commits_layers_after_it() {
-        // A renumbering fold gets the commits' layers appended, its superfile list padded with
-        // blanks so their positions still point at the right superfiles.
+        // A renumbering fold gets the commits' layers appended. These have unknown ordinals, so
+        // its superfile list is padded with blanks to keep their positions right.
         let prior = tagged_root(&[1, 2, 3, 4], &[0, 1]);
         let base = tagged_root(&[2, 3], &[9]);
         let current = tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 1, 2, 3]);

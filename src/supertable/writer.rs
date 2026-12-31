@@ -16457,9 +16457,9 @@ pub(in crate::supertable) async fn stamp_term_index(
     let tier_lens = Arc::new(Mutex::new(HashMap::new()));
     // The next fold's inputs, fetched while this one merges and uploads.
     let prefetch = Prefetch::default();
-    // One renumbering fold per call. Commits that land while it runs are
-    // stacked on it past nil padding, which would call for another at once;
-    // the next optimize's drops it.
+    // One renumbering fold per call. Commits that land while it runs can
+    // leave nil padding (see `term_index::rebase`), which would call for
+    // another at once; the next optimize's drops it.
     let renumbered = AtomicBool::new(false);
     // Whether commits race this table, seen in this optimize or an earlier one
     // (`term_index::commits_racing`). While they do, folds leave commits their layers.
