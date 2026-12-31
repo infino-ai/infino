@@ -25,16 +25,14 @@
 //! so the reader repeats that pruning first. Of a row group the scan reads
 //! only in part (deleted rows, an index's row selection, pages the page index
 //! rules out), it downloads only the pages the scan will read, by Parquet's
-//! own rule (see [`Order::fetched_ranges`]). Under a row filter or a scan's
-//! `LIMIT`, or once the filter has moved since the file opened, it can't know
-//! those pages, and leaves such a row group to the scan (see
-//! [`Order::pages_known`]).
+//! own rule (see [`Order::fetched_ranges`]), or leaves the row group to the
+//! scan when it can't know them (see [`ScanReadAhead::pages_known`]).
 //!
 //! # When it starts and stops
 //!
 //! - It starts once the scan reads a second planned row group in order, and
 //!   that read took most of what the plan selects of each column (see
-//!   [`MIN_CHUNK_READ_PERCENT`]).
+//!   [`MIN_SELECTED_READ_PERCENT`]).
 //! - It stops for good when the scan reads out of order, keeping only the
 //!   batch the scan is in. At most two batches are wasted.
 //! - It never starts while every read finds its bytes already local.
@@ -55,9 +53,10 @@
 //! scan keeps reading, and a scan that stops has fetched ahead no more row
 //! groups than it read.
 //!
-//! A batch merges byte ranges the way the scan would (see [`fetch_spans`]),
-//! and keeps clear of bytes another read may be downloading at the same
-//! moment, so no block is downloaded twice (see [`leave_shared_ends`]).
+//! A batch downloads each row group in the spans the scan would read it in
+//! (see [`ReadAhead::walk_ahead`]), and keeps clear of bytes another read may
+//! be downloading at the same moment, so no block is downloaded twice (see
+//! [`leave_shared_ends`]).
 //!
 //! # Memory
 //!
@@ -161,7 +160,7 @@ const READ_AHEAD_SCAN_MAX_BYTES: usize = 256 << 20;
 /// How much of what the plan selects of each column, in percent, a row
 /// group's read must take before read-ahead downloads the next row groups'
 /// selected pages. A read that takes less isn't the scan the plan describes.
-const MIN_CHUNK_READ_PERCENT: u64 = 75;
+const MIN_SELECTED_READ_PERCENT: u64 = 75;
 
 /// Read-ahead uses at most this share of the connection's memory budget, and
 /// leaves the rest to joins, sorts and appends, which can't do without it. A
@@ -203,7 +202,7 @@ pub(crate) struct ScanReadAhead {
     /// [`Self::set_may_stop_early`]).
     may_stop_early: AtomicBool,
     /// Set when the scan pushes its filter down as a row filter (see
-    /// [`Self::set_row_filter`]).
+    /// [`Self::set_predicate`]).
     row_filter: AtomicBool,
     /// The file each partition opened last, and the filter's generation then
     /// (see [`Self::opened`]).
@@ -228,6 +227,7 @@ impl fmt::Debug for ScanReadAhead {
                 "may_stop_early",
                 &self.may_stop_early.load(Ordering::Relaxed),
             )
+            .field("row_filter", &self.row_filter.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -270,6 +270,12 @@ impl ScanReadAhead {
         }
     }
 
+    /// Most bytes one batch may take: half the reader's cap, so the next batch
+    /// can download while the scan decodes this one.
+    fn batch_cap(&self) -> usize {
+        self.reader_cap() / READ_AHEAD_BATCHES_IN_FLIGHT
+    }
+
     /// The same scan with a smaller per-reader cap, so a test over a small
     /// file can pin how many row groups a batch takes.
     #[cfg(test)]
@@ -278,24 +284,36 @@ impl ScanReadAhead {
         self
     }
 
-    /// Hand over the scan's filter and schema adapter (DataFusion's default if
-    /// none), so readers prune row groups the way the scan does. The first
-    /// call wins, since every partition runs the same plan.
+    /// Hand over the scan's filter, its schema adapter (DataFusion's default
+    /// if none), and whether the scan pushes it down as a row filter, so
+    /// readers prune row groups the way the scan does. The first call wins,
+    /// since every partition runs the same plan.
     pub(crate) fn set_predicate(
         &self,
         predicate: Arc<dyn PhysicalExpr>,
         adapter: Option<Arc<dyn PhysicalExprAdapterFactory>>,
+        row_filter: bool,
     ) {
         let adapter = adapter.unwrap_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory));
         let _ = self.predicate.set((predicate, adapter));
+        self.row_filter.fetch_or(row_filter, Ordering::Relaxed);
     }
 
-    /// Mark the scan as one that pushes its filter down as a row filter. It
-    /// reads a row group's filter columns over pages widened to its batches,
-    /// and the rest over the rows the filter keeps, so neither read follows the
-    /// plan's selection: a row group read in part is left to the scan.
-    pub(crate) fn set_row_filter(&self) {
-        self.row_filter.store(true, Ordering::Relaxed);
+    /// Whether the scan of a file opened at filter generation `opened` reads
+    /// exactly the pages its plan selects; if not, read-ahead leaves a row
+    /// group read in part to the scan. It doesn't when:
+    /// - the filter moved since the file opened: it prunes other pages;
+    /// - the scan pushes its filter down as a row filter: it reads the
+    ///   filter's columns over pages widened to its batches, and the rest
+    ///   over the rows the filter keeps;
+    /// - the scan may stop early ([`Self::set_may_stop_early`]): a `LIMIT` on
+    ///   the scan prunes pages to the first that fill it. A top-k or a `LIMIT`
+    ///   above a filter doesn't, but is marked the same, so read-ahead leaves
+    ///   their row groups read in part to the scan too.
+    fn pages_known(&self, opened: u64) -> bool {
+        self.generation() == opened
+            && !self.row_filter.load(Ordering::Relaxed)
+            && !self.may_stop_early()
     }
 
     /// The filter handed over, if any.
@@ -304,9 +322,8 @@ impl ScanReadAhead {
         self.predicate.get().map(|(predicate, _)| predicate)
     }
 
-    /// The filter's generation when `partition` opened `file`. DataFusion makes a second reader
-    /// for a file it is opening (to read bloom filters with the first), after it took the filter
-    /// as it stood: that reader keeps the first one's generation. One entry per partition.
+    /// The filter's generation when `partition` opened `file`, one entry per
+    /// partition. A second reader of the file (for its bloom filters) keeps it.
     fn opened(&self, partition: usize, file: &PartitionedFile) -> u64 {
         let now = self.generation();
         let (location, range) = (&file.object_meta.location, &file.range);
@@ -389,8 +406,6 @@ impl ScanReadAhead {
             decoding: false,
             admitted: None,
             file_schema: None,
-            #[cfg(test)]
-            walked: 0,
             file,
         }
     }
@@ -488,8 +503,8 @@ impl Drop for Hold {
 /// ```
 ///
 /// "Look ahead" happens only if the read took most of what the plan selects
-/// of each column (see [`MIN_CHUNK_READ_PERCENT`]) and the scan has read from
-/// every batch held.
+/// of each column (see [`MIN_SELECTED_READ_PERCENT`]) and the scan has read
+/// from every batch held.
 #[derive(Clone, Copy)]
 enum State {
     /// Not reading in the planned order yet. Holds the offset to compare the
@@ -515,10 +530,8 @@ struct Order {
     /// Per row group, whether another partition reads it (it survives the
     /// same pruning but is outside this partition's byte range).
     elsewhere: Vec<bool>,
-    /// Whether the scan reads exactly the pages `plan` selects: its filter
-    /// hasn't moved since the file opened, it isn't a row filter, and the scan
-    /// has no `LIMIT` to prune pages by. If not, a row group read in part is
-    /// left to the scan.
+    /// Whether the scan reads exactly the pages `plan` selects (see
+    /// [`ScanReadAhead::pages_known`]).
     pages_known: bool,
 }
 
@@ -538,49 +551,50 @@ impl Order {
         (row_group + 1..self.plan.len()).filter(|&rg| self.plan.should_scan(rg))
     }
 
-    /// Whether a batch stops before `row_group`: its pages aren't known and the
-    /// scan reads only some of its `rows`, so the scan reads it itself.
-    fn left_to_the_scan(&self, row_group: usize, rows: usize) -> bool {
-        !self.pages_known
-            && matches!(
-                &self.plan.inner()[row_group],
-                RowGroupAccess::Selection(selection) if selection.row_count() < rows
-            )
-    }
-
-    /// The byte ranges the scan fetches for `column` of `row_group`, by
-    /// Parquet's own rule: with a row selection and an offset index, the
-    /// dictionary page and the data pages holding a selected row; otherwise
-    /// the whole column chunk. The whole chunk too while the pages aren't
-    /// known (see [`Self::pages_known`]).
+    /// The byte ranges the scan fetches for `columns` of `row_group`, by
+    /// Parquet's own rule: with a row selection and an offset index, each
+    /// column's dictionary page and the data pages holding a selected row;
+    /// otherwise its whole chunk. `None` for a row group the scan reads in
+    /// part while its pages aren't known: read-ahead leaves it to the scan.
     fn fetched_ranges(
         &self,
         meta: &ParquetMetaData,
         row_group: usize,
-        column: usize,
-    ) -> Vec<Range<u64>> {
-        let chunk = chunk_range(meta.row_group(row_group), column);
+        columns: &[usize],
+    ) -> Option<Vec<Range<u64>>> {
+        let row_group_meta = meta.row_group(row_group);
+        let chunks = || {
+            columns
+                .iter()
+                .map(|&c| chunk_range(row_group_meta, c))
+                .collect()
+        };
         let RowGroupAccess::Selection(selection) = &self.plan.inner()[row_group] else {
-            return vec![chunk];
+            return Some(chunks());
         };
         if !self.pages_known {
-            return vec![chunk];
+            let rows = row_group_meta.num_rows() as usize;
+            return (selection.row_count() >= rows).then(chunks);
         }
         let page_index = meta.page_index_for_row_group(row_group);
-        let Some(locations) = page_index
-            .offset_index(column)
-            .map(|index| index.page_locations().as_slice())
-        else {
-            return vec![chunk];
+        let pages = |column: usize| {
+            let chunk = chunk_range(row_group_meta, column);
+            let Some(locations) = page_index
+                .offset_index(column)
+                .map(|index| index.page_locations().as_slice())
+            else {
+                return vec![chunk];
+            };
+            let dictionary = locations
+                .first()
+                .map(|first| chunk.start..first.offset as u64)
+                .filter(|dictionary| !dictionary.is_empty());
+            dictionary
+                .into_iter()
+                .chain(selection.scan_ranges(locations))
+                .collect()
         };
-        let dictionary = locations
-            .first()
-            .map(|first| chunk.start..first.offset as u64)
-            .filter(|dictionary| !dictionary.is_empty());
-        dictionary
-            .into_iter()
-            .chain(selection.scan_ranges(locations))
-            .collect()
+        Some(columns.iter().flat_map(|&c| pages(c)).collect())
     }
 }
 
@@ -588,19 +602,16 @@ impl Order {
 /// Dropping it cancels the download and gives its bytes back to the budget
 /// (dropping a tokio `JoinHandle` alone would leave the download running).
 struct Batch {
-    /// Each row group and its column byte ranges.
-    row_groups: Vec<(usize, Vec<Range<u64>>)>,
+    /// Each row group and the spans it downloads in.
+    row_groups: Vec<(usize, Vec<Span>)>,
     /// What the download fetches, in order (see [`fetch_spans`]).
-    spans: Vec<Range<u64>>,
-    /// Per span, whether it reads through skipped pages: its pieces are copied out, as [`cut`]
-    /// copies them, so the pages the scan holds don't keep the skipped ones alive.
-    read_through: Vec<bool>,
+    spans: Vec<Span>,
     /// The download, until the scan has waited for it.
     task: Option<JoinHandle<OsResult<Vec<Bytes>>>>,
     /// Which of `row_groups` the scan has read.
     served: Vec<bool>,
-    /// What the batch reserved, the spans or the cache's downloads for them if more: counted
-    /// against the reader's cap.
+    /// What the batch reserved (see [`Cost::reserved`]), counted against the
+    /// reader's cap.
     reserved: usize,
     /// What the batch holds, shared with the scan so it can give it back.
     held: Arc<Mutex<Held>>,
@@ -671,12 +682,10 @@ impl Batch {
         let mut pieces = Vec::new();
         let mut at = range.start;
         if let Some(fetched) = &lock(&self.held).bytes {
-            for ((span, bytes), &read_through) in
-                self.spans.iter().zip(fetched).zip(&self.read_through)
-            {
+            for (span, bytes) in self.spans.iter().zip(fetched) {
                 let (start, end) = (
-                    at.max(span.start),
-                    range.end.min(span.start + bytes.len() as u64),
+                    at.max(span.bytes.start),
+                    range.end.min(span.bytes.start + bytes.len() as u64),
                 );
                 if start >= end {
                     continue;
@@ -684,12 +693,7 @@ impl Batch {
                 if at < start {
                     pieces.push(Piece::Missing(at..start));
                 }
-                let slice = (start - span.start) as usize..(end - span.start) as usize;
-                pieces.push(Piece::Held(if read_through {
-                    Bytes::copy_from_slice(&bytes[slice])
-                } else {
-                    bytes.slice(slice)
-                }));
+                pieces.push(Piece::Held(span.piece(bytes, start..end)));
                 at = end;
             }
         }
@@ -712,10 +716,10 @@ impl Drop for Batch {
     }
 }
 
-/// How a batch downloads its row groups:
-/// - each row group's byte ranges merge the way the scan would merge them
-///   reading it alone, so nothing extra is downloaded;
-/// - across row groups, spans that touch become one span;
+/// How a batch downloads its row groups' spans, each already merged the way
+/// the scan would read that row group alone (see [`ReadAhead::walk_ahead`]):
+/// - across row groups, spans that touch become one span, which reads through
+///   skipped pages if either did;
 /// - two spans whose cache downloads could overlap go in one cluster and
 ///   download one after the other: a span planned while the one before is
 ///   still downloading counts those blocks as missing and plans a window that
@@ -725,27 +729,25 @@ impl Drop for Batch {
 ///
 /// Only an overlap puts two spans in order: ordering every span would
 /// download a batch one span at a time, no faster than the scan itself.
-fn fetch_spans(
-    row_groups: &[(usize, Vec<Range<u64>>)],
-    blocks: Option<CacheBlocks>,
-) -> Vec<Vec<Range<u64>>> {
-    let mut clusters: Vec<Vec<Range<u64>>> = Vec::new();
-    for (_, ranges) in row_groups {
-        for span in merged_ranges(ranges) {
-            if let Some(cluster) = clusters.last_mut()
-                && let Some(prev) = cluster.last_mut()
-            {
-                if span.start <= prev.end {
-                    prev.end = prev.end.max(span.end);
-                    continue;
-                }
-                if blocks.is_some_and(|blocks| blocks.reach(&span).start < blocks.reach(prev).end) {
-                    cluster.push(span);
-                    continue;
-                }
+fn fetch_spans(row_groups: &[(usize, Vec<Span>)], blocks: Option<CacheBlocks>) -> Vec<Vec<Span>> {
+    let mut clusters: Vec<Vec<Span>> = Vec::new();
+    for span in row_groups.iter().flat_map(|(_, spans)| spans) {
+        if let Some(cluster) = clusters.last_mut()
+            && let Some(prev) = cluster.last_mut()
+        {
+            if span.bytes.start <= prev.bytes.end {
+                prev.bytes.end = prev.bytes.end.max(span.bytes.end);
+                prev.read_through |= span.read_through;
+                continue;
             }
-            clusters.push(vec![span]);
+            if blocks.is_some_and(|blocks| {
+                blocks.reach(&span.bytes).start < blocks.reach(&prev.bytes).end
+            }) {
+                cluster.push(span.clone());
+                continue;
+            }
         }
+        clusters.push(vec![span.clone()]);
     }
     clusters
 }
@@ -765,15 +767,18 @@ fn fetch_spans(
 ///
 /// The batch keeps only what lies between `from` and `to`, and drops an end
 /// span whose own download would cross either line. The scan downloads what
-/// is left out itself.
+/// is left out itself. A trimmed span stays marked as reading through.
 fn leave_shared_ends(
-    mut clusters: Vec<Vec<Range<u64>>>,
+    mut clusters: Vec<Vec<Span>>,
     blocks: CacheBlocks,
     others: &[Range<u64>],
-) -> Vec<Vec<Range<u64>>> {
+) -> Vec<Vec<Span>> {
     let (Some(start), Some(end)) = (
-        clusters.first().and_then(|c| c.first()).map(|s| s.start),
-        clusters.last().and_then(|c| c.last()).map(|s| s.end),
+        clusters
+            .first()
+            .and_then(|c| c.first())
+            .map(|s| s.bytes.start),
+        clusters.last().and_then(|c| c.last()).map(|s| s.bytes.end),
     ) else {
         return clusters;
     };
@@ -788,18 +793,18 @@ fn leave_shared_ends(
         .map(|o| blocks.reach(o).start)
         .fold(u64::MAX, u64::min);
     let reaches_before =
-        |span: &Range<u64>| from.is_some_and(|from| blocks.reach(span).start < from);
+        |span: &Span| from.is_some_and(|from| blocks.reach(&span.bytes).start < from);
     for cluster in &mut clusters {
         for span in cluster.iter_mut() {
-            *span = span.start.max(from.unwrap_or(0))..span.end.min(to);
+            span.bytes = span.bytes.start.max(from.unwrap_or(0))..span.bytes.end.min(to);
         }
-        cluster.retain(|span| span.start < span.end);
+        cluster.retain(|span| span.bytes.start < span.bytes.end);
         while cluster.first().is_some_and(reaches_before) {
             cluster.remove(0);
         }
         while cluster
             .last()
-            .is_some_and(|last| blocks.reach(last).end > to)
+            .is_some_and(|last| blocks.reach(&last.bytes).end > to)
         {
             cluster.pop();
         }
@@ -808,20 +813,39 @@ fn leave_shared_ends(
     clusters
 }
 
-/// The most bytes the cache could download for `clusters` on a cold file: the
-/// union of the spans' [`CacheBlocks::reach`], or the sum of their
+/// The most bytes the cache could download for `spans` on a cold file: the
+/// union of their [`CacheBlocks::reach`], or the sum of their
 /// [`CacheBlocks::download_len`], whichever is smaller.
-fn download_bytes(clusters: &[Vec<Range<u64>>], blocks: CacheBlocks) -> u64 {
-    let spans = || clusters.iter().flatten();
-    let mut reaches: Vec<Range<u64>> = spans().map(|s| blocks.reach(s)).collect();
+fn download_bytes<'a>(spans: impl Iterator<Item = &'a Span> + Clone, blocks: CacheBlocks) -> u64 {
+    let mut reaches: Vec<Range<u64>> = spans.clone().map(|s| blocks.reach(&s.bytes)).collect();
     reaches.sort_by_key(|r| r.start);
     let (mut reached, mut covered) = (0, 0);
     for reach in reaches {
         reached += reach.end.saturating_sub(reach.start.max(covered));
         covered = covered.max(reach.end);
     }
-    let windows = spans().map(|s| blocks.download_len(s)).sum();
+    let windows = spans.map(|s| blocks.download_len(&s.bytes)).sum();
     reached.min(windows)
+}
+
+/// What downloading some spans ahead costs.
+#[derive(Clone, Copy)]
+struct Cost {
+    /// What the cache downloads for them: their own bytes without a cache.
+    downloads: u64,
+    /// What a batch holding them reserves: the spans, or the downloads if
+    /// more, since a read of a whole download is a slice that keeps it alive.
+    reserved: usize,
+}
+
+/// What downloading `spans` ahead costs, behind the cache `blocks` describe.
+fn cost_of<'a>(spans: impl Iterator<Item = &'a Span> + Clone, blocks: Option<CacheBlocks>) -> Cost {
+    let bytes: u64 = spans.clone().map(Span::len).sum();
+    let downloads = blocks.map_or(bytes, |blocks| download_bytes(spans, blocks));
+    Cost {
+        downloads,
+        reserved: bytes.max(downloads) as usize,
+    }
 }
 
 /// The [`AsyncFileReader`] for one superfile in one scan partition. It serves
@@ -835,7 +859,7 @@ pub(crate) struct ReadAhead {
     /// Built on the first read that finds bytes not local yet.
     order: Option<Order>,
     /// The filter's generation when DataFusion opened the file, just before it
-    /// pruned the file's pages (see [`Order::pages_known`]).
+    /// pruned the file's pages (see [`ScanReadAhead::pages_known`]).
     generation: u64,
     state: State,
     /// Batches held, oldest first; at most one still downloading.
@@ -853,9 +877,6 @@ pub(crate) struct ReadAhead {
     /// The file's Arrow schema, parsed from its footer on first use: a top-k's
     /// filter can change at every row group, and each change prunes again.
     file_schema: Option<Option<SchemaRef>>,
-    /// How many row groups the last batch's walk planned, before it was fitted.
-    #[cfg(test)]
-    walked: usize,
 }
 
 impl AsyncFileReader for ReadAhead {
@@ -892,7 +913,8 @@ impl ReadAhead {
 
     /// The bytes of `ranges`, in order: from a batch if one holds the row
     /// group, else downloaded now. If this read entered the next planned row
-    /// group and took most of each column, it starts the next batch.
+    /// group and took most of what the plan selects of each column, it starts
+    /// the next batch.
     async fn read(&mut self, ranges: Vec<Range<u64>>) -> ParquetResult<Vec<Bytes>> {
         if !self.decoding {
             self.decoding = true;
@@ -1050,8 +1072,8 @@ impl ReadAhead {
     /// statistics; `None` without a filter. Worked out again only when the
     /// filter's generation moves, as DataFusion's opener does.
     fn admitted_now(&mut self) -> Option<&[bool]> {
-        let (predicate, _) = self.scan.predicate.get()?;
-        let generation = snapshot_generation(predicate);
+        self.scan.predicate.get()?;
+        let generation = self.scan.generation();
         if self
             .admitted
             .as_ref()
@@ -1093,15 +1115,7 @@ impl ReadAhead {
             generation,
             ..
         } = self;
-        order.get_or_insert_with(|| {
-            // A filter that moved since the file opened prunes other pages
-            // than the scan's; a row filter reads other pages than the plan's,
-            // and a scan's `LIMIT` prunes pages to the first that fill it.
-            let pages_known = scan.generation() == *generation
-                && !scan.row_filter.load(Ordering::Relaxed)
-                && !scan.may_stop_early();
-            planned_order(scan, file, meta, pages_known)
-        })
+        order.get_or_insert_with(|| planned_order(scan, file, meta, scan.pages_known(*generation)))
     }
 
     /// The bytes of `ranges`, downloaded now and counted as read.
@@ -1132,8 +1146,8 @@ impl ReadAhead {
         })
     }
 
-    /// The spans the scan downloads `ranges` in, reading them itself; `None` when it reads
-    /// through no gap (see [`read_through_spans`]).
+    /// The spans the scan downloads `ranges` in, reading them itself; `None`
+    /// when it reads through no gap (see [`read_through_spans`]).
     fn read_through(&self, ranges: &[Range<u64>]) -> Option<Vec<Span>> {
         read_through_spans(
             ranges,
@@ -1216,22 +1230,11 @@ impl ReadAhead {
             .sum()
     }
 
-    /// Start downloading the next batch: `columns` of the planned row groups
-    /// after the last one held, as many as fit the reader's cap.
-    /// - Of a row group the scan reads in part, it takes only the pages the
-    ///   scan will read, or stops there while those aren't known (see
-    ///   [`Order::pages_known`]).
-    /// - It skips row groups whose columns are already local.
-    /// - In a scan that may stop early (a `LIMIT`, a top-k; see
-    ///   [`ScanReadAhead::set_may_stop_early`]), it holds no more row groups
-    ///   unread than the scan has read in order, so the scan wastes at most
-    ///   that. Skipped local ones don't count. A full scan reads every row
-    ///   group, so its batches take as many as fit.
-    /// - It drops row groups from the end until the batch fits the reader's
-    ///   cap, and starts nothing if the budget or the cache's write-behind cap
-    ///   has no room.
-    /// - It does nothing until the scan has read from the newest batch, even
-    ///   one done downloading.
+    /// Start downloading the next batch: the row groups [`Self::walk_ahead`]
+    /// plans, less any from the end that don't fit the reader's cap. Nothing
+    /// starts until the scan has read from the newest batch (even one done
+    /// downloading), or if the budget or the cache's write-behind cap has no
+    /// room.
     fn start_ahead(&mut self, row_group: usize, columns: &[usize]) {
         let State::InOrder { read_count, .. } = self.state else {
             return;
@@ -1239,79 +1242,16 @@ impl ReadAhead {
         if !self.scan.is_enabled() || self.batches.iter().any(Batch::unreached) {
             return;
         }
-        if self.order.is_none() {
-            return;
-        }
-        // Row groups the filter rules out as it stands, the scan skips.
-        let admitted: Option<Vec<bool>> = self.admitted_now().map(<[bool]>::to_vec);
-        let Some(order) = &self.order else {
-            return;
-        };
-        let after = self
-            .batches
-            .iter()
-            .flat_map(|b| b.row_groups.iter().map(|(rg, _)| *rg))
-            .max()
-            .map_or(row_group, |held| held.max(row_group));
+        let blocks = self.scan.store.cache_blocks(self.location());
+        let mut row_groups = self.walk_ahead(row_group, read_count, columns, blocks);
         let location = &self.file.object_meta.location;
         let cap = self.scan.reader_cap();
-        let blocks = self.scan.store.cache_blocks(location);
-        // Half the reader's cap, so the next batch can download while the
-        // scan decodes this one. Counted by each row group's spans, or what the
-        // cache downloads for them if more; the batch as a whole is measured below.
-        let batch_cap = cap / READ_AHEAD_BATCHES_IN_FLIGHT;
-        let mut row_groups: Vec<(usize, Vec<Range<u64>>)> = Vec::new();
-        // The ranges the scan reads of each of `row_groups`, which its spans may read through.
-        let mut wanted: Vec<Vec<Range<u64>>> = Vec::new();
-        let mut planned = 0usize;
-        // In a scan that may stop early, what the reader holds unread counts
-        // against what it has read, so a scan that stops has fetched ahead no
-        // more than it had read.
-        let most_unread = if self.scan.may_stop_early() {
-            read_count.saturating_sub(self.unread())
-        } else {
-            usize::MAX
-        };
-        let kept = |rg: &usize| admitted.as_ref().is_none_or(|admitted| admitted[*rg]);
-        for (walked, rg) in order.after(after).filter(kept).enumerate() {
-            let rows = self.meta.row_group(rg).num_rows() as usize;
-            if order.left_to_the_scan(rg, rows) || row_groups.len() >= most_unread {
-                break;
-            }
-            let ranges: Vec<Range<u64>> = columns
-                .iter()
-                .flat_map(|&c| order.fetched_ranges(&self.meta, rg, c))
-                .collect();
-            // Downloaded in the spans the scan would read the row group in, so
-            // no more GETs than it takes; a few selected pages can span more.
-            let spans = self.read_through(&ranges).map_or_else(
-                || merged_ranges(&ranges),
-                |spans| spans.into_iter().map(|span| span.bytes).collect(),
-            );
-            let bytes: usize = spans.iter().map(|r| (r.end - r.start) as usize).sum();
-            // A few selected pages span little, but each miss downloads a whole window.
-            let bytes = blocks.map_or(bytes, |blocks| {
-                bytes.max(download_bytes(from_ref(&spans), blocks) as usize)
-            });
-            if walked >= READ_AHEAD_MIN_ROW_GROUPS && planned + bytes > batch_cap {
-                break;
-            }
-            planned += bytes;
-            if !ranges.iter().all(|r| self.scan.store.is_local(location, r)) {
-                row_groups.push((rg, spans));
-                wanted.push(ranges);
-            }
-        }
-        // The batch holds whole spans, gaps included, so reserve those. Drop row
-        // groups from the end until it fits its share and the reader's cap. A
-        // batch of one row group may take the reader's whole cap: a row group
-        // over half the cap is still worth downloading while the scan decodes.
-        #[cfg(test)]
-        {
-            self.walked = row_groups.len();
-        }
+        let batch_cap = self.scan.batch_cap();
         let held: usize = self.batches.iter().map(|b| b.reserved).sum();
-        let (clusters, charge, downloads) = loop {
+        // Drop row groups from the end until the batch fits its share and the
+        // reader's cap. One row group may take the whole cap: a row group over
+        // half of it is still worth downloading while the scan decodes.
+        let (clusters, cost) = loop {
             if row_groups.is_empty() {
                 return;
             }
@@ -1324,51 +1264,30 @@ impl ReadAhead {
             if clusters.is_empty() {
                 return;
             }
-            let charge: usize = clusters
-                .iter()
-                .flatten()
-                .map(|span| (span.end - span.start) as usize)
-                .sum();
-            // Fitted on what the cache downloads too: a few selected pages per
-            // row group span little, but each miss downloads a whole window.
-            let downloads =
-                blocks.map_or(charge as u64, |blocks| download_bytes(&clusters, blocks));
-            let need = charge.max(downloads as usize);
-            if (need <= batch_cap || row_groups.len() == 1) && held + need <= cap {
-                break (clusters, charge, downloads);
+            let cost = cost_of(clusters.iter().flatten(), blocks);
+            let fits = cost.reserved <= batch_cap || row_groups.len() == 1;
+            if fits && held + cost.reserved <= cap {
+                break (clusters, cost);
             }
             row_groups.pop();
-            wanted.pop();
         };
-        // Take room under the cache's write-behind cap for what the cache will
-        // download (not just the spans), so it keeps the batch's downloads. The
-        // room is held until the download ends.
-        let Some(room) = self.scan.store.cache_room_ahead(location, downloads) else {
+        // Room under the cache's write-behind cap for what the cache will
+        // download, held until the download ends, so the cache keeps it.
+        let Some(room) = self.scan.store.cache_room_ahead(location, cost.downloads) else {
             return;
         };
-        // Reserve what the cache downloads, not just the spans: a read of a
-        // whole download is served as a slice of it, which keeps all of it in
-        // memory.
-        let reserved = charge.max(downloads as usize);
-        let Some(hold) = self.scan.reserve(reserved) else {
+        let Some(hold) = self.scan.reserve(cost.reserved) else {
             return;
         };
-        let spans: Vec<Range<u64>> = clusters.iter().flatten().cloned().collect();
-        // A span no single store merge of the wanted ranges covers bridges skipped pages.
-        let merged = merged_ranges(&wanted.concat());
-        let read_through = spans
+        let ranges: Vec<Vec<Range<u64>>> = clusters
             .iter()
-            .map(|span| {
-                !merged
-                    .iter()
-                    .any(|m| m.start <= span.start && span.end <= m.end)
-            })
+            .map(|cluster| cluster.iter().map(|span| span.bytes.clone()).collect())
             .collect();
         let store = Arc::clone(&self.scan.store);
         let path = location.clone();
         let task = spawn(
             async move {
-                let fetched = store.get_spans_ahead(&path, &clusters).await;
+                let fetched = store.get_spans_ahead(&path, &ranges).await;
                 drop(room);
                 fetched
             }
@@ -1383,18 +1302,87 @@ impl ReadAhead {
         let served = vec![false; row_groups.len()];
         self.batches.push(Batch {
             row_groups,
-            spans,
-            read_through,
+            spans: clusters.into_iter().flatten().collect(),
             task: Some(task),
             served,
-            reserved,
+            reserved: cost.reserved,
             held,
         });
     }
 
+    /// The row groups the next batch takes, each with the spans the scan would
+    /// read it in: `columns` of the planned row groups after the last one held
+    /// (`row_group` if none), past [`READ_AHEAD_MIN_ROW_GROUPS`] only while
+    /// they fit half the reader's cap by what the cache downloads for them.
+    /// - Of a row group the scan reads in part, it takes only the pages the
+    ///   scan will read, or stops there while those aren't known (see
+    ///   [`Order::fetched_ranges`]).
+    /// - It skips row groups whose columns are already local.
+    /// - In a scan that may stop early (a `LIMIT`, a top-k; see
+    ///   [`ScanReadAhead::set_may_stop_early`]), it holds no more row groups
+    ///   unread than the scan has read in order (`read_count`), so the scan
+    ///   wastes at most that. Skipped local ones don't count. A full scan
+    ///   reads every row group, so its batches take as many as fit.
+    fn walk_ahead(
+        &mut self,
+        row_group: usize,
+        read_count: usize,
+        columns: &[usize],
+        blocks: Option<CacheBlocks>,
+    ) -> Vec<(usize, Vec<Span>)> {
+        if self.order.is_none() {
+            return Vec::new();
+        }
+        // Row groups the filter rules out as it stands, the scan skips.
+        let admitted: Option<Vec<bool>> = self.admitted_now().map(<[bool]>::to_vec);
+        let Some(order) = &self.order else {
+            return Vec::new();
+        };
+        let after = self
+            .batches
+            .iter()
+            .flat_map(|b| b.row_groups.iter().map(|(rg, _)| *rg))
+            .max()
+            .map_or(row_group, |held| held.max(row_group));
+        let location = self.location();
+        let batch_cap = self.scan.batch_cap();
+        let most_unread = if self.scan.may_stop_early() {
+            read_count.saturating_sub(self.unread())
+        } else {
+            usize::MAX
+        };
+        let kept = |rg: &usize| admitted.as_ref().is_none_or(|admitted| admitted[*rg]);
+        let mut row_groups: Vec<(usize, Vec<Span>)> = Vec::new();
+        let mut planned = 0usize;
+        for (walked, rg) in order.after(after).filter(kept).enumerate() {
+            if row_groups.len() >= most_unread {
+                break;
+            }
+            let Some(ranges) = order.fetched_ranges(&self.meta, rg, columns) else {
+                break;
+            };
+            // In the spans the scan would read it in, so no more GETs than it
+            // takes: a few selected pages can span more.
+            let spans = self
+                .read_through(&ranges)
+                .unwrap_or_else(|| merged_spans(&ranges));
+            // A few selected pages span little, but each miss downloads a
+            // whole window.
+            let bytes = cost_of(spans.iter(), blocks).reserved;
+            if walked >= READ_AHEAD_MIN_ROW_GROUPS && planned + bytes > batch_cap {
+                break;
+            }
+            planned += bytes;
+            if !ranges.iter().all(|r| self.scan.store.is_local(location, r)) {
+                row_groups.push((rg, spans));
+            }
+        }
+        row_groups
+    }
+
     /// The columns of `row_group` that `ranges` read, or `None` if a range is
     /// outside every column, or a column had less than
-    /// [`MIN_CHUNK_READ_PERCENT`] of what the plan selects of it read.
+    /// [`MIN_SELECTED_READ_PERCENT`] of what the plan selects of it read.
     fn mostly_read_columns(&self, row_group: usize, ranges: &[Range<u64>]) -> Option<Vec<usize>> {
         let order = self.order.as_ref()?;
         let meta = self.meta.row_group(row_group);
@@ -1404,12 +1392,14 @@ impl ReadAhead {
         }
         read.iter()
             .all(|(&c, &bytes)| {
+                // A row group left to the scan is measured by the whole chunk.
                 let selected: u64 = order
-                    .fetched_ranges(&self.meta, row_group, c)
+                    .fetched_ranges(&self.meta, row_group, from_ref(&c))
+                    .unwrap_or_else(|| vec![chunk_range(meta, c)])
                     .iter()
                     .map(|r| r.end - r.start)
                     .sum();
-                bytes * 100 >= selected * MIN_CHUNK_READ_PERCENT
+                bytes * 100 >= selected * MIN_SELECTED_READ_PERCENT
             })
             .then(|| read.into_keys().collect())
     }
@@ -1429,13 +1419,16 @@ impl ReadAhead {
         &self,
         reading: Range<usize>,
         columns: &[usize],
-        clusters: &[Vec<Range<u64>>],
+        clusters: &[Vec<Span>],
         blocks: CacheBlocks,
     ) -> Vec<Range<u64>> {
         let (Some(order), Some(start), Some(end)) = (
             &self.order,
-            clusters.first().and_then(|c| c.first()).map(|s| s.start),
-            clusters.last().and_then(|c| c.last()).map(|s| s.end),
+            clusters
+                .first()
+                .and_then(|c| c.first())
+                .map(|s| s.bytes.start),
+            clusters.last().and_then(|c| c.last()).map(|s| s.bytes.end),
         ) else {
             return Vec::new();
         };
@@ -1630,10 +1623,36 @@ fn planned_order(
 
 /// One download of a scan's fetch: a span of the file, and whether it reads
 /// through skipped pages (see [`read_through_spans`]).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Span {
     bytes: Range<u64>,
     read_through: bool,
+}
+
+impl Span {
+    /// A span of the store's own merge, reading through no skipped pages.
+    fn merged(bytes: Range<u64>) -> Self {
+        Self {
+            bytes,
+            read_through: false,
+        }
+    }
+
+    /// The span's length in bytes.
+    fn len(&self) -> u64 {
+        self.bytes.end - self.bytes.start
+    }
+
+    /// The bytes `at` of this span, out of its download `fetched`: copied if
+    /// it reads through skipped pages, so they don't stay alive, else sliced.
+    fn piece(&self, fetched: &Bytes, at: Range<u64>) -> Bytes {
+        let at = (at.start - self.bytes.start) as usize..(at.end - self.bytes.start) as usize;
+        if self.read_through {
+            Bytes::copy_from_slice(&fetched[at])
+        } else {
+            fetched.slice(at)
+        }
+    }
 }
 
 /// The spans to download for `ranges`: the store's own merges (gaps up to 1
@@ -1686,13 +1705,19 @@ fn read_through_spans(
                 last.bytes.end = next.end;
                 last.read_through = true;
             }
-            _ => spans.push(Span {
-                bytes: next,
-                read_through: false,
-            }),
+            _ => spans.push(Span::merged(next)),
         }
     }
     spans.iter().any(|span| span.read_through).then_some(spans)
+}
+
+/// `ranges` in the spans the store merges them into (see [`merged_ranges`]),
+/// reading through no skipped pages.
+fn merged_spans(ranges: &[Range<u64>]) -> Vec<Span> {
+    merged_ranges(ranges)
+        .into_iter()
+        .map(Span::merged)
+        .collect()
 }
 
 /// The column chunk of `meta` that holds all of `range`, if one does.
@@ -1712,12 +1737,9 @@ fn row_group_holding(meta: &ParquetMetaData, offset: u64) -> Option<usize> {
         .map(|_| i)
 }
 
-/// Each of `ranges`, out of the downloaded `spans`: `fetched[i]` holds
-/// `spans[i]`, and the spans are sorted and apart. A range in a span that read
-/// through skipped pages is copied, so the pages the scan holds don't keep
-/// those skipped pages alive; any other range is a slice, as the store would
-/// serve it. `Err` holds a range no span served in full, which only a short
-/// download leaves.
+/// Each of `ranges`, out of the downloaded `spans` (see [`Span::piece`]):
+/// `fetched[i]` holds `spans[i]`, and the spans are sorted and apart. `Err`
+/// holds a range no span served in full, which only a short download leaves.
 fn cut(ranges: &[Range<u64>], spans: &[Span], fetched: &[Bytes]) -> Result<Vec<Bytes>, Range<u64>> {
     ranges
         .iter()
@@ -1729,13 +1751,7 @@ fn cut(ranges: &[Range<u64>], spans: &[Span], fetched: &[Bytes]) -> Result<Vec<B
             if !served {
                 return Err(range.clone());
             }
-            let piece =
-                (range.start - span.bytes.start) as usize..(range.end - span.bytes.start) as usize;
-            Ok(if span.read_through {
-                Bytes::copy_from_slice(&bytes[piece])
-            } else {
-                bytes.slice(piece)
-            })
+            Ok(span.piece(bytes, range.clone()))
         })
         .collect()
 }
@@ -1970,7 +1986,7 @@ pub(crate) mod fixture {
         write_groups(ROWS_PER_GROUP, None, false, groups)
     }
 
-    pub(crate) fn write_groups(
+    pub(super) fn write_groups(
         rows_per_group: usize,
         page_rows: Option<usize>,
         wide: bool,
@@ -2096,26 +2112,31 @@ mod tests {
             arrow_reader::{RowSelection, RowSelector},
             async_reader::AsyncFileReader,
         },
-        file::metadata::ParquetMetaData,
+        file::{metadata::ParquetMetaData, page_index::offset_index::PageLocation},
     };
+    use tempfile::{TempDir, tempdir};
     use tokio::{spawn, task::yield_now, time::timeout};
 
     use crate::{
         memory::{ConnectionMemoryBudget, Reclaim},
         runtime_metrics::op_stats::with_op_stats,
         superfile::{CacheBlocks, lazy_source::LazyByteSource},
-        supertable::query::{
-            df_object_store::SuperfileObjectStore,
-            read_ahead::{
-                Batch, Held, MAX_READ_THROUGH_SPAN_BYTES, Order, PAGE_READ_THROUGH_BYTES,
-                READ_AHEAD_BATCHES_IN_FLIGHT, READ_AHEAD_MIN_ROW_GROUPS, ReadAhead, ScanReadAhead,
-                Span, chunk_range, cut, download_bytes, fetch_spans,
-                fixture::{
-                    GROUPS, ROWS_PER_GROUP, Superfile, block_cached, long_file, schema, small_file,
-                    wide_file, write_groups,
+        supertable::{
+            query::{
+                df_object_store::SuperfileObjectStore,
+                read_ahead::{
+                    Batch, ENTERED_ORDER_ROW_GROUPS, Held, MAX_READ_THROUGH_SPAN_BYTES, Order,
+                    PAGE_READ_THROUGH_BYTES, READ_AHEAD_BATCHES_IN_FLIGHT,
+                    READ_AHEAD_MIN_ROW_GROUPS, ReadAhead, ScanReadAhead, Span, chunk_range, cut,
+                    download_bytes, fetch_spans,
+                    fixture::{
+                        GROUPS, ROWS_PER_GROUP, Superfile, block_cached, long_file, schema,
+                        small_file, wide_file, write_groups,
+                    },
+                    leave_shared_ends, lock, merged_spans, read_through_spans, row_group_span,
                 },
-                leave_shared_ends, lock, read_through_spans, row_group_span,
             },
+            reader_cache::DiskCacheStore,
         },
     };
 
@@ -2182,12 +2203,58 @@ mod tests {
         let (bytes, meta) = small_file();
         let superfile = Superfile::with_latency(bytes, SLOW_DOWNLOAD);
         let path = ObjPath::from("t/sf.parquet");
-        let sources = HashMap::from([(
-            path.clone(),
-            Arc::clone(&superfile) as Arc<dyn LazyByteSource>,
-        )]);
-        let store = Arc::new(SuperfileObjectStore::from_sources(sources));
+        let store = store_over(&path, Arc::clone(&superfile) as Arc<dyn LazyByteSource>);
         (superfile, store, path, meta)
+    }
+
+    /// A store serving `source` at `path`.
+    fn store_over(path: &ObjPath, source: Arc<dyn LazyByteSource>) -> Arc<SuperfileObjectStore> {
+        let sources = HashMap::from([(path.clone(), source)]);
+        Arc::new(SuperfileObjectStore::from_sources(sources))
+    }
+
+    /// A cold file behind the disk cache, and a store serving it.
+    struct Cached {
+        superfile: Arc<Superfile>,
+        source: Arc<dyn LazyByteSource>,
+        path: ObjPath,
+        store: Arc<SuperfileObjectStore>,
+        /// Kept for the test's life, the cache before its directory.
+        _cache: Arc<DiskCacheStore>,
+        _dir: TempDir,
+    }
+
+    /// `bytes` as a cold file behind the disk cache.
+    fn cached_store(bytes: Bytes) -> Cached {
+        let superfile = Superfile::new(bytes, false);
+        let dir = tempdir().expect("tempdir");
+        let (cache, source) = block_cached(&superfile, dir.path());
+        let path = ObjPath::from("t/sf.parquet");
+        let store = store_over(&path, Arc::clone(&source));
+        Cached {
+            superfile,
+            source,
+            path,
+            store,
+            _cache: cache,
+            _dir: dir,
+        }
+    }
+
+    /// A dynamic filter on `a`, like a top-k's or a join's, that admits every
+    /// row until it is updated.
+    fn filter_on_a() -> Arc<DynamicFilterPhysicalExpr> {
+        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![a],
+            predicate(&lit(true), schema()),
+        ))
+    }
+
+    /// The bytes of the page at `location`.
+    fn page_range(location: &PageLocation) -> Range<u64> {
+        let start = location.offset as u64;
+        start..start + location.compressed_page_size as u64
     }
 
     /// A scan of the test table with `filters`, handed over the way the meter
@@ -2214,7 +2281,7 @@ mod tests {
                 .with_reader_cap(two_row_groups_cap()),
         );
         if let Some(filter) = conjunction(filters.iter().cloned()) {
-            scan.set_predicate(predicate(&filter, table), None);
+            scan.set_predicate(predicate(&filter, table), None, false);
         }
         scan
     }
@@ -2282,7 +2349,7 @@ mod tests {
 
     /// [`two_row_groups_cap`] for a file other than the small one.
     fn two_row_groups_cap_for(meta: &ParquetMetaData) -> usize {
-        (charge(meta, &[0, 1, 2]) - 1) * READ_AHEAD_BATCHES_IN_FLIGHT
+        (span_bytes(meta, &[0, 1, 2]) - 1) * READ_AHEAD_BATCHES_IN_FLIGHT
     }
 
     /// The projected columns' whole chunks in row group `rg`.
@@ -2293,15 +2360,17 @@ mod tests {
             .collect()
     }
 
-    /// What a batch fetching row groups `rgs` ahead is charged.
-    fn charge(meta: &ParquetMetaData, rgs: &[usize]) -> usize {
-        let row_groups: Vec<(usize, Vec<Range<u64>>)> =
-            rgs.iter().map(|&rg| (rg, chunks(meta, rg))).collect();
+    /// The bytes a batch of row groups `rgs` spans, each read whole.
+    fn span_bytes(meta: &ParquetMetaData, rgs: &[usize]) -> usize {
+        let row_groups: Vec<(usize, Vec<Span>)> = rgs
+            .iter()
+            .map(|&rg| (rg, merged_spans(&chunks(meta, rg))))
+            .collect();
         // The test sources cache nothing, so spans are never ordered.
         fetch_spans(&row_groups, None)
             .iter()
             .flatten()
-            .map(|span| (span.end - span.start) as usize)
+            .map(|span| span.len() as usize)
             .sum()
     }
 
@@ -2401,10 +2470,7 @@ mod tests {
         let (bytes, meta) = long_file(LONG_GROUPS);
         let superfile = Superfile::new(bytes, false);
         let path = ObjPath::from("t/sf.parquet");
-        let store = Arc::new(SuperfileObjectStore::from_sources(HashMap::from([(
-            path.clone(),
-            Arc::clone(&superfile) as Arc<dyn LazyByteSource>,
-        )])));
+        let store = store_over(&path, Arc::clone(&superfile) as Arc<dyn LazyByteSource>);
         let budget = ConnectionMemoryBudget::measured();
         let scan = Arc::new(ScanReadAhead::new(
             Arc::clone(&store),
@@ -2450,7 +2516,7 @@ mod tests {
         let budget = ConnectionMemoryBudget::measured();
         // Two row groups do not fit the cap, one does, and a batch's share
         // (half the cap) is one byte short of one row group.
-        let cap = charge(&meta, &[2]) * READ_AHEAD_BATCHES_IN_FLIGHT - 1;
+        let cap = span_bytes(&meta, &[2]) * READ_AHEAD_BATCHES_IN_FLIGHT - 1;
         let scan = Arc::new(
             ScanReadAhead::new(Arc::clone(&store), Arc::clone(&budget), schema())
                 .with_reader_cap(cap),
@@ -2479,26 +2545,28 @@ mod tests {
         // start past where that download can reach, or both download the
         // blocks between them.
         let (bytes, meta) = wide_file(WIDE_ROWS, WIDE_ROWS);
-        let superfile = Superfile::new(bytes, false);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (_cache, source) = block_cached(&superfile, dir.path());
-        let path = ObjPath::from("t/sf.parquet");
-        let store = Arc::new(SuperfileObjectStore::from_sources(HashMap::from([(
-            path.clone(),
-            Arc::clone(&source),
-        )])));
+        let Cached {
+            source,
+            path,
+            store,
+            ..
+        } = &cached_store(bytes);
         let column = |rg: usize, c: usize| chunk_range(meta.row_group(rg), c);
         let a_len = (column(3, 0).end - column(3, 0).start) as usize;
         let scan = Arc::new(
-            ScanReadAhead::new(store, ConnectionMemoryBudget::measured(), schema())
-                .with_reader_cap(a_len * READ_AHEAD_BATCHES_IN_FLIGHT - 1),
+            ScanReadAhead::new(
+                Arc::clone(store),
+                ConnectionMemoryBudget::measured(),
+                schema(),
+            )
+            .with_reader_cap(a_len * READ_AHEAD_BATCHES_IN_FLIGHT - 1),
         );
         let pruned = (2 * WIDE_ROWS) as i64..(3 * WIDE_ROWS) as i64;
         let filter = col("a")
             .lt(lit(pruned.start))
             .or(col("a").gt_eq(lit(pruned.end)));
-        scan.set_predicate(predicate(&filter, schema()), None);
-        let mut reader = reader_of(&scan, &path, &meta);
+        scan.set_predicate(predicate(&filter, schema()), None, false);
+        let mut reader = reader_of(&scan, path, &meta);
         for rg in [0, 1, 3] {
             reader
                 .get_byte_ranges(vec![column(rg, 0)])
@@ -2520,7 +2588,7 @@ mod tests {
         for batch in &reader.batches {
             for span in &batch.spans {
                 assert!(
-                    span.start >= reach,
+                    span.bytes.start >= reach,
                     "a batch span at {span:?} is within reach of row group 3's c ({c3:?}, \
                      reaching {reach})"
                 );
@@ -2544,19 +2612,38 @@ mod tests {
     }
 
     /// Row groups with the given `(start, end)` chunks, for [`fetch_spans`].
-    fn with_chunks(rgs: &[&[(u64, u64)]]) -> Vec<(usize, Vec<Range<u64>>)> {
+    fn with_chunks(rgs: &[&[(u64, u64)]]) -> Vec<(usize, Vec<Span>)> {
         rgs.iter()
             .enumerate()
-            .map(|(rg, chunks)| (rg, chunks.iter().map(|&(s, e)| s..e).collect()))
+            .map(|(rg, chunks)| {
+                let spans = chunks.iter().map(|&(s, e)| Span::merged(s..e));
+                (rg, spans.collect())
+            })
+            .collect()
+    }
+
+    /// `clusters` of spans that read through nothing.
+    fn unmarked(clusters: Vec<Vec<Range<u64>>>) -> Vec<Vec<Span>> {
+        clusters
+            .into_iter()
+            .map(|cluster| cluster.into_iter().map(Span::merged).collect())
             .collect()
     }
 
     /// The spans of each cluster as `(start, end)`.
-    fn clusters_of(row_groups: &[(usize, Vec<Range<u64>>)]) -> Vec<Vec<(u64, u64)>> {
-        fetch_spans(row_groups, Some(BLOCKS))
+    fn bounds(clusters: &[Vec<Span>]) -> Vec<Vec<(u64, u64)>> {
+        clusters
             .iter()
-            .map(|cluster| cluster.iter().map(|r| (r.start, r.end)).collect())
+            .map(|cluster| {
+                let bounds = cluster.iter().map(|s| (s.bytes.start, s.bytes.end));
+                bounds.collect()
+            })
             .collect()
+    }
+
+    /// The spans of each cluster [`fetch_spans`] makes behind [`BLOCKS`].
+    fn clusters_of(row_groups: &[(usize, Vec<Span>)]) -> Vec<Vec<(u64, u64)>> {
+        bounds(&fetch_spans(row_groups, Some(BLOCKS)))
     }
 
     #[test]
@@ -2589,6 +2676,16 @@ mod tests {
         assert_eq!(clusters_of(&long).len(), 2);
         let shared = with_chunks(&[&[(0, 2 * MIN_GET - 10)], &[(2 * MIN_GET - 5, 3 * MIN_GET)]]);
         assert_eq!(clusters_of(&shared).len(), 1);
+        // Spans that touch read through skipped pages if either did.
+        let mut marked = with_chunks(&[&[(0, 10)], &[(10, 20)]]);
+        marked[1].1[0].read_through = true;
+        assert_eq!(
+            fetch_spans(&marked, None),
+            vec![vec![Span {
+                bytes: 0..20,
+                read_through: true
+            }]]
+        );
     }
 
     #[test]
@@ -2596,16 +2693,20 @@ mod tests {
         //  - a short span downloads a whole 512 KiB window;
         //  - two overlapping downloads count the overlap once;
         //  - a long span downloads just its blocks.
-        let short = vec![vec![10..20]];
-        assert_eq!(download_bytes(&short, BLOCKS), MIN_GET);
-        let overlapping = vec![vec![10..20, BLOCK + 10..BLOCK + 20]];
-        assert_eq!(download_bytes(&overlapping, BLOCKS), MIN_GET + BLOCK);
-        let long = vec![vec![BLOCK + 10..3 * MIN_GET]];
-        assert_eq!(download_bytes(&long, BLOCKS), 3 * MIN_GET - BLOCK);
+        let downloads = |ranges: &[Range<u64>]| {
+            let spans: Vec<Span> = ranges.iter().cloned().map(Span::merged).collect();
+            download_bytes(spans.iter(), BLOCKS)
+        };
+        assert_eq!(downloads(from_ref(&(10..20))), MIN_GET);
+        let overlapping = [10..20, BLOCK + 10..BLOCK + 20];
+        assert_eq!(downloads(&overlapping), MIN_GET + BLOCK);
+        assert_eq!(
+            downloads(from_ref(&(BLOCK + 10..3 * MIN_GET))),
+            3 * MIN_GET - BLOCK
+        );
         // A short span away from the file's start can reach either way, but
         // still downloads one window.
-        let away = vec![vec![MIN_GET + 10..MIN_GET + 20]];
-        assert_eq!(download_bytes(&away, BLOCKS), MIN_GET);
+        assert_eq!(downloads(from_ref(&(MIN_GET + 10..MIN_GET + 20))), MIN_GET);
     }
 
     #[test]
@@ -2616,21 +2717,16 @@ mod tests {
 
     #[test]
     fn a_batch_keeps_clear_of_what_other_reads_may_download_at_its_ends() {
-        let spans = |clusters: Vec<Vec<Range<u64>>>| -> Vec<Vec<(u64, u64)>> {
-            clusters
-                .iter()
-                .map(|c| c.iter().map(|r| (r.start, r.end)).collect())
-                .collect()
-        };
+        let spans = |clusters: Vec<Vec<Span>>| bounds(&clusters);
         // Offsets in blocks from a block-aligned base.
         let base = 10 * MIN_GET;
         let at = |blocks: u64| base + blocks * BLOCK;
         let batch = || {
-            vec![
+            unmarked(vec![
                 vec![at(0)..at(16)],
                 vec![at(20)..at(30)],
                 vec![at(36)..at(36) + 100],
-            ]
+            ])
         };
         // No other read near: fetched whole.
         assert_eq!(
@@ -2647,13 +2743,22 @@ mod tests {
         assert_eq!(BLOCKS.reach(&before).end, at(7));
         assert_eq!(BLOCKS.reach(&after).start, at(33));
         assert_eq!(
-            spans(leave_shared_ends(batch(), BLOCKS, &[before.clone(), after])),
+            spans(leave_shared_ends(
+                batch(),
+                BLOCKS,
+                &[before.clone(), after.clone()]
+            )),
             vec![vec![(at(7), at(16))], vec![(at(20), at(30))]]
         );
+        // A trimmed span that reads through still does.
+        let mut marked = batch();
+        marked[0][0].read_through = true;
+        let trimmed = leave_shared_ends(marked, BLOCKS, &[before.clone(), after]);
+        assert!(trimmed[0][0].read_through);
         // A long chunk after the batch reaches only its own blocks, so the
         // batch keeps everything. A short one reaches back into the batch's
         // last span, so that span is left to the scan.
-        let long_last = || vec![vec![at(0)..at(16)], vec![at(20)..at(30)]];
+        let long_last = || unmarked(vec![vec![at(0)..at(16)], vec![at(20)..at(30)]]);
         let long_after = at(34)..at(42);
         assert_eq!(
             spans(leave_shared_ends(long_last(), BLOCKS, &[long_after])),
@@ -2668,10 +2773,10 @@ mod tests {
         // may download, so it's left to the scan and the next span starts the
         // batch.
         let short_first = || {
-            vec![
+            unmarked(vec![
                 vec![at(8)..at(8) + 100, at(9)..at(20)],
                 vec![at(28)..at(36)],
-            ]
+            ])
         };
         assert_eq!(
             spans(leave_shared_ends(short_first(), BLOCKS, &[before])),
@@ -2884,19 +2989,17 @@ mod tests {
         let island = OBJECT_STORE_COALESCE_DEFAULT * 3;
         let range = 0..island + OBJECT_STORE_COALESCE_DEFAULT;
         assert!(bytes.len() as u64 >= range.end, "the file holds the range");
-        let superfile = Superfile::new(bytes, false);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (_cache, source) = block_cached(&superfile, dir.path());
-        let path = ObjPath::from("t/sf.parquet");
-        let store = SuperfileObjectStore::from_sources(HashMap::from([(
-            path.clone(),
-            Arc::clone(&source),
-        )]));
-        assert!(store.is_untouched(&path, &range), "a cold file");
+        let Cached {
+            source,
+            path,
+            store,
+            ..
+        } = &cached_store(bytes);
+        assert!(store.is_untouched(path, &range), "a cold file");
         source.range(island, PAGE).await.expect("warm");
-        assert!(!store.is_local(&path, &range), "the ends are cold");
-        assert!(!store.is_untouched(&path, &range), "the middle is cached");
-        assert!(store.is_untouched(&path, &(0..OBJECT_STORE_COALESCE_DEFAULT)));
+        assert!(!store.is_local(path, &range), "the ends are cold");
+        assert!(!store.is_untouched(path, &range), "the middle is cached");
+        assert!(store.is_untouched(path, &(0..OBJECT_STORE_COALESCE_DEFAULT)));
     }
 
     #[test]
@@ -2907,7 +3010,7 @@ mod tests {
         let size = bytes.len() as u64;
         let source: Arc<dyn LazyByteSource> = Superfile::new(bytes, false);
         let path = ObjPath::from("t/sf.parquet");
-        let store = SuperfileObjectStore::from_sources(HashMap::from([(path.clone(), source)]));
+        let store = store_over(&path, source);
         assert!(!store.is_local(&path, &(0..size)), "nothing is local");
         assert!(!store.is_untouched(&path, &(0..size)));
     }
@@ -2996,27 +3099,25 @@ mod tests {
         assert!(!touched(&superfile.reads(), &meta, 3));
     }
 
-    /// The ranges `fetched_ranges` gives are the ones Parquet fetches: with a selection and an
-    /// offset index, the dictionary (if the column has one) and only the pages holding a selected
-    /// row, however far apart; the whole chunk without a selection, without an offset index, or
-    /// while the scan's pages aren't known.
+    /// `fetched_ranges` gives what Parquet fetches: the dictionary and the
+    /// selected pages, else the whole chunk; nothing while pages are unknown.
     #[test]
     fn fetched_ranges_are_the_pages_parquet_fetches() {
         /// The row group the selection is on.
         const RG: usize = 2;
+        /// The pages whose rows it selects, apart from each other.
+        const SELECTED_PAGES: [usize; 2] = [1, 4];
         let (_, meta) = wide_file(WIDE_ROWS, WIDE_PAGE_ROWS);
-        // The rows of pages 1 and 4 only.
+        let mut selectors = Vec::new();
+        let mut next = 0;
+        for page in SELECTED_PAGES {
+            selectors.push(RowSelector::skip((page - next) * WIDE_PAGE_ROWS));
+            selectors.push(RowSelector::select(WIDE_PAGE_ROWS));
+            next = page + 1;
+        }
+        selectors.push(RowSelector::skip(WIDE_ROWS - next * WIDE_PAGE_ROWS));
         let mut plan = ParquetAccessPlan::new_all(GROUPS);
-        plan.scan_selection(
-            RG,
-            RowSelection::from(vec![
-                RowSelector::skip(WIDE_PAGE_ROWS),
-                RowSelector::select(WIDE_PAGE_ROWS),
-                RowSelector::skip(2 * WIDE_PAGE_ROWS),
-                RowSelector::select(WIDE_PAGE_ROWS),
-                RowSelector::skip(WIDE_ROWS - 5 * WIDE_PAGE_ROWS),
-            ]),
-        );
+        plan.scan_selection(RG, RowSelection::from(selectors));
         let order = |plan: &ParquetAccessPlan, pages_known| Order {
             spans: Vec::new(),
             plan: plan.clone(),
@@ -3024,8 +3125,8 @@ mod tests {
             pages_known,
         };
         let selected = order(&plan, true);
-        let unknown = order(&plan, false);
         let whole = order(&ParquetAccessPlan::new_all(GROUPS), true);
+        let whole_unknown = order(&ParquetAccessPlan::new_all(GROUPS), false);
         let bare = (*meta).clone().into_builder().set_page_index(None).build();
         let page_index = meta.page_index_for_row_group(RG);
         let mut dictionaries = 0;
@@ -3035,59 +3136,58 @@ mod tests {
                 .offset_index(c)
                 .expect("offset index")
                 .page_locations();
-            let page = |i: usize| {
-                let start = pages[i].offset as u64;
-                start..start + pages[i].compressed_page_size as u64
-            };
             let mut expected = Vec::new();
-            let dictionary = chunk.start..page(0).start;
+            let dictionary = chunk.start..page_range(&pages[0]).start;
             if !dictionary.is_empty() {
                 dictionaries += 1;
                 expected.push(dictionary);
             }
-            expected.extend([page(1), page(4)]);
+            expected.extend(SELECTED_PAGES.map(|page| page_range(&pages[page])));
             assert_eq!(
-                selected.fetched_ranges(&meta, RG, c),
-                expected,
+                selected.fetched_ranges(&meta, RG, from_ref(&c)),
+                Some(expected),
                 "column {c}"
             );
             for (name, order, meta) in [
                 ("no selection", &whole, &*meta),
-                ("pages unknown", &unknown, &*meta),
+                ("no selection, pages unknown", &whole_unknown, &*meta),
                 ("no offset index", &selected, &bare),
             ] {
                 assert_eq!(
-                    order.fetched_ranges(meta, RG, c),
-                    vec![chunk.clone()],
+                    order.fetched_ranges(meta, RG, from_ref(&c)),
+                    Some(vec![chunk.clone()]),
                     "column {c}, {name}: the whole chunk"
                 );
             }
         }
+        assert_eq!(
+            order(&plan, false).fetched_ranges(&meta, RG, &[0]),
+            None,
+            "pages unknown: the row group is left to the scan"
+        );
         assert!(
             dictionaries > 0,
             "a column with a dictionary page is covered"
         );
     }
 
-    /// While the scan's pages aren't known (a row filter, a filter that moved since the file
-    /// opened, or a scan's `LIMIT`), a row group it reads in part is left to it, and nothing past
-    /// it is fetched; once the scan has read it, the next row groups follow.
+    /// A row group read in part while its pages aren't known is left to the
+    /// scan, and nothing past it is fetched until the scan has read it.
     #[tokio::test]
     async fn a_row_group_read_in_part_is_left_to_the_scan_while_its_pages_are_unknown() {
         for cause in ["row filter", "moved filter", "limit"] {
             let (superfile, store, path, meta) = setup(false);
             let budget = ConnectionMemoryBudget::measured();
             let scan = scan(&store, &budget, &[]);
-            let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
-            let filter = Arc::new(DynamicFilterPhysicalExpr::new(
-                vec![a],
-                predicate(&lit(true), schema()),
-            ));
-            scan.set_predicate(Arc::clone(&filter) as Arc<dyn PhysicalExpr>, None);
-            match cause {
-                "row filter" => scan.set_row_filter(),
-                "limit" => scan.set_may_stop_early(),
-                _ => {}
+            let filter = filter_on_a();
+            let row_filter = cause == "row filter";
+            scan.set_predicate(
+                Arc::clone(&filter) as Arc<dyn PhysicalExpr>,
+                None,
+                row_filter,
+            );
+            if cause == "limit" {
+                scan.set_may_stop_early();
             }
             let mut plan = ParquetAccessPlan::new_all(GROUPS);
             plan.scan_selection(
@@ -3123,31 +3223,30 @@ mod tests {
         }
     }
 
-    /// A batch downloads a row group's selected pages in the spans the scan reads them in: two
-    /// cold pages of one column chunk further apart than the store merges, and within the
-    /// read-through distance, come down in one read.
+    /// Two cold selected pages of one chunk, apart by more than the store
+    /// merges and up to the read-through distance, come down in one read.
     #[tokio::test]
     async fn a_batch_reads_through_between_selected_pages_as_the_scan_does() {
-        /// Rows per page of the text column `b`: under 1 MiB of it, so a page isn't split.
+        /// Rows per page of the text column `b`: under 1 MiB, so a page isn't
+        /// split.
         const PAGE_ROWS: usize = 14_000;
-        /// Pages per row group; the first and last are selected, two pages apart.
+        /// Pages per row group; the first and last are selected.
         const PAGES: usize = 4;
         /// The text column, whose pages are wide.
         const B: usize = 1;
-        /// Row groups: the scan reads the first two in order, so the batch takes the third.
+        /// Row groups: the scan reads the first two, the batch takes the third.
         const ROW_GROUPS: usize = 3;
+        /// The row group narrowed to its first and last pages.
         const SELECTED: usize = ROW_GROUPS - 1;
         let (bytes, meta) = write_groups(PAGES * PAGE_ROWS, Some(PAGE_ROWS), true, ROW_GROUPS);
-        let superfile = Superfile::new(bytes, false);
-        // Behind the disk cache, which is what tells a gap is cold: without one nothing is read
-        // through.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (_cache, source) = block_cached(&superfile, dir.path());
-        let path = ObjPath::from("t/sf.parquet");
-        let store = Arc::new(SuperfileObjectStore::from_sources(HashMap::from([(
-            path.clone(),
-            source,
-        )])));
+        // Behind the disk cache, which is what tells a gap is cold: without
+        // one nothing is read through.
+        let Cached {
+            superfile,
+            path,
+            store,
+            ..
+        } = &cached_store(bytes);
         let mut plan = ParquetAccessPlan::new_all(ROW_GROUPS);
         plan.scan_selection(
             SELECTED,
@@ -3158,13 +3257,13 @@ mod tests {
             ]),
         );
         let scan = Arc::new(ScanReadAhead::new(
-            store,
+            Arc::clone(store),
             ConnectionMemoryBudget::measured(),
             schema(),
         ));
         let mut reader = scan.reader(
             0,
-            partitioned(&path, &meta, Some(plan), None),
+            partitioned(path, &meta, Some(plan), None),
             Arc::clone(&meta),
         );
         for rg in 0..SELECTED {
@@ -3198,50 +3297,45 @@ mod tests {
             "one read through the skipped pages: {reads:?}"
         );
 
-        // The scan's read of the two pages is served from the batch, copied out of the span,
-        // so the pages it holds don't keep the skipped ones between them alive.
-        let page = |i: usize| {
-            let start = pages[i].offset as u64;
-            start..start + pages[i].compressed_page_size as u64
-        };
-        let wanted = vec![page(0), page(PAGES - 1)];
+        // The scan's read of the two pages is served from the batch, copied
+        // out of the span, so the pages don't keep the skipped ones alive.
+        let wanted = vec![page_range(&pages[0]), page_range(&pages[PAGES - 1])];
+        let held = Arc::clone(&reader.batches.first().expect("a batch").held);
         let all_reads = superfile.reads().len();
         let got = reader.get_byte_ranges(wanted.clone()).await.expect("read");
         assert_eq!(superfile.reads().len(), all_reads, "served, not fetched");
         assert_eq!(got, superfile.slices(&wanted));
-        let apart = (got[1].as_ptr() as u64).wrapping_sub(got[0].as_ptr() as u64);
-        assert_ne!(
-            apart,
-            wanted[1].start - wanted[0].start,
-            "copies, not slices of one span"
-        );
+        let held = lock(&held).bytes.clone().expect("downloaded");
+        for (range, piece) in wanted.iter().zip(&got) {
+            assert!(
+                !held
+                    .iter()
+                    .any(|span| span.as_ptr_range().contains(&piece.as_ptr())),
+                "{range:?} is copied, not a slice of the span"
+            );
+        }
     }
 
-    /// A batch of narrowed row groups fits the reader's cap by what the cache downloads for it:
-    /// one small page per row group spans little, but each lands in its own cache window.
+    /// A batch of narrowed row groups fits the cap by what the cache downloads
+    /// for it: one small page per row group, each in its own cache window.
     #[tokio::test]
     async fn a_batch_of_few_selected_pages_fits_its_downloads_in_the_cap() {
-        /// Rows per page: a row group of `a` (dictionary and a page) reads far less than a window,
-        /// and the text column spaces row groups further apart than a window reaches.
+        /// Rows per page: a row group's `a` reads far less than a window, and
+        /// its text column spaces row groups further apart than one reaches.
         const PAGE_ROWS: usize = 1_000;
+        /// Pages per row group; only the first is selected past `READ`.
         const PAGES: usize = 16;
         /// The integer column, whose one selected page per row group is small.
         const A: usize = 0;
-        /// Row groups: the scan reads the first two whole, the rest are narrowed to a page.
+        /// Row groups in the file.
         const ROW_GROUPS: usize = 8;
-        const READ: usize = 2;
+        /// Row groups the scan reads whole before the rest, narrowed.
+        const READ: usize = ENTERED_ORDER_ROW_GROUPS;
         let (bytes, meta) = write_groups(PAGES * PAGE_ROWS, Some(PAGE_ROWS), true, ROW_GROUPS);
-        let superfile = Superfile::new(bytes, false);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (_cache, source) = block_cached(&superfile, dir.path());
-        let path = ObjPath::from("t/sf.parquet");
-        let store = Arc::new(SuperfileObjectStore::from_sources(HashMap::from([(
-            path.clone(),
-            source,
-        )])));
-        let blocks = store.cache_blocks(&path).expect("cached");
+        let Cached { path, store, .. } = &cached_store(bytes);
+        let blocks = store.cache_blocks(path).expect("cached");
         // Half of it, the batch's share, is one cache window.
-        let cap = 2 * blocks.min_get_bytes as usize;
+        let cap = READ_AHEAD_BATCHES_IN_FLIGHT * blocks.min_get_bytes as usize;
         let mut plan = ParquetAccessPlan::new_all(ROW_GROUPS);
         for rg in READ..ROW_GROUPS {
             plan.scan_selection(
@@ -3253,11 +3347,13 @@ mod tests {
             );
         }
         let budget = ConnectionMemoryBudget::measured();
-        let scan =
-            Arc::new(ScanReadAhead::new(store, Arc::clone(&budget), schema()).with_reader_cap(cap));
+        let scan = Arc::new(
+            ScanReadAhead::new(Arc::clone(store), Arc::clone(&budget), schema())
+                .with_reader_cap(cap),
+        );
         let mut reader = scan.reader(
             0,
-            partitioned(&path, &meta, Some(plan), None),
+            partitioned(path, &meta, Some(plan), None),
             Arc::clone(&meta),
         );
         for rg in 0..READ {
@@ -3268,13 +3364,15 @@ mod tests {
         }
         settle(&reader).await;
         let batch = reader.batches.first().expect("a batch");
-        let spans: u64 = batch.spans.iter().map(|span| span.end - span.start).sum();
+        let spans: u64 = batch.spans.iter().map(Span::len).sum();
         assert!(
             spans < blocks.min_get_bytes,
             "the fixture's pages are smaller than a window: {spans}"
         );
+        let next = reader.walk_ahead(READ - 1, READ, from_ref(&A), Some(blocks));
         assert_eq!(
-            reader.walked, READ_AHEAD_MIN_ROW_GROUPS,
+            next.len(),
+            READ_AHEAD_MIN_ROW_GROUPS,
             "the walk stops once the row groups' downloads fill the batch's share"
         );
         for b in &reader.batches {
@@ -3293,19 +3391,15 @@ mod tests {
         );
     }
 
-    /// A second reader DataFusion makes for a file it is opening keeps the generation the
-    /// file opened at; the next file a partition opens, and another partition, take it as is.
+    /// A second reader of a file keeps the generation it opened at; the next
+    /// file a partition opens, and another partition, take it as it is now.
     #[test]
     fn a_file_keeps_the_filter_generation_it_opened_at() {
         let (_, store, path, meta) = setup(false);
         let budget = ConnectionMemoryBudget::measured();
         let scan = scan(&store, &budget, &[]);
-        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
-        let filter = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![a],
-            predicate(&lit(true), schema()),
-        ));
-        scan.set_predicate(Arc::clone(&filter) as Arc<dyn PhysicalExpr>, None);
+        let filter = filter_on_a();
+        scan.set_predicate(Arc::clone(&filter) as Arc<dyn PhysicalExpr>, None, false);
         let whole = partitioned(&path, &meta, None, None);
         let opened = scan.reader(0, whole.clone(), Arc::clone(&meta)).generation;
         filter
@@ -3325,8 +3419,8 @@ mod tests {
         assert_eq!(generation(0, part), now, "the partition's next file");
     }
 
-    /// A row group whose selection keeps no row is skipped, as Parquet skips it: nothing of it
-    /// is fetched, and the batch goes on past it in order.
+    /// A row group whose selection keeps no row is skipped, as Parquet skips
+    /// it: nothing of it is fetched, and the batch goes on past it in order.
     #[tokio::test]
     async fn a_row_group_selecting_no_row_is_skipped() {
         let (superfile, store, path, meta) = setup(false);
@@ -3362,10 +3456,7 @@ mod tests {
         let (bytes, meta) = wide_file(WIDE_ROWS, WIDE_PAGE_ROWS);
         let superfile = Superfile::new(bytes, false);
         let path = ObjPath::from("t/sf.parquet");
-        let store = Arc::new(SuperfileObjectStore::from_sources(HashMap::from([(
-            path.clone(),
-            Arc::clone(&superfile) as Arc<dyn LazyByteSource>,
-        )])));
+        let store = store_over(&path, Arc::clone(&superfile) as Arc<dyn LazyByteSource>);
         let mut plan = ParquetAccessPlan::new_all(GROUPS);
         plan.scan_selection(
             2,
@@ -3392,12 +3483,9 @@ mod tests {
         let first_pages: Vec<Range<u64>> = PROJECTED
             .iter()
             .map(|&c| {
-                let page = &page_index
-                    .offset_index(c)
-                    .expect("offset index")
-                    .page_locations()[0];
-                chunk_range(meta.row_group(2), c).start
-                    ..page.offset as u64 + page.compressed_page_size as u64
+                let pages = page_index.offset_index(c).expect("offset index");
+                let first = page_range(&pages.page_locations()[0]);
+                chunk_range(meta.row_group(2), c).start..first.end
             })
             .collect();
         let reads = superfile.reads();
@@ -3415,13 +3503,23 @@ mod tests {
         );
         assert!(touched(&reads, &meta, 3), "the batch goes on past 2");
 
-        // The scan's own read of 2's selected pages is served, not fetched.
+        // The scan's own read of 2's selected pages is served, not fetched,
+        // and, taking all of them, starts the next batch.
+        let past = reader
+            .batches
+            .iter()
+            .flat_map(|b| b.row_groups.iter().map(|(rg, _)| rg + 1))
+            .max()
+            .expect("a batch");
         superfile.clear();
         reader
             .get_byte_ranges(first_pages.clone())
             .await
             .expect("rg 2 pages");
-        assert!(!touched(&superfile.reads(), &meta, 2));
+        settle(&reader).await;
+        let reads = superfile.reads();
+        assert!(!touched(&reads, &meta, 2));
+        assert!(touched(&reads, &meta, past), "the next batch starts");
     }
 
     #[tokio::test]
@@ -3548,7 +3646,7 @@ mod tests {
         let path = ObjPath::from("t/sf.parquet");
         let in_order = {
             let superfile = Superfile::with_latency(bytes.clone(), SLOW_DOWNLOAD);
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempdir().expect("tempdir");
             let (_cache, source) = block_cached(&superfile, dir.path());
             for span in &spans {
                 source
@@ -3559,9 +3657,9 @@ mod tests {
             superfile.reads().len()
         };
         let superfile = Superfile::with_latency(bytes, SLOW_DOWNLOAD);
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir().expect("tempdir");
         let (_cache, source) = block_cached(&superfile, dir.path());
-        let store = SuperfileObjectStore::from_sources(HashMap::from([(path.clone(), source)]));
+        let store = store_over(&path, source);
         let got = store
             .get_spans_ahead(&path, from_ref(&spans))
             .await
@@ -3601,12 +3699,8 @@ mod tests {
             Arc::clone(&budget),
             schema(),
         ));
-        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
-        let top_k = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![Arc::clone(&a)],
-            predicate(&lit(true), schema()),
-        ));
-        scan.set_predicate(Arc::clone(&top_k) as Arc<dyn PhysicalExpr>, None);
+        let top_k = filter_on_a();
+        scan.set_predicate(Arc::clone(&top_k) as Arc<dyn PhysicalExpr>, None, false);
         scan.set_may_stop_early();
         let read = [0, 1];
         let mut reader = reader_of(&scan, &path, &meta);
@@ -3649,12 +3743,8 @@ mod tests {
             Arc::clone(&budget),
             schema(),
         ));
-        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
-        let top_k = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![Arc::clone(&a)],
-            predicate(&lit(true), schema()),
-        ));
-        scan.set_predicate(Arc::clone(&top_k) as Arc<dyn PhysicalExpr>, None);
+        let top_k = filter_on_a();
+        scan.set_predicate(Arc::clone(&top_k) as Arc<dyn PhysicalExpr>, None, false);
         scan.set_may_stop_early();
         let mut reader = reader_of(&scan, &path, &meta);
         read_row_groups(&mut reader, &meta, &[0, 1]).await;
@@ -3690,7 +3780,7 @@ mod tests {
         let (_superfile, store, path, meta) = setup(false);
         // The budget has room for one batch, but read-ahead's half of it
         // doesn't.
-        let budget = ConnectionMemoryBudget::with_limit(charge(&meta, &[2, 3]) as u64 * 3 / 2);
+        let budget = ConnectionMemoryBudget::with_limit(span_bytes(&meta, &[2, 3]) as u64 * 3 / 2);
         let mut reader = plain_reader(&store, &budget, &path, &meta);
         read_row_groups(&mut reader, &meta, &[0, 1, 2]).await;
         assert_eq!(budget.used(), 0);
@@ -3702,16 +3792,16 @@ mod tests {
         let budget = ConnectionMemoryBudget::measured();
         let mut reader = plain_reader(&store, &budget, &path, &meta);
         read_row_groups(&mut reader, &meta, &[0, 1]).await;
-        assert_eq!(budget.used(), charge(&meta, &[2, 3]));
+        assert_eq!(budget.used(), span_bytes(&meta, &[2, 3]));
         // Reading 2 leaves 3 held and fetches 4 and 5 ahead.
         read_row_groups(&mut reader, &meta, &[2]).await;
         assert_eq!(
             budget.used(),
-            charge(&meta, &[2, 3]) + charge(&meta, &[4, 5])
+            span_bytes(&meta, &[2, 3]) + span_bytes(&meta, &[4, 5])
         );
         // Reading 3 empties the first batch, which gives its bytes back.
         read_row_groups(&mut reader, &meta, &[3]).await;
-        assert_eq!(budget.used(), charge(&meta, &[4, 5]));
+        assert_eq!(budget.used(), span_bytes(&meta, &[4, 5]));
         drop(reader);
         assert_eq!(budget.used(), 0);
     }
@@ -3766,7 +3856,7 @@ mod tests {
         // A batch is held when something else, a join's build side say, wants
         // more than is left.
         let (superfile, store, path, meta) = setup(false);
-        let batch = charge(&meta, &[2, 3]);
+        let batch = span_bytes(&meta, &[2, 3]);
         let budget = ConnectionMemoryBudget::with_limit(batch as u64 * BUDGET_BATCHES);
         let mut reader = plain_reader(&store, &budget, &path, &meta);
         read_row_groups(&mut reader, &meta, &[0, 1]).await;
@@ -3832,7 +3922,7 @@ mod tests {
         let (_superfile, store, _path, meta) = setup(false);
         let budget = ConnectionMemoryBudget::measured();
         let scan = scan(&store, &budget, &[]);
-        let hold = scan.reserve(charge(&meta, &[2, 3])).expect("room");
+        let hold = scan.reserve(span_bytes(&meta, &[2, 3])).expect("room");
         let download = spawn(async {});
         let held = Arc::new(Mutex::new(Held {
             bytes: None,
@@ -3849,7 +3939,7 @@ mod tests {
     async fn every_scan_on_the_connection_gives_back() {
         let (_a, store_a, path_a, meta) = setup(false);
         let (_b, store_b, path_b, _) = setup(false);
-        let batch = charge(&meta, &[2, 3]);
+        let batch = span_bytes(&meta, &[2, 3]);
         let budget = ConnectionMemoryBudget::with_limit(batch as u64 * BUDGET_BATCHES * 2);
         let mut a = plain_reader(&store_a, &budget, &path_a, &meta);
         let mut b = plain_reader(&store_b, &budget, &path_b, &meta);
@@ -3864,31 +3954,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_batch_is_charged_what_the_cache_downloads_for_it() {
+    async fn a_batch_reserves_the_cache_downloads_for_its_spans() {
         // The cache downloads whole blocks, and a read of a whole download is
         // served as a slice of it, which keeps all of it alive.
         let (bytes, meta) = wide_file(WIDE_ROWS, WIDE_ROWS);
-        let superfile = Superfile::new(bytes, false);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (_cache, source) = block_cached(&superfile, dir.path());
-        let path = ObjPath::from("t/sf.parquet");
-        let store = Arc::new(SuperfileObjectStore::from_sources(HashMap::from([(
-            path.clone(),
-            source,
-        )])));
+        let Cached { path, store, .. } = &cached_store(bytes);
         let budget = ConnectionMemoryBudget::measured();
         // The wide file's row groups are bigger than the small file's, so
         // the cap that pins two of them is its own.
         let scan = Arc::new(
-            ScanReadAhead::new(Arc::clone(&store), Arc::clone(&budget), schema())
+            ScanReadAhead::new(Arc::clone(store), Arc::clone(&budget), schema())
                 .with_reader_cap(two_row_groups_cap_for(&meta)),
         );
-        let mut reader = reader_of(&scan, &path, &meta);
+        let mut reader = reader_of(&scan, path, &meta);
         read_row_groups(&mut reader, &meta, &[0, 1]).await;
         let batch = reader.batches.first().expect("a batch");
-        let blocks = store.cache_blocks(&path).expect("cached");
-        let downloads = download_bytes(from_ref(&batch.spans), blocks) as usize;
-        let spans: u64 = batch.spans.iter().map(|span| span.end - span.start).sum();
+        let blocks = store.cache_blocks(path).expect("cached");
+        let downloads = download_bytes(batch.spans.iter(), blocks) as usize;
+        let spans: u64 = batch.spans.iter().map(Span::len).sum();
         assert!(downloads > spans as usize, "the cache downloads more");
         assert_eq!(batch.reserved, downloads);
         assert_eq!(budget.used(), downloads);
@@ -3903,7 +3986,7 @@ mod tests {
         let mut reader = plain_reader(&store, &budget, &path, &meta);
         read_row_groups(&mut reader, &meta, &[0, 1]).await;
         settle(&reader).await;
-        let held = reader.batches[0].spans[0].start;
+        let held = reader.batches[0].spans[0].bytes.start;
         let gap = held - GAP_BYTES;
         *superfile.short_at.lock().expect("short_at") = Some(gap);
         let request = gap..held + GAP_BYTES;
@@ -4075,12 +4158,8 @@ mod tests {
             schema(),
         ));
         // A join's filter on `a`: nothing known when the plan is made.
-        let a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
-        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
-            vec![Arc::clone(&a)],
-            predicate(&lit(true), schema()),
-        ));
-        scan.set_predicate(Arc::clone(&dynamic) as Arc<dyn PhysicalExpr>, None);
+        let dynamic = filter_on_a();
+        scan.set_predicate(Arc::clone(&dynamic) as Arc<dyn PhysicalExpr>, None, false);
         // A file planned before the filter knows anything prunes nothing.
         let mut early = reader_of(&scan, &path, &meta);
         read_row_groups(&mut early, &meta, &[0, 1]).await;

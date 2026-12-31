@@ -11923,10 +11923,7 @@ pub(crate) mod tests {
         };
         if let Some((predicate, row_filter)) = predicate {
             // The way the meter hands it over when the scan runs.
-            read_ahead_state.set_predicate(Arc::clone(&predicate), None);
-            if row_filter {
-                read_ahead_state.set_row_filter();
-            }
+            read_ahead_state.set_predicate(Arc::clone(&predicate), None, row_filter);
             parquet = parquet
                 .with_predicate(predicate)
                 .with_pushdown_filters(row_filter)

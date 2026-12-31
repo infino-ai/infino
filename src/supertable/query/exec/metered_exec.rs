@@ -453,12 +453,9 @@ impl ExecutionPlan for MeteredExec {
         // The plan is final now, so hand read-ahead the filter the scan prunes
         // row groups with (join filters included).
         if let Some(read_ahead) = &self.read_ahead
-            && let Some((predicate, adapter)) = scan_predicate(&self.input)
+            && let Some((predicate, adapter, row_filter)) = scan_predicate(&self.input)
         {
-            read_ahead.set_predicate(predicate, adapter);
-            if pushes_row_filter(&self.input) {
-                read_ahead.set_row_filter();
-            }
+            read_ahead.set_predicate(predicate, adapter, row_filter);
         }
         let statement = context.session_config().get_extension::<StatementMemory>();
         let inner = self.input.execute(partition, context)?;
@@ -472,25 +469,23 @@ impl ExecutionPlan for MeteredExec {
 }
 
 /// The filter of the file scan `plan`, if it is one and has a filter, with the
-/// scan's adapter from the table's schema to a file's.
+/// scan's adapter from the table's schema to a file's, and whether the scan
+/// pushes the filter down as a row filter.
 fn scan_predicate(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Option<(
     Arc<dyn PhysicalExpr>,
     Option<Arc<dyn PhysicalExprAdapterFactory>>,
+    bool,
 )> {
     let scan = plan.downcast_ref::<DataSourceExec>()?;
     let config = scan.data_source().downcast_ref::<FileScanConfig>()?;
-    let predicate = config.file_source().filter()?;
-    Some((predicate, config.expr_adapter_factory.clone()))
-}
-
-/// Whether the file scan `plan` pushes its filter down as a row filter.
-fn pushes_row_filter(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    plan.downcast_ref::<DataSourceExec>()
-        .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
-        .and_then(|config| config.file_source().downcast_ref::<ParquetSource>())
-        .is_some_and(|parquet| parquet.table_parquet_options().global.pushdown_filters)
+    let source = config.file_source();
+    let predicate = source.filter()?;
+    let row_filter = source
+        .downcast_ref::<ParquetSource>()
+        .is_some_and(|parquet| parquet.table_parquet_options().global.pushdown_filters);
+    Some((predicate, config.expr_adapter_factory.clone(), row_filter))
 }
 
 /// Per-poll CPU bracket around one partition's stream.
