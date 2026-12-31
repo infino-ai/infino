@@ -51,6 +51,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     mem,
+    ops::Range,
     path::PathBuf,
     process,
     sync::{
@@ -169,8 +170,9 @@ pub struct MetadataDiskCache {
     /// reads in place, which eviction passes over. Kept apart from
     /// `entries`, so a pin outlives its entry being removed and put again.
     pins: DashMap<ContentHash, usize>,
-    /// Objects being written, which [`Self::get`] answers from memory until
-    /// they are on disk. The write holds their bytes anyway.
+    /// Objects being written, which [`Self::get`] and [`Self::saving_range`]
+    /// answer from memory until they are on disk. The write holds their bytes
+    /// anyway.
     saving: DashMap<ContentHash, Bytes>,
     /// The newest manifest list a loader over this cache was built from.
     listed: Mutex<Option<Listed>>,
@@ -541,6 +543,19 @@ impl MetadataDiskCache {
     /// Whether a pin holds `hash`.
     fn is_pinned(&self, hash: &ContentHash) -> bool {
         self.pins.contains_key(hash)
+    }
+
+    /// Bytes `range` of the object being written under `hash`, from memory;
+    /// `None` when none is, or when the range ends past its end. An object
+    /// leaves here only once it is indexed, so a caller that finds nothing
+    /// looks on disk next, not before.
+    pub(crate) fn saving_range(&self, hash: &ContentHash, range: &Range<u64>) -> Option<Bytes> {
+        let saving = self.saving.get(hash).map(|bytes| Bytes::clone(&bytes))?;
+        let start = usize::try_from(range.start).ok()?;
+        let end = usize::try_from(range.end).ok()?;
+        saving.get(start..end)?;
+        self.n_hits.fetch_add(1, Ordering::AcqRel);
+        Some(saving.slice(start..end))
     }
 
     /// The size of the object cached under `hash`, when it is indexed.
