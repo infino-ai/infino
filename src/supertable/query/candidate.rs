@@ -187,7 +187,7 @@ const MIN_FILES_PER_POOL_JOB: usize = 2;
 /// The SQL function a filter tests a list column's elements with:
 /// `array_has(column, 'value')`, also written `list_has`, `array_contains`
 /// or `list_contains`, and what `'value' = ANY(column)` plans as.
-const ARRAY_HAS: &str = "array_has";
+pub(crate) const ARRAY_HAS: &str = "array_has";
 
 /// What a SQL `WHERE` pushed into a search TVF admits, resolved once per
 /// query against the pinned snapshot and shared by every retriever the

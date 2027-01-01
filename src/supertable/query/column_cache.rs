@@ -85,6 +85,11 @@ impl DecodedColumnCache {
         self.columns.get(key)
     }
 
+    /// The column kept under each of `keys`, marking those kept used.
+    pub(crate) fn get_each(&self, keys: &[ColumnKey]) -> Vec<Option<ArrayRef>> {
+        self.columns.get_each(keys)
+    }
+
     /// Keep `column`, which holds `bytes`, under `key`.
     pub(crate) fn insert(&self, key: ColumnKey, column: ArrayRef, bytes: usize) {
         self.columns.insert(key, column, bytes);

@@ -92,6 +92,7 @@ use datafusion::{
     optimizer::simplify_expressions::ExprSimplifier,
 };
 use futures::future::try_join_all;
+use parquet::file::metadata::ParquetMetaData;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -100,8 +101,12 @@ use crate::supertable::query::provider::walk_probe;
 use crate::utils::trace::OpOrigin;
 use crate::{
     InfinoError,
-    memory::{ConnectionMemoryBudget, Reclaim, Reservation, SqlSpill, budgeted_session_context},
+    memory::{
+        ConnectionMemoryBudget, Reclaim, Reservation, SqlSpill, budgeted_session_context,
+        register_kept,
+    },
     runtime_metrics::op_stats::{self, OpStatsCollector},
+    superfile::SuperfileReader,
     supertable::{
         error::QueryError,
         handle::{Supertable, SupertableReader},
@@ -109,13 +114,13 @@ use crate::{
         query::{
             SuperfileHit,
             covered_agg::{
-                CoveredAggregateRewrite, LiveTermCounts, is_keyword_column, lone_not_null_column,
-                non_null_count, prepare_aggregate_inputs, term_count_inputs,
+                CoveredAggregateRewrite, LiveTermCounts, element_count_files, is_keyword_column,
+                lone_not_null_column, non_null_count, prepare_aggregate_inputs, term_count_inputs,
                 term_counts_worth_reading, value_counts_from_statistics,
             },
             dispatch::{tag_hits, tombstone_deny_set},
             exec::{
-                common::{collect_plan_metered, run_within_process_limit},
+                common::{SCORE_COLUMN, collect_plan_metered, run_within_process_limit},
                 fields_exec::register_bm25_fields,
                 fts_exec::register_bm25,
                 hybrid_exec::register_hybrid_search,
@@ -130,6 +135,7 @@ use crate::{
             range_top_k::RangeTopK,
             scalar_cache::ByteLru,
             sorted::{MAX_WALKED_ROWS, WINDOW_GROWTH, WINDOW_MARGIN},
+            superfile_reader::superfile_reader,
             text_match::{BindTextMatch, holds_text_match, register_text_match},
             typed_path_agg::TypedPathStatsAggregate,
             word_distance::WordDistanceRewrite,
@@ -170,6 +176,29 @@ impl SqlSchemas {
     /// name as [`Schema::index_of`] finds it; `None` when it has none.
     pub(crate) fn scan_column(&self, name: &str) -> Option<usize> {
         self.scan_columns.get(name).copied()
+    }
+
+    /// The index of the column `name` in a search's output, which is the
+    /// stored columns, in the order [`Self::scan`] holds them, and then
+    /// `score`.
+    pub(crate) fn scored_column(&self, name: &str) -> Option<usize> {
+        self.scan_column(name)
+            .or_else(|| (name == SCORE_COLUMN).then(|| self.scan.fields().len()))
+    }
+
+    /// The indices in [`Self::scan`] of the columns `names` hold, in its
+    /// order. A name it lacks is left out.
+    pub(crate) fn scan_columns_named<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<usize> {
+        let mut found: Vec<usize> = names
+            .into_iter()
+            .filter_map(|name| self.scan_column(name))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 }
 
@@ -264,6 +293,27 @@ fn value_counts_batch(
     )
     .map(Some)
     .map_err(QueryError::internal)
+}
+
+/// Whether the footer proves that no list of `column` holds a null element:
+/// the elements cannot be null, or every row group counts none at the level a
+/// null element is written at, one below a value's.
+fn holds_no_null_element(footer: &ParquetMetaData, column: &str) -> bool {
+    let schema = footer.file_metadata().schema_descr();
+    let mut leaves = schema.columns().iter().enumerate();
+    let Some((leaf, stored)) = leaves.find(|(_, leaf)| leaf.path().parts()[0] == column) else {
+        return false;
+    };
+    if !stored.self_type().is_optional() {
+        return true;
+    }
+    let Some(null_element) = usize::try_from(stored.max_def_level() - 1).ok() else {
+        return false;
+    };
+    footer.row_groups().iter().all(|group| {
+        let levels = group.column(leaf).definition_level_histogram();
+        levels.is_some_and(|levels| levels.values().get(null_element) == Some(&0))
+    })
 }
 
 /// [`value_counts_batch`] for values held as UTF-8 bytes, as terms are:
@@ -448,10 +498,10 @@ impl NamedColumns {
         Some(Self(names))
     }
 
-    /// Whether the statement may name `column`: the planner matches a
-    /// normalized name to a column's exactly.
-    pub(crate) fn may_name(&self, column: &str) -> bool {
-        self.0.contains(column)
+    /// The names, in no order. The planner matches a normalized name to a
+    /// column's exactly.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
     }
 
     /// Whether every name is a column of `schema`.
@@ -642,7 +692,8 @@ impl Reclaim for StatementPlans {
 /// About the heap a kept statement holds: its text, its table names and the
 /// columns it names, and for each node of its plan, subqueries' included,
 /// the node, its output schema's fields and its expressions, a literal with
-/// its own heap (a long string, a list). A schema a node shares with its
+/// its own heap (a long string, a list), a column or alias with its name and a
+/// cast with its type. A schema a node shares with its
 /// input is counted again, so this errs high.
 pub(crate) fn statement_bytes(sql: &str, tables: &KeptTables, plan: &LogicalPlan) -> usize {
     let mut bytes = sql.len()
@@ -665,10 +716,7 @@ pub(crate) fn statement_bytes(sql: &str, tables: &KeptTables, plan: &LogicalPlan
             .sum::<usize>();
         node.apply_expressions(|expr| {
             expr.apply(|e| {
-                bytes += size_of::<Expr>();
-                if let Expr::Literal(value, _) = e {
-                    bytes += value.size().saturating_sub(size_of::<ScalarValue>());
-                }
+                bytes += expr_bytes(e).0;
                 Ok(TreeNodeRecursion::Continue)
             })
         })
@@ -727,25 +775,35 @@ pub(crate) fn sql_session_context(
 pub(crate) struct SessionTemplate(OnceLock<SessionState>);
 
 impl SessionTemplate {
-    /// A context for one statement, as [`sql_session_context`] builds it,
-    /// with an empty catalog of its own. `budget` and `spill` are the same
+    /// The session every statement's context is copied from, for what reads
+    /// a statement and registers nothing. `budget` and `spill` are the same
     /// on every call to one template (its connection's, or its table's), so
     /// the first call's build serves them all.
-    pub(crate) fn context(
+    pub(crate) fn state(
         &self,
         budget: &Arc<ConnectionMemoryBudget>,
         spill: Option<&SqlSpill>,
-    ) -> Result<SessionContext, DataFusionError> {
-        let template = match self.0.get() {
+    ) -> Result<&SessionState, DataFusionError> {
+        Ok(match self.0.get() {
             Some(template) => template,
             None => {
                 let built = sql_session_context(budget, spill)?.state();
                 self.0.get_or_init(|| built)
             }
-        };
+        })
+    }
+
+    /// A context for one statement, as [`sql_session_context`] builds it,
+    /// with an empty catalog of its own. `budget` and `spill` are those of
+    /// [`Self::state`].
+    pub(crate) fn context(
+        &self,
+        budget: &Arc<ConnectionMemoryBudget>,
+        spill: Option<&SqlSpill>,
+    ) -> Result<SessionContext, DataFusionError> {
         // A copy of the template shares its catalog list: a fresh list, with
         // the default catalog and schema the template was built with.
-        let mut state = template.clone();
+        let mut state = self.state(budget, spill)?.clone();
         let catalogs = MemoryCatalogProviderList::new();
         let default_catalog = SessionStateDefaults::default_catalog(
             state.config(),
@@ -975,8 +1033,9 @@ impl SupertableReader {
         let collector = op_stats.clone();
         let (group, aggregate) = value_count_exprs(column);
         let names = NamedColumns::of_exprs(&group);
+        let schemas = self.sql_schemas();
         let drive = async move {
-            let df = Self::narrowed_table(&ctx, names)
+            let df = Self::narrowed_table(&ctx, names, &schemas)
                 .await
                 .and_then(|table| table.aggregate(group, aggregate))
                 .map_err(QueryError::DataFusion)?;
@@ -1075,6 +1134,57 @@ impl SupertableReader {
         }))
     }
 
+    async fn open_file(&self, entry: &SuperfileEntry) -> Result<Arc<SuperfileReader>, QueryError> {
+        let options = &self.manifest().options;
+        superfile_reader(
+            &options.store,
+            options.disk_cache.as_ref(),
+            options.storage.as_ref(),
+            &entry.uri,
+            &entry.storage_path(),
+            entry.subsection_offsets.as_ref(),
+            self.open_intent(),
+        )
+        .await
+        .map_err(QueryError::store)
+    }
+
+    /// How many rows hold each element of `column`, a `keyword` list, from the
+    /// term index. A null element is no term, so each superfile's footer must
+    /// show it holds none: `None` when one does not, when the terms may not
+    /// describe the rows (see [`element_count_files`]), or when they do not fit
+    /// the connection memory budget.
+    pub(crate) async fn element_counts(
+        &self,
+        provider: &SupertableProvider,
+        column: &str,
+    ) -> Result<Option<LiveTermCounts>, QueryError> {
+        let Some(files) = element_count_files(provider, column) else {
+            return Ok(None);
+        };
+        let in_flight = self.options().superfiles_in_flight.max(1);
+        // Each file is let go once its footer is read, and the first group
+        // with a null element ends the pass.
+        for group in files.chunks(in_flight) {
+            let checks = group.iter().map(|(entry, name)| async move {
+                let file = self.open_file(entry).await?;
+                Ok::<_, QueryError>(holds_no_null_element(&file.parquet_metadata(), name))
+            });
+            if !try_join_all(checks).await?.into_iter().all(|none| none) {
+                return Ok(None);
+            }
+        }
+        let deleted_rows = files.iter().map(|(entry, _)| (entry.superfile_id, 0));
+        let deleted_rows = deleted_rows.collect();
+        let files = files.into_iter().map(|(entry, _)| entry).collect();
+        let counts = self.term_doc_counts(column, files).await?;
+        Ok(counts.map(|counts| LiveTermCounts {
+            counts,
+            nulls: 0,
+            deleted_rows,
+        }))
+    }
+
     /// The live rows each of `predicates` holds, in order, exactly as
     /// `SELECT COUNT(*) FILTER (WHERE p) ...` counts them.
     ///
@@ -1090,6 +1200,18 @@ impl SupertableReader {
         let _foreground = ForegroundQueryGuard::enter();
         if predicates.is_empty() {
             return Ok(Vec::new());
+        }
+        if predicates.iter().all(is_true)
+            && let Some(superfiles) = self.superfiles_with_none_deleted()
+        {
+            // Each count takes in every superfile, as its pruning would.
+            if let Some(stats) = op_stats::current() {
+                let considered = (superfiles.len() * predicates.len()) as u64;
+                stats.add_superfiles_considered(considered);
+                stats.add_presence_pruning_survived(considered);
+            }
+            let rows = superfiles.iter().map(|entry| entry.n_docs).sum();
+            return Ok(vec![rows; predicates.len()]);
         }
         let (schema, simplifier) = self.scan_simplifier(predicates)?;
         // A predicate already one interval on a range-indexed column counts
@@ -1165,19 +1287,21 @@ impl SupertableReader {
             .and_then(|coerced| simplifier.simplify(coerced))
             .map_err(|e| QueryError::InvalidQuery(format!("may_match: {e}")))?;
         let provider = op_stats::suppressed(|| self.sql_provider());
-        self.statistics_keep_any(&provider, &predicate)
+        self.statistics_keep_any(&provider, schema.inner(), &predicate)
     }
 
     /// Whether some superfile survives the prune of `predicate`, coerced
-    /// and simplified: [`Self::may_match`]'s answer.
+    /// and simplified: [`Self::may_match`]'s answer. `schema` has at least the
+    /// columns it names.
     fn statistics_keep_any(
         &self,
         provider: &SupertableProvider,
+        schema: &SchemaRef,
         predicate: &Expr,
     ) -> Result<bool, QueryError> {
         let filters: Vec<Expr> = split_conjunction(predicate).into_iter().cloned().collect();
         let survivors = self
-            .block_on(provider.select_survivors(&filters))
+            .block_on(provider.survivors_over(schema, &filters))
             .map_err(QueryError::DataFusion)?;
         Ok(!survivors.is_empty())
     }
@@ -1204,6 +1328,10 @@ impl SupertableReader {
         filters: &[Expr],
     ) -> Result<Vec<Arc<SuperfileEntry>>, QueryError> {
         let provider = op_stats::suppressed(|| self.sql_provider());
+        let provider = match NamedColumns::of_exprs(filters) {
+            Some(names) => provider.narrowed(&names, &self.sql_schemas()),
+            None => provider,
+        };
         provider
             .select_survivors(filters)
             .await
@@ -1362,7 +1490,7 @@ impl SupertableReader {
         else {
             return Ok(false);
         };
-        Ok(!self.statistics_keep_any(provider, &predicate)?)
+        Ok(!self.statistics_keep_any(provider, schema.inner(), &predicate)?)
     }
 
     /// The scan's schema over the columns `predicates` read, and a
@@ -1377,7 +1505,8 @@ impl SupertableReader {
     ) -> Result<(Arc<DFSchema>, ExprSimplifier), QueryError> {
         let schemas = self.sql_schemas();
         let scan = Arc::clone(schemas.scan());
-        let read = scan_columns_read(|name| schemas.scan_column(name), predicates);
+        let columns = predicates.iter().flat_map(Expr::column_refs);
+        let read = schemas.scan_columns_named(columns.map(|column| column.name.as_str()));
         let schema = Arc::new(
             DFSchema::try_from(
                 scan.project(&read)
@@ -1402,13 +1531,14 @@ impl SupertableReader {
     async fn narrowed_table(
         ctx: &SessionContext,
         names: Option<NamedColumns>,
+        schemas: &SqlSchemas,
     ) -> Result<DataFrame, DataFusionError> {
         let table = ctx.table_provider(TABLE_NAME).await?;
         let (Some(names), Some(provider)) = (names, table.downcast_ref::<SupertableProvider>())
         else {
             return ctx.table(TABLE_NAME).await;
         };
-        let narrowed = provider.narrowed_copy(&names);
+        let narrowed = provider.narrowed_copy(&names, schemas);
         let schema = narrowed.schema();
         if !names.all_in(&schema) {
             return ctx.table(TABLE_NAME).await;
@@ -1429,8 +1559,9 @@ impl SupertableReader {
         let op_stats = op_stats::current();
         let collector = op_stats.clone();
         let names = NamedColumns::of_exprs(filter.iter().chain(&aggregates));
+        let schemas = self.sql_schemas();
         let drive = async move {
-            let df = Self::narrowed_table(&ctx, names)
+            let df = Self::narrowed_table(&ctx, names, &schemas)
                 .await
                 .and_then(|table| match filter {
                     Some(filter) => table.filter(filter),
@@ -1441,6 +1572,18 @@ impl SupertableReader {
             Self::collect_metered_df(df, ctx.task_ctx(), &op_stats).await
         };
         self.block_on_statement(collector, drive)
+    }
+
+    /// The table's superfiles, or `None` when the manifest in memory does not
+    /// hold every one, or one of them may have deleted rows.
+    fn superfiles_with_none_deleted(&self) -> Option<&[Arc<SuperfileEntry>]> {
+        let superfiles = self.manifest().complete_flat_superfiles()?;
+        let may_have_deletes = self.tombstone_cache.as_ref().is_some_and(|cache| {
+            superfiles
+                .iter()
+                .any(|entry| cache.may_have_tombstones(entry.superfile_id))
+        });
+        (!may_have_deletes).then_some(superfiles)
     }
 
     /// [`Self::count_where`] from the manifest's statistics, the range index
@@ -1489,10 +1632,7 @@ impl SupertableReader {
             if count.is_some() {
                 continue;
             }
-            if matches!(
-                predicate,
-                Expr::Literal(ScalarValue::Boolean(Some(true)), _)
-            ) {
+            if is_true(predicate) {
                 counted.push((None, Vec::new()));
                 continue;
             }
@@ -1736,11 +1876,12 @@ impl SupertableReader {
         let id_column = self.options().id_column.clone();
         let names = NamedColumns::of_exprs([&expr]);
 
+        let schemas = self.sql_schemas();
         // Runs on this runtime's 16 MiB workers, as every statement does: predicate planning depth
         // must not hang on a caller's stack. The statement's task carries this op's collector for
         // the prune's counts and the statement's stop for the scan opens it starts.
         let drive = async move {
-            let df = Self::narrowed_table(&ctx, names)
+            let df = Self::narrowed_table(&ctx, names, &schemas)
                 .await
                 .map_err(QueryError::DataFusion)?
                 .filter(expr)
@@ -1756,39 +1897,28 @@ impl SupertableReader {
 
         self.block_on_statement(collector, drive)
     }
-}
 
-impl Supertable {
-    /// Register this supertable's pushdown-aware provider into `ctx`
-    /// under `name`, applying the read-consistency policy first. The
-    /// catalog's multi-table [`Connection::query_sql`] calls this once
-    /// per referenced table. Returns the pinned reader so the caller can
-    /// later wire the same snapshot into search TVFs.
+    /// Register this reader's pushdown-aware provider into `ctx` under
+    /// `name`: what a statement reads its snapshot through.
     ///
     /// With `declared_types` the provider plans against the column types the
     /// table declares rather than the string views the scan reads, so a
-    /// statement showing the columns reports what the table holds.
-    ///
-    /// [`Connection::query_sql`]: crate::Connection::query_sql
+    /// statement showing the columns reports what the table holds. With
+    /// `columns` it plans over those alone.
     pub(crate) fn register_into(
         &self,
         ctx: &SessionContext,
         name: &str,
         declared_types: bool,
         columns: Option<&NamedColumns>,
-    ) -> Result<Arc<SupertableReader>, QueryError> {
-        // `reader()` applies the read-consistency freshness check itself (and,
-        // under Strong, fails rather than serving a stale snapshot), so no
-        // separate `ensure_fresh` call is needed here.
-        let reader = Arc::new(self.reader().map_err(QueryError::ManifestLoad)?);
+    ) -> Result<(), QueryError> {
         let provider = match declared_types {
-            true => reader.declared_sql_provider(),
+            true => self.declared_sql_provider(),
             // Provider scans the cached string-viewed schema.
-            false => reader.sql_provider(),
+            false => self.sql_provider(),
         };
-        // A statement that can name only some columns plans over those.
         let provider = match columns {
-            Some(columns) => provider.narrowed(columns),
+            Some(columns) => provider.narrowed(columns, &self.sql_schemas()),
             None => provider,
         };
         // Registering the table we just built is ours to get right.
@@ -1796,9 +1926,11 @@ impl Supertable {
         // `Docs`. A `&str` is parsed as SQL, which would fold it to `docs`.
         ctx.register_table(TableReference::bare(name), Arc::new(provider))
             .map_err(QueryError::internal)?;
-        Ok(reader)
+        Ok(())
     }
+}
 
+impl Supertable {
     /// `column`'s live rows grouped by value over the current snapshot —
     /// see [`SupertableReader::value_counts`].
     pub fn value_counts(&self, column: &str) -> Result<RecordBatch, InfinoError> {
@@ -1827,21 +1959,92 @@ impl Supertable {
     pub fn may_match(&self, predicate: &Expr) -> Result<bool, InfinoError> {
         let reader = self.reader()?;
         let answers = &self.inner().may_match_answers;
-        if let Some(answer) = answers.get(reader.manifest(), predicate) {
+        let bytes = kept_predicate_bytes(predicate);
+        if let Some(answer) = bytes.and_then(|_| answers.get(reader.manifest(), predicate)) {
             return Ok(answer);
         }
         let answer = reader
             .may_match(predicate)
             .map_err(InfinoError::from)
             .map_err(|e| e.with_context("may_match", None))?;
-        answers.keep(reader.manifest(), predicate, answer);
+        if let Some(bytes) = bytes {
+            answers.keep(reader.manifest(), predicate, answer, bytes);
+        }
         Ok(answer)
     }
 }
 
-/// Most [`Supertable::may_match`] answers a handle keeps for one snapshot;
-/// past it the kept ones are dropped and keeping starts again.
-const MAX_KEPT_MAY_MATCH_ANSWERS: usize = 256;
+/// Most bytes one table keeps of its [`Supertable::may_match`] answers and
+/// their predicates: about 256 predicates of 16 KiB, thousands of short ones, or
+/// about 60 of the longest kept ([`MAX_KEPT_PREDICATE_BYTES`]).
+const MAY_MATCH_ANSWERS_BYTES: usize = 4 * 1024 * 1024;
+
+/// About what the cache holds for one answer beside its predicate.
+const KEPT_ANSWER_BYTES: usize = 200;
+
+/// Most bytes a predicate may take for its answer to be kept, since the answer keeps a copy of it.
+const MAX_KEPT_PREDICATE_BYTES: usize = 64 * 1024;
+
+/// About the bytes `predicate` holds. `None` past [`MAX_KEPT_PREDICATE_BYTES`],
+/// where counting stops, and for a node [`expr_bytes`] cannot count whole.
+fn kept_predicate_bytes(predicate: &Expr) -> Option<usize> {
+    let mut bytes = 0;
+    let end = predicate.apply(|expr| {
+        let (node, is_whole) = expr_bytes(expr);
+        bytes += node;
+        Ok(match is_whole && bytes <= MAX_KEPT_PREDICATE_BYTES {
+            true => TreeNodeRecursion::Continue,
+            false => TreeNodeRecursion::Stop,
+        })
+    });
+    end.is_ok_and(|end| end != TreeNodeRecursion::Stop)
+        .then_some(bytes)
+}
+
+/// About the bytes the node `expr` holds, its inputs left out, and whether they
+/// are all: a plan, field metadata and other parts of unknown size are not
+/// counted.
+fn expr_bytes(expr: &Expr) -> (usize, bool) {
+    let name_bytes = |relation: &Option<TableReference>, name: &str| {
+        let of_table = relation.as_ref().map_or(0, |table| {
+            let parts = [table.catalog(), table.schema(), Some(table.table())];
+            parts.into_iter().flatten().map(str::len).sum()
+        });
+        name.len() + of_table
+    };
+    let (held, is_whole) = match expr {
+        Expr::Literal(value, metadata) => (
+            value.size().saturating_sub(size_of::<ScalarValue>()),
+            metadata.is_none(),
+        ),
+        Expr::Alias(alias) => (
+            name_bytes(&alias.relation, &alias.name),
+            alias.metadata.is_none(),
+        ),
+        Expr::Column(column) => (name_bytes(&column.relation, &column.name), true),
+        Expr::Cast(cast) => (cast.field.size(), true),
+        Expr::TryCast(cast) => (cast.field.size(), true),
+        Expr::BinaryExpr(_)
+        | Expr::Like(_)
+        | Expr::SimilarTo(_)
+        | Expr::Not(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::Negative(_)
+        | Expr::Between(_)
+        | Expr::Case(_)
+        | Expr::ScalarFunction(_)
+        | Expr::InList(_) => (0, true),
+        _ => (0, false),
+    };
+    (size_of::<Expr>() + held, is_whole)
+}
 
 /// The answers a handle's [`Supertable::may_match`] gave over its latest
 /// snapshot, by predicate. An answer is a pure function of the snapshot and
@@ -1852,13 +2055,13 @@ const MAX_KEPT_MAY_MATCH_ANSWERS: usize = 256;
 /// alive; a `Weak` keeps its allocation, so another snapshot cannot take
 /// its address while the set names it.
 #[derive(Default)]
-pub(crate) struct MayMatchAnswers(Mutex<Option<KeptAnswers>>);
-
-/// [`MayMatchAnswers`] for one snapshot.
-struct KeptAnswers {
-    snapshot: Weak<ManifestSnapshot>,
-    /// Each with its predicate's [`time_literal_types`].
-    answers: HashMap<Expr, (bool, Vec<DataType>)>,
+pub(crate) struct MayMatchAnswers {
+    /// The snapshot every kept answer is of. Locked while one is read or kept,
+    /// so none is taken for another snapshot's.
+    snapshot: Mutex<Weak<ManifestSnapshot>>,
+    /// Each with its predicate's [`time_literal_types`]. Made when
+    /// the first answer is kept, so a table never asked registers nothing.
+    answers: OnceLock<Arc<ByteLru<Expr, (bool, Vec<DataType>)>>>,
 }
 
 /// The types of the literals in `predicate` that may be a time in a zone, in
@@ -1888,35 +2091,32 @@ fn time_literal_types(predicate: &Expr) -> Vec<DataType> {
 impl MayMatchAnswers {
     /// The answer kept for `predicate` over `snapshot`, if any.
     fn get(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr) -> Option<bool> {
-        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let kept = kept.as_ref()?;
-        if kept.snapshot.as_ptr() != Arc::as_ptr(snapshot) {
-            return None;
-        }
-        let (answer, types) = kept.answers.get(predicate)?;
-        (*types == time_literal_types(predicate)).then_some(*answer)
+        let (answer, types) = {
+            let kept = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+            if kept.as_ptr() != Arc::as_ptr(snapshot) {
+                return None;
+            }
+            self.answers.get()?.get(predicate)?
+        };
+        (types == time_literal_types(predicate)).then_some(answer)
     }
 
-    /// Keep `answer` for `predicate` over `snapshot`. The answers of any
-    /// other snapshot are dropped, and so are this one's once
-    /// [`MAX_KEPT_MAY_MATCH_ANSWERS`] are kept.
-    fn keep(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr, answer: bool) {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let snapshot = Arc::downgrade(snapshot);
-        let adds_to_kept = kept.as_ref().is_some_and(|kept| {
-            Weak::ptr_eq(&kept.snapshot, &snapshot)
-                && kept.answers.len() < MAX_KEPT_MAY_MATCH_ANSWERS
+    /// Keep `answer` for `predicate`, of `bytes`, over `snapshot`. The answers
+    /// of any other snapshot are dropped.
+    fn keep(&self, snapshot: &Arc<ManifestSnapshot>, predicate: &Expr, answer: bool, bytes: usize) {
+        let (key, types) = (predicate.clone(), time_literal_types(predicate));
+        let bytes = bytes + KEPT_ANSWER_BYTES + types.len() * size_of::<DataType>();
+        let answers = self.answers.get_or_init(|| {
+            let answers = Arc::new(ByteLru::new(MAY_MATCH_ANSWERS_BYTES));
+            register_kept(&answers);
+            answers
         });
-        if !adds_to_kept {
-            *kept = Some(KeptAnswers {
-                snapshot,
-                answers: HashMap::new(),
-            });
+        let mut kept = self.snapshot.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.as_ptr() != Arc::as_ptr(snapshot) {
+            answers.clear();
+            *kept = Arc::downgrade(snapshot);
         }
-        if let Some(kept) = kept.as_mut() {
-            let types = time_literal_types(predicate);
-            kept.answers.insert(predicate.clone(), (answer, types));
-        }
+        answers.insert(key, (answer, types), bytes);
     }
 }
 
@@ -1924,21 +2124,6 @@ impl MayMatchAnswers {
 /// its `i`-th predicate; a hosted table's statement names them the same way.
 fn count_where_name(i: usize) -> String {
     format!("count_{i}")
-}
-
-/// The indices of the columns `exprs` name, as `index_of` finds them in
-/// the schema they are planned against, in the schema's order. A name the
-/// schema does not hold is left out, for planning against the narrowed
-/// schema to report as it would against the whole one.
-fn scan_columns_read(index_of: impl Fn(&str) -> Option<usize>, exprs: &[Expr]) -> Vec<usize> {
-    let mut read: Vec<usize> = exprs
-        .iter()
-        .flat_map(Expr::column_refs)
-        .filter_map(|column| index_of(&column.name))
-        .collect();
-    read.sort_unstable();
-    read.dedup();
-    read
 }
 
 /// Whether `expr` reads another relation: an `IN`, `EXISTS`, `ANY`, `ALL` or
@@ -2040,13 +2225,25 @@ fn leading_files(files: &[Arc<SuperfileEntry>], rows: u64) -> usize {
         .map_or(files.len(), |last| last + 1)
 }
 
+/// Whether `predicate` is the literal `true`.
+fn is_true(predicate: &Expr) -> bool {
+    matches!(
+        predicate,
+        Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         slice::from_ref,
-        sync::{Arc, mpsc},
-        thread::{available_parallelism, sleep, spawn},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread::{available_parallelism, scope, sleep, spawn},
         time::{Duration, Instant},
     };
 
@@ -2058,25 +2255,32 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
     use datafusion::{
-        common::{Column, ScalarValue, Spans},
-        datasource::{MemTable, provider_as_source},
+        common::{Column, ScalarValue, Spans, metadata::FieldMetadata},
+        datasource::{
+            MemTable, listing::PartitionedFile, physical_plan::FileScanConfig, provider_as_source,
+            source::DataSourceExec,
+        },
         logical_expr::{
             Expr, LogicalPlan, LogicalPlanBuilder, Operator, Subquery,
             expr::{SetComparison, SetQuantifier},
+            try_cast,
         },
-        prelude::{SessionContext, col, lit},
+        physical_plan::ExecutionPlan,
+        prelude::{SessionContext, cast, col, lit},
     };
     use tempfile::TempDir;
     use tokio::runtime::Runtime;
 
     use crate::{
-        InfinoError, QueryCancel, connect,
-        memory::ConnectionMemoryBudget,
+        ConnectOptions, IndexSpec, InfinoError, KeepBetweenQueries, QueryCancel, connect,
+        connect_with,
+        memory::{ConnectionMemoryBudget, KeptMemory},
         runtime_metrics::op_stats::with_op_stats,
         storage::{LocalFsStorageProvider, StorageProvider},
         superfile::{
             builder::{FtsConfig, VectorConfig},
             fts::{analysis::Stemmer, tokenize::MAX_TOKEN_CHARS},
+            json_paths::LEAF_PREFIX,
             vector::{distance::Metric, rerank_codec::RerankCodec},
         },
         supertable::{
@@ -2090,12 +2294,15 @@ mod tests {
                 provider::TABLE_NAME,
                 prune::PRUNE_CHUNK_GROUP_BYTES,
                 sql::{
-                    NamedColumns, VALUE_COUNT_COLUMN, build_sql_schemas, conform_value_counts,
+                    KEPT_ANSWER_BYTES, KeptTables, MAX_KEPT_PREDICATE_BYTES,
+                    MAY_MATCH_ANSWERS_BYTES, MayMatchAnswers, NamedColumns, VALUE_COUNT_COLUMN,
+                    build_sql_schemas, conform_value_counts, kept_predicate_bytes, statement_bytes,
                     value_count_schema,
                 },
                 text_match::register_text_match,
             },
             reader_cache::disk::{DiskCacheStore, HeapBudget},
+            schema::change::{FieldPatch, SchemaPatch},
         },
         test_helpers::default_disk_cache,
     };
@@ -2924,6 +3131,193 @@ mod tests {
         );
     }
 
+    /// [`Supertable::may_match`] keeps no copy of a large predicate, by its number of values or by
+    /// the size of one, and answers it the same.
+    #[test]
+    fn a_large_predicate_is_answered_and_not_kept() {
+        let table = rating_table(&[0, 5, 9]);
+        let snapshot = Arc::clone(table.reader().expect("reader").manifest());
+        let past_range = || col("rating").gt(lit(100_i64));
+        let one_of = |n: i64| col("rating").in_list((0..n).map(lit).collect(), false);
+        let long_text =
+            cast(col("rating"), DataType::Utf8).eq(lit("x".repeat(MAX_KEPT_PREDICATE_BYTES)));
+        for (predicate, kept) in [
+            (past_range().and(one_of(10)), Some(false)),
+            (past_range().and(one_of(10_000)), None),
+            (past_range().and(long_text), None),
+        ] {
+            assert!(!table.may_match(&predicate).expect("may_match"));
+            assert_eq!(
+                table.inner().may_match_answers.get(&snapshot, &predicate),
+                kept
+            );
+        }
+    }
+
+    /// A predicate as callers ask it, another for each `n`.
+    fn word_and_range(n: usize) -> Expr {
+        let word = col("category").eq(lit(format!("value {n}")));
+        word.and(col("rating").gt(lit(n as i64)))
+    }
+
+    /// Keep an answer for `predicate`, the one [`MayMatchAnswers::get`] then
+    /// has, and return whether one was there.
+    fn ask(answers: &MayMatchAnswers, of: &Arc<ManifestSnapshot>, n: usize) -> bool {
+        let predicate = word_and_range(n);
+        let kept = answers.get(of, &predicate);
+        if let Some(answer) = kept {
+            assert_eq!(answer, n.is_multiple_of(3), "{n}");
+            return true;
+        }
+        let bytes = kept_predicate_bytes(&predicate).expect("small");
+        answers.keep(of, &predicate, n.is_multiple_of(3), bytes);
+        false
+    }
+
+    fn kept_bytes(answers: &MayMatchAnswers) -> usize {
+        answers.answers.get().expect("one was kept").bytes()
+    }
+
+    /// Answers asked for in turn are all found again while they fit the bytes
+    /// a table keeps, by many threads too. Past them the least lately asked go.
+    #[test]
+    fn answers_are_kept_within_their_bytes_and_the_asked_stay() {
+        const THREADS: usize = 4;
+        let table = rating_table(&[0]);
+        let snapshot = Arc::clone(table.reader().expect("reader").manifest());
+        let answers = MayMatchAnswers::default();
+        let one = KEPT_ANSWER_BYTES + kept_predicate_bytes(&word_and_range(1000)).expect("small");
+        let fit = MAY_MATCH_ANSWERS_BYTES / one;
+        assert!(fit > 500, "{fit} answers of {one} bytes fit");
+        let in_turn = fit * 3 / 4;
+        for round in 0..3 {
+            let found = (0..in_turn).filter(|&n| ask(&answers, &snapshot, n));
+            assert_eq!(found.count(), if round == 0 { 0 } else { in_turn });
+        }
+        scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| assert!((0..in_turn).all(|n| ask(&answers, &snapshot, n))));
+            }
+        });
+
+        for n in fit..4 * fit {
+            assert!(ask(&answers, &snapshot, 0), "asked for all along, at {n}");
+            assert!(!ask(&answers, &snapshot, n));
+        }
+        assert!(!ask(&answers, &snapshot, 1), "not asked for since");
+
+        for n in (0..200 * 7919).step_by(7919) {
+            let text = "x".repeat(n % MAX_KEPT_PREDICATE_BYTES);
+            let long = word_and_range(n).and(col("category").eq(lit(text)));
+            if let Some(bytes) = kept_predicate_bytes(&long) {
+                answers.keep(&snapshot, &long, true, bytes);
+                assert_eq!(answers.get(&snapshot, &long), Some(true));
+            }
+            assert!(kept_bytes(&answers) <= MAY_MATCH_ANSWERS_BYTES);
+        }
+        assert!(kept_bytes(&answers) > MAY_MATCH_ANSWERS_BYTES / 2);
+    }
+
+    /// Two snapshots asked at once never get each other's answer.
+    #[test]
+    fn an_answer_is_only_its_own_snapshots() {
+        const ASKS: usize = 20_000;
+        let snapshots = [&[0_i64][..], &[1]].map(|ratings| {
+            let table = rating_table(ratings);
+            Arc::clone(table.reader().expect("reader").manifest())
+        });
+        let answers = MayMatchAnswers::default();
+        let predicate = word_and_range(7);
+        let bytes = kept_predicate_bytes(&predicate).expect("small");
+        for (n, answer) in [false, true].into_iter().enumerate() {
+            answers.keep(&snapshots[n], &predicate, answer, bytes);
+            assert_eq!(answers.get(&snapshots[n], &predicate), Some(answer));
+            assert_eq!(answers.get(&snapshots[1 - n], &predicate), None);
+        }
+        let hits = AtomicUsize::new(0);
+        scope(|scope| {
+            for (snapshot, answer) in snapshots.iter().zip([false, true]) {
+                let (answers, predicate, hits) = (&answers, &predicate, &hits);
+                scope.spawn(move || {
+                    for _ in 0..ASKS {
+                        let kept = answers.get(snapshot, predicate);
+                        assert!(kept.is_none_or(|kept| kept == answer));
+                        hits.fetch_add(usize::from(kept.is_some()), Ordering::Relaxed);
+                        answers.keep(snapshot, predicate, answer, bytes);
+                    }
+                });
+            }
+        });
+        assert!(hits.into_inner() > 0);
+    }
+
+    /// A table keeps the answers of many predicates, and gives the same ones
+    /// once their memory was taken back.
+    #[test]
+    fn a_table_keeps_many_answers_and_works_out_a_dropped_one_again() {
+        const PREDICATES: i64 = 1_000;
+        let table = rating_table(&[0, PREDICATES / 2]);
+        let snapshot = Arc::clone(table.reader().expect("reader").manifest());
+        let above = |n: i64| col("rating").gt(lit(n));
+        let expected = |n: i64| n < PREDICATES / 2;
+        for _ in 0..2 {
+            for n in 0..PREDICATES {
+                assert_eq!(table.may_match(&above(n)).expect("may_match"), expected(n));
+            }
+            let kept = &table.inner().may_match_answers;
+            assert!((0..PREDICATES).all(|n| kept.get(&snapshot, &above(n)) == Some(expected(n))));
+            let answers = kept.answers.get().expect("kept");
+            assert_eq!(Arc::weak_count(answers), 1, "the process limit counts it");
+            answers.release_oldest(answers.bytes());
+            assert_eq!(kept.get(&snapshot, &above(0)), None);
+        }
+    }
+
+    /// A statement's literal is counted with its text, also one with metadata.
+    #[test]
+    fn a_statements_bytes_count_a_literal_with_metadata() {
+        const TEXT_BYTES: usize = 10_000;
+        let metadata = FieldMetadata::from(HashMap::from([("k".to_owned(), "v".to_owned())]));
+        let text = ScalarValue::from("x".repeat(TEXT_BYTES));
+        let plan = LogicalPlanBuilder::empty(true)
+            .project([Expr::Literal(text, Some(metadata)).alias("t")])
+            .and_then(LogicalPlanBuilder::build)
+            .expect("plan");
+        let tables = KeptTables {
+            names: Vec::new(),
+            reads_data: false,
+            statistics: false,
+            declared_types: false,
+            describes_catalog: false,
+            columns: None,
+        };
+        assert!(statement_bytes("", &tables, &plan) > TEXT_BYTES);
+    }
+
+    /// Text in any part of a predicate is counted, or the predicate not kept.
+    #[test]
+    fn a_kept_predicates_bytes_count_all_its_text() {
+        const TEXT_BYTES: usize = 10_000;
+        let text = "x".repeat(TEXT_BYTES);
+        let zoned = DataType::Timestamp(TimeUnit::Millisecond, Some(text.as_str().into()));
+        let bytes = |predicate: Expr| kept_predicate_bytes(&predicate);
+        for predicate in [
+            col("a").alias(text.as_str()).is_null(),
+            Expr::Column(Column::new(Some(text.as_str()), "a")).is_null(),
+            col(text.as_str()).is_null(),
+            cast(col("a"), zoned.clone()).is_null(),
+            try_cast(col("a"), zoned).is_null(),
+            col("a").in_list(vec![lit(text.as_str()), lit("b")], false),
+        ] {
+            assert!(bytes(predicate.clone()) > Some(TEXT_BYTES), "{predicate}");
+        }
+        let values = |n: i64| col("a").in_list((0..n).map(lit).collect(), false);
+        assert!(bytes(values(20)) >= bytes(values(10)).map(|b| b + 10 * size_of::<Expr>()));
+        let metadata = FieldMetadata::from(HashMap::from([("k".to_owned(), text)]));
+        let named = col("a").alias_with_metadata("b", Some(metadata));
+        assert_eq!(bytes(named.is_null()), None);
+    }
+
     /// Columns [`three_rows_of_many_columns`] declares beside `rating` and `category`.
     const UNNAMED_COLUMNS: usize = 50;
     /// Rows of each file in [`statements_naming_different_columns_share_a_session_after_a_delete`].
@@ -2970,6 +3364,7 @@ mod tests {
                 .block_on(SupertableReader::narrowed_table(
                     &ctx,
                     NamedColumns::of_exprs([&expr]),
+                    &reader.sql_schemas(),
                 ))
                 .expect("table");
             let LogicalPlan::TableScan(scan) = planned.logical_plan().clone() else {
@@ -3078,6 +3473,143 @@ mod tests {
             Operator::Gt,
             SetQuantifier::Any,
         ))
+    }
+
+    /// The files `plan` scans.
+    fn scanned_files(plan: &Arc<dyn ExecutionPlan>) -> Vec<PartitionedFile> {
+        let own = plan
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|scan| scan.data_source().downcast_ref::<FileScanConfig>())
+            .into_iter()
+            .flat_map(|config| &config.file_groups)
+            .flat_map(|group| group.files().to_vec());
+        own.chain(plan.children().into_iter().flat_map(scanned_files))
+            .collect()
+    }
+
+    #[test]
+    fn a_scan_reads_each_file_by_the_schema_its_reader_parsed() {
+        let table = three_rows_of_many_columns();
+        let reader = table.reader().expect("reader");
+        let ctx = reader.sql_session_context().expect("session");
+        let plan = reader
+            .block_on(async move {
+                ctx.table(TABLE_NAME)
+                    .await?
+                    .filter(col("rating").gt(lit(1_i64)))?
+                    .select_columns(&["rating"])?
+                    .create_physical_plan()
+                    .await
+            })
+            .expect("plan");
+        let files = scanned_files(&plan);
+        assert_eq!(files.len(), 1);
+        let schema = files[0].arrow_schema.as_ref().expect("the parsed schema");
+        // The statement reads `rating` alone; the file holds `category` too.
+        assert!(schema.field_with_name("category").is_ok(), "{schema:?}");
+    }
+
+    /// A JSON function on a path the files store typed reads the path's small column, never the
+    /// documents: the scan must read such a file by a schema that lists the typed columns.
+    #[test]
+    fn a_typed_json_path_is_read_from_its_own_column() {
+        const ROWS: i64 = 2_000;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("doc", DataType::LargeUtf8, true),
+        ]));
+        let docs: Vec<String> = (0..ROWS)
+            .map(|n| {
+                let pad: String = (0..40)
+                    .map(|i| format!("{:x}", (n * 40 + i).wrapping_mul(0x5851_F42D_4C95_7F2D)))
+                    .collect();
+                format!(r#"{{"f":{}.5,"pad":"{pad}"}}"#, n % 100)
+            })
+            .collect();
+        let text_bytes: usize = docs.iter().map(String::len).sum();
+        let dir = TempDir::new().expect("tempdir");
+        let db = connect_with(
+            dir.path().to_str().expect("utf8 path"),
+            ConnectOptions::new().with_keep_between_queries(KeepBetweenQueries::Metadata),
+        )
+        .expect("connect");
+        let table = db
+            .create_table("t", Arc::clone(&schema), IndexSpec::new().json_paths("doc"))
+            .expect("create");
+        table
+            .append(
+                &RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(Int64Array::from_iter_values(0..ROWS)),
+                        Arc::new(LargeStringArray::from(docs)),
+                    ],
+                )
+                .expect("batch"),
+                None,
+            )
+            .expect("append");
+        let (rows, stats) = with_op_stats(|| {
+            db.query_sql(
+                "SELECT arrow_cast(sum(json_get_float(doc, 'f')), 'Int64') AS s \
+                     FROM t",
+            )
+            .expect("sum")
+        });
+        let sum: i64 = (0..ROWS).map(|n| n % 100).sum::<i64>() + ROWS / 2;
+        assert_eq!(
+            rows[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("sum")
+                .value(0),
+            sum
+        );
+        assert!(
+            stats.sql_page_bytes < text_bytes as u64 / 10,
+            "read {} bytes of pages, the documents hold {text_bytes}",
+            stats.sql_page_bytes
+        );
+    }
+
+    /// A column named as a file names its typed JSON paths, added after the
+    /// file was written, is null in that file's rows: the file's typed path is
+    /// not the column.
+    #[test]
+    fn a_column_named_like_a_typed_path_is_not_read_from_it() {
+        const ROWS: usize = 2_000;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "doc",
+            DataType::LargeUtf8,
+            true,
+        )]));
+        let docs = LargeStringArray::from_iter_values(
+            (0..ROWS).map(|n| format!(r#"{{"f":{n},"pad":"{}"}}"#, "x".repeat(400))),
+        );
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().to_str().expect("utf8 path");
+        let db = connect(path).expect("connect");
+        db.create_table("t", Arc::clone(&schema), IndexSpec::new().json_paths("doc"))
+            .expect("create")
+            .append(
+                &RecordBatch::try_new(schema, vec![Arc::new(docs)]).expect("batch"),
+                None,
+            )
+            .expect("append");
+        let added = FieldPatch::named(format!("{LEAF_PREFIX}0")).with_type(DataType::Int64);
+        db.apply_schema("t", &SchemaPatch::new(vec![added]), None)
+            .expect("add the column");
+        // One connection saw the table before the change, the other only after.
+        for db in [db, connect(path).expect("connect")] {
+            let sql = format!(
+                "SELECT COUNT(\"{LEAF_PREFIX}0\") AS held, SUM(json_get_int(doc, 'f')) AS s FROM t"
+            );
+            let rows = db.query_sql(&sql).expect("counts");
+            let value = |at: usize| rows[0].column(at).as_primitive::<Int64Type>().value(0);
+            assert_eq!(value(0), 0, "the column holds no value in the file");
+            assert_eq!(value(1), (0..ROWS as i64).sum::<i64>());
+        }
     }
 
     /// A correlated `ANY` subquery, which plans over every column, counts and resolves the rows

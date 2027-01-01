@@ -9,14 +9,14 @@
 //! its files in order, each in row order. For a small table, planning that
 //! statement (the analyzer and optimizer passes over the table's schema, then
 //! the physical plan) costs more than reading the rows. [`read_page`] walks
-//! the table's files instead ([`SupertableHandle::rows_where`]) and returns
+//! the table's files instead ([`rows_where`](crate::supertable::Supertable::rows_where)) and returns
 //! the rows the statement would, typed as the statement types them. A
 //! statement of any other shape, and any page the walk declines, is planned
 //! as before.
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, ops::ControlFlow, sync::Arc};
 
 use arrow::{compute::cast, record_batch::RecordBatch};
 use arrow_schema::{DataType, Schema, SchemaRef};
@@ -30,7 +30,8 @@ use datafusion::{
         sqlparser::ast::{
             Expr as SqlExpr, ExprWithAlias, GroupByExpr, LimitClause, ObjectNamePart, Query,
             Select, SelectFlavor, SelectItem, SetExpr, Statement as SqlStatement, TableFactor,
-            TableWithJoins, Value as SqlValue, ValueWithSpan, WildcardAdditionalOptions,
+            TableWithJoins, Value as SqlValue, ValueWithSpan, Visit, Visitor,
+            WildcardAdditionalOptions,
         },
     },
 };
@@ -38,14 +39,21 @@ use tracing::debug;
 
 use crate::{
     InfinoError, QueryCancel,
+    catalog::OpenedTable,
     error::datafusion_error,
-    memory::{process_limit, process_over_limit},
+    memory::{process_limit, recent_anon_rss_bytes},
     runtime_metrics::op_stats,
-    supertable::{
-        Supertable as SupertableHandle,
-        query::{exec::common::run_within_process_limit, sql::NamedColumns},
+    supertable::query::{
+        exec::common::run_within_process_limit,
+        sql::{NamedColumns, SqlSchemas},
     },
 };
+
+/// Most expressions one inside another in a statement read without a plan. Its
+/// condition is copied by recursion on the caller's stack, which in a debug build
+/// takes about 4.4 KiB for each: 64 take 280 KiB, about a quarter of the 1 MiB a
+/// caller's thread may have.
+const MAX_NESTED_EXPRS: usize = 64;
 
 #[cfg(test)]
 thread_local! {
@@ -55,6 +63,29 @@ thread_local! {
     /// The pages this thread's statements read by walking, so a test can
     /// tell which way a statement was answered.
     static PAGES_WALKED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Stops at an expression inside more than [`MAX_NESTED_EXPRS`] others.
+#[derive(Default)]
+struct NestedExprs {
+    depth: usize,
+}
+
+impl Visitor for NestedExprs {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, _: &SqlExpr) -> ControlFlow<()> {
+        self.depth += 1;
+        match self.depth > MAX_NESTED_EXPRS {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        }
+    }
+
+    fn post_visit_expr(&mut self, _: &SqlExpr) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
 }
 
 /// What `SELECT columns FROM table [WHERE predicate] LIMIT limit` asks for:
@@ -75,7 +106,8 @@ pub(crate) struct UnorderedPage {
 /// plain column names or a bare `*`, from one table named by a single plain
 /// name, with an optional `WHERE` and a literal `LIMIT`. Anything more (an
 /// order, offset, grouping, `DISTINCT`, alias, join, table function, CTE,
-/// set operation or any clause beyond these) is `None`.
+/// set operation or any clause beyond these) is `None`, and so is a
+/// condition that nests more than [`MAX_NESTED_EXPRS`].
 ///
 /// The structs are matched field by field, with no `..`, so a clause a
 /// later parser adds fails to compile here instead of being ignored.
@@ -210,11 +242,15 @@ pub(crate) fn unordered_page(statement: &DFStatement, normalize: bool) -> Option
     else {
         return None;
     };
+    if query.visit(&mut NestedExprs::default()).is_break() {
+        return None;
+    }
     Some(UnorderedPage {
         table: normalizer.normalize(table.clone()),
         columns,
         predicate: selection.clone(),
-        limit: limit.parse().ok()?,
+        // The planner refuses a count past an `i64`.
+        limit: usize::try_from(limit.parse::<i64>().ok()?).ok()?,
     })
 }
 
@@ -230,9 +266,8 @@ fn plain_wildcard(options: &WildcardAdditionalOptions) -> WildcardAdditionalOpti
 /// The rows `page` asks of `table`, as the planned statement returns them,
 /// or `None` when the walk does not answer and the statement should.
 ///
-/// `table` has just been opened and registered for the statement, which
-/// applied its freshness check, so the walk reads the snapshot the table
-/// holds now. `named` is the columns the statement may name, when it names
+/// `table` is opened for the statement, so the walk reads the snapshot the
+/// statement would. `named` is the columns the statement may name, when it names
 /// only some ([`NamedColumns`]): the predicate is read against those alone,
 /// as the planner reads it against the table registered with only those.
 ///
@@ -244,12 +279,12 @@ fn plain_wildcard(options: &WildcardAdditionalOptions) -> WildcardAdditionalOpti
 /// - the predicate does not plan against the table's columns, is not a
 ///   boolean, or holds an aggregate, window function, subquery, placeholder
 ///   or a function whose value is not fixed by its arguments (`now()`);
-/// - the walk declines ([`SupertableHandle::rows_where`]), fails, passes the
+/// - the walk declines ([`rows_where`](crate::supertable::Supertable::rows_where)), fails, passes the
 ///   memory limit or is cancelled: the statement then reports that as it
 ///   reports its own.
 pub(crate) fn read_page(
     state: &SessionState,
-    table: &SupertableHandle,
+    table: &OpenedTable,
     page: &UnorderedPage,
     named: Option<&NamedColumns>,
     cancel: &QueryCancel,
@@ -258,11 +293,17 @@ pub(crate) fn read_page(
     if STATEMENT_ONLY.get() {
         return None;
     }
-    if process_limit().is_some_and(|limit| process_over_limit(limit).is_some()) {
+    // A recent reading will do: `run_within_process_limit` reads the process
+    // again before the walk starts.
+    if process_limit()
+        .zip(recent_anon_rss_bytes())
+        .is_some_and(|(limit, anon)| anon > limit)
+    {
         return None;
     }
-    let reader = table.pinned_reader();
-    let scan = Arc::clone(reader.sql_schemas().scan());
+    let OpenedTable { handle, reader, .. } = table;
+    let schemas = reader.sql_schemas();
+    let scan = schemas.scan();
     let columns: Vec<String> = match &page.columns {
         Some(columns) => columns.clone(),
         None => scan.fields().iter().map(|f| f.name().clone()).collect(),
@@ -270,18 +311,18 @@ pub(crate) fn read_page(
     let fields = columns
         .iter()
         .map(|name| {
-            let field = scan.field_with_name(name).ok()?;
+            let field = scan.field(schemas.scan_column(name)?);
             let data_type = output_type(field.data_type())?;
             Some(Arc::new(field.clone().with_data_type(data_type)))
         })
         .collect::<Option<Vec<_>>>()?;
     let output: SchemaRef = Arc::new(Schema::new(fields));
     let predicate = match &page.predicate {
-        Some(predicate) => page_predicate(state, &scan, named, predicate)?,
+        Some(predicate) => page_predicate(state, &schemas, named, predicate)?,
         None => lit(true),
     };
     // Under the cancel and the memory watch a planned statement runs under.
-    let (walked, limit) = (table.clone(), page.limit);
+    let (walked, reader, limit) = (handle.clone(), reader.clone(), page.limit);
     let walk = run_within_process_limit(op_stats::current(), async move {
         let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
         walked
@@ -290,7 +331,7 @@ pub(crate) fn read_page(
             .map_err(InfinoError::from)
     });
     let walk = async { walk.await.map_err(|e| datafusion_error(&e))? };
-    let batches = match table.block_on_query(cancel.unless_cancelled(walk)) {
+    let batches = match handle.block_on_query(cancel.unless_cancelled(walk)) {
         Ok(batches) => batches?,
         Err(error) => {
             debug!(%error, "the page walk failed; the statement reads the page");
@@ -315,25 +356,25 @@ fn output_type(data_type: &DataType) -> Option<DataType> {
     }
 }
 
-/// `predicate` planned as the statement's `WHERE` is, against the columns
-/// of `scan` the statement may name. `None` when it does not plan, is not a
+/// `predicate` planned as the statement's `WHERE` is, against the scan's
+/// columns the statement may name. `None` when it does not plan, is not a
 /// boolean, or holds anything only a planned statement runs.
 fn page_predicate(
     state: &SessionState,
-    scan: &SchemaRef,
+    schemas: &SqlSchemas,
     named: Option<&NamedColumns>,
     predicate: &SqlExpr,
 ) -> Option<Expr> {
     // Only the columns the statement may name: building the schema of every
     // column of a wide table, for each statement, costs more than the page.
-    let indices: Vec<usize> = scan
-        .fields()
-        .iter()
-        .enumerate()
-        .filter(|(_, field)| named.is_none_or(|named| named.may_name(field.name())))
-        .map(|(i, _)| i)
-        .collect();
-    let schema = DFSchema::try_from(scan.project(&indices).ok()?).ok()?;
+    let scan = schemas.scan();
+    let columns = match named {
+        Some(named) => scan
+            .project(&schemas.scan_columns_named(named.iter()))
+            .ok()?,
+        None => scan.as_ref().clone(),
+    };
+    let schema = DFSchema::try_from(columns).ok()?;
     let predicate = state
         .create_logical_expr_from_sql_expr(
             ExprWithAlias {
@@ -416,19 +457,23 @@ pub(crate) fn pages_walked() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::mem;
+    use std::{mem, thread};
 
     use arrow::compute::{SortColumn, concat_batches, lexsort_to_indices, take_record_batch};
     use arrow_array::{
         ArrayRef, BooleanArray, Float64Array, Int64Array, LargeStringArray, StringArray,
     };
     use arrow_schema::Field;
-    use datafusion::prelude::col;
+    use datafusion::{common::Column, prelude::col};
     use tempfile::TempDir;
 
     use super::*;
     use crate::{
-        catalog::{Connection, IndexSpec, Supertable, connect},
+        Consistency,
+        catalog::{
+            ConnectOptions, Connection, IndexSpec, MAX_PREDICATE_CONNECTIVES, Supertable, connect,
+            connect_with,
+        },
         runtime_metrics::op_stats::with_op_stats,
         supertable::{
             query::provider::walk_probe,
@@ -712,6 +757,225 @@ mod tests {
         );
     }
 
+    /// A page finds each column by its exact name, before and after a rename,
+    /// a drop and an added column over the same files, and in a new table of
+    /// the same name whose columns lie in another order. Names that differ in
+    /// case alone or by a suffix are different columns, and a name the table
+    /// lacks is the statement's error. A reader pinned before the changes
+    /// keeps the names it had.
+    #[test]
+    fn a_page_finds_columns_by_exact_name_through_schema_changes() {
+        const NAMES: [&str; 7] = ["rank", "Rank", "tag", "tag[]", "tagCnt", "before", "gone"];
+        let dir = TempDir::new().expect("tempdir");
+        let conn = connect(dir.path().to_str().expect("utf8 path")).expect("connect");
+        let make = |names: &[&str]| {
+            let fields: Vec<Field> = names
+                .iter()
+                .map(|name| Field::new(*name, DataType::Int64, true))
+                .collect();
+            let schema: SchemaRef = Arc::new(Schema::new(fields));
+            let columns = (0..names.len() as i64)
+                .map(|c| Arc::new(Int64Array::from_iter_values(c * 10..c * 10 + 5)) as ArrayRef)
+                .collect();
+            let table = conn
+                .create_table("t", Arc::clone(&schema), IndexSpec::new())
+                .expect("create");
+            table
+                .append(&RecordBatch::try_new(schema, columns).expect("batch"), None)
+                .expect("append");
+            table
+        };
+        // Each round has its own `limit`: a text planned before is not walked again.
+        let check = |limit: usize, known: &[&str], unknown: &[&str]| {
+            for name in known {
+                for sql in [
+                    format!("SELECT \"{name}\" FROM t WHERE \"{name}\" % 2 = 0 LIMIT {limit}"),
+                    format!(
+                        "SELECT rank, \"{name}\" AS x FROM t WHERE \"{name}\" >= 0 LIMIT {limit}"
+                    ),
+                    format!("SELECT _id, \"{name}\" FROM t WHERE RANK >= 0 LIMIT {limit}"),
+                ] {
+                    assert_eq!(
+                        walked_as_planned(&conn, &sql),
+                        !sql.contains(" AS "),
+                        "{sql}"
+                    );
+                }
+            }
+            for name in unknown {
+                for sql in [
+                    format!("SELECT \"{name}\" FROM t LIMIT {limit}"),
+                    format!("SELECT rank FROM t WHERE \"{name}\" >= 0 LIMIT {limit}"),
+                ] {
+                    assert!(!walked_as_planned(&conn, &sql), "{sql}");
+                    assert!(conn.query_sql(&sql).is_err(), "{sql}");
+                }
+            }
+            assert!(walked_as_planned(
+                &conn,
+                &format!("SELECT * FROM t LIMIT {limit}")
+            ));
+        };
+
+        let table = make(&NAMES);
+        check(7, &NAMES, &["after", "late", "RANK", "Tag"]);
+        let handle = table.local_handle();
+        let pinned = handle.pinned_reader();
+        let known = table
+            .apply_schema(&SchemaPatch::new(vec![]), None)
+            .expect("schema");
+        let id_of = |name: &str| {
+            let field = known.fields().iter().find(|field| field.name == name);
+            field.expect("column").id
+        };
+        table
+            .apply_schema(
+                &SchemaPatch::new(vec![
+                    FieldPatch::named("after").with_id(id_of("before")),
+                    FieldPatch::named("gone").dropped(),
+                    FieldPatch::named("late").with_type(DataType::Int64),
+                ]),
+                None,
+            )
+            .expect("rename, drop and add");
+        check(
+            8,
+            &["rank", "Rank", "tag", "tag[]", "tagCnt", "after", "late"],
+            &["before", "gone"],
+        );
+        let through_pinned = |name: &str| {
+            let keep = col(Column::from_name(name)).gt_eq(lit(0_i64));
+            handle.block_on_query(handle.rows_where(&pinned, &keep, 9, &[name]))
+        };
+        for name in ["before", "gone"] {
+            let rows = through_pinned(name).expect("rows").expect("walked");
+            assert_eq!(rows[0].num_rows(), 5, "{name}");
+        }
+        for name in ["after", "late"] {
+            assert!(!matches!(through_pinned(name), Ok(Some(_))), "{name}");
+        }
+
+        conn.drop_table("t", true).expect("drop");
+        let reversed: Vec<&str> = NAMES.iter().rev().copied().collect();
+        make(&reversed);
+        check(9, &NAMES, &["after", "late"]);
+    }
+
+    /// A page of an open table reads what another connection committed since,
+    /// when the connection checks before every read, and the snapshot it
+    /// opened when it never checks.
+    #[test]
+    fn a_page_is_as_fresh_as_its_connection_asks() {
+        let (writer, dir) = catalog();
+        let table = writer.open_table("u").expect("open u");
+        let schema: SchemaRef = Arc::new(Schema::new(base_fields()));
+        let read_by = |consistency| {
+            let options = ConnectOptions::new().with_read_consistency(consistency);
+            connect_with(dir.path().to_str().expect("utf8 path"), options).expect("connect")
+        };
+        let (strong, snapshot) = (read_by(Consistency::Strong), read_by(Consistency::Snapshot));
+        let walked = |conn: &Connection, limit: i64| {
+            let before = pages_walked();
+            let page = conn.query_sql(&format!("SELECT n FROM u LIMIT {limit}"));
+            assert_eq!(pages_walked(), before + 1, "walked");
+            page.expect("page")
+                .iter()
+                .map(|b| b.num_rows() as i64)
+                .sum::<i64>()
+        };
+        for append in 1..4 {
+            let limit = 2000 + append;
+            assert_eq!(walked(&strong, limit), append * ROWS_PER_APPEND);
+            assert_eq!(walked(&snapshot, limit), ROWS_PER_APPEND);
+            table
+                .append(&rows(&schema, append * ROWS_PER_APPEND), None)
+                .expect("append");
+        }
+    }
+
+    /// A page read while another thread commits holds whole commits, and
+    /// never fewer than the page before it.
+    #[test]
+    fn a_page_read_while_commits_land_is_one_snapshot() {
+        const COMMITS: usize = 30;
+        const ROWS: usize = 20;
+        let dir = TempDir::new().expect("tempdir");
+        let strong = ConnectOptions::new().with_read_consistency(Consistency::Strong);
+        let conn = connect_with(dir.path().to_str().expect("utf8 path"), strong).expect("connect");
+        let schema: SchemaRef =
+            Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let table = conn
+            .create_table("t", Arc::clone(&schema), IndexSpec::new())
+            .expect("create");
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from_iter_values(0..ROWS as i64))],
+        )
+        .expect("batch");
+        table.append(&batch, None).expect("append");
+        let (mut pages, mut seen) = (0_i64, 0);
+        let mut page = || {
+            pages += 1;
+            let sql = format!("SELECT n FROM t WHERE n > {} LIMIT 4000", -pages);
+            let walked = pages_walked();
+            let rows: usize = conn
+                .query_sql(&sql)
+                .expect("page")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
+            assert_eq!(pages_walked(), walked + 1, "{sql}: walked");
+            assert_eq!(rows % ROWS, 0, "{sql}: whole commits");
+            assert!(rows >= seen, "{sql}: {rows} rows after {seen}");
+            seen = rows;
+        };
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 1..COMMITS {
+                    table.append(&batch, None).expect("append");
+                }
+            });
+            while !writer.is_finished() {
+                page();
+            }
+        });
+        page();
+        page();
+        assert_eq!(seen, COMMITS * ROWS, "every commit is read");
+    }
+
+    /// A connection that checks for newer commits before every read makes that
+    /// check once for a page: walked, declined and planned, or planned again
+    /// over every column to name the one it lacks.
+    #[test]
+    fn a_page_checks_for_newer_commits_once() {
+        let (_writer, dir) = catalog();
+        let options = ConnectOptions::new().with_read_consistency(Consistency::Strong);
+        let conn = connect_with(dir.path().to_str().expect("utf8 path"), options).expect("connect");
+        let gets = |sql: &str| {
+            let (pages, before) = (pages_walked(), conn.usage_meter().snapshot());
+            let answered = conn.query_sql(sql).is_ok();
+            let after = conn.usage_meter().snapshot();
+            (
+                answered,
+                pages_walked() > pages,
+                after.get_count - before.get_count,
+            )
+        };
+        for warm in [
+            "SELECT n FROM u LIMIT 1",
+            "SELECT n FROM big WHERE n > 4900 LIMIT 1",
+        ] {
+            conn.query_sql(warm).expect("warm");
+        }
+        assert_eq!(gets("SELECT n FROM u LIMIT 2"), (true, true, 1));
+        assert_eq!(
+            gets("SELECT n FROM big WHERE n > 4900 LIMIT 2"),
+            (true, false, 1)
+        );
+        assert_eq!(gets("SELECT nope FROM u LIMIT 2"), (false, false, 1));
+    }
+
     /// A page the walk declines counts its files once, as the statement alone
     /// does.
     #[test]
@@ -738,5 +1002,38 @@ mod tests {
     fn a_page_of_a_superfile_past_the_walk_is_planned() {
         let (conn, _dir) = catalog();
         assert!(!walked_as_planned(&conn, "SELECT n FROM big LIMIT 10"));
+    }
+
+    /// A condition of up to as many parts as a statement may have, and past it, is
+    /// answered as its statement is, on a thread of 1 MiB. A page is read without a
+    /// plan up to [`MAX_NESTED_EXPRS`].
+    #[test]
+    fn a_condition_of_very_many_parts_fits_the_callers_stack() {
+        const STACK_BYTES: usize = 1024 * 1024;
+        let (conn, _dir) = catalog();
+        for (parts, walked) in [
+            (10, true),
+            (MAX_NESTED_EXPRS - 1, true),
+            (MAX_NESTED_EXPRS, false),
+            (1000, false),
+            (MAX_PREDICATE_CONNECTIVES + 1, false),
+        ] {
+            let condition: Vec<String> = (0..parts)
+                .map(|n| match n % 2 {
+                    0 => format!("n < {n}"),
+                    _ => format!("f > {n}"),
+                })
+                .collect();
+            let sql = format!("SELECT n FROM u WHERE {} LIMIT 9", condition.join(" OR "));
+            let direct = thread::scope(|scope| {
+                thread::Builder::new()
+                    .stack_size(STACK_BYTES)
+                    .spawn_scoped(scope, || walked_as_planned(&conn, &sql))
+                    .expect("spawn")
+                    .join()
+                    .expect("answered")
+            });
+            assert_eq!(direct, walked, "{parts} parts");
+        }
     }
 }

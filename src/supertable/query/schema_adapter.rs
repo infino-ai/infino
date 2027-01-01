@@ -28,7 +28,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use arrow_schema::{Field, SchemaRef};
@@ -101,12 +104,17 @@ impl TableNames {
         }
     }
 
-    /// Where each field id first sits in `physical`: a field's stamped id, or
-    /// for a file written before ids the id its creation name resolves to.
+    /// The id of a file's `field`: its stamped id, or for a file written before ids the id its
+    /// creation name resolves to.
+    fn field_id(&self, field: &Field) -> Option<FieldId> {
+        field_id_of(field).or_else(|| self.legacy.resolve(field.name()))
+    }
+
+    /// Where each field id first sits in `physical`.
     fn locate(&self, physical: &SchemaRef) -> HashMap<FieldId, usize> {
         let mut at = HashMap::with_capacity(physical.fields().len());
         for (index, field) in physical.fields().iter().enumerate() {
-            if let Some(id) = field_id_of(field).or_else(|| self.legacy.resolve(field.name())) {
+            if let Some(id) = self.field_id(field) {
                 at.entry(id).or_insert(index);
             }
         }
@@ -125,6 +133,7 @@ impl PhysicalExprAdapterFactory for TableExprAdapterFactory {
             logical: logical_file_schema,
             physical: physical_file_schema,
             names: Arc::clone(&self.names),
+            passed: AtomicUsize::new(0),
             located: OnceLock::new(),
             typed,
         }))
@@ -138,9 +147,10 @@ struct TableExprAdapter {
     logical: SchemaRef,
     physical: SchemaRef,
     names: Arc<TableNames>,
-    /// Where each field id sits in `physical`, built when the first column
-    /// is looked up. A statement over a wide table reads many columns of
-    /// every file, so each lookup is one hash probe, not a scan of the file.
+    /// Fields of `physical` passed over so far in finding columns by name.
+    passed: AtomicUsize,
+    /// Where each field id sits in `physical`, built once finding columns by name has cost as
+    /// much, or fails: a statement that names few columns of a wide file never builds it.
     located: OnceLock<HashMap<FieldId, usize>>,
     typed: TypedFields,
 }
@@ -151,13 +161,16 @@ struct TableExprAdapter {
 struct TypedFields(HashMap<(u32, String), (usize, [Answer; 4])>);
 
 impl TypedFields {
+    /// Read from the last field back to the first that is not one: a file lists its typed paths
+    /// after its columns, so a file with none reads one field.
     fn of(physical: &SchemaRef) -> Self {
         Self(
             physical
                 .fields()
                 .iter()
                 .enumerate()
-                .filter_map(|(index, field)| {
+                .rev()
+                .map_while(|(index, field)| {
                     let (field_id, path, answers) = route_of(field)?;
                     Some(((field_id, path.to_string()), (index, answers)))
                 })
@@ -281,11 +294,28 @@ impl TableExprAdapter {
     /// [`FileSchemaMap`]: crate::supertable::schema::map::FileSchemaMap
     fn stored(&self, name: &str) -> Option<(usize, &Field)> {
         let id = self.names.id_of(name)?;
+        if let Some(at) = self.stored_under(name, id) {
+            return Some((at, self.physical.field(at)));
+        }
         let located = self
             .located
             .get_or_init(|| self.names.locate(&self.physical));
         let at = *located.get(&id)?;
         Some((at, self.physical.field(at)))
+    }
+
+    /// Where `physical` holds the column `id` under the table's own `name` for it. `None` when it
+    /// does not, or once such searches have passed over as many fields as the file has. No two
+    /// fields of a written file share an id, so the one found is the one the map holds.
+    fn stored_under(&self, name: &str, id: FieldId) -> Option<usize> {
+        let fields = self.physical.fields();
+        if self.passed.load(Ordering::Relaxed) >= fields.len() {
+            return None;
+        }
+        let at = fields.iter().position(|field| field.name() == name);
+        self.passed
+            .fetch_add(at.unwrap_or(fields.len()), Ordering::Relaxed);
+        at.filter(|&at| self.names.field_id(&fields[at]) == Some(id))
     }
 
     /// The plan's field for `column`: the one at the column's index when its
@@ -452,12 +482,15 @@ mod tests {
 
     /// A table column is found in a file where [`FileSchemaMap`] finds it,
     /// for every shape of file the adapter meets: ids stamped, written before
-    /// ids, renamed, missing a column, a column in another type, and two file
-    /// columns holding one id (the first wins).
+    /// ids, renamed, missing a column, a column in another type, two file
+    /// columns holding one id (the first, under the table's name, wins),
+    /// columns that traded names, names differing in case alone, and a column
+    /// of another id under the table's name.
+    /// The same whether it is searched by name or through the map of ids.
     #[test]
     fn a_column_is_found_where_the_file_schema_map_finds_it() {
         let id = || stamped("_id", 0, DataType::Decimal128(38, 0));
-        let files: [Vec<Field>; 6] = [
+        let files: [Vec<Field>; 9] = [
             vec![
                 id(),
                 stamped("title", 1, DataType::LargeUtf8),
@@ -476,6 +509,17 @@ mod tests {
                 stamped("score", 2, DataType::Int64),
                 stamped("again", 2, DataType::Int64),
             ],
+            vec![
+                id(),
+                stamped("score", 1, DataType::LargeUtf8),
+                stamped("title", 2, DataType::Int64),
+            ],
+            vec![
+                id(),
+                stamped("Title", 1, DataType::LargeUtf8),
+                stamped("SCORE", 2, DataType::Int64),
+            ],
+            vec![id(), stamped("score", 7, DataType::Int64)],
         ];
         let table = table();
         let legacy = LegacyNames::new(Arc::clone(&table), "_id");
@@ -486,10 +530,11 @@ mod tests {
                 "_id",
                 &PhysicalSchema::of_stored_schema(&physical).resolved(&legacy),
             );
-            let adapter = TableExprAdapter {
+            let adapter = |passed| TableExprAdapter {
                 logical: logical(),
                 physical: Arc::clone(&physical),
                 names: Arc::clone(&factory().names),
+                passed: AtomicUsize::new(passed),
                 located: OnceLock::new(),
                 typed: TypedFields::default(),
             };
@@ -499,10 +544,12 @@ mod tests {
                     .and_then(|resolution| resolution.physical.as_ref())
                     .filter(|column| column.kind == PhysicalKind::Stored)
                     .map(|column| (column.name.clone(), column.data_type.clone()));
-                let found = adapter
-                    .stored(name)
-                    .map(|(_, field)| (field.name().clone(), field.data_type().clone()));
-                assert_eq!(found, expected, "`{name}` in {physical:?}");
+                for passed in [0, physical.fields().len()] {
+                    let found = adapter(passed)
+                        .stored(name)
+                        .map(|(_, field)| (field.name().clone(), field.data_type().clone()));
+                    assert_eq!(found, expected, "`{name}` in {physical:?}");
+                }
             }
         }
     }

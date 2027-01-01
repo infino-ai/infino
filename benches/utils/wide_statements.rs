@@ -77,7 +77,7 @@ const P50: usize = 50;
 type Call = fn(&Connection, &Supertable, i64);
 
 /// The calls, by label.
-const CALLS: [(&str, Call); 9] = [
+const CALLS: [(&str, Call); 10] = [
     ("page", |db, _, n| {
         sql(
             db,
@@ -122,6 +122,13 @@ const CALLS: [(&str, Call); 9] = [
     }),
     ("may_match", |_, table, n| {
         black_box(table.may_match(&kind_from(n)).expect("may match"));
+    }),
+    // One row per commit holds a value there.
+    ("exact_match of one row, repeated", |_, table, _| {
+        let rows = table
+            .exact_match("prop_0002", "v", Some(&["host", "bytes"]))
+            .expect("exact match");
+        black_box(rows);
     }),
     ("schema, repeated", |db, _, _| {
         black_box(db.schema(TABLE).expect("schema"));

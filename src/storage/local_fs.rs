@@ -15,6 +15,8 @@
 //! `..` get rejected by `object_store::path::Path`.
 
 use std::{
+    fs::File,
+    io::{self, Read},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -31,7 +33,11 @@ use object_store::{
 use super::{
     CATALOG_PATH, ObjectMeta, StorageError, StorageProvider, child_prefix_names, counting,
 };
-use crate::{runtime_bridge::carry_span, runtime_metrics::io::UsageMeter, utils::trace::record};
+use crate::{
+    runtime_bridge::{carry_span, off_the_worker},
+    runtime_metrics::io::UsageMeter,
+    utils::trace::record,
+};
 
 #[derive(Debug)]
 pub struct LocalFsStorageProvider {
@@ -146,6 +152,15 @@ fn content_etag(bytes: &[u8]) -> String {
     format!("c:{}", blake3::hash(bytes).to_hex())
 }
 
+/// The file's bytes, or its first [`CONTENT_ETAG_MAX_BYTES`] and one more.
+fn read_small(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(CONTENT_ETAG_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Translate an `object_store::Error` to our `StorageError`.
 ///
 /// The mapping:
@@ -228,6 +243,23 @@ impl StorageProvider for LocalFsStorageProvider {
             last_modified,
         };
         Ok((bytes, meta))
+    }
+
+    fn has_etag_blocking(&self, uri: &str, etag: &str) -> bool {
+        // The store's own mapping: its root stays the directory it opened,
+        // also when a link in the path given for it now points elsewhere.
+        let Some(path) = Self::path(uri)
+            .ok()
+            .and_then(|path| self.store.path_to_filesystem(&path).ok())
+        else {
+            return false;
+        };
+        let Ok(bytes) = off_the_worker(|| read_small(&path)) else {
+            return false;
+        };
+        self.meter.record_get(uri, None, bytes.len() as u64);
+        // A longer object is cut short here, so it can't be compared.
+        bytes.len() as u64 <= CONTENT_ETAG_MAX_BYTES && content_etag(&bytes) == etag
     }
 
     #[cfg_attr(
@@ -538,8 +570,11 @@ mod tests {
     //! `get_range` return `NotFound` on missing; advisory
     //! flock file is created on `put_if_match` (the TOCTOU-
     //! closing path); `put_multipart` returns a handle.
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::{
         error::Error,
+        fs,
         time::{Duration, SystemTime},
     };
 
@@ -547,6 +582,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::storage::PrefixedStorageProvider;
 
     fn provider() -> (TempDir, LocalFsStorageProvider) {
         let dir = TempDir::new().expect("tempdir");
@@ -636,6 +672,71 @@ mod tests {
             .expect("probe")
             .expect("same-length change must not read as not-modified");
         assert_eq!(changed.0, Bytes::from_static(b"bbbb"));
+    }
+
+    /// The blocking check says yes only for the object as it was read: not
+    /// for another body of its length, a missing object, a directory, or one
+    /// too long to compare.
+    #[tokio::test]
+    async fn a_blocking_etag_check_knows_only_an_unchanged_small_object() {
+        let (_dir, p) = provider();
+        let uri = "cond/pointer";
+        let etag_of = async |uri: &str| p.get(uri).await.expect("get").1.etag.expect("etag");
+        p.put_overwrite(uri, Bytes::from_static(b"aaaa"))
+            .await
+            .expect("put");
+        let etag = etag_of(uri).await;
+        assert!(p.has_etag_blocking(uri, &etag));
+
+        p.put_overwrite(uri, Bytes::from_static(b"bbbb"))
+            .await
+            .expect("overwrite");
+        assert!(!p.has_etag_blocking(uri, &etag));
+        assert!(p.has_etag_blocking(uri, &etag_of(uri).await));
+
+        p.delete(uri).await.expect("delete");
+        assert!(!p.has_etag_blocking(uri, &etag));
+        assert!(!p.has_etag_blocking("cond", &etag));
+
+        let long = vec![7u8; CONTENT_ETAG_MAX_BYTES as usize + 1];
+        p.put_overwrite("long", Bytes::from(long))
+            .await
+            .expect("put");
+        assert!(!p.has_etag_blocking("long", &etag_of("long").await));
+    }
+
+    /// The blocking check reads the file the other reads do: under a prefix,
+    /// and in the directory the provider opened once its link points at another.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_blocking_etag_check_reads_the_file_a_get_reads() {
+        let dir = TempDir::new().expect("tempdir");
+        let (opened, copy, link) = (
+            dir.path().join("opened"),
+            dir.path().join("copy"),
+            dir.path().join("link"),
+        );
+        for root in [&opened, &copy] {
+            fs::create_dir_all(root.join("table")).expect("dir");
+            fs::write(root.join("table/pointer"), "one").expect("write");
+        }
+        symlink(&opened, &link).expect("link");
+        let p: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(&link).expect("provider"));
+        let table = PrefixedStorageProvider::new(p, "table");
+        let etag = table
+            .get("pointer")
+            .await
+            .expect("get")
+            .1
+            .etag
+            .expect("etag");
+        assert!(table.has_etag_blocking("pointer", &etag));
+
+        fs::remove_file(&link).expect("unlink");
+        symlink(&copy, &link).expect("relink");
+        fs::write(opened.join("table/pointer"), "two").expect("rewrite");
+        assert!(!table.has_etag_blocking("pointer", &etag));
     }
 
     /// The catalog is rewritten in place at any size and read conditionally,
