@@ -26,14 +26,19 @@ use std::{
 };
 
 use arrow::{
-    array::{Array, AsArray},
+    array::{Array, ArrayRef, AsArray, UInt32Array},
+    compute::{SortColumn, SortOptions, cast, concat_batches, lexsort_to_indices},
+    datatypes::{DataType, Float64Type, SchemaRef},
     record_batch::RecordBatch,
 };
 use datafusion::{
-    common::{DFSchema, ScalarValue, tree_node::TreeNode},
+    common::{
+        DFSchema, ScalarValue,
+        tree_node::{TreeNode, TreeNodeRecursion},
+    },
     execution::context::ExecutionProps,
     logical_expr::{
-        Expr,
+        Expr, ExprSchemable, Operator, Volatility,
         physical_planning_context::PhysicalPlanningContext,
         simplify::SimplifyContext,
         utils::{conjunction, split_conjunction},
@@ -50,8 +55,9 @@ use tracing::{Instrument, debug};
 use crate::supertable::query::provider::walk_probe;
 use crate::{
     InfinoError,
+    memory::Reservation,
     runtime_bridge::run_on_pool,
-    runtime_metrics::op_stats::timed_section,
+    runtime_metrics::op_stats::{OpStatsCollector, timed_section},
     superfile::{SuperfileReader, range::KeyKind},
     supertable::{
         error::QueryError,
@@ -59,11 +65,12 @@ use crate::{
         manifest::{SectionWalkHold, SuperfileEntry, SuperfileUri, summaries::ExactLiterals},
         query::{
             SuperfileHit,
-            candidate::single_range,
+            candidate::{ARRAY_HAS, single_range},
             dispatch::{self, tag_hits, tombstone_deny_set},
-            exec::common::resolve_hits_named,
+            exec::{cached_scan_exec::as_scan_type, common::resolve_hits_named},
             provider::{DistinctFold, flatten_or_eq},
             skip::ColumnTypeGuard,
+            sql::{AlsoRead, RowGroups, WalkedHits, fixed_width, is_true, keeps_no_row},
             text_match::{TextMatchCall, TextMatchMode, text_match_call},
         },
         reader_cache::disk::ForegroundQueryGuard,
@@ -77,6 +84,13 @@ const SCORE_COLUMN: &str = "score";
 
 /// The table a reader's SQL statements read.
 const SQL_TABLE: &str = "supertable";
+
+/// One column a page is sorted by.
+#[derive(Debug, Clone)]
+pub(crate) struct SortKey {
+    pub(crate) column: String,
+    pub(crate) options: SortOptions,
+}
 
 /// One superfile's candidates: `(key, hit)` for its first rows by the key.
 type Candidates = Vec<(u64, SuperfileHit)>;
@@ -116,6 +130,104 @@ pub(crate) async fn by_key_then_id(
 /// A top-k walk starts only when it expects to find its rows within 4,096, and reads no window past
 /// that after its first; past it the scan reads every row, faster for a filter that keeps so few.
 pub(crate) const MAX_WALKED_ROWS: usize = 4096;
+
+/// Fewest bytes a condition of plain nodes ([`is_plain`]) reads, its rows' bytes once for each
+/// node, for which it is evaluated on the reader pool instead of inline on the runtime's worker.
+/// The hop to a pool thread and back takes about 20 µs, in which a comparison reads more than this.
+const POOL_MIN_CONDITION_BYTES: usize = 32 * 1024;
+
+/// Whether `condition` is a truth value that one row's columns decide: no aggregate or subquery,
+/// and no function that needs its statement, as `now()` does for the time it started.
+pub(crate) fn is_row_condition(condition: &Expr, schema: &DFSchema) -> bool {
+    is_row_value(condition)
+        && matches!(
+            condition.get_type(schema),
+            Ok(DataType::Boolean | DataType::Null)
+        )
+}
+
+/// Whether one row's columns decide `value`, as [`is_row_condition`] says.
+pub(crate) fn is_row_value(value: &Expr) -> bool {
+    let statement_only = value.exists(|expr| {
+        Ok(match expr {
+            Expr::AggregateFunction(_)
+            | Expr::WindowFunction(_)
+            | Expr::ScalarSubquery(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::OuterReferenceColumn(..)
+            | Expr::Placeholder(_)
+            | Expr::GroupingSet(_)
+            | Expr::Unnest(_) => true,
+            Expr::ScalarFunction(call) => call.func.signature().volatility != Volatility::Immutable,
+            _ => false,
+        })
+    });
+    matches!(statement_only, Ok(false))
+}
+
+/// Whether a value of `data_type` can take more bytes than what it was cast from: a null fills a
+/// fixed size.
+fn pads_values(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::FixedSizeBinary(_) => true,
+        DataType::List(item) | DataType::LargeList(item) => pads_values(item.data_type()),
+        DataType::Dictionary(_, values) => pads_values(values),
+        other => other.is_nested(),
+    }
+}
+
+/// Whether `values`, if floats, hold both zeros.
+fn hold_both_zeros(values: &ArrayRef) -> bool {
+    if !values.data_type().is_floating() {
+        return false;
+    }
+    let Ok(values) = cast(values, &DataType::Float64) else {
+        return true;
+    };
+    let zeros = |negative: bool| {
+        let mut values = values.as_primitive::<Float64Type>().iter().flatten();
+        values.any(|value| value == 0.0 && value.is_sign_negative() == negative)
+    };
+    zeros(true) && zeros(false)
+}
+
+/// Whether evaluating the node `expr` takes time in line with the bytes it reads. A pattern is
+/// compiled first, and a function can make any amount of text or work of a short value.
+fn is_plain(expr: &Expr) -> bool {
+    match expr {
+        // Copied whole for each row.
+        Expr::Literal(value, _) => !value.data_type().is_nested(),
+        Expr::Cast(cast) => !pads_values(cast.field.data_type()),
+        Expr::TryCast(cast) => !pads_values(cast.field.data_type()),
+        Expr::Column(_)
+        | Expr::Not(_)
+        | Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::Between(_) => true,
+        // Unless the whole list is literals, a tested literal is copied for each row.
+        Expr::InList(list) => !matches!(*list.expr, Expr::Literal(..)),
+        Expr::BinaryExpr(binary) => matches!(
+            binary.op,
+            Operator::And
+                | Operator::Or
+                | Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::Plus
+                | Operator::Minus
+                | Operator::Multiply
+                | Operator::Divide
+                | Operator::Modulo
+        ),
+        // Compares each element of the row's list once.
+        Expr::ScalarFunction(call) => call.func.name() == ARRAY_HAS,
+        _ => false,
+    }
+}
 
 /// A window reads twice the rows the walk expects to need, so it usually holds the page at once.
 pub(crate) const WINDOW_MARGIN: f64 = 2.0;
@@ -415,11 +527,7 @@ impl SupertableReader {
         for conjunct in split_conjunction(&filter) {
             match conjunct {
                 Expr::Literal(ScalarValue::Boolean(Some(true)), _) => {}
-                Expr::Literal(value, _)
-                    if value.is_null() || *value == ScalarValue::Boolean(Some(false)) =>
-                {
-                    keeps_none = true;
-                }
+                _ if keeps_no_row(conjunct) => keeps_none = true,
                 _ if single_range(from_ref(conjunct), &column, &range_cols).is_some() => {
                     bounds.push(conjunct.clone());
                 }
@@ -675,15 +783,15 @@ impl SupertableReader {
     }
 
     /// Which of `hits` `condition` keeps, evaluated over the hits' rows (only the columns it
-    /// names). The rows are reserved against the connection's memory budget; over it, the query is
-    /// refused.
+    /// names), and the bytes of those rows. They are reserved against the connection's memory
+    /// budget; over it, the query is refused.
     ///  - `None` when it cannot run outside a statement (a subquery, a statement-only function).
     ///  - `None` when it names a column the table does not store.
     pub(crate) async fn kept_by(
         &self,
         hits: &[SuperfileHit],
         condition: &Expr,
-    ) -> Result<Option<Vec<bool>>, QueryError> {
+    ) -> Result<Option<(Vec<bool>, usize)>, QueryError> {
         let stored = self.manifest().stored_schema();
         let mut names: Vec<String> = condition
             .column_refs()
@@ -697,11 +805,12 @@ impl SupertableReader {
         }
         let projection: Vec<&str> = names.iter().map(String::as_str).collect();
         let rows = resolve_hits_named(self, hits, Some(&projection)).await?;
+        let bytes = rows.get_array_memory_size();
         let _held = self
             .manifest()
             .options
             .connection_memory_budget
-            .try_reserve(rows.get_array_memory_size())
+            .try_reserve(bytes)
             .map_err(|over| {
                 QueryError::OverBudget(format!(
                     "while the top-k walk checks a window of rows, {over}"
@@ -725,32 +834,40 @@ impl SupertableReader {
         ) else {
             return Ok(None);
         };
-        // Up to a window of rows: run it on the reader pool, and count its time as the query's.
-        let (kept, ns) = run_on_pool(
-            Some(&self.manifest().options.reader_pool),
-            "sorted search condition",
-            move || {
-                timed_section(|| {
-                    let kept = predicate
-                        .evaluate(&rows)
-                        .and_then(|v| v.into_array(rows.num_rows()))
-                        .ok()?;
-                    let kept = kept.as_boolean_opt()?;
-                    // A row the condition leaves unknown (nulls) is not kept, as in a WHERE.
-                    Some(
-                        (0..kept.len())
-                            .map(|i| kept.is_valid(i) && kept.value(i))
-                            .collect::<Vec<bool>>(),
-                    )
-                })
-            },
-        )
-        .await
-        .map_err(QueryError::internal)?;
+        let (mut nodes, mut plain) = (0usize, true);
+        let _ = coerced.apply(|expr| {
+            nodes += 1;
+            plain &= is_plain(expr);
+            Ok(TreeNodeRecursion::Continue)
+        });
+        // Its time is counted as the query's.
+        let evaluate = move || {
+            timed_section(|| {
+                let kept = predicate
+                    .evaluate(&rows)
+                    .and_then(|v| v.into_array(rows.num_rows()))
+                    .ok()?;
+                let kept = kept.as_boolean_opt()?;
+                // A row the condition leaves unknown (nulls) is not kept, as in a WHERE.
+                Some(
+                    (0..kept.len())
+                        .map(|i| kept.is_valid(i) && kept.value(i))
+                        .collect::<Vec<bool>>(),
+                )
+            })
+        };
+        let (kept, ns) = if plain && bytes.saturating_mul(nodes) < POOL_MIN_CONDITION_BYTES {
+            evaluate()
+        } else {
+            let pool = &self.manifest().options.reader_pool;
+            run_on_pool(Some(pool), "sorted search condition", evaluate)
+                .await
+                .map_err(QueryError::internal)?
+        };
         if let Some(stats) = &self.op_stats {
             stats.add_kernel_cpu_ns(ns);
         }
-        Ok(kept)
+        Ok(kept.map(|kept| (kept, bytes)))
     }
 
     /// The first `k` rows `filter` keeps in its column's order: the interval read from the range
@@ -866,7 +983,7 @@ impl SupertableReader {
             let hits: Vec<SuperfileHit> = read.iter().map(|(_, hit)| *hit).collect();
             let kept = match hits.is_empty() {
                 true => Vec::new(),
-                false => match self.kept_by(&hits, rest).await? {
+                false => match self.kept_by(&hits, rest).await?.map(|(kept, _)| kept) {
                     Some(kept) => kept,
                     None => return Ok(None),
                 },
@@ -943,6 +1060,191 @@ impl SupertableReader {
         }
     }
 
+    /// `names` of the rows `hits`, read in `groups` and reserved against the
+    /// connection's memory budget: over it, the query is refused. `None` once
+    /// the groups pass their limit.
+    async fn held_rows(
+        &self,
+        hits: &[SuperfileHit],
+        names: &[&str],
+        mut groups: RowGroups,
+    ) -> Result<Option<(RecordBatch, Reservation)>, QueryError> {
+        let (mut read, mut bytes, mut unread) = (Vec::new(), 0, hits);
+        while !unread.is_empty() {
+            let hits = groups.next_of(&mut unread);
+            let rows = resolve_hits_named(self, hits, Some(names)).await?;
+            let of_group = rows.get_array_memory_size();
+            if groups.passes_limit(hits.len(), of_group) {
+                return Ok(None);
+            }
+            bytes += of_group;
+            read.push(rows);
+        }
+        let rows = match read.as_slice() {
+            [rows] => rows.clone(),
+            read => concat_batches(&read[0].schema(), read).map_err(QueryError::internal)?,
+        };
+        let held = self
+            .manifest()
+            .options
+            .connection_memory_budget
+            .try_reserve(bytes + size_of_val(hits))
+            .map_err(|over| {
+                QueryError::OverBudget(format!(
+                    "while the rows of a page or group are held, {over}"
+                ))
+            })?;
+        Ok(Some((rows, held)))
+    }
+
+    /// `columns`, one or more of the scan's, of every live row `predicate` keeps,
+    /// in the scan's types. `None` when it keeps more than `most`, a kept file is
+    /// not at hand ([`Self::at_hand`]) or the walk cannot answer, before any of
+    /// `columns` is read; or when their values pass the limit a walk holds.
+    pub(crate) async fn every_row_where(
+        &self,
+        predicate: &Expr,
+        most: usize,
+        columns: &SchemaRef,
+    ) -> Result<Option<EveryRow>, QueryError> {
+        let names: Vec<&str> = columns.fields().iter().map(|f| f.name().as_str()).collect();
+        let stored = self.manifest().stored_schema();
+        if names.is_empty() || names.iter().any(|n| stored.field_with_name(n).is_err()) {
+            return Ok(None);
+        }
+        // Decline a larger table before its rows are listed.
+        let holds_more = |files: &[Arc<SuperfileEntry>]| {
+            files.iter().map(|file| file.n_docs).sum::<u64>() > most as u64
+        };
+        let files = self.manifest().complete_flat_superfiles();
+        if is_true(predicate) && files.is_none_or(holds_more) {
+            return Ok(None);
+        }
+        let walked = self
+            .walked_hits(predicate, most.saturating_add(1), AlsoRead::ToGroup(&names))
+            .await?;
+        let Some(WalkedHits {
+            hits,
+            groups,
+            pruned,
+        }) = walked
+        else {
+            return Ok(None);
+        };
+        if hits.len() > most {
+            return Ok(None);
+        }
+        if hits.is_empty() {
+            return Ok(Some(EveryRow {
+                rows: RecordBatch::new_empty(Arc::clone(columns)),
+                pruned,
+                _held: None,
+            }));
+        }
+        let Some((rows, held)) = self.held_rows(&hits, &names, groups).await? else {
+            return Ok(None);
+        };
+        let typed = rows
+            .columns()
+            .iter()
+            .zip(columns.fields())
+            .map(|(values, field)| as_scan_type(values, field.data_type()))
+            .collect::<Result<_, _>>()
+            .map_err(QueryError::DataFusion)?;
+        Ok(Some(EveryRow {
+            rows: RecordBatch::try_new(Arc::clone(columns), typed).map_err(QueryError::internal)?,
+            pruned,
+            _held: Some(held),
+        }))
+    }
+
+    /// The first `k` live rows `predicate` keeps, by `order`: every row it keeps
+    /// ([`Self::rows_where_hits`]), sorted on its sort columns alone, equal rows
+    /// in the order the walk finds them. `None` when
+    /// that walk cannot answer or a kept file is not at hand
+    /// ([`Self::at_hand`]), as the walk reads the filter's, the sort's and the
+    /// output's columns one after the other.
+    async fn sorted_rows_where_hits(
+        &self,
+        predicate: &Expr,
+        order: &[SortKey],
+        k: usize,
+    ) -> Result<Option<WalkedHits>, QueryError> {
+        let names: Vec<&str> = order.iter().map(|key| key.column.as_str()).collect();
+        let every = if k == 0 { 0 } else { usize::MAX };
+        let Some(walked) = self
+            .walked_hits(predicate, every, AlsoRead::ToSort(&names))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let hits = &walked.hits;
+        if hits.is_empty() {
+            return Ok(Some(walked));
+        }
+        let schemas = self.sql_schemas();
+        let is_fixed = |name: &&str| {
+            let column = schemas.scan_column(name);
+            column.is_some_and(|at| fixed_width(schemas.scan().field(at).data_type()).is_some())
+        };
+        let groups = match names.iter().all(is_fixed) {
+            true => RowGroups::WHOLE,
+            false => walked.groups,
+        };
+        let Some((rows, _held)) = self.held_rows(hits, &names, groups).await? else {
+            return Ok(None);
+        };
+        let mut columns: Vec<SortColumn> = rows
+            .columns()
+            .iter()
+            .zip(order)
+            .map(|(values, key)| SortColumn {
+                values: Arc::clone(values),
+                options: Some(key.options),
+            })
+            .collect();
+        columns.push(SortColumn {
+            values: Arc::new(UInt32Array::from_iter_values(0..hits.len() as u32)),
+            options: None,
+        });
+        // A plan drops the sort by a float column its condition leaves only
+        // zeros. A sort parts the two, so a page with both is the statement's.
+        let filtered: Vec<ArrayRef> = {
+            let named = predicate.column_refs();
+            let is_named = |name: &str| named.iter().any(|column| column.name == name);
+            rows.columns()
+                .iter()
+                .zip(&names)
+                .filter(|(_, name)| is_named(name))
+                .map(|(values, _)| Arc::clone(values))
+                .collect()
+        };
+        let sort = move || {
+            timed_section(|| {
+                (!filtered.iter().any(hold_both_zeros))
+                    .then(|| lexsort_to_indices(&columns, Some(k)))
+            })
+        };
+        let (first, ns) = if rows.get_array_memory_size() < POOL_MIN_CONDITION_BYTES {
+            sort()
+        } else {
+            let pool = &self.manifest().options.reader_pool;
+            run_on_pool(Some(pool), "page sort", sort)
+                .await
+                .map_err(QueryError::internal)?
+        };
+        if let Some(stats) = &self.op_stats {
+            stats.add_kernel_cpu_ns(ns);
+        }
+        let Some(first) = first else {
+            return Ok(None);
+        };
+        let first = first.map_err(QueryError::internal)?;
+        let hits = first.values().iter();
+        let hits = hits.map(|&at| walked.hits[at as usize]).collect();
+        Ok(Some(WalkedHits { hits, ..walked }))
+    }
+
     /// Sync [`Self::sorted_hits_async`] through the sync→async bridge.
     pub(crate) fn sorted_hits(
         &self,
@@ -1012,8 +1314,8 @@ impl Supertable {
         ])
     }
 
-    /// The first `k` live rows `predicate` keeps, in the order `SELECT …
-    /// WHERE predicate LIMIT k` reads them with no `ORDER BY`, without
+    /// The first `k` live rows `predicate` keeps, by `order` or, without one, in
+    /// the order `SELECT … WHERE predicate LIMIT k` reads them, without
     /// planning a statement (see [`SupertableReader::rows_where_hits`]), as
     /// `projection`'s columns. `reader` is pinned by the caller, which has
     /// already applied the table's freshness check. `None` when the walk
@@ -1022,18 +1324,32 @@ impl Supertable {
         &self,
         reader: &SupertableReader,
         predicate: &Expr,
+        order: &[SortKey],
         k: usize,
         projection: &[&str],
     ) -> Result<Option<Vec<RecordBatch>>, QueryError> {
         debug!(k, "rows_where");
-        let Some(hits) = reader.rows_where_hits(predicate, k).await? else {
+        let walked = match order.is_empty() {
+            true => reader.rows_where_hits(predicate, k).await?,
+            false => reader.sorted_rows_where_hits(predicate, order, k).await?,
+        };
+        let Some(WalkedHits { hits, pruned, .. }) = walked else {
             return Ok(None);
         };
         let rows = resolve_hits_named(reader, &hits, Some(projection))
             .instrument(detail_span!("search.resolve", hits = hits.len()))
             .await?;
+        reader.count_pruning(&pruned);
         Ok(Some(vec![rows]))
     }
+}
+
+/// What [`SupertableReader::every_row_where`] read.
+pub(crate) struct EveryRow {
+    pub(crate) rows: RecordBatch,
+    /// The pruning before the walk, for the reader to count once it answers.
+    pub(crate) pruned: Arc<OpStatsCollector>,
+    _held: Option<Reservation>,
 }
 
 /// The SQL over `table` that answers [`Supertable::sorted_search`] where the
@@ -1076,13 +1392,17 @@ pub(crate) fn quote(name: &str) -> String {
 mod tests {
     use std::{cell::Cell, cmp::Ordering, iter::repeat_n, sync::Arc};
 
-    use arrow::compute::cast;
     use arrow_array::{
         Array, Decimal128Array, Float32Array, Float64Array, Int64Array, StringArray,
         TimestampMillisecondArray,
     };
-    use arrow_schema::{DataType, Field, Schema, TimeUnit};
-    use datafusion::prelude::{col, lit};
+    use arrow_schema::{Field, Schema, TimeUnit};
+    use datafusion::{
+        functions::string::expr_fn::repeat,
+        functions_nested::expr_fn::array_has,
+        logical_expr::{binary_expr, try_cast},
+        prelude::{col, lit},
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -1917,7 +2237,7 @@ mod tests {
                     .block_on(reader.kept_by(&hits, &costly))
                     .expect("kept_by")
             });
-            assert!(kept.expect("evaluated").iter().all(|kept| *kept));
+            assert!(kept.expect("evaluated").0.iter().all(|kept| *kept));
             reported += stats.kernel_cpu_ns;
         }
         assert!(alone > 0, "{CPU_RUNS} evaluations take no CPU");
@@ -1925,6 +2245,37 @@ mod tests {
             reported >= alone / CPU_SHARE_FLOOR,
             "checks report {reported} ns of a condition taking {alone} ns"
         );
+    }
+
+    /// A condition is plain when all its nodes compare what they read, and not
+    /// when it calls a function or compiles a pattern, however few its rows.
+    #[test]
+    fn a_condition_that_calls_a_function_or_a_pattern_is_not_plain() {
+        let plain = |condition: &Expr| !condition.exists(|e| Ok(!is_plain(e))).expect("walk");
+        let word = || col("word");
+        let list = ScalarValue::List(ScalarValue::new_list_nullable(
+            &["a".into(), ScalarValue::Utf8(None)],
+            &DataType::Utf8,
+        ));
+        for condition in [
+            col("n").is_not_null().and(col("n").between(lit(1), lit(9))),
+            word().in_list(vec![lit("a"), lit("b")], true),
+            word().eq(lit("a")).or(array_has(col("words"), lit("a"))),
+            try_cast(word(), DataType::Int64).is_not_null(),
+        ] {
+            assert!(plain(&condition), "{condition}");
+        }
+        for condition in [
+            repeat(word(), lit(1_000_000)).eq(lit("a")),
+            array_has(col("words"), repeat(word(), lit(9))),
+            array_has(lit(list), word()),
+            try_cast(word(), DataType::FixedSizeBinary(1_000_000)).is_not_null(),
+            lit("a").in_list(vec![word(), lit("b")], false),
+            word().like(lit("%a%")),
+            binary_expr(word(), Operator::RegexMatch, lit("(a{50}){200}")),
+        ] {
+            assert!(!plain(&condition), "{condition}");
+        }
     }
 
     /// 2^24 + 1 is the first integer a `Float32` cannot hold: the floats around it are two apart.

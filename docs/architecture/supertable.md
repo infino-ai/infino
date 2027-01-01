@@ -796,6 +796,66 @@ predicate's columns over every row the statistics keep.
 Prefix search stops at the widening and takes only that tier: its term
 set is known per superfile, not per query.
 
+### Direct reads
+
+Planning a statement can cost more than reading its rows. Three shapes over
+one table are therefore tried without a plan: a page
+(`SELECT columns [WHERE …] [ORDER BY columns] LIMIT k`), a `COUNT(*)`, and
+groups or totals
+(`SELECT keys, aggregates [WHERE …] [GROUP BY keys] [ORDER BY outputs] [LIMIT k]`).
+Groups with no order and no limit of their own may also be a named derived
+table, as in `SELECT * FROM (groups) d [ORDER BY values] [LIMIT k]`.
+A key may be any expression over one row's columns, and the aggregates are
+`COUNT`, `SUM`, `MIN`, `MAX` and `AVG`, with `DISTINCT` or `FILTER`.
+The superfiles are pruned as for any statement, and the rows come from:
+
+- the live rows of a small table, at most 4,096 after pruning;
+- the rows the term index finds for a `keyword` equality or `IN`, when it
+  counts few of them.
+
+A count under such a `keyword` condition comes from the term index alone,
+less the deleted rows.
+
+The direct read declines, and the statement is planned as usual, when:
+
+- the condition holds a subquery, a `text_match`, or anything else only a
+  planned statement runs;
+- the condition nests more than 64 expressions one inside another, as a
+  chain of 64 comparisons under `OR` does;
+- more rows than these would be read;
+- an ordered page meets a superfile that is not open here or on local
+  disk, so on object storage a page never reads more than its plan would;
+- an ordered page has more than 32,768 found rows to sort;
+- the columns to check or sort by hold over 4 MiB, or the connection's
+  memory budget has no room for them. A page with no order whose files are
+  not open here is not held to the 4 MiB;
+- the condition may fix a sort column to one value, which a plan then
+  leaves out of its sort;
+- groups or totals keep more than 4,096 rows, or an index finds more for them,
+  meet a superfile that is not open here, or read columns of more than 4 MiB;
+- groups are filtered by `HAVING`, or a key names no column;
+- groups are ordered by anything but an output's name or place, or, of a derived
+  table, by anything but values of its outputs;
+- a total has no condition, as the statistics answer it, or names no column
+  in its aggregates;
+- a `DISTINCT` aggregate reads a float, alone or inside a list or struct;
+- the table has more than 64 superfiles and no filter reads an index, for a
+  count, and for an ordered page or groups of more than 4,096 rows in all;
+- a count has to check rows, and the superfiles left after pruning are more
+  than 64, or hold over 256 KiB of the condition's columns when the count
+  reads all their rows.
+
+A total read directly is marked as nullable in the answer's schema. A planned
+one may not be, when statistics answer it.
+
+A page with no order stops at its last row. It may therefore return rows
+where a statement that reads on meets a value its condition cannot cast and
+fails.
+
+Rows with equal sort values have no order of their own, in a planned page
+or a direct one, so the next page may list them in another. Add a column
+with distinct values, such as `_id`, to page through them.
+
 ## Concurrency
 
 - **Reader/writer isolation.** Reads and writes do not block each

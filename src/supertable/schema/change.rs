@@ -824,7 +824,7 @@ mod tests {
     /// so nothing fails loudly when it goes stale: a rename would keep
     /// answering under the old name, and a drop would keep answering at all.
     #[test]
-    fn the_name_index_follows_every_change() {
+    fn the_name_and_id_indexes_follow_every_change() {
         let t = table();
         let before: Vec<String> = t.fields().iter().map(|f| f.name.clone()).collect();
         for name in &before {
@@ -865,6 +865,7 @@ mod tests {
             .expect("drop");
         assert_eq!(dropped.id_of("label"), None, "a dropped column is gone");
         assert!(dropped.field_named("label").is_none());
+        assert!(dropped.field_with_id(tag).is_none());
 
         // Every live column still answers, and answers for itself.
         for field in dropped.fields() {
@@ -872,6 +873,12 @@ mod tests {
                 dropped.field_named(&field.name).map(|f| f.id),
                 Some(field.id),
                 "{}: each name finds its own column",
+                field.name
+            );
+            assert_eq!(
+                dropped.field_with_id(field.id).map(|f| &f.name),
+                Some(&field.name),
+                "{}: each id finds its own column",
                 field.name
             );
         }

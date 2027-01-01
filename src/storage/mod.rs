@@ -510,6 +510,13 @@ pub trait StorageProvider: Send + Sync + fmt::Debug {
         Ok(Some((bytes, meta)))
     }
 
+    /// Whether the small object at `uri` still has `etag`, read on the calling
+    /// thread, which may block. Any doubt, or a backend with no such read, is
+    /// `false`: ask [`Self::get_if_none_match`] then.
+    fn has_etag_blocking(&self, _uri: &str, _etag: &str) -> bool {
+        false
+    }
+
     /// Range-fetch. `range.end` is exclusive.
     async fn get_range(&self, uri: &str, range: Range<u64>) -> Result<Bytes, StorageError>;
 
@@ -814,6 +821,10 @@ impl StorageProvider for PrefixedStorageProvider {
         self.inner
             .get_if_none_match(&self.prefixed(uri), etag)
             .await
+    }
+
+    fn has_etag_blocking(&self, uri: &str, etag: &str) -> bool {
+        self.inner.has_etag_blocking(&self.prefixed(uri), etag)
     }
 
     async fn get_range(

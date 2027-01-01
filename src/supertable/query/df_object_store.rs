@@ -36,7 +36,6 @@ use std::{fmt, ops::Range, sync::Arc};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use object_store::{
     Attributes, CopyOptions, Error as OsError, Extensions, GetOptions, GetRange, GetResult,
@@ -48,7 +47,7 @@ use object_store::{
 use crate::{
     runtime_metrics::op_stats::{self, OpStatsCollector},
     superfile::{CacheBlocks, CacheRoom, LazyByteSource, lazy_source::Source},
-    supertable::error::QueryError,
+    supertable::{error::QueryError, query::provider::LazyMap},
 };
 
 /// Fixed `last_modified` reported for every registered superfile.
@@ -82,10 +81,10 @@ pub(crate) struct SuperfileObjectStore {
     op_stats: Option<Arc<OpStatsCollector>>,
     /// One byte source per surviving superfile, keyed by the same path
     /// used to build the superfile's `PartitionedFile`.
-    sources: Arc<DashMap<ObjPath, Arc<dyn LazyByteSource>>>,
+    sources: Arc<LazyMap<ObjPath, Arc<dyn LazyByteSource>>>,
     /// The byte sources of files the scan opened when its streams reached them, each with the
     /// count of streams reading it: present only while one does (see [`StreamedSource`]).
-    streamed: Arc<DashMap<ObjPath, (Arc<dyn LazyByteSource>, usize)>>,
+    streamed: Arc<LazyMap<ObjPath, (Arc<dyn LazyByteSource>, usize)>>,
 }
 
 /// One stream's hold on a file's byte source in a [`SuperfileObjectStore`]. The last one to drop
@@ -125,8 +124,8 @@ impl SuperfileObjectStore {
     pub(crate) fn new() -> Self {
         Self {
             op_stats: op_stats::current(),
-            sources: Arc::new(DashMap::new()),
-            streamed: Arc::new(DashMap::new()),
+            sources: Arc::default(),
+            streamed: Arc::default(),
         }
     }
 

@@ -352,7 +352,10 @@ mod tests {
                 ctx.sql(&set).await.expect("set");
             }
         });
-        st.register_into(&ctx, "t", false, None).expect("register");
+        st.reader()
+            .expect("reader")
+            .register_into(&ctx, "t", false, None)
+            .expect("register");
         ctx
     }
 

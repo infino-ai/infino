@@ -335,7 +335,7 @@ impl ScanReadAhead {
             columns: BTreeSet::new(),
             decoding: false,
             admitted: None,
-            file_schema: None,
+            file_schema: file.arrow_schema.clone().map(Some),
             file,
         }
     }
@@ -741,8 +741,9 @@ pub(crate) struct ReadAhead {
     /// The row groups the filter admits as it stands, with the filter's
     /// generation they were worked out at ([`ReadAhead::admitted_now`]).
     admitted: Option<(u64, Vec<bool>)>,
-    /// The file's Arrow schema, parsed from its footer on first use: a top-k's
-    /// filter can change at every row group, and each change prunes again.
+    /// The file's Arrow schema: the one the scan holds, or else parsed from
+    /// the footer on first use. A top-k's filter can change at every row
+    /// group, and each change prunes again.
     file_schema: Option<Option<SchemaRef>>,
 }
 
@@ -978,9 +979,19 @@ impl ReadAhead {
             file,
             meta,
             order,
+            file_schema,
             ..
         } = self;
-        order.get_or_insert_with(|| planned_order(scan, file, meta))
+        order.get_or_insert_with(|| {
+            // Only a filter prunes by the schema.
+            let pruning = scan.predicate.get().and_then(|_| {
+                file_schema
+                    .get_or_insert_with(|| parsed_file_schema(meta))
+                    .as_ref()
+                    .and_then(|schema| scan.pruning(schema))
+            });
+            planned_order(file, meta, pruning)
+        })
     }
 
     /// The bytes of `ranges`, downloaded now and counted as read.
@@ -1391,9 +1402,14 @@ pub(crate) fn statistics_pruned(
 }
 
 /// The row groups `file` reads in this partition: the access plan, pruned by
-/// the row-group statistics, the page index and the partition's byte range,
-/// as DataFusion's opener prunes it after creating the reader.
-fn planned_order(scan: &ScanReadAhead, file: &PartitionedFile, meta: &ParquetMetaData) -> Order {
+/// the row-group statistics and the page index (`pruning`, of the scan's
+/// filter) and by the partition's byte range, as DataFusion's opener prunes
+/// it after creating the reader.
+fn planned_order(
+    file: &PartitionedFile,
+    meta: &ParquetMetaData,
+    pruning: Option<(PruningPredicate, SchemaRef)>,
+) -> Order {
     let groups = meta.row_groups();
     let plan = file
         .extension::<ParquetAccessPlan>()
@@ -1401,7 +1417,6 @@ fn planned_order(scan: &ScanReadAhead, file: &PartitionedFile, meta: &ParquetMet
         .unwrap_or_else(|| ParquetAccessPlan::new_all(groups.len()));
     let file_meta = meta.file_metadata();
     let location = file.object_meta.location.as_ref();
-    let pruning = parsed_file_schema(meta).and_then(|schema| scan.pruning(&schema));
     let mut plan = match &pruning {
         Some(pruning) => statistics_pruned(plan, meta, pruning, location),
         None => plan,
@@ -1913,7 +1928,7 @@ mod tests {
             arrow_reader::{RowSelection, RowSelector},
             async_reader::AsyncFileReader,
         },
-        file::metadata::ParquetMetaData,
+        file::metadata::{FileMetaData, KeyValue, ParquetMetaData, ParquetMetaDataBuilder},
     };
     use tokio::{spawn, task::yield_now, time::timeout};
 
@@ -3517,5 +3532,39 @@ mod tests {
         );
         drop(late);
         assert_eq!(budget.used(), 0);
+    }
+
+    /// A file handed over with its Arrow schema is planned by it: the footer's own copy, unreadable
+    /// here, is never parsed.
+    #[test]
+    fn a_file_handed_its_schema_is_planned_without_parsing_the_footers() {
+        let (_superfile, store, path, meta) = setup(false);
+        let own = meta.file_metadata();
+        let unreadable = FileMetaData::new(
+            own.version(),
+            own.num_rows(),
+            None,
+            Some(vec![KeyValue::new(
+                "ARROW:schema".to_string(),
+                "unreadable".to_string(),
+            )]),
+            own.schema_descr_ptr(),
+            own.column_orders().cloned(),
+        );
+        let meta = Arc::new(
+            ParquetMetaDataBuilder::new(unreadable)
+                .set_row_groups(meta.row_groups().to_vec())
+                .build(),
+        );
+        let budget = ConnectionMemoryBudget::measured();
+        // `a < 2000` keeps row groups 0 and 1 only.
+        let kept = (2 * ROWS_PER_GROUP) as i64;
+        let file = partitioned(&path, &meta, None, None).with_arrow_schema(schema());
+        let mut reader =
+            scan(&store, &budget, &[col("a").lt(lit(kept))]).reader(file, Arc::clone(&meta));
+        let planned: Vec<bool> = (0..GROUPS)
+            .map(|rg| reader.order().plan.should_scan(rg))
+            .collect();
+        assert_eq!(planned, (0..GROUPS).map(|rg| rg < 2).collect::<Vec<_>>());
     }
 }
