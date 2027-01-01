@@ -40,15 +40,15 @@ Both. The open-source engine runs in your process as a library, with no daemon t
 
 ## What languages can I use it from?
 
-Rust, Python, and Node.js. See the language and package table in the [README](README.md) and the [quickstart](https://infino.ai/docs/quickstart).
+Rust, Python, and Node.js. See the language and package table in the [README](../README.md) and the [quickstart](https://infino.ai/docs/quickstart).
 
 ## How fast is it?
 
-Infino's own recorded latency and throughput numbers, with the exact hardware and how to reproduce them, live in [benches/README.md](benches/README.md) and are summarized in the Performance section of the [README](README.md). Comparisons against other engines are shown in the README's "Against other engines" section, which links the public benchmark boards.
+Infino's own recorded latency and throughput numbers, with the exact hardware and how to reproduce them, live in [benches/README.md](../benches/README.md) and are summarized in the Performance section of the [README](../README.md). Comparisons against other engines are shown in the README's "Against other engines" section, which links the public benchmark boards.
 
 ## What are the limitations?
 
-Infino is append-first and commit-oriented rather than a transactional row store, and warm queries assume a filled cache. The current limitations are listed in the Limitations section of the [README](README.md). See also [comparisons.md](comparisons.md) for where a different tool is the better fit.
+Infino is append-first and commit-oriented rather than a transactional row store, and warm queries assume a filled cache. The current limitations are listed in the Limitations section of the [README](../README.md). See also [comparisons.md](comparisons.md) for where a different tool is the better fit.
 
 ## What is the license?
 
@@ -56,4 +56,4 @@ Apache-2.0.
 
 ## How do I get started?
 
-Install the binding for your language and follow the [quickstart](https://infino.ai/docs/quickstart): connect, create a table, append rows, and run your first search. The [README](README.md) has a copy-paste example.
+Install the binding for your language and follow the [quickstart](https://infino.ai/docs/quickstart): connect, create a table, append rows, and run your first search. The [README](../README.md) has a copy-paste example.
