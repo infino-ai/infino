@@ -109,6 +109,10 @@ pub(crate) struct MeteredExec {
     /// `JsonPathsIntoScan` moves a JSON function call on one of them into
     /// the scan, where each file reads it from its typed column.
     typed_json: Option<Arc<[String]>>,
+    /// The column whose values (an equality, an `IN` or an `OR` of them) the scan below
+    /// estimates at the rows the table counts for them: `CountedValuesFilter` keeps the filter
+    /// above from cutting them again.
+    counted_values: Option<Arc<str>>,
 }
 
 impl MeteredExec {
@@ -128,6 +132,7 @@ impl MeteredExec {
             limits: Limits::Pass,
             note: None,
             typed_json: None,
+            counted_values: None,
         }
     }
 
@@ -155,6 +160,7 @@ impl MeteredExec {
             limits: Limits::Refuse,
             note: None,
             typed_json: None,
+            counted_values: None,
         }
     }
 
@@ -181,6 +187,17 @@ impl MeteredExec {
     /// if any.
     pub(crate) fn typed_json(&self) -> Option<&[String]> {
         self.typed_json.as_deref()
+    }
+
+    /// This meter, over a scan that estimates some values of `column` at their counted rows.
+    pub(crate) fn with_counted_values(mut self, column: Option<Arc<str>>) -> Self {
+        self.counted_values = column;
+        self
+    }
+
+    /// The column whose values the scan below estimates at their counted rows, if any.
+    pub(crate) fn counted_values(&self) -> Option<&str> {
+        self.counted_values.as_deref()
     }
 
     /// This meter, showing `note` after its name in `EXPLAIN`.
@@ -258,6 +275,7 @@ impl MeteredExec {
             limits: self.limits,
             note: self.note.clone(),
             typed_json: self.typed_json.clone(),
+            counted_values: self.counted_values.clone(),
         }
     }
 }

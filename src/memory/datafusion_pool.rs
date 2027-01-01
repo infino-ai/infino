@@ -49,7 +49,8 @@ use datafusion::{
     },
     physical_optimizer::{
         PhysicalOptimizerRule, aggregate_statistics::AggregateStatistics,
-        optimizer::PhysicalOptimizer, projection_pushdown::ProjectionPushdown,
+        join_selection::JoinSelection, optimizer::PhysicalOptimizer,
+        projection_pushdown::ProjectionPushdown,
     },
     prelude::{SessionConfig, SessionContext},
 };
@@ -61,6 +62,7 @@ use crate::{
     supertable::{
         query::{
             aggregate_statistics::AggregateStatisticsWithoutJoins,
+            counted_values_filter::CountedValuesFilter,
             filter_in_scan::FilterIntoCachedScan,
             id_order::IdOrderUnderTopK,
             join_build_size::{RightSizeJoinBuild, RightSizeSortInput},
@@ -327,6 +329,9 @@ pub(crate) fn budgeted_session_context(
     //  - `IdOrderUnderTopK` next, on the scans `RowFilterUnderTopK` left as
     //    scans of kept columns, so the filter pushdown that hands a top-k's
     //    bound to the scan finds it already reading in id order.
+    //  - `CountedValuesFilter` right before DataFusion's `JoinSelection`,
+    //    which picks the side to hash from the filters' estimates, so a
+    //    filter does not cut again the rows a scan counted for an `IN`.
     //  - `RestoreRequirements` right after DataFusion's first projection
     //    pushdown, which can leave a sort without a column it needs.
     //  - `RightSizeJoinBuild` after DataFusion's, for two reasons: its node
@@ -375,6 +380,14 @@ pub(crate) fn budgeted_session_context(
         DataFusionError::Internal(format!("no optimizer rule is named {}", pushdown.name()))
     })?;
     rules.insert(pushed + 1, Arc::new(RestoreRequirements));
+    let selection = JoinSelection::new();
+    let selecting = rules
+        .iter()
+        .position(|rule| rule.name() == selection.name());
+    let selecting = selecting.ok_or_else(|| {
+        DataFusionError::Internal(format!("no optimizer rule is named {}", selection.name()))
+    })?;
+    rules.insert(selecting, Arc::new(CountedValuesFilter));
     rules.insert(0, Arc::new(RowFilterUnderTopK::new(Arc::clone(budget))));
     rules.insert(1, Arc::new(IdOrderUnderTopK));
     let bounds_pushed = rules

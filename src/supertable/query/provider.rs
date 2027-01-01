@@ -1996,36 +1996,26 @@ impl SupertableProvider {
         (!common).then_some(exact)
     }
 
-    /// The column and the table's rows holding its value when `filter` is `keyword_column =
-    /// 'value'` on a column whose values the table counts ([`Self::exact_value_counts`]),
-    /// deleted rows included. `None` for any other filter: a `text_match` on the column is
-    /// answered by the same postings, but the filter above the scan applies its own guess to
-    /// it, so a count would be cut again.
-    fn keyword_equality_rows<'a>(&self, filter: &'a Expr) -> Option<(&'a str, u64)> {
-        let Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Eq,
-            right,
-        }) = filter
-        else {
-            return None;
-        };
-        let ((Expr::Column(column), Expr::Literal(value, _))
-        | (Expr::Literal(value, _), Expr::Column(column))) = (left.as_ref(), right.as_ref())
-        else {
-            return None;
-        };
-        let needle = scalar_str(value)?;
-        if !is_keyword_column(&self.manifest, &column.name) {
+    /// The column, the number of values and the table's rows holding them when `filter` keeps a
+    /// `keyword` column whose values the table counts ([`Self::exact_value_counts`]) to some
+    /// values (see [`string_values_of`]), deleted rows included. `None` for any other filter: a
+    /// `text_match` on the column is answered by the same postings, but the filter above the
+    /// scan applies its own guess to it, so a count would be cut again.
+    fn keyword_values_rows<'a>(&self, filter: &'a Expr) -> Option<(&'a str, usize, u64)> {
+        let (column, mut values) = string_values_of(filter)?;
+        if !is_keyword_column(&self.manifest, column) {
             return None;
         }
-        let counts = self.exact_value_counts(&column.name)?;
+        let counts = self.exact_value_counts(column)?;
+        values.sort_unstable();
+        values.dedup();
         let rows = counts
             .entries()
             .iter()
-            .find(|(counted, _)| scalar_str(counted) == Some(needle))
-            .map_or(0, |(_, rows)| *rows);
-        Some((&column.name, rows))
+            .filter(|(counted, _)| scalar_str(counted).is_some_and(|value| values.contains(&value)))
+            .map(|(_, rows)| rows)
+            .sum();
+        Some((column, values.len(), rows))
     }
 
     /// [`dictionary_walk_pays`] for `column`, judged once and kept (see `dictionary_walks`).
@@ -6030,6 +6020,51 @@ fn exact_limit_rows(
     }
 }
 
+/// The column and the string values `filter` keeps it to: `column = 'value'`, `column IN
+/// ('a', 'b')`, or an `OR` of those on one column. `None` for any other filter.
+fn string_values_of(filter: &Expr) -> Option<(&str, Vec<&str>)> {
+    match filter {
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        }) => match (left.as_ref(), right.as_ref()) {
+            (Expr::Column(column), Expr::Literal(value, _))
+            | (Expr::Literal(value, _), Expr::Column(column)) => {
+                Some((&column.name, vec![scalar_str(value)?]))
+            }
+            _ => None,
+        },
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Or,
+            right,
+        }) => {
+            let (column, mut values) = string_values_of(left)?;
+            let (other, more) = string_values_of(right)?;
+            (column == other).then(|| {
+                values.extend(more);
+                (column, values)
+            })
+        }
+        Expr::InList(list) if !list.negated => {
+            let Expr::Column(column) = list.expr.as_ref() else {
+                return None;
+            };
+            let values = list
+                .list
+                .iter()
+                .map(|item| match item {
+                    Expr::Literal(value, _) => scalar_str(value),
+                    _ => None,
+                })
+                .collect::<Option<Vec<&str>>>()?;
+            Some((&column.name, values))
+        }
+        _ => None,
+    }
+}
+
 /// The distinct values expected among `kept` of a column's `rows` rows, its `distinct` values
 /// spread evenly: a value is missed when none of its `rows / distinct` rows is kept, with odds
 /// `(1 - kept / rows)^(rows / distinct)`, taken through `ln_1p` so a small share keeps its
@@ -7655,6 +7690,8 @@ impl TableProvider for SupertableProvider {
         // The live rows the scan hands on: a file's candidates where the index narrowed it, its
         // live rows elsewhere. The row count its statistics give the planner (see `scan_stats`).
         let mut emitted_rows: u64 = 0;
+        // The rows of the files the scan reads whole, deleted rows included.
+        let mut whole_rows: u64 = 0;
         let mut planned = superfiles.iter();
         for (entry, scan_opens) in all_survivors.iter().zip(&scan_opens) {
             // A file the scan opens is handed whole, sized from the manifest, with the row
@@ -7664,6 +7701,7 @@ impl TableProvider for SupertableProvider {
                     .as_ref()
                     .map_or(0, |deletes| deletes.tombstones.len());
                 emitted_rows += entry.n_docs.saturating_sub(deleted);
+                whole_rows += entry.n_docs;
                 let Some(offsets) = entry.subsection_offsets.as_ref() else {
                     return Err(DataFusionError::Internal(
                         "a scan was left a file whose size the manifest does not record".into(),
@@ -7697,7 +7735,10 @@ impl TableProvider for SupertableProvider {
             };
             emitted_rows += match &seg.candidates {
                 Some(candidates) => candidates.len() - candidates.intersection_len(&seg.tombstones),
-                None => entry.n_docs.saturating_sub(seg.tombstones.len()),
+                None => {
+                    whole_rows += entry.n_docs;
+                    entry.n_docs.saturating_sub(seg.tombstones.len())
+                }
             };
             // A range-indexed superfile's range is its row groups (see
             // `rows_end`); any other is handed whole.
@@ -7785,19 +7826,30 @@ impl TableProvider for SupertableProvider {
         // above, which applies its own default selectivity to this count, so
         // the plan's estimate can come out lower than the rows left.
         //
-        // One exception: on a scan that hands on every row of the table
-        // (every file whole, no deleted row), a lone equality that
-        // [`Self::keyword_equality_rows`] counts keeps exactly its value's
-        // rows, so the estimate is that count: DataFusion's guess for a string
-        // equality (rows over distinct values) is far off for a common value,
-        // and a join hashes the side it believes smaller. The column is held
-        // to one value and no NULL, so the filter above cuts nothing more for
-        // it. Every other column keeps the value's share of its NULLs and the
-        // distinct values its rows are expected to hold ([`distinct_among`]):
-        // capped at the rows, a column of many values would look like a value
-        // per row and DataFusion would cut a second conjunct on it to one row;
-        // scaled by the share, the conjunct would cut too little. Two such
-        // equalities, or a scan of part of the table, keep the estimate above.
+        // One exception: on a scan that reads every file whole, a lone filter
+        // that [`Self::keyword_values_rows`] counts keeps its values' rows,
+        // less the table's share of deleted rows, so the estimate is that
+        // count: DataFusion's guess for a string equality (rows over distinct
+        // values) is far off for a common value, and a join hashes the side it
+        // believes smaller. The column is held to those values and no NULL, so
+        // the filter above cuts nothing more for an equality, nor, through
+        // `CountedValuesFilter`, for an `IN` or an `OR`. Every other column keeps the share of its NULLs and the
+        // distinct values the kept rows are expected to hold
+        // ([`distinct_among`]): capped at the rows, a column of many values
+        // would look like a value per row and DataFusion would cut a second
+        // conjunct on it to one row; scaled by the share, the conjunct would
+        // cut too little. Two such filters, or a scan of part of the table,
+        // keep the estimate above.
+        let whole_table = self.manifest.complete_flat_superfiles().is_some()
+            && whole_rows == self.manifest.n_docs_total();
+        let counted = whole_table
+            .then(|| {
+                let mut counted = filters
+                    .iter()
+                    .filter_map(|filter| self.keyword_values_rows(filter));
+                counted.next().filter(|_| counted.next().is_none())
+            })
+            .flatten();
         let scan_stats = {
             let wanted = |name: &str| projected.as_ref().is_none_or(|set| set.contains(name));
             // Taken here, so what the derives copied goes with the fold.
@@ -7815,15 +7867,10 @@ impl TableProvider for SupertableProvider {
                     column.null_count = column.null_count.min(&rows);
                     column.distinct_count = column.distinct_count.min(&rows);
                 }
-                let mut equalities = filters
-                    .iter()
-                    .filter_map(|filter| self.keyword_equality_rows(filter));
-                if let Some((column, held)) = equalities.next()
-                    && equalities.next().is_none()
-                    && self.manifest.complete_flat_superfiles().is_some()
-                    && self.manifest.n_docs_total() == emitted_rows
-                {
-                    // On a scan of the whole table, `held` is at most `emitted_rows`.
+                if let Some((column, values, counted_rows)) = counted {
+                    let held = (u128::from(counted_rows) * u128::from(emitted_rows))
+                        .div_ceil(u128::from(whole_rows.max(1)))
+                        as u64;
                     let share = held as f64 / emitted_rows.max(1) as f64;
                     narrowed.num_rows = Precision::Inexact(held as usize);
                     for statistics in &mut narrowed.column_statistics {
@@ -7834,10 +7881,10 @@ impl TableProvider for SupertableProvider {
                             .map(|distinct| distinct_among(distinct, held, emitted_rows));
                     }
                     if let Ok(index) = self.schema.index_of(column)
-                        && let Some(equal) = narrowed.column_statistics.get_mut(index)
+                        && let Some(kept) = narrowed.column_statistics.get_mut(index)
                     {
-                        equal.null_count = Precision::Inexact(0);
-                        equal.distinct_count = Precision::Inexact(1.min(held as usize));
+                        kept.null_count = Precision::Inexact(0);
+                        kept.distinct_count = Precision::Inexact(values.min(held as usize));
                     }
                 }
                 narrowed
@@ -7928,6 +7975,7 @@ impl TableProvider for SupertableProvider {
         // deleted rows. `effective_limit` above pushes our own limit only
         // when there are no filters, for the same reason.
         let scan = DataSourceExec::from_data_source(config);
+        let counted_values: Option<Arc<str>> = counted.map(|(column, ..)| Arc::from(column));
         let meter = |scan: Arc<dyn ExecutionPlan>| {
             let op_stats = self.scan_store.op_stats();
             let meter = if filters.is_empty() {
@@ -7935,7 +7983,9 @@ impl TableProvider for SupertableProvider {
             } else {
                 MeteredExec::without_limit_pushdown(scan, op_stats)
             };
-            meter.with_note(walk_note.clone().or_else(|| self.scan_note.clone()))
+            meter
+                .with_note(walk_note.clone().or_else(|| self.scan_note.clone()))
+                .with_counted_values(counted_values.clone())
         };
         let typed_json: Arc<[String]> = self
             .manifest
@@ -18013,6 +18063,9 @@ pub(crate) mod tests {
     const COUNTED_SPARSE_EVERY: usize = 10;
     /// A value no row holds, within the column's range so no file is pruned for it.
     const COUNTED_ABSENT: &str = "medium";
+    /// The rows deleted from the start of the table: few enough that a value's live share of
+    /// its count is not a whole number, so rounding it up and keeping the count differ.
+    const COUNTED_DELETED: usize = 7;
     /// DataFusion's default selectivity (its `default_filter_selectivity`, 20%), applied once to
     /// the conjuncts it cannot estimate.
     const DEFAULT_FILTER_SELECTIVITY: f64 = 0.2;
@@ -18224,6 +18277,47 @@ pub(crate) mod tests {
             Precision::Inexact(warm.few).with_estimated_selectivity(1.0 / kept_values as f64),
             "{second}"
         );
+        // An `IN` or an `OR` of values keeps their rows together, and the filter above keeps the
+        // scan's estimate for them (`CountedValuesFilter`).
+        let hot_or_warm = hot.few + warm.few;
+        for sql in [
+            "SELECT n FROM supertable WHERE few IN ('hot', 'warm')",
+            "SELECT n FROM supertable WHERE few = 'hot' OR few = 'warm'",
+        ] {
+            let plan = prepared_plan_of(&reader, sql);
+            assert_eq!(
+                filtered_rows(&plan),
+                Precision::Inexact(hot_or_warm),
+                "{sql}"
+            );
+            let stats = scan_column(&plan, "few");
+            assert_eq!(stats.distinct_count, Precision::Inexact(2), "{sql}");
+            assert_eq!(stats.null_count, Precision::Inexact(0), "{sql}");
+        }
+        // Beside another filter DataFusion cannot estimate, its default holds once for both. An
+        // equality it estimates leaves the default to the values alone.
+        let compound =
+            format!("SELECT n FROM supertable WHERE few IN ('hot', 'warm') AND {OPAQUE_CONJUNCT}");
+        assert_eq!(
+            filtered_rows(&prepared_plan_of(&reader, &compound)),
+            Precision::Inexact(hot_or_warm).with_estimated_selectivity(DEFAULT_FILTER_SELECTIVITY),
+            "{compound}"
+        );
+        // A list of one value repeated keeps that value's rows.
+        let repeated = "SELECT n FROM supertable WHERE few IN ('hot', 'hot', 'hot', 'hot')";
+        assert_eq!(
+            filtered_rows(&prepared_plan_of(&reader, repeated)),
+            Precision::Inexact(hot.few),
+            "{repeated}"
+        );
+        let beside = "SELECT n FROM supertable WHERE few IN ('hot', 'warm') AND many = 'hot'";
+        let plan = prepared_plan_of(&reader, beside);
+        assert_eq!(
+            filtered_rows(&plan),
+            Precision::Inexact(hot_or_warm)
+                .with_estimated_selectivity(1.0 / many_values(&plan) as f64),
+            "{beside}"
+        );
         // A value one row holds keeps that row.
         let rare = "SELECT n FROM supertable WHERE few = 'rare'";
         let root = statistics_of(prepared_plan_of(&reader, rare).as_ref()).num_rows;
@@ -18260,14 +18354,6 @@ pub(crate) mod tests {
                 "SELECT n, few FROM supertable WHERE many = 'hot'",
                 table_rows,
             ),
-            (
-                "SELECT n FROM supertable WHERE few IN ('hot', 'mild')",
-                table_rows,
-            ),
-            (
-                "SELECT n FROM supertable WHERE few = 'hot' OR few = 'mild'",
-                table_rows,
-            ),
             (one_file.as_str(), COUNTED_FILE_ROWS),
             // The rows the index kept for `many`'s `mild`, read from its postings, all of them
             // `hot` in `few`.
@@ -18278,22 +18364,25 @@ pub(crate) mod tests {
         ] {
             assert_estimate_kept(&reader, sql, read);
         }
-        // Once a row is deleted the table's counts, which still hold it, are not the rows the
-        // scan hands on.
-        st.delete(col("n").eq(lit(0i64))).expect("delete");
+        // The counts still hold a deleted row, so once rows are deleted a value keeps the
+        // table's live share of its count, rounded up so a value some row holds keeps a row.
+        st.delete(col("n").lt(lit(COUNTED_DELETED as i64)))
+            .expect("delete");
         let reader = st.reader().expect("reader");
-        assert_estimate_kept(
-            &reader,
-            "SELECT n FROM supertable WHERE few = 'hot'",
-            table_rows - 1,
+        let plan = prepared_plan_of(&reader, "SELECT n FROM supertable WHERE few = 'hot'");
+        assert_eq!(
+            filtered_rows(&plan),
+            Precision::Inexact((hot.few * (table_rows - COUNTED_DELETED)).div_ceil(table_rows)),
+            "after a delete"
         );
     }
 
     /// The estimate changes no answer: the filter above the scan still checks every row, a
     /// count still answers from the value counts, and a join gives the rows the table holds for
-    /// it. A join of `hot` rows with `warm` rows hashes the `warm` side, which holds half the
-    /// rows: without the counts the two sides tie at 1/NDV of the column, and the side written
-    /// first would be hashed.
+    /// it. A join hashes its smaller side: `warm` (600 rows) against `hot` (1,200), where without
+    /// the counts the two tie at 1/NDV of the column and the side written first is hashed; and
+    /// `hot` against `hot` or `warm` (1,800), which DataFusion alone guesses at a fifth of the
+    /// table.
     #[test]
     fn a_keyword_equality_estimate_changes_no_answer_and_hashes_the_smaller_side() {
         let dir = TempDir::new().expect("tempdir");
@@ -18338,5 +18427,17 @@ pub(crate) mod tests {
             .sum();
         assert!(pairs > 0, "{join}: the buckets pair some hot and warm rows");
         assert_eq!(answer_count(&reader, &join), pairs as i64, "{join}");
+        // `hot` against `hot` or `warm`, each row with itself.
+        let mixed = "SELECT count(*) FROM supertable a JOIN supertable b ON a.n = b.n \
+             WHERE a.few IN ('hot', 'warm') AND b.few = 'hot'";
+        let plan = prepared_plan_of(&reader, mixed);
+        let hash = first_of::<HashJoinExec>(&plan).expect("a hash join");
+        let hot = few_rows("hot");
+        assert_eq!(
+            statistics_of(hash.left().as_ref()).num_rows,
+            Precision::Inexact(hot.len()),
+            "{mixed}"
+        );
+        assert_eq!(answer_count(&reader, mixed), hot.len() as i64, "{mixed}");
     }
 }

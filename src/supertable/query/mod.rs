@@ -22,6 +22,7 @@
 pub(crate) mod aggregate_statistics;
 pub mod candidate;
 pub(crate) mod column_cache;
+pub(crate) mod counted_values_filter;
 pub mod covered_agg;
 pub(crate) mod deleted_stats;
 pub mod df_object_store;
