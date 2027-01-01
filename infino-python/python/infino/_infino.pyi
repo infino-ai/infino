@@ -279,6 +279,13 @@ class IndexSpec:
     ) -> IndexSpec: ...
     # `dim` must be in [16, 4096]; out-of-range raises at `create_table`.
     def vector(self, column: str, dim: int, metric: Metric) -> IndexSpec: ...
+    # Stores the paths of a text column of JSON documents as typed columns in
+    # every superfile, for SQL ranges and aggregates over `json_get_*`. With a
+    # `json_path` full-text index on the same column, a field of it is also
+    # searchable by name (`doc.answer.comment`) in `bm25_search`. `cap`
+    # (default 1,024) is the most paths each superfile types; `create_table`
+    # refuses 0 and anything over 16,384.
+    def json_paths(self, column: str, cap: int | None = None) -> IndexSpec: ...
 
 class Table:
     # With `idempotency_token`, an append the table already holds returns

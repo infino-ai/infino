@@ -419,3 +419,21 @@ test("analysis filter names resolve at createTable, exactly", () => {
     );
   }
 });
+
+test("jsonPaths types a JSON column's paths for SQL ranges", () => {
+  const db = connect("memory://");
+  const docSchema = () => new Schema([new Field("doc", new LargeUtf8(), false)]);
+  const spec = () => new IndexSpec().fts("doc", { analyzer: "json_path" });
+  const events = db.createTable("events", docSchema(), spec().jsonPaths("doc"));
+  const slow = '{"a": 2, "answer": {"comment": "slow reply"}}';
+  events.append([{ doc: '{"a": 1, "answer": {"comment": "fast reply"}}' }, { doc: slow }, { doc: '{"a": 3}' }]);
+  const rows = db.querySql("SELECT COUNT(*) AS n FROM events WHERE json_get_int(doc, 'a') > 1");
+  assert.equal(Number(rows[0].n), 2);
+
+  // A field of the column is searchable by name once its paths are typed.
+  const hits = db.querySql("SELECT doc FROM bm25_search('events', 'doc.answer.comment', 'slow', 5)");
+  assert.deepEqual(hits.map((r) => r.doc), [slow]);
+
+  assert.doesNotThrow(() => db.createTable("capped", docSchema(), spec().jsonPaths("doc", 8)));
+  assert.throws(() => db.createTable("zero", docSchema(), spec().jsonPaths("doc", 0)), /cap/);
+});
