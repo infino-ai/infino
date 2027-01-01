@@ -9478,7 +9478,7 @@ pub(crate) mod tests {
             query::{
                 column_cache::DecodedColumnCache,
                 read_ahead::{
-                    PAGE_READ_THROUGH_BYTES, file_pruning, fixture, parsed_file_schema,
+                    PAGE_READ_THROUGH_BYTES, ScanFilter, file_pruning, fixture, parsed_file_schema,
                     statistics_pruned,
                 },
                 sql::sql_session_context,
@@ -11923,7 +11923,12 @@ pub(crate) mod tests {
         };
         if let Some((predicate, row_filter)) = predicate {
             // The way the meter hands it over when the scan runs.
-            read_ahead_state.set_predicate(Arc::clone(&predicate), None, row_filter);
+            let scan_filter = if row_filter {
+                ScanFilter::RowFilter
+            } else {
+                ScanFilter::PruneOnly
+            };
+            read_ahead_state.set_predicate(Arc::clone(&predicate), None, scan_filter);
             parquet = parquet
                 .with_predicate(predicate)
                 .with_pushdown_filters(row_filter)
@@ -12000,11 +12005,11 @@ pub(crate) mod tests {
     async fn read_ahead_fetches_only_what_the_scan_would_through_the_cache() {
         // Each shape below is scanned twice, read-ahead off and on, through
         // DataFusion's own opener and the real disk cache:
-        //  - the rows must match;
-        //  - the bytes downloaded must not exceed the scan's own, within the
-        //    cache's slack, except that a LIMIT shape may fetch up to twice
-        //    the bytes and the top-k shape one cache window more;
-        //  - the GETs must not grow beyond `GET_SLACK`, or for a LIMIT shape
+        //  - The rows must match.
+        //  - The bytes downloaded must not exceed the scan's own, within the
+        //    cache's slack. A LIMIT shape may fetch up to twice the bytes, and
+        //    the top-k shape one cache window more.
+        //  - The GETs must not grow beyond `GET_SLACK`, or for a LIMIT shape
         //    beyond twice the GETs plus `GET_SLACK`.
         // This test pins that read-ahead downloads nothing the scan wouldn't,
         // except what a scan that stops early leaves unread.
@@ -12121,9 +12126,8 @@ pub(crate) mod tests {
                         "{name}: GETs: {on:?} vs {off:?}"
                     );
                 }
-                // No more bytes than the scan alone. A narrowed row group's
-                // pages can come down in fewer, larger reads ahead than the
-                // scan's own short reads, each rounded to a cache window.
+                // No more bytes than the scan alone, maybe fewer: its short
+                // reads of a narrowed row group each round up to a window.
                 (None, None) => {
                     assert!(
                         on.fetched <= off.fetched + partition_slack(shape.partitions),
