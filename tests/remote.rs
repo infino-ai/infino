@@ -672,6 +672,29 @@ async fn vector_tuning_overrides_are_rejected_on_the_remote_transport() {
 }
 
 #[tokio::test]
+async fn a_word_count_is_refused_before_any_request() {
+    // The bm25_search request has no field for it, and a search without it
+    // would return rows holding too few words. No search endpoint is mounted.
+    let server = MockServer::start().await;
+    mount_schema(&server).await;
+
+    let err = with_connection(server.uri(), |db| {
+        let table = db.open_table("posts").expect("open");
+        table
+            .bm25_search(
+                "title",
+                "rust async web",
+                5,
+                Bm25SearchOptions::new().with_min_should_match(2),
+                None,
+            )
+            .expect_err("a word count must be refused")
+    })
+    .await;
+    assert!(err.to_string().contains("min_should_match"), "got: {err}");
+}
+
+#[tokio::test]
 async fn hybrid_search_sends_text_and_vector_fields() {
     let server = MockServer::start().await;
     mount_schema(&server).await;

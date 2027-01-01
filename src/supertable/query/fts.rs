@@ -134,9 +134,9 @@ use crate::{
             reader::{
                 Bm25SearchOptions, CANDIDATE_MAX_CELLS, CANDIDATE_MAX_POSTINGS, CandidateNorms,
                 ClauseLists, ColumnLengthStats, ColumnNorms, FEW_NORMS_MAX_DOCS, FetchedTermMemo,
-                GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet, POOL_MIN_POSTING_MASS,
-                PostingsAt, PreparedClauses, QueryDict, QueryIdf, ScoringView, TermsJoin,
-                distinct_members,
+                FtsReader, GlobalTermIdf, LiveFloor, OR_WINDOW_MIN_TERMS, OrCursorSet,
+                POOL_MIN_POSTING_MASS, PostingsAt, PreparedClauses, QueryDict, QueryIdf,
+                ScoringView, TermsJoin, WordCount, distinct_members,
             },
             tokenize::{KEYWORD_TOKENIZER, Phrase},
         },
@@ -294,6 +294,8 @@ struct UnrankedMatchSet {
     terms: Vec<String>,
     phrases: Vec<Phrase<String>>,
     mode: BoolMode,
+    /// The words of `terms` a match must hold, when a count was asked for.
+    at_least: Option<WordCount>,
 }
 
 impl Default for UnrankedMatchSet {
@@ -302,6 +304,7 @@ impl Default for UnrankedMatchSet {
             terms: Vec::new(),
             phrases: Vec::new(),
             mode: BoolMode::Or,
+            at_least: None,
         }
     }
 }
@@ -323,6 +326,8 @@ struct MatchKernel {
     column_field_id: Option<FieldId>,
     column: String,
     mode: BoolMode,
+    /// The words a match must hold, when a count was asked for.
+    at_least: Option<WordCount>,
     /// Any phrase atom, matched or negated, takes the phrase-aware walk.
     phrase_involved: bool,
     has_negatives: bool,
@@ -440,10 +445,16 @@ impl MatchKernel {
                 )
                 .await?
             }
-            false => {
-                r.token_match_prefetched(&column, &refs, self.mode, memo.as_deref(), &dict)
-                    .await?
-            }
+            false => match &self.at_least {
+                Some(count) => {
+                    r.token_match_at_least_prefetched(&column, &refs, count, memo.as_deref(), &dict)
+                        .await?
+                }
+                None => {
+                    r.token_match_prefetched(&column, &refs, self.mode, memo.as_deref(), &dict)
+                        .await?
+                }
+            },
         };
         // Drop any positive match that also carries a negated atom (union
         // of the negatives). The df / count fast paths can't express
@@ -494,6 +505,7 @@ impl MatchKernel {
     fn slices(&self) -> bool {
         !self.phrase_involved
             && !self.has_negatives
+            && self.at_least.is_none()
             && (matches!(self.mode, BoolMode::Or) || self.terms.len() == 1)
     }
 
@@ -725,6 +737,13 @@ impl UnrankedNegatives {
 pub(crate) const NEGATION_ONLY_QUERY_MSG: &str =
     "only negated terms; at least one positive term is required";
 
+/// Message for a word count beside anything but bare words joined by `or`.
+const WORD_COUNT_NEEDS_BARE_WORDS_MSG: &str = "min_should_match needs mode 'or' and a query of \
+    bare words, with no +, -, quoted phrase or fuzzy term";
+
+/// Message for a word count on a JSON field.
+const WORD_COUNT_ON_JSON_FIELD_MSG: &str = "min_should_match is not supported on a JSON field";
+
 /// Message for a ranked query with a required fuzzy term (`+word~N`, or
 /// `word~N` under `'and'`) beside another required or optional clause, which
 /// the search does not serve yet.
@@ -747,6 +766,40 @@ struct FuzzyClauses {
 impl FuzzyClauses {
     fn is_empty(&self) -> bool {
         self.must.is_empty() && self.should.is_empty() && self.negative.is_empty()
+    }
+}
+
+/// The word count a match must reach, from a requested `min_should_match`
+/// over a query whose bare words are `shoulds`: `Some(0)` for a plain union,
+/// `None` when no document can hold that many words. A count is defined only
+/// over bare words joined by `or`, so one beside a must, a negation, a phrase,
+/// a fuzzy term (whose expansions are not words of the query) or `and` is refused.
+fn at_least_words(
+    requested: u32,
+    mode: BoolMode,
+    words: usize,
+    bounded: bool,
+    not_bare: bool,
+) -> Result<Option<u32>, QueryError> {
+    if requested <= 1 {
+        return Ok(Some(0));
+    }
+    if mode == BoolMode::And || bounded || not_bare {
+        return Err(QueryError::InvalidQuery(
+            WORD_COUNT_NEEDS_BARE_WORDS_MSG.to_owned(),
+        ));
+    }
+    Ok((requested as usize <= words).then_some(requested))
+}
+
+/// Refuses a word count on a JSON field, whose match runs on its column's path index and counts
+/// no words.
+fn refuse_word_count_on_json(min_should_match: u32) -> Result<(), QueryError> {
+    match min_should_match > 1 {
+        true => Err(QueryError::InvalidQuery(
+            WORD_COUNT_ON_JSON_FIELD_MSG.to_owned(),
+        )),
+        false => Ok(()),
     }
 }
 
@@ -1610,6 +1663,9 @@ struct ScoredClauses {
     must_phrases: Vec<Phrase<String>>,
     should_phrases: Vec<Phrase<String>>,
     negative_phrases: Vec<Phrase<String>>,
+    /// How many of `shoulds` a match must hold, a repeat counted each time;
+    /// `0` or `1` is a plain union.
+    min_should_match: u32,
     /// How the expansions of the query's fuzzy terms score (see
     /// [`FuzzyWeights`]); empty for a query with none.
     fuzzy: FuzzyWeights,
@@ -1994,6 +2050,7 @@ impl SupertableReader {
             mode,
             bm25: bm25_params,
             score_tolerance,
+            min_should_match,
             rows_after,
             ties_only_ids,
         } = opts;
@@ -2004,6 +2061,7 @@ impl SupertableReader {
         // A name that is a JSON column followed by a path of keys ranks that
         // field of the column as a column of its own.
         if let Some(field) = JsonField::resolve(manifest, column)? {
+            refuse_word_count_on_json(min_should_match)?;
             return self
                 .bm25_field_search(
                     field,
@@ -2051,6 +2109,22 @@ impl SupertableReader {
         let should_phrases = own_phrases(clauses.should_phrases);
         let negative_phrases = own_phrases(clauses.negative_phrases);
         let (mut shoulds, mut negatives) = (shoulds, negatives);
+        let has_musts = !musts.is_empty() || !must_phrases.is_empty();
+        // Decided on the parsed query, before its fuzzy terms expand, so whether a count is
+        // refused does not depend on what they expand to in this table.
+        let Some(min_should_match) = at_least_words(
+            min_should_match,
+            mode,
+            shoulds.len(),
+            has_musts || !negatives.is_empty() || !negative_phrases.is_empty(),
+            !should_phrases.is_empty()
+                || !clauses.must_fuzzies.is_empty()
+                || !clauses.should_fuzzies.is_empty()
+                || !clauses.negative_fuzzies.is_empty(),
+        )?
+        else {
+            return Ok((Vec::new(), 0));
+        };
         let fuzzy = match self
             .expand_query_fuzzies(
                 column,
@@ -2071,7 +2145,6 @@ impl SupertableReader {
             // A fuzzy term with no expansion, standing alone, matches nothing.
             None => return Ok((Vec::new(), 0)),
         };
-        let has_musts = !musts.is_empty() || !must_phrases.is_empty();
 
         if !has_musts && shoulds.is_empty() && should_phrases.is_empty() {
             // No scorable clause at all. Empty / punctuation-only
@@ -2114,6 +2187,7 @@ impl SupertableReader {
                 must_phrases,
                 should_phrases,
                 negative_phrases,
+                min_should_match,
                 fuzzy,
             },
             kept,
@@ -2348,8 +2422,13 @@ impl SupertableReader {
             must_phrases,
             should_phrases,
             negative_phrases,
+            min_should_match,
             fuzzy,
         } = clauses;
+        // A word count is kept by the plain windowed union alone: the tier
+        // merge, the ranged union and the candidate norms all prune on
+        // bounds that assume any one word qualifies a document.
+        let counts_words = min_should_match > 1;
         let has_phrases =
             !must_phrases.is_empty() || !should_phrases.is_empty() || !negative_phrases.is_empty();
         // A sloppy phrase scores its sloppy frequency, which can pass every
@@ -2515,7 +2594,7 @@ impl SupertableReader {
             && all_terms.len() <= tier::MAX_TIER_TERMS
             && manifest.term_index_complete()
             && !config::global().diagnostics.disable_tier_selection;
-        let tiers_serve = index_serves && !rows_scoped;
+        let tiers_serve = index_serves && !rows_scoped && !counts_words;
         // Whether to merge at all is the table's learned call per class of
         // query; the search is timed from here so the call can be judged.
         let rarest_idf = all_terms
@@ -2768,7 +2847,12 @@ impl SupertableReader {
         // kernel prunes and does not count. A superfile with deleted rows
         // is walked by the clause kernels, which admit only its live rows;
         // the ranged union kernel has no such gate.
-        let fanout = match exact_count || has_phrases || per_row_scope.is_some() || tombstoned {
+        let fanout = match exact_count
+            || has_phrases
+            || counts_words
+            || per_row_scope.is_some()
+            || tombstoned
+        {
             true => FanOut::PerSuperfile,
             false => fanout_for(musts.len(), shoulds.len(), !negatives.is_empty()),
         };
@@ -2802,6 +2886,7 @@ impl SupertableReader {
         // A multi-term or phrase query with nothing negated and no exact
         // count scores only what can reach the floor.
         let candidate_shape = !exact_count
+            && !counts_words
             && !skip_index_bounds
             && neg_arc.is_empty()
             && neg_ph_arc.is_empty()
@@ -3492,6 +3577,7 @@ impl SupertableReader {
                                 live_floor,
                                 allow,
                                 exact_count,
+                                min_should_match,
                             },
                             want,
                             floor,
@@ -4600,6 +4686,7 @@ impl SupertableReader {
         column: &str,
         query: &str,
         mode: BoolMode,
+        min_should_match: u32,
         filters: &[Expr],
     ) -> Result<
         (
@@ -4643,8 +4730,12 @@ impl SupertableReader {
             }
             out
         };
+        let should_words = clauses.shoulds.len();
         let musts: Vec<String> = dedup(clauses.musts);
-        let mut shoulds: Vec<String> = dedup(clauses.shoulds);
+        // Each kept should with its repeats, which a word count counts.
+        let should_refs: Vec<&str> = clauses.shoulds.iter().map(AsRef::as_ref).collect();
+        let (distinct, repeats) = FtsReader::dedup_terms_with_qtf(&should_refs);
+        let mut shoulds: Vec<String> = distinct.into_iter().map(str::to_owned).collect();
         let mut negatives: Vec<String> = dedup(clauses.negatives);
         // `Phrase::map` keeps each term's offset, which is what a
         // phrase on a stopworded column needs: its terms were not
@@ -4655,6 +4746,22 @@ impl SupertableReader {
         let must_phrases = own_phrases(clauses.must_phrases);
         let should_phrases = own_phrases(clauses.should_phrases);
         let negative_phrases = own_phrases(clauses.negative_phrases);
+        let has_musts = !musts.is_empty() || !must_phrases.is_empty();
+        // Decided before the fuzzy terms expand, as in the ranked search.
+        let Some(min_should_match) = at_least_words(
+            min_should_match,
+            mode,
+            should_words,
+            has_musts || !negatives.is_empty() || !negative_phrases.is_empty(),
+            !should_phrases.is_empty()
+                || !clauses.must_fuzzies.is_empty()
+                || !clauses.should_fuzzies.is_empty()
+                || !clauses.negative_fuzzies.is_empty(),
+        )?
+        else {
+            let negs = UnrankedNegatives::default();
+            return Ok((UnrankedMatchSet::default(), negs, Vec::new()));
+        };
         // A fuzzy term matches the rows holding any of its expansions, folded
         // in as the ranked search folds them; the weights do not matter here.
         let expanded = self
@@ -4681,7 +4788,6 @@ impl SupertableReader {
             terms: negatives,
             phrases: negative_phrases,
         };
-        let has_musts = !musts.is_empty() || !must_phrases.is_empty();
         if !has_musts && shoulds.is_empty() && should_phrases.is_empty() {
             if negs.terms.is_empty() && negs.phrases.is_empty() {
                 // No tokens at all (empty/whitespace query) — nothing to
@@ -4699,11 +4805,13 @@ impl SupertableReader {
                 terms: musts,
                 phrases: must_phrases,
                 mode: BoolMode::And,
+                at_least: None,
             },
             false => UnrankedMatchSet {
                 terms: shoulds,
                 phrases: should_phrases,
                 mode: fuzzy.should_mode(mode),
+                at_least: (min_should_match > 1).then(|| WordCount::new(repeats, min_should_match)),
             },
         };
         let manifest = self.manifest();
@@ -4744,7 +4852,7 @@ impl SupertableReader {
         query: &str,
         mode: BoolMode,
     ) -> Result<Vec<SuperfileHit>, QueryError> {
-        self.token_match_hits_async(column, query, mode, true, &[], None)
+        self.token_match_hits_async(column, query, mode, 0, true, &[], None)
             .await
     }
 
@@ -4831,6 +4939,7 @@ impl SupertableReader {
         column: &str,
         query: &str,
         mode: BoolMode,
+        min_should_match: u32,
         stamp_stable_ids: bool,
         filters: &[Expr],
         order: Option<&Arc<MatchOrder>>,
@@ -4839,13 +4948,17 @@ impl SupertableReader {
         // text; `filters` and `order` only narrow the walk, and the
         // statement applies both above the match.
         if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            refuse_word_count_on_json(min_should_match)?;
             let query = FieldMatch::Tokens {
                 query: query.to_owned(),
                 mode,
             };
             return self.field_match_hits(field, query, stamp_stable_ids).await;
         }
-        let Some((units, kernel)) = self.match_kernel(column, query, mode, filters).await? else {
+        let Some((units, kernel)) = self
+            .match_kernel(column, query, mode, min_should_match, filters)
+            .await?
+        else {
             return Ok(Vec::new());
         };
         let phases = self.phase_spans();
@@ -4907,18 +5020,23 @@ impl SupertableReader {
         column: &str,
         query: &str,
         mode: BoolMode,
+        min_should_match: u32,
         names: Vec<String>,
         filters: &[Expr],
         out: Sender<DfResult<RecordBatch>>,
     ) -> Result<usize, QueryError> {
         if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            refuse_word_count_on_json(min_should_match)?;
             let query = FieldMatch::Tokens {
                 query: query.to_owned(),
                 mode,
             };
             return self.field_match_columns(field, query, names, out).await;
         }
-        let Some((units, kernel)) = self.match_kernel(column, query, mode, filters).await? else {
+        let Some((units, kernel)) = self
+            .match_kernel(column, query, mode, min_should_match, filters)
+            .await?
+        else {
             return Ok(0);
         };
         let reader_pool = Arc::clone(&self.manifest().options.reader_pool);
@@ -5062,7 +5180,7 @@ impl SupertableReader {
         };
         let names = names.iter().map(|name| (*name).to_string()).collect();
         let (sent, collected) = join(
-            self.token_match_columns_async(column, query, mode, names, filters, out),
+            self.token_match_columns_async(column, query, mode, 0, names, filters, out),
             collect,
         )
         .await;
@@ -5089,7 +5207,7 @@ impl SupertableReader {
         if let Some(field) = JsonField::resolve(self.manifest(), column)? {
             return self.field_match_scope(field, query, mode, scope).await;
         }
-        let Some((units, kernel)) = self.match_kernel(column, query, mode, &[]).await? else {
+        let Some((units, kernel)) = self.match_kernel(column, query, mode, 0, &[]).await? else {
             return Ok(CandidateScope::empty());
         };
         let admitted: HashSet<SuperfileUri> =
@@ -5152,6 +5270,7 @@ impl SupertableReader {
         column: &str,
         query: &str,
         mode: BoolMode,
+        min_should_match: u32,
         filters: &[Expr],
     ) -> Result<Option<(Vec<(Arc<SuperfileEntry>, Uuid)>, Arc<MatchKernel>)>, QueryError> {
         let phases = self.phase_spans();
@@ -5163,7 +5282,7 @@ impl SupertableReader {
             )
         });
         let (match_set, negatives, kept) = self
-            .parse_and_prune(column, query, mode, filters)
+            .parse_and_prune(column, query, mode, min_should_match, filters)
             .instrument(select_span.clone())
             .await?;
         select_span.record("survivors", kept.len());
@@ -5200,6 +5319,7 @@ impl SupertableReader {
             has_negatives: !negatives.is_empty(),
             terms: match_set.terms,
             phrases: match_set.phrases,
+            at_least: match_set.at_least,
             negatives: negatives.terms,
             negative_phrases: negatives.phrases,
             locations,
@@ -5301,22 +5421,28 @@ impl SupertableReader {
         column: &str,
         query: &str,
         mode: BoolMode,
+        min_should_match: u32,
     ) -> Result<u64, QueryError> {
         if let Some(field) = JsonField::resolve(self.manifest(), column)? {
+            refuse_word_count_on_json(min_should_match)?;
             let query = FieldMatch::Tokens {
                 query: query.to_owned(),
                 mode,
             };
             return self.field_match_count(field, query).await;
         }
-        let (match_set, negatives, kept) = self.parse_and_prune(column, query, mode, &[]).await?;
+        let (match_set, negatives, kept) = self
+            .parse_and_prune(column, query, mode, min_should_match, &[])
+            .await?;
         if kept.is_empty() {
             return Ok(0);
         }
 
-        if let Some(total) = self
-            .count_from_term_index(column, &match_set, &negatives, &kept)
-            .await?
+        // The term index holds each word's rows, not how many words a row holds.
+        if match_set.at_least.is_none()
+            && let Some(total) = self
+                .count_from_term_index(column, &match_set, &negatives, &kept)
+                .await?
         {
             return Ok(total);
         }
@@ -5333,6 +5459,7 @@ impl SupertableReader {
         let phrase_arc: Arc<Vec<Phrase<String>>> = Arc::new(match_set.phrases);
         let neg_arc: Arc<Vec<String>> = Arc::new(negatives.terms);
         let neg_ph_arc: Arc<Vec<Phrase<String>>> = Arc::new(negatives.phrases);
+        let at_least: Arc<Option<WordCount>> = Arc::new(match_set.at_least);
         let units: Vec<(Arc<SuperfileEntry>, ())> = kept.into_iter().map(|e| (e, ())).collect();
 
         // Shared fan-out (`dispatch::fanout_with`): warms tombstones,
@@ -5354,6 +5481,7 @@ impl SupertableReader {
                 let phrase_arc = Arc::clone(&phrase_arc);
                 let neg_arc = Arc::clone(&neg_arc);
                 let neg_ph_arc = Arc::clone(&neg_ph_arc);
+                let at_least = Arc::clone(&at_least);
                 let locations = Arc::clone(&locations);
                 async move {
                     // A file written before a rename labels the column as it was
@@ -5373,6 +5501,26 @@ impl SupertableReader {
                         None => None,
                     };
                     let refs: Vec<&str> = term_arc.iter().map(|s| s.as_str()).collect();
+                    // A word count is known once a file's words are tallied, so
+                    // its rows are listed per file; a count admits no negation.
+                    if let Some(count) = at_least.as_ref() {
+                        let dict = walk_dict(false, memo.as_deref(), &refs, &[], &budget);
+                        let (docs, work) = r
+                            .token_match_at_least_prefetched(
+                                &column_arc,
+                                &refs,
+                                count,
+                                memo.as_deref(),
+                                &dict,
+                            )
+                            .await?;
+                        work.add_to(op_stats.as_deref());
+                        let n = docs
+                            .iter()
+                            .filter(|d| tomb.as_ref().is_none_or(|b| !b.contains(d.get())))
+                            .count() as u64;
+                        return Ok::<u64, QueryError>(n);
+                    }
                     // Negated terms or deletes both force materialization:
                     // Deletes force materialization: a tombstone bitmap can
                     // only be subtracted from an explicit id set, so when this
@@ -5836,7 +5984,7 @@ impl SupertableReader {
     ) -> Result<(Vec<SuperfileHit>, u64), QueryError> {
         if k == 0 {
             let count = self
-                .token_match_count_async(column, query, opts.mode)
+                .token_match_count_async(column, query, opts.mode, opts.min_should_match)
                 .await?;
             return Ok((Vec::new(), count));
         }
@@ -5885,7 +6033,7 @@ impl SupertableReader {
     /// bridge.
     pub fn count(&self, column: &str, query: &str, mode: BoolMode) -> Result<u64, QueryError> {
         let _foreground = ForegroundQueryGuard::enter();
-        self.block_on(self.token_match_count_async(column, query, mode))
+        self.block_on(self.token_match_count_async(column, query, mode, 0))
     }
 
     /// Unranked exact match of the raw string `value` against `column`
@@ -7065,7 +7213,9 @@ mod tests {
         );
     }
 
-    use arrow_array::{ArrayRef, Decimal128Array, LargeStringArray, RecordBatch};
+    use arrow_array::{
+        ArrayRef, Decimal128Array, LargeStringArray, RecordBatch, cast::AsArray, types::Float32Type,
+    };
     use arrow_schema::{DataType, Field, Schema};
     use async_trait::async_trait;
     use bytes::Bytes;
@@ -8078,6 +8228,59 @@ mod tests {
         }
     }
 
+    /// A word count over two common terms read by block from storage ranks as the same commit
+    /// does in memory, and keeps only rows holding both words.
+    #[test]
+    fn a_word_count_read_by_block_ranks_as_in_memory() {
+        let dir = TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let memory = stored_and_in_memory(&storage, &by_block_titles(true));
+        let ranked = |st: &Supertable, k: usize| -> Vec<(String, f32)> {
+            let batches = st
+                .reader()
+                .expect("reader")
+                .bm25_search(
+                    "title",
+                    "alpha beta",
+                    k,
+                    Bm25SearchOptions::new().with_min_should_match(2),
+                    Some(&["title", "score"]),
+                )
+                .expect("bm25_search");
+            batches
+                .iter()
+                .flat_map(|b| {
+                    let titles = b.column(0).as_string::<i64>();
+                    let scores = b.column(1).as_primitive::<Float32Type>();
+                    (0..b.num_rows())
+                        .map(|i| (titles.value(i).to_owned(), scores.value(i)))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let both = |hits: &[(String, f32)]| {
+            hits.iter()
+                .all(|(t, _)| t.contains("alpha") && t.contains("beta"))
+        };
+        for k in BY_BLOCK_KS {
+            // One reader thread, as in `common_terms_read_by_block_rank_as_in_memory`.
+            let pool = ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("pool");
+            let mut options = eager_options(&storage).with_reader_pool(Arc::new(pool));
+            options.block_scoring_min_rows = 0;
+            let stored = Supertable::open(options).expect("open");
+            let got = ranked(&stored, k);
+            let want = ranked(&memory, k);
+            assert!(both(&want), "k {k}: in memory a hit lacks a word");
+            let scores = |hits: &[(String, f32)]| hits.iter().map(|h| h.1).collect::<Vec<_>>();
+            assert_eq!(scores(&got), scores(&want), "k {k}");
+            assert!(both(&got), "k {k}: from storage a hit lacks a word");
+        }
+    }
+
     /// Outside the clusters of the read-by-block phrase test, its two words
     /// are in one document of every this many, as the phrase in one of every
     /// [`BY_BLOCK_PHRASE_ADJACENT`] of those and apart in the rest.
@@ -8693,6 +8896,159 @@ mod tests {
             q.push(format!("-w{}", rng.next() % RANDOM_VOCAB));
         }
         q.join(" ")
+    }
+
+    /// The rows of `hits` holding at least `at_least` of `query`'s words,
+    /// a repeated word counted each time, from each word's own match.
+    fn holding_words(
+        reader: &SupertableReader,
+        query: &str,
+        at_least: usize,
+        hits: Vec<SuperfileHit>,
+    ) -> Vec<SuperfileHit> {
+        let row = |h: &SuperfileHit| (h.superfile.0, h.local_doc_id);
+        let mut held: HashMap<_, usize> = HashMap::new();
+        for word in query.split_whitespace() {
+            for h in reader
+                .token_match("title", word, BoolMode::Or)
+                .expect("word")
+            {
+                *held.entry(row(&h)).or_default() += 1;
+            }
+        }
+        hits.into_iter()
+            .filter(|h| held.get(&row(h)).is_some_and(|&n| n >= at_least))
+            .collect()
+    }
+
+    /// A word count keeps exactly the union's rows holding that many words,
+    /// at their union scores: ranked, counted and unranked alike, over files
+    /// wider than one union window and a small file holding few of the words.
+    #[test]
+    fn min_should_match_keeps_the_union_rows_holding_enough_words() {
+        let mut rng = Lcg(29);
+        let st = random_table(&mut rng, 2, 9000);
+        let mut w = st.writer().expect("writer");
+        w.append(&build_batch(0, &["w0", "w1 w1", "w0 w2", "w5"]))
+            .expect("append");
+        w.commit().expect("commit");
+        let reader = st.reader().expect("reader");
+        for q in 0..24u32 {
+            let words = 2 + (rng.next() % 5) as usize;
+            let query = random_or_query(&mut rng, words, false);
+            let at_least = 2 + (rng.next() % words as u64) as u32;
+            let label = format!("q {q} {query:?} at least {at_least}");
+            let union = reader
+                .bm25_hits("title", &query, usize::MAX >> 1, Bm25SearchOptions::new())
+                .expect("union");
+            let want = holding_words(&reader, &query, at_least as usize, union);
+            let opts = Bm25SearchOptions::new().with_min_should_match(at_least);
+            for k in [1usize, 10, 100] {
+                let top: Vec<SuperfileHit> = want.iter().take(k).cloned().collect();
+                let hits = reader.bm25_hits("title", &query, k, opts).expect("ranked");
+                assert_same_top_k(&hits, &top, &format!("{label} k={k}"));
+                let (counted, n) = reader
+                    .bm25_hits_with_count("title", &query, k, opts)
+                    .expect("counted");
+                assert_same_top_k(&counted, &top, &format!("{label} k={k} counted"));
+                assert_eq!(n as usize, want.len(), "{label} count");
+            }
+            let matched = reader
+                .block_on(reader.token_match_hits_async(
+                    "title",
+                    &query,
+                    BoolMode::Or,
+                    at_least,
+                    false,
+                    &[],
+                    None,
+                ))
+                .expect("unranked");
+            let rows = |hits: &[SuperfileHit]| -> std::collections::BTreeSet<(Uuid, u32)> {
+                hits.iter()
+                    .map(|h| (h.superfile.0, h.local_doc_id))
+                    .collect()
+            };
+            assert_eq!(rows(&matched), rows(&want), "{label} unranked");
+            let n = reader
+                .block_on(reader.token_match_count_async("title", &query, BoolMode::Or, at_least))
+                .expect("count");
+            assert_eq!(n as usize, want.len(), "{label} unranked count");
+        }
+    }
+
+    /// A word count's match count leaves out deleted rows, as its hits do.
+    #[test]
+    fn a_word_count_match_count_leaves_out_deleted_rows() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let st = Supertable::create(options_one_superfile_per_commit().with_storage(storage))
+            .expect("create");
+        let mut w = st.writer().expect("writer");
+        for batch in [["zz yy", "zz"], ["zz yy xx", "xx"]] {
+            w.append(&build_batch(0, &batch)).expect("append");
+            w.commit().expect("commit");
+        }
+        drop(w);
+        let counts = |st: &Supertable| {
+            let reader = st.reader().expect("reader");
+            let hits = reader
+                .block_on(reader.token_match_hits_async(
+                    "title",
+                    "zz yy xx",
+                    BoolMode::Or,
+                    2,
+                    false,
+                    &[],
+                    None,
+                ))
+                .expect("hits");
+            let n = reader
+                .block_on(reader.token_match_count_async("title", "zz yy xx", BoolMode::Or, 2))
+                .expect("count");
+            (hits.len(), n as usize)
+        };
+        assert_eq!(counts(&st), (2, 2));
+        st.delete(col("title").eq(lit("zz yy"))).expect("delete");
+        assert_eq!(counts(&st), (1, 1));
+    }
+
+    /// A count beside a must, a negation, a phrase or `and` is refused; one
+    /// above the query's word count matches nothing.
+    #[test]
+    fn min_should_match_refuses_what_it_cannot_count() {
+        let reader = seeded_clause_supertable().reader().expect("reader");
+        let opts = Bm25SearchOptions::new().with_min_should_match(2);
+        for query in [
+            "+climate policy summit",
+            "climate policy -summit",
+            "\"climate policy\" summit",
+            "climat~1 policy summit",
+            // Refused whether or not a fuzzy term expands in the table.
+            "climate policy -summi~1",
+            "climate policy -qqqqqqqq~1",
+            "climate policy qqqqqqqq~1",
+        ] {
+            let err = reader.bm25_hits("title", query, 10, opts).expect_err(query);
+            assert!(
+                err.to_string().contains("min_should_match"),
+                "{query}: {err}"
+            );
+        }
+        let and = opts.with_mode(BoolMode::And);
+        assert!(
+            reader
+                .bm25_hits("title", "climate policy", 10, and)
+                .is_err()
+        );
+        let three = Bm25SearchOptions::new().with_min_should_match(3);
+        assert!(
+            reader
+                .bm25_hits("title", "climate policy", 10, three)
+                .expect("ok")
+                .is_empty()
+        );
     }
 
     /// Many-term ORs over several superfiles: the ranked and exact-count

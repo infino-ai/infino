@@ -92,6 +92,7 @@ use crate::{
 pub struct FieldClause {
     query: String,
     fields: Vec<String>,
+    min_should_match: u32,
 }
 
 impl FieldClause {
@@ -103,7 +104,21 @@ impl FieldClause {
         Self {
             query: query.into(),
             fields: fields.into_iter().map(Into::into).collect(),
+            min_should_match: 0,
         }
+    }
+
+    /// Match a column only where it holds at least `words` of the clause's
+    /// bare words, each column counted on its own. See
+    /// [`Bm25SearchOptions::min_should_match`].
+    pub fn with_min_should_match(mut self, words: u32) -> Self {
+        self.min_should_match = words;
+        self
+    }
+
+    /// How many of the clause's words a column must hold; `0` or `1` is any.
+    pub fn min_should_match(&self) -> u32 {
+        self.min_should_match
     }
 
     /// The clause's query text.
@@ -154,12 +169,15 @@ impl Bm25FieldsOptions {
     }
 }
 
-/// One clause as JSON: `{"query": "...", "fields": ["a", "b"]}`.
+/// One clause as JSON: `{"query": "...", "fields": ["a", "b"]}`, with an
+/// optional `"min_should_match": n`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClauseJson {
     query: String,
     fields: Vec<String>,
+    #[serde(default)]
+    min_should_match: u32,
 }
 
 /// Parse the clauses of the SQL form: a JSON array of
@@ -167,13 +185,13 @@ struct ClauseJson {
 pub(crate) fn clauses_from_json(json: &str) -> Result<Vec<FieldClause>, QueryError> {
     let parsed: Vec<ClauseJson> = serde_json::from_str(json).map_err(|e| {
         QueryError::InvalidQuery(format!(
-            "clauses must be a JSON array of {{\"query\": string, \"fields\": [string]}} \
-             objects: {e}"
+            "clauses must be a JSON array of {{\"query\": string, \"fields\": [string], \
+             \"min_should_match\": integer (optional)}} objects: {e}"
         ))
     })?;
     Ok(parsed
         .into_iter()
-        .map(|c| FieldClause::new(c.query, c.fields))
+        .map(|c| FieldClause::new(c.query, c.fields).with_min_should_match(c.min_should_match))
         .collect())
 }
 
@@ -213,7 +231,11 @@ pub(crate) fn fields_statement(
                     .filter(|pair| pair.clause == c)
                     .map(|pair| pair.column.as_str())
                     .collect();
-                serde_json::json!({ "query": text, "fields": fields })
+                let mut clause = serde_json::json!({ "query": text, "fields": fields });
+                if query.at_least[c] > 1 {
+                    clause["min_should_match"] = query.at_least[c].into();
+                }
+                clause
             })
             .collect(),
     )
@@ -267,6 +289,8 @@ struct Pair {
 #[derive(Debug, Clone)]
 pub(crate) struct FieldsQuery {
     texts: Vec<String>,
+    /// Each clause's [`FieldClause::min_should_match`], beside `texts`.
+    at_least: Vec<u32>,
     pairs: Vec<Pair>,
     mode: BoolMode,
 }
@@ -294,6 +318,7 @@ impl FieldsQuery {
             }
         }
         let mut texts = Vec::with_capacity(clauses.len());
+        let mut at_least = Vec::with_capacity(clauses.len());
         let mut pairs = Vec::new();
         for (index, clause) in clauses.iter().enumerate() {
             if clause.fields.is_empty() {
@@ -313,9 +338,11 @@ impl FieldsQuery {
                 });
             }
             texts.push(clause.query.clone());
+            at_least.push(clause.min_should_match);
         }
         Ok(Self {
             texts,
+            at_least,
             pairs,
             mode: opts.mode,
         })
@@ -334,8 +361,11 @@ impl FieldsQuery {
             .map(|p| (p.column.as_str(), self.texts[p.clause].as_str()))
     }
 
-    fn opts(&self) -> Bm25SearchOptions {
-        Bm25SearchOptions::new().with_mode(self.mode)
+    /// The single-column search options for `pair`.
+    fn opts(&self, pair: &Pair) -> Bm25SearchOptions {
+        Bm25SearchOptions::new()
+            .with_mode(self.mode)
+            .with_min_should_match(self.at_least[pair.clause])
     }
 }
 
@@ -492,7 +522,6 @@ impl SupertableReader {
             return Ok((Vec::new(), work));
         }
         let total = usize::try_from(self.manifest().n_docs_total()).unwrap_or(usize::MAX);
-        let opts = query.opts();
         let n_pairs = query.pairs.len();
         let clauses = query.texts.len();
         // The superfiles a candidate can live in, by URI: what a search
@@ -523,7 +552,7 @@ impl SupertableReader {
                                 &pair.column,
                                 &query.texts[pair.clause],
                                 want,
-                                opts,
+                                query.opts(pair),
                                 rank_scope,
                             )
                             .await?;
@@ -642,7 +671,6 @@ impl SupertableReader {
         entries: &HashMap<SuperfileUri, Arc<SuperfileEntry>>,
         at_once: usize,
     ) -> Result<usize, QueryError> {
-        let opts = query.opts();
         let mut searches = Vec::new();
         let mut asked = 0usize;
         for (p, pair) in query.pairs.iter().enumerate() {
@@ -691,7 +719,7 @@ impl SupertableReader {
                         &pair.column,
                         &query.texts[pair.clause],
                         unknown,
-                        opts,
+                        query.opts(pair),
                         Some(&scope),
                     )
                     .await?;
@@ -1002,12 +1030,14 @@ pub(crate) mod tests {
         live: Option<&dyn Fn(Id) -> bool>,
     ) -> Vec<(Id, f32)> {
         let all = 1_000;
-        let search = Bm25SearchOptions::new().with_mode(opts.mode);
         let per_clause: Vec<HashMap<Id, f32>> = clauses
             .iter()
             .map(|clause| {
                 let mut best: HashMap<Id, f32> = HashMap::new();
                 let columns: BTreeSet<&str> = clause.fields().iter().map(String::as_str).collect();
+                let search = Bm25SearchOptions::new()
+                    .with_mode(opts.mode)
+                    .with_min_should_match(clause.min_should_match());
                 for column in columns {
                     let weight = opts.weights.get(column).copied().unwrap_or(1.0);
                     let rows = st
@@ -1119,6 +1149,38 @@ pub(crate) mod tests {
                         assert_matches_oracle(&st, &clauses, k, &opts);
                     }
                 }
+            }
+        }
+    }
+
+    /// A clause's word count holds in each column on its own, and narrows
+    /// the hits to rows where one column holds that many of its words.
+    #[test]
+    fn a_clause_word_count_matches_brute_force() {
+        let st = multi_file_corpus();
+        let weighted = Bm25FieldsOptions::new().with_weight("title", 2.5);
+        let cases = [
+            vec![FieldClause::new(
+                "rust cloud storage engine",
+                ["title", "body"],
+            )],
+            vec![
+                FieldClause::new("rust async db web", ["title", "body", "tags"]),
+                FieldClause::new("python", ["title"]),
+            ],
+        ];
+        for clauses in cases {
+            let counted: Vec<FieldClause> = clauses
+                .iter()
+                .map(|c| c.clone().with_min_should_match(2))
+                .collect();
+            for opts in [Bm25FieldsOptions::new(), weighted.clone()] {
+                for k in [1, 3, 10, 25, 500] {
+                    assert_matches_oracle(&st, &counted, k, &opts);
+                }
+                let any = fields(&st, &clauses, 500, &opts).len();
+                let two = fields(&st, &counted, 500, &opts).len();
+                assert!(0 < two && two < any, "{clauses:?}: {two} of {any}");
             }
         }
     }
