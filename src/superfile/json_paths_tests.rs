@@ -13,7 +13,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     io::Read,
-    sync::Arc,
+    mem::take,
+    sync::{Arc, Mutex},
 };
 
 use arrow::compute::concat;
@@ -23,6 +24,7 @@ use arrow_array::{
     types::{Float64Type, Int64Type},
 };
 use arrow_schema::{DataType, Field, Schema};
+use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::{
     common::{ScalarValue, config::ConfigOptions},
@@ -43,7 +45,8 @@ use crate::{
         format::{footer::read_kv_metadata, kv},
         fts::json_path::MAX_DEPTH,
         json_values::{field_text, field_texts, read_bool, read_float, read_int, read_str},
-        reader::FieldWords,
+        lazy_source::{BytesLazyByteSource, LazyByteSource, LazyByteSourceError},
+        reader::{FieldWords, PathSummary},
     },
     supertable::query::json_functions::register_json_functions,
 };
@@ -888,6 +891,153 @@ fn a_superfile_reports_its_field_words_or_why_it_has_none() {
 
     let (field_id, plain) = finish(false);
     assert_eq!(words(plain, field_id, ".a"), FieldWords::NoDictionary);
+}
+
+/// [`BytesLazyByteSource`] keeping the ranges it was asked for.
+struct RecordingSource {
+    inner: BytesLazyByteSource,
+    reads: Mutex<Vec<Range<u64>>>,
+}
+
+#[async_trait]
+impl LazyByteSource for RecordingSource {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    async fn range(&self, start: u64, len: u64) -> Result<Bytes, LazyByteSourceError> {
+        self.reads.lock().expect("reads").push(start..start + len);
+        self.inner.range(start, len).await
+    }
+}
+
+/// The JSON columns of the summaries test and the paths each holds. `second`
+/// starts at a block edge, `third` and `fourth` inside a block, and `empty`
+/// holds no path.
+const SUMMARY_COLUMNS: [(&str, usize); 5] = [
+    ("first", 2 * BLOCK_ENTRIES),
+    ("second", 100),
+    ("third", 200),
+    ("fourth", 10),
+    ("empty", 0),
+];
+/// More than any column's paths, so every path is typed.
+const SUMMARY_CAP: usize = 256;
+/// Rows of the summaries test, enough for typed values to outweigh paths.
+const SUMMARY_ROWS: usize = 500;
+
+/// The summaries of one column are read from the directory and that
+/// column's blocks alone.
+#[test]
+fn summaries_of_a_column_read_only_its_blocks() {
+    let mut fields = vec![
+        Field::new("_id", DataType::Decimal128(38, 0), false),
+        Field::new("plain", DataType::LargeUtf8, true),
+    ];
+    let mut arrays: Vec<ArrayRef> = vec![
+        Arc::new(
+            Decimal128Array::from_iter_values(0..SUMMARY_ROWS as i128)
+                .with_precision_and_scale(38, 0)
+                .expect("decimal"),
+        ),
+        Arc::new(LargeStringArray::from(vec!["x"; SUMMARY_ROWS])),
+    ];
+    for (name, paths) in SUMMARY_COLUMNS {
+        fields.push(Field::new(name, DataType::LargeUtf8, true));
+        arrays.push(Arc::new(LargeStringArray::from_iter_values(
+            (0..SUMMARY_ROWS).map(|row| {
+                let members: Vec<String> = (0..paths)
+                    .map(|p| format!(r#""{name}{p:03}":{}"#, row + p))
+                    .collect();
+                format!("{{{}}}", members.join(","))
+            }),
+        )));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).expect("batch");
+    let opts = BuilderOptions::new(
+        schema,
+        "_id",
+        SUMMARY_COLUMNS.map(|(name, _)| FtsConfig::new(name)).into(),
+        vec![],
+    )
+    .with_json_paths(
+        SUMMARY_COLUMNS
+            .map(|(name, _)| (name.into(), SUMMARY_CAP))
+            .into(),
+    );
+    let ids = SUMMARY_COLUMNS.map(|(name, _)| opts.field_id_of_column(name).expect("field id").0);
+    let mut builder = SuperfileBuilder::new(opts).expect("builder");
+    builder.add_batch(&batch, &[]).expect("rows");
+    let bytes = builder.finish().expect("finish");
+
+    let kv_map = read_kv_metadata(&bytes).expect("kv");
+    let number = |key: &str| -> usize { kv_map[key].parse().expect("number") };
+    let (offset, len) = (number(kv::PATHS_OFFSET), number(kv::PATHS_LENGTH));
+    let directory_len = number(kv::PATHS_DIRECTORY_LENGTH);
+    let region = &bytes[offset..offset + len];
+    let directory = PathsDirectory::parse(&region[..directory_len]).expect("directory");
+    let typed = directory.typed.clone().expect("typed values");
+    let all = directory.entries(region).expect("entries");
+
+    // Opens lazily, and returns the column's summaries and the reads they took.
+    let summaries = |bytes: Vec<u8>, column: &str| {
+        let source = Arc::new(RecordingSource {
+            inner: BytesLazyByteSource::new(Bytes::from(bytes)),
+            reads: Mutex::default(),
+        });
+        let reader =
+            block_on(SuperfileReader::open_lazy(Arc::clone(&source) as _)).expect("lazy open");
+        source.reads.lock().expect("reads").clear();
+        let found = block_on(reader.json_path_summaries(column));
+        let reads = take(&mut *source.reads.lock().expect("reads"));
+        (found, reads)
+    };
+
+    for ((name, paths), id) in SUMMARY_COLUMNS.into_iter().zip(ids) {
+        let (found, reads) = summaries(bytes.clone(), name);
+        let found = found.expect("summaries").expect("a dictionary");
+        let want: Vec<PathSummary> = all
+            .iter()
+            .filter(|e| e.field_id == id)
+            .cloned()
+            .map(PathSummary::of)
+            .collect();
+        assert_eq!(found.len(), paths, "{name}");
+        assert_eq!(found, want, "{name}");
+
+        let at = offset as u64;
+        let head = at..at + directory_len as u64;
+        if paths == 0 {
+            assert_eq!(reads, [head], "{name}");
+            continue;
+        }
+
+        // The blocks the column's first and last entries are in. A column that
+        // starts a block reads the one before too: only the block's own first
+        // key is known, so that one could hold the column's paths.
+        let first = all.iter().position(|e| e.field_id == id).expect("listed");
+        let start = &directory.blocks[first.saturating_sub(1) / BLOCK_ENTRIES];
+        let last = &directory.blocks[(first + paths - 1) / BLOCK_ENTRIES];
+        let end = last.offset + u64::from(last.length);
+        assert!(end <= typed.start, "{name}");
+        assert_eq!(reads, [head, at + start.offset..at + end], "{name}");
+        let read: u64 = reads.iter().map(|r| r.end - r.start).sum();
+        assert!(read < typed.end - typed.start, "{name}: {read} bytes read");
+    }
+
+    assert_eq!(
+        summaries(bytes.clone(), "plain").0.expect("no dictionary"),
+        None
+    );
+
+    // Damage in the last block, which holds the last column's paths and not
+    // the first's, is an error only for a column read from it.
+    let damaged_at = offset + directory.blocks.last().expect("blocks").offset as usize;
+    let mut damaged = bytes;
+    damaged[damaged_at] ^= 1;
+    assert!(summaries(damaged.clone(), "fourth").0.is_err());
+    assert!(summaries(damaged, "first").0.is_ok());
 }
 
 #[test]

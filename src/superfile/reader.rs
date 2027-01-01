@@ -1860,6 +1860,27 @@ impl SuperfileReader {
         self.paths_region.is_some()
     }
 
+    /// Bytes `span` (relative to the region's start) of the JSON paths
+    /// region at `loc`, in one read.
+    async fn paths_region_bytes(
+        &self,
+        loc: PathsRegionLocation,
+        span: Range<u64>,
+    ) -> Result<Bytes, ReadError> {
+        if span.start > span.end || span.end > loc.len {
+            return Err(ReadError::Malformed(
+                "a JSON path dictionary block past its region".to_owned(),
+            ));
+        }
+        self.byte_source()
+            .range(loc.offset + span.start, span.end - span.start)
+            .await
+            .map_err(|source| ReadError::RangeFetch {
+                what: "JSON path dictionary fetch",
+                source,
+            })
+    }
+
     /// The words of the field at the key path `path` of the JSON column
     /// `field_id`, as the superfile's path dictionary counts them
     /// ([`json_paths::TextCounts`]): zero counts when the dictionary does not
@@ -1872,16 +1893,8 @@ impl SuperfileReader {
         let Some(loc) = self.paths_region else {
             return Ok(FieldWords::NoDictionary);
         };
-        let fetch = |source| ReadError::RangeFetch {
-            what: "JSON path dictionary fetch",
-            source,
-        };
         let malformed = |error: json_paths::Malformed| ReadError::Malformed(error.to_string());
-        let source = self.byte_source();
-        let head = source
-            .range(loc.offset, loc.directory_len)
-            .await
-            .map_err(fetch)?;
+        let head = self.paths_region_bytes(loc, 0..loc.directory_len).await?;
         match PathsDirectory::version_of(&head) {
             Some(json_paths::VERSION) => {}
             Some(version) => return Ok(FieldWords::OtherVersion(version)),
@@ -1894,15 +1907,7 @@ impl SuperfileReader {
         let Some(block) = directory.block_of(field_id, path) else {
             return Ok(FieldWords::Counted(json_paths::TextCounts::default()));
         };
-        if block.end > loc.len {
-            return Err(ReadError::Malformed(
-                "a JSON path dictionary block past its region".to_owned(),
-            ));
-        }
-        let bytes = source
-            .range(loc.offset + block.start, block.end - block.start)
-            .await
-            .map_err(fetch)?;
+        let bytes = self.paths_region_bytes(loc, block).await?;
         let entry = directory
             .find_in_block(&bytes, field_id, path)
             .map_err(malformed)?;
@@ -1916,8 +1921,8 @@ impl SuperfileReader {
         /// `column`, in the dictionary's order, with what it records of each
         /// ([`PathSummary`]). `None` when the superfile keeps no dictionary
         /// for the column: the column stores no paths typed, or none of the
-        /// superfile's rows holds a path. A dictionary that cannot be read
-        /// is an error.
+        /// superfile's rows holds a path. A directory or a block of the
+        /// column that cannot be read is an error.
         #[cfg(any(test, feature = "test-helpers"))]
         async fn json_path_summaries(
             &self,
@@ -1936,27 +1941,23 @@ impl SuperfileReader {
                 return Ok(None);
             };
             let malformed = |error: json_paths::Malformed| ReadError::Malformed(error.to_string());
-            let region = self
-                .byte_source()
-                .range(loc.offset, loc.len)
-                .await
-                .map_err(|source| ReadError::RangeFetch {
-                    what: "JSON path dictionary fetch",
-                    source,
-                })?;
-            let head = region.get(..loc.directory_len as usize).ok_or_else(|| {
-                ReadError::Malformed("a JSON path directory past its region".to_owned())
-            })?;
-            let directory = PathsDirectory::parse(head).map_err(malformed)?;
-            if directory.column(field_id.0).is_none() {
+            let head = self.paths_region_bytes(loc, 0..loc.directory_len).await?;
+            let directory = PathsDirectory::parse(&head).map_err(malformed)?;
+            let Some(totals) = directory.column(field_id.0) else {
                 return Ok(None);
+            };
+            if totals.paths == 0 {
+                return Ok(Some(Vec::new()));
             }
+            let Some(blocks) = directory.column_range(field_id.0) else {
+                return Ok(Some(Vec::new()));
+            };
+            let bytes = self.paths_region_bytes(loc, blocks).await?;
             Ok(Some(
                 directory
-                    .entries(&region)
+                    .column_entries(&bytes, field_id.0)
                     .map_err(malformed)?
                     .into_iter()
-                    .filter(|entry| entry.field_id == field_id.0)
                     .map(PathSummary::of)
                     .collect(),
             ))
@@ -5033,7 +5034,7 @@ pub struct PathSummary {
 
 #[cfg(any(test, feature = "test-helpers"))]
 impl PathSummary {
-    fn of(entry: json_paths::PathEntry) -> Self {
+    pub(crate) fn of(entry: json_paths::PathEntry) -> Self {
         Self {
             rows: entry.rows_present,
             text_rows: entry.text.rows,
