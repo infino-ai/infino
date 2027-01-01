@@ -18375,6 +18375,15 @@ pub(crate) mod tests {
             Precision::Inexact((hot.few * (table_rows - COUNTED_DELETED)).div_ceil(table_rows)),
             "after a delete"
         );
+        let plan = prepared_plan_of(
+            &reader,
+            "SELECT n FROM supertable WHERE few IN ('hot', 'warm')",
+        );
+        assert_eq!(
+            filtered_rows(&plan),
+            Precision::Inexact((hot_or_warm * (table_rows - COUNTED_DELETED)).div_ceil(table_rows)),
+            "values together after a delete"
+        );
     }
 
     /// The estimate changes no answer: the filter above the scan still checks every row, a
@@ -18404,6 +18413,25 @@ pub(crate) mod tests {
         }
         let absent = format!("SELECT count(*) FROM supertable WHERE few = '{COUNTED_ABSENT}'");
         assert_eq!(answer_count(&reader, &absent), 0, "{absent}");
+        // Values together, one of them absent, keep the rows of those present.
+        let hot_or_warm = few_rows("hot").len() + few_rows("warm").len();
+        for (filter, rows) in [
+            ("few IN ('hot', 'warm')", hot_or_warm),
+            ("few = 'hot' OR few = 'warm'", hot_or_warm),
+            (
+                &format!("few IN ('hot', '{COUNTED_ABSENT}')"),
+                few_rows("hot").len(),
+            ),
+        ] {
+            let sql = format!("SELECT n FROM supertable WHERE {filter}");
+            let returned: usize = reader
+                .query_sql(&sql)
+                .expect("rows")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
+            assert_eq!(returned, rows, "{sql}");
+        }
         let join = format!(
             "SELECT count(*) FROM supertable a JOIN supertable b \
              ON a.n % {JOIN_BUCKETS} = b.n % {JOIN_BUCKETS} \
