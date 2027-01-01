@@ -35,7 +35,7 @@ use chrono::{DateTime, Utc};
 use thiserror::Error;
 
 use crate::{
-    storage::{StorageError, StorageProvider},
+    storage::StorageError,
     supertable::{
         handle::Supertable,
         wal::{
@@ -112,25 +112,30 @@ pub async fn run_sweep(
     wal_grace: Duration,
     sidecar_grace: Duration,
 ) -> Result<GcReport, GcError> {
-    let inner = supertable.inner();
-    let storage = inner
-        .options
-        .storage
-        .as_ref()
-        .ok_or(GcError::NoStorageAttached)?
-        .clone();
-    let wal_store = WalStore::new(Arc::clone(&storage));
+    let listed = wal_store_of(supertable)?.list().await?;
+    run_sweep_listed(supertable, &listed, now, wal_grace, sidecar_grace).await
+}
+
+/// [`run_sweep`] over `listed`, a [`WalStore::list`] the caller already
+/// made: one LIST serves the state-doc pass and the orphan pass, and an
+/// open shares it with its recovery sweep. Each state doc is read afresh,
+/// so a listing taken before a recovery sweep finished some logs reaps
+/// only what is past its grace window now.
+pub(crate) async fn run_sweep_listed(
+    supertable: &Supertable,
+    listed: &[String],
+    now: DateTime<Utc>,
+    wal_grace: Duration,
+    sidecar_grace: Duration,
+) -> Result<GcReport, GcError> {
+    let wal_store = wal_store_of(supertable)?;
 
     let mut report = GcReport::default();
 
-    // List the WAL state docs (`*.json`) we know about. The
-    // listing returns sorted-ascending `WalId`s — oldest-first
-    // is also the order we want to reap in, so peers behind us
-    // see a monotonically-shrinking prefix.
-    let wal_ids = match wal_store.list_wal_ids().await {
-        Ok(v) => v,
-        Err(e) => return Err(GcError::ListFailed(e)),
-    };
+    // The WAL state docs (`*.json`) we know about, sorted
+    // ascending — oldest-first is also the order we want to reap
+    // in, so peers behind us see a monotonically-shrinking prefix.
+    let wal_ids = WalStore::wal_ids_in(listed);
 
     let wal_grace_chrono =
         chrono::Duration::from_std(wal_grace).unwrap_or_else(|_| chrono::Duration::seconds(0));
@@ -178,63 +183,62 @@ pub async fn run_sweep(
         }
     }
 
-    // Orphan `.arrow` pass. We need a full LIST against the
-    // prefix to see arrow filenames whose `.json` siblings have
-    // already been reaped. The state-doc pass already listed
-    // the `.json` shape; an arrow file with no matching json
-    // means the producer crashed between sidecar PUT and
-    // state-doc create.
+    // Orphan `.arrow` pass, over the same listing: an arrow file
+    // with no matching json means the producer crashed between
+    // sidecar PUT and state-doc create. A json the state-doc pass
+    // reaped above was in the listing, and its arrow was deleted
+    // with it, so it is not taken for an orphan here.
     let known_ids: HashSet<WalId> = wal_ids.into_iter().collect();
     let sidecar_grace_chrono =
         chrono::Duration::from_std(sidecar_grace).unwrap_or_else(|_| chrono::Duration::seconds(0));
-    match list_arrow_orphans(&storage, &known_ids).await {
-        Ok(orphans) => {
-            for (wal_id, mtime) in orphans {
-                // We don't have wall-clock create info per
-                // object in our storage trait; the meta.etag
-                // round-trip doesn't carry it. Use `mtime` from
-                // the LIST when available, else assume the
-                // orphan is age-zero — conservative.
-                let age_ok = match mtime {
-                    Some(t) => now - t > sidecar_grace_chrono,
-                    None => false,
-                };
-                if !age_ok {
-                    continue;
-                }
-                if wal_store.delete_arrow(wal_id).await.is_ok() {
-                    report.n_orphan_arrow_sidecars_deleted += 1;
-                } else {
-                    report.n_delete_errors += 1;
-                }
-            }
+    for (wal_id, mtime) in arrow_orphans(listed, &known_ids) {
+        // We don't have wall-clock create info per
+        // object in our storage trait; the meta.etag
+        // round-trip doesn't carry it. Use `mtime` from
+        // the LIST when available, else assume the
+        // orphan is age-zero — conservative.
+        let age_ok = match mtime {
+            Some(t) => now - t > sidecar_grace_chrono,
+            None => false,
+        };
+        if !age_ok {
+            continue;
         }
-        Err(_) => {
-            // List failure for the orphan pass is logged
-            // implicitly via report; the state-doc pass already
-            // covered the common case.
-            report.n_read_errors += 1;
+        if wal_store.delete_arrow(wal_id).await.is_ok() {
+            report.n_orphan_arrow_sidecars_deleted += 1;
+        } else {
+            report.n_delete_errors += 1;
         }
     }
 
     Ok(report)
 }
 
-/// Walk the `wal/mutations/` prefix looking for `.arrow`
-/// objects whose `WalId` isn't in `known_ids`. Returns each
+/// The WAL store of `supertable`'s storage.
+fn wal_store_of(supertable: &Supertable) -> Result<WalStore, GcError> {
+    let storage = supertable
+        .inner()
+        .options
+        .storage
+        .as_ref()
+        .ok_or(GcError::NoStorageAttached)?;
+    Ok(WalStore::new(Arc::clone(storage)))
+}
+
+/// The `.arrow` objects in `listed`, a [`WalStore::list`], whose
+/// `WalId` isn't in `known_ids`. Returns each
 /// orphan's `WalId` paired with an mtime placeholder. The
 /// mtime placeholder is always `None` because
 /// `StorageProvider::list_with_prefix` doesn't surface
 /// per-object timestamps; the orphan pass therefore relies on
 /// producer-side cooperative cleanup until the trait exposes
 /// mtime.
-async fn list_arrow_orphans(
-    storage: &Arc<dyn StorageProvider>,
+fn arrow_orphans(
+    listed: &[String],
     known_ids: &HashSet<WalId>,
-) -> Result<Vec<(WalId, Option<DateTime<Utc>>)>, StorageError> {
-    let uris = storage.list_with_prefix("wal/mutations").await?;
+) -> Vec<(WalId, Option<DateTime<Utc>>)> {
     let mut out: Vec<(WalId, Option<DateTime<Utc>>)> = Vec::new();
-    for uri in uris {
+    for uri in listed {
         let filename = match uri.rsplit_once('/') {
             Some((_, f)) => f,
             None => uri.as_str(),
@@ -256,7 +260,7 @@ async fn list_arrow_orphans(
         // common case and the orphan pass is rarely needed.
         out.push((wal_id, None));
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

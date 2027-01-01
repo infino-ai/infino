@@ -142,20 +142,21 @@ pub async fn scan_and_recover(
     owner: SupertableHandleId,
     lease_duration: Duration,
 ) -> Result<RecoveryReport, RecoveryError> {
-    let inner = supertable.inner();
-    if inner.options.storage.is_none() {
-        return Err(RecoveryError::NoStorageAttached);
-    }
-    let storage = inner
-        .options
-        .storage
-        .as_ref()
-        .expect("checked above")
-        .clone();
-    let wal_store = WalStore::new(Arc::clone(&storage));
+    let wal_ids = wal_store_of(supertable)?.list_wal_ids().await?;
+    scan_and_recover_listed(supertable, wal_ids, owner, lease_duration).await
+}
 
+/// [`scan_and_recover`] over `wal_ids`, the state docs of a listing the
+/// caller already made ([`WalStore::wal_ids_in`]): an open lists the logs
+/// once for this sweep and the GC sweep after it.
+pub(crate) async fn scan_and_recover_listed(
+    supertable: &Supertable,
+    wal_ids: Vec<WalId>,
+    owner: SupertableHandleId,
+    lease_duration: Duration,
+) -> Result<RecoveryReport, RecoveryError> {
+    let wal_store = wal_store_of(supertable)?;
     let mut report = RecoveryReport::default();
-    let wal_ids = wal_store.list_wal_ids().await?;
     for wal_id in wal_ids {
         report.n_scanned += 1;
         match recover_one(supertable, &wal_store, wal_id, owner, lease_duration).await {
@@ -166,6 +167,17 @@ pub async fn scan_and_recover(
         }
     }
     Ok(report)
+}
+
+/// The WAL store of `supertable`'s storage.
+fn wal_store_of(supertable: &Supertable) -> Result<WalStore, RecoveryError> {
+    let storage = supertable
+        .inner()
+        .options
+        .storage
+        .as_ref()
+        .ok_or(RecoveryError::NoStorageAttached)?;
+    Ok(WalStore::new(Arc::clone(storage)))
 }
 
 /// Settle the updates and deletes of the writers a takeover of fence scope
