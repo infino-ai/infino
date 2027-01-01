@@ -57,7 +57,7 @@ cargo test --features test-helpers bm25_oracle -- --nocapture   # ...with stdout
 The Node.js bindings live in [`infino-node/`](infino-node/). They build
 `infino` as an ordinary dependency and are kept out of the Cargo
 workspace, so the core crate never needs a Node toolchain. Working on
-them additionally requires **Node.js >= 18** and **npm**.
+them additionally requires **Node.js >= 20** and **npm**.
 
 | Target | What it does |
 |---|---|
