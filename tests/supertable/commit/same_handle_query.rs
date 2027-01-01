@@ -235,9 +235,10 @@ fn parts_cache_stays_bounded_across_repeated_commits() {
 // ============================================================
 // Metadata-GET law: open costs a fixed pointer + list + part
 // fetch. On the read path the ONLY metadata I/O is the
-// BoundedStaleness freshness check — one pointer GET at most
-// once per window, which short-circuits (`AlreadyLoaded`)
-// before any list/part fetch when the pointer hasn't advanced.
+// BoundedStaleness freshness check: at most two pointer GETs per
+// window, the second in the background from halfway through, each
+// short-circuiting (`AlreadyLoaded`) before any list/part fetch
+// when the pointer hasn't advanced.
 // The open's own pointer read starts the first window. Lists
 // and parts are never re-fetched by reads.
 // ============================================================
@@ -247,7 +248,7 @@ fn parts_cache_stays_bounded_across_repeated_commits() {
 const WIDE_STALENESS_SECS: u64 = 3600;
 
 #[test]
-fn open_metadata_cost_is_fixed_and_reads_check_pointer_once_per_window() {
+fn open_metadata_cost_is_fixed_and_reads_early_in_the_window_check_no_pointer() {
     let dir = TempDir::new().expect("tempdir");
     let local: Arc<dyn StorageProvider> =
         Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
