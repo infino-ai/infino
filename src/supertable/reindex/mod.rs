@@ -76,7 +76,7 @@ pub(crate) struct StaleSuperfile {
     pub(crate) partition_key: Vec<u8>,
     /// Live bytes, for the job's size estimate.
     pub(crate) live_bytes: u64,
-    /// Rows the file holds, all of which a repair carries, for the job's size estimate.
+    /// Rows the file holds, all carried by a repair, for the job's estimate.
     pub(crate) rows: u64,
     pub(crate) fts: FtsStaleness,
     /// The footer stores a blob region key more than once. The copy this
@@ -394,7 +394,7 @@ pub(crate) fn plan_jobs(
                 partition_key: s.partition_key.clone(),
                 inputs: vec![s.superfile_id],
                 estimated_output_bytes: s.live_bytes,
-                // Sized like a planned merge, so the merge is charged its expected peak.
+                // Sized like a planned merge, to charge its expected peak.
                 input_bytes: s.live_bytes,
                 live_docs: s.rows,
                 input_live_docs: vec![s.rows],

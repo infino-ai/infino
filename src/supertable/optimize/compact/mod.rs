@@ -991,7 +991,7 @@ impl Supertable {
     /// [`BuildError::ScratchFull`] when the budget or the scratch disk has no
     /// room right now.
     ///
-    /// `run` is how the merge runs and what it charges; with none it builds on
+    /// `run` is how the merge runs and what it charges. With none it builds on
     /// the maintenance pool and charges the connection budget.
     pub(crate) async fn merge_superfiles_with(
         &self,
@@ -1870,9 +1870,8 @@ impl Supertable {
             .map(|_| ())
     }
 
-    /// As [`Self::run_compaction_job`], with the build injected: admit
-    /// ([`Self::admit_alone`]), prepare and commit one job on its own,
-    /// reporting whether it landed.
+    /// As [`Self::run_compaction_job`] with the build injected: admit, prepare
+    /// and commit one job on its own, reporting whether it landed.
     ///
     /// A job whose inputs another compactor replaced, or whose input changed
     /// under its seal, did not commit and is not an error to its caller: the
@@ -1899,36 +1898,34 @@ impl Supertable {
         }
     }
 
-    /// Admit `job` as a pass admits a merge with none of its own running: sized from its
-    /// footers under a bounded budget, and charged its expected peak in a [`MergeChargeGroup`]
-    /// even past the room. It runs on the maintenance pool. The group lives until it has run.
+    /// Admit `job` in a [`MergeChargeGroup`] expecting its peak, even past the
+    /// room, as a pass starts a merge with none of its own beside it.
     async fn admit_alone(
         &self,
         job: &CompactionJob,
     ) -> Result<(MergeRun, MergeChargeGroup), CompactionError> {
         let memory = self.merge_memory(None);
         let budget = &self.inner().options.connection_memory_budget;
-        // A measure-only budget has room for any merge, so its footers are not read to size it.
-        let shapes = match budget.merge_admission_room() {
-            Some(_) => {
-                let entries = job_entries(&self.inner().manifest.load(), job);
-                let mut reads = FooterReads::default();
-                let permits = input_open_permits();
-                self.footer_input_shapes(job, &entries, &memory, permits, true, &mut reads)
-                    .await
-            }
-            None => None,
+        // Footers only under a limit. A measure-only budget fits any merge.
+        let shapes = if budget.limit().is_some() {
+            let entries = job_entries(&self.inner().manifest.load(), job);
+            let mut reads = FooterReads::default();
+            let permits = input_open_permits();
+            self.footer_input_shapes(job, &entries, &memory, permits, true, &mut reads)
+                .await
+        } else {
+            None
         };
         let widths = shapes.as_deref().map(combined_widths).unwrap_or_default();
         let expected = memory.admission_charge(job, widths);
-        if budget
+        if let Some(room) = budget
             .merge_admission_room()
-            .is_some_and(|room| (room as u64) < expected)
+            .filter(|room| (*room as u64) < expected)
         {
             #[cfg(test)]
             budget.record_started_without_room();
             warn!(
-                room = budget.merge_admission_room(),
+                room,
                 expected, "merge started past the connection budget's room"
             );
         }
@@ -3024,8 +3021,8 @@ fn cut_charge(
 
 /// How a merge runs and what it charges.
 pub(crate) struct MergeRun {
-    /// Threads of the merge's own pool, or `None` to run on the maintenance pool, as a merge
-    /// with none beside it does.
+    /// Threads of the merge's own pool, or `None` on the maintenance pool, as
+    /// a merge with none beside it runs.
     threads: Option<usize>,
     /// The merge's own budget ([`MergeChargeGroup::budget`]), which charges
     /// the connection budget too.
@@ -11721,11 +11718,10 @@ mod tests {
 
     // ---- admission against the connection budget ----
 
-    /// A bounded budget whose floor is its quarter on any host, leaving the merges a share far
-    /// above what the admission tests' merges need.
+    /// A budget whose floor is its quarter on any host, leaving merges a share
+    /// far above what the admission tests' merges need.
     const BUDGET_BYTES: u64 = 16 << 30;
-    /// A small bounded budget, below what the floor's query term asks for, so the floor takes
-    /// all of it.
+    /// A budget below the floor's one query, so the floor takes all of it.
     const SMALL_BUDGET_BYTES: u64 = 512 << 20;
     /// Small inputs of the small-budget test, each its own file.
     const SMALL_BUDGET_INPUTS: usize = 10;
@@ -11767,6 +11763,15 @@ mod tests {
         budget.merge_admission_room().map(|room| room as u64)
     }
 
+    /// A budget whose merges' share has `room` left, and the charge of the
+    /// other merges that leaves it.
+    fn budget_with_room(room: u64) -> (Arc<ConnectionMemoryBudget>, BudgetCharge) {
+        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
+        let share = budget.merge_share().expect("bounded") as u64;
+        let others = budget.charge((share - room) as usize);
+        (budget, others)
+    }
+
     /// The budget's room is what it has free less what the merges in flight
     /// have yet to charge of their estimates; a merge charging more than its
     /// estimate counts at what it charged. A measure-only budget has room for
@@ -11796,9 +11801,8 @@ mod tests {
         assert_eq!(room(&budget), Some(free - EXPECTED_BYTES));
     }
 
-    /// The room a merge is admitted into is the room for another merge less
-    /// the floor kept for queries and ingest: what running merges have yet to
-    /// charge, and what another table's merge has charged, come out of it.
+    /// Admission room is the merge room less the floor. Running merges' unspent
+    /// estimates and other tables' merge charges come out of it.
     #[test]
     fn admission_room_is_the_merge_room_less_the_floor() {
         let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
@@ -12044,56 +12048,27 @@ mod tests {
     /// in the same pass.
     #[tokio::test(flavor = "multi_thread")]
     async fn admission_cuts_a_job_to_the_budget_room() {
-        let batches: Vec<RecordBatch> = (0..GATE_COMMITS)
-            .map(|c| {
-                let titles: Vec<String> = (0..CUT_COMMIT_ROWS)
-                    .map(|r| gate_title(c * CUT_COMMIT_ROWS + r))
-                    .collect();
-                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
-                build_title_batch(&titles)
-            })
-            .collect();
         let dir = TempDir::new().expect("tempdir");
-        let sizing = ConnectionMemoryBudget::measured();
-        let st = gate_table(&dir, default_supertable_options, &batches, &sizing);
-        let superfiles = st
-            .reader()
-            .expect("reader")
-            .manifest()
-            .get_all_superfiles()
-            .to_vec();
-        let job = whole_table_job(&superfiles);
+        let job = small_files(&dir, GATE_COMMITS);
+        let st = Supertable::create(default_supertable_options().with_storage(local_storage(&dir)))
+            .expect("reopen");
         let memory = st.merge_memory(None);
         let shapes = footer_shapes(&st, &job, &memory).await;
         let charge = |kept| cut_charge(&memory, &job, &shapes, kept);
         let (two, three) = (charge(2), charge(3));
         assert!(two < three, "guard: a third input charges more");
-
-        // Another merge holds all of the merges' share but room between two inputs and three.
-        let room = (two + three) / 2;
-        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
-        let share = budget.merge_share().expect("bounded") as u64;
-        let _other = budget.charge((share - room) as usize);
         drop(st);
-        let mut opts = default_supertable_options().with_storage(local_storage(&dir));
-        opts.connection_memory_budget = Arc::clone(&budget);
-        let st = Supertable::create(opts).expect("reopen bounded");
+
+        // Other merges leave room between two inputs and three.
+        let (budget, _others) = budget_with_room((two + three) / 2);
         let room_now = admission_room(&budget).expect("bounded");
         assert!(
             two <= room_now && room_now < three,
             "guard: room for two inputs only"
         );
 
-        st.run_compaction_jobs_with(vec![job], DEFAULT_STALE_SEAL_TIMEOUT, 1, || None)
-            .await
-            .expect("pass");
+        let after = files_after_a_pass(&dir, &budget, job).await;
         assert_eq!(budget.started_without_room(), 0, "the cut job fit");
-        let after = st
-            .reader()
-            .expect("reader")
-            .manifest()
-            .get_all_superfiles()
-            .len();
         assert_eq!(
             after,
             GATE_COMMITS / 2,
@@ -12124,9 +12099,8 @@ mod tests {
         }
     }
 
-    /// A reindex step's merge, planned as reindex plans it, is admitted as a pass admits one: it
-    /// runs counted, its expected peak held out of the merge room so no other merge is admitted
-    /// into it, and it stops counting once it has run.
+    /// A reindex step's merge runs counted, its expected peak held out of the
+    /// room as a pass's merge's is, so no other merge is admitted into it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_merge_run_on_its_own_holds_its_expected_peak_out_of_the_room() {
         let batches: Vec<RecordBatch> = (0..GATE_COMMITS)
@@ -12181,8 +12155,8 @@ mod tests {
         assert_eq!(budget.started_without_room(), 0, "it fit");
     }
 
-    /// The table of the admission tests: `commits` small files, one per commit, and a job
-    /// merging all of them.
+    /// The admission tests' table of `commits` small files, one per commit, and
+    /// a job merging them all.
     fn small_files(dir: &TempDir, commits: usize) -> CompactionJob {
         let batches: Vec<RecordBatch> = (0..commits)
             .map(|c| {
@@ -12204,7 +12178,7 @@ mod tests {
         whole_table_job(&superfiles)
     }
 
-    /// `dir`'s table reopened on `budget`, after one compaction pass of `job`: its file count.
+    /// `dir`'s table on `budget` after one compaction pass of `job`: its files.
     async fn files_after_a_pass(
         dir: &TempDir,
         budget: &Arc<ConnectionMemoryBudget>,
@@ -12223,9 +12197,8 @@ mod tests {
             .len()
     }
 
-    /// With no room left for merges, as another table's merges hold the whole share, a job
-    /// still starts when nothing of its own pass is merging, cut to its fewest inputs, and is
-    /// counted as started without room.
+    /// With no room left, a job still starts on its fewest inputs when nothing
+    /// of its own pass merges, counted as started without room.
     #[tokio::test(flavor = "multi_thread")]
     async fn with_no_room_left_a_job_still_starts_on_its_fewest_inputs() {
         let dir = TempDir::new().expect("tempdir");
@@ -12240,8 +12213,8 @@ mod tests {
         assert_eq!(budget.started_without_room(), pairs);
     }
 
-    /// A budget the floor takes whole leaves merges no share, so the pass starts one merge at a
-    /// time and its small files merge two at a time, one after another, each started without room.
+    /// A budget the floor takes whole merges its small files two at a time, one
+    /// after another, each started without room.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_small_budget_merges_two_files_at_a_time() {
         let dir = TempDir::new().expect("tempdir");
@@ -12649,15 +12622,13 @@ mod tests {
         (st, job)
     }
 
-    /// The dictionary table at `dir`, written already, opened on a budget whose merges' share
-    /// has `room` left, with the charge of other merges that leaves it.
+    /// The dictionary table at `dir`, written already, opened on
+    /// [`budget_with_room`] of `room`, with its other merges' charge.
     fn reopen_with_room(
         dir: &TempDir,
         room: u64,
     ) -> (Supertable, Arc<ConnectionMemoryBudget>, BudgetCharge) {
-        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
-        let share = budget.merge_share().expect("bounded") as u64;
-        let others = budget.charge((share - room) as usize);
+        let (budget, others) = budget_with_room(room);
         let mut opts = dictionary_options().with_storage(local_storage(dir));
         opts.connection_memory_budget = Arc::clone(&budget);
         (
@@ -13232,10 +13203,8 @@ mod tests {
 
         let slow = SlowStorage::wrap(local_storage(&dir), Duration::ZERO);
         let storage: Arc<dyn StorageProvider> = Arc::<SlowStorage>::clone(&slow);
-        // Other merges hold the merges' share but room for every input.
-        let budget = ConnectionMemoryBudget::with_limit(BUDGET_BYTES);
-        let share = budget.merge_share().expect("bounded") as u64;
-        let _others = budget.charge((share - all) as usize);
+        // Other merges leave room for every input.
+        let (budget, _others) = budget_with_room(all);
         let mut opts = dictionary_options().with_storage(storage);
         opts.connection_memory_budget = Arc::clone(&budget);
         let st = Supertable::create(opts).expect("reopen bounded");

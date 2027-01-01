@@ -234,7 +234,7 @@ pub struct ConnectionMemoryBudget {
     // counted in `used`. Never refused and never given back on request, so shares and reclaim
     // look at the room left beside them (see [`Self::fits_share`] and [`Self::try_grow`]).
     charged: AtomicUsize,
-    // Merges started without room in this budget, as nothing else of their pass was merging.
+    // Merges started past the room, as nothing else of their pass was merging.
     #[cfg(test)]
     started_without_room: AtomicUsize,
     // Held across each change to `charged` and across [`Self::merge_room`]'s reads, so a charge
@@ -249,9 +249,8 @@ pub struct ConnectionMemoryBudget {
     expected: AtomicUsize,
     // The merges' own budgets charging this one, of every table on the connection.
     merges: Mutex<Vec<Weak<ConnectionMemoryBudget>>>,
-    // Merges running against this budget, one per live [`MergeChargeGroup`]: named when a
-    // request is refused, so the caller knows the room comes back when they end. Read for that
-    // message only, never for admission.
+    // Live [`MergeChargeGroup`]s. Named in a refusal, as their room comes back
+    // when they end, and never read for admission.
     merges_running: AtomicUsize,
 }
 
@@ -600,7 +599,13 @@ impl ConnectionMemoryBudget {
                     used.checked_add(n).filter(|next| *next <= limit)
                 })
                 .map(|prev| self.record_peak(prev.saturating_add(n)))
-                .map_err(|used| self.over_budget(n, used, limit)),
+                .map_err(|used| OverBudget {
+                    requested: n,
+                    used,
+                    limit,
+                    merges: self.merges_running.load(Ordering::Relaxed),
+                    charged: self.charged(),
+                }),
         }
     }
 
@@ -779,19 +784,8 @@ impl ConnectionMemoryBudget {
         self.started_without_room.load(Ordering::Relaxed)
     }
 
-    /// The refusal of `requested` bytes with `used` in use of `limit`, naming what merges hold.
-    fn over_budget(&self, requested: usize, used: usize, limit: usize) -> OverBudget {
-        OverBudget {
-            requested,
-            used,
-            limit,
-            merges: self.merges_running.load(Ordering::Relaxed),
-            charged: self.charged(),
-        }
-    }
-
-    /// The part of the limit merges may be admitted into: all of it but the floor queries and
-    /// ingest keep ([`foreground_floor`]). `None` for a measure-only budget.
+    /// The limit less the [`foreground_floor`]: the part merges may be admitted
+    /// into. `None` for a measure-only budget.
     #[cfg(test)]
     pub(crate) fn merge_share(&self) -> Option<usize> {
         self.limit.map(|limit| limit - foreground_floor(limit))
@@ -842,11 +836,8 @@ impl ConnectionMemoryBudget {
         Some(limit.saturating_sub(self.charged()).saturating_sub(unspent))
     }
 
-    /// Room a merge may be admitted into: [`Self::merge_room`] less the floor
-    /// queries and ingest keep ([`foreground_floor`]), so merges never take
-    /// it. What queries and caches hold now is not read, since the budget
-    /// can't tell what of it could be given back: the floor is their room.
-    /// `None` for a measure-only budget.
+    /// [`Self::merge_room`] less the [`foreground_floor`], so merges never take
+    /// the room queries and ingest keep. `None` for a measure-only budget.
     pub(crate) fn merge_admission_room(&self) -> Option<usize> {
         let floor = foreground_floor(self.limit?);
         Some(self.merge_room()?.saturating_sub(floor))
@@ -1128,20 +1119,16 @@ impl fmt::Display for OverBudget {
             fmt_bytes(self.limit as u64)
         )?;
         if self.charged > 0 {
-            // A merge's charges can outlive its group, so held bytes may name no running merge.
-            let held_by = match self.merges {
-                0 => "merges".to_string(),
-                1 => "1 running merge".to_string(),
-                merges => format!("{merges} running merges"),
-            };
-            write!(
-                f,
-                ", {} of it held by {held_by}",
-                fmt_bytes(self.charged as u64)
-            )?;
+            write!(f, ", {} of it held by ", fmt_bytes(self.charged as u64))?;
+            // Charges outlive their group, so they may name no running merge.
+            match self.merges {
+                0 => f.write_str("merges")?,
+                1 => f.write_str("1 running merge")?,
+                merges => write!(f, "{merges} running merges")?,
+            }
         }
-        // No wait helps a request past the limit, and waiting on merges helps only one that fits
-        // beside what is left once they end.
+        // No wait helps a request past the limit. Waiting on merges helps only
+        // one that fits beside what is left once they end.
         let left_after_merges = self.used.saturating_sub(self.charged);
         let advice = if self.requested > self.limit {
             "raise the connection memory budget"
@@ -1700,40 +1687,68 @@ mod tests {
         assert_eq!(budget.used(), RECLAIM_GATE);
     }
 
-    /// A refusal names what was asked for, what is in use of which limit and, while merges run,
-    /// how much of it they hold and how many there are, and says what would help.
+    /// Configured bytes of the refusal test's budget.
+    const REFUSAL_BUDGET_BYTES: u64 = 1000;
+    /// What merges hold in the refusal test: most of its limit.
+    const MERGES_HOLD_BYTES: usize = 600;
+    /// A request within the limit but not beside what the merges hold.
+    const BEHIND_MERGES_BYTES: usize = 400;
+    /// What merges hold beside queries at the refusal test's end.
+    const MERGES_BESIDE_BYTES: usize = 300;
+    /// What queries hold beside those merges.
+    const QUERIES_BESIDE_BYTES: usize = 500;
+    /// A gibibyte, for sizes that read in GiB.
+    const GIB: usize = 1 << 30;
+
+    /// A refusal names the request, the use, the limit and what running
+    /// merges hold, and says what would help.
     #[test]
     fn a_refusal_names_the_request_the_limit_and_the_merges() {
-        let budget = ConnectionMemoryBudget::with_limit(1000);
+        let b = |bytes: usize| fmt_bytes(bytes as u64);
+        let budget = ConnectionMemoryBudget::with_limit(REFUSAL_BUDGET_BYTES);
+        let limit = budget.limit().expect("bounded");
+        let past_limit = limit + 1;
         let alone = budget
-            .try_reserve(950)
+            .try_reserve(past_limit)
             .expect_err("past the gate")
             .to_string();
-        assert!(
-            alone.contains("requested 950 B with 0 B in use of a 900 B limit"),
-            "{alone}"
-        );
+        let use_of = |requested, used| {
+            format!(
+                "requested {} with {} in use of a {} limit",
+                b(requested),
+                b(used),
+                b(limit)
+            )
+        };
+        assert!(alone.contains(&use_of(past_limit, 0)), "{alone}");
         assert!(
             !alone.contains("merge") && alone.ends_with("; raise the connection memory budget"),
             "no retry helps a request past the limit: {alone}"
         );
         // Charges left after their merge's group ended are still named.
-        let ungrouped = budget.charge(600);
-        let unnamed = budget.try_reserve(400).expect_err("held").to_string();
-        assert!(unnamed.contains("600 B of it held by merges;"), "{unnamed}");
+        let ungrouped = budget.charge(MERGES_HOLD_BYTES);
+        let unnamed = budget
+            .try_reserve(BEHIND_MERGES_BYTES)
+            .expect_err("held")
+            .to_string();
+        let held = b(MERGES_HOLD_BYTES);
+        assert!(
+            unnamed.contains(&format!("{held} of it held by merges;")),
+            "{unnamed}"
+        );
         drop(ungrouped);
         let _running = MergeChargeGroup::new(&budget, 0);
-        let merge = budget.charge(600);
+        let merge = budget.charge(MERGES_HOLD_BYTES);
         let behind = budget
-            .try_reserve(400)
+            .try_reserve(BEHIND_MERGES_BYTES)
             .expect_err("the merge holds most")
             .to_string();
         assert!(
-            behind.contains("requested 400 B with 600 B in use of a 900 B limit"),
+            behind.contains(&use_of(BEHIND_MERGES_BYTES, MERGES_HOLD_BYTES)),
             "{behind}"
         );
         assert!(
-            behind.contains("600 B of it held by 1 running merge;"),
+            behind.contains(&format!("{held} of it held by 1 running merge;")),
             "{behind}"
         );
         assert!(
@@ -1741,19 +1756,28 @@ mod tests {
             "{behind}"
         );
         let _second = MergeChargeGroup::new(&budget, 0);
-        let both = budget.try_reserve(400).expect_err("still full").to_string();
+        let both = budget
+            .try_reserve(BEHIND_MERGES_BYTES)
+            .expect_err("still full")
+            .to_string();
         assert!(both.contains("held by 2 running merges"), "{both}");
         drop(merge);
-        // Beside 300 B of merges and 500 B of queries, waiting on the merges helps only what fits
-        // in the 400 B the queries leave.
-        let _held = budget.charge(300);
-        let _query = budget.try_reserve(500).expect("fits");
-        let fits_later = budget.try_reserve(400).expect_err("full now").to_string();
+        // Waiting on the merges helps only what fits in the room queries leave.
+        let _held = budget.charge(MERGES_BESIDE_BYTES);
+        let _query = budget.try_reserve(QUERIES_BESIDE_BYTES).expect("fits");
+        let left_by_queries = limit - QUERIES_BESIDE_BYTES;
+        let fits_later = budget
+            .try_reserve(left_by_queries)
+            .expect_err("full now")
+            .to_string();
         assert!(
             fits_later.contains("retry once they finish"),
             "{fits_later}"
         );
-        let queries = budget.try_reserve(401).expect_err("full now").to_string();
+        let queries = budget
+            .try_reserve(left_by_queries + 1)
+            .expect_err("full now")
+            .to_string();
         assert!(
             queries.ends_with(
                 "held by 2 running merges; retry when less is running, or raise the \
@@ -1763,11 +1787,11 @@ mod tests {
         );
         // Sizes read at a glance.
         let large = OverBudget {
-            requested: 3 << 29,
-            used: 3 << 30,
-            limit: 4 << 30,
+            requested: 3 * GIB / 2,
+            used: 3 * GIB,
+            limit: 4 * GIB,
             merges: 1,
-            charged: 2 << 30,
+            charged: 2 * GIB,
         };
         assert_eq!(
             large.to_string(),

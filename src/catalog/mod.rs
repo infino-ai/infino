@@ -14869,8 +14869,8 @@ mod tests {
         );
     }
 
-    /// A query refused behind a running merge says so: what it asked for, the limit, what the
-    /// merge holds, and that retrying once it finishes or raising the budget helps.
+    /// A query refused behind a running merge names what the merge holds, and
+    /// that retrying once it ends or raising the budget helps.
     #[test]
     fn a_query_refused_behind_a_merge_says_what_the_merge_holds() {
         let dir = tempfile::tempdir().expect("tempdir");

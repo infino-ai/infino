@@ -125,7 +125,7 @@ use crate::{
     InfinoError,
     config::{self, CentroidAlignment, DrainConsolidate, ThreadCount, scratch_root},
     dynamic::rows_to_batch,
-    memory::{ConnectionMemoryBudget, OverBudget, Reservation},
+    memory::{ConnectionMemoryBudget, Reservation},
     runtime_bridge::{bridge_on_runtime, bridge_sync_to_async, catch_panic, run_on_pool},
     runtime_metrics::{
         ingest::visible_array_bytes,
@@ -4908,15 +4908,10 @@ fn reserve_build_scratch(
         .saturating_add(fts_bytes.saturating_mul(BUILD_FTS_NUM))
         / BUILD_SCRATCH_DENOM;
 
+    // Labelled so it reads apart from a query's over-budget error.
     budget
         .try_reserve(estimate)
-        .map_err(|over| ingest_refusal(&over))
-}
-
-/// The error of an append's build refused for memory. Labelled "during ingest" so it can be
-/// told apart from a query or SQL over-budget error once it reaches the public InfinoError.
-fn ingest_refusal(over: &OverBudget) -> BuildError {
-    BuildError::OverBudget(format!("during ingest, {over}"))
+        .map_err(|over| BuildError::OverBudget(format!("during ingest, {over}")))
 }
 
 /// Lanes tokenizing a text-only commit's rows as they are appended, on the
@@ -19532,6 +19527,7 @@ mod tests {
     use crate::{
         config::{CompactionSettings, Config, IvfRouter, OptimizeOptions, global},
         memory::MergeChargeGroup,
+        runtime_metrics::rss::fmt_bytes,
         storage::stuck_after,
         superfile::{
             BytesLazyByteSource, LazyByteSource, LazyByteSourceError, PrefetchedSource,
@@ -25437,19 +25433,28 @@ mod tests {
 
     // ---- ingest memory budget ----------------------------------------
 
-    /// An append's build refused behind a running merge says it was during ingest and how much
-    /// the merge holds.
+    /// Configured bytes of the ingest refusal test's budget.
+    const INGEST_BUDGET_BYTES: u64 = 1000;
+    /// What the running merge holds there: more than the whole limit.
+    const MERGE_HOLDS_BYTES: usize = 1300;
+    /// Raw bytes of each input class of the build it refuses.
+    const BUILD_INPUT_BYTES: usize = 1000;
+
+    /// An append refused behind a running merge says it was during ingest and
+    /// how much the merge holds.
     #[test]
     fn an_ingest_refusal_names_what_merges_hold() {
-        let budget = ConnectionMemoryBudget::with_limit(1000);
+        let budget = ConnectionMemoryBudget::with_limit(INGEST_BUDGET_BYTES);
         let _running = MergeChargeGroup::new(&budget, 0);
-        let _merge = budget.charge(1300);
-        let refused = reserve_build_scratch(&budget, 1000, 1000, 1000)
+        let _merge = budget.charge(MERGE_HOLDS_BYTES);
+        let input = BUILD_INPUT_BYTES;
+        let refused = reserve_build_scratch(&budget, input, input, input)
             .expect_err("the merge holds the whole budget")
             .to_string();
         assert!(refused.starts_with("during ingest, "), "{refused}");
+        let held = fmt_bytes(MERGE_HOLDS_BYTES as u64);
         assert!(
-            refused.contains("1.3 KiB of it held by 1 running merge"),
+            refused.contains(&format!("{held} of it held by 1 running merge")),
             "{refused}"
         );
     }
