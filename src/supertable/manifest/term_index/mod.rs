@@ -3128,7 +3128,8 @@ async fn list_objects(
 /// length. The checks below cannot see posting ordinals; it holds because
 /// the delta writers, `prepare_delta` and `append_reserved`, number from at
 /// or past the length of the root they extend. A new root writer must keep
-/// it.
+/// it: [`rebase`] moves these ordinals down, so a lower one would name the
+/// wrong superfile.
 fn layers_since<'a>(prior: &Root, current: &'a Root) -> Option<&'a [Layer]> {
     (current.superfiles.starts_with(&prior.superfiles)
         && current.id_mins.starts_with(&prior.id_mins)
@@ -3166,7 +3167,7 @@ fn rebase(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
                 .as_ref()
                 .map_or(0, |range| delta.base.min(range.start))
         })
-        .fold(gap as u32, u32::min);
+        .fold(u32::try_from(gap).unwrap_or(u32::MAX), u32::min);
     let padding = gap - shift as usize;
     let mut root = base.clone();
     root.superfiles.extend(repeat_n(Uuid::nil(), padding));
@@ -3176,12 +3177,12 @@ fn rebase(base: &Root, prior: &Root, current: &Root) -> Option<Root> {
     root.id_mins.extend_from_slice(&current.id_mins[len..]);
     root.layers.extend(deltas.iter().map(|delta| {
         Layer {
-            slices: delta.slices.clone(),
             ordinals: delta
                 .ordinals
                 .as_ref()
                 .map(|range| range.start - shift..range.end - shift),
             base: delta.base - shift,
+            ..delta.clone()
         }
     }));
     Some(root)
@@ -16595,6 +16596,19 @@ mod tests {
         expected
             .layers
             .extend([placed_layer(2, 2, 2..3), placed_layer(3, 3, 3..5)]);
+        assert_eq!(rebase(&base, &prior, &current), Some(expected));
+    }
+
+    /// A delta whose base is smaller than the gap moves down by its base
+    /// only, and an empty slot fills the rest of the gap.
+    #[test]
+    fn rebase_moves_a_delta_part_of_the_way() {
+        let prior = tagged_root(&[1, 2, 3, 4], &[0, 1]);
+        let base = tagged_root(&[2, 3], &[9]);
+        let mut current = tagged_root(&[1, 2, 3, 4, 5, 6], &[0, 1]);
+        current.layers.push(placed_layer(2, 1, 4..6));
+        let mut expected = tagged_root(&[2, 3, 0, 5, 6], &[9]);
+        expected.layers.push(placed_layer(2, 0, 3..5));
         assert_eq!(rebase(&base, &prior, &current), Some(expected));
     }
 
