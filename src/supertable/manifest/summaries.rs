@@ -98,7 +98,7 @@ use uuid::Uuid;
 
 use crate::{
     memory::stop::Stopped,
-    runtime_bridge::bridge_sync_to_async_send,
+    runtime_bridge::{bridge_sync_to_async_send, off_the_worker},
     storage::StorageProvider,
     supertable::{
         manifest::{
@@ -384,7 +384,8 @@ impl Group {
 fn copied(array: &dyn Array, start: usize, len: usize) -> ArrayData {
     let data = array.to_data();
     let mut copy = MutableArrayData::new(vec![&data], false, len);
-    copy.extend(0, start, start + len);
+    copy.try_extend(0, start, start + len)
+        .expect("the caller checked the range against the array's rows");
     copy.freeze()
 }
 
@@ -557,9 +558,10 @@ impl ColumnRow<'_> {
             .and_then(|item| value_counts_of(&item))
     }
 
-    /// The rows the value table counts for `literals`, searched where it sits in the section (see
-    /// [`ColumnStats::literal_count`]).
-    fn literal_count(&self, literals: &ExactLiterals) -> Option<u64> {
+    /// The value table where it sits in the section: its values, its counts, and where the
+    /// superfile's own start and how many there are. `None` without one that can be searched
+    /// ([`table_searchable`]).
+    fn searchable_table(&self) -> Option<(&ArrayRef, &UInt64Array, usize, usize)> {
         let list = self.group.value_counts.as_ref()?;
         if !list.is_valid(self.index) {
             return None;
@@ -568,9 +570,6 @@ impl ColumnRow<'_> {
             return None;
         };
         let counts = counts.as_primitive_opt::<UInt64Type>()?;
-        if values.data_type() != &literals.column_type {
-            return None;
-        }
         let start = list.value_offsets()[self.index] as usize;
         let len = list.value_length(self.index) as usize;
         // Two readers may both check an unchecked table; they store the same answer.
@@ -589,6 +588,16 @@ impl ColumnRow<'_> {
             state => state == TABLE_SEARCHABLE,
         };
         if !searchable {
+            return None;
+        }
+        Some((values, counts, start, len))
+    }
+
+    /// The rows the value table counts for `literals`, searched where it sits in the section (see
+    /// [`ColumnStats::literal_count`]).
+    fn literal_count(&self, literals: &ExactLiterals) -> Option<u64> {
+        let (values, counts, start, len) = self.searchable_table()?;
+        if values.data_type() != &literals.column_type {
             return None;
         }
         let order = make_comparator(values, &literals.array, SortOptions::default()).ok()?;
@@ -823,6 +832,33 @@ impl ColumnStats<'_> {
         match self {
             Self::Inline(agg) => agg.value_counts.clone(),
             Self::Section(row) => row.value_counts(),
+        }
+    }
+
+    /// Whether `test` holds for a value of the exact value table; `None` when the superfile has no
+    /// table or its values are not text.
+    pub(crate) fn any_text_value(&self, mut test: impl FnMut(&str) -> bool) -> Option<bool> {
+        match self {
+            Self::Inline(agg) => {
+                for (value, _) in agg.value_counts.as_ref()?.entries() {
+                    if test(value.try_as_str().flatten()?) {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            Self::Section(row) => {
+                let (values, _, start, len) = row.searchable_table()?;
+                let values = values.slice(start, len);
+                match values.data_type() {
+                    DataType::Utf8 => Some(values.as_string::<i32>().iter().flatten().any(test)),
+                    DataType::LargeUtf8 => {
+                        Some(values.as_string::<i64>().iter().flatten().any(test))
+                    }
+                    DataType::Utf8View => Some(values.as_string_view().iter().flatten().any(test)),
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -1248,7 +1284,7 @@ impl GroupSource {
         state: &Mutex<StoredGroups>,
         groups: &[(usize, usize)],
     ) -> Result<(Arc<Vec<ContentHash>>, Option<(Bytes, usize)>), SummariesError> {
-        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = lock_off_the_worker(state);
         if let Some(hashes) = &state.hashes {
             return Ok((Arc::clone(hashes), None));
         }
@@ -1377,6 +1413,19 @@ fn slice_group(
             needed: end,
             had: tail.len(),
         })
+}
+
+/// `mutex`, locked. Taken at once when it is free; when another thread holds
+/// it, across a storage read that this runtime drives, the wait runs off the
+/// worker, so the runtime keeps a worker to drive that read.
+fn lock_off_the_worker<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            off_the_worker(|| mutex.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
 }
 
 /// One group's bytes from storage, checked against the hash it had when
@@ -2413,12 +2462,7 @@ impl SummariesSection {
         }
         let reading: Vec<MutexGuard<'_, ()>> = indices
             .iter()
-            .map(|&index| {
-                self.cells.cells[index]
-                    .reading
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-            })
+            .map(|&index| lock_off_the_worker(&self.cells.cells[index].reading))
             .collect();
         indices.retain(|&index| {
             let cell = &self.cells.cells[index];
@@ -2595,7 +2639,7 @@ impl SummariesSection {
         if cell.defect.get().is_some() || cell.waiting_to_retry() {
             return None;
         }
-        let _reading = cell.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let _reading = lock_off_the_worker(&cell.reading);
         if let Some(group) = Self::group_ref(cell) {
             return Some(group);
         }
@@ -2978,7 +3022,7 @@ impl SummariesSection {
         if least > room || least >= slices.overran.load(Ordering::Relaxed) {
             return None;
         }
-        let _reading = cell.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let _reading = lock_off_the_worker(&cell.reading);
         if cell.decoded_now() || cell.defect.get().is_some() {
             return None;
         }
@@ -4541,6 +4585,71 @@ mod tests {
         });
         assert_eq!(reads.load(Ordering::SeqCst), 1, "one fetch of the group");
         assert!(section.stat(0, AMOUNT).is_some());
+    }
+
+    /// Cold loads of one stored group, more of them than the runtime has
+    /// workers, all running on those workers, finish. The first holds the
+    /// group's `reading` lock across a fetch that this runtime drives (here a
+    /// timer, as a fetch from an object store needs the runtime's IO driver
+    /// and timers). The others wait for that lock off the worker, so the
+    /// runtime keeps a worker free to drive the fetch; had they blocked on
+    /// it in place, the fetch would never be driven and none would finish.
+    #[test]
+    fn cold_loads_on_every_runtime_worker_do_not_starve_the_read() {
+        cold_loads_finish(|section| drop(section.hold_groups_of(&[AMOUNT])));
+    }
+
+    /// [`cold_loads_on_every_runtime_worker_do_not_starve_the_read`] for the
+    /// per-row read, which reads a group on its first use under the same
+    /// lock.
+    #[test]
+    fn cold_per_row_reads_on_every_runtime_worker_do_not_starve_the_read() {
+        cold_loads_finish(|section| {
+            section.stat(0, AMOUNT);
+        });
+    }
+
+    /// Runs `load` on a stored section from more tasks than its runtime has
+    /// workers, all at once, over storage whose reads wait on the runtime's
+    /// timer, and fails if they do not all finish.
+    fn cold_loads_finish(load: fn(&SummariesSection)) {
+        const WORKERS: usize = 2;
+        const LOADS: usize = 8;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(WORKERS)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (ids, owned) = two_superfiles();
+        let bytes = SummariesSection::encode(part(), &ids, owned.rows()).expect("encode");
+        let (dir, storage, uri) = runtime.block_on(stored_section(&bytes));
+        let slow: Arc<dyn StorageProvider> =
+            crate::test_helpers::slow_storage::SlowStorage::wrap(storage, SLOW_READ);
+        let section = Arc::new(SummariesSection::parse(Bytes::from(bytes)).expect("parse"));
+        section.read_groups_from_storage(slow, uri, None);
+        let loads: Vec<_> = (0..LOADS)
+            .map(|_| {
+                let section = Arc::clone(&section);
+                runtime.spawn(async move { load(&section) })
+            })
+            .collect();
+        let (done, finished) = mpsc::channel();
+        // A starved runtime never returns from this, so it runs on a thread
+        // of its own, which a failing run leaves parked.
+        thread::spawn(move || {
+            runtime.block_on(async {
+                for load in loads {
+                    load.await.expect("load");
+                }
+            });
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(30)).is_ok(),
+            "{LOADS} cold loads on {WORKERS} runtime workers never finished"
+        );
+        assert!(section.stat(0, AMOUNT).is_some());
+        drop(dir);
     }
 
     /// The one file of the cache under `dir`.

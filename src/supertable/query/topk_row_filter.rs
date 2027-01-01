@@ -65,6 +65,27 @@
 //!     every row of the row groups they read. The Parquet reader's limit pruning swaps a file's row
 //!     selections for whole row groups the statistics prove match, which would
 //!     return the rows a tombstone deletes or an index ruled out.
+//!
+//! With a row filter on, the Parquet reader keeps the filter's decoded columns
+//! of the row group it is reading, so it needn't decode them again for the rows
+//! that pass. Parquet caps that cache at 100 MiB per row group, and each
+//! partition reads one row group at a time, so with 16 partitions one scan can
+//! hold 1.6 GiB that no memory reservation counts. Under a bounded budget the
+//! rule caps it as it turns the filter on: the scan holds bytes from the
+//! connection's allowance for these caches ([`PredicateCacheHold`]), split
+//! over the scan's partitions, until its plan drops. Each partition asks for
+//! what the cached columns take decoded in the scan's largest row group, from
+//! the footers, at most Parquet's cap. A scan of enough bytes runs on at most
+//! the session's target partitions once DataFusion splits its files by size; a
+//! smaller one runs a partition per file. Scans running at the same time share
+//! the allowance, so a scan that starts while others hold it caches less.
+//!
+//! Past its cap the reader decodes those columns again for the rows that pass,
+//! so the rows are the same either way and the cost is CPU. At a 2 GiB budget
+//! over 16 partitions a lone scan's cap is about 6 MiB, which holds a
+//! 65,536-row group of a column up to about 92 bytes a row; a wider filtered
+//! column, selected too and kept by most rows, costs about a third more user
+//! CPU in the scan.
 
 use std::sync::Arc;
 
@@ -72,8 +93,10 @@ use datafusion::{
     common::tree_node::{Transformed, TreeNode},
     config::ConfigOptions,
     datasource::{
+        listing::PartitionedFile,
         physical_plan::{
-            FileScanConfig, FileScanConfigBuilder, FileSource, ParquetSource,
+            FileScanConfig, FileScanConfigBuilder, FileSource, ParquetFileReaderFactory,
+            ParquetSource,
             parquet::{ParquetAccessPlan, RowGroupAccess, can_expr_be_pushed_down_with_schemas},
         },
         source::DataSourceExec,
@@ -90,15 +113,21 @@ use datafusion::{
         ExecutionPlan,
         filter::FilterExec,
         limit::{GlobalLimitExec, LocalLimitExec},
+        metrics::ExecutionPlanMetricsSet,
         projection::ProjectionExec,
+        replace_children_if_necessary,
         sorts::sort::SortExec,
     },
 };
+use parquet::arrow::async_reader::AsyncFileReader;
 use rustc_hash::FxHashSet;
 
-use crate::supertable::query::{
-    exec::{cached_scan_exec::CachedScanExec, metered_exec::MeteredExec},
-    provider::ScanFooters,
+use crate::{
+    memory::{ConnectionMemoryBudget, PredicateCacheHold},
+    supertable::query::{
+        exec::{cached_scan_exec::CachedScanExec, metered_exec::MeteredExec},
+        provider::{ScanFooter, ScanFooters},
+    },
 };
 
 /// Rule name, as DataFusion lists it in `EXPLAIN VERBOSE`.
@@ -111,17 +140,35 @@ const MAX_FETCH: usize = 10_000;
 /// columns it reads first for the rule to turn it on.
 const MIN_SKIP_RATIO: u64 = 4;
 
+/// The Parquet reader's own cap on its predicate cache, per row group: the
+/// most a partition's cache holds when nothing caps it lower. Parquet 60.2's
+/// default, which it doesn't export; check it when Parquet is upgraded.
+const PARQUET_PREDICATE_CACHE_BYTES: usize = 100 << 20;
+
 /// Turns on the row filter for a scan under `ORDER BY ... LIMIT` or a plain
 /// `LIMIT`; see the module docs.
-#[derive(Debug, Default)]
-pub(crate) struct RowFilterUnderTopK;
+#[derive(Debug)]
+pub(crate) struct RowFilterUnderTopK {
+    /// The connection's budget, whose allowance caps the row filters' caches.
+    budget: Arc<ConnectionMemoryBudget>,
+}
+
+impl RowFilterUnderTopK {
+    pub(crate) fn new(budget: Arc<ConnectionMemoryBudget>) -> Self {
+        Self { budget }
+    }
+}
 
 impl PhysicalOptimizerRule for RowFilterUnderTopK {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let cache = PredicateCache {
+            budget: &self.budget,
+            config,
+        };
         plan.transform_down(|node| {
             let (bound, fetch, input) = if let Some(sort) = node.downcast_ref::<SortExec>() {
                 let sort_columns = column_names(sort.expr().iter().map(|e| &e.expr));
@@ -135,12 +182,13 @@ impl PhysicalOptimizerRule for RowFilterUnderTopK {
             if fetch.is_none_or(|fetch| fetch > MAX_FETCH) {
                 return Ok(Transformed::no(node));
             }
-            let Some(input) = row_filtered(input, bound, Vec::new())? else {
+            let Some(input) = row_filtered(input, bound, Vec::new(), &cache)? else {
                 return Ok(Transformed::no(node));
             };
-            Ok(Transformed::yes(
-                Arc::clone(&node).with_new_children(vec![input])?,
-            ))
+            Ok(Transformed::yes(replace_children_if_necessary(
+                Arc::clone(&node),
+                vec![input],
+            )?))
         })
         .map(|t| t.data)
     }
@@ -151,6 +199,98 @@ impl PhysicalOptimizerRule for RowFilterUnderTopK {
 
     fn schema_check(&self) -> bool {
         true
+    }
+}
+
+/// How the rule caps the predicate caches of the scans it turns the row filter
+/// on in; see the module docs.
+struct PredicateCache<'a> {
+    budget: &'a Arc<ConnectionMemoryBudget>,
+    config: &'a ConfigOptions,
+}
+
+impl PredicateCache<'_> {
+    /// The most partitions `scan` runs on. DataFusion splits the files of a
+    /// scan of enough bytes into at most the session's target partitions; a
+    /// smaller scan runs a partition per file group, as planned, which may be
+    /// more or fewer. A scan of no more rows than a batch isn't split either,
+    /// and caches no more than those rows.
+    fn partitions(&self, scan: &FileScanConfig) -> usize {
+        let target = self.config.execution.target_partitions.max(1);
+        let bytes: u64 = scan
+            .file_groups
+            .iter()
+            .flat_map(|group| group.iter())
+            .map(PartitionedFile::effective_size)
+            .sum();
+        let optimizer = &self.config.optimizer;
+        if optimizer.repartition_file_scans && bytes >= optimizer.repartition_file_min_size as u64 {
+            target
+        } else {
+            scan.file_groups.len()
+        }
+    }
+
+    /// `source` with its partitions' predicate caches capped from the
+    /// connection's allowance, which the source's readers hold until the plan
+    /// drops. Each of the `partitions` asks for a row group's cached columns,
+    /// at most Parquet's own cap, so a scan of narrow columns leaves the rest
+    /// to the connection's other scans. Unchanged under a measure-only budget.
+    fn capped(
+        &self,
+        source: ParquetSource,
+        partitions: usize,
+        row_group_bytes: u64,
+    ) -> ParquetSource {
+        let per_partition = usize::try_from(row_group_bytes)
+            .unwrap_or(usize::MAX)
+            .min(PARQUET_PREDICATE_CACHE_BYTES);
+        let Some(hold) = self.budget.hold_predicate_cache(partitions * per_partition) else {
+            return source;
+        };
+        // Without readers to hold the bytes, the scan caches nothing.
+        let (cap, readers) = match source.parquet_file_reader_factory() {
+            Some(readers) => (hold.bytes() / partitions, Arc::clone(readers)),
+            None => return with_predicate_cache_bytes(source, 0),
+        };
+        with_predicate_cache_bytes(source, cap).with_parquet_file_reader_factory(Arc::new(
+            HoldingReaders {
+                readers,
+                _hold: hold,
+            },
+        ))
+    }
+}
+
+/// `source` with each partition's predicate cache capped at `bytes`.
+fn with_predicate_cache_bytes(source: ParquetSource, bytes: usize) -> ParquetSource {
+    let mut options = source.table_parquet_options().clone();
+    options.global.max_predicate_cache_size = Some(bytes);
+    source.with_table_parquet_options(options)
+}
+
+/// A scan's readers, holding the bytes its predicate caches may use for as long
+/// as the scan's plan lives.
+#[derive(Debug)]
+struct HoldingReaders {
+    readers: Arc<dyn ParquetFileReaderFactory>,
+    _hold: PredicateCacheHold,
+}
+
+impl ParquetFileReaderFactory for HoldingReaders {
+    fn create_reader(
+        &self,
+        partition_index: usize,
+        partitioned_file: PartitionedFile,
+        metadata_size_hint: Option<usize>,
+        metrics: &ExecutionPlanMetricsSet,
+    ) -> DfResult<Box<dyn AsyncFileReader + Send>> {
+        self.readers.create_reader(
+            partition_index,
+            partitioned_file,
+            metadata_size_hint,
+            metrics,
+        )
     }
 }
 
@@ -170,6 +310,7 @@ fn row_filtered(
     plan: &Arc<dyn ExecutionPlan>,
     mut bound: Bound,
     mut filters: Vec<Arc<dyn PhysicalExpr>>,
+    cache: &PredicateCache<'_>,
 ) -> DfResult<Option<Arc<dyn ExecutionPlan>>> {
     // Reached our table scan: the meter and the Parquet scan it wraps.
     if let Some(meter) = plan.downcast_ref::<MeteredExec>() {
@@ -185,7 +326,7 @@ fn row_filtered(
             if matches!(bound, Bound::Limit) || cached.reads_chosen_rows() {
                 return Ok(None);
             }
-            return row_filtered(cached.parquet(), bound, filters);
+            return row_filtered(cached.parquet(), bound, filters, cache);
         }
         let (Some(scan), Some(footers)) = (
             meter.input().downcast_ref::<DataSourceExec>(),
@@ -193,11 +334,11 @@ fn row_filtered(
         ) else {
             return Ok(None);
         };
-        let Some(scan) = with_row_filter(scan, footers, &bound, &filters) else {
+        let Some(scan) = with_row_filter(scan, footers, &bound, &filters, cache) else {
             return Ok(None);
         };
         return Ok(Some(match bound {
-            Bound::TopK(_) => Arc::clone(plan).with_new_children(vec![scan])?,
+            Bound::TopK(_) => replace_children_if_necessary(Arc::clone(plan), vec![scan])?,
             // The scan now runs the whole `WHERE` before it counts rows, so
             // the `LIMIT` may reach it.
             Bound::Limit => meter.passing_limits(scan),
@@ -234,8 +375,8 @@ fn row_filtered(
         return Ok(None);
     };
     // Rebuild this node over the marked scan below it.
-    row_filtered(child, bound, filters)?
-        .map(|child| Arc::clone(plan).with_new_children(vec![child]))
+    row_filtered(child, bound, filters, cache)?
+        .map(|child| replace_children_if_necessary(Arc::clone(plan), vec![child]))
         .transpose()
 }
 
@@ -253,6 +394,7 @@ fn with_row_filter(
     footers: &ScanFooters,
     bound: &Bound,
     filters: &[Arc<dyn PhysicalExpr>],
+    cache: &PredicateCache<'_>,
 ) -> Option<Arc<dyn ExecutionPlan>> {
     // Only a Parquet scan has a row filter.
     let config = scan.data_source().downcast_ref::<FileScanConfig>()?;
@@ -283,18 +425,31 @@ fn with_row_filter(
         }
     };
     // Worth it only when the columns not read first are big enough.
-    let (first_bytes, skippable_bytes) = column_bytes(config, footers, first_columns)?;
+    let files = scan_footers(config, footers);
+    let read = read_columns(config)?;
+    let (first_bytes, skippable_bytes) = column_bytes(&files, &read, first_columns);
     // Zero bytes read first means the sort or `WHERE` reads no column
     // (`ORDER BY random()`). Nothing narrows the rows before the rest are
     // decoded, so the row filter would only run the `WHERE`.
     if first_bytes == 0 || skippable_bytes < MIN_SKIP_RATIO * first_bytes {
         return None;
     }
+    // The reader caches the columns its filter reads that the scan also hands
+    // up: the `WHERE`'s, and a top-k's sort columns, whose cutoff is a filter too.
+    let mut cached = column_names(filters.iter());
+    if let Bound::TopK(sort_columns) = bound {
+        cached.extend(sort_columns.iter().cloned());
+    }
+    let row_group_bytes = largest_row_group_bytes(&files, &read, &cached);
     // The `WHERE` itself arrives later, from DataFusion's filter pushdown.
-    let source = parquet
-        .clone()
-        .with_pushdown_filters(true)
-        .with_reorder_filters(true);
+    let source = cache.capped(
+        parquet
+            .clone()
+            .with_pushdown_filters(true)
+            .with_reorder_filters(true),
+        cache.partitions(config),
+        row_group_bytes,
+    );
     let config = FileScanConfigBuilder::from(config.clone())
         .with_source(Arc::new(source))
         .build();
@@ -339,30 +494,58 @@ fn selects_rows(config: &FileScanConfig) -> bool {
         })
 }
 
-/// Stored bytes of the columns `config` reads, as `(first_columns, the rest)`,
-/// over the scan's files. Each footer has its column totals, so this costs
-/// files x columns.
-fn column_bytes(
-    config: &FileScanConfig,
-    footers: &ScanFooters,
-    first_columns: &FxHashSet<String>,
-) -> Option<(u64, u64)> {
+/// The columns `config` reads, by name.
+fn read_columns(config: &FileScanConfig) -> Option<FxHashSet<String>> {
     let schema = config.projected_schema().ok()?;
-    let read: FxHashSet<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
-    // A file split into byte ranges sits in several groups; count it once.
+    Some(schema.fields().iter().map(|f| f.name().clone()).collect())
+}
+
+/// The footers of the files `config` reads, each once: a file split into byte
+/// ranges sits in several groups. Taken out of the cache, so its lock isn't
+/// held while they're read.
+fn scan_footers(config: &FileScanConfig, footers: &ScanFooters) -> Vec<Arc<ScanFooter>> {
     let paths: FxHashSet<&ObjPath> = config
         .file_groups
         .iter()
         .flat_map(|group| group.iter())
         .map(|file| &file.object_meta.location)
         .collect();
+    paths
+        .into_iter()
+        .filter_map(|path| footers.get(path).map(|f| Arc::clone(f.value())))
+        .collect()
+}
+
+/// An estimate of the most the `cached` columns of `read` take decoded in any
+/// one row group of `files`, up to Parquet's own cap: no partition's cache
+/// holds more, so the walk stops there.
+fn largest_row_group_bytes(
+    files: &[Arc<ScanFooter>],
+    read: &FxHashSet<String>,
+    cached: &FxHashSet<String>,
+) -> u64 {
+    let cap = PARQUET_PREDICATE_CACHE_BYTES as u64;
+    let is_cached = |column: &str| cached.contains(column) && read.contains(column);
+    let mut largest = 0;
+    for footer in files {
+        largest = largest.max(footer.largest_row_group_bytes(is_cached));
+        if largest >= cap {
+            return cap;
+        }
+    }
+    largest
+}
+
+/// Stored bytes of the columns `read`, as `(first_columns, the rest)`, over
+/// `files`. Each footer has its column totals, so this costs files x columns.
+fn column_bytes(
+    files: &[Arc<ScanFooter>],
+    read: &FxHashSet<String>,
+    first_columns: &FxHashSet<String>,
+) -> (u64, u64) {
     let (mut first_bytes, mut skippable_bytes) = (0, 0);
-    for path in paths {
-        // Take the footer out, so the cache's lock isn't held while summing.
-        let Some(footer) = footers.get(path).map(|f| Arc::clone(f.value())) else {
-            continue;
-        };
-        for (column, bytes) in footer.columns().filter(|(c, _)| read.contains(c)) {
+    for footer in files {
+        for (column, bytes) in footer.columns().filter(|(c, _)| read.contains(*c)) {
             if first_columns.contains(column) {
                 first_bytes += bytes;
             } else {
@@ -370,5 +553,86 @@ fn column_bytes(
             }
         }
     }
-    Some((first_bytes, skippable_bytes))
+    (first_bytes, skippable_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::{
+        arrow::datatypes::{DataType, Field, Schema},
+        config::ConfigOptions,
+        datasource::{
+            listing::PartitionedFile,
+            physical_plan::{FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource},
+        },
+        execution::object_store::ObjectStoreUrl,
+    };
+
+    use crate::{
+        memory::ConnectionMemoryBudget, supertable::query::topk_row_filter::PredicateCache,
+    };
+
+    /// A scan of `groups` file groups of `files_per_group` files of `file_bytes` each.
+    fn scan(groups: usize, files_per_group: usize, file_bytes: u64) -> FileScanConfig {
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let groups = (0..groups)
+            .map(|group| {
+                FileGroup::new(
+                    (0..files_per_group)
+                        .map(|file| {
+                            PartitionedFile::new(format!("g{group}f{file}.parquet"), file_bytes)
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("infino-test://t/").expect("url"),
+            Arc::new(ParquetSource::new(schema)),
+        )
+        .with_file_groups(groups)
+        .build()
+    }
+
+    #[test]
+    fn a_scan_counts_the_partitions_it_runs_on() {
+        // Each case is (target partitions, file groups, files a group, bytes a file, partitions):
+        //  - a scan under the split size runs a partition per group, fewer than the target or more.
+        //  - one at or over it is split into the target, whatever its groups.
+        //  - with file splitting off, a big scan keeps its groups too.
+        let split = ConfigOptions::new().optimizer.repartition_file_min_size as u64;
+        let budget = ConnectionMemoryBudget::measured();
+        for (target, groups, files, bytes, want) in [
+            (16, 1, 1, split / 2, 1),
+            (16, 3, 1, split / 4, 3),
+            (1, 3, 1, split / 4, 3),
+            (1, 40, 1, 1, 40),
+            (16, 1, 1, split, 16),
+            (16, 1, 4, split, 16),
+            (16, 40, 1, split, 16),
+            (1, 3, 1, split, 1),
+        ] {
+            let mut config = ConfigOptions::new();
+            config.execution.target_partitions = target;
+            let cache = PredicateCache {
+                budget: &budget,
+                config: &config,
+            };
+            let got = cache.partitions(&scan(groups, files, bytes));
+            assert_eq!(
+                got, want,
+                "target {target}, {groups} groups of {files} files of {bytes} bytes"
+            );
+        }
+        let mut config = ConfigOptions::new();
+        config.execution.target_partitions = 16;
+        config.optimizer.repartition_file_scans = false;
+        let cache = PredicateCache {
+            budget: &budget,
+            config: &config,
+        };
+        assert_eq!(cache.partitions(&scan(3, 1, split * 4)), 3);
+    }
 }

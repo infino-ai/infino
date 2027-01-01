@@ -1234,3 +1234,89 @@ fn a_count_of_present_rows_counts_values_not_nulls() {
         );
     }
 }
+
+/// A predicate the table's statistics rule out on every superfile counts 0,
+/// alone, beside one they do not rule out, and with every predicate ruled
+/// out, as the statement's `COUNT(*) FILTER (WHERE p)` counts it; a column
+/// the table does not hold is still refused. No column here is
+/// range-indexed, so no count comes from the range index.
+#[test]
+fn count_where_counts_zero_where_the_statistics_rule_every_superfile_out() {
+    let db = connect("memory://").expect("connect");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("qty", DataType::Int64, false),
+        Field::new("name", DataType::LargeUtf8, false),
+    ]));
+    let table = db
+        .create_table("pruned", Arc::clone(&schema), IndexSpec::new())
+        .expect("create");
+    // Two superfiles: qty 0..50 and 100..150, names n0.. and n100.. by qty.
+    for start in [0_i64, 100] {
+        let qty = Int64Array::from_iter_values(start..start + 50);
+        let name = LargeStringArray::from_iter_values((start..start + 50).map(|q| format!("n{q}")));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(qty), Arc::new(name)])
+            .expect("batch");
+        table.append(&batch, None).expect("append");
+    }
+    let predicates = [
+        (col("qty").gt(lit(1000_i64)), "qty > 1000"),
+        (col("qty").lt(lit(10_i64)), "qty < 10"),
+        (
+            col("qty")
+                .gt_eq(lit(50_i64))
+                .and(col("qty").lt(lit(100_i64))),
+            "qty >= 50 AND qty < 100",
+        ),
+        (col("name").eq(lit("zzz")), "name = 'zzz'"),
+    ];
+    let expected: Vec<u64> = predicates
+        .iter()
+        .map(|(_, sql)| {
+            let batches = db
+                .query_sql(&format!(
+                    "SELECT count(*) FILTER (WHERE {sql}) AS c FROM pruned"
+                ))
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let counts = batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("an Int64 count");
+            u64::try_from(counts.value(0)).expect("a count")
+        })
+        .collect();
+    assert_eq!(expected, [0, 10, 0, 0], "the statement's counts");
+    let exprs: Vec<Expr> = predicates.iter().map(|(expr, _)| expr.clone()).collect();
+    assert_eq!(table.count_where(&exprs).expect("together"), expected);
+    for ((expr, sql), count) in predicates.iter().zip(&expected) {
+        let (counted, stats) = with_op_stats(|| table.count_where(std::slice::from_ref(expr)));
+        assert_eq!(
+            counted.unwrap_or_else(|e| panic!("{sql} alone: {e}")),
+            [*count],
+            "{sql} alone"
+        );
+        // A predicate the statistics rule out runs no statement: no scan
+        // kernel spends time on it.
+        if *count == 0 {
+            assert_eq!(stats.kernel_cpu_ns, 0, "{sql} alone runs no statement");
+        }
+    }
+    let (counted, stats) = with_op_stats(|| {
+        table.count_where(&[exprs[0].clone(), exprs[2].clone(), exprs[3].clone()])
+    });
+    assert_eq!(counted.expect("every predicate ruled out"), [0, 0, 0]);
+    // With every predicate ruled out no statement runs, so no row is read;
+    // the aggregate's FILTER clauses would read every row of the table.
+    assert_eq!(
+        stats.rows_materialized, 0,
+        "every predicate ruled out reads no row"
+    );
+    assert_eq!(
+        stats.kernel_cpu_ns, 0,
+        "every predicate ruled out runs no statement"
+    );
+    assert!(
+        table.count_where(&[col("absent").gt(lit(1_i64))]).is_err(),
+        "a column the table does not hold is refused"
+    );
+}

@@ -256,8 +256,13 @@ class IndexSpec:
     # `example`, `com`; `"split_by_non_alpha"`, for log text, splits at every
     # ASCII character outside [A-Za-z0-9], underscore included, and
     # lowercases ASCII letters, as ClickHouse's `splitByNonAlpha` does, so
-    # `send_email` holds `email`. `keyword`, `pattern` and
-    # `split_by_non_alpha` take no stopwords or stemmer.
+    # `send_email` holds `email`; `"json_path"`, for a column of JSON
+    # documents, indexes every node under its path so that `json_contains`,
+    # `json_get_str(...) = / IN / LIKE 'prefix%'` and
+    # `text_match(json_get_str(...), ...)` read only the rows it names, and
+    # also holds the `standard` words of the whole text. `keyword`,
+    # `pattern`, `split_by_non_alpha` and `json_path` take no stopwords or
+    # stemmer.
     # The three analysis options are keyword-only and come after `b`, so
     # existing positional calls keep their meaning.
     def fts(

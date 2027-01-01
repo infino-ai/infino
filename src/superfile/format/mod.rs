@@ -15,7 +15,11 @@ pub const PROJECT_MAGIC: &[u8; 3] = b"INF";
 /// 1.1.0: `inf.fts.columns` entries may carry `"stored":false` (index-only
 /// FTS columns, absent from the Parquet body); the field is emitted only
 /// when false, and same-major readers default a missing field to true.
-pub const FORMAT_VERSION: &str = "1.1.0";
+/// 1.2.0: a superfile may carry the typed JSON paths region
+/// (`superfile::json_paths`), located by the `inf.paths.*` keys; a
+/// same-major reader that does not know the keys ignores the region and
+/// parses the documents.
+pub const FORMAT_VERSION: &str = "1.2.0";
 
 /// CRC width in bytes (`u32` CRC-32C, little-endian) appended after a
 /// directory or after a subsection's payload. Defined once so the
@@ -710,9 +714,23 @@ pub mod kv {
     /// its directory, which a reader fetches whole before any block.
     pub const RANGE_DIRECTORY_LENGTH: &str = "inf.range.directory_length";
 
+    /// Present iff some column stores typed JSON paths: byte offset of the
+    /// typed JSON paths region (`superfile::json_paths`). Absent on
+    /// superfiles written before the region existed and on tables that do
+    /// not ask for it; a JSON function over such a superfile parses the
+    /// documents.
+    pub const PATHS_OFFSET: &str = "inf.paths.offset";
+
+    /// Present iff the typed JSON paths region is present: its byte length.
+    pub const PATHS_LENGTH: &str = "inf.paths.length";
+
+    /// Present iff the typed JSON paths region is present: the byte length
+    /// of its directory, which a reader fetches whole before any block.
+    pub const PATHS_DIRECTORY_LENGTH: &str = "inf.paths.directory_length";
+
     /// Keys locating a blob in the file. Only the splice that lays the
     /// file out writes them, since only it knows where each blob landed.
-    pub const REGION_KEYS: [&str; 9] = [
+    pub const REGION_KEYS: [&str; 12] = [
         FTS_OFFSET,
         FTS_LENGTH,
         VEC_OFFSET,
@@ -722,6 +740,9 @@ pub mod kv {
         RANGE_OFFSET,
         RANGE_LENGTH,
         RANGE_DIRECTORY_LENGTH,
+        PATHS_OFFSET,
+        PATHS_LENGTH,
+        PATHS_DIRECTORY_LENGTH,
     ];
 
     /// Sentinel value for the `inf.format` key.
@@ -741,6 +762,9 @@ pub mod kv {
 
     /// Range index region keys (presence is all-or-none).
     pub const RANGE_KEYS: &[&str] = &[RANGE_OFFSET, RANGE_LENGTH, RANGE_DIRECTORY_LENGTH];
+
+    /// Typed JSON paths region keys (presence is all-or-none).
+    pub const PATHS_KEYS: &[&str] = &[PATHS_OFFSET, PATHS_LENGTH, PATHS_DIRECTORY_LENGTH];
 
     /// All known keys (for diagnostics only).
     pub const ALL: &[&str] = &[
@@ -762,6 +786,9 @@ pub mod kv {
         RANGE_OFFSET,
         RANGE_LENGTH,
         RANGE_DIRECTORY_LENGTH,
+        PATHS_OFFSET,
+        PATHS_LENGTH,
+        PATHS_DIRECTORY_LENGTH,
     ];
 }
 

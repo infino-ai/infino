@@ -93,6 +93,9 @@ pub struct ConnectOptions {
     /// What each table keeps between queries (see [`KeepBetweenQueries`]).
     /// Default: [`KeepBetweenQueries::All`].
     pub(crate) keep_between_queries: KeepBetweenQueries,
+    /// Load each table's manifest parts when a commit or read first needs
+    /// them, rather than all of them when the table opens. Default `false`.
+    pub(crate) lazy_manifest: bool,
     /// Probe the backend at `connect`. Default `false`; opt in for
     /// fail-fast on bad credentials.
     pub(crate) validate: bool,
@@ -197,13 +200,18 @@ impl ConnectOptions {
     /// across its steps while the budget is at most a quarter full, so it reads it once rather than
     /// at each step. Unset, it reads it at each step.
     ///
-    /// Covers search and ingest. It does **not** cover compaction: a merge is
-    /// not work done on behalf of a connection, and sizing it from a budget set
-    /// for queries meant a pass could be refused on a machine with the memory
-    /// to spare. What bounds a merge is the host — the compaction runner admits
-    /// one at a time against free memory, and `compaction.max_merge_input_mb` caps
-    /// the input bytes a single merge packs. So this is not a ceiling on the
-    /// process: an optimize running alongside holds memory outside it.
+    /// Covers search and ingest, and the main buffers of the merges `optimize`
+    /// runs: their decoded rows, column writers, postings and document order.
+    /// A merge's buffers are counted but never refused: the merge runs as it
+    /// would without a budget and can take the connection past its limit while
+    /// it does, so search and ingest are refused sooner. What bounds a merge is
+    /// the host: the compaction runner admits merges against free memory, and
+    /// `compaction.max_merge_input_mb` caps the input bytes one merge packs.
+    /// Not counted yet: a merge's input dictionaries, per-term encode state and
+    /// the document lengths its full-text index builds; the vector-index
+    /// buffers a merge holds; the full-text index a merge rebuilds from rows
+    /// when an input's index no longer matches the table's; and the rest of
+    /// `optimize` (the term-index fold and vector index builds).
     pub fn with_connection_memory_budget_bytes(mut self, bytes: u64) -> Self {
         self.connection_memory_budget_bytes = Some(bytes);
         self
@@ -243,6 +251,42 @@ impl ConnectOptions {
     /// [`Connection::query_sql`]: crate::Connection::query_sql
     pub fn with_keep_between_queries(mut self, keep: KeepBetweenQueries) -> Self {
         self.keep_between_queries = keep;
+        self
+    }
+
+    /// Load each table's manifest parts on demand instead of all at open
+    /// (default `false`: every part is loaded at open and held for the life
+    /// of the handle). Suits a connection that mostly appends to large
+    /// tables.
+    ///
+    /// Commits read older parts only when they need them, and do not keep
+    /// them. An append reads none, unless it runs a term-index fold: that
+    /// reads, without keeping them, the parts that list the superfiles it
+    /// merges. A delete or update finds its rows with a read of its
+    /// predicate, which keeps the parts that read touches as any read does,
+    /// then reads the parts whose id ranges may hold those rows. An update
+    /// also reads the parts written since it was called, to find an earlier
+    /// publish of itself. The handle keeps the superfiles its own commits
+    /// list, so a long-lived writer grows with what it writes. A commit to a
+    /// table with a vector index also loads and keeps every part, so a
+    /// writer to such a table holds its whole manifest.
+    ///
+    /// A read (a search, a scan, a count) fetches each part it first touches
+    /// and keeps it for the life of the handle, so a connection that both
+    /// writes and reads a whole large table ends up holding its whole
+    /// manifest. `gc` reads every part without keeping it.
+    ///
+    /// Maintenance that plans from every superfile the table lists is
+    /// refused: `optimize` with the compact step on, or with the adjacency
+    /// step on and an adjacency spec, and `reindex`, `reindex_plan` and
+    /// `index_staleness`. Run those from a default connection, or turn the
+    /// refused `optimize` steps off
+    /// ([`OptimizeOptions::with_steps`](crate::OptimizeOptions::with_steps)).
+    /// The steps left (the vector drain and the term-index refresh) load
+    /// every part and keep it, so one `optimize` leaves the handle holding
+    /// its whole manifest. Chainable.
+    pub fn with_lazy_manifest(mut self, lazy: bool) -> Self {
+        self.lazy_manifest = lazy;
         self
     }
 

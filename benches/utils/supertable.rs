@@ -633,6 +633,68 @@ fn cold_trace_enabled() -> bool {
     env::var_os(COLD_TRACE_ENV).is_some()
 }
 
+/// Data reads one cold query made, user and hidden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DataReads {
+    user: u64,
+    hidden: u64,
+}
+
+impl DataReads {
+    fn total(self) -> u64 {
+        self.user + self.hidden
+    }
+
+    /// Data GETs out of a metered window, one per request.
+    fn from_meter(window: &storage_meter::ObjectStoreMeter) -> Self {
+        Self {
+            user: window.class_io(storage_meter::UriClass::UserData).get_count,
+            hidden: window
+                .class_io(storage_meter::UriClass::HiddenData)
+                .get_count,
+        }
+    }
+
+    /// Data reads out of a query's read trace. A large read goes out as several parts fetched
+    /// at once, back to back in one file; they count as one read, since together they cost
+    /// one round trip. Separate reads never touch, because nearby ranges are merged into one
+    /// read before any is sent.
+    fn from_trace(trace: &[storage_meter::TraceEntry]) -> Self {
+        let mut ranged: Vec<(storage_meter::UriClass, &str, u64, u64)> = Vec::new();
+        let mut reads = Self::default();
+        for entry in trace {
+            let class = storage_meter::UriClass::of(&entry.uri);
+            if !matches!(
+                class,
+                storage_meter::UriClass::UserData | storage_meter::UriClass::HiddenData
+            ) {
+                continue;
+            }
+            match entry.range {
+                Some((start, end)) => ranged.push((class, entry.uri.as_str(), start, end)),
+                None => reads.add(class),
+            }
+        }
+        ranged.sort_unstable_by(|a, b| (a.1, a.2).cmp(&(b.1, b.2)));
+        let mut previous: Option<(&str, u64)> = None;
+        for (class, uri, start, end) in ranged {
+            if previous != Some((uri, start)) {
+                reads.add(class);
+            }
+            previous = Some((uri, end));
+        }
+        reads
+    }
+
+    fn add(&mut self, class: storage_meter::UriClass) {
+        if class == storage_meter::UriClass::UserData {
+            self.user += 1;
+        } else {
+            self.hidden += 1;
+        }
+    }
+}
+
 /// Spread one cold consumer's metered + timed windows into the cost model's
 /// phase slots. Steady-state warm I/O is filled by the caller separately.
 fn store_phases_from_measurement(measured: Option<ColdStoreMeasurement>) -> cost::StorePhases {
@@ -1248,7 +1310,7 @@ fn measure_routing_state_with(
         assert_expected_cold_reads(
             label,
             gate.expected,
-            &cold.split,
+            cold,
             supertable::n_docs(),
             gate.ceilings_first,
             gate.ceilings_second,
@@ -1587,6 +1649,13 @@ struct RoutingColdStat {
     /// per-query cost once the first query's metadata warmup landed.
     second_wall_s: f64,
     second_cpu_s: Option<f64>,
+    /// Data reads of the first cold query, from its read trace. `None` when the
+    /// run kept no trace; the gate then counts the metered GETs.
+    first_reads: Option<DataReads>,
+    /// Data reads of the steady cold query that made the most, from their read
+    /// traces. `None` when the run kept no trace; the gate then counts the
+    /// metered GETs of the reported steady sample.
+    steady_reads: Option<DataReads>,
 }
 
 /// Forward of [`vector::routing_cold_to_measurement`]: adapt a shared
@@ -1603,6 +1672,8 @@ fn routing_cold_from_measurement(cold: ColdStoreMeasurement) -> RoutingColdStat 
         query_cpu_s: cold.first_cpu_s,
         second_wall_s: cold.second_wall_s,
         second_cpu_s: cold.second_cpu_s,
+        first_reads: None,
+        steady_reads: None,
     }
 }
 
@@ -1640,7 +1711,7 @@ fn assert_expected_tiers(
 fn assert_expected_cold_reads(
     label: &str,
     expected: ExpectedTiers,
-    split: &storage_meter::ColdStoreSplit,
+    cold: &RoutingColdStat,
     n_docs: usize,
     // Per-modality GET ceilings: a vector cold probe reads a handful
     // of cells, an FTS one reads dozens of posting blocks — numbers
@@ -1685,6 +1756,15 @@ fn assert_expected_cold_reads(
         .saturating_mul(serve_window_multiple)
         .saturating_sub(1)
         .saturating_mul(width_scale);
+    let split = &cold.split;
+    // The data reads the ceilings are checked against: the first query's, and
+    // the steady query's that made the most.
+    let first_reads = cold
+        .first_reads
+        .unwrap_or_else(|| DataReads::from_meter(&split.first_query));
+    let steady_reads = cold
+        .steady_reads
+        .unwrap_or_else(|| DataReads::from_meter(&split.second_query));
     let user_data = split
         .first_query
         .class_io(storage_meter::UriClass::UserData)
@@ -1719,30 +1799,24 @@ fn assert_expected_cold_reads(
     // each stay within their per-scale ceilings.
     if let Some(ceiling) = cold_data_get_ceiling(ceilings_first, label, n_docs) {
         let ceiling = ceiling.saturating_add(law_extra);
-        let total = user_data + hidden_data;
+        let DataReads { user, hidden } = first_reads;
+        let total = first_reads.total();
         assert!(
             total <= ceiling,
-            "{label}: first cold query (metadata warmup) regressed — {total} data GETs \
-             ({user_data} user + {hidden_data} hidden), ceiling {ceiling} at {n_docs} docs, \
+            "{label}: first cold query (metadata warmup) regressed — {total} data reads \
+             ({user} user + {hidden} hidden), ceiling {ceiling} at {n_docs} docs, \
              law width {steady_law_width} (per-modality ceilings; provisional \
              post-v1-open values)"
         );
     }
     if let Some(ceiling) = cold_data_get_ceiling(ceilings_second, label, n_docs) {
-        let second_user = split
-            .second_query
-            .class_io(storage_meter::UriClass::UserData)
-            .get_count;
-        let second_hidden = split
-            .second_query
-            .class_io(storage_meter::UriClass::HiddenData)
-            .get_count;
         let ceiling = ceiling.saturating_add(law_extra);
-        let total = second_user + second_hidden;
+        let DataReads { user, hidden } = steady_reads;
+        let total = steady_reads.total();
         assert!(
             total <= ceiling,
-            "{label}: second (steady) cold query regressed — {total} data GETs \
-             ({second_user} user + {second_hidden} hidden), ceiling {ceiling} at {n_docs} \
+            "{label}: second (steady) cold query regressed — {total} data reads \
+             ({user} user + {hidden} hidden), ceiling {ceiling} at {n_docs} \
              docs, law width {steady_law_width} (per-modality ceilings; provisional \
              post-v1-open values)"
         );
@@ -3660,8 +3734,10 @@ pub mod vector {
         );
         let meter = storage_meter::wrap(Arc::clone(&built.storage));
         let trace_enabled = cold_trace_enabled();
-        let mut first_query_trace = None;
-        let mut steady_trace = None;
+        // Every query is traced: the read gate counts reads from the traces.
+        // Printing them stays opt-in.
+        let mut first_query_trace = Vec::new();
+        let mut steady_traces = Vec::new();
         let measured = cold_store::measure_cold_store(
             &meter,
             || {
@@ -3680,9 +3756,7 @@ pub mod vector {
                 (consumer, tiers::RetryingTempDir::from(cache_dir))
             },
             |(consumer, _cache)| {
-                if trace_enabled {
-                    meter.start_trace();
-                }
+                meter.start_trace();
                 let _ = consumer
                     .reader()
                     .expect("reader")
@@ -3695,15 +3769,11 @@ pub mod vector {
                         None,
                     )
                     .unwrap_or_else(|e| panic!("metered cold-first vector_search: {e}"));
-                if trace_enabled {
-                    first_query_trace = Some(meter.take_trace());
-                }
+                first_query_trace = meter.take_trace();
             },
             |(consumer, _cache), i| {
                 let q = &steady_queries[i % steady_queries.len()];
-                if trace_enabled && i == 0 {
-                    meter.start_trace();
-                }
+                meter.start_trace();
                 let _ = consumer
                     .reader()
                     .expect("reader")
@@ -3716,9 +3786,7 @@ pub mod vector {
                         None,
                     )
                     .unwrap_or_else(|e| panic!("metered cold-steady vector_search: {e}"));
-                if trace_enabled && i == 0 {
-                    steady_trace = Some(meter.take_trace());
-                }
+                steady_traces.push(meter.take_trace());
             },
             steady_queries.len().min(STEADY_COLD_SAMPLES),
             |(consumer, _cache)| {
@@ -3738,12 +3806,18 @@ pub mod vector {
             |(consumer, _cache)| settle_cold_fills(consumer),
         );
         log_cold_split(label, &measured.split);
-        if let Some(trace) = first_query_trace {
-            log_query_read_trace(label, "first cold query", &trace);
+        if trace_enabled {
+            log_query_read_trace(label, "first cold query", &first_query_trace);
+            for (i, trace) in steady_traces.iter().enumerate() {
+                log_query_read_trace(label, &format!("steady cold query {i}"), trace);
+            }
         }
-        if let Some(trace) = steady_trace {
-            log_query_read_trace(label, "steady cold query", &trace);
-        }
+        // The gate checks every steady query: the one it reports is picked by
+        // wall time, which says nothing about how many reads it made.
+        let steady_reads = steady_traces
+            .iter()
+            .map(|trace| DataReads::from_trace(trace))
+            .max_by_key(|reads| reads.total());
         Some(RoutingColdStat {
             split: measured.split,
             open_wall_s: measured.open_wall_s,
@@ -3752,6 +3826,8 @@ pub mod vector {
             query_cpu_s: measured.first_cpu_s,
             second_wall_s: measured.second_wall_s,
             second_cpu_s: measured.second_cpu_s,
+            first_reads: Some(DataReads::from_trace(&first_query_trace)),
+            steady_reads,
         })
     }
 
@@ -5713,5 +5789,65 @@ pub mod sql {
         fn query_count(&self, sql: &str) -> i64 {
             self.consumer.query_count(sql)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DataReads;
+    use crate::storage_meter::TraceEntry;
+
+    /// A hidden-table data file.
+    const HIDDEN_FILE: &str = "t/_infino_x_vector_index/data/seg-a.sf.parquet";
+    /// Another hidden-table data file.
+    const OTHER_HIDDEN_FILE: &str = "t/_infino_x_vector_index/data/seg-b.sf.parquet";
+    /// A user-table data file.
+    const USER_FILE: &str = "t/data/seg-c.sf.parquet";
+    /// A hidden-table manifest-namespace file, which is not a data read.
+    const HIDDEN_STATE_FILE: &str = "t/_infino_x_vector_index/slow-vector-state/state-d.bin";
+
+    fn read(uri: &str, start: u64, end: u64) -> TraceEntry {
+        TraceEntry {
+            uri: uri.to_string(),
+            range: Some((start, end)),
+            bytes: end - start,
+        }
+    }
+
+    /// The parts of one striped read count once, whatever order they landed in;
+    /// reads that do not touch, or sit in other files, count apart.
+    #[test]
+    fn striped_parts_count_as_one_read() {
+        let trace = [
+            read(HIDDEN_FILE, 200, 300),
+            read(HIDDEN_FILE, 100, 200),
+            read(HIDDEN_FILE, 300, 400),
+            read(HIDDEN_FILE, 500, 600),
+            read(OTHER_HIDDEN_FILE, 400, 500),
+            read(USER_FILE, 0, 50),
+            read(USER_FILE, 50, 80),
+            read(HIDDEN_STATE_FILE, 0, 10),
+        ];
+        assert_eq!(
+            DataReads::from_trace(&trace),
+            DataReads { user: 1, hidden: 3 }
+        );
+    }
+
+    /// A whole-object read has no range to join, so it counts on its own.
+    #[test]
+    fn an_unranged_read_counts_once() {
+        let trace = [
+            TraceEntry {
+                uri: USER_FILE.to_string(),
+                range: None,
+                bytes: 10,
+            },
+            read(USER_FILE, 0, 10),
+        ];
+        assert_eq!(
+            DataReads::from_trace(&trace),
+            DataReads { user: 2, hidden: 0 }
+        );
     }
 }

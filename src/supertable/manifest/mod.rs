@@ -55,7 +55,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     f32::consts::PI,
-    fmt,
+    fmt::{self, Display},
     num::NonZeroUsize,
     ops::Deref,
     ptr,
@@ -96,6 +96,7 @@ use tokio::{
     sync::{Mutex, OnceCell},
     task::{JoinError, block_in_place, spawn, spawn_blocking},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, warn};
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
@@ -125,18 +126,18 @@ use crate::{
         idempotency::{self, IdempotencyToken, OwnedToken, TokenStatus},
         manifest::{
             commit::{
-                EncodedPart, PointerFile, frame_content_size, part_uri, read_pointer,
+                EncodedPart, PointerFile, frame_content_size, manifest_uri, part_uri, read_pointer,
                 translate_contention, write_manifest, write_object_bytes, write_pointer,
             },
             disk_cache::{KeptWhole, MetadataDiskCache},
             encoding::{SummaryWireMode, decode_constant_columns, encode_constant_columns},
             list::{
-                FORMAT_VERSION as LIST_FORMAT_VERSION, Manifest, ManifestPartEntry,
-                PartitionStrategy,
+                FORMAT_VERSION as LIST_FORMAT_VERSION, ListLineage, Manifest, ManifestPartEntry,
+                PartitionStrategy, decode_lineage,
             },
             part::{ContentHash, ManifestPart, OpenBlobBudget, PartId, share_physical_schemas},
             partition::{assign_partition, encode_partition_key},
-            rollups::{RollupsAt, RollupsError, RollupsRef, rollups_uri},
+            rollups::{Rollups, RollupsAt, RollupsError, RollupsRef, rollups_uri},
             summaries::{
                 HEADER_BYTES, HeldGroups, SummariesError, SummariesRef, SummariesSection,
                 head_length, rows_from_entries, summaries_uri,
@@ -267,7 +268,7 @@ pub(crate) fn listed_once<T>(
 }
 
 /// One part's per-FTS-column length totals; `None` when unknown.
-type PartLengthTotals = Option<BTreeMap<FieldId, ColumnLengthStats>>;
+type PartLengthTotals = Option<Arc<BTreeMap<FieldId, ColumnLengthStats>>>;
 
 /// The sum of `summaries`' length totals; `None` when any is unknown.
 fn fold_length_stats<'a>(
@@ -380,6 +381,24 @@ fn sorted_id_mins<'a>(
     Some(id_mins)
 }
 
+/// The manifest parts [`ManifestSnapshot::listed_of`] reads on a lazily
+/// loaded manifest, which holds only the parts read so far.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PartScope<'a> {
+    /// Every part.
+    Every,
+    /// The parts written after the manifest with this id. A commit stamps
+    /// its superfiles with a birth version past its base's id, and a part's
+    /// list entry records the newest birth version among its superfiles, so
+    /// a superfile published after that manifest is in a part whose newest
+    /// is past it. A part whose entry records no birth versions is read.
+    WrittenAfter(u64),
+    /// The parts whose id range covers one of these sorted row ids. A
+    /// superfile holding one of them is in such a part, as a part's id range
+    /// spans its superfiles'.
+    Covering(&'a [i128]),
+}
+
 /// The parts whose id range holds at least one of `sorted_id_mins`: the
 /// only parts a superfile with one of those smallest ids can live in.
 fn parts_covering<'a>(
@@ -449,6 +468,34 @@ pub struct ManifestSnapshot {
     /// successor snapshots share the set, as they share
     /// `derived_length_totals`.
     inline_rollups_fit: Arc<DashSet<PartId>>,
+    /// The superfile ids of each part a commit let go, in the part's order:
+    /// written only by `update` for a decoded part it does not carry forward,
+    /// and kept while that part stays let go. A refresh takes such a part from
+    /// the flat view, instead of loading it again, when the part's content
+    /// hash and these ids still match.
+    let_go_members: Arc<PartMembers>,
+}
+
+/// Part id to the ids of the superfiles that part holds, in its order.
+type PartMembers = HashMap<PartId, Arc<[Uuid]>>;
+
+/// Each of `parts`' offset in a flat view that holds their entries in their
+/// order, with its entry.
+fn flat_offsets(parts: &[ManifestPartEntry]) -> HashMap<PartId, (usize, &ManifestPartEntry)> {
+    let mut start = 0;
+    parts
+        .iter()
+        .map(|entry| {
+            let at = start;
+            start += entry.n_superfiles as usize;
+            (entry.part_id, (at, entry))
+        })
+        .collect()
+}
+
+/// The superfile ids `part` holds, in its order.
+fn members_of(part: &ManifestPart) -> Arc<[Uuid]> {
+    part.superfiles.iter().map(|e| e.superfile_id).collect()
 }
 
 impl fmt::Debug for ManifestSnapshot {
@@ -520,6 +567,7 @@ impl ManifestSnapshot {
                 stamped_schema: None,
                 derived_length_totals: Default::default(),
                 inline_rollups_fit: Default::default(),
+                let_go_members: Default::default(),
             }
         } else {
             Self {
@@ -533,6 +581,7 @@ impl ManifestSnapshot {
                 stamped_schema: None,
                 derived_length_totals: Default::default(),
                 inline_rollups_fit: Default::default(),
+                let_go_members: Default::default(),
             }
         }
     }
@@ -559,6 +608,7 @@ impl ManifestSnapshot {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         }
     }
 
@@ -580,6 +630,7 @@ impl ManifestSnapshot {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         }
     }
 
@@ -637,6 +688,7 @@ impl ManifestSnapshot {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         }
     }
 
@@ -662,6 +714,7 @@ impl ManifestSnapshot {
             schema: Some(Arc::clone(&options.table_schema)),
             id_column: options.id_column.clone(),
             commit_token: Uuid::new_v4(),
+            parent_manifest_id: None,
             partition_strategy: strategy,
             vector_index_storage_prefix,
             companions,
@@ -686,6 +739,12 @@ impl ManifestSnapshot {
 
     pub fn get_manifest_id(&self) -> u64 {
         self.superfile_list.manifest_id
+    }
+
+    /// This snapshot's list id, the id it was built on, and its commit token;
+    /// `None` for an in-process manifest, which persists no list.
+    pub(crate) fn lineage(&self) -> Option<ListLineage> {
+        self.list.as_ref().map(ListLineage::of)
     }
 
     pub fn get_next_manifest_id(&self) -> u64 {
@@ -722,6 +781,7 @@ impl ManifestSnapshot {
             stamped_schema: Some(schema),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -868,8 +928,10 @@ impl ManifestSnapshot {
             })
             .collect();
         for (id, part) in missing.iter().zip(load_parts_bounded(loads).await) {
-            self.derived_length_totals
-                .insert(*id, aggregates::fts_length_totals(&part?.superfiles));
+            self.derived_length_totals.insert(
+                *id,
+                aggregates::fts_length_totals(&part?.superfiles).map(Arc::new),
+            );
         }
         Ok(())
     }
@@ -877,12 +939,23 @@ impl ManifestSnapshot {
     /// `entry`'s FTS length totals: recorded on the entry, or derived by
     /// [`Self::derive_length_totals`]. `None` when neither has them.
     fn part_length_totals(&self, entry: &ManifestPartEntry) -> PartLengthTotals {
+        self.with_part_length_totals(entry, |totals| totals.cloned())
+    }
+
+    /// Calls `f` with `entry`'s FTS length totals, borrowed: recorded on
+    /// the entry, or derived. A callback because the derived totals sit
+    /// behind a map guard that cannot be returned.
+    fn with_part_length_totals<R>(
+        &self,
+        entry: &ManifestPartEntry,
+        f: impl FnOnce(Option<&Arc<BTreeMap<FieldId, ColumnLengthStats>>>) -> R,
+    ) -> R {
         match &entry.fts_length_totals {
-            Some(totals) => Some(totals.clone()),
-            None => self
-                .derived_length_totals
-                .get(&entry.part_id)
-                .and_then(|derived| derived.value().clone()),
+            Some(totals) => f(Some(totals)),
+            None => match self.derived_length_totals.get(&entry.part_id) {
+                Some(derived) => f(derived.value().as_ref()),
+                None => f(None),
+            },
         }
     }
 
@@ -911,11 +984,22 @@ impl ManifestSnapshot {
         parts
             .iter()
             .try_fold(ColumnLengthStats::default(), |mut acc, part| {
-                if let Some(stats) = self.part_length_totals(part)?.get(&column) {
-                    acc.merge_with(stats);
+                if let Some(stats) = self.part_column_length(part, column)? {
+                    acc.merge_with(&stats);
                 }
                 Some(acc)
             })
+    }
+
+    /// One column's totals for `entry`, without copying the part's map.
+    /// Outer `None`: the part's totals are unknown. Inner `None`: the part
+    /// has no tokens in this column.
+    fn part_column_length(
+        &self,
+        entry: &ManifestPartEntry,
+        column: FieldId,
+    ) -> Option<Option<ColumnLengthStats>> {
+        self.with_part_length_totals(entry, |totals| totals.map(|t| t.get(&column).copied()))
     }
 
     /// [`Self::fts_length_stats`] for every FTS column, less the superfiles
@@ -1033,8 +1117,13 @@ impl ManifestSnapshot {
         self.list.as_ref().map(|l| l.parts.len()).unwrap_or(0)
     }
 
+    /// Parts held decoded. Parts a lazy handle has not read, and parts a
+    /// refresh took from the flat view, have an empty cell and are not counted.
     pub fn get_num_parts_loaded(&self) -> usize {
-        self.parts.len()
+        self.parts
+            .iter()
+            .filter(|kv| kv.value().get().is_some())
+            .count()
     }
 
     pub fn is_in_process_only(&self) -> bool {
@@ -1303,6 +1392,20 @@ impl ManifestSnapshot {
         let loader = Arc::new(loader);
         let parts: DashMap<_, _> = DashMap::new();
         let mut all_superfiles: Vec<Arc<SuperfileEntry>> = Vec::new();
+        // What the current manifest knows of the parts this list still names
+        // stays known; the branches below add the parts they read.
+        let mut let_go_members: PartMembers = current_manifest
+            .as_ref()
+            .map(|cur| {
+                list.parts
+                    .iter()
+                    .filter_map(|e| {
+                        let members = cur.let_go_members.get(&e.part_id)?;
+                        Some((e.part_id, Arc::clone(members)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Slow-CAS hydration. When the list carries a slow-state ref (keyed
         // on presence, never table kind — the user table's slow section is
@@ -1394,19 +1497,62 @@ impl ManifestSnapshot {
             }
             all_superfiles = entries;
         } else if let Some(current_manifest) = &current_manifest {
-            // If we have an existing manifest, populate `parts` with
-            // existing entries and track missing part IDs for lazy-load.
-            let mut missing_part_ids = Vec::new();
-            for entry in &list.parts {
-                if let Some(existing) = current_manifest.parts.get(&entry.part_id) {
-                    parts.insert(entry.part_id, existing.value().clone());
-                } else {
-                    missing_part_ids.push(entry.part_id);
-                }
-            }
-
+            // A part the current manifest holds decoded is taken as it is. A
+            // part it has seen but let go is taken from its flat view, which
+            // holds every part's entries in list order: a part's content
+            // never changes under its id (a rewrite mints a new one), so
+            // nothing is loaded again. Only a part this handle has never
+            // seen is loaded (eagerly), or left for a read to load (lazily).
+            // A record stands for a part only while its content hash, its
+            // length and its ids match and its statistics read; otherwise the
+            // part is loaded. Only a commit lets a part go, and a handle that
+            // commits loads the full form, so a part taken this way has the
+            // form a load would give it.
             let threshold = options.eager_load_threshold_parts as usize;
             let eager = list.parts.len() <= threshold;
+            let flat = eager
+                .then(|| current_manifest.complete_flat_superfiles())
+                .flatten();
+            // Where each of the current list's parts sits in its flat view,
+            // worked out only once a part needs it.
+            let mut offsets: Option<HashMap<PartId, (usize, &ManifestPartEntry)>> = None;
+            let mut from_flat: HashMap<PartId, &[Arc<SuperfileEntry>]> = HashMap::new();
+            let mut missing_part_ids = Vec::new();
+            for entry in &list.parts {
+                let existing = current_manifest
+                    .parts
+                    .get(&entry.part_id)
+                    .map(|cell| cell.value().clone());
+                if let Some(existing) = existing.filter(|cell| !eager || cell.get().is_some()) {
+                    parts.insert(entry.part_id, existing);
+                    continue;
+                }
+                let inherited = flat.and_then(|flat| {
+                    let members = current_manifest.let_go_members.get(&entry.part_id)?;
+                    let offsets = offsets.get_or_insert_with(|| {
+                        flat_offsets(current_manifest.get_all_list_entries())
+                    });
+                    let &(start, held) = offsets.get(&entry.part_id)?;
+                    let taken = flat.get(start..start + members.len())?;
+                    // The same part as the one held, with every one of its
+                    // superfiles. A part whose statistics did not read is
+                    // loaded again, as a fresh open would, rather than kept
+                    // without them.
+                    let same = held.content_hash == entry.content_hash
+                        && members.len() as u64 == entry.n_superfiles
+                        && taken.iter().map(|e| &e.superfile_id).eq(members.iter());
+                    let unread =
+                        statistics && taken.iter().any(|e| e.scalar_stats.is_unavailable());
+                    (same && !unread).then_some(taken)
+                });
+                match inherited {
+                    Some(taken) => {
+                        parts.insert(entry.part_id, Arc::new(OnceCell::new()));
+                        from_flat.insert(entry.part_id, taken);
+                    }
+                    None => missing_part_ids.push(entry.part_id),
+                }
+            }
 
             if eager {
                 let load_futs = missing_part_ids
@@ -1420,16 +1566,22 @@ impl ManifestSnapshot {
                 let loaded = load_parts_bounded(load_futs).await;
                 for (pid, result) in missing_part_ids.iter().zip(loaded) {
                     let part = result?;
+                    // Held decoded now; only a part let go keeps a record.
+                    let_go_members.remove(pid);
                     let cell = OnceCell::new();
                     cell.set(part).expect("fresh cell");
                     parts.insert(*pid, Arc::new(cell));
                 }
                 for entry in &list.parts {
+                    if let Some(taken) = from_flat.remove(&entry.part_id) {
+                        all_superfiles.extend(taken.iter().cloned());
+                        continue;
+                    }
                     let cell = parts.get(&entry.part_id).expect("part inserted above");
                     let part = cell
                         .value()
                         .get()
-                        .expect("eager-fetched or inherited; must be set");
+                        .expect("eager-fetched or inherited decoded; must be set");
                     all_superfiles.extend(part.superfiles.iter().cloned());
                 }
             } else {
@@ -1548,6 +1700,7 @@ impl ManifestSnapshot {
                 .as_ref()
                 .map(|cur| Arc::clone(&cur.inline_rollups_fit))
                 .unwrap_or_default(),
+            let_go_members: Arc::new(let_go_members),
         };
 
         record("parts", new_manifest.parts.len() as u64);
@@ -1634,6 +1787,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }))
     }
 
@@ -1649,6 +1803,7 @@ impl ManifestSnapshot {
             expected_prev_etag,
             parts_to_write,
             future::ready(Ok(())),
+            None,
         )
         .await
     }
@@ -1694,6 +1849,8 @@ impl ManifestSnapshot {
         expected_prev_etag: Option<&str>,
         parts_to_write: &[(String, Bytes)],
         beside: impl Future<Output = Result<(), CommitError>>,
+        // Out: what the list PUT did.
+        list_put: Option<&mut ListPut>,
     ) -> Result<(), CommitError> {
         let Some(list_to_write) = self.list.as_ref() else {
             return beside.await;
@@ -1719,7 +1876,17 @@ impl ManifestSnapshot {
         // into `WriteContentionExhausted` so callers (and the
         // writer's OCC retry loop) can match on one variant
         // regardless of which CAS lost the race — list or pointer.
-        let list_res = list_res.map_err(translate_contention).inspect_err(|e| {
+        let list_res = list_res.map_err(translate_contention);
+        if let Some(list_put) = list_put {
+            match &list_res {
+                Ok(_) => {
+                    list_put.landed = Some((list_to_write.manifest_id, list_to_write.commit_token))
+                }
+                Err(CommitError::WriteContentionExhausted) => list_put.lost = true,
+                Err(_) => {}
+            }
+        }
+        let list_res = list_res.inspect_err(|e| {
             if matches!(e, CommitError::WriteContentionExhausted) {
                 record("lost", "list");
             }
@@ -2068,6 +2235,10 @@ impl ManifestSnapshot {
     /// carried, so it costs no more than the commit before it did, and every
     /// list after it is smaller.
     ///
+    /// A part whose object holds its bounds alone moves too, once: its
+    /// full-text facts, still in the list, go with the bounds into a new
+    /// object, and the earlier one is left for the sweep.
+    ///
     /// The objects are content-addressed and a part's rollups encode the same
     /// way every time, so a retried commit names the same objects. A hidden
     /// manifest's rollups stay inline, as its parts' do.
@@ -2088,12 +2259,21 @@ impl ManifestSnapshot {
         };
         let mut objects = Vec::new();
         for entry in &mut list.parts {
-            if entry.rollups != RollupsAt::Inline
-                || self.inline_rollups_fit.contains(&entry.part_id)
-            {
+            let in_list = match &entry.rollups {
+                RollupsAt::Inline => !self.inline_rollups_fit.contains(&entry.part_id),
+                RollupsAt::StoredBounds(_) => true,
+                RollupsAt::Stored(_) | RollupsAt::Unread(_) => false,
+            };
+            if !in_list {
                 continue;
             }
-            let Some(bytes) = rollups::encode(entry.part_id, &entry.scalar_stats_agg)? else {
+            let Some(bytes) = rollups::encode(
+                entry.part_id,
+                &entry.scalar_stats_agg,
+                &entry.fts_summary_agg,
+                entry.fts_length_totals.as_deref(),
+            )?
+            else {
                 self.inline_rollups_fit.insert(entry.part_id);
                 continue;
             };
@@ -2139,6 +2319,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2190,6 +2371,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2203,6 +2385,14 @@ impl ManifestSnapshot {
             Some(list) => list.idempotency.committed(token),
             None => Ok(false),
         }
+    }
+
+    /// Whether this snapshot's list dropped a token committed at or after
+    /// `since_ms` (see [`idempotency::Idempotency::dropped_since`]).
+    pub(crate) fn idempotency_dropped_since(&self, since_ms: u64) -> bool {
+        self.list
+            .as_ref()
+            .is_some_and(|list| list.idempotency.dropped_since(since_ms))
     }
 
     /// Whether this snapshot's list records that a mutation was planned on
@@ -2293,7 +2483,10 @@ impl ManifestSnapshot {
         let (Some(reference), Some(loader)) = (self.term_index_ref(), self.loader.as_ref()) else {
             return Ok(None);
         };
-        match loader.term_index(reference).await {
+        match loader
+            .term_index(reference, &self.options.reader_pool)
+            .await
+        {
             Ok(index) => Ok(Some(index)),
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(e),
@@ -2431,6 +2624,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2473,6 +2667,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2532,6 +2727,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2556,6 +2752,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2581,6 +2778,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2606,6 +2804,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2636,6 +2835,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2660,6 +2860,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2729,6 +2930,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         }
     }
 
@@ -2767,6 +2969,7 @@ impl ManifestSnapshot {
             stamped_schema: self.stamped_schema.clone(),
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::clone(&self.let_go_members),
         })
     }
 
@@ -2881,15 +3084,18 @@ impl ManifestSnapshot {
     }
 
     /// Resolve one superfile by storage URI. Checks the flat
-    /// [`SuperfileList::superfiles`] view first; when the entry is absent
-    /// there (lazy list/parts layout), walks manifest parts until a match
-    /// is found.
+    /// [`SuperfileList::superfiles`] view first, which settles it when that
+    /// view is the whole table; otherwise (a lazily loaded manifest) walks
+    /// the manifest parts until a match is found.
     pub(crate) async fn lookup_superfile_entry(
         &self,
         uri: SuperfileUri,
     ) -> Result<Option<Arc<SuperfileEntry>>, ManifestLoadError> {
         if let Some(entry) = self.superfiles.iter().find(|e| e.uri == uri) {
             return Ok(Some(Arc::clone(entry)));
+        }
+        if self.complete_flat_superfiles().is_some() {
+            return Ok(None);
         }
         let Some(list) = &self.list else {
             return Ok(None);
@@ -2957,6 +3163,11 @@ impl ManifestSnapshot {
     /// lists, if any. One pass over the listed superfiles; none when
     /// `entries` is empty.
     ///
+    /// Reads no part. On a lazily loaded manifest it sees the flat view and
+    /// the parts already loaded, not the whole table: a commit that retries
+    /// settles whether an earlier attempt landed through [`Self::listed_of`]
+    /// before it publishes again, and that check reads the parts.
+    ///
     /// Runs on every commit, so the ids go in an Fx set: its hash is several
     /// times cheaper per lookup than the default SipHash, and SipHash's
     /// protection against crafted keys buys nothing for engine-minted ids.
@@ -2965,58 +3176,275 @@ impl ManifestSnapshot {
             return None;
         }
         let ids: FxHashSet<Uuid> = entries.iter().map(|e| e.superfile_id).collect();
-        self.get_all_superfiles()
-            .iter()
-            .map(|e| e.superfile_id)
-            .find(|id| ids.contains(id))
+        let first_in = |listed: &[Arc<SuperfileEntry>]| {
+            listed
+                .iter()
+                .map(|e| e.superfile_id)
+                .find(|id| ids.contains(id))
+        };
+        if let Some(all) = self.complete_flat_superfiles() {
+            return first_in(all);
+        }
+        first_in(self.get_all_superfiles()).or_else(|| {
+            self.get_all_list_entries()
+                .iter()
+                .filter_map(|entry| self.get_cached_part_by_id(&entry.part_id))
+                .find_map(|part| first_in(&part.superfiles))
+        })
     }
 
-    /// Which of `ids` this manifest lists. Reads the resident superfiles when
-    /// they are the whole table, and loads the list's parts otherwise: a
-    /// lazily loaded manifest holds only the parts read so far, and an id in
-    /// a part not yet read is listed all the same. One pass, stopping once
+    /// Which of `ids` this manifest lists.
+    ///
+    /// Resident superfiles that are the whole table are scanned in memory,
+    /// whatever `scope` says. Otherwise the parts `scope` selects are read,
+    /// newest first, as an earlier attempt of a commit lands in the newest,
+    /// without being kept (see [`Self::visit_parts_unkept`]), stopping once
     /// every id is found.
+    /// An id in a part not yet read is listed all the same, so a scope
+    /// narrower than [`PartScope::Every`] must be one no listing of `ids`
+    /// can fall outside.
     pub(crate) async fn listed_of(
         &self,
         mut ids: FxHashSet<Uuid>,
+        scope: PartScope<'_>,
     ) -> Result<FxHashSet<Uuid>, ManifestLoadError> {
         let mut listed = FxHashSet::default();
         if ids.is_empty() {
             return Ok(listed);
         }
-        let all = match self.resident_superfiles() {
-            Some(all) => all,
-            None => Cow::Owned(self.get_all_superfiles_loaded().await?),
-        };
-        for entry in all.iter() {
-            if ids.remove(&entry.superfile_id) {
-                listed.insert(entry.superfile_id);
-                if ids.is_empty() {
-                    break;
+        let mut take = |entries: &[Arc<SuperfileEntry>]| {
+            for entry in entries {
+                if ids.remove(&entry.superfile_id) {
+                    listed.insert(entry.superfile_id);
+                    if ids.is_empty() {
+                        return true;
+                    }
                 }
             }
+            false
+        };
+        if let Some(all) = self.complete_flat_superfiles() {
+            take(all);
+            return Ok(listed);
         }
+        let covering: HashSet<PartId> = match scope {
+            PartScope::Covering(sorted_ids) => {
+                parts_covering(self.get_all_list_entries(), sorted_ids).collect()
+            }
+            PartScope::Every | PartScope::WrittenAfter(_) => HashSet::new(),
+        };
+        let selected = |part: &ManifestPartEntry| match scope {
+            PartScope::Every => true,
+            PartScope::WrittenAfter(after) => part
+                .birth_version_range()
+                .is_none_or(|(_, newest)| newest > after),
+            PartScope::Covering(_) => covering.contains(&part.part_id),
+        };
+        self.visit_parts_unkept(selected, false, |part| take(&part.superfiles))
+            .await?;
         Ok(listed)
     }
 
-    /// The parts that hold any of `ids`, found without loading a part. A
-    /// complete flat view lists every part's superfiles in list order, so
-    /// each run of `n_superfiles` entries is one part. `None` when the flat
-    /// view is incomplete, as on a lazily loaded manifest.
-    fn parts_holding(&self, ids: &HashSet<Uuid>) -> Option<HashSet<PartId>> {
-        let mut rest = self.complete_flat_superfiles()?;
-        let mut holding = HashSet::new();
-        for part in self.get_all_list_entries() {
-            let (in_part, after) = rest.split_at_checked(part.n_superfiles as usize)?;
-            if in_part
-                .iter()
-                .any(|entry| ids.contains(&entry.superfile_id))
-            {
-                holding.insert(part.part_id);
-            }
-            rest = after;
+    /// The content hash of every part this manifest lists. A commit rewrites
+    /// or drops each part whose superfiles it changes and carries the rest
+    /// over as they are, so two manifests list different superfiles only in
+    /// the parts whose hash one of them lacks.
+    pub(crate) fn part_hashes(&self) -> HashSet<ContentHash> {
+        self.get_all_list_entries()
+            .iter()
+            .map(|part| part.content_hash)
+            .collect()
+    }
+
+    /// The superfile ids of the parts whose content hash is not in `known`
+    /// (see [`Self::part_hashes`]): from the flat view when it is complete,
+    /// otherwise read without being kept. Each side of a comparison reads
+    /// only its changed parts, whichever of its parts are resident, so the
+    /// two sides always cover the same parts.
+    async fn superfile_ids_of_parts_outside(
+        &self,
+        known: &HashSet<ContentHash>,
+    ) -> Result<HashSet<Uuid>, ManifestLoadError> {
+        if let Some(by_part) = self.resident_superfiles_by_part() {
+            return Ok(by_part
+                .filter(|(part, _)| !known.contains(&part.content_hash))
+                .flat_map(|(_, in_part)| in_part.iter().map(|entry| entry.superfile_id))
+                .collect());
         }
-        Some(holding)
+        let mut ids = HashSet::new();
+        self.visit_parts_unkept(
+            |part| !known.contains(&part.content_hash),
+            false,
+            |part| {
+                ids.extend(part.superfiles.iter().map(|e| e.superfile_id));
+                false
+            },
+        )
+        .await?;
+        Ok(ids)
+    }
+
+    /// The superfile ids `before` lists and those this manifest lists, each
+    /// read only from the parts whose content hash the other lacks (see
+    /// [`Self::part_hashes`]), as `(before, now)`: an id in the first and not
+    /// the second left the listing.
+    pub(crate) async fn superfiles_changed_since(
+        &self,
+        before: &Self,
+    ) -> Result<(HashSet<Uuid>, HashSet<Uuid>), ManifestLoadError> {
+        let now = self
+            .superfile_ids_of_parts_outside(&before.part_hashes())
+            .await?;
+        let was = before
+            .superfile_ids_of_parts_outside(&self.part_hashes())
+            .await?;
+        Ok((was, now))
+    }
+
+    /// Hands `visit` every superfile the table lists: the resident
+    /// superfiles at once when they are the whole table, as reading them
+    /// costs no I/O (a slow vector state's flat view is the whole table even
+    /// where it does not split by part); otherwise each part's as it is
+    /// read, without being kept or its statistics read (see
+    /// [`Self::visit_parts_unkept`]), so a lazily loaded handle holds no more
+    /// than the parts in flight.
+    pub(crate) async fn visit_listed_superfiles(
+        &self,
+        mut visit: impl FnMut(&[Arc<SuperfileEntry>]),
+    ) -> Result<(), ManifestLoadError> {
+        if let Some(all) = self.resident_superfiles() {
+            visit(&all);
+            return Ok(());
+        }
+        self.visit_parts_unkept(
+            |_| true,
+            false,
+            |part| {
+                visit(&part.superfiles);
+                false
+            },
+        )
+        .await
+    }
+
+    /// The superfiles that can hold a row whose id is one of `sorted_ids`,
+    /// in manifest order: every superfile when the table is resident,
+    /// otherwise those of the parts whose id range covers one of the ids,
+    /// read without being kept (see [`Self::visit_parts_unkept`]).
+    pub(crate) async fn superfiles_covering_ids(
+        &self,
+        sorted_ids: &[i128],
+    ) -> Result<Cow<'_, [Arc<SuperfileEntry>]>, ManifestLoadError> {
+        if let Some(all) = self.resident_superfiles() {
+            return Ok(all);
+        }
+        let covering: HashSet<PartId> =
+            parts_covering(self.get_all_list_entries(), sorted_ids).collect();
+        self.superfiles_of_parts(|part| covering.contains(&part.part_id))
+            .await
+    }
+
+    /// The superfiles of the parts `select` keeps, in manifest order, read
+    /// without being kept (see [`Self::visit_parts_unkept`]).
+    async fn superfiles_of_parts(
+        &self,
+        select: impl Fn(&ManifestPartEntry) -> bool,
+    ) -> Result<Cow<'_, [Arc<SuperfileEntry>]>, ManifestLoadError> {
+        let mut newest_first = Vec::new();
+        self.visit_parts_unkept(select, true, |part| {
+            newest_first.push(part);
+            false
+        })
+        .await?;
+        Ok(Cow::Owned(
+            newest_first
+                .iter()
+                .rev()
+                .flat_map(|part| part.superfiles.iter().cloned())
+                .collect(),
+        ))
+    }
+
+    /// Hands each part `select` keeps to `visit`, newest part first, until
+    /// `visit` returns `true`. A resident part is read from
+    /// its cell; any other is fetched through the loader and dropped once
+    /// visited, so a lazily loaded handle keeps no extra part resident
+    /// however many parts this reads. Fetches up to
+    /// [`MANIFEST_PART_LOAD_CONCURRENCY`] parts at once. Without
+    /// `statistics`, a fetched part's summaries section is not read and its
+    /// superfiles' statistics read as unavailable (see
+    /// [`ManifestPartLoader::load_without_statistics`]).
+    async fn visit_parts_unkept(
+        &self,
+        select: impl Fn(&ManifestPartEntry) -> bool,
+        statistics: bool,
+        mut visit: impl FnMut(Arc<ManifestPart>) -> bool,
+    ) -> Result<(), ManifestLoadError> {
+        // Pick the parts up front so the fetch futures own their inputs and
+        // borrow neither `select` nor the list entries.
+        let selected: Vec<(PartId, Option<Arc<ManifestPart>>)> = self
+            .get_all_list_entries()
+            .iter()
+            .rev()
+            .filter(|entry| select(entry))
+            .map(|entry| (entry.part_id, self.get_cached_part_by_id(&entry.part_id)))
+            .collect();
+        let loader = self.loader.clone();
+        let mut parts = stream::iter(selected)
+            .map(move |(part_id, resident)| {
+                let loader = loader.clone();
+                async move {
+                    match (resident, loader) {
+                        (Some(part), _) => Ok(part),
+                        (None, Some(loader)) if statistics => loader.load(part_id).await,
+                        (None, Some(loader)) => loader.load_without_statistics(part_id).await,
+                        (None, None) => Err(ManifestLoadError::NoLoaderAttached),
+                    }
+                }
+            })
+            .buffered(MANIFEST_PART_LOAD_CONCURRENCY);
+        while let Some(part) = parts.next().await {
+            if visit(part?) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The parts that hold any of `ids`, found without loading a part (see
+    /// [`Self::resident_superfiles_by_part`]).
+    fn parts_holding(&self, ids: &HashSet<Uuid>) -> Option<HashSet<PartId>> {
+        Some(
+            self.resident_superfiles_by_part()?
+                .filter(|(_, in_part)| {
+                    in_part
+                        .iter()
+                        .any(|entry| ids.contains(&entry.superfile_id))
+                })
+                .map(|(part, _)| part.part_id)
+                .collect(),
+        )
+    }
+
+    /// Each part this manifest lists with its superfiles, read with no I/O.
+    /// A complete flat view lists every part's superfiles in list order, so
+    /// each run of `n_superfiles` entries is one part. `None` when the flat
+    /// view is incomplete, as on a lazily loaded manifest, or does not hold
+    /// exactly the superfiles the parts count.
+    fn resident_superfiles_by_part(
+        &self,
+    ) -> Option<impl Iterator<Item = (&ManifestPartEntry, &[Arc<SuperfileEntry>])>> {
+        let mut rest = self.complete_flat_superfiles()?;
+        let parts = self.get_all_list_entries();
+        let counted: u64 = parts.iter().map(|part| part.n_superfiles).sum();
+        if counted != rest.len() as u64 {
+            return None;
+        }
+        Some(parts.iter().map(move |part| {
+            let (in_part, after) = rest.split_at(part.n_superfiles as usize);
+            rest = after;
+            (part, in_part)
+        }))
     }
 
     async fn update_inner(
@@ -3463,6 +3891,7 @@ impl ManifestSnapshot {
             schema: Some(self.table_schema()),
             id_column: opts.id_column.clone(),
             commit_token: Uuid::new_v4(),
+            parent_manifest_id: Some(self.get_manifest_id()),
             partition_strategy: strategy,
             // Never stamp a sibling prefix onto a hidden VectorCell manifest:
             // the prefix is only ever resolved off the USER manifest to locate
@@ -3521,8 +3950,17 @@ impl ManifestSnapshot {
             parts: out_list_entries_after_removal
                 .into_iter()
                 .map(|mut entry| {
-                    if entry.fts_length_totals.is_none() {
-                        entry.fts_length_totals = self.part_length_totals(&entry);
+                    if entry.fts_length_totals.is_none()
+                        && let Some(totals) = self.part_length_totals(&entry)
+                    {
+                        entry.fts_length_totals = Some(totals);
+                        // What was stored, or measured against the cap, did
+                        // not have them: the commit encodes the part's
+                        // rollups again.
+                        self.inline_rollups_fit.remove(&entry.part_id);
+                        if entry.rollups.holds_text() {
+                            entry.rollups = RollupsAt::Inline;
+                        }
                     }
                     entry
                 })
@@ -3599,10 +4037,23 @@ impl ManifestSnapshot {
                 .collect(),
             false => live_part_ids.clone(),
         };
+        let mut let_go_members: PartMembers = self
+            .let_go_members
+            .iter()
+            .filter(|(id, _)| live_part_ids.contains(id))
+            .map(|(id, members)| (*id, Arc::clone(members)))
+            .collect();
         let parts = DashMap::new();
         for kv in self.parts.iter() {
-            if live_part_ids.contains(kv.key()) && carry_forward.contains(kv.key()) {
+            if !live_part_ids.contains(kv.key()) {
+                continue;
+            }
+            if carry_forward.contains(kv.key()) {
                 parts.insert(*kv.key(), kv.value().clone());
+            } else if let Some(part) = kv.value().get() {
+                // Let go here, so what it holds is kept for a refresh to
+                // take it from the flat view.
+                let_go_members.insert(*kv.key(), members_of(part));
             }
         }
         for part in parts_to_write.iter() {
@@ -3624,10 +4075,105 @@ impl ManifestSnapshot {
             stamped_schema: None,
             derived_length_totals: Arc::clone(&self.derived_length_totals),
             inline_rollups_fit: Arc::clone(&self.inline_rollups_fit),
+            let_go_members: Arc::new(let_go_members),
         };
 
         Ok((new_manifest, parts_to_write))
     }
+}
+
+/// What one commit attempt's list PUT did, for the commit's retry loop.
+#[derive(Debug, Default)]
+pub(crate) struct ListPut {
+    /// The PUT lost its conditional create: another list holds the id.
+    pub(crate) lost: bool,
+    /// The id and commit token of the list the PUT wrote, once it landed.
+    /// Such a list is published if the pointer swap after it went through,
+    /// whatever answer the swap returned.
+    pub(crate) landed: Option<(u64, Uuid)>,
+}
+
+/// Whether `landed`, the list a commit attempt wrote and saw land before its
+/// pointer swap reported a lost race, was published after all: the swap's
+/// answer may have been lost. Asked once the attempt has returned and the
+/// manifest has been reloaded, with `current` the lineage of the list the
+/// pointer named then. The answer is final by then: a pointer's etag never
+/// returns to an earlier value and a read sees the last write, so a reissue
+/// refused by the etag it expected means the first swap already landed or
+/// never will.
+///
+/// The walk follows the table's published history, the lists the pointer has
+/// named, back from `current` through each list's parent. `current` settles the
+/// usual cases with no read: it is `landed`, it was built on `landed`, it is
+/// older than `landed`, or it was built on a list older than `landed`, as when a
+/// peer's commit stepped over it. Otherwise each step reads one list and decodes
+/// only its id, parent and token. The walk ends at a list built on `landed`'s
+/// id, so published, or at a parent older than it, when the history stepped
+/// over it. A list built on `landed`'s id settles it without reading `landed`
+/// back: the pointer named the list at that id, and that list is `landed`, since
+/// the commit created it there and no commit takes an id a list already holds.
+///
+/// Where the table's own history ends first, at a list an older engine wrote
+/// without naming its parent or one a sweep has reclaimed, or where there is no
+/// list at all, the answer is no, and the commit retries as it did before lists
+/// named their parent. [`CommitError::OutcomeUnknown`] when storage fails a
+/// read: whether the commit published is then unknown.
+pub(crate) async fn landed_list_published(
+    storage: &dyn StorageProvider,
+    current: Option<ListLineage>,
+    landed: (u64, Uuid),
+) -> Result<bool, CommitError> {
+    let (landed_id, _) = landed;
+    let Some(mut list) = current else {
+        return Ok(false);
+    };
+    loop {
+        if (list.manifest_id, list.commit_token) == landed {
+            return Ok(true);
+        }
+        let parent = match list.parent_manifest_id {
+            _ if list.manifest_id < landed_id => return Ok(false),
+            Some(parent) if parent < landed_id => return Ok(false),
+            Some(parent) if parent == landed_id => return Ok(true),
+            // A list is built on an older one, so a healthy table never names
+            // a parent at or past the list's own id; stop rather than loop.
+            Some(parent) if parent < list.manifest_id => parent,
+            Some(_) => {
+                return Err(outcome_unknown(
+                    list.manifest_id,
+                    &"its parent is not older",
+                ));
+            }
+            None => return Ok(history_ends(list.manifest_id, &"it names no parent")),
+        };
+        let bytes = match storage.get(&manifest_uri(parent)).await {
+            Ok((bytes, _)) => bytes,
+            Err(StorageError::NotFound { .. }) => {
+                return Ok(history_ends(parent, &"it was reclaimed"));
+            }
+            Err(e) => return Err(outcome_unknown(parent, &e)),
+        };
+        list = decode_lineage(&bytes).map_err(|e| outcome_unknown(parent, &e))?;
+    }
+}
+
+/// A [`landed_list_published`] walk's answer where the history it follows ends
+/// at list `id` short of the landed list: not published, as a commit judged
+/// before lists named their parent.
+fn history_ends(id: u64, why: &dyn Display) -> bool {
+    warn!(
+        manifest_id = id,
+        %why,
+        "a commit's history check ended early; retrying as for a lost race"
+    );
+    false
+}
+
+/// The error a [`landed_list_published`] walk ends with when list `id` stops it.
+fn outcome_unknown(id: u64, why: &dyn Display) -> CommitError {
+    CommitError::OutcomeUnknown(format!(
+        "the table's history could not be followed past list {id}: {why}"
+    ))
 }
 
 /// Parts a commit rebuilt for its removals, kept across its retries.
@@ -3758,11 +4304,16 @@ fn rebuild_part_and_entry(
     // count while the section written for it keeps them; the list-level
     // pruner would then skip the part for a value only that row holds.
     let _held = ensure_statistics_readable(&new_superfiles)?;
-    let aggregates = aggregates::compute(&new_superfiles, base_part);
+    let mut aggregates = aggregates::compute_bounds(&new_superfiles, base_part);
     let superfiles = old_superfiles
         .into_iter()
         .chain(new_superfiles)
         .collect::<Vec<_>>();
+    // From every superfile the part holds, not from the entry it replaces:
+    // a list may record a term range that leaves out the part's earlier
+    // superfiles, or none, and folding onto that would keep it. The pruner
+    // would then skip the part for a prefix only those superfiles hold.
+    aggregates.fts_summary_agg = Arc::new(aggregates::fts_summary_agg(&superfiles));
     // The part's id goes into its section too, so no rebuild writes a
     // section byte-identical to one an earlier rebuild wrote.
     let part_id = PartId::new_v4();
@@ -3774,10 +4325,17 @@ fn rebuild_part_and_entry(
     // Rollups past the inline cap go to an object of their own, written
     // with the part, so the list a commit rewrites names them instead of
     // carrying them. The hidden index keeps few scalar columns, inline.
+    let fts_length_totals = aggregates::length_totals_of(&aggregates.fts_summary_agg).map(Arc::new);
     let rollups_object = if hidden {
         None
     } else {
-        rollups::encode(part_id, &aggregates.scalar_stats_agg)?.map(|bytes| {
+        rollups::encode(
+            part_id,
+            &aggregates.scalar_stats_agg,
+            &aggregates.fts_summary_agg,
+            fts_length_totals.as_deref(),
+        )?
+        .map(|bytes| {
             let hash = ContentHash::of(&bytes);
             (Bytes::from(bytes), hash)
         })
@@ -3804,10 +4362,20 @@ fn rebuild_part_and_entry(
     let size_compressed = compressed.len() as u64;
     let content_hash = ContentHash::of(&compressed);
     let size_uncompressed = frame_content_size(&compressed, size_compressed);
+    let compressed = Bytes::from(compressed);
+    // The routing form differs from the full one only in vector summaries,
+    // so a part with none is the same bytes in both: encoded and hashed once.
     let routing = if hidden {
         None
+    } else if part
+        .superfiles
+        .iter()
+        .all(|entry| entry.vector_summary.is_empty())
+    {
+        Some((compressed.clone(), content_hash))
     } else {
-        let routing_encoded = part::encode_with_mode(&part, SummaryWireMode::RoutingOnly);
+        let routing_encoded =
+            Bytes::from(part::encode_with_mode(&part, SummaryWireMode::RoutingOnly));
         let routing_hash = ContentHash::of(&routing_encoded);
         Some((routing_encoded, routing_hash))
     };
@@ -3826,7 +4394,7 @@ fn rebuild_part_and_entry(
         scalar_stats_agg: aggregates.scalar_stats_agg,
         rollups,
         fts_summary_agg: aggregates.fts_summary_agg,
-        fts_length_totals: aggregates::fts_length_totals(&part.superfiles),
+        fts_length_totals,
         summaries: summaries.as_ref().map(|(bytes, hash)| SummariesRef {
             uri: summaries_uri(hash),
             content_hash: *hash,
@@ -3837,8 +4405,10 @@ fn rebuild_part_and_entry(
         entry,
         EncodedPart {
             part,
-            encoded: Bytes::from(compressed),
-            routing_encoded: routing.map(|(bytes, _)| Bytes::from(bytes)),
+            encoded: compressed,
+            encoded_hash: content_hash,
+            routing_hash: routing.as_ref().map(|(_, hash)| *hash),
+            routing_encoded: routing.map(|(bytes, _)| bytes),
             summaries,
             rollups: rollups_object,
         },
@@ -4171,6 +4741,7 @@ impl ManifestPartLoader {
     pub(crate) async fn term_index(
         &self,
         reference: &RoutingRef,
+        pool: &Arc<ThreadPool>,
     ) -> Result<Arc<TermIndex>, TermIndexError> {
         let mut slot = self.term_index.lock().await;
         let gone = match slot.as_ref() {
@@ -4214,6 +4785,7 @@ impl ManifestPartLoader {
                 }
                 let mut index = index
                     .with_tier_chunk_cache(Arc::clone(&self.tier_chunks))
+                    .with_lookup_pool(Arc::clone(pool))
                     .noting_gone_in(self.term_index_gone.clone());
                 if self.keep == KeepBetweenQueries::Metadata {
                     index = index.without_promotion();
@@ -4275,7 +4847,21 @@ impl ManifestPartLoader {
     /// on a miss the freshly-fetched bytes are written back to the
     /// cache (best-effort) before decoding.
     pub async fn load(&self, part_id: PartId) -> Result<Arc<ManifestPart>, ManifestLoadError> {
-        self.load_with_form(part_id, self.prefer_routing).await
+        self.load_with_form(part_id, self.prefer_routing, self.statistics)
+            .await
+    }
+
+    /// [`Self::load`] without the part's summaries section, for a caller that
+    /// reads only which superfiles the part lists and where they are stored:
+    /// one GET instead of two, and no statistics decoded. The part's
+    /// superfiles read their statistics as unavailable, so it must not be
+    /// kept, served to a query or carried into a commit.
+    async fn load_without_statistics(
+        &self,
+        part_id: PartId,
+    ) -> Result<Arc<ManifestPart>, ManifestLoadError> {
+        self.load_with_form(part_id, self.prefer_routing, false)
+            .await
     }
 
     /// [`Self::load`] forced to the FULL wire form (fp32 summaries intact)
@@ -4283,7 +4869,7 @@ impl ManifestPartLoader {
     /// centroid hydration reads full parts once even on consumers that
     /// open with routing siblings.
     pub async fn load_full(&self, part_id: PartId) -> Result<Arc<ManifestPart>, ManifestLoadError> {
-        self.load_with_form(part_id, false).await
+        self.load_with_form(part_id, false, self.statistics).await
     }
 
     #[cfg_attr(
@@ -4303,6 +4889,7 @@ impl ManifestPartLoader {
         &self,
         part_id: PartId,
         prefer_routing: bool,
+        statistics: bool,
     ) -> Result<Arc<ManifestPart>, ManifestLoadError> {
         let refs = self.refs(part_id)?;
         // Routing decode lands in the stripped in-memory shape; both forms
@@ -4315,7 +4902,13 @@ impl ManifestPartLoader {
         // The part and its summaries section are fetched together: the
         // list entry names both, so the section's round trip overlaps the
         // part's instead of following its decode.
-        let (parsed, section) = join!(self.load_part_bytes(expected_hash, uri), self.section(refs));
+        let section = async {
+            match statistics {
+                true => self.section(refs).await,
+                false => Ok(None),
+            }
+        };
+        let (parsed, section) = join!(self.load_part_bytes(expected_hash, uri), section);
         let mut part = parsed?;
         if part.part_id != part_id {
             return Err(ManifestLoadError::PartIdMismatch {
@@ -4323,7 +4916,7 @@ impl ManifestPartLoader {
                 decoded: part.part_id,
             });
         }
-        if !self.statistics && refs.summaries.is_some() {
+        if !statistics && refs.summaries.is_some() {
             mark_statistics_unavailable(&mut part);
             return Ok(Arc::new(part));
         }
@@ -4760,10 +5353,11 @@ async fn release_section(
 /// rollups of parts the handle has not seen.
 ///
 /// An object that cannot be read, or is not its part's, leaves the part
-/// unread after a warning: its rollups only prune, and a reader that keeps
-/// the part is still right, while a commit will not rewrite the part (see
-/// [`RollupsAt::Unread`]). A credential refusal is not about the object and
-/// fails the load.
+/// unread after a warning: its bounds and term ranges only prune, a reader
+/// that keeps the part is still right, and the token totals a query scores
+/// with come from the part itself (`ManifestSnapshot::derive_length_totals`),
+/// while a commit will not rewrite the part (see [`RollupsAt::Unread`]). A
+/// credential refusal is not about the object and fails the load.
 async fn fill_rollups(
     list: &mut Manifest,
     current: Option<&Manifest>,
@@ -4775,7 +5369,7 @@ async fn fill_rollups(
             current
                 .parts
                 .iter()
-                .filter(|entry| matches!(entry.rollups, RollupsAt::Stored(_)))
+                .filter(|entry| !entry.rollups.is_unread())
                 .map(|entry| (entry.part_id, entry))
                 .collect()
         })
@@ -4788,7 +5382,11 @@ async fn fill_rollups(
         match held.get(&entry.part_id) {
             Some(held) if held.rollups.reference() == Some(reference) => {
                 entry.scalar_stats_agg = held.scalar_stats_agg.clone();
-                entry.rollups = RollupsAt::Stored(reference.clone());
+                if held.rollups.holds_text() {
+                    entry.fts_summary_agg = held.fts_summary_agg.clone();
+                    entry.fts_length_totals = held.fts_length_totals.clone();
+                }
+                entry.rollups = held.rollups.clone();
             }
             _ => to_read.push((at, entry.part_id, reference.clone())),
         }
@@ -4804,9 +5402,16 @@ async fn fill_rollups(
     for ((at, part_id, reference), result) in to_read.into_iter().zip(read) {
         let entry = &mut list.parts[at];
         match result {
-            Ok(rollups) => {
-                entry.scalar_stats_agg = Arc::new(rollups);
-                entry.rollups = RollupsAt::Stored(reference);
+            Ok(Rollups { bounds, text }) => {
+                entry.scalar_stats_agg = Arc::new(bounds);
+                entry.rollups = match text {
+                    Some(text) => {
+                        entry.fts_summary_agg = text.summaries;
+                        entry.fts_length_totals = text.length_totals;
+                        RollupsAt::Stored(reference)
+                    }
+                    None => RollupsAt::StoredBounds(reference),
+                };
             }
             Err(error) if error.is_permission_denied() => return Err(error),
             Err(error) => warn!(
@@ -4850,7 +5455,7 @@ async fn read_rollups(
     cache: Option<&Arc<MetadataDiskCache>>,
     reference: &RollupsRef,
     part_id: PartId,
-) -> Result<HashMap<FieldId, ScalarStatsAgg>, ManifestLoadError> {
+) -> Result<Rollups, ManifestLoadError> {
     if let Some(cache) = cache
         && let Some(bytes) = cache.get(&reference.content_hash).await
     {
@@ -4875,7 +5480,7 @@ async fn parse_rollups_off_thread(
     bytes: Bytes,
     expected_hash: Option<ContentHash>,
     part_id: PartId,
-) -> Result<HashMap<FieldId, ScalarStatsAgg>, ManifestLoadError> {
+) -> Result<Rollups, ManifestLoadError> {
     let verify_then_parse = move || {
         if let Some(expected) = expected_hash {
             let actual = ContentHash::of(&bytes);
@@ -5677,7 +6282,8 @@ impl ScalarStats {
 pub(crate) async fn warm_section_groups(entries: &[Arc<SuperfileEntry>], columns: &[FieldId]) {
     let tasks = available_parallelism().map_or(1, NonZeroUsize::get);
     let unread = sections_to_warm(entries, columns);
-    drop(hold_unread(unread, columns, tasks, Hold::Nothing).await);
+    let stop = StopOnDrop::default();
+    drop(hold_unread(unread, columns, tasks, Hold::Nothing, &stop).await);
 }
 
 /// The sections of `entries` with a group of `columns` not kept, for a
@@ -5695,16 +6301,19 @@ fn sections_to_warm(
 
 /// [`warm_section_groups`] for one part of a streamed read, in one
 /// blocking task, holding every group it reads whether the budget keeps it
-/// or not: the caller reads them before it moves to the next part.
+/// or not: the caller reads them before it moves to the next part. Raising
+/// `stop` ends the load at its next section.
 pub(crate) async fn load_part_groups(
     entries: &[Arc<SuperfileEntry>],
     columns: &[FieldId],
+    stop: &StopOnDrop,
 ) -> HeldGroups {
     hold_unread(
         unkept_sections(entries, columns),
         columns,
         1,
         Hold::Everything,
+        stop,
     )
     .await
 }
@@ -5722,12 +6331,16 @@ enum Hold {
 
 /// Read, decode and hold the groups of `columns` in `unread`'s sections,
 /// over at most `tasks` blocking tasks ([`decode_tasks`]): a task holds a
-/// whole section's while it learns which of them are kept.
+/// whole section's while it learns which of them are kept. Each task stops
+/// at its next section once `stop` is raised: when the caller drops it
+/// (the statement is refused or cancelled), when the caller raises it, and
+/// when a warm-up finds a group not kept.
 async fn hold_unread(
     unread: Vec<Arc<SummariesSection>>,
     columns: &[FieldId],
     tasks: usize,
     hold: Hold,
+    stop: &StopOnDrop,
 ) -> HeldGroups {
     let mut held = HeldGroups::default();
     if unread.is_empty() {
@@ -5736,10 +6349,6 @@ async fn hold_unread(
     let tasks = decode_tasks(&unread, tasks);
     let per_task = unread.len().div_ceil(tasks.max(1));
     let columns: Arc<[FieldId]> = Arc::from(columns);
-    // Raised when the statement is dropped (refused or cancelled), and when
-    // a warm-up finds a group not kept: each task stops at its next
-    // section, rather than reading the rest.
-    let stop = StopOnDrop::default();
     let loads = unread.chunks(per_task).map(|chunk| {
         let chunk = chunk.to_vec();
         let columns = Arc::clone(&columns);
@@ -5802,6 +6411,7 @@ pub(crate) mod section_gate {
             Arc, Condvar, Mutex, PoisonError, Weak,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
+        thread,
         time::Duration,
     };
 
@@ -5822,12 +6432,27 @@ pub(crate) mod section_gate {
         changed: Condvar,
         /// Loads waiting at the gate now.
         inside: AtomicUsize,
+        /// How long a load the stop flag lets go stays, holding what it read.
+        linger: Duration,
     }
 
     impl Gate {
         /// A closed gate over `sections`.
         pub(crate) fn over(sections: &[Arc<SummariesSection>]) -> Arc<Self> {
             Self::register(sections, Self::default())
+        }
+
+        /// A closed gate over `sections` where a stopped load stays `linger` longer, as a load
+        /// stopped while it decodes a section does: the stop flag is looked at only between
+        /// sections.
+        pub(crate) fn lingering(sections: &[Arc<SummariesSection>], linger: Duration) -> Arc<Self> {
+            Self::register(
+                sections,
+                Self {
+                    linger,
+                    ..Self::default()
+                },
+            )
         }
 
         fn register(sections: &[Arc<SummariesSection>], gate: Self) -> Arc<Self> {
@@ -5893,7 +6518,11 @@ pub(crate) mod section_gate {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+        let stopped = !state.1;
         drop(state);
+        if stopped {
+            thread::sleep(gate.linger);
+        }
         gate.inside.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -5901,17 +6530,33 @@ pub(crate) mod section_gate {
 /// Raises its flag when it drops: blocking tasks a future started check the
 /// flag, so they stop once the future is dropped.
 #[derive(Default)]
-struct StopOnDrop(Arc<AtomicBool>);
+pub(crate) struct StopOnDrop {
+    /// What the blocking tasks read between sections: a load, never a lock.
+    flag: Arc<AtomicBool>,
+    /// Cancelled with the flag, for async work to wait on.
+    raised: CancellationToken,
+}
 
 impl StopOnDrop {
     fn flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.flag)
+    }
+
+    /// Stop the tasks now, before it drops.
+    pub(crate) fn raise(&self) {
+        self.flag.store(true, atomic::Ordering::Release);
+        self.raised.cancel();
+    }
+
+    /// Wait until it is raised.
+    pub(crate) async fn until_raised(&self) {
+        self.raised.cancelled().await;
     }
 }
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, atomic::Ordering::Release);
+        self.raise();
     }
 }
 
@@ -6044,7 +6689,8 @@ pub(crate) fn warm_section_groups_blocking(entries: &[Arc<SuperfileEntry>], colu
         Ok(handle) if matches!(handle.runtime_flavor(), RuntimeFlavor::MultiThread) => {
             let tasks = available_parallelism().map_or(1, NonZeroUsize::get);
             drop(block_in_place(|| {
-                handle.block_on(hold_unread(unread, columns, tasks, Hold::Nothing))
+                let stop = StopOnDrop::default();
+                handle.block_on(hold_unread(unread, columns, tasks, Hold::Nothing, &stop))
             }));
         }
         _ => drop(hold_sections(
@@ -7874,7 +8520,7 @@ mod tests {
                 list::{CellRoutingParams, Manifest, PartitionStrategy},
                 rollups::MANIFEST_ROLLUPS_DIR,
                 summaries::{
-                    SummaryRow,
+                    MANIFEST_SUMMARIES_DIR, SummaryRow,
                     test_support::{budgeted_cache, sectioned_through},
                 },
             },
@@ -8975,6 +9621,7 @@ mod tests {
                 schema: None,
                 id_column: "doc_id".into(),
                 commit_token: Uuid::nil(),
+                parent_manifest_id: None,
                 partition_strategy: PartitionStrategy::Hash {
                     column: "doc_id".into(),
                     n_buckets: 64,
@@ -9019,6 +9666,7 @@ mod tests {
                 stamped_schema: None,
                 derived_length_totals: Default::default(),
                 inline_rollups_fit: Default::default(),
+                let_go_members: Default::default(),
             }
         }
 
@@ -9130,6 +9778,7 @@ mod tests {
                 stamped_schema: None,
                 derived_length_totals: Default::default(),
                 inline_rollups_fit: Default::default(),
+                let_go_members: Default::default(),
             };
             assert_eq!(before.parts.len(), n_parts, "all parts start resident");
 
@@ -9931,6 +10580,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -9973,6 +10623,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         };
         let dbg = format!("{m:?}");
         assert!(dbg.contains("n_parts: 1"), "{dbg}");
@@ -10124,6 +10775,7 @@ mod tests {
                 schema: None,
                 id_column: "_id".into(),
                 commit_token: Uuid::nil(),
+                parent_manifest_id: None,
                 partition_strategy: PartitionStrategy::Hash {
                     column: "_id".into(),
                     n_buckets: 1,
@@ -10149,6 +10801,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         })
     }
 
@@ -10306,6 +10959,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -10345,6 +10999,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Remove every superfile from part A only → A is emptied, B untouched.
@@ -10390,6 +11045,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -11035,16 +11691,6 @@ mod tests {
         report_table_files(dir.path());
     }
 
-    /// Number of parts whose `OnceCell` actually holds decoded bytes —
-    /// distinct from `get_num_parts_loaded()`, which counts map slots (the
-    /// lazy and hydrated branches pre-insert empty cells for every part).
-    fn n_parts_initialized(m: &ManifestSnapshot) -> usize {
-        m.parts
-            .iter()
-            .filter(|kv| kv.value().get().is_some())
-            .count()
-    }
-
     /// Persist one part (two entries) + a list referencing it + the pointer.
     /// `slow_ref` optionally stamps the list's slow-CAS section, letting the
     /// hydration tests choose a valid ref, a corrupt one, or none.
@@ -11081,6 +11727,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -11163,7 +11810,7 @@ mod tests {
         );
         assert_eq!(want.len(), 2);
         assert_eq!(
-            n_parts_initialized(&loaded),
+            loaded.get_num_parts_loaded(),
             0,
             "hydration must not fetch any manifest part"
         );
@@ -11300,6 +11947,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -11427,10 +12075,60 @@ mod tests {
             rebuild_part_and_entry(vec![], vec![make_new_entry(10)], None, false).expect("rebuild");
         let routing = entry.routing.expect("sibling stamped");
         assert_eq!(routing.uri, entry.uri, "no vector summaries: one encoding");
+        // The sibling is taken from the full form rather than encoded: it
+        // must be the bytes the routing form would encode to.
+        assert_eq!(
+            part::encode_with_mode(&encoded_part.part, SummaryWireMode::RoutingOnly),
+            encoded_part.encoded.as_ref(),
+        );
+        assert_eq!(entry.content_hash, ContentHash::of(&encoded_part.encoded));
         let keys: Vec<String> = encoded_part.objects().into_iter().map(|(k, _)| k).collect();
         let distinct: HashSet<&String> = keys.iter().collect();
         assert_eq!(distinct.len(), keys.len(), "each object PUT once: {keys:?}");
         assert!(keys.contains(&entry.uri));
+    }
+
+    /// Adding a superfile to a part records the term range of every
+    /// superfile in it, whatever the entry it replaces recorded: the whole
+    /// range, one that leaves out an earlier superfile, or none.
+    #[test]
+    fn a_rebuilt_part_s_term_range_covers_every_superfile() {
+        let with_title_terms = |min: &[u8], max: &[u8]| {
+            let mut entry = (*make_new_entry(10)).clone();
+            entry.fts_summary.insert(
+                fid("title"),
+                FtsSummaryAgg {
+                    term_range: Some((min.to_vec(), max.to_vec())),
+                    ..FtsSummaryAgg::default()
+                },
+            );
+            Arc::new(entry)
+        };
+        let old = vec![
+            with_title_terms(b"apple", b"fig"),
+            with_title_terms(b"kiwi", b"mango"),
+        ];
+        let (written, _) =
+            rebuild_part_and_entry(vec![], old.clone(), None, false).expect("first part");
+        let whole = Arc::clone(&written.fts_summary_agg);
+        let narrow = Arc::new(old[1].fts_summary.clone().into_iter().collect());
+        for recorded in [whole, narrow, Arc::default()] {
+            let mut base = written.clone();
+            base.fts_summary_agg = recorded;
+            let (rebuilt, _) = rebuild_part_and_entry(
+                old.clone(),
+                vec![with_title_terms(b"quince", b"zebra")],
+                Some(&base),
+                false,
+            )
+            .expect("rebuild");
+            assert_eq!(
+                rebuilt.fts_summary_agg[&fid("title")].term_range,
+                Some((b"apple".to_vec(), b"zebra".to_vec())),
+                "recorded before: {:?}",
+                base.fts_summary_agg
+            );
+        }
     }
 
     /// A part with vector summaries encodes a slimmer routing form, so its
@@ -11442,6 +12140,12 @@ mod tests {
                 .expect("rebuild");
         let routing = entry.routing.expect("sibling stamped");
         assert_ne!(routing.uri, entry.uri, "vector summaries: two encodings");
+        // Each object is keyed by the hash of the bytes written under it.
+        for (key, bytes) in encoded_part.objects() {
+            if key.starts_with(commit::MANIFEST_PARTS_DIR) {
+                assert_eq!(key, part_uri(&ContentHash::of(&bytes)));
+            }
+        }
         let keys: Vec<String> = encoded_part.objects().into_iter().map(|(k, _)| k).collect();
         assert!(keys.contains(&entry.uri), "the part is written: {keys:?}");
         assert!(
@@ -11834,6 +12538,97 @@ mod tests {
             );
         }
         assert_eq!(faults.fired(), 0, "the groups read by range");
+    }
+
+    /// A refresh loads again a part a commit let go when a statistics group of
+    /// that part failed to read, as a fresh open would, rather than keep its
+    /// entries from the flat view without their statistics. A part whose
+    /// statistics read stays taken from the flat view.
+    #[tokio::test]
+    async fn a_refresh_loads_a_seen_part_again_when_its_statistics_did_not_read() {
+        /// Commits, one part each, before the handle's own commit lets the
+        /// older parts go.
+        const COMMITS: u64 = 8;
+        let (_dir, storage) = local_storage();
+        let faults = FaultStorage::wrap(Arc::clone(&storage));
+        let faulty: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let mut opts = SupertableOptions::new(simple_schema(), vec![], vec![])
+            .expect("valid options")
+            .with_storage(Arc::clone(&faulty));
+        opts.target_superfiles_per_part = 1;
+        let opts = Arc::new(opts);
+        let amount = fid("amount");
+        let entry = |docs: u64| {
+            let mut entry = (*make_new_entry(docs)).clone();
+            entry.scalar_stats = ScalarStats::Inline(HashMap::from([(
+                amount,
+                sectioned_stats(vec![docs as i64]),
+            )]));
+            Arc::new(entry)
+        };
+        let mut committed = ManifestSnapshot::empty(Arc::clone(&opts));
+        for docs in 1..=COMMITS {
+            committed = commit_entries(committed, &faulty, vec![entry(docs)]).await;
+        }
+        // Opened as a handle opens, so the groups read back from storage, then
+        // its own commit lets the older parts go.
+        let opened = ManifestSnapshot::load(None, Arc::clone(&faulty), Some(Arc::clone(&opts)))
+            .await
+            .expect("open");
+        let held = commit_entries(
+            opened.with_next_manifest_id_floor(0),
+            &faulty,
+            vec![entry(COMMITS + 1)],
+        )
+        .await;
+        let parts = held.get_all_list_entries();
+        let (unread, read) = (parts[0].part_id, parts[1].part_id);
+        assert!(
+            held.get_cached_part_by_id(&unread).is_none()
+                && held.get_cached_part_by_id(&read).is_none(),
+            "the commit lets the older parts go"
+        );
+        let unread_entry = Arc::clone(&held.get_all_superfiles()[0]);
+        faults.fail(FaultOp::GetRange, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        faults.fail(FaultOp::Get, MANIFEST_SUMMARIES_DIR, usize::MAX);
+        assert!(unread_entry.scalar_stats.get(amount).is_none());
+        assert!(faults.fired() > 0, "the statistics group read failed");
+        faults.clear();
+        assert!(
+            unread_entry.scalar_stats.is_unavailable(),
+            "the failed read stays recorded until a read works"
+        );
+
+        let other = ManifestSnapshot::load(None, Arc::clone(&faulty), Some(Arc::clone(&opts)))
+            .await
+            .expect("open");
+        commit_entries(
+            other.with_next_manifest_id_floor(0),
+            &faulty,
+            vec![entry(COMMITS + 2)],
+        )
+        .await;
+        let refreshed =
+            ManifestSnapshot::load(Some(Arc::new(held)), Arc::clone(&faulty), Some(opts))
+                .await
+                .expect("refresh");
+        assert!(
+            refreshed.get_cached_part_by_id(&unread).is_some(),
+            "the part whose statistics did not read is loaded again"
+        );
+        assert!(
+            refreshed.get_cached_part_by_id(&read).is_none(),
+            "a part whose statistics read is taken from the flat view"
+        );
+        assert!(
+            !refreshed.get_all_superfiles()[0]
+                .scalar_stats
+                .is_unavailable()
+        );
+        assert_eq!(
+            refreshed.get_all_superfiles()[0].scalar_stats.get(amount),
+            Some(sectioned_stats(vec![1]))
+        );
     }
 
     /// Publish `entries` on top of `snapshot`, writing the parts the update
@@ -12363,7 +13158,9 @@ mod tests {
             runtime.block_on(async {
                 let load = async {
                     match one_part {
-                        true => drop(load_part_groups(&entries, &[amount]).await),
+                        true => drop(
+                            load_part_groups(&entries, &[amount], &StopOnDrop::default()).await,
+                        ),
                         false => warm_section_groups(&entries, &[amount]).await,
                     }
                 };
@@ -12874,6 +13671,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -12933,6 +13731,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts) = old_manifest
@@ -12997,7 +13796,7 @@ mod tests {
             );
         }
         assert_eq!(
-            n_parts_initialized(&b),
+            b.get_num_parts_loaded(),
             0,
             "refresh with unchanged ref must not fetch parts"
         );
@@ -13057,6 +13856,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13112,6 +13912,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Add new entry to the SAME partition (not a new/cold partition)
@@ -13225,6 +14026,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -13277,6 +14079,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Commit one new superfile. Keep `new_entry` around — the second
@@ -13445,6 +14248,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13500,6 +14304,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Add 1 new superfile to same partition (2 + 1 = 3, within target)
@@ -13560,6 +14365,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13615,6 +14421,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Add 2 new superfiles to same partition (2 + 2 = 4, exceeds target of 2)
@@ -13702,6 +14509,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13759,6 +14567,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // 2 + 1 = 3 superfiles — far under the 10_000 count target, so only
@@ -13834,6 +14643,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -13906,6 +14716,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Add one new entry for the partition
@@ -13985,6 +14796,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -14060,6 +14872,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let new_entries = vec![make_new_entry_hinted(50, 0), make_new_entry_hinted(80, 1)];
@@ -14146,6 +14959,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -14221,6 +15035,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // Only touch partition A
@@ -14321,6 +15136,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -14426,6 +15242,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let new_entries = vec![make_new_entry_hinted(75, 0), make_new_entry_hinted(90, 1)];
@@ -14564,6 +15381,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -14618,6 +15436,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts) = old_manifest
@@ -14676,6 +15495,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -14730,6 +15550,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let sf_new = make_new_entry(75);
@@ -14804,6 +15625,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 2,
@@ -14879,6 +15701,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts) = old_manifest
@@ -14958,6 +15781,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15037,6 +15861,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts_to_write) = old_manifest
@@ -15109,6 +15934,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15163,6 +15989,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts) = old_manifest
@@ -15211,6 +16038,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15265,6 +16093,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         // sf_ghost was never added to any part; its superfile_id won't match anything
@@ -15332,6 +16161,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15411,6 +16241,7 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         });
 
         let (new_manifest, parts_to_write) = old_manifest
@@ -15482,6 +16313,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 1,
@@ -15513,7 +16345,63 @@ mod tests {
             stamped_schema: None,
             derived_length_totals: Default::default(),
             inline_rollups_fit: Default::default(),
+            let_go_members: Default::default(),
         }
+    }
+
+    /// FTS column present in every part that has totals.
+    const LENGTH_COLUMN: FieldId = FieldId(1);
+    /// FTS column present only in the recorded part.
+    const SPARSE_COLUMN: FieldId = FieldId(2);
+    /// Column no part has tokens for.
+    const ABSENT_COLUMN: FieldId = FieldId(3);
+
+    fn length_stats(total_tokens: u64, n_scored_docs: u64) -> ColumnLengthStats {
+        ColumnLengthStats {
+            total_tokens,
+            n_scored_docs,
+        }
+    }
+
+    /// `part_column_length` reads the same entry `part_length_totals`
+    /// hands out whole, for each kind of part: recorded totals, derived
+    /// totals, derived as unknown, and not derived yet.
+    #[test]
+    fn part_column_length_matches_part_length_totals() {
+        let mut list = list_with_parts(4);
+        list.parts[0].fts_length_totals = Some(Arc::new(BTreeMap::from([
+            (LENGTH_COLUMN, length_stats(10, 2)),
+            (SPARSE_COLUMN, length_stats(4, 1)),
+        ])));
+        let m = manifest_with_list(list);
+        let entries = m.get_all_list_entries();
+        m.derived_length_totals.insert(
+            entries[1].part_id,
+            Some(Arc::new(BTreeMap::from([(
+                LENGTH_COLUMN,
+                length_stats(6, 3),
+            )]))),
+        );
+        m.derived_length_totals.insert(entries[2].part_id, None);
+
+        for entry in entries.iter() {
+            for column in [LENGTH_COLUMN, SPARSE_COLUMN, ABSENT_COLUMN] {
+                assert_eq!(
+                    m.part_column_length(entry, column),
+                    m.part_length_totals(entry)
+                        .map(|totals| totals.get(&column).copied()),
+                    "part {:?}, column {column:?}",
+                    entry.part_id,
+                );
+            }
+        }
+        assert_eq!(
+            m.part_column_length(&entries[0], LENGTH_COLUMN),
+            Some(Some(length_stats(10, 2)))
+        );
+        assert_eq!(m.part_column_length(&entries[1], SPARSE_COLUMN), Some(None));
+        assert_eq!(m.part_column_length(&entries[2], LENGTH_COLUMN), None);
+        assert_eq!(m.part_column_length(&entries[3], LENGTH_COLUMN), None);
     }
 
     /// `get_num_parts` / `get_all_list_entries` read straight off the
@@ -15655,6 +16543,9 @@ mod tests {
     const SUPERFILES_PER_PART: u64 = 2;
     /// Commits in the fixture: three parts at two superfiles a part.
     const COMMITS: usize = 5;
+    /// Commits, one part each, enough that a handle lets several go: it keeps
+    /// only its newest few decoded.
+    const LET_GO_COMMITS: usize = 8;
 
     fn commit_titles(st: &Supertable, titles: &[&str]) {
         let mut w = st.writer().expect("writer");
@@ -15680,11 +16571,12 @@ mod tests {
     }
 
     /// A commit carries each part it leaves alone into the next list by
-    /// sharing that part's rollups, not copying them, gives the part it
-    /// writes rollups of its own that cover the new superfile, and the list it
-    /// then holds encodes to the same bytes as the one a fresh open reads back.
+    /// sharing that part's rollups and full-text summaries and length totals,
+    /// not copying them, gives the part it writes its own that cover the new
+    /// superfile, and the list it then holds encodes to the same bytes as the
+    /// one a fresh open reads back.
     #[test]
-    fn a_commit_shares_untouched_parts_rollups_and_encodes_the_list_it_stored() {
+    fn a_commit_shares_untouched_parts_aggregates_and_encodes_the_list_it_stored() {
         let (dir, st) = multi_part_table();
         let before = st.inner().manifest.load_full();
         commit_titles(&st, &["one more title"]);
@@ -15707,6 +16599,24 @@ mod tests {
                 .iter()
                 .any(|old| Arc::ptr_eq(&old.scalar_stats_agg, &written.scalar_stats_agg)),
             "the written part's rollups are its own"
+        );
+        assert!(
+            !before
+                .get_all_list_entries()
+                .iter()
+                .any(|old| Arc::ptr_eq(&old.fts_summary_agg, &written.fts_summary_agg)),
+            "the written part's full-text summaries are its own"
+        );
+        let totals = written
+            .fts_length_totals
+            .as_ref()
+            .expect("written with totals");
+        assert!(
+            !before.get_all_list_entries().iter().any(|old| old
+                .fts_length_totals
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, totals))),
+            "the written part's length totals are its own"
         );
         assert_eq!(
             written.birth_version_range().map(|(_, newest)| newest),
@@ -15732,6 +16642,21 @@ mod tests {
                 "part {:?}: rollups shared, not copied",
                 old.part_id
             );
+            assert!(
+                Arc::ptr_eq(&old.fts_summary_agg, &new.fts_summary_agg),
+                "part {:?}: full-text summaries shared, not copied",
+                old.part_id
+            );
+            let (Some(old_totals), Some(new_totals)) =
+                (&old.fts_length_totals, &new.fts_length_totals)
+            else {
+                panic!("part {:?}: length totals recorded", old.part_id);
+            };
+            assert!(
+                Arc::ptr_eq(old_totals, new_totals),
+                "part {:?}: length totals shared, not copied",
+                old.part_id
+            );
         }
 
         let storage: Arc<dyn StorageProvider> =
@@ -15754,6 +16679,304 @@ mod tests {
         )
         .expect("encode");
         assert_eq!(held, stored, "the held list encodes as the stored one");
+    }
+
+    /// A commit shares the full-text summaries of each part it leaves alone.
+    /// A part per commit, so each part holds summaries to share.
+    #[test]
+    fn a_commit_shares_untouched_parts_full_text_summaries() {
+        let dir = TempDir::new().expect("tempdir");
+        let st = Supertable::create(part_per_commit(&dir)).expect("create");
+        for i in 0..COMMITS {
+            commit_titles(&st, &[&format!("title {i}")]);
+        }
+        let before = st.inner().manifest.load_full();
+        commit_titles(&st, &["one more title"]);
+        let after = st.inner().manifest.load_full();
+        for old in before.get_all_list_entries() {
+            let new = after
+                .get_all_list_entries()
+                .iter()
+                .find(|new| new.part_id == old.part_id)
+                .expect("a part per commit leaves every older part alone");
+            assert!(
+                !old.fts_summary_agg.is_empty(),
+                "part {:?}: records full-text summaries",
+                old.part_id
+            );
+            assert!(
+                Arc::ptr_eq(&old.fts_summary_agg, &new.fts_summary_agg),
+                "part {:?}: full-text summaries shared, not copied",
+                old.part_id
+            );
+        }
+    }
+
+    /// A list written without length totals gets them derived on the next
+    /// commit, which persists each untouched part's derived totals by sharing
+    /// them, and the commit after that shares them again.
+    #[test]
+    fn a_commit_persists_derived_length_totals_by_sharing_them() {
+        let (dir, st) = multi_part_table();
+        drop(st);
+        let storage: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+        let runtime = test_runtime();
+        let (pointer, _) = runtime
+            .block_on(read_pointer(storage.as_ref()))
+            .expect("read pointer")
+            .expect("pointer");
+        let (bytes, _) = runtime
+            .block_on(storage.get(&pointer.manifest_uri))
+            .expect("list");
+        let mut stripped = list::decode(&bytes, &LegacyNames::none()).expect("decode");
+        for part in &mut stripped.parts {
+            part.fts_length_totals = None;
+        }
+        let encoded = list::encode(&stripped).expect("encode");
+        runtime
+            .block_on(storage.put_overwrite(&pointer.manifest_uri, Bytes::from(encoded)))
+            .expect("rewrite list");
+
+        let st = Supertable::open(
+            default_supertable_options()
+                .with_target_superfiles_per_part(SUPERFILES_PER_PART)
+                .with_storage(storage),
+        )
+        .expect("open");
+        let before = st.inner().manifest.load_full();
+        commit_titles(&st, &["one more title"]);
+        let first = st.inner().manifest.load_full();
+        commit_titles(&st, &["and one more"]);
+        let second = st.inner().manifest.load_full();
+
+        let mut kept = 0;
+        for old in before.get_all_list_entries() {
+            let (Some(a), Some(b)) = (
+                first
+                    .get_all_list_entries()
+                    .iter()
+                    .find(|e| e.part_id == old.part_id),
+                second
+                    .get_all_list_entries()
+                    .iter()
+                    .find(|e| e.part_id == old.part_id),
+            ) else {
+                continue;
+            };
+            kept += 1;
+            let derived = first
+                .derived_length_totals
+                .get(&old.part_id)
+                .and_then(|d| d.value().clone())
+                .expect("totals derived for the stripped part");
+            let persisted = a.fts_length_totals.as_ref().expect("persisted");
+            assert!(
+                Arc::ptr_eq(&derived, persisted),
+                "part {:?}: the commit persists the derived totals, not a copy",
+                old.part_id
+            );
+            assert!(
+                Arc::ptr_eq(
+                    persisted,
+                    b.fts_length_totals.as_ref().expect("still recorded")
+                ),
+                "part {:?}: the next commit shares them again",
+                old.part_id
+            );
+        }
+        assert!(kept > 1, "both commits leave older parts alone");
+    }
+
+    /// Options for a table at `dir` whose every commit writes its own part.
+    fn part_per_commit(dir: &TempDir) -> SupertableOptions {
+        default_supertable_options()
+            .with_part_size_threshold_bytes(1)
+            .with_storage(Arc::new(
+                LocalFsStorageProvider::new(dir.path()).expect("provider"),
+            ))
+    }
+
+    /// A runtime for the async calls these tests make outside a handle.
+    fn test_runtime() -> Runtime {
+        Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    /// The superfile ids of `manifest`'s flat view, in order.
+    fn ids_in_order(manifest: &ManifestSnapshot) -> Vec<Uuid> {
+        manifest
+            .get_all_superfiles()
+            .iter()
+            .map(|e| e.superfile_id)
+            .collect()
+    }
+
+    /// A refresh takes a part a commit let go from the flat view only when the
+    /// view can stand for it. Here one part's recorded superfile ids do not
+    /// match the view, another's entries carry no statistics, as after a
+    /// section that failed to read, a third is held under other bytes than
+    /// the list names, and a fourth's record lists fewer superfiles than the
+    /// part holds: all four are loaded again, held decoded without a record,
+    /// and the handle ends with what a fresh open reads.
+    #[test]
+    fn a_refresh_loads_a_seen_part_again_when_the_flat_view_cannot_stand_for_it() {
+        // Opened with statistics, or without and read in later, as the
+        // catalog does: either way the snapshot is what says they are loaded.
+        for upgraded in [false, true] {
+            let dir = TempDir::new().expect("tempdir");
+            let st = if upgraded {
+                drop(Supertable::create(part_per_commit(&dir)).expect("create"));
+                let st = Supertable::open(part_per_commit(&dir).without_statistics())
+                    .expect("open without statistics");
+                st.load_statistics().expect("read statistics in");
+                st
+            } else {
+                Supertable::create(part_per_commit(&dir)).expect("create")
+            };
+            for i in 0..LET_GO_COMMITS {
+                commit_titles(&st, &[&format!("title {i}")]);
+            }
+            let held = st.inner().manifest.load_full();
+            let let_go: Vec<PartId> = held
+                .get_all_list_entries()
+                .iter()
+                .map(|e| e.part_id)
+                .filter(|id| held.get_cached_part_by_id(id).is_none())
+                .collect();
+            assert!(let_go.len() >= 4, "a commit lets older parts go");
+            let (mismatched, unread, rehashed, short) =
+                (let_go[0], let_go[1], let_go[2], let_go[3]);
+            let unread_ids = Arc::clone(&held.let_go_members[&unread]);
+            let mut edited = held.with_next_manifest_id_floor(0);
+            let mut members = (*edited.let_go_members).clone();
+            members.insert(mismatched, Arc::from([Uuid::new_v4()]));
+            members.insert(short, Arc::from(Vec::new()));
+            edited.let_go_members = Arc::new(members);
+            let list = edited.list.as_mut().expect("a stored list");
+            let other_bytes = list.parts.last().expect("a part").content_hash;
+            for part in &mut list.parts {
+                if part.part_id == rehashed {
+                    part.content_hash = other_bytes;
+                }
+            }
+            for entry in &mut edited.superfile_list.superfiles {
+                if unread_ids.contains(&entry.superfile_id) {
+                    *entry = Arc::new(SuperfileEntry {
+                        scalar_stats: ScalarStats::Unavailable,
+                        ..(**entry).clone()
+                    });
+                }
+            }
+            st.inner().manifest.store(Arc::new(edited));
+
+            let other = Supertable::open(part_per_commit(&dir)).expect("open");
+            commit_titles(&other, &["from the other writer"]);
+            test_runtime()
+                .block_on(st.inner().refresh())
+                .expect("refresh");
+            let refreshed = st.inner().manifest.load_full();
+            for part in [mismatched, unread, rehashed, short] {
+                assert!(
+                    refreshed.get_cached_part_by_id(&part).is_some(),
+                    "upgraded={upgraded}: part {part:?} is loaded again"
+                );
+                assert!(
+                    !refreshed.let_go_members.contains_key(&part),
+                    "upgraded={upgraded}: part {part:?} is held, so its record is dropped"
+                );
+            }
+            assert!(
+                refreshed
+                    .get_all_superfiles()
+                    .iter()
+                    .all(|e| !e.scalar_stats.is_unavailable()),
+                "every entry carries its statistics again"
+            );
+            let fresh = Supertable::open(part_per_commit(&dir)).expect("open");
+            assert_eq!(
+                ids_in_order(&refreshed),
+                ids_in_order(&fresh.inner().manifest.load())
+            );
+        }
+    }
+
+    /// The parts `held` let go, after asserting that exactly they are
+    /// recorded, each with the superfile ids it holds in the flat view.
+    fn recorded_let_go_parts(held: &ManifestSnapshot, step: &str) -> HashSet<PartId> {
+        let let_go: HashSet<PartId> = held
+            .get_all_list_entries()
+            .iter()
+            .map(|e| e.part_id)
+            .filter(|id| held.get_cached_part_by_id(id).is_none())
+            .collect();
+        assert_eq!(
+            held.let_go_members.keys().copied().collect::<HashSet<_>>(),
+            let_go,
+            "{step}: exactly the parts let go are recorded"
+        );
+        let flat = held.get_all_superfiles();
+        for (part, (start, entry)) in flat_offsets(held.get_all_list_entries()) {
+            if let Some(members) = held.let_go_members.get(&part) {
+                let ids = flat[start..start + entry.n_superfiles as usize]
+                    .iter()
+                    .map(|e| e.superfile_id);
+                assert!(
+                    ids.eq(members.iter().copied()),
+                    "{step}: {part:?} records what it held"
+                );
+            }
+        }
+        let_go
+    }
+
+    /// A part's superfile ids are recorded only when a commit lets the part
+    /// go, from what it held, and the record stays through refreshes and the
+    /// handle's later commits. A handle that only reads keeps every part
+    /// decoded and records nothing, before a refresh or after one.
+    #[test]
+    fn a_part_is_recorded_only_when_a_commit_lets_it_go() {
+        let dir = TempDir::new().expect("tempdir");
+        let writer = Supertable::create(part_per_commit(&dir)).expect("create");
+        for i in 0..LET_GO_COMMITS {
+            commit_titles(&writer, &[&format!("title {i}")]);
+        }
+        let first = recorded_let_go_parts(&writer.inner().manifest.load_full(), "after commits");
+        assert!(!first.is_empty(), "a commit lets older parts go");
+
+        let reader = Supertable::open(part_per_commit(&dir)).expect("open");
+        let opened = reader.inner().manifest.load_full();
+        assert!(
+            opened.let_go_members.is_empty(),
+            "a handle that only reads records nothing"
+        );
+        assert_eq!(opened.get_num_parts_loaded(), opened.get_num_parts());
+
+        let other = Supertable::open(part_per_commit(&dir)).expect("open");
+        let runtime = test_runtime();
+        commit_titles(&other, &["from the other writer"]);
+        runtime.block_on(writer.inner().refresh()).expect("refresh");
+        recorded_let_go_parts(&writer.inner().manifest.load_full(), "after a refresh");
+        commit_titles(&writer, &["its own commit"]);
+        recorded_let_go_parts(&writer.inner().manifest.load_full(), "after its own commit");
+        commit_titles(&other, &["again from the other writer"]);
+        runtime.block_on(writer.inner().refresh()).expect("refresh");
+        let last = recorded_let_go_parts(
+            &writer.inner().manifest.load_full(),
+            "after another refresh",
+        );
+        assert!(
+            first.is_subset(&last),
+            "the parts let go first stay recorded"
+        );
+
+        runtime.block_on(reader.inner().refresh()).expect("refresh");
+        assert!(
+            reader.inner().manifest.load().let_go_members.is_empty(),
+            "a handle that only reads records nothing after a refresh"
+        );
     }
 
     fn ids(manifest: &ManifestSnapshot) -> HashSet<Uuid> {
@@ -15871,6 +17094,10 @@ mod tests {
         }
         let list = newest_manifest_list(dir.path());
         assert!(!list.contains("scalar_stats_agg_ipc"), "no rollups inline");
+        assert!(
+            !list.contains("term_range_union") && !list.contains("fts_length_totals"),
+            "no full-text facts inline"
+        );
 
         drop(st);
         let fresh = Supertable::open(rollups_wide_options(&storage)).expect("open");
@@ -15879,7 +17106,29 @@ mod tests {
         for (back, entry) in read.get_all_list_entries().iter().zip(entries) {
             assert_eq!(back.rollups, entry.rollups);
             assert_eq!(back.scalar_stats_agg, entry.scalar_stats_agg);
+            assert_text_facts_kept(back, entry);
         }
+        assert_eq!(
+            read.fts_length_stats("title"),
+            written.fts_length_stats("title"),
+            "the table's token totals, without reading a part"
+        );
+    }
+
+    /// `back` holds the full-text facts `entry` was written with.
+    fn assert_text_facts_kept(back: &ManifestPartEntry, entry: &ManifestPartEntry) {
+        assert!(
+            !entry.fts_summary_agg.is_empty() && entry.fts_length_totals.is_some(),
+            "part {}: the fixture records full-text facts: {} superfiles, {} term summaries, \
+             token totals {:?}, rollups {:?}",
+            entry.part_id,
+            entry.n_superfiles,
+            entry.fts_summary_agg.len(),
+            entry.fts_length_totals,
+            entry.rollups
+        );
+        assert_eq!(back.fts_summary_agg, entry.fts_summary_agg);
+        assert_eq!(back.fts_length_totals, entry.fts_length_totals);
     }
 
     /// A wide table opened without statistics reads none of its rollups
@@ -15970,6 +17219,7 @@ mod tests {
                 .find(|seen| seen.part_id == entry.part_id)
             {
                 assert_eq!(entry.scalar_stats_agg, seen.scalar_stats_agg);
+                assert_text_facts_kept(entry, seen);
                 kept += 1;
             }
         }
@@ -15980,17 +17230,20 @@ mod tests {
     /// table opens, the part carries no rollups, so every prune keeps it,
     /// and the next commit puts its superfiles in a part of their own rather
     /// than fold rollups that would leave out the part's earlier superfiles.
+    /// The token totals queries score with come from the part itself, so they
+    /// are what they were.
     #[test]
     fn an_unreadable_rollups_object_leaves_its_part_unread_and_unrewritten() {
         let (dir, storage, st) = wide_rollups_table();
-        let latest = st
-            .inner()
-            .manifest
-            .load()
+        let rt = Runtime::new().expect("runtime");
+        let written = st.inner().manifest.load_full();
+        let latest = written
             .get_all_list_entries()
             .last()
             .expect("a part")
             .clone();
+        let totals = written.fts_length_stats("title");
+        assert!(totals.is_some(), "the fixture knows its token totals");
         drop(st);
         let reference = latest.rollups.reference().expect("stored rollups").clone();
         remove_file(dir.path().join(&reference.uri)).expect("remove");
@@ -16004,7 +17257,13 @@ mod tests {
             .clone();
         assert_eq!(unread.part_id, latest.part_id);
         assert_eq!(unread.rollups, RollupsAt::Unread(reference.clone()));
-        assert!(unread.scalar_stats_agg.is_empty(), "kept by every prune");
+        assert!(
+            unread.scalar_stats_agg.is_empty() && unread.fts_summary_agg.is_empty(),
+            "kept by every prune"
+        );
+        rt.block_on(opened.derive_length_totals())
+            .expect("the part's own totals");
+        assert_eq!(opened.fts_length_stats("title"), totals);
 
         commit_wide(&reopened, COMMITS);
         let committed = reopened.inner().manifest.load_full();
@@ -16034,13 +17293,165 @@ mod tests {
                 entry.rollups = RollupsAt::Inline;
             }
         });
+        publish(rt, storage, &inline, &[]);
+    }
+
+    /// Publish `manifest` as each part's rollups object held the bounds
+    /// alone and its list carried the full-text facts, over the pointer
+    /// `storage` holds now.
+    fn publish_with_bounds_only_rollups(
+        rt: &Runtime,
+        storage: &Arc<dyn StorageProvider>,
+        manifest: &ManifestSnapshot,
+    ) {
+        let mut objects = Vec::new();
+        let earlier = manifest.with_list_edited(true, |list| {
+            for entry in &mut list.parts {
+                let bytes = rollups::encode_bounds_only(entry.part_id, &entry.scalar_stats_agg);
+                let content_hash = ContentHash::of(&bytes);
+                let uri = rollups_uri(&content_hash);
+                entry.rollups = RollupsAt::StoredBounds(RollupsRef {
+                    uri: uri.clone(),
+                    content_hash,
+                    size_bytes: bytes.len() as u64,
+                });
+                objects.push((uri, Bytes::from(bytes)));
+            }
+        });
+        publish(rt, storage, &earlier, &objects);
+    }
+
+    /// Publish `manifest` and `objects` over the pointer `storage` holds now.
+    fn publish(
+        rt: &Runtime,
+        storage: &Arc<dyn StorageProvider>,
+        manifest: &ManifestSnapshot,
+        objects: &[(String, Bytes)],
+    ) {
         let (_, meta) = rt
             .block_on(read_pointer(storage.as_ref()))
             .expect("read pointer")
             .expect("pointer present");
         let etag = meta.etag.expect("localfs pointer etag");
-        rt.block_on(inline.write(storage.as_ref(), Some(etag.as_str()), &[]))
-            .expect("publish the inline list");
+        rt.block_on(manifest.write(storage.as_ref(), Some(etag.as_str()), objects))
+            .expect("publish the list");
+    }
+
+    /// A table whose rollups objects hold the bounds alone, its full-text
+    /// facts in the list: it opens with both, and the next commit moves each
+    /// part's into one object, after which the list carries neither, a second
+    /// move finds nothing, and a fresh handle reads back what the parts had.
+    #[test]
+    fn a_commit_moves_full_text_facts_an_earlier_list_carried_into_objects() {
+        let (dir, storage, st) = wide_rollups_table();
+        let rt = Runtime::new().expect("runtime");
+        let written = st.inner().manifest.load_full();
+        drop(st);
+        publish_with_bounds_only_rollups(&rt, &storage, &written);
+        assert!(
+            newest_manifest_list(dir.path()).contains("term_range_union"),
+            "the fixture's list carries its full-text facts"
+        );
+
+        let reopened = Supertable::open(rollups_wide_options(&storage)).expect("open");
+        let earlier = reopened.inner().manifest.load_full();
+        for (back, entry) in earlier
+            .get_all_list_entries()
+            .iter()
+            .zip(written.get_all_list_entries())
+        {
+            assert!(
+                matches!(back.rollups, RollupsAt::StoredBounds(_)),
+                "part {}: {:?}",
+                back.part_id,
+                back.rollups
+            );
+            assert_eq!(back.scalar_stats_agg, entry.scalar_stats_agg);
+            assert_text_facts_kept(back, entry);
+        }
+
+        commit_wide(&reopened, COMMITS);
+        let list = newest_manifest_list(dir.path());
+        assert!(
+            !list.contains("term_range_union") && !list.contains("fts_length_totals"),
+            "no full-text facts inline after the commit"
+        );
+        let committed = reopened.inner().manifest.load_full();
+        assert!(
+            committed
+                .with_list_edited(false, |_| {})
+                .store_inline_rollups()
+                .expect("move")
+                .is_empty(),
+            "a second move finds nothing inline"
+        );
+
+        drop(reopened);
+        let fresh = Supertable::open(rollups_wide_options(&storage)).expect("open");
+        let read = fresh.inner().manifest.load_full();
+        let mut untouched = 0;
+        for back in read.get_all_list_entries() {
+            assert!(
+                matches!(back.rollups, RollupsAt::Stored(_)),
+                "part {}: {:?}",
+                back.part_id,
+                back.rollups
+            );
+            if let Some(was) = written
+                .get_all_list_entries()
+                .iter()
+                .find(|was| was.part_id == back.part_id)
+            {
+                assert_eq!(back.scalar_stats_agg, was.scalar_stats_agg);
+                assert_text_facts_kept(back, was);
+                untouched += 1;
+            }
+        }
+        assert!(untouched > 0, "the commit left some parts as they were");
+    }
+
+    /// A rollups object written while its part's token totals were unknown
+    /// is replaced by the first commit that derives them, so later handles
+    /// read them instead of the part.
+    #[test]
+    fn a_commit_stores_the_length_totals_an_object_lacked() {
+        let (_dir, storage, st) = wide_rollups_table();
+        let rt = Runtime::new().expect("runtime");
+        let written = st.inner().manifest.load_full();
+        drop(st);
+        let mut without = written.with_list_edited(true, |list| {
+            for entry in &mut list.parts {
+                entry.fts_length_totals = None;
+                entry.rollups = RollupsAt::Inline;
+            }
+        });
+        let objects = without.store_inline_rollups().expect("move");
+        assert!(!objects.is_empty(), "the fixture stores its rollups");
+        publish(&rt, &storage, &without, &objects);
+
+        let reopened = Supertable::open(rollups_wide_options(&storage)).expect("open");
+        assert!(
+            reopened
+                .inner()
+                .manifest
+                .load_full()
+                .get_all_list_entries()
+                .iter()
+                .all(|entry| entry.rollups.holds_text() && entry.fts_length_totals.is_none()),
+            "stored, and without totals"
+        );
+        commit_wide(&reopened, COMMITS);
+        drop(reopened);
+
+        let fresh = Supertable::open(rollups_wide_options(&storage)).expect("open");
+        for entry in fresh.inner().manifest.load_full().get_all_list_entries() {
+            assert!(entry.rollups.holds_text(), "part {}", entry.part_id);
+            assert!(
+                entry.fts_length_totals.is_some(),
+                "part {}: totals stored",
+                entry.part_id
+            );
+        }
     }
 
     /// A wide table whose list carries its parts' rollups inline, as a list
@@ -16083,9 +17494,14 @@ mod tests {
                 .iter()
                 .find(|was| was.part_id == entry.part_id)
             {
-                let fresh = rollups::encode(was.part_id, &was.scalar_stats_agg)
-                    .expect("one-row bounds")
-                    .expect("past the inline cap");
+                let fresh = rollups::encode(
+                    was.part_id,
+                    &was.scalar_stats_agg,
+                    &was.fts_summary_agg,
+                    was.fts_length_totals.as_deref(),
+                )
+                .expect("one-row bounds")
+                .expect("past the inline cap");
                 assert_eq!(
                     bytes, fresh,
                     "part {}: the object a fresh encode of its inline rollups writes",
@@ -16450,6 +17866,240 @@ mod tests {
             &good[..good.len() - 1],
         ] {
             assert!(IdSet::from_bytes(bytes).is_err(), "{bytes:?}");
+        }
+    }
+
+    /// Lists in the history the walk tests build, so a walk from the newest
+    /// back to the landed list takes many steps.
+    const WALK_HISTORY_LISTS: u64 = 40;
+    /// The id of the list a commit attempt landed in those tests.
+    const LANDED_ID: u64 = 5;
+    /// Commit tokens of the lists in those tests: the commit's own, and every
+    /// other writer's.
+    const OWN_TOKEN: u128 = 0xA11CE;
+    const PEER_TOKEN: u128 = 0xB0B;
+
+    /// The list the walk tests' commit landed.
+    fn landed() -> (u64, Uuid) {
+        (LANDED_ID, Uuid::from_u128(OWN_TOKEN))
+    }
+
+    /// A list at `id`, built on `parent`, carrying `token`.
+    fn lineage_list(id: u64, parent: Option<u64>, token: u128) -> list::Manifest {
+        let mut list = list_with_parts(0);
+        list.manifest_id = id;
+        list.parent_manifest_id = parent;
+        list.commit_token = Uuid::from_u128(token);
+        list
+    }
+
+    /// Lists 1..=`WALK_HISTORY_LISTS`, each built on the one before except
+    /// where `parent_of` says otherwise and carrying `token_of` its id, on
+    /// metered local storage behind a [`FaultStorage`]. Returns the lineage of
+    /// the list at `current_at`, as a reload would hold it in memory; the meter
+    /// traces the reads from then on.
+    async fn stored_history(
+        directory: &TempDir,
+        parent_of: impl Fn(u64) -> Option<u64>,
+        token_of: impl Fn(u64) -> u128,
+        current_at: u64,
+    ) -> (Arc<FaultStorage>, Arc<UsageMeter>, ListLineage) {
+        let meter = UsageMeter::new();
+        let local: Arc<dyn StorageProvider> = Arc::new(
+            LocalFsStorageProvider::new_with_meter(directory.path(), Arc::clone(&meter))
+                .expect("provider"),
+        );
+        for id in 1..=WALK_HISTORY_LISTS {
+            let list = lineage_list(id, parent_of(id), token_of(id));
+            write_manifest(local.as_ref(), &list)
+                .await
+                .expect("write list");
+        }
+        let current = ListLineage::of(&lineage_list(
+            current_at,
+            parent_of(current_at),
+            token_of(current_at),
+        ));
+        meter.start_trace();
+        (FaultStorage::wrap(local), meter, current)
+    }
+
+    /// The token of every list but the landed one.
+    fn peer_token_but_landed(id: u64) -> u128 {
+        if id == LANDED_ID {
+            OWN_TOKEN
+        } else {
+            PEER_TOKEN
+        }
+    }
+
+    /// The objects read since the last call, in order.
+    fn reads(meter: &UsageMeter) -> Vec<String> {
+        meter.take_trace().into_iter().map(|get| get.uri).collect()
+    }
+
+    #[tokio::test]
+    async fn the_walk_finds_the_landed_list_far_back_past_lists_off_the_history() {
+        // Lists 6 and 20 landed but lost their swaps, so the history steps
+        // over both. From the reloaded list at the head, the walk reaches the
+        // list built on the landed list at 5 reading one list per step on the
+        // history, and neither of those nor the landed list itself.
+        const ORPHANS: [u64; 2] = [LANDED_ID + 1, 20];
+        let directory = TempDir::new().expect("tempdir");
+        let (faults, meter, current) = stored_history(
+            &directory,
+            |id| {
+                let stepped_over = ORPHANS
+                    .iter()
+                    .any(|&orphan| id == orphan || id == orphan + 1);
+                id.checked_sub(if stepped_over { 2 } else { 1 })
+            },
+            peer_token_but_landed,
+            WALK_HISTORY_LISTS,
+        )
+        .await;
+        for unread in ORPHANS.into_iter().chain([LANDED_ID]) {
+            faults.fail(FaultOp::Get, &manifest_uri(unread), usize::MAX);
+        }
+        assert!(
+            landed_list_published(faults.as_ref(), Some(current), landed())
+                .await
+                .expect("the history is whole")
+        );
+        assert_eq!(
+            faults.fired(),
+            0,
+            "no list off the history, nor the landed one, was read"
+        );
+        let expected: Vec<String> = (LANDED_ID + 1..WALK_HISTORY_LISTS)
+            .filter(|id| !ORPHANS.contains(id))
+            .rev()
+            .map(manifest_uri)
+            .collect();
+        assert_eq!(reads(&meter), expected);
+    }
+
+    #[tokio::test]
+    async fn the_reloaded_list_settles_the_usual_cases_without_a_read() {
+        // A reload holding no list, or one short of the landed list, means
+        // nothing was published; the landed list itself, or one built on it,
+        // means the commit's own swap went through; a list built on one older
+        // than the landed list means a peer stepped over it. None of these
+        // reads a list.
+        let built_on_one_before = |id: u64| id.checked_sub(1);
+        let peer_stepped_over = |id: u64| id.checked_sub(if id == LANDED_ID + 1 { 2 } else { 1 });
+        let cases: [(&str, &dyn Fn(u64) -> Option<u64>, Option<u64>, bool); 5] = [
+            ("no list loaded", &built_on_one_before, None, false),
+            (
+                "loaded short of the landed list",
+                &built_on_one_before,
+                Some(LANDED_ID - 1),
+                false,
+            ),
+            (
+                "loaded the landed list",
+                &built_on_one_before,
+                Some(LANDED_ID),
+                true,
+            ),
+            (
+                "built on the landed list",
+                &built_on_one_before,
+                Some(LANDED_ID + 1),
+                true,
+            ),
+            (
+                "a peer stepped over it",
+                &peer_stepped_over,
+                Some(LANDED_ID + 1),
+                false,
+            ),
+        ];
+        for (case, parent_of, current_at, published) in cases {
+            let directory = TempDir::new().expect("tempdir");
+            let (faults, meter, current) = stored_history(
+                &directory,
+                parent_of,
+                peer_token_but_landed,
+                current_at.unwrap_or(LANDED_ID),
+            )
+            .await;
+            let current = current_at.map(|_| current);
+            let answer = landed_list_published(faults.as_ref(), current, landed())
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(answer, published, "{case}");
+            assert_eq!(reads(&meter), Vec::<String>::new(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_walk_answers_where_the_history_stops() {
+        // Where the table's history ends short of the landed list, at a list
+        // written before lists named their parent or at one a sweep reclaimed,
+        // the walk says not published, so the commit retries as it did before
+        // lists named their parent. Where storage fails a list read, the
+        // commit cannot tell.
+        const PARENTLESS_ID: u64 = 30;
+        const UNREADABLE_ID: u64 = 35;
+        const RECLAIMED_ID: u64 = 38;
+        let directory = TempDir::new().expect("tempdir");
+        let (faults, _meter, current) = stored_history(
+            &directory,
+            |id| (id != PARENTLESS_ID).then(|| id - 1),
+            |_| PEER_TOKEN,
+            WALK_HISTORY_LISTS,
+        )
+        .await;
+        let walk = || landed_list_published(faults.as_ref(), Some(current), landed());
+        let parentless = walk().await;
+        assert!(matches!(parentless, Ok(false)), "{parentless:?}");
+        faults.fail(FaultOp::Get, &manifest_uri(UNREADABLE_ID), usize::MAX);
+        match walk().await {
+            Err(CommitError::OutcomeUnknown(message)) => {
+                assert!(
+                    message.contains(&format!("list {UNREADABLE_ID}")),
+                    "{message}"
+                )
+            }
+            other => panic!("expected an unknown outcome at {UNREADABLE_ID}, got {other:?}"),
+        }
+        faults.clear();
+        faults
+            .delete(&manifest_uri(RECLAIMED_ID))
+            .await
+            .expect("reclaim a list");
+        let reclaimed = walk().await;
+        assert!(matches!(reclaimed, Ok(false)), "{reclaimed:?}");
+    }
+
+    #[tokio::test]
+    async fn the_walk_stops_at_a_list_whose_parent_is_not_older() {
+        // A list built on itself, or on a later list, would send the walk
+        // round the same lists for ever; the commit cannot tell instead.
+        const BROKEN_ID: u64 = 33;
+        for (case, broken_parent) in [("itself", BROKEN_ID), ("a later list", BROKEN_ID + 3)] {
+            let directory = TempDir::new().expect("tempdir");
+            let (faults, _meter, current) = stored_history(
+                &directory,
+                |id| {
+                    Some(if id == BROKEN_ID {
+                        broken_parent
+                    } else {
+                        id - 1
+                    })
+                },
+                |_| PEER_TOKEN,
+                WALK_HISTORY_LISTS,
+            )
+            .await;
+            match landed_list_published(faults.as_ref(), Some(current), landed()).await {
+                Err(CommitError::OutcomeUnknown(message)) => assert!(
+                    message.contains(&format!("list {BROKEN_ID}: its parent is not older")),
+                    "{case}: {message}"
+                ),
+                other => panic!("{case}: expected an unknown outcome, got {other:?}"),
+            }
         }
     }
 }

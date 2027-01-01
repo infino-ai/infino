@@ -723,6 +723,13 @@ pub(crate) fn decode_length1_array(bytes: &[u8]) -> Result<ArrayRef, DecodeError
 // ---------------------------------------------------------
 
 pub fn encode_fts_summary(s: &FtsSummaryAgg) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_fts_summary(&mut out, s);
+    out
+}
+
+/// [`encode_fts_summary`], appended to `out`.
+fn write_fts_summary(out: &mut Vec<u8>, s: &FtsSummaryAgg) {
     let bloom_bytes = s
         .term_bloom
         .as_ref()
@@ -733,8 +740,6 @@ pub fn encode_fts_summary(s: &FtsSummaryAgg) -> Vec<u8> {
         Some((mn, mx)) => (mn, mx),
         None => (&[], &[]),
     };
-    let cap = 4 + bloom_bytes.len() + 4 + 4 + min_term.len() + 4 + max_term.len();
-    let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&(bloom_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&bloom_bytes);
     // Keep the wire field u32 (a single superfile's distinct count fits) so
@@ -756,7 +761,6 @@ pub fn encode_fts_summary(s: &FtsSummaryAgg) -> Vec<u8> {
             out.extend_from_slice(&avgdl.to_bits().to_le_bytes());
         }
     }
-    out
 }
 
 pub fn decode_fts_summary(bytes: &[u8]) -> Result<FtsSummaryAgg, DecodeError> {
@@ -1029,18 +1033,21 @@ pub fn decode_vector_summary(bytes: &[u8]) -> Result<VectorSummary, DecodeError>
 // ---------------------------------------------------------
 
 pub fn encode_fts_summary_map(map: &HashMap<FieldId, FtsSummaryAgg>) -> Vec<u8> {
-    let mut ids: Vec<FieldId> = map.keys().copied().collect();
-    ids.sort();
+    let mut columns: Vec<(&FieldId, &FtsSummaryAgg)> = map.iter().collect();
+    columns.sort_unstable_by_key(|(id, _)| **id);
     let mut out = Vec::new();
-    out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
-    for id in ids {
-        let key = wire_key(id);
-        let key_bytes = key.as_bytes();
-        let value_bytes = encode_fts_summary(&map[&id]);
-        out.extend_from_slice(&(key_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(key_bytes);
-        out.extend_from_slice(&(value_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&value_bytes);
+    out.extend_from_slice(&(columns.len() as u32).to_le_bytes());
+    for (id, summary) in columns {
+        let key = wire_key(*id);
+        out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        // The value's length goes before it, once it is known.
+        let len_at = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let value_at = out.len();
+        write_fts_summary(&mut out, summary);
+        let value_len = (out.len() - value_at) as u32;
+        out[len_at..value_at].copy_from_slice(&value_len.to_le_bytes());
     }
     out
 }

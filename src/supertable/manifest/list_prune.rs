@@ -38,7 +38,7 @@ use crate::{
         manifest::{
             list::{Manifest, ManifestPartEntry},
             part::PartId,
-            term_range::prefix_upper_bound,
+            term_range::{prefix_overlaps_range, prefix_upper_bound},
         },
         schema::FieldId,
     },
@@ -90,12 +90,7 @@ fn part_overlaps_prefix(
         // matches it, and the caller keeps every part for that.
         return false;
     };
-    // Overlap check: [prefix, upper) intersects [min_term, max_term]
-    // iff prefix <= max_term && (upper is None || min_term < upper).
-    if prefix > max_term.as_slice() {
-        return false;
-    }
-    !matches!(upper, Some(u) if min_term.as_slice() >= u)
+    prefix_overlaps_range(prefix, upper, min_term, max_term)
 }
 
 /// Filter the list's parts to those whose
@@ -302,6 +297,7 @@ mod tests {
             schema: None,
             id_column: "_id".into(),
             commit_token: Uuid::nil(),
+            parent_manifest_id: None,
             partition_strategy: PartitionStrategy::Hash {
                 column: "_id".into(),
                 n_buckets: 64,

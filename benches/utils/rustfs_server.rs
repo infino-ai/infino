@@ -19,11 +19,14 @@
 //!
 //! Auto-downloaded binaries are cached under `target/infino-bench/rustfs/` with a
 //! `rustfs.version` stamp. When the stamp is older than 24 hours, it is compared
-//! to [`DEFAULT_RUSTFS_VERSION`] (or `INFINO_RUSTFS_VERSION`); a mismatch removes
-//! the stale binary and fetches the pinned release.
+//! to [`DEFAULT_RUSTFS_VERSION`] (or `INFINO_RUSTFS_VERSION`); a mismatch fetches
+//! the pinned release over the stale binary.
 
+#[cfg(unix)]
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 use std::{
-    io::{Cursor, Write},
+    fs::{File, TryLockError},
+    io::{Cursor, Error as IoError, Read, Write, copy},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -41,12 +44,19 @@ use object_store::{
 };
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SerialNumber};
 use reqwest::header::CONTENT_LENGTH;
-use tempfile::TempDir;
+use tempfile::{Builder, TempDir};
 
 use crate::rss::fmt_bytes;
 
 /// Default pinned RustFS release for auto-download.
 const DEFAULT_RUSTFS_VERSION: &str = "1.0.0-alpha.90";
+/// Lock file in the cache dir that lets one process at a time install the binary.
+const RUSTFS_INSTALL_LOCK: &str = "rustfs.lock";
+/// Prefix of each install's own temp file, in the cache dir so the rename stays on one filesystem.
+const RUSTFS_INSTALL_TMP_PREFIX: &str = ".rustfs-install-";
+/// Mode of the installed binary: owner-writable, executable by all.
+#[cfg(unix)]
+const RUSTFS_BINARY_MODE: u32 = 0o755;
 /// S3 region passed to the object_store client for local RustFS.
 const RUSTFS_REGION: &str = "us-east-1";
 /// Default bucket for RustFS bench fixtures.
@@ -200,34 +210,51 @@ fn rustfs_binary_located_sync() -> Option<PathBuf> {
 
 /// Use the auto-downloaded cache when the binary exists and the version stamp is
 /// fresh, or when the stamp is older but still matches the pinned release.
+/// Read-only: another process may be running the binary, so a stale one is replaced, never deleted.
 fn rustfs_cache_usable() -> Option<PathBuf> {
     let cached = rustfs_cache_binary_path();
     if !cached.is_file() {
         return None;
     }
-    if read_rustfs_cache_version().is_none() {
-        log_rustfs_progress(
-            "[rustfs] cached binary has no version stamp — removing and re-downloading",
-        );
-        clear_rustfs_cache();
-        return None;
-    }
+    let have = read_rustfs_cache_version()?;
     if rustfs_version_stamp_within_recheck_window() {
         return Some(cached);
     }
-    let have = read_rustfs_cache_version().expect("version stamp checked above");
     let want = rustfs_version();
     if have == want {
         return Some(cached);
     }
     log_rustfs_progress(&format!(
-        "[rustfs] cached binary is {have}, want {want} — removing stale cache"
+        "[rustfs] cached binary is {have}, want {want}; fetching the pinned release"
     ));
-    clear_rustfs_cache();
     None
 }
 
+/// Install the binary into the cache, one process at a time: each nextest test is its own
+/// process, so on a cold cache they all get here at once and the rest find the first one's install.
 fn download_rustfs_binary_sync() -> Result<PathBuf, String> {
+    let dir = rustfs_cache_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let lock_path = dir.join(RUSTFS_INSTALL_LOCK);
+    let lock = File::create(&lock_path).map_err(|e| e.to_string())?;
+    let lock_err = |e: IoError| format!("lock {}: {e}", lock_path.display());
+    let waited = match lock.try_lock() {
+        Ok(()) => false,
+        Err(TryLockError::WouldBlock) => {
+            lock.lock().map_err(lock_err)?;
+            true
+        }
+        Err(TryLockError::Error(e)) => return Err(lock_err(e)),
+    };
+    if let Some(path) = rustfs_cache_usable() {
+        return Ok(path);
+    }
+    // Deliberately no retry: a waiter that still finds no usable binary means the install it
+    // waited on failed (or the two processes pin different versions), and retrying here would
+    // have every waiter repeat the download in turn. A later process retries on its own.
+    if waited {
+        return Err("RustFS install in another process failed; see its log".to_string());
+    }
     let cached = rustfs_cache_binary_path();
     download_rustfs_binary(&cached)?;
     Ok(cached)
@@ -1033,13 +1060,6 @@ fn version_stamp_system_time(meta: &std::fs::Metadata) -> SystemTime {
     meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// Drop the auto-downloaded binary and its version stamp (not `INFINO_RUSTFS_BIN` / PATH).
-fn clear_rustfs_cache() {
-    let _ = std::fs::remove_file(rustfs_cache_binary_path());
-    let _ = std::fs::remove_file(rustfs_cache_version_path());
-    let _ = std::fs::remove_file(rustfs_cache_binary_path().with_extension("tmp"));
-}
-
 fn rustfs_version() -> String {
     std::env::var("INFINO_RUSTFS_VERSION").unwrap_or_else(|_| DEFAULT_RUSTFS_VERSION.into())
 }
@@ -1093,12 +1113,6 @@ fn download_rustfs_binary(dest: &Path) -> Result<(), String> {
         ),
     }
 
-    std::fs::create_dir_all(
-        dest.parent()
-            .ok_or_else(|| "rustfs cache path has no parent".to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-
     let zip_bytes = github_bytes(&url)?;
     log_rustfs_progress(&format!(
         "[rustfs]   downloaded {} zip archive",
@@ -1108,31 +1122,17 @@ fn download_rustfs_binary(dest: &Path) -> Result<(), String> {
 
     let reader = Cursor::new(zip_bytes);
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
-    let tmp = dest.with_extension("tmp");
     let mut extracted = false;
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
         let name = file.name().map_err(|e| e.to_string())?.into_owned();
         if name.ends_with("rustfs") || name.ends_with("rustfs.exe") {
-            let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-            std::io::copy(&mut file, &mut out).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = out.metadata().map_err(|e| e.to_string())?.permissions();
-                perms.set_mode(0o755);
-                std::fs::set_permissions(&tmp, perms).map_err(|e| e.to_string())?;
-            }
-            std::fs::rename(&tmp, dest).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                e.to_string()
-            })?;
+            install_binary(&mut file, dest)?;
             extracted = true;
             break;
         }
     }
     if !extracted {
-        let _ = std::fs::remove_file(&tmp);
         return Err(format!("rustfs binary not found inside {asset}"));
     }
     let installed_len = std::fs::metadata(dest).map(|meta| meta.len()).unwrap_or(0);
@@ -1143,6 +1143,27 @@ fn download_rustfs_binary(dest: &Path) -> Result<(), String> {
     ));
     write_rustfs_cache_version(&version)?;
     Ok(())
+}
+
+/// Write `src` to `dest` via this install's own temp file, closed before the rename: a file
+/// still open for writing cannot be run (`ETXTBSY`), so `dest` must never name one.
+fn install_binary(src: &mut impl Read, dest: &Path) -> Result<(), String> {
+    let dir = dest
+        .parent()
+        .ok_or_else(|| "rustfs cache path has no parent".to_string())?;
+    let mut tmp = Builder::new()
+        .prefix(RUSTFS_INSTALL_TMP_PREFIX)
+        .tempfile_in(dir)
+        .map_err(|e| e.to_string())?;
+    copy(src, tmp.as_file_mut()).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    tmp.as_file()
+        .set_permissions(Permissions::from_mode(RUSTFS_BINARY_MODE))
+        .map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.into_temp_path()
+        .persist(dest)
+        .map_err(|e| e.error.to_string())
 }
 
 fn github_http_client() -> Result<reqwest::blocking::Client, String> {

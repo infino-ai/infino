@@ -89,6 +89,21 @@ const RETIRED_CONFIG_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Keys that used to exist and are now ignored with a warning, paired with why.
+///
+/// For settings the engine now decides itself: no other key takes their value
+/// and no result depends on them, so an old config file keeps loading.
+const IGNORED_CONFIG_KEYS: &[(&str, &str)] = &[
+    (
+        "vector.compaction_target_mb",
+        "the vector index picks its own merge sizes",
+    ),
+    (
+        "vector.compaction_min_superfiles_for_merge",
+        "the vector index picks how many files to merge",
+    ),
+];
+
 /// Keys that still load under their old name, as `(old, new)`. The loader
 /// folds a value found under the old name into the new one and warns, so a
 /// config using it keeps working until the old name is retired; a config
@@ -167,8 +182,8 @@ pub struct MemorySettings {
     /// Per-connection memory (heap) budget in bytes. `0` (the default) is
     /// measure-only: usage is tracked but never refused. A positive value
     /// enforces a ceiling on what this connection's search and ingest work may
-    /// hold. Compaction is not charged to it — see
-    /// [`ConnectOptions::with_connection_memory_budget_bytes`] — so this is not
+    /// hold. Compaction merges are partly counted and never refused (see
+    /// [`ConnectOptions::with_connection_memory_budget_bytes`]), so this is not
     /// a ceiling on the process.
     ///
     /// Applies to connections built from a config file (`apply_config`). Code
@@ -683,20 +698,8 @@ const DEFAULT_VECTOR_USER_CELL_COUNT: usize = 256;
 /// pre-drain routing, the drain, and post-drain routing (`user_grid` is
 /// trained only when the counts differ).
 const DEFAULT_VECTOR_HIDDEN_CELL_COUNT: usize = 256;
-/// Default hidden vector-index compaction target superfile size (MiB). Sized
-/// to hold a full packed cell shard plus incremental deltas so the drain's
-/// base shard stays a merge candidate and absorbs later deltas rather than
-/// being sealed as over-target on the first pass.
-const DEFAULT_VECTOR_COMPACTION_TARGET_MB: u64 = 2048;
-/// Default hidden vector-index fragment-count merge trigger: `2` means a cell
-/// consolidates on any two shards, so drain generations collapse and
-/// post-compact cold GET stays at the post-drain level. The hidden index keeps
-/// no byte floor of its own — it inherits the user table's `min_fill_percent`,
-/// which this count trigger dominates.
-const DEFAULT_VECTOR_COMPACTION_MIN_SUPERFILES_FOR_MERGE: u64 = 2;
-/// Default hidden vector-index compaction per-pass memory ceiling (MiB). Must
-/// stay >= the target or it caps the packed inputs below a full output.
-const DEFAULT_VECTOR_COMPACTION_MAX_MEMORY_MB: u64 = DEFAULT_VECTOR_COMPACTION_TARGET_MB + 2048;
+/// Default [`VectorSettings::compaction_max_memory_mb`].
+const DEFAULT_VECTOR_COMPACTION_MAX_MEMORY_MB: u64 = 4096;
 
 /// How the writer aligns user-superfile vector clusters to the global
 /// cell grid. Selected by `vector.user_centroids`.
@@ -1123,18 +1126,9 @@ pub struct VectorSettings {
     /// post-drain grids can be tuned separately; the drain reads this grid
     /// verbatim.
     pub hidden_cell_count: usize,
-    /// Hidden vector-index compaction target superfile size (MiB). Distinct
-    /// from the user table's `compaction.target_superfile_size_mb`; a
-    /// packed cell shard stays a merge candidate until it reaches this.
-    pub compaction_target_mb: u64,
-    /// Hidden vector-index fragment-count merge trigger: consolidate a cell
-    /// once it has this many shards (default `2`, so any two shards merge). See
-    /// [`CompactionSettings::min_superfiles_for_merge`] for the size-OR-count
-    /// semantics; the hidden index carries no byte floor of its own.
-    pub compaction_min_superfiles_for_merge: u64,
-    /// Hidden vector-index compaction per-pass memory ceiling (MiB). Caps
-    /// the input bytes packed into one merge, so it must stay >=
-    /// `compaction_target_mb` or the target is never reached.
+    /// Memory ceiling (MiB) of hidden vector-index maintenance: the input
+    /// bytes of one merge whose inputs are held in memory, and what a drain or
+    /// a cell split may hold.
     pub compaction_max_memory_mb: u64,
 }
 
@@ -1186,8 +1180,6 @@ impl Default for VectorSettings {
             maintenance_threads: ThreadCount::Auto,
             user_cell_count: DEFAULT_VECTOR_USER_CELL_COUNT,
             hidden_cell_count: DEFAULT_VECTOR_HIDDEN_CELL_COUNT,
-            compaction_target_mb: DEFAULT_VECTOR_COMPACTION_TARGET_MB,
-            compaction_min_superfiles_for_merge: DEFAULT_VECTOR_COMPACTION_MIN_SUPERFILES_FOR_MERGE,
             compaction_max_memory_mb: DEFAULT_VECTOR_COMPACTION_MAX_MEMORY_MB,
         }
     }
@@ -1845,6 +1837,7 @@ impl Config {
         // would vanish without trace, and where a renamed one is folded into
         // its new field.
         Self::reject_retired_keys(&fig)?;
+        Self::warn_ignored_keys(&fig);
         let fig = Self::fold_renamed_keys(fig)?;
         let mut cfg: Config = fig.extract()?;
         cfg.clamp_vector_autotuning();
@@ -1956,6 +1949,17 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Warn about every [`IGNORED_CONFIG_KEYS`] entry that is present.
+    fn warn_ignored_keys(fig: &Figment) {
+        for (ignored, why) in IGNORED_CONFIG_KEYS {
+            if fig.find_value(ignored).is_ok() {
+                tracing::warn!(
+                    "`{ignored}` no longer does anything ({why}); remove it from the config file"
+                );
+            }
+        }
     }
 
     /// Semantic checks that deserialization alone cannot express, run at
@@ -2688,6 +2692,23 @@ supertable:
             .merge(Yaml::string(yaml));
         let cfg = Config::from_figment(fig).expect("layered yaml");
         assert_eq!(cfg.compaction.max_merge_input_mb, 6144);
+    }
+
+    /// A config that still sets the removed merge settings loads, and its other
+    /// settings apply.
+    #[test]
+    fn an_ignored_config_key_loads_beside_the_settings_that_remain() {
+        for (ignored, _) in IGNORED_CONFIG_KEYS {
+            let key = ignored
+                .strip_prefix("vector.")
+                .expect("every ignored key is under `vector.` today");
+            let yaml = format!("vector:\n  {key}: 512\n  compaction_max_memory_mb: 6144\n");
+            let fig = Figment::new()
+                .merge(Yaml::string(EMBEDDED_DEFAULT))
+                .merge(Yaml::string(&yaml));
+            let cfg = Config::from_figment(fig).expect("an ignored key must not fail the load");
+            assert_eq!(cfg.vector.compaction_max_memory_mb, 6144);
+        }
     }
 
     /// A config written before the rename keeps working: the old key

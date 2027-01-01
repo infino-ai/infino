@@ -8,7 +8,7 @@
 //! Its own test binary, and one test, because the limit and the allocator's options belong to the
 //! whole process.
 
-#![cfg(all(target_os = "linux", feature = "mimalloc"))]
+#![cfg(feature = "mimalloc")]
 #![deny(clippy::unwrap_used)]
 
 use std::{
@@ -39,16 +39,26 @@ const PURGE_DELAY_OPTION: i32 = 15;
 const ROWS: i64 = 1 << 20;
 /// Compares every pair of rows, about 5 * 10^11, holding little: it runs until cancelled.
 const SLOW_QUERY: &str = "SELECT count(*) FROM numbers a JOIN numbers b ON a.n < b.n";
-/// The limit over the process's memory at rest, in percent. Near: the process sits past three
-/// quarters of the limit, and the fifth above rest still holds the join's build side, the
-/// [`ROWS`] values of one side and their batches, so the statement is not refused. Far: nowhere
-/// near that.
-const NEAR_LIMIT_PERCENT: u64 = 120;
+/// The share of the limit, in percent, past which the sampler sends freed memory back at once. It
+/// reads where the process sits at each sample while a statement runs, not the statement's peak.
+const SWITCH_PERCENT: u64 = 75;
+/// Near the limit, the process's memory is this share of the limit, in percent, set again from
+/// each poll's reading: past [`SWITCH_PERCENT`] by more than the statement's memory moves between
+/// two samples, and under the limit by more than it grows once it has peaked. A limit set once,
+/// from memory at rest, does not hold: memory freed earlier can go back to the OS after rest is
+/// read and take the process back under the switch.
+const NEAR_PERCENT: u64 = SWITCH_PERCENT + 10;
+/// Far from the limit, over the process's memory at rest, in percent: nowhere near it.
 const FAR_LIMIT_PERCENT: u64 = 10_000;
 /// Longest the sampler may take to switch, either way: many samples.
 const SWITCHES_WITHIN: Duration = Duration::from_secs(10);
-/// How long the statement runs far from the limit: many samples.
+/// Shortest the statement runs far from the limit: many samples.
 const RUNS_FAR_FOR: Duration = Duration::from_millis(300);
+/// The statement runs far from the limit until its memory has made no new high for this long, so
+/// a slow build (coverage) reaches its peak before it is checked against the near limit.
+const PEAK_HOLDS_FOR: Duration = Duration::from_millis(200);
+/// Longest the statement runs far from the limit, whether or not its memory has stopped rising.
+const RUNS_FAR_AT_MOST: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(1);
 
 #[test]
@@ -58,22 +68,21 @@ fn freed_memory_goes_back_at_once_only_while_a_statement_runs_near_the_limit() {
     let usual = purge_delay();
     assert_ne!(usual, 0, "freed memory waits out a delay by default");
 
-    // Far from the limit, the statement's freed memory waits as usual.
     set_process_memory_limit(Some(resting_bytes() / PERCENT * FAR_LIMIT_PERCENT));
-    let delays = run_until(&db, |started| started.elapsed() >= RUNS_FAR_FOR);
+    let (far, near) = run_far_then_near(&db);
+
+    // Far from the limit, the statement's freed memory waits as usual.
     assert!(
-        delays.iter().all(|&delay| delay == usual),
-        "far from the limit the delay stays {usual}: {delays:?}"
+        far.iter().all(|reading| reading.delay == usual),
+        "far from the limit the delay stays {usual}: {:?}",
+        delays(&far)
     );
 
     // Near it, the statement's freed memory goes back at once.
-    set_process_memory_limit(Some(resting_bytes() / PERCENT * NEAR_LIMIT_PERCENT));
-    let delays = run_until(&db, |started| {
-        purge_delay() == 0 || started.elapsed() >= SWITCHES_WITHIN
-    });
     assert!(
-        delays.contains(&0),
-        "near the limit freed memory goes back at once: {delays:?}"
+        near.iter().any(|reading| reading.delay == 0),
+        "near the limit freed memory goes back at once: {:?}",
+        delays(&near)
     );
 
     // Once the statement ends, freed memory waits again.
@@ -90,21 +99,68 @@ fn freed_memory_goes_back_at_once_only_while_a_statement_runs_near_the_limit() {
     set_process_memory_limit(None);
 }
 
-/// Runs [`SLOW_QUERY`] until `done`, polled with the time it started, and returns the purge delays
-/// read meanwhile, one per poll.
-fn run_until(db: &Connection, done: impl Fn(Instant) -> bool + Send + 'static) -> Vec<i64> {
+/// One poll of the watcher: how long after the statement started, the process's anonymous
+/// resident memory then, and the purge delay.
+struct Reading {
+    at: Duration,
+    rss: u64,
+    delay: i64,
+}
+
+fn delays(readings: &[Reading]) -> Vec<i64> {
+    readings.iter().map(|reading| reading.delay).collect()
+}
+
+/// Whether the statement has run far from the limit long enough: past [`RUNS_FAR_FOR`] with no
+/// new high in its memory for [`PEAK_HOLDS_FOR`], or past [`RUNS_FAR_AT_MOST`] regardless.
+fn peak_held(started: Instant, readings: &[Reading]) -> bool {
+    let elapsed = started.elapsed();
+    if elapsed >= RUNS_FAR_AT_MOST {
+        return true;
+    }
+    let peak = readings.iter().map(|reading| reading.rss).max();
+    let peaked_at = readings
+        .iter()
+        .find(|reading| Some(reading.rss) == peak)
+        .map(|reading| reading.at);
+    elapsed >= RUNS_FAR_FOR && peaked_at.is_some_and(|at| elapsed - at >= PEAK_HOLDS_FOR)
+}
+
+/// Runs [`SLOW_QUERY`] under the limit already set until its memory has peaked, then near the
+/// limit until the sampler switches or [`SWITCHES_WITHIN`] passes, and returns the readings of
+/// each part, one per poll. Near the limit, every poll sets the limit from the memory it just
+/// read, so the process stays past the switch however much is freed, until the sampler reads it.
+fn run_far_then_near(db: &Connection) -> (Vec<Reading>, Vec<Reading>) {
     let cancel = QueryCancel::new();
     let watcher = thread::spawn({
         let cancel = cancel.clone();
         move || {
             let started = Instant::now();
-            let mut delays = Vec::new();
-            while !done(started) {
+            let mut far = Vec::new();
+            while !peak_held(started, &far) {
                 thread::sleep(POLL);
-                delays.push(purge_delay());
+                far.push(Reading {
+                    at: started.elapsed(),
+                    rss: rss_anon_bytes(),
+                    delay: purge_delay(),
+                });
+            }
+            let near_from = Instant::now();
+            let mut near: Vec<Reading> = Vec::new();
+            while near.last().is_none_or(|reading| reading.delay != 0)
+                && near_from.elapsed() < SWITCHES_WITHIN
+            {
+                let rss = rss_anon_bytes();
+                set_process_memory_limit(Some(rss / NEAR_PERCENT * PERCENT));
+                thread::sleep(POLL);
+                near.push(Reading {
+                    at: started.elapsed(),
+                    rss,
+                    delay: purge_delay(),
+                });
             }
             cancel.cancel();
-            delays
+            (far, near)
         }
     });
     let err = db

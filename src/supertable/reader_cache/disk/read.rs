@@ -14,14 +14,14 @@ use tokio::sync::OnceCell;
 use crate::supertable::reader_cache::disk::fetch::PromotionWaitGuard;
 use crate::{
     storage::StorageProvider,
-    superfile::{
-        LazyByteSource,
-        reader::{OpenOptions, SuperfileReader},
-    },
+    superfile::{LazyByteSource, SuperfileReader, reader::Vectors},
     supertable::{
         StorageRangeSource,
         manifest::{SubsectionOffsets, SuperfileUri},
-        reader_cache::disk::{heap::free_elsewhere, *},
+        reader_cache::{
+            block_source::ArmingStatement,
+            disk::{heap::free_elsewhere, *},
+        },
     },
 };
 
@@ -67,6 +67,34 @@ impl DiskCacheStore {
         storage: Option<&Arc<dyn StorageProvider>>,
         intent: ReadIntent,
     ) -> Result<(Arc<SuperfileReader>, OpenTier), DiskCacheError> {
+        self.open_tiered(uri, storage_key, offsets, storage, intent, Vectors::Open)
+            .await
+    }
+
+    /// [`Self::open_for_query_tiered`] for a caller that reads only rows: the reader's vector
+    /// index may be unopened, so [`SuperfileReader::vec`] is off limits until
+    /// [`SuperfileReader::open_vectors`].
+    pub(crate) async fn open_rows_tiered(
+        self: &Arc<Self>,
+        uri: &SuperfileUri,
+        storage_key: &str,
+        offsets: Option<&SubsectionOffsets>,
+        storage: Option<&Arc<dyn StorageProvider>>,
+        intent: ReadIntent,
+    ) -> Result<(Arc<SuperfileReader>, OpenTier), DiskCacheError> {
+        self.open_tiered(uri, storage_key, offsets, storage, intent, Vectors::Skip)
+            .await
+    }
+
+    async fn open_tiered(
+        self: &Arc<Self>,
+        uri: &SuperfileUri,
+        storage_key: &str,
+        offsets: Option<&SubsectionOffsets>,
+        storage: Option<&Arc<dyn StorageProvider>>,
+        intent: ReadIntent,
+        vectors: Vectors,
+    ) -> Result<(Arc<SuperfileReader>, OpenTier), DiskCacheError> {
         if intent == ReadIntent::Load {
             return Err(DiskCacheError::SuperfileOpen(
                 "Load reads go through reader_synchronous_with_storage; they must never degrade"
@@ -75,12 +103,14 @@ impl DiskCacheStore {
         }
 
         match self
-            .reader_tiered(uri, storage_key, intent, offsets, storage)
+            .reader_tiered(uri, storage_key, intent, offsets, storage, vectors)
             .await
         {
             // Nothing local and the file cannot be admitted: stream it uncached rather than fail.
             Err(DiskCacheError::BudgetExceeded) => {
-                let reader = self.open_range_only(storage_key, offsets, storage).await?;
+                let reader = self
+                    .open_range_only(storage_key, offsets, storage, vectors)
+                    .await?;
                 Ok((reader, OpenTier::Streamed))
             }
             served => served,
@@ -96,6 +126,7 @@ impl DiskCacheStore {
         storage_key: &str,
         offsets: Option<&SubsectionOffsets>,
         storage: Option<&Arc<dyn StorageProvider>>,
+        vectors: Vectors,
     ) -> Result<Arc<SuperfileReader>, DiskCacheError> {
         let fetch_storage = self.resolve_storage(storage);
         let storage_uri = storage_key.to_owned();
@@ -113,8 +144,7 @@ impl DiskCacheStore {
         };
 
         // No CRC check: it reads the whole file, and this path reads only the ranges touched.
-        let reader =
-            SuperfileReader::open_lazy_with(range_src, OpenOptions { verify_crc: false }).await?;
+        let reader = SuperfileReader::open_lazy_as(range_src, vectors).await?;
 
         Ok(Arc::new(reader))
     }
@@ -129,20 +159,23 @@ impl DiskCacheStore {
         storage_key: &str,
         fetch_storage: Arc<dyn StorageProvider>,
     ) -> Result<Arc<SuperfileReader>, DiskCacheError> {
-        self.reader_tiered(
-            uri,
-            storage_key,
-            ReadIntent::Load,
-            None,
-            Some(&fetch_storage),
-        )
-        .await
-        .map(|(reader, _)| reader)
+        let (reader, _) = self
+            .reader_tiered(
+                uri,
+                storage_key,
+                ReadIntent::Load,
+                None,
+                Some(&fetch_storage),
+                Vectors::Open,
+            )
+            .await?;
+        Ok(reader)
     }
 
     /// The lookup: four tiers, cheapest first, and the first hit serves. `intent` is the only
     /// policy (see [`ReadIntent`]). `storage_key` is used only to fetch from the object store; the
-    /// local tiers are keyed by `uri`.
+    /// local tiers are keyed by `uri`. With [`Vectors::Open`] the reader's vector index is open: a
+    /// miss opens it with the file, and a file held for its rows alone opens it now.
     ///
     /// ```text
     ///                 reader_tiered(uri, intent)
@@ -176,9 +209,13 @@ impl DiskCacheStore {
         intent: ReadIntent,
         offsets: Option<&SubsectionOffsets>,
         storage: Option<&Arc<dyn StorageProvider>>,
+        vectors: Vectors,
     ) -> Result<(Arc<SuperfileReader>, OpenTier), DiskCacheError> {
         // Tier 1, memory: the whole file is already mmapped or buffered in this process. No I/O.
         if let Some(reader) = self.reader_in_memory(uri, storage_key, intent, storage) {
+            if vectors == Vectors::Open {
+                reader.open_vectors().await?;
+            }
             return Ok((reader, OpenTier::Memory));
         }
 
@@ -191,15 +228,20 @@ impl DiskCacheStore {
         // Tiers 2 to 4, one walk per URI: concurrent callers share it, so N misses cost one stat,
         // one mmap or one download.
         let (entry, tier) = self
-            .fetch_local_or_source_coalesced(uri, storage_key, intent, offsets, storage)
+            .fetch_local_or_source_coalesced(uri, storage_key, intent, offsets, storage, vectors)
             .await?;
 
-        Ok((self.serve(uri, storage_key, &entry, intent, storage), tier))
+        let reader = self.serve(uri, storage_key, &entry, intent, storage);
+        if vectors == Vectors::Open {
+            reader.open_vectors().await?;
+        }
+        Ok((reader, tier))
     }
 
     /// Tier 1 alone, with nothing to await: `uri`'s reader when the whole file is already in
     /// memory, served as [`Self::open_for_query_tiered`] serves it (its access time and any
-    /// background fill included). `None` when an open would have to read or map the file.
+    /// background fill included). `None` when an open would have to read or map the file. Its
+    /// vector index may be unopened, as [`Self::open_rows_tiered`] leaves it.
     pub(crate) fn reader_in_memory(
         self: &Arc<Self>,
         uri: &SuperfileUri,
@@ -269,6 +311,37 @@ impl DiskCacheStore {
         }
     }
 
+    /// Arm `uri` for `statement`, if it is cached lazily, to download whole when a reader first
+    /// decodes its rows (see [`BlockCachedSource::download_on_row_read`]): for a statement that
+    /// reads toward whole local copies and opened the file for its metadata alone.
+    pub(crate) fn download_on_row_read(
+        &self,
+        uri: &SuperfileUri,
+        storage_key: &str,
+        storage: Option<&Arc<dyn StorageProvider>>,
+        statement: &Arc<ArmingStatement>,
+    ) {
+        if let Some(entry) = self.open_lazy_reader(uri)
+            && let Residency::Paged { block_source } = &entry.residency
+        {
+            block_source.download_on_row_read(storage_key, storage, statement);
+        }
+    }
+
+    /// Start `uri`'s background download if it is cached lazily and has none, as a
+    /// [`ReadIntent::Warm`] read of it does: for a file armed by
+    /// [`Self::download_on_row_read`] that now reads its rows.
+    pub(crate) fn warm(
+        self: &Arc<Self>,
+        uri: &SuperfileUri,
+        storage_key: &str,
+        storage: Option<&Arc<dyn StorageProvider>>,
+    ) {
+        if let Some(entry) = self.open_lazy_reader(uri) {
+            self.maybe_spawn_background_fill(uri, storage_key, &entry, storage);
+        }
+    }
+
     /// Every hit is served through here: bump the entry's LRU time and, for [`ReadIntent::Warm`],
     /// start the file's background download if it has none.
     fn serve(
@@ -296,6 +369,7 @@ impl DiskCacheStore {
         intent: ReadIntent,
         offsets: Option<&SubsectionOffsets>,
         storage: Option<&Arc<dyn StorageProvider>>,
+        vectors: Vectors,
     ) -> Result<(Arc<CachedEntry>, OpenTier), DiskCacheError> {
         // A fill may have installed the whole file since the memory check. Use its entry rather
         // than open the file it wrote a second time.
@@ -312,6 +386,7 @@ impl DiskCacheStore {
                 offsets.map(|o| o.total_size),
                 intent,
                 storage,
+                vectors,
             )
             .await?
         {
@@ -328,7 +403,7 @@ impl DiskCacheStore {
 
         // Tier 4, object store: nothing is local.
         let entry = self
-            .fetch_from_source(uri, storage_key, intent, offsets, storage)
+            .fetch_from_source(uri, storage_key, intent, offsets, storage, vectors)
             .await?;
         // Freeing thousands of footers and page indexes takes seconds: the open that crossed the
         // cap does not wait for it.
@@ -354,6 +429,7 @@ impl DiskCacheStore {
         intent: ReadIntent,
         offsets: Option<&SubsectionOffsets>,
         storage: Option<&Arc<dyn StorageProvider>>,
+        vectors: Vectors,
     ) -> Result<(Arc<CachedEntry>, OpenTier), DiskCacheError> {
         for _ in 0..COALESCED_FETCH_ATTEMPTS {
             let cell = self
@@ -369,7 +445,7 @@ impl DiskCacheStore {
             let result = cell
                 .get_or_init(|| async {
                     let (entry, tier) = self
-                        .fetch_local_or_source(uri, storage_key, intent, offsets, storage)
+                        .fetch_local_or_source(uri, storage_key, intent, offsets, storage, vectors)
                         .await?;
                     let _ = walked.set(tier);
                     Ok(entry)
@@ -389,7 +465,7 @@ impl DiskCacheStore {
             }
         }
 
-        self.fetch_local_or_source(uri, storage_key, intent, offsets, storage)
+        self.fetch_local_or_source(uri, storage_key, intent, offsets, storage, vectors)
             .await
     }
 
@@ -404,9 +480,17 @@ impl DiskCacheStore {
         self: &Arc<Self>,
         uri: &SuperfileUri,
     ) -> Result<Arc<SuperfileReader>, DiskCacheError> {
-        self.reader_tiered(uri, &uri.storage_path(), ReadIntent::Warm, None, None)
-            .await
-            .map(|(reader, _)| reader)
+        let (reader, _) = self
+            .reader_tiered(
+                uri,
+                &uri.storage_path(),
+                ReadIntent::Warm,
+                None,
+                None,
+                Vectors::Open,
+            )
+            .await?;
+        Ok(reader)
     }
 
     /// Test shorthand for [`Self::reader_synchronous_with_storage`] using the cache's own storage:
@@ -730,7 +814,7 @@ mod tests {
         put_superfile(&store, &uri, tiny_superfile_bytes()).await;
         // offsets = None → unknown-size StorageRangeSource.
         let r = store
-            .open_range_only(&uri.storage_path(), None, None)
+            .open_range_only(&uri.storage_path(), None, None, Vectors::Open)
             .await
             .expect("range open");
         assert_eq!(r.n_docs(), 1);
@@ -755,7 +839,7 @@ mod tests {
             open_blob: Vec::new(),
         };
         let r = store
-            .open_range_only(&uri.storage_path(), Some(&offsets), None)
+            .open_range_only(&uri.storage_path(), Some(&offsets), None, Vectors::Open)
             .await
             .expect("known-size range open");
         assert_eq!(r.n_docs(), 1);
@@ -1017,6 +1101,7 @@ mod tests {
                 None,
                 store.resolve_storage(None),
                 false,
+                Vectors::Open,
             )
             .await
             .expect("late lazy admission");

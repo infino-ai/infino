@@ -115,10 +115,13 @@ use super::{
 use crate::utils::terms::TermDictBuilder;
 use crate::{
     superfile::format::checksum::crc32c,
-    supertable::manifest::{part::ContentHash, term_range::prefix_upper_bound},
+    supertable::manifest::{
+        part::ContentHash,
+        term_range::{prefix_overlaps_range, prefix_upper_bound},
+    },
     utils::{
         bytes::{u32_le_at, u64_le_at},
-        terms::{BlockIndex, DictEntry, TermBlocks, for_each_in_block, lookup_in_block},
+        terms::{AscendingLookup, BlockIndex, DictEntry, TermBlocks, for_each_in_block},
         varint::{
             push_doc_facts, push_u64_varint, push_varint, read_doc_facts, read_u64_varint,
             read_varint,
@@ -188,6 +191,8 @@ pub(crate) const TIERED_SLICE_FORMAT_VERSION: u32 = 2;
 /// superfile, a document frequency, a bound that is a BM25 score at the
 /// superfile's own idf, and a location.
 pub(crate) const LEGACY_SLICE_FORMAT_VERSION: u32 = 1;
+/// Why a run is refused whose count says it holds more postings than it has bytes left.
+const RUN_COUNT_PAST_ITS_BYTES: &str = "run count past its bytes";
 /// Run tag after the tier reference: the term has no level head.
 const HEAD_ABSENT: u8 = 0;
 /// Run tag after the tier reference: a level head follows.
@@ -712,22 +717,25 @@ impl Root {
     /// last slice whose first key is `≤ key`, if `key ≤` its last key.
     #[cfg(test)]
     pub(crate) fn slices_for_key<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a SliceRef> {
-        self.based_slices_for_key(key).map(|(_, slice)| slice)
+        self.based_slices_for_key(key).map(|(_, _, slice)| slice)
     }
 
-    /// [`Self::slices_for_key`] with each slice's layer base, which its
+    /// [`Self::slices_for_key`] with each slice's layer, by position, and that layer's base, which its
     /// stored ordinals are relative to.
     pub(crate) fn based_slices_for_key<'a>(
         &'a self,
         key: &[u8],
-    ) -> impl Iterator<Item = (u32, &'a SliceRef)> {
-        self.layers.iter().filter_map(move |seg| {
-            let i = seg
-                .slices
-                .partition_point(|s| s.first_key.as_slice() <= key);
-            let s = seg.slices.get(i.checked_sub(1)?)?;
-            (key <= s.last_key.as_slice()).then_some((seg.base, s))
-        })
+    ) -> impl Iterator<Item = (usize, u32, &'a SliceRef)> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(move |(layer, seg)| {
+                let i = seg
+                    .slices
+                    .partition_point(|s| s.first_key.as_slice() <= key);
+                let s = seg.slices.get(i.checked_sub(1)?)?;
+                (key <= s.last_key.as_slice()).then_some((layer, seg.base, s))
+            })
     }
 
     /// The slices whose key range intersects `[prefix, prefix_upper)`,
@@ -749,19 +757,39 @@ impl Root {
     ) -> impl Iterator<Item = (u32, &'a SliceRef)> {
         let upper = prefix_upper_bound(prefix);
         self.layers.iter().flat_map(move |seg| {
-            let start = seg
-                .slices
-                .partition_point(|s| s.last_key.as_slice() < prefix);
-            let upper = upper.clone();
-            seg.slices[start..]
-                .iter()
-                .take_while(move |s| match &upper {
-                    Some(u) => s.first_key.as_slice() < u.as_slice(),
-                    None => true,
-                })
-                .map(move |s| (seg.base, s))
+            let window = prefix_window(
+                &seg.slices,
+                |s| (s.first_key.as_slice(), s.last_key.as_slice()),
+                prefix,
+                upper.as_deref(),
+            );
+            seg.slices[window].iter().map(move |s| (seg.base, s))
         })
     }
+}
+
+/// The run of `slices` whose key ranges can hold a term starting with
+/// `prefix`, given its [`prefix_upper_bound`] `upper`. `keys` gives a
+/// slice's first and last key; the slices ascend by both, as a layer's do.
+///
+/// A binary search on last keys finds the run's start and a scan of first
+/// keys its end, so a query reads only the slices
+/// [`prefix_overlaps_range`] keeps, without asking it of each.
+fn prefix_window<T>(
+    slices: &[T],
+    keys: impl Fn(&T) -> (&[u8], &[u8]),
+    prefix: &[u8],
+    upper: Option<&[u8]>,
+) -> Range<usize> {
+    let start = slices.partition_point(|s| keys(s).1 < prefix);
+    let len = slices[start..]
+        .iter()
+        .take_while(|s| {
+            let (first, last) = keys(s);
+            prefix_overlaps_range(prefix, upper, first, last)
+        })
+        .count();
+    start..start + len
 }
 
 /// Append one posting to a run.
@@ -998,7 +1026,7 @@ fn decode_tiered_run(bytes: &[u8], with_head: bool) -> Result<Run, TermIndexErro
             }
         }
     };
-    let mut postings = Vec::with_capacity(n);
+    let mut postings = postings_for(n, bytes, at)?;
     for _ in 0..n {
         postings.push(read_posting(bytes, &mut at)?);
     }
@@ -1058,13 +1086,23 @@ pub(crate) fn push_checked_run(postings: &mut Vec<u8>, run: &[u8]) -> usize {
     run.len() + CRC_LEN
 }
 
+/// The buffer for a run that says it holds `n` postings, read from `bytes` from `at`. Every
+/// posting takes at least a byte, so a count the bytes left cannot hold is corrupt, and is refused
+/// before it sizes the buffer.
+fn postings_for(n: usize, bytes: &[u8], at: usize) -> Result<Vec<Posting>, TermIndexError> {
+    if n > bytes.len().saturating_sub(at) {
+        return Err(malformed(RUN_COUNT_PAST_ITS_BYTES));
+    }
+    Ok(Vec::with_capacity(n))
+}
+
 /// Decode a run of the layout before tiers: a count, then postings of a
 /// superfile ordinal, a document frequency, a bound (a BM25 score at the
 /// superfile's own idf) and a location; no tail, no tier.
 fn decode_legacy_run(bytes: &[u8]) -> Result<Run, TermIndexError> {
     let mut at = 0usize;
     let n = read_varint(bytes, &mut at).ok_or_else(|| malformed("run count"))? as usize;
-    let mut postings = Vec::with_capacity(n);
+    let mut postings = postings_for(n, bytes, at)?;
     for _ in 0..n {
         let superfile =
             read_varint(bytes, &mut at).ok_or_else(|| malformed("posting superfile"))?;
@@ -1680,10 +1718,26 @@ pub(crate) struct CheckedBlock<'a> {
 impl CheckedBlock<'_> {
     /// Where `key`'s run sits in the slice; `None` when the block has no such
     /// term.
+    #[cfg(test)]
     pub(crate) fn run_range(&self, key: &[u8]) -> Result<Option<Range<u64>>, TermIndexError> {
-        lookup_in_block(self.bytes, key)
-            .map(|entry| self.entry_run(entry))
-            .transpose()
+        Ok(self.run_ranges([key])?.pop().flatten())
+    }
+
+    /// Where the run of each of `keys`, which ascend, sits in the slice; `None` for a key the
+    /// block lacks.
+    pub(crate) fn run_ranges<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k [u8]>,
+    ) -> Result<Vec<Option<Range<u64>>>, TermIndexError> {
+        let mut block = AscendingLookup::new(self.bytes);
+        keys.into_iter()
+            .map(|key| {
+                block
+                    .lookup(key)
+                    .map(|entry| self.entry_run(entry))
+                    .transpose()
+            })
+            .collect()
     }
 
     /// Each key of the block that `wanted` takes, in order, with where its run
@@ -1858,11 +1912,24 @@ impl<'a> Slice<'a> {
 
     /// The run for `key` — tier reference and postings — `None` when the
     /// slice holds no such term.
+    #[cfg(test)]
     pub(crate) fn run(&self, key: &[u8]) -> Result<Option<Run>, TermIndexError> {
         match self.dict.lookup(key) {
             None => Ok(None),
             Some(v) => self.run_at(v).map(Some),
         }
+    }
+
+    /// [`Self::run`] of each of `keys`, which ascend.
+    pub(crate) fn runs_ascending<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k [u8]>,
+    ) -> Result<Vec<Option<Run>>, TermIndexError> {
+        self.dict
+            .lookup_ascending(keys)
+            .into_iter()
+            .map(|found| found.map(|value| self.run_at(value)).transpose())
+            .collect()
     }
 
     /// Up to `limit` terms from `start` on, `start` included (from the
@@ -2104,6 +2171,31 @@ mod tests {
         assert!(
             matches!(decode_run(&bad), Err(TermIndexError::Malformed(m)) if m.contains("unknown location tag"))
         );
+    }
+
+    /// A run whose count claims billions of postings over a few bytes is
+    /// refused for its count, before the count sizes a buffer, in every layout
+    /// that reads it unchecked. Sized by the count, the buffer took 275 GB,
+    /// which aborted the process wherever the allocator refused it.
+    #[test]
+    fn a_corrupt_run_count_is_refused_before_it_sizes_a_buffer() {
+        // A LEB128 u32::MAX count, the layout's absent tier and head, then
+        // one byte of what would be postings.
+        const COUNT: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x0F];
+        for (version, tags) in [
+            (LEGACY_SLICE_FORMAT_VERSION, &[][..]),
+            (TIERED_SLICE_FORMAT_VERSION, &[TIER_ABSENT][..]),
+            (HEADS_SLICE_FORMAT_VERSION, &[TIER_ABSENT, HEAD_ABSENT][..]),
+        ] {
+            let run = [&COUNT[..], tags, &[0]].concat();
+            assert!(
+                matches!(
+                    decode_run_of(version, &run),
+                    Err(TermIndexError::Malformed(what)) if what == RUN_COUNT_PAST_ITS_BYTES
+                ),
+                "slice version {version}"
+            );
+        }
     }
 
     #[test]
@@ -2867,3 +2959,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(kani)]
+mod proofs;

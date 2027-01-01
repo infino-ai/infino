@@ -115,7 +115,9 @@ use crate::{
             fuzzy_run, phrase_slop, quoted_phrase,
         },
     },
-    supertable::query::{exec::common::searched_reader, provider::SupertableProvider},
+    supertable::query::{
+        exec::common::searched_reader, provider::SupertableProvider, sql::holds_subquery,
+    },
 };
 
 /// SQL name of the token-match predicate.
@@ -427,11 +429,12 @@ pub(crate) struct TextMatchCall {
     pub(crate) analyzer: Analyzer,
 }
 
-/// A `text_match(column, query [, mode])` call read off a logical
-/// expression. `None` when `expr` is not such a call, or its column is not
-/// a bare column, or its query or mode is not a string literal (DataFusion
+/// A `text_match(subject, query [, mode])` call read off a logical
+/// expression, whatever its subject: the subject, the query split by the
+/// call's analyzer, the mode and that analyzer. `None` when `expr` is not
+/// such a call, or its query or mode is not a string literal (DataFusion
 /// then evaluates it, and the function reports what is wrong).
-pub(crate) fn text_match_call(expr: &Expr) -> Option<TextMatchCall> {
+pub(crate) fn text_match_parts(expr: &Expr) -> Option<(&Expr, TextQuery, TextMatchMode, Analyzer)> {
     let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
         return None;
     };
@@ -442,17 +445,31 @@ pub(crate) fn text_match_call(expr: &Expr) -> Option<TextMatchCall> {
         .inner()
         .downcast_ref::<TextMatchFunc>()
         .map_or(Analyzer::Standard, |f| f.analyzer);
-    let Expr::Column(column) = &args[0] else {
-        return None;
-    };
     let query = string_literal(&args[1])?;
     let mode = match args.get(2) {
         Some(mode) => TextMatchMode::parse(string_literal(mode)?)?,
         None => TextMatchMode::Any,
     };
+    Some((
+        &args[0],
+        TextQuery::parse_as(query, analyzer),
+        mode,
+        analyzer,
+    ))
+}
+
+/// A `text_match(column, query [, mode])` call read off a logical
+/// expression. `None` when `expr` is not such a call, or its column is not
+/// a bare column, or its query or mode is not a string literal (DataFusion
+/// then evaluates it, and the function reports what is wrong).
+pub(crate) fn text_match_call(expr: &Expr) -> Option<TextMatchCall> {
+    let (subject, query, mode, analyzer) = text_match_parts(expr)?;
+    let Expr::Column(column) = subject else {
+        return None;
+    };
     Some(TextMatchCall {
         column: column.name.clone(),
-        query: TextQuery::parse_as(query, analyzer),
+        query,
         mode,
         analyzer,
     })
@@ -636,20 +653,6 @@ fn bind_plan(plan: LogicalPlan, outer: &[Scope]) -> DfResult<Transformed<Logical
 
 /// The inputs of one plan node, which its expressions read columns of.
 type Scope = Arc<[LogicalPlan]>;
-
-/// Whether `expr` holds a subquery.
-fn holds_subquery(expr: &Expr) -> bool {
-    expr.exists(|e| {
-        Ok(matches!(
-            e,
-            Expr::Exists(_)
-                | Expr::InSubquery(_)
-                | Expr::ScalarSubquery(_)
-                | Expr::SetComparison(_)
-        ))
-    })
-    .unwrap_or(true)
-}
 
 /// `expr`, a `text_match` call on a column, fixed to that column's analyzer;
 /// any other expression as it is. `scopes` holds the inputs of the node

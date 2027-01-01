@@ -28,7 +28,9 @@ use object_store::{
     PutPayload, local::LocalFileSystem, path::Path as ObjPath,
 };
 
-use super::{ObjectMeta, StorageError, StorageProvider, child_prefix_names, counting};
+use super::{
+    CATALOG_PATH, ObjectMeta, StorageError, StorageProvider, child_prefix_names, counting,
+};
 use crate::{runtime_bridge::carry_span, runtime_metrics::io::UsageMeter, utils::trace::record};
 
 #[derive(Debug)]
@@ -91,7 +93,8 @@ impl LocalFsStorageProvider {
 
     /// The etag this provider reports for an object at `path` whose size is
     /// `size` and whose metadata etag is `meta_etag`: a content hash (one extra
-    /// body read) for small objects, else the metadata etag. Used by `head` and
+    /// body read) where [`reports_content_etag`] says so, else the metadata
+    /// etag. Used by `head` and
     /// the conditional-PUT compare, so both agree with what `get` reports.
     async fn reported_etag(
         &self,
@@ -99,7 +102,7 @@ impl LocalFsStorageProvider {
         size: u64,
         meta_etag: Option<String>,
     ) -> Result<Option<String>, ObjError> {
-        if size <= CONTENT_ETAG_MAX_BYTES {
+        if reports_content_etag(path.as_ref(), size) {
             let bytes = self.store.get(path).await?.bytes().await?;
             Ok(Some(content_etag(&bytes)))
         } else {
@@ -121,8 +124,21 @@ impl LocalFsStorageProvider {
 /// (empty) manifest. A content hash cannot collide. Larger objects are
 /// immutable and content-addressed (their URIs already are hashes) and are
 /// never conditionally probed, so they keep the cheap metadata etag and are
-/// never hashed on the read path.
+/// never hashed on the read path, except the catalog ([`reports_content_etag`]).
 const CONTENT_ETAG_MAX_BYTES: u64 = 4096;
+
+/// Whether this provider reports a content etag for the object at `uri` of
+/// `size` bytes: every small object, and the catalog at any size. The catalog
+/// is the one large object rewritten in place and read with conditional
+/// requests, so a repeated metadata etag would serve a stale catalog, and its
+/// compare-and-swap commit could overwrite a concurrent one. Hashing it costs
+/// about a sixth of parsing it, and only its readers and committers pay.
+fn reports_content_etag(uri: &str, size: u64) -> bool {
+    size <= CONTENT_ETAG_MAX_BYTES
+        || uri
+            .strip_suffix(CATALOG_PATH)
+            .is_some_and(|root| root.is_empty() || root.ends_with('/'))
+}
 
 /// Content-derived etag for a small object body. The `c:` prefix keeps it
 /// distinct from object_store's `inode-mtime-size` metadata form.
@@ -201,7 +217,7 @@ impl StorageProvider for LocalFsStorageProvider {
         // Small objects report a content-derived etag (the body is already in
         // hand, so this is just a hash) so conditional reads can't be fooled by
         // a colliding metadata etag; see `CONTENT_ETAG_MAX_BYTES`.
-        let etag = if size <= CONTENT_ETAG_MAX_BYTES {
+        let etag = if reports_content_etag(uri, size) {
             Some(content_etag(&bytes))
         } else {
             meta_etag
@@ -237,7 +253,7 @@ impl StorageProvider for LocalFsStorageProvider {
         let n = bytes.len() as u64;
         // Report the same content etag `get`/`head` would for a small object,
         // so a caller carrying this value into a later conditional read matches.
-        let content = (n <= CONTENT_ETAG_MAX_BYTES).then(|| content_etag(&bytes));
+        let content = reports_content_etag(uri, n).then(|| content_etag(&bytes));
         let opts = PutOptions {
             mode: PutMode::Create,
             ..Default::default()
@@ -277,7 +293,7 @@ impl StorageProvider for LocalFsStorageProvider {
             // None == create-only-if-absent. Same as put_atomic.
             None => {
                 let n = bytes.len() as u64;
-                let content = (n <= CONTENT_ETAG_MAX_BYTES).then(|| content_etag(&bytes));
+                let content = reports_content_etag(uri, n).then(|| content_etag(&bytes));
                 let opts = PutOptions {
                     mode: PutMode::Create,
                     ..Default::default()
@@ -385,7 +401,7 @@ impl StorageProvider for LocalFsStorageProvider {
                     }
                     let put_bytes = bytes.len() as u64;
                     let content =
-                        (put_bytes <= CONTENT_ETAG_MAX_BYTES).then(|| content_etag(&bytes));
+                        reports_content_etag(uri, put_bytes).then(|| content_etag(&bytes));
                     let opts = PutOptions {
                         mode: PutMode::Overwrite,
                         ..Default::default()
@@ -620,6 +636,50 @@ mod tests {
             .expect("probe")
             .expect("same-length change must not read as not-modified");
         assert_eq!(changed.0, Bytes::from_static(b"bbbb"));
+    }
+
+    /// The catalog is rewritten in place at any size and read conditionally,
+    /// so it reports a content etag even past [`CONTENT_ETAG_MAX_BYTES`]: two
+    /// different bodies of one length never share an etag, whatever the
+    /// inode and mtime, and a conditional read never calls a change
+    /// unchanged. Other large objects keep the metadata etag.
+    #[tokio::test]
+    async fn the_catalog_reports_a_content_etag_at_any_size() {
+        let (_dir, p) = provider();
+        let large = usize::try_from(CONTENT_ETAG_MAX_BYTES).expect("small bound") * 4;
+        let v1 = Bytes::from(vec![b'a'; large]);
+        let v2 = Bytes::from(vec![b'b'; large]);
+
+        for uri in [CATALOG_PATH.to_string(), format!("root/{CATALOG_PATH}")] {
+            p.put_atomic(&uri, v1.clone()).await.expect("put v1");
+            let (_, meta1) = p.get(&uri).await.expect("get v1");
+            let etag1 = meta1.etag.expect("etag v1");
+            assert!(etag1.starts_with("c:"), "{uri}: content etag, got {etag1}");
+            assert_eq!(
+                p.head(&uri).await.expect("head").etag.as_deref(),
+                Some(etag1.as_str()),
+                "{uri}: head reports what get reports"
+            );
+
+            p.put_if_match(&uri, v2.clone(), Some(&etag1))
+                .await
+                .expect("cas overwrite");
+            let changed = p
+                .get_if_none_match(&uri, &etag1)
+                .await
+                .expect("probe")
+                .expect("a same-length change is never not-modified");
+            assert_eq!(changed.0, v2);
+            assert_ne!(changed.1.etag.as_deref(), Some(etag1.as_str()));
+        }
+
+        let other = "data/seg-large.sf.parquet";
+        p.put_atomic(other, v1).await.expect("put other");
+        let (_, meta) = p.get(other).await.expect("get other");
+        assert!(
+            !meta.etag.expect("etag").starts_with("c:"),
+            "a large immutable object keeps its metadata etag"
+        );
     }
 
     #[tokio::test]

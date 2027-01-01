@@ -20,6 +20,7 @@ use datafusion::error::DataFusionError;
 use thiserror::Error;
 
 use crate::{
+    memory::datafusion_pool::is_spill_limit_refusal,
     storage::{StorageError, error_chain, permission_denied_in_chain},
     superfile::error::{
         BuildError as SuperfileBuildError, FtsError, ReadError, VectorError,
@@ -28,10 +29,14 @@ use crate::{
     supertable::{
         ManifestLoadError,
         idempotency::{TokenRefused, TokenReused},
-        manifest::{encoding::BoundRowsError, part, summaries, term_index::TermIndexError},
+        manifest::{part, rollups::RollupsEncodeError, summaries, term_index::TermIndexError},
         schema::error::SchemaError,
     },
 };
+
+/// The over-budget message for a query the spill folder's limit refused: the
+/// I/O error DataFusion raises for it is not a message of the budget's own.
+const SPILL_LIMIT_REFUSAL: &str = "the query needs more spill room than its connection allows";
 
 /// Errors raised when constructing or operating against a
 /// `SupertableOptions` / `SupertableWriter`.
@@ -73,6 +78,11 @@ pub enum BuildError {
 
     #[error("FTS column {column:?} must be LargeUtf8; found {actual}")]
     FtsColumnMustBeLargeUtf8 { column: String, actual: String },
+
+    /// A full-text index over a list of strings declared with what only a
+    /// string column takes: another analyzer than `keyword`, or positions.
+    #[error("FTS column {column:?}: {reason}")]
+    FtsListColumn { column: String, reason: String },
 
     /// A column declared BM25 parameters outside their valid ranges.
     /// Caught before anything is written: the build bakes the
@@ -205,6 +215,12 @@ pub enum BuildError {
     #[error("table was dropped and purged while this handle was open")]
     TableGone,
 
+    /// See [`CommitError::OutcomeUnknown`]: the write's rows may be in the
+    /// table. Its own variant so the public mapping can say so rather than
+    /// report a backend fault.
+    #[error("commit outcome unknown: {0}")]
+    OutcomeUnknown(String),
+
     /// A concurrent writer won the manifest CAS and the commit's retry
     /// budget ran out. Carried as its own variant rather than folded into
     /// [`Self::Store`] — a stringified error can't be matched on, and the
@@ -263,6 +279,7 @@ impl BuildError {
             BuildError::WriteContention => BuildError::WriteContention,
             BuildError::SupertableInUse => BuildError::SupertableInUse,
             BuildError::Fenced(message) => BuildError::Fenced(message.clone()),
+            BuildError::OutcomeUnknown(message) => BuildError::OutcomeUnknown(message.clone()),
             other => BuildError::Store(other.to_string()),
         }
     }
@@ -389,6 +406,7 @@ impl From<CommitError> for BuildError {
                 | BuildError::Fenced(_)),
             ) => inner,
             CommitError::Fenced(message) => BuildError::Fenced(message),
+            CommitError::OutcomeUnknown(message) => BuildError::OutcomeUnknown(message),
             other if other.is_conflict() => BuildError::WriteContention,
             other if other.is_permission_denied() => {
                 BuildError::PermissionDenied(other.to_string())
@@ -479,6 +497,14 @@ pub enum CommitError {
     /// lost race so a log can tell a sweep from writers starving each other.
     #[error("a sweep deleted {uri}, which this commit names; nothing was published")]
     SweptObject { uri: String },
+
+    /// The commit cannot tell whether it published: a list it wrote landed
+    /// and the answer to its pointer swap was lost, and a read of the table
+    /// or its history failed, so the commit could not find that list or rule
+    /// it out. Its rows may be in the table, and committing them again could
+    /// list them twice, so the commit stops here.
+    #[error("commit outcome unknown: {0}")]
+    OutcomeUnknown(String),
 }
 
 impl CommitError {
@@ -488,6 +514,16 @@ impl CommitError {
         match self {
             CommitError::Fenced(_) => true,
             CommitError::Build(b) => b.is_fenced(),
+            _ => false,
+        }
+    }
+
+    /// True when the commit cannot tell whether it published: its rows may be
+    /// in the table.
+    pub(crate) fn is_outcome_unknown(&self) -> bool {
+        match self {
+            CommitError::OutcomeUnknown(_) => true,
+            CommitError::Build(b) => matches!(b, BuildError::OutcomeUnknown(_)),
             _ => false,
         }
     }
@@ -524,6 +560,10 @@ impl CommitError {
         match self {
             CommitError::Storage(e) => e.is_permission_denied(),
             CommitError::Build(b) => b.is_permission_denied(),
+            // A reload of the table, as a commit retrying after a lost race does.
+            CommitError::ManifestError(ManifestError::ManifestLoadError(e)) => {
+                e.is_permission_denied()
+            }
             _ => false,
         }
     }
@@ -568,7 +608,7 @@ pub enum ManifestError {
     /// A part's rollups hold a bound that is not one row. The commit is
     /// refused before the part or its rollups object is written.
     #[error("rollups: {0}")]
-    Rollups(#[from] BoundRowsError),
+    Rollups(#[from] RollupsEncodeError),
     /// A commit would write a superfile's statistics from a section this
     /// handle could not read, and so would record it as having none. The
     /// commit is refused instead; a fresh handle reads the section again.
@@ -713,8 +753,9 @@ pub enum ReindexError {
     Assess(String),
     /// A superfile is in a format this engine does not read, so it can
     /// neither assess nor rewrite it: a full-text index older than the oldest
-    /// version it reads, or one under a removed analyzer. The message says how
-    /// to bring it forward; retrying cannot help.
+    /// version it reads, or one under a removed analyzer. Also a handle that
+    /// loads manifest parts on demand, which does not hold every superfile to
+    /// assess. The message says how to proceed; retrying cannot help.
     #[error("unsupported: {0}")]
     Unsupported(String),
     /// Rewriting one superfile failed. The migration stops here; the
@@ -778,8 +819,9 @@ pub enum OptimizeError {
     Build(String),
     /// A superfile to compact is in a format this engine does not read: a
     /// full-text index older than the oldest version it reads, or one under a
-    /// removed analyzer. The message says how to bring it forward; retrying
-    /// cannot help.
+    /// removed analyzer; or the handle loads manifest parts on demand, and
+    /// compaction plans from every part. The message says which and what to
+    /// do; retrying cannot help.
     #[error("unsupported: {0}")]
     Unsupported(String),
     /// Committing the compaction to the manifest failed.
@@ -913,7 +955,9 @@ pub(crate) enum CompactionError {
     Build(String),
 
     /// An input superfile is in a format this engine does not read (see
-    /// [`QueryError::Unsupported`]); the message says how to fix it.
+    /// [`QueryError::Unsupported`]), or the handle loads manifest parts on
+    /// demand and so cannot plan from every superfile; the message says how
+    /// to fix it.
     #[error("{0}")]
     Unsupported(String),
 
@@ -1138,6 +1182,8 @@ impl QueryError {
                 .and_then(QueryError::over_budget)
                 .or(match e.find_root() {
                     DataFusionError::ResourcesExhausted(m) => Some(m.as_str()),
+                    // Refused by the spill folder's limit, raised as I/O.
+                    _ if is_spill_limit_refusal(e) => Some(SPILL_LIMIT_REFUSAL),
                     _ => None,
                 }),
             _ => None,

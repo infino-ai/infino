@@ -10,16 +10,29 @@
 //! documents that carry both terms before any superfile is read.
 #![deny(clippy::unwrap_used)]
 
-use std::{fs, iter::repeat_n, ops::Range, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    iter::repeat_n,
+    ops::Range,
+    path::Path,
+    sync::Arc,
+};
 
 use arrow_array::{ArrayRef, LargeStringArray, RecordBatch};
 use datafusion::prelude::{col, lit};
 use infino::{
     Bm25SearchOptions, BoolMode, CompactionSettings, OptimizeOptions,
-    runtime_metrics::op_stats::with_op_stats,
+    runtime_metrics::op_stats::{OpStats, with_op_stats},
     storage::{LocalFsStorageProvider, StorageProvider},
     superfile::builder::FtsConfig,
-    supertable::{Supertable, SupertableOptions, query::SuperfileHit},
+    supertable::{
+        Supertable, SupertableOptions,
+        query::{
+            SuperfileHit,
+            dispatch::{PENDING_PLAN_MIN_WINDOWS, PENDING_PLAN_WINDOW},
+        },
+    },
     test_helpers::copy_dir_recursive,
 };
 use tempfile::TempDir;
@@ -445,6 +458,104 @@ fn a_heads_off_segment_merged_with_a_tiered_one_keeps_its_documents() {
         hits.iter().any(|&(sf, row, _)| sf == 0 && row == 0),
         "the heads-off superfile's document is among the hits: {hits:?}"
     );
+}
+
+/// Superfiles that index the same words alike but rank different documents
+/// best, their index segments folded into one at commit: each keeps its
+/// own best documents. Their term-index slices come out byte
+/// for byte the same, so a fold that found a slice's best documents by the
+/// slice alone read the first superfile's for all of them, and a query
+/// answered from them named the wrong rows at the right scores.
+#[test]
+fn a_fold_keeps_each_superfiles_best_documents_when_their_slices_match() {
+    /// Superfiles, one commit each: one more than a commit folds into one
+    /// segment, so all but the last are folded.
+    const SUPERFILES: usize = 9;
+    /// Documents per superfile: past the whole-list size, so the best
+    /// documents of `alpha` sit in a head read from the tier.
+    const DOCS: usize = 5_000;
+    /// The documents holding `alpha` most often, late in each superfile.
+    const BEST: Range<usize> = 4_500..4_520;
+    /// `alpha` in the least of [`BEST`]: above every other document's one.
+    const BEST_ALPHA: usize = 6;
+    /// Levels the documents of [`BEST`] cycle through, shifted by one per
+    /// superfile: each superfile holds every level equally often, so their
+    /// slices match while the rows at each level differ.
+    const LEVELS: usize = 4;
+    /// Tokens per document, so every document has the same length.
+    const TOKENS: usize = 60;
+    let table = |dir: &TempDir, tiers: bool| {
+        let options = options_for(
+            dir,
+            Build {
+                tiers,
+                gate: false,
+                // Positions would differ with the documents that repeat
+                // `alpha`, and the slices with them.
+                without_positions: true,
+                ..Build::default()
+            },
+        );
+        let st = Supertable::create(options).expect("create");
+        for s in 0..SUPERFILES {
+            let docs: Vec<String> = (0..DOCS)
+                .map(|i| {
+                    let alpha = match BEST.contains(&i) {
+                        true => BEST_ALPHA + (i - BEST.start + s) % LEVELS,
+                        false => 1,
+                    };
+                    let mut words = vec!["alpha"; alpha];
+                    words.push("beta");
+                    words.resize(TOKENS, "filler");
+                    words.join(" ")
+                })
+                .collect();
+            let col: ArrayRef = Arc::new(LargeStringArray::from(
+                docs.iter().map(String::as_str).collect::<Vec<_>>(),
+            ));
+            let mut w = st.writer().expect("writer");
+            w.append(&RecordBatch::try_new(schema(), vec![col]).expect("batch"))
+                .expect("append");
+            w.commit().expect("commit");
+        }
+        st
+    };
+    let scores = |hits: &[(usize, u32, f32)]| hits.iter().map(|h| h.2).collect::<Vec<_>>();
+    let (with_dir, without_dir) = (
+        TempDir::new().expect("tempdir"),
+        TempDir::new().expect("tempdir"),
+    );
+    let (with, without) = (table(&with_dir, true), table(&without_dir, false));
+    for (query, mode) in [
+        ("alpha", BoolMode::Or),
+        ("alpha beta", BoolMode::Or),
+        ("alpha beta", BoolMode::And),
+    ] {
+        let what = |k: usize| format!("{query:?} {mode:?} k={k}");
+        // Every document of `BEST`, at the score its own superfile gives it.
+        let (every, _, _) = run(&without, query, mode, SUPERFILES * BEST.len());
+        let score_of: HashMap<(usize, u32), f32> =
+            every.iter().map(|h| ((h.0, h.1), h.2)).collect();
+        for k in [1usize, 10] {
+            let (a, _, _) = run(&with, query, mode, k);
+            let (b, _, _) = run(&without, query, mode, k);
+            assert!(!b.is_empty(), "{}: hits", what(k));
+            assert_eq!(scores(&a), scores(&b), "{}: same scores", what(k));
+            // The best documents tie across the superfiles, so which of
+            // them fill the last places may differ; each must still be
+            // scored as its own superfile scores it.
+            for hit in &a {
+                assert_eq!(
+                    score_of.get(&(hit.0, hit.1)),
+                    Some(&hit.2),
+                    "{}: superfile {} row {} scores as its superfile scores it",
+                    what(k),
+                    hit.0,
+                    hit.1
+                );
+            }
+        }
+    }
 }
 
 /// A tombstone sidecar that cannot be read leaves the query to its
@@ -1100,148 +1211,263 @@ fn a_prefix_scores_as_the_disjunction_of_its_completions() {
     }
 }
 
-/// A pair of common terms whose best documents for one term sit past the
-/// other term's head: the heads bound every unread document under the
-/// threshold, and the candidates' missing frequencies are probed from the
-/// covering posting blocks, so the answer is the ceiling path's with no
-/// superfile opened.
+/// Documents per superfile of the probe tables: past the whole-list size, so heads are cut.
+const PROBE_DOCS: usize = 5_000;
+
+/// The documents, late in each superfile of the probe tables, holding the query's best matches.
+const PROBE_HOT: Range<usize> = 4_500..4_520;
+
+/// Levels a hot document's matches cycle through, shifted by superfile: every superfile holds
+/// each level equally often, so no superfile's bounds stand above another's and the best hits tie
+/// across all of them.
+const PROBE_LEVELS: usize = 4;
+
+/// Superfiles of the short probe tables.
+const SHORT_SUPERFILES: usize = 3;
+
+/// Superfiles of the long probe tables: twice the opens a fan-out issues ahead of a plan still
+/// resolving, so the probes' plan, not the opens, settles the rest. Here the plan comes before the
+/// cap on those opens binds; dispatch's
+/// `a_pending_plan_holds_the_fanout_to_a_few_opens_until_it_arrives` pins the cap.
+const LONG_SUPERFILES: usize = 2 * PENDING_PLAN_WINDOW;
+
+// The fan-out caps its opens ahead of a plan only past this many windows of units.
+const _: () = assert!(LONG_SUPERFILES > PENDING_PLAN_MIN_WINDOWS * OPEN_WINDOW);
+
+/// Tokens of every document of [`pair_table`].
+const PAIR_DOC_TOKENS: usize = 60;
+
+/// `alpha` in a hot document of [`pair_table`] at the lowest level: above every other document's
+/// one.
+const PAIR_HOT_ALPHA: usize = 6;
+
+/// Tokens of every document of [`phrase_table`].
+const PHRASE_DOC_TOKENS: usize = 40;
+
+/// A table in `dir` of `superfiles` commits of [`PROBE_DOCS`] documents, `doc(s, i)` the `i`th of
+/// superfile `s`, read one open at a time. Its rounds are unpriced: what the heads and probes read
+/// follows the bounds alone, not the open and entry costs the table measures, which vary with the
+/// machine's load. Without `heads` it has no level heads, so a query of it takes the ceiling path.
+fn probe_table(
+    dir: &TempDir,
+    heads: bool,
+    positions: bool,
+    superfiles: usize,
+    doc: impl Fn(usize, usize) -> String,
+) -> Supertable {
+    let storage: Arc<dyn StorageProvider> =
+        Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
+    let mut fts = FtsConfig::new("body");
+    fts.positions = positions;
+    let mut options = SupertableOptions::new(schema(), vec![fts], vec![])
+        .expect("options")
+        .with_storage(storage)
+        .with_bound_ordered_open_window(OPEN_WINDOW)
+        .with_tier_merge_gate(false);
+    if !heads {
+        options = options.with_term_tier_entries_per_term(0);
+    }
+    let st = Supertable::create(options).expect("create");
+    for s in 0..superfiles {
+        let docs: Vec<String> = (0..PROBE_DOCS).map(|i| doc(s, i)).collect();
+        let col: ArrayRef = Arc::new(LargeStringArray::from(
+            docs.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+        let mut w = st.writer().expect("writer");
+        w.append(&RecordBatch::try_new(schema(), vec![col]).expect("batch"))
+            .expect("append");
+        w.commit().expect("commit");
+    }
+    st
+}
+
+/// The level, below [`PROBE_LEVELS`], of hot document `i` of superfile `s`.
+fn probe_level(s: usize, i: usize) -> usize {
+    (i - PROBE_HOT.start + s) % PROBE_LEVELS
+}
+
+/// A probe table of `superfiles` where every document holds `alpha` and `beta` once, except those
+/// in [`PROBE_HOT`], which hold `alpha` [`PAIR_HOT_ALPHA`] times or more: `alpha`'s best documents
+/// sit past `beta`'s head.
+fn pair_table(dir: &TempDir, heads: bool, superfiles: usize) -> Supertable {
+    probe_table(dir, heads, false, superfiles, |s, i| {
+        let alpha = match PROBE_HOT.contains(&i) {
+            true => PAIR_HOT_ALPHA + probe_level(s, i),
+            false => 1,
+        };
+        let mut words = vec!["alpha"; alpha];
+        words.push("beta");
+        words.resize(PAIR_DOC_TOKENS, "filler");
+        words.join(" ")
+    })
+}
+
+/// A probe table of `superfiles` where the documents in [`PROBE_HOT`] hold `"alpha beta"` once or
+/// more, and every other document holds both words, never adjacent in order.
+fn phrase_table(dir: &TempDir, heads: bool, superfiles: usize) -> Supertable {
+    probe_table(dir, heads, true, superfiles, |s, i| {
+        let mut words = Vec::new();
+        match PROBE_HOT.contains(&i) {
+            true => {
+                for _ in 0..=probe_level(s, i) {
+                    words.extend(["alpha", "beta"]);
+                }
+            }
+            false => words.extend(["beta", "filler", "alpha"]),
+        }
+        words.resize(PHRASE_DOC_TOKENS, "filler");
+        words.join(" ")
+    })
+}
+
+/// Run `query` on `with`, which has heads and so probes, and on `without`, which takes the ceiling
+/// path, both tables of `superfiles`, and require the same answer: the same scores, each probed hit
+/// the document the ceiling path scores so, and no hit twice. The best hits tie across superfiles,
+/// and which tied documents fill the last places may differ between the two paths, so the hits are
+/// not compared in order. Returns the two runs' stats.
+fn probed_answer_is_the_ceilings(
+    with: &Supertable,
+    without: &Supertable,
+    superfiles: usize,
+    query: &str,
+    mode: BoolMode,
+    k: usize,
+) -> (OpStats, OpStats) {
+    let what = format!("{query} {mode:?} k={k}");
+    let (a, with_stats, _) = run(with, query, mode, k);
+    let (b, without_stats, _) = run(without, query, mode, k);
+    // Every hot document, each with its score: the best of the table.
+    let (hot, _, _) = run(without, query, mode, superfiles * PROBE_HOT.len());
+    let score_of: HashMap<(usize, u32), f32> = hot.iter().map(|h| ((h.0, h.1), h.2)).collect();
+    let scores = |hits: &[(usize, u32, f32)]| hits.iter().map(|h| h.2).collect::<Vec<_>>();
+    assert!(!b.is_empty(), "{what}: the query matches");
+    assert_eq!(
+        scores(&a),
+        scores(&b),
+        "{what}: the probed scores are the ceilings'"
+    );
+    for hit in &a {
+        assert_eq!(
+            score_of.get(&(hit.0, hit.1)),
+            Some(&hit.2),
+            "{what}: superfile {} row {} scores as the ceilings score it",
+            hit.0,
+            hit.1
+        );
+    }
+    let distinct: HashSet<(usize, u32)> = a.iter().map(|h| (h.0, h.1)).collect();
+    assert_eq!(distinct.len(), a.len(), "{what}: no hit twice: {a:?}");
+    (with_stats, without_stats)
+}
+
+/// On a long probe table, the fan-out opens no more than it issues ahead of the probes' plan,
+/// which settles every superfile not yet opened, while the ceiling path, with no probes and every
+/// superfile's ceiling tied with the best hit, opens past that.
+fn assert_probes_settle_the_rest(with: &OpStats, without: &OpStats, what: &str) {
+    assert!(
+        opened(with) <= PENDING_PLAN_WINDOW as u64,
+        "{what}: {} of {LONG_SUPERFILES} opened past the probes' plan",
+        opened(with)
+    );
+    assert!(
+        opened(without) > PENDING_PLAN_WINDOW as u64,
+        "{what}: without probes {} of {LONG_SUPERFILES} opened, under the bound",
+        opened(without)
+    );
+}
+
+/// A pair of common terms whose best documents for one term sit past the other term's head: the
+/// heads bound every unread document under the threshold, and the candidates' missing frequencies
+/// are probed from the covering posting blocks, so the answer is the ceiling path's. On a table
+/// this short how many superfiles open before the probes report is a race;
+/// [`pair_probes_settle_what_a_long_table_has_not_opened`] pins what they settle.
 #[test]
 fn probes_settle_candidates_the_heads_leave_open() {
-    /// Superfiles, one commit each.
-    const PROBE_SUPERFILES: usize = 3;
-    /// Documents per superfile: past the whole-list size, so heads are cut.
-    const PROBE_DOCS: usize = 5_000;
-    /// The documents, late in each superfile, where `alpha` is frequent.
-    const HOT: std::ops::Range<usize> = 4_500..4_520;
-    /// Tokens per document, so every document has the same length.
-    const LEN: usize = 60;
-    let build = |dir: &TempDir, heads: bool| {
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let mut options = SupertableOptions::new(schema(), vec![FtsConfig::new("body")], vec![])
-            .expect("options")
-            .with_storage(storage)
-            .with_bound_ordered_open_window(1);
-        if !heads {
-            options = options.with_term_tier_entries_per_term(0);
-        }
-        let st = Supertable::create(options).expect("create");
-        for s in 0..PROBE_SUPERFILES {
-            let docs: Vec<String> = (0..PROBE_DOCS)
-                .map(|i| {
-                    let alpha = 1 + if HOT.contains(&i) {
-                        5 + i - HOT.start + 20 * s
-                    } else {
-                        0
-                    };
-                    let mut words = vec!["alpha"; alpha];
-                    words.push("beta");
-                    words.resize(LEN, "filler");
-                    words.join(" ")
-                })
-                .collect();
-            let col: ArrayRef = Arc::new(LargeStringArray::from(
-                docs.iter().map(String::as_str).collect::<Vec<_>>(),
-            ));
-            let mut w = st.writer().expect("writer");
-            w.append(&RecordBatch::try_new(schema(), vec![col]).expect("batch"))
-                .expect("append");
-            w.commit().expect("commit");
-        }
-        st
-    };
     let (with_dir, without_dir) = (
         TempDir::new().expect("tempdir"),
         TempDir::new().expect("tempdir"),
     );
-    let (with, without) = (build(&with_dir, true), build(&without_dir, false));
+    let with = pair_table(&with_dir, true, SHORT_SUPERFILES);
+    let without = pair_table(&without_dir, false, SHORT_SUPERFILES);
     for mode in [BoolMode::Or, BoolMode::And] {
         for k in [1usize, 10] {
-            let (a, stats, _) = run(&with, "alpha beta", mode, k);
-            let (b, _, _) = run(&without, "alpha beta", mode, k);
-            assert_eq!(a, b, "{mode:?} k={k}: the probed answer is the ceilings'");
-            // Probes run beside the opens: the first open window (one
-            // superfile here) is under way before they report, and they
-            // settle the rest unopened.
-            assert!(
-                opened(&stats) <= OPEN_WINDOW as u64,
-                "{mode:?} k={k}: probes settle all but the first window: {}",
-                opened(&stats)
-            );
+            probed_answer_is_the_ceilings(&with, &without, SHORT_SUPERFILES, "alpha beta", mode, k);
         }
     }
 }
 
-/// A phrase of two common words whose occurrences sit in a few late
-/// documents of each superfile: the heads bound the rest, the candidates'
-/// occurrences are probed from the members' covering blocks and position
-/// groups, and the answer is the ceiling path's with no superfile opened.
+/// The pair of [`probes_settle_candidates_the_heads_leave_open`] on a table too long for the opens
+/// to outrun the probes: the fan-out stops issuing and waits for the probes' plan, which settles
+/// every superfile not yet opened.
 #[test]
-fn phrase_probes_settle_a_phrase_of_common_words() {
-    /// Superfiles, one commit each.
-    const PHRASE_SUPERFILES: usize = 3;
-    /// Documents per superfile: past the whole-list size.
-    const PHRASE_DOCS: usize = 5_000;
-    /// The documents, late in each superfile, holding the phrase.
-    const HOT: std::ops::Range<usize> = 4_500..4_520;
-    let build = |dir: &TempDir, heads: bool| {
-        let storage: Arc<dyn StorageProvider> =
-            Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
-        let mut fts = FtsConfig::new("body");
-        fts.positions = true;
-        let mut options = SupertableOptions::new(schema(), vec![fts], vec![])
-            .expect("options")
-            .with_storage(storage)
-            .with_bound_ordered_open_window(1);
-        if !heads {
-            options = options.with_term_tier_entries_per_term(0);
-        }
-        let st = Supertable::create(options).expect("create");
-        for s in 0..PHRASE_SUPERFILES {
-            let docs: Vec<String> = (0..PHRASE_DOCS)
-                .map(|i| match HOT.contains(&i) {
-                    // The phrase once or more, tied nowhere across superfiles.
-                    true => {
-                        let mut words = Vec::new();
-                        for _ in 0..(1 + (i - HOT.start + s) % 4) {
-                            words.extend(["alpha", "beta"]);
-                        }
-                        words.resize(40, "filler");
-                        words.join(" ")
-                    }
-                    // Both words, never adjacent in order.
-                    false => {
-                        let mut words = vec!["beta", "filler", "alpha"];
-                        words.resize(40, "filler");
-                        words.join(" ")
-                    }
-                })
-                .collect();
-            let col: ArrayRef = Arc::new(LargeStringArray::from(
-                docs.iter().map(String::as_str).collect::<Vec<_>>(),
-            ));
-            let mut w = st.writer().expect("writer");
-            w.append(&RecordBatch::try_new(schema(), vec![col]).expect("batch"))
-                .expect("append");
-            w.commit().expect("commit");
-        }
-        st
-    };
+fn pair_probes_settle_what_a_long_table_has_not_opened() {
     let (with_dir, without_dir) = (
         TempDir::new().expect("tempdir"),
         TempDir::new().expect("tempdir"),
     );
-    let (with, without) = (build(&with_dir, true), build(&without_dir, false));
+    let with = pair_table(&with_dir, true, LONG_SUPERFILES);
+    let without = pair_table(&without_dir, false, LONG_SUPERFILES);
+    for mode in [BoolMode::Or, BoolMode::And] {
+        for k in [1usize, 10] {
+            let (with_stats, without_stats) = probed_answer_is_the_ceilings(
+                &with,
+                &without,
+                LONG_SUPERFILES,
+                "alpha beta",
+                mode,
+                k,
+            );
+            assert_probes_settle_the_rest(&with_stats, &without_stats, &format!("{mode:?} k={k}"));
+        }
+    }
+}
+
+/// A phrase of two common words whose occurrences sit in a few late documents of each superfile:
+/// the heads bound the rest, the candidates' occurrences are probed from the members' covering
+/// blocks and position groups, and the answer is the ceiling path's. On a table this short how
+/// many superfiles open before the probes report is a race;
+/// [`phrase_probes_settle_what_a_long_table_has_not_opened`] pins what they settle.
+#[test]
+fn phrase_probes_settle_a_phrase_of_common_words() {
+    let (with_dir, without_dir) = (
+        TempDir::new().expect("tempdir"),
+        TempDir::new().expect("tempdir"),
+    );
+    let with = phrase_table(&with_dir, true, SHORT_SUPERFILES);
+    let without = phrase_table(&without_dir, false, SHORT_SUPERFILES);
     for k in [1usize, 10] {
-        let (a, stats, _) = run(&with, "\"alpha beta\"", BoolMode::Or, k);
-        let (b, _, _) = run(&without, "\"alpha beta\"", BoolMode::Or, k);
-        assert!(!a.is_empty(), "k={k}: the phrase matches");
-        assert_eq!(a, b, "k={k}: the probed answer is the ceilings'");
-        assert!(
-            opened(&stats) <= OPEN_WINDOW as u64,
-            "k={k}: phrase probes settle all but the first window: {}",
-            opened(&stats)
+        probed_answer_is_the_ceilings(
+            &with,
+            &without,
+            SHORT_SUPERFILES,
+            "\"alpha beta\"",
+            BoolMode::Or,
+            k,
         );
+    }
+}
+
+/// The phrase of [`phrase_probes_settle_a_phrase_of_common_words`] on a table too long for the
+/// opens to outrun the probes: the fan-out stops issuing and waits for the probes' plan, which
+/// settles every superfile not yet opened.
+#[test]
+fn phrase_probes_settle_what_a_long_table_has_not_opened() {
+    let (with_dir, without_dir) = (
+        TempDir::new().expect("tempdir"),
+        TempDir::new().expect("tempdir"),
+    );
+    let with = phrase_table(&with_dir, true, LONG_SUPERFILES);
+    let without = phrase_table(&without_dir, false, LONG_SUPERFILES);
+    for k in [1usize, 10] {
+        let (with_stats, without_stats) = probed_answer_is_the_ceilings(
+            &with,
+            &without,
+            LONG_SUPERFILES,
+            "\"alpha beta\"",
+            BoolMode::Or,
+            k,
+        );
+        assert_probes_settle_the_rest(&with_stats, &without_stats, &format!("k={k}"));
     }
 }
 
@@ -1408,5 +1634,73 @@ fn a_phrase_reads_one_round_before_its_threshold() {
             "{mode:?} k={k}: one round of heads before the opens, read {}",
             stats.tier_entries
         );
+    }
+}
+
+/// Commits written before a lazy reopen, then after it.
+const COMMITS_BEFORE_LAZY_OPEN: usize = SUPERFILES / 2;
+
+/// A part size every part outgrows at once, so each commit writes its own
+/// manifest part.
+const PART_PER_COMMIT_BYTES: u64 = 1;
+
+/// A writer that loads no manifest part folds its term index at commit like
+/// any other: the layers it folds hold superfiles of parts it never loaded,
+/// and their entries must stay keyed at each superfile's own scoring. A table
+/// whose later commits came through a lazily opened handle answers every
+/// ranked query as the same commits through a fully loaded handle do. Each
+/// commit writes its own part, so the fold reads the scoring of superfiles
+/// in parts the lazy handle never loaded.
+#[test]
+fn commit_folds_on_a_lazily_opened_table_answer_as_an_eager_table_does() {
+    let build = Build {
+        tiers: true,
+        ..Build::default()
+    };
+    let commit = |st: &Supertable, s: usize| {
+        let docs: Vec<String> = (0..DOCS_PER_SUPERFILE)
+            .map(|i| document(s * DOCS_PER_SUPERFILE + i))
+            .collect();
+        let col: ArrayRef = Arc::new(LargeStringArray::from(
+            docs.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+        let mut w = st.writer().expect("writer");
+        w.append(&RecordBatch::try_new(schema(), vec![col]).expect("batch"))
+            .expect("append");
+        w.commit().expect("commit");
+    };
+    // The same commits either way; only how the later ones' handle loads
+    // the manifest differs.
+    let options = |dir: &TempDir| {
+        options_for(dir, build).with_part_size_threshold_bytes(PART_PER_COMMIT_BYTES)
+    };
+    let written = |dir: &TempDir, eager_load_threshold: u32| {
+        let st = Supertable::create(options(dir)).expect("create");
+        for s in 0..COMMITS_BEFORE_LAZY_OPEN {
+            commit(&st, s);
+        }
+        drop(st);
+        let later = Supertable::open(options(dir).with_eager_load_threshold(eager_load_threshold))
+            .expect("reopen");
+        for s in COMMITS_BEFORE_LAZY_OPEN..SUPERFILES {
+            commit(&later, s);
+        }
+        drop(later);
+        Supertable::open(options(dir)).expect("open")
+    };
+    let (lazy_dir, eager_dir) = (
+        TempDir::new().expect("tempdir"),
+        TempDir::new().expect("tempdir"),
+    );
+    let (lazy, eager) = (written(&lazy_dir, 0), written(&eager_dir, u32::MAX));
+    for (query, mode) in queries() {
+        for k in KS {
+            let (a, _, _) = run(&lazy, &query, mode, k);
+            let (b, _, _) = run(&eager, &query, mode, k);
+            assert_eq!(
+                a, b,
+                "{query:?} {mode:?} k={k}: a lazily written table answers as an eager one"
+            );
+        }
     }
 }

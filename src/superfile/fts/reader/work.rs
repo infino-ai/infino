@@ -13,7 +13,7 @@ use crate::runtime_metrics::op_stats::OpStatsCollector;
 /// term metadata + skip table + posting blocks). Feeds the per-query work
 /// stats ([`crate::runtime_metrics::op_stats`]).
 pub(super) fn term_cursor_bytes(cursors: &[TermCursor]) -> u64 {
-    cursors.iter().map(|c| c.bytes.len() as u64).sum()
+    cursors.iter().map(TermCursor::fetched_bytes).sum()
 }
 
 /// [`term_cursor_bytes`] for heterogeneous atoms: a phrase member counts
@@ -23,7 +23,7 @@ pub(super) fn atom_cursor_bytes(atoms: &[AnyCursor]) -> u64 {
     atoms
         .iter()
         .map(|a| match a {
-            AnyCursor::Term(c) => c.bytes.len() as u64,
+            AnyCursor::Term(c) => c.fetched_bytes(),
             AnyCursor::Phrase(p) => p
                 .members
                 .iter()

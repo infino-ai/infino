@@ -1,11 +1,9 @@
 name: PR Review
 
-# `pull_request_target` gives fork PRs the model secrets. Safe only because no
-# step checks out PR code, the image is pinned by digest, and only trusted
-# authors trigger a run (outside contributors: a maintainer comments `/review`).
+# Runs only when a maintainer comments a command such as `/review` on a PR.
+# The run gets the model secrets, which is safe only because no step checks out
+# PR code, the image is pinned by digest, and only trusted authors trigger it.
 on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review, synchronize]
   issue_comment:
     types: [created]
   pull_request_review_comment:
@@ -18,15 +16,12 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
 
 jobs:
   review:
     # Comments run only for agent commands; fork review comments get no secrets. `/autofix` belongs
     # to the review loop (review-loop.yml), not to this agent.
     if: >-
-      (github.event_name == 'pull_request_target' &&
-        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association)) ||
       (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request &&
         startsWith(github.event.comment.body, '/') &&
@@ -48,7 +43,3 @@ jobs:
           CONFIG__MODEL: "openai/gpt-5.4"
           CONFIG__FALLBACK_MODELS: "[]"
           CONFIG__CUSTOM_MODEL_MAX_TOKENS: "128000" # model absent from LiteLLM's table
-          GITHUB_ACTION_CONFIG__AUTO_REVIEW: "true"
-          GITHUB_ACTION_CONFIG__AUTO_DESCRIBE: "false"
-          GITHUB_ACTION_CONFIG__AUTO_IMPROVE: "true"
-          GITHUB_ACTION_CONFIG__PR_ACTIONS: '["opened", "reopened", "ready_for_review", "synchronize"]'

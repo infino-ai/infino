@@ -36,6 +36,7 @@ use bytes::Bytes;
 use rayon::{current_num_threads, prelude::*};
 
 use crate::{
+    memory::{Charge, ConnectionMemoryBudget},
     superfile::{
         BuildError, FtsError, SuperfileReader,
         fts::{positions::TermRuns, reader::FtsReader},
@@ -94,6 +95,11 @@ const TASKS_PER_THREAD: usize = if cfg!(test) { 1 } else { 4 };
 /// the merge tests drop them after their long terms.
 const KEEP_WORK_BYTES: usize = if cfg!(test) { 1 << 10 } else { 16 << 20 };
 
+/// Scratch a sort takes per posting: its key and the counting pass's other
+/// side, its tf and its run start. The counting buckets come beside it, a
+/// fixed size per pass.
+const SORT_BYTES_PER_POSTING: usize = 2 * size_of::<u64>() + size_of::<u32>() + size_of::<usize>();
+
 /// One merge input: a superfile and where its rows land in the output.
 pub(crate) struct SortedInput {
     pub(crate) reader: Arc<SuperfileReader>,
@@ -112,11 +118,17 @@ pub(crate) struct SortedInput {
 /// made by `new_state`; `write` runs on a thread of its own, once per
 /// term, in term order, a batch behind the encodes. Returns the worker
 /// states, so the caller can fold what they gathered.
+///
+/// With a `budget`, the merge charges it what it holds as it holds it:
+/// each walked batch, each encoded batch by `held_bytes` of its terms until
+/// it is written, and each worker's buffers.
 pub(crate) fn merge_column<S: Send, T: Send>(
     inputs: &[SortedInput],
     column_id: u32,
+    budget: Option<&Arc<ConnectionMemoryBudget>>,
     new_state: impl Fn() -> S + Sync,
     encode: impl Fn(&mut S, &[(u32, u32)], TermRuns<'_>) -> Result<T, BuildError> + Sync,
+    held_bytes: impl Fn(&T) -> usize,
     mut write: impl FnMut(&str, T) -> Result<(), BuildError> + Send,
 ) -> Result<Vec<S>, BuildError> {
     let readers = inputs
@@ -132,14 +144,13 @@ pub(crate) fn merge_column<S: Send, T: Send>(
         .map_err(read_error)?;
     let ranges = walk_ranges(&readers, &dicts, column_id)?;
 
-    let remaps: Vec<Vec<u32>> = inputs
-        .iter()
-        .map(|input| packed_remap(&input.remap))
-        .collect();
+    let (remaps, _remaps_held) =
+        packed_remaps(inputs.iter().map(|input| input.remap.as_slice()), budget);
     let work = BatchWork {
         readers: &readers,
         remaps: &remaps,
         column_id,
+        budget,
         workers: Mutex::new(Vec::new()),
         new_state: &new_state,
         encode: &encode,
@@ -160,12 +171,14 @@ pub(crate) fn merge_column<S: Send, T: Send>(
     // time goes: waiting on the walk, dispatching, and at the end waiting
     // for the writer.
     let (mut waited, mut encoded, mut written) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
-    let (encoded_tx, encoded_rx) = sync_channel::<(Batch, Vec<Option<T>>)>(ENCODED_BATCHES_AHEAD);
+    let (encoded_tx, encoded_rx) =
+        sync_channel::<(Batch, Vec<Option<T>>, Charge)>(ENCODED_BATCHES_AHEAD);
     thread::scope(|scope| -> Result<(), BuildError> {
         let (readers, dicts) = (&readers, &dicts);
         for ((start, end), sender) in ranges.into_iter().zip(senders) {
             scope.spawn(move || {
-                let walk = walk_range(readers, dicts, column_id, start, end, |batch| {
+                let walk = walk_range(readers, dicts, column_id, start, end, |mut batch| {
+                    batch.charge(budget);
                     sender.send(Ok(batch)).is_ok()
                 });
                 if let Err(e) = walk {
@@ -176,7 +189,8 @@ pub(crate) fn merge_column<S: Send, T: Send>(
         let mut walked = receivers.into_iter().flatten();
         let writer = scope.spawn(move || -> Result<Duration, BuildError> {
             let mut written = Duration::ZERO;
-            for (batch, merged) in encoded_rx {
+            // Each batch's charges are given back once it is written.
+            for (batch, merged, _held) in encoded_rx {
                 let started = Instant::now();
                 write_batch(&batch, merged, &mut write)?;
                 written += started.elapsed();
@@ -192,10 +206,11 @@ pub(crate) fn merge_column<S: Send, T: Send>(
             let batch = batch?;
             let started = Instant::now();
             let merged = work.encode(&batch)?;
+            let held = charge_encoded(&merged, &held_bytes, budget);
             encoded += started.elapsed();
             // The writer is gone only after an error of its own, which the
             // join below reports.
-            if encoded_tx.send((batch, merged)).is_err() {
+            if encoded_tx.send((batch, merged, held)).is_err() {
                 break;
             }
         }
@@ -223,6 +238,30 @@ pub(crate) fn merge_column<S: Send, T: Send>(
 /// A dropped row in a packed remap. No output doc id takes it: a blob
 /// holds fewer than `u32::MAX` documents.
 const DROPPED: u32 = u32::MAX;
+
+/// Each input's remap packed one `u32` a row, charged to `budget` while the merge holds them.
+fn packed_remaps<'a>(
+    remaps: impl IntoIterator<Item = &'a [Option<FtsDocId>]>,
+    budget: Option<&Arc<ConnectionMemoryBudget>>,
+) -> (Vec<Vec<u32>>, Charge) {
+    let packed: Vec<Vec<u32>> = remaps.into_iter().map(packed_remap).collect();
+    let held = Charge::of(budget, || {
+        packed
+            .iter()
+            .map(|remap| remap.capacity() * size_of::<u32>())
+            .sum()
+    });
+    (packed, held)
+}
+
+/// Charge an encoded batch's terms to `budget`, `held_bytes` each, until they are written.
+fn charge_encoded<T>(
+    merged: &[Option<T>],
+    held_bytes: impl Fn(&T) -> usize,
+    budget: Option<&Arc<ConnectionMemoryBudget>>,
+) -> Charge {
+    Charge::of(budget, || merged.iter().flatten().map(held_bytes).sum())
+}
 
 /// `remap` as the walk reads it, one `u32` a row: the output doc id, or
 /// [`DROPPED`]. Every posting the walk reads looks its doc up here, and a
@@ -395,6 +434,22 @@ struct Batch {
     /// `(input, that input's dictionary value)` for every term's inputs.
     inputs: Vec<(usize, DictEntry)>,
     postings: u64,
+    /// The batch's charge, from its walk until it is written.
+    held: Charge,
+}
+
+impl Batch {
+    /// Charge the batch to `budget` until it is written.
+    fn charge(&mut self, budget: Option<&Arc<ConnectionMemoryBudget>>) {
+        self.held = Charge::of(budget, || self.held_bytes());
+    }
+
+    /// Heap bytes the batch's terms and dictionary values hold.
+    fn held_bytes(&self) -> usize {
+        self.terms.capacity() * size_of::<PendingTerm>()
+            + self.term_bytes.capacity()
+            + self.inputs.capacity() * size_of::<(usize, DictEntry)>()
+    }
 }
 
 /// One worker's buffers for merging a term.
@@ -406,9 +461,36 @@ struct TermWork {
     run_starts: Vec<usize>,
     positions_buf: Vec<u32>,
     sort_scratch: SortScratch,
+    /// The buffers' charge: their high-water, raised only when they grow
+    /// past it, so the budget moves with their growth, not per term.
+    held: Charge,
 }
 
 impl TermWork {
+    /// Empty buffers, charged to `budget` as they grow.
+    fn new(budget: Option<&Arc<ConnectionMemoryBudget>>) -> Self {
+        Self {
+            held: Charge::on(budget),
+            ..Self::default()
+        }
+    }
+
+    /// After a term: drop buffers one long term grew past
+    /// [`KEEP_WORK_BYTES`], and their charge with them; otherwise charge
+    /// what the term grew them to.
+    fn settle(&mut self) {
+        let bytes = self.capacity_bytes();
+        if bytes <= KEEP_WORK_BYTES {
+            return self.held.at_least(bytes);
+        }
+        let mut held = mem::take(&mut self.held);
+        held.to(0);
+        *self = TermWork {
+            held,
+            ..TermWork::default()
+        };
+    }
+
     /// Bytes the buffers hold on to.
     fn capacity_bytes(&self) -> usize {
         self.postings.capacity() * size_of::<(u32, u32)>()
@@ -425,6 +507,7 @@ struct BatchWork<'a, S, N, E> {
     /// Each input's remap, packed by [`packed_remap`].
     remaps: &'a [Vec<u32>],
     column_id: u32,
+    budget: Option<&'a Arc<ConnectionMemoryBudget>>,
     /// Idle workers; a task takes one and puts it back.
     workers: Mutex<Vec<(TermWork, S)>>,
     new_state: &'a N,
@@ -480,16 +563,14 @@ impl<S: Send, N: Fn() -> S + Sync, E> BatchWork<'_, S, N, E> {
             .unwrap_or_else(PoisonError::into_inner)
             .pop();
         let (mut work, mut state) =
-            taken.unwrap_or_else(|| (TermWork::default(), (self.new_state)()));
+            taken.unwrap_or_else(|| (TermWork::new(self.budget), (self.new_state)()));
         let merged = chunk
             .iter()
             .map(|pending| {
                 let term = &batch.term_bytes[pending.term.clone()];
                 let inputs = &batch.inputs[pending.inputs.clone()];
                 let merged = self.merge_term(term, inputs, &mut work, &mut state);
-                if work.capacity_bytes() > KEEP_WORK_BYTES {
-                    work = TermWork::default();
-                }
+                work.settle();
                 merged
             })
             .collect();
@@ -518,8 +599,8 @@ impl<S: Send, N: Fn() -> S + Sync, E> BatchWork<'_, S, N, E> {
             runs,
             run_starts,
             positions_buf,
-            sort_scratch,
-        } = work;
+            ..
+        } = &mut *work;
         postings.clear();
         runs.clear();
         run_starts.clear();
@@ -551,6 +632,22 @@ impl<S: Send, N: Fn() -> S + Sync, E> BatchWork<'_, S, N, E> {
         if postings.is_empty() {
             return Ok(None);
         }
+        // The read grew what it grew; the sort may grow its scratch to this
+        // term's postings, so that is charged before it runs.
+        let sorting = match ascending {
+            true => 0,
+            false => (work.postings.len() * SORT_BYTES_PER_POSTING)
+                .saturating_sub(work.sort_scratch.capacity_bytes()),
+        };
+        let bytes = work.capacity_bytes() + sorting;
+        work.held.at_least(bytes);
+        let TermWork {
+            postings,
+            runs,
+            run_starts,
+            sort_scratch,
+            ..
+        } = work;
         let starts = match ascending {
             true => run_starts.as_slice(),
             false => sort_scratch.sort::<RADIX_MIN_POSTINGS>(postings, run_starts),
@@ -793,6 +890,39 @@ mod tests {
         test_helpers::decimal128_ids,
     };
 
+    /// Rows in each remap of the charge test.
+    const REMAP_ROWS: u32 = 300;
+    /// Term bytes in the charge test's walked batch.
+    const BATCH_TERM_BYTES: usize = 1_000;
+
+    /// What the merge holds is charged while it is held and given back when it is dropped: the
+    /// packed remaps, a walked batch and an encoded batch.
+    #[test]
+    fn what_the_merge_holds_is_charged_until_dropped() {
+        let budget = ConnectionMemoryBudget::measured();
+        let remap: Vec<Option<FtsDocId>> =
+            (0..REMAP_ROWS).map(|n| Some(FtsDocId::new(n))).collect();
+        let (packed, remaps_held) = packed_remaps([remap.as_slice(), &remap], Some(&budget));
+        let remap_bytes: usize = packed.iter().map(|p| p.capacity() * size_of::<u32>()).sum();
+        assert!(remap_bytes >= 2 * REMAP_ROWS as usize * size_of::<u32>());
+        assert_eq!(budget.charged(), remap_bytes, "the remaps");
+        drop(remaps_held);
+
+        let mut batch = Batch {
+            term_bytes: vec![0; BATCH_TERM_BYTES],
+            ..Batch::default()
+        };
+        batch.charge(Some(&budget));
+        assert_eq!(budget.charged(), batch.held_bytes(), "a walked batch");
+        drop(batch);
+
+        let merged = vec![Some(vec![0u8; BATCH_TERM_BYTES]), None];
+        let encoded_held = charge_encoded(&merged, Vec::capacity, Some(&budget));
+        assert_eq!(budget.charged(), BATCH_TERM_BYTES, "an encoded batch");
+        drop(encoded_held);
+        assert_eq!((budget.charged(), budget.used()), (0, 0), "all given back");
+    }
+
     /// Inputs in the walk test, each holding a different stretch of terms
     /// with some shared by all.
     const INPUTS: u64 = 5;
@@ -923,6 +1053,30 @@ mod tests {
     fn sorting_postings_matches_a_comparison_sort() {
         check_sort_against_a_comparison_sort::<RADIX_MIN_POSTINGS>();
         check_sort_against_a_comparison_sort::<SMALL_RADIX_MIN>();
+    }
+
+    /// A worker's buffers stay charged at their high-water after a short
+    /// term, and a term that grew them past what is kept drops them and
+    /// their charge when it settles.
+    #[test]
+    fn a_long_term_gives_its_buffers_and_their_charge_back_when_it_settles() {
+        let budget = ConnectionMemoryBudget::measured();
+        let mut work = TermWork::new(Some(&budget));
+        work.postings
+            .reserve(KEEP_WORK_BYTES / size_of::<(u32, u32)>() / 2);
+        work.settle();
+        let kept = work.capacity_bytes();
+        assert!(kept > 0 && kept <= KEEP_WORK_BYTES, "premise: a short term");
+        assert_eq!(budget.used(), kept, "a short term's buffers stay charged");
+        work.postings.reserve(KEEP_WORK_BYTES);
+        work.held.at_least(work.capacity_bytes());
+        work.settle();
+        assert_eq!(
+            work.capacity_bytes(),
+            0,
+            "a long term's buffers are dropped"
+        );
+        assert_eq!(budget.used(), 0, "and their charge with them");
     }
 
     /// The ranges a column is walked in cover its terms once each, in

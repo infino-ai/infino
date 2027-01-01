@@ -19,6 +19,7 @@
 //! [`skip`] holds the manifest-only skip helpers (bloom +
 //! term-range + centroid) shared across the query paths.
 
+pub(crate) mod aggregate_statistics;
 pub mod candidate;
 pub(crate) mod column_cache;
 pub mod covered_agg;
@@ -39,7 +40,12 @@ pub(crate) mod heads;
 pub mod hierarchical_iter;
 pub(crate) mod id_order;
 pub(crate) mod join_build_size;
+pub(crate) mod json_aggregate_presence;
+pub(crate) mod json_field;
 pub(crate) mod json_functions;
+pub(crate) mod json_index;
+pub(crate) mod json_paths_scan;
+mod levenshtein;
 pub(crate) mod limit_stage;
 pub(crate) mod match_order;
 pub mod multi_field;
@@ -50,18 +56,22 @@ pub(crate) mod range_counts;
 pub(crate) mod range_top_k;
 pub(crate) mod read_ahead;
 pub(crate) mod read_ahead_rule;
+pub(crate) mod requirements_hold;
 pub(crate) mod scalar_cache;
 pub(crate) mod scan_order;
 pub(crate) mod schema_adapter;
+pub(crate) mod signed_zeros;
 pub mod skip;
 pub(crate) mod sorted;
 pub(crate) mod sorted_root;
 pub mod sql;
+pub(crate) mod store_reader;
 pub mod superfile_reader;
 pub(crate) mod text_match;
 pub(crate) mod tier;
 pub(crate) mod time_buckets;
 pub(crate) mod topk_row_filter;
+pub(crate) mod typed_path_agg;
 pub(crate) mod value_count_carry;
 pub(crate) mod values_subquery;
 pub mod vector;

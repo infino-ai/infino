@@ -25,6 +25,9 @@ use crate::{
         },
         fts::{
             builder::{TERM_META_POSITIONAL_SIZE, TERM_META_SIZE},
+            json_path::{
+                JSON_PATH_TOKENIZER, KIND_ESCAPED, KIND_EXISTS, KIND_STRING, path_term_kind,
+            },
             posting::{
                 BLOCK_LEN, BlockHeader, ENCODING_PACKED, ENCODING_PATCHED, ENCODING_RUN,
                 decode_block, patched_exception_ranges,
@@ -51,6 +54,15 @@ const DF_BAND_LABELS: [&str; 8] = [
 ];
 /// Bytes per mebibyte, for the report.
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
+/// The kinds a term is filed under besides its df band: a bare word, and
+/// each kind of path term a `json_path` column writes (see [`term_kind`]).
+pub const TERM_KIND_LABELS: [&str; 5] = [
+    "word",
+    "path: presence",
+    "path: string",
+    "path: escaped string",
+    "path: unindexed",
+];
 
 /// Byte attribution for one document-frequency band of one column.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -162,6 +174,9 @@ pub struct ColumnSizeBreakdown {
     pub column: String,
     pub positional: bool,
     pub buckets: Vec<DfBucket>,
+    /// The same bytes by the kind of term ([`TERM_KIND_LABELS`]): a bare
+    /// word, or one of the path terms a `json_path` column holds.
+    pub kinds: Vec<DfBucket>,
     pub total: DfBucket,
     pub doc_lengths_bytes: u64,
 }
@@ -188,6 +203,20 @@ const PATCH_SAVING_EDGES: [u64; PATCH_HIST_BANDS - 1] = [16, 32, 64, 128];
 
 fn hist_band(edges: &[u64; PATCH_HIST_BANDS - 1], v: u64) -> usize {
     edges.iter().position(|&e| v <= e).unwrap_or(edges.len())
+}
+
+/// The [`TERM_KIND_LABELS`] slot of `term`, a term of a `json_path`
+/// column when `json`; every other column's terms are words.
+fn term_kind(term: &[u8], json: bool) -> usize {
+    let Some(kind) = path_term_kind(term).filter(|_| json) else {
+        return 0;
+    };
+    match kind {
+        Some(KIND_EXISTS) => 1,
+        Some(KIND_STRING) => 2,
+        Some(KIND_ESCAPED) => 3,
+        _ => 4,
+    }
 }
 
 fn band_of(df: u64) -> usize {
@@ -217,17 +246,31 @@ impl FtsReader {
                     ..DfBucket::default()
                 })
                 .collect();
+            // Only a `json_path` column writes path terms; another column's
+            // term may begin with the separator byte (a raw `keyword` value).
+            let json = col.tokenizer.name() == JSON_PATH_TOKENIZER;
+            let mut kinds: Vec<DfBucket> = TERM_KIND_LABELS
+                .iter()
+                .map(|&label| DfBucket {
+                    label,
+                    ..DfBucket::default()
+                })
+                .collect();
             let mut d = [0u32; BLOCK_LEN];
             let mut t = [0u32; BLOCK_LEN];
             for (key, packed) in dict.iter_prefix(&prefix) {
-                let key_bytes = (key.len() - prefix.len()) as u64;
-                match packed {
+                let term_bytes = &key[prefix.len()..];
+                let key_bytes = term_bytes.len() as u64;
+                // This term's bytes, filed below under its df band and its kind.
+                let mut term = DfBucket::default();
+                let b = &mut term;
+                let df = match packed {
                     DictEntry::Inline { .. } => {
-                        let b = &mut buckets[band_of(1)];
                         b.terms += 1;
                         b.postings += 1;
                         b.key_bytes += key_bytes;
                         b.inline_terms += 1;
+                        1
                     }
                     DictEntry::Pfor {
                         metadata_offset,
@@ -243,7 +286,6 @@ impl FtsReader {
                             let df = u64::from(short_df(tb).ok_or_else(short_body_malformed)?);
                             let decoded = decode_short(tb, positional, &mut d, &mut t)
                                 .ok_or_else(short_body_malformed)?;
-                            let b = &mut buckets[band_of(df)];
                             b.terms += 1;
                             b.postings += df;
                             b.key_bytes += key_bytes;
@@ -255,99 +297,106 @@ impl FtsReader {
                                 .positions_at
                                 .map(|at| (len - at) as u64)
                                 .unwrap_or(0);
-                            continue;
-                        }
-                        let meta = TermMeta::parse(tb, 0, positional)?;
-                        let nb = meta.num_blocks as u64;
-                        let b = &mut buckets[band_of(meta.df)];
-                        b.terms += 1;
-                        b.postings += meta.df;
-                        b.key_bytes += key_bytes;
-                        b.long_terms += 1;
-                        b.blocks += nb;
-                        b.meta_bytes += match positional {
-                            true => TERM_META_POSITIONAL_SIZE,
-                            false => TERM_META_SIZE,
-                        } as u64;
-                        b.skip_bytes += nb * skip_entry::bytes(positional) as u64;
-                        b.coarse_bytes += nb.div_ceil(format::fts::COARSE_BLOCK_MAX_SPAN as u64)
-                            * coarse_slot::BYTES as u64;
-                        b.positions_bytes += u64::from(meta.positions_length);
-                        let mut prev_end: Option<usize> = None;
-                        for i in 0..meta.num_blocks {
-                            let range = meta.block_range_in_term(tb, i, prev_end);
-                            prev_end = Some(range.end);
-                            let block = &tb[range];
-                            let hdr = BlockHeader::parse(
-                                block,
-                                meta.prev_last_doc_id(tb, i),
-                                self.wide_blocks(),
-                            );
-                            let doc_count = hdr.count() as u64;
-                            // Lanes the block encodes, whether or not they hold docs.
-                            let lanes = hdr.lanes() as u64;
-                            b.block_header_bytes += hdr.payload() as u64;
-                            if doc_count < lanes {
-                                b.partial_blocks += 1;
-                            }
-                            let delta_bits = u64::from(hdr.delta_bits);
-                            let tf_bits = u64::from(hdr.tf_bits);
-                            match hdr.encoding {
-                                ENCODING_PACKED => {
-                                    b.docid_bytes += lanes * delta_bits / 8;
-                                    b.tf_bytes += lanes * tf_bits / 8;
-                                    b.padding_bytes +=
-                                        (lanes - doc_count) * (delta_bits + tf_bits) / 8;
+                            df
+                        } else {
+                            let meta = TermMeta::parse(tb, 0, positional)?;
+                            let nb = meta.num_blocks as u64;
+                            b.terms += 1;
+                            b.postings += meta.df;
+                            b.key_bytes += key_bytes;
+                            b.long_terms += 1;
+                            b.blocks += nb;
+                            b.meta_bytes += match positional {
+                                true => TERM_META_POSITIONAL_SIZE,
+                                false => TERM_META_SIZE,
+                            } as u64;
+                            b.skip_bytes += nb * skip_entry::bytes(positional) as u64;
+                            b.coarse_bytes += nb
+                                .div_ceil(format::fts::COARSE_BLOCK_MAX_SPAN as u64)
+                                * coarse_slot::BYTES as u64;
+                            b.positions_bytes += u64::from(meta.positions_length);
+                            let mut prev_end: Option<usize> = None;
+                            for i in 0..meta.num_blocks {
+                                let range = meta.block_range_in_term(tb, i, prev_end);
+                                prev_end = Some(range.end);
+                                let block = &tb[range];
+                                let hdr = BlockHeader::parse(
+                                    block,
+                                    meta.prev_last_doc_id(tb, i),
+                                    self.wide_blocks(),
+                                );
+                                let doc_count = hdr.count() as u64;
+                                // Lanes the block encodes, whether or not they hold docs.
+                                let lanes = hdr.lanes() as u64;
+                                b.block_header_bytes += hdr.payload() as u64;
+                                if doc_count < lanes {
+                                    b.partial_blocks += 1;
                                 }
-                                ENCODING_PATCHED => {
-                                    // Exceptions count with the stream they patch.
-                                    let (delta_exc, tf_exc) = patched_exception_ranges(block, &hdr);
-                                    b.patched_blocks += 1;
-                                    // What plain packing would have cost: the
-                                    // widths of the widest delta and tf.
-                                    let n = decode_block(block, &hdr, &mut d, &mut t);
-                                    let mut widest_delta = d[0].wrapping_sub(hdr.base);
-                                    for w in d[..n].windows(2) {
-                                        widest_delta = widest_delta.max(w[1] - w[0]);
+                                let delta_bits = u64::from(hdr.delta_bits);
+                                let tf_bits = u64::from(hdr.tf_bits);
+                                match hdr.encoding {
+                                    ENCODING_PACKED => {
+                                        b.docid_bytes += lanes * delta_bits / 8;
+                                        b.tf_bytes += lanes * tf_bits / 8;
+                                        b.padding_bytes +=
+                                            (lanes - doc_count) * (delta_bits + tf_bits) / 8;
                                     }
-                                    let widest_tf = t[..n].iter().copied().max().unwrap_or(0);
-                                    let plain = hdr.payload()
-                                        + lanes as usize
-                                            * width_of(u64::from(widest_delta)) as usize
-                                            / 8
-                                        + lanes as usize * width_of(u64::from(widest_tf)) as usize
-                                            / 8;
-                                    let saved = plain.saturating_sub(block.len()) as u64;
-                                    let e = hist_band(&PATCH_HIST_EDGES, hdr.n_delta_exc() as u64);
-                                    b.patched_by_exceptions[e] += 1;
-                                    b.patched_saved_by_exceptions[e] += saved;
-                                    let g = hist_band(&PATCH_SAVING_EDGES, saved);
-                                    b.patched_by_saving[g] += 1;
-                                    b.patched_saved_by_saving[g] += saved;
-                                    b.patched_saved += saved;
-                                    if doc_count < lanes {
-                                        b.patched_partial_blocks += 1;
-                                        b.patched_partial_saved += saved;
+                                    ENCODING_PATCHED => {
+                                        // Exceptions count with the stream they patch.
+                                        let (delta_exc, tf_exc) =
+                                            patched_exception_ranges(block, &hdr);
+                                        b.patched_blocks += 1;
+                                        // What plain packing would have cost: the
+                                        // widths of the widest delta and tf.
+                                        let n = decode_block(block, &hdr, &mut d, &mut t);
+                                        let mut widest_delta = d[0].wrapping_sub(hdr.base);
+                                        for w in d[..n].windows(2) {
+                                            widest_delta = widest_delta.max(w[1] - w[0]);
+                                        }
+                                        let widest_tf = t[..n].iter().copied().max().unwrap_or(0);
+                                        let plain = hdr.payload()
+                                            + lanes as usize
+                                                * width_of(u64::from(widest_delta)) as usize
+                                                / 8
+                                            + lanes as usize
+                                                * width_of(u64::from(widest_tf)) as usize
+                                                / 8;
+                                        let saved = plain.saturating_sub(block.len()) as u64;
+                                        let e =
+                                            hist_band(&PATCH_HIST_EDGES, hdr.n_delta_exc() as u64);
+                                        b.patched_by_exceptions[e] += 1;
+                                        b.patched_saved_by_exceptions[e] += saved;
+                                        let g = hist_band(&PATCH_SAVING_EDGES, saved);
+                                        b.patched_by_saving[g] += 1;
+                                        b.patched_saved_by_saving[g] += saved;
+                                        b.patched_saved += saved;
+                                        if doc_count < lanes {
+                                            b.patched_partial_blocks += 1;
+                                            b.patched_partial_saved += saved;
+                                        }
+                                        b.docid_bytes +=
+                                            lanes * delta_bits / 8 + delta_exc.len() as u64;
+                                        b.tf_bytes += lanes * tf_bits / 8 + tf_exc.len() as u64;
+                                        b.padding_bytes +=
+                                            (lanes - doc_count) * (delta_bits + tf_bits) / 8;
                                     }
-                                    b.docid_bytes +=
-                                        lanes * delta_bits / 8 + delta_exc.len() as u64;
-                                    b.tf_bytes += lanes * tf_bits / 8 + tf_exc.len() as u64;
-                                    b.padding_bytes +=
-                                        (lanes - doc_count) * (delta_bits + tf_bits) / 8;
-                                }
-                                ENCODING_RUN => {
-                                    b.run_blocks += 1;
-                                    b.tf_bytes += lanes * tf_bits / 8;
-                                }
-                                _ => {
-                                    b.bitset_bytes +=
-                                        (block.len() - hdr.payload()) as u64 - lanes * tf_bits / 8;
-                                    b.tf_bytes += lanes * tf_bits / 8;
+                                    ENCODING_RUN => {
+                                        b.run_blocks += 1;
+                                        b.tf_bytes += lanes * tf_bits / 8;
+                                    }
+                                    _ => {
+                                        b.bitset_bytes += (block.len() - hdr.payload()) as u64
+                                            - lanes * tf_bits / 8;
+                                        b.tf_bytes += lanes * tf_bits / 8;
+                                    }
                                 }
                             }
+                            meta.df
                         }
                     }
-                }
+                };
+                buckets[band_of(df)].add(&term);
+                kinds[term_kind(term_bytes, json)].add(&term);
             }
             let mut total = DfBucket {
                 label: "total",
@@ -360,6 +409,7 @@ impl FtsReader {
                 column: col.name.clone(),
                 positional,
                 buckets,
+                kinds,
                 total,
                 doc_lengths_bytes: col.doc_lengths_range.len() as u64,
             });

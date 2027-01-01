@@ -45,7 +45,7 @@
 //! sweep is itself a sequence of independent per-WAL state
 //! machines so partial progress is always safe.
 
-use std::{sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use chrono::Utc;
 use thiserror::Error;
@@ -483,7 +483,8 @@ async fn settle_fenced_off(
     let published = doc.op_kind == OpKind::Update
         && (doc.state == WalState::Appended
             || pipeline::update_rows_landed(inner, &inner.manifest.load_full(), &doc)
-                .map_err(|_| SweepStep::CasLost)?);
+                .await
+                .map_err(|e| skipped_on_error(&doc, "read whether its rows landed", &e))?);
     if published {
         let (doc, etag) = match lease::take_over(
             wal_store,
@@ -522,6 +523,18 @@ async fn settle_fenced_off(
     Ok(OneWalOutcome::FencedOffDropped)
 }
 
+/// A step that failed for a reason other than a peer acting first, skipped
+/// as a lost race is: counted with them in the report, so the cause is logged
+/// here.
+fn skipped_on_error(doc: &WalStateDoc, step: &str, error: &dyn fmt::Display) -> SweepStep {
+    warn!(
+        wal_id = ?doc.wal_id,
+        error = %error,
+        "recovery could not {step} for an update; a later sweep retries it"
+    );
+    SweepStep::CasLost
+}
+
 /// Run the remaining pipeline steps based on the WAL's current
 /// state + op-kind. Returns the outcome of the work; per-step
 /// errors propagate as `SweepStep::CasLost` so the sweep moves
@@ -543,7 +556,7 @@ async fn drive_to_complete(
                         .await;
                 }
                 Ok(None) => {}
-                Err(_) => return Err(SweepStep::CasLost),
+                Err(e) => return Err(skipped_on_error(&doc, "advance past its landed rows", &e)),
             }
             // The writer stores the replacement rows and the state doc side
             // by side, and lands bits or publishes only once both are down. A
@@ -595,7 +608,7 @@ async fn drive_to_complete(
                 Err(AppendPhaseError::WalStore(WalStoreError::CasFailed { .. })) => {
                     return Err(SweepStep::CasLost);
                 }
-                Err(_) => return Err(SweepStep::CasLost),
+                Err(e) => return Err(skipped_on_error(&doc, "publish its rows", &e)),
             }
         }
         (OpKind::Update, WalState::Appended) | (OpKind::Delete, WalState::Intent) => {

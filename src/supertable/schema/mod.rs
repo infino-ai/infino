@@ -103,6 +103,11 @@ pub(crate) const DECIMAL128_PRECISION: u8 = 38;
 /// integer for Arrow's comparison kernels and Parquet's statistics alike.
 pub(crate) const DECIMAL128_SCALE: i8 = 0;
 
+/// Columns from which a [`PhysicalSchema`] looks ids up through an index.
+/// A scan and the index tie at about this width and the index wins above
+/// it, so a narrower schema scans and holds no index.
+const INDEX_FROM_COLUMNS: usize = 64;
+
 /// Arrow field-metadata key parquet-rs maps to the Parquet `field_id`.
 /// Equal to `parquet::arrow::PARQUET_FIELD_ID_META_KEY`; spelled out so
 /// the schema module does not depend on the parquet crate.
@@ -237,6 +242,11 @@ pub struct FieldDef {
     /// The type the column is being converted from: set while files
     /// written in that type remain, cleared when the last is rewritten.
     pub converting_from: Option<DataType>,
+    /// For a text column of JSON documents: the most of its paths each
+    /// superfile stores as typed columns, or `None` when it stores none.
+    /// A storage option rather than an index, so it sits beside the
+    /// column's index and composes with any.
+    pub json_paths: Option<u32>,
     /// Arrow field metadata the column was declared with, less the keys the
     /// engine owns. A consumer that stamps a column (a server that fills it,
     /// a tool that tags it) reads its own key back from the schema this
@@ -339,6 +349,7 @@ impl TableSchema {
                 nullable: f.is_nullable(),
                 index: column_index(f.name(), fts, vectors),
                 converting_from: None,
+                json_paths: None,
                 metadata: user_metadata(f),
             })
             .collect();
@@ -371,6 +382,20 @@ impl TableSchema {
         self
     }
 
+    /// This schema with typed JSON paths stored for each of `columns`, a
+    /// column name and the most paths a superfile types. The caller has
+    /// checked each is a stored text column (`IndexSpec::check_json_paths`);
+    /// a name the schema lacks is passed over.
+    pub(crate) fn with_json_paths(mut self, columns: &[(String, usize)]) -> Self {
+        for field in &mut self.fields {
+            if let Some((_, cap)) = columns.iter().find(|(name, _)| *name == field.name) {
+                field.json_paths = Some(u32::try_from(*cap).unwrap_or(u32::MAX));
+            }
+        }
+        self.reindex();
+        self
+    }
+
     /// The user schema: every live column in declared order, unstamped.
     /// What [`Supertable::schema`](crate::Supertable::schema) answers for
     /// an open table, from the document alone, so a caller that has the
@@ -390,7 +415,7 @@ impl TableSchema {
                         Arc::new(if f.metadata.is_empty() {
                             field
                         } else {
-                            field.with_metadata(f.metadata.clone().into_iter().collect())
+                            field.with_metadata(f.metadata.clone())
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -509,6 +534,15 @@ impl TableSchema {
             .collect()
     }
 
+    /// The columns whose JSON paths superfiles store typed, by name, each
+    /// with the most paths a superfile types, in declared order.
+    pub(crate) fn json_paths_columns(&self) -> Vec<(String, usize)> {
+        self.fields
+            .iter()
+            .filter_map(|f| Some((f.name.clone(), f.json_paths? as usize)))
+            .collect()
+    }
+
     /// The range-indexed columns, by name, in declared order.
     pub(crate) fn range_columns(&self) -> Vec<String> {
         self.fields
@@ -601,6 +635,13 @@ impl TableSchema {
                 }
                 if let Some(from) = &f.converting_from {
                     keys.insert("converting_from".into(), Value::Object(type_keys(from)));
+                }
+                // Written only when set, so a document without typed paths
+                // reads the same to an engine that predates them.
+                if let Some(cap) = f.json_paths {
+                    let mut options = Map::new();
+                    options.insert("cap".into(), Value::from(cap));
+                    keys.insert("json_paths".into(), Value::Object(options));
                 }
                 if !f.metadata.is_empty() {
                     keys.insert(
@@ -1029,6 +1070,16 @@ fn field_from_json(json: &Value) -> Result<FieldDef, String> {
                 .and_then(data_type_from_keys)
         })
         .transpose()?;
+    let json_paths = keys
+        .get("json_paths")
+        .map(|options| {
+            options
+                .get("cap")
+                .and_then(Value::as_u64)
+                .and_then(|cap| u32::try_from(cap).ok())
+                .ok_or_else(|| "json_paths has no cap".to_string())
+        })
+        .transpose()?;
     let metadata = keys
         .get("metadata")
         .and_then(Value::as_object)
@@ -1050,6 +1101,7 @@ fn field_from_json(json: &Value) -> Result<FieldDef, String> {
         nullable,
         index,
         converting_from,
+        json_paths,
         metadata,
     })
 }
@@ -1108,8 +1160,10 @@ pub fn strip_field_ids(batch: arrow_array::RecordBatch) -> arrow_array::RecordBa
 /// `field` with `id` stamped under [`FIELD_ID_META_KEY`], other metadata
 /// kept.
 pub fn with_field_id(field: &Field, id: FieldId) -> Field {
-    let mut metadata: HashMap<String, String> = field.metadata().clone();
-    metadata.insert(FIELD_ID_META_KEY.to_string(), id.to_string());
+    let metadata = field
+        .metadata()
+        .clone()
+        .with(FIELD_ID_META_KEY, id.to_string());
     field.clone().with_metadata(metadata)
 }
 
@@ -1539,9 +1593,50 @@ mod tests {
 /// Derived from the file once, when it is built, and carried on its
 /// manifest entry so that deciding whether the file matches the table
 /// never needs the file's footer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct PhysicalSchema {
+    /// Their ids never change once built: `by_id` indexes them on the first
+    /// lookup.
     columns: Vec<PhysicalColumn>,
+    by_id: IdIndex,
+}
+
+impl fmt::Debug for PhysicalSchema {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhysicalSchema")
+            .field("columns", &self.columns)
+            .finish()
+    }
+}
+
+/// Each field id's first position in a [`PhysicalSchema`]'s columns, sorted
+/// by id, built on the first lookup of a schema of at least
+/// [`INDEX_FROM_COLUMNS`] columns: 8 bytes a column carrying an id, kept
+/// with the schema on its manifest entry. A narrower schema holds no cell,
+/// so it pays one word, not a cell it never fills: a table's files can
+/// carry thousands of distinct schemas. Derived state: two schemas with
+/// the same columns are equal whatever each has built, and a clone builds
+/// its own.
+struct IdIndex(Option<Box<OnceLock<Box<[(FieldId, u32)]>>>>);
+
+impl IdIndex {
+    /// The cell a schema of `n_columns` looks ids up through, none below
+    /// [`INDEX_FROM_COLUMNS`].
+    fn for_columns(n_columns: usize) -> Self {
+        Self((n_columns >= INDEX_FROM_COLUMNS).then(Box::default))
+    }
+}
+
+impl Clone for IdIndex {
+    fn clone(&self) -> Self {
+        Self(self.0.as_ref().map(|_| Box::default()))
+    }
+}
+
+impl PartialEq for IdIndex {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// One stored column of a superfile.
@@ -1576,14 +1671,17 @@ const PHYSICAL_KIND_META_KEY: &str = "infino:physical";
 impl PhysicalSchema {
     /// A physical schema of exactly `columns`, in file order.
     pub fn new(columns: Vec<PhysicalColumn>) -> Self {
-        Self { columns }
+        Self {
+            by_id: IdIndex::for_columns(columns.len()),
+            columns,
+        }
     }
 
     /// The physical schema a stored Arrow schema (a superfile's
     /// `ARROW:schema`, or the builder's schema that wrote it) describes.
     pub fn of_stored_schema(schema: &Schema) -> Self {
-        Self {
-            columns: schema
+        Self::new(
+            schema
                 .fields()
                 .iter()
                 .map(|f| PhysicalColumn {
@@ -1593,12 +1691,27 @@ impl PhysicalSchema {
                     kind: PhysicalKind::Stored,
                 })
                 .collect(),
-        }
+        )
     }
 
     /// The column with field id `id`, if the file holds one.
     pub fn column_by_id(&self, id: FieldId) -> Option<&PhysicalColumn> {
-        self.columns.iter().find(|c| c.id == Some(id))
+        let Some(cell) = &self.by_id.0 else {
+            return self.columns.iter().find(|c| c.id == Some(id));
+        };
+        let by_id = cell.get_or_init(|| {
+            // Positions are kept as u32: no schema reaches 4 billion columns.
+            debug_assert!(u32::try_from(self.columns.len()).is_ok());
+            let mut at: Vec<(FieldId, u32)> = (self.columns.iter().enumerate())
+                .filter_map(|(i, c)| Some((c.id?, i as u32)))
+                .collect();
+            // A stable sort keeps each id's first column ahead of its repeats.
+            at.sort_by_key(|&(id, _)| id);
+            at.dedup_by_key(|&mut (id, _)| id);
+            at.into_boxed_slice()
+        });
+        let i = by_id.binary_search_by_key(&id, |&(id, _)| id).ok()?;
+        Some(&self.columns[by_id[i].1 as usize])
     }
 
     /// The column named `name`, if the file holds one.
@@ -1630,33 +1743,32 @@ impl PhysicalSchema {
                 }
             }
         }
-        if let Some(vec) = reader.vec() {
-            for col in vec.vector_columns_config() {
-                columns.push(PhysicalColumn {
-                    name: col.name.clone(),
-                    id: col.field_id,
-                    data_type: DataType::FixedSizeList(
-                        Arc::new(Field::new("item", DataType::Float32, false)),
-                        col.dim as i32,
-                    ),
-                    kind: PhysicalKind::Vector,
-                });
-            }
+        for (name, id, dim) in reader.vector_column_shapes() {
+            columns.push(PhysicalColumn {
+                name: name.to_owned(),
+                id,
+                data_type: DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Float32, false)),
+                    dim as i32,
+                ),
+                kind: PhysicalKind::Vector,
+            });
         }
-        Self { columns }.resolved(legacy)
+        Self::new(columns).resolved(legacy)
     }
 
     /// This schema with every column that carries no id given the id its
     /// name resolves to through `legacy`: a file written before ids names
     /// its columns by their creation names, and once resolved here the
     /// manifest entry carries ids for it like any other file's.
-    pub fn resolved(mut self, legacy: &LegacyNames) -> Self {
-        for column in &mut self.columns {
+    pub fn resolved(self, legacy: &LegacyNames) -> Self {
+        let mut columns = self.columns;
+        for column in &mut columns {
             if column.id.is_none() {
                 column.id = legacy.resolve(&column.name);
             }
         }
-        self
+        Self::new(columns)
     }
 
     /// Arrow IPC bytes of the stored schema this describes, the form the
@@ -1920,5 +2032,83 @@ mod metadata_tests {
             Some(&"{\"model\":\"m\"}".to_string()),
             "and hands it back on the Arrow schema a consumer reads"
         );
+    }
+}
+
+#[cfg(test)]
+mod physical_tests {
+    use std::ptr::from_ref;
+
+    use super::*;
+
+    /// Ids of the columns that pad a schema past [`INDEX_FROM_COLUMNS`], clear
+    /// of the ids the tests look up.
+    const FILLER_IDS_FROM: u32 = 1_000;
+
+    fn column(name: &str, id: Option<u32>) -> PhysicalColumn {
+        PhysicalColumn {
+            name: name.to_string(),
+            id: id.map(FieldId),
+            data_type: DataType::Int64,
+            kind: PhysicalKind::Stored,
+        }
+    }
+
+    /// Looking a column up by id finds what a scan of the columns finds, on
+    /// a narrow schema and on one wide enough to be indexed: the first column
+    /// carrying the id, none for an id no column carries, in a clone of a
+    /// schema already looked up, and after `resolved` the ids it gave, even
+    /// when the schema was looked up before. Building the index changes
+    /// neither equality nor the bytes.
+    #[test]
+    fn column_by_id_finds_what_a_scan_finds() {
+        let ts = Arc::new(TableSchema::from_user_schema(&Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("b", DataType::Int64, true),
+        ])));
+        let legacy = LegacyNames::new(ts, "_id");
+        let narrow = vec![
+            column("x", Some(7)),
+            column("a", None),
+            column("y", Some(7)),
+            column("_id", None),
+            column("z", Some(3)),
+        ];
+        let filler = (narrow.len()..INDEX_FROM_COLUMNS).map(|i| {
+            let id = u32::try_from(i).expect("small") + FILLER_IDS_FROM;
+            column(&format!("f{i}"), Some(id))
+        });
+        let wide = narrow.iter().cloned().chain(filler).collect();
+        let scan = |p: &PhysicalSchema, id: FieldId| {
+            p.columns().iter().find(|c| c.id == Some(id)).map(from_ref)
+        };
+        let at = |p: &PhysicalSchema, id: FieldId| p.column_by_id(id).map(from_ref);
+        let ids = [0, 1, 2, 3, 7, 8, FILLER_IDS_FROM + 10, FieldId::ID_COLUMN.0].map(FieldId);
+        for columns in [narrow, wide] {
+            let physical = PhysicalSchema::new(columns);
+            let fresh = physical.clone();
+            for id in ids {
+                assert_eq!(at(&physical, id), scan(&physical, id), "{id:?}");
+            }
+            let wide_enough = physical.columns().len() >= INDEX_FROM_COLUMNS;
+            let built = physical.by_id.0.as_ref().and_then(|cell| cell.get());
+            assert_eq!(built.is_some(), wide_enough);
+            assert_eq!(physical, fresh);
+            assert_eq!(physical.to_ipc(), fresh.to_ipc());
+            let cloned = physical.clone();
+            for id in ids {
+                assert_eq!(at(&cloned, id), scan(&cloned, id), "{id:?}");
+            }
+
+            let resolved = physical.resolved(&legacy);
+            assert_eq!(
+                resolved.column_by_id(FieldId(1)).map(|c| c.name.as_str()),
+                Some("a")
+            );
+            for id in ids {
+                assert_eq!(at(&resolved, id), scan(&resolved, id), "{id:?}");
+            }
+            assert_eq!(resolved, fresh.resolved(&legacy));
+        }
     }
 }

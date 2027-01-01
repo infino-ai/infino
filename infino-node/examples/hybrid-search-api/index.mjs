@@ -25,7 +25,7 @@
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
-import { connect, IndexSpec } from "infino";
+import { connect, IndexSpec } from "@infino-ai/infino";
 import { pipeline } from "@huggingface/transformers";
 import { SAMPLE_CATALOG } from "./sample-catalog.mjs";
 

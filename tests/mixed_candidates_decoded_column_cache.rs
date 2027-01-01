@@ -30,9 +30,9 @@ const KEPT_BYTES: u64 = 64 * 1024 * 1024;
 /// Rows in each superfile.
 const ROWS: i64 = 5_000;
 
-/// Rows of the first superfile holding `x`: few enough for the index to
-/// select them.
-const SPARSE: i64 = 100;
+/// Rows of the first superfile holding `x`: under 1% of it, few enough for
+/// the index to select them.
+const SPARSE: i64 = 40;
 
 /// Rows of the second superfile holding `x`: more than half of it, so the
 /// index does not select them and the superfile is read whole.

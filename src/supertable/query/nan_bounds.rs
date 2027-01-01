@@ -51,8 +51,10 @@ use parquet::{
     basic::{LogicalType, Type as PhysicalType},
     errors::Result as ParquetResult,
     file::{
-        metadata::{ParquetMetaData, ParquetMetaDataBuilder, RowGroupMetaData},
-        page_index::column_index::ColumnIndexMetaData,
+        metadata::{
+            ParquetMetaData, ParquetMetaDataBuilder, RowGroupMetaData,
+            page_index::{PageIndexBuilder, PageIndexProvider},
+        },
         statistics::{Statistics, ValueStatistics},
     },
     schema::types::ColumnDescriptor,
@@ -128,28 +130,39 @@ pub(crate) fn without_nan_blind_bounds(
         .iter()
         .map(|row_group| without_chunk_bounds(row_group, blind))
         .collect::<ParquetResult<Vec<_>>>()?;
-    let column_index = meta.column_index().map(|row_groups| {
-        row_groups
-            .iter()
-            .map(|columns| {
-                columns
-                    .iter()
-                    .enumerate()
-                    .map(|(leaf, index)| match blind(leaf).any() {
-                        true => ColumnIndexMetaData::NONE,
-                        false => index.clone(),
-                    })
-                    .collect()
-            })
-            .collect()
-    });
+    let page_index = meta
+        .page_index()
+        .map(|index| without_page_bounds(index.as_ref(), &meta, |leaf| blind(leaf).any()))
+        .transpose()?;
     Ok(Arc::new(
         ParquetMetaDataBuilder::new(meta.file_metadata().clone())
             .set_row_groups(row_groups)
-            .set_column_index(column_index)
-            .set_offset_index(meta.offset_index().cloned())
+            .set_page_index(page_index)
             .build(),
     ))
+}
+
+/// A copy of `index` without the page bounds of the leaves `blind` names: a
+/// leaf with no column index is read without page pruning, as a file written
+/// without page statistics is. Offset indexes are kept whole.
+fn without_page_bounds(
+    index: &dyn PageIndexProvider,
+    meta: &ParquetMetaData,
+    blind: impl Fn(usize) -> bool,
+) -> ParquetResult<Arc<dyn PageIndexProvider>> {
+    let leaves = meta.file_metadata().schema_descr().num_columns();
+    let mut copy = PageIndexBuilder::try_new(meta.num_row_groups(), leaves)?;
+    for group in 0..meta.num_row_groups() {
+        for leaf in 0..leaves {
+            if let Some(offsets) = index.offset_index(group, leaf) {
+                copy.try_put_offset_index(offsets.clone(), group, leaf)?;
+            }
+            if let Some(bounds) = index.column_index(group, leaf).filter(|_| !blind(leaf)) {
+                copy.try_put_column_index(bounds.clone(), group, leaf)?;
+            }
+        }
+    }
+    Ok(Arc::new(copy.try_build()?))
 }
 
 /// A copy of `row_group` whose column chunks lose the bounds `blind` gives
@@ -385,8 +398,8 @@ mod tests {
 
     /// Whether `meta` bounds `leaf`'s pages.
     fn page_bounds(meta: &ParquetMetaData, leaf: usize) -> bool {
-        meta.column_index()
-            .is_some_and(|index| !matches!(index[0][leaf], ColumnIndexMetaData::NONE))
+        meta.page_index()
+            .is_some_and(|index| index.column_index(0, leaf).is_some())
     }
 
     /// A float column the manifest bounds by numbers keeps its footer
@@ -441,7 +454,15 @@ mod tests {
             assert_eq!(row_group.num_rows(), original.num_rows());
             assert_eq!(row_group.ordinal(), original.ordinal());
             assert_eq!(row_group.file_offset(), original.file_offset());
-            assert_eq!(blind.offset_index(), meta.offset_index());
+            let leaves = meta.file_metadata().schema_descr().num_columns();
+            for group in 0..meta.num_row_groups() {
+                for leaf in 0..leaves {
+                    assert_eq!(
+                        blind.page_index().and_then(|i| i.offset_index(group, leaf)),
+                        meta.page_index().and_then(|i| i.offset_index(group, leaf)),
+                    );
+                }
+            }
             assert_eq!(blind.file_metadata(), meta.file_metadata());
         }
     }

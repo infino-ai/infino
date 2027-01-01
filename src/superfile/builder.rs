@@ -67,13 +67,13 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    fmt,
+    fmt, fs,
     io::{self, BufReader, BufWriter, Cursor, Error, Read, Seek, SeekFrom, Write},
     iter,
     ops::Range,
     path::{Path, PathBuf},
     str::from_utf8,
-    sync::{Arc, Condvar, Mutex, PoisonError, mpsc::sync_channel},
+    sync::{Arc, Condvar, Mutex, PoisonError, atomic::Ordering, mpsc::sync_channel},
     thread,
     time::{Duration, Instant},
 };
@@ -97,11 +97,12 @@ use rayon::{join, prelude::*};
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
 use tempfile::NamedTempFile;
-use tracing::{info, warn};
+use tracing::{Span, info, warn};
 
 pub use crate::superfile::vector::builder::VectorConfig;
 use crate::{
     config::{global, scratch_root},
+    memory::{Charge, ConnectionMemoryBudget},
     superfile::{
         BuildError, FtsError, ReadError, SuperfileReader,
         format::{
@@ -113,6 +114,7 @@ use crate::{
                 splice_index_streams_to,
             },
             kv,
+            vec::STABLE_ID_BYTES,
         },
         fts::{
             analysis::{
@@ -121,40 +123,58 @@ use crate::{
             },
             bm25,
             builder::{FrozenLanes, FtsBuilder, LaneView, TermHeadSink},
+            json_path::JsonPathTokenizer,
+            list_terms::{each_list_element, is_string_list, list_index_refusal},
             reader::{ColumnLengthStats, ColumnMeta, FtsReader},
-            reorder::{BisectParams, ForwardIndex, bisect_order_reported, orient_shorter_first},
+            reorder::{
+                BisectParams, ForwardIndex, as_atomic, bisect_order_reported, orient_shorter_first,
+            },
             sorted_merge::SortedInput,
         },
         id_space::{FtsDocId, RowId},
         ids::{self, PackedIdEncoder, PackedIdOutput},
+        json_paths::{self, JsonPathsColumn, PathsRegion},
         range::{self, KeyKind, RangeColumnSpec},
         reader::{KeptRead, KeptRows, interleave_rows},
         stats::SuperfileStats,
         vector::{
             builder::{
                 MultiCellSubsectionSource, VectorBuilder,
-                build_merged_subsection_from_materialized_in, finish_multi_cell_blob_to,
+                build_merged_subsection_from_spilled_materialized, finish_merged_cells_to,
+                finish_multi_cell_blob_to,
             },
             cell_posting::{CellPostingBuilder, MaterializedIvfRow},
             distance::Metric,
             ivf_merge::{
                 MergedIvfSubsection, Sq8IvfMergeInput, effective_fine_n_cent,
                 merge_sq8_ivf_subsections, merge_sq8_ivf_subsections_from_parsed,
-                stable_ids_in_merged_local_order,
+                splice_compatible, splice_shared_clusters, stable_ids_in_merged_local_order,
             },
             layout::VectorLayout,
+            quant::BitQuantizer,
             reader::{ColumnReader, VectorReader},
             rerank_codec::RerankCodec,
+            spill::MaterializedRowSpillWriter,
         },
     },
-    supertable::schema::{FieldId, field_id_of, map::FileSchemaMap, with_field_id},
+    supertable::{
+        reader_cache::disk::mmap_temp_file_bytes,
+        schema::{FieldId, field_id_of, map::FileSchemaMap, with_field_id},
+    },
     utils::{
-        names::positions_by_name,
+        names::{first_positions, positions_by_name},
         nulls::{null_row_bytes, share_null_columns},
         terms::validate_column_name,
         trace::{detail_span, record},
     },
 };
+
+/// Rows of a cell decoded at once while it is read to be reclustered.
+const RECLUSTER_PIECE_ROWS: usize = 16_384;
+
+/// Live rows of the cells one merge works on at once. A cell holds memory for
+/// each of its rows while it merges, so this bounds what the group holds.
+pub(crate) const PARALLEL_MERGE_MAX_ROWS: usize = 16_000_000;
 
 /// Merges below this many surviving documents keep arrival order: a
 /// corpus this small has short gaps already and nothing to regroup.
@@ -314,6 +334,9 @@ struct DecodedBytes {
 #[derive(Default)]
 struct DecodedBytesState {
     in_flight: u64,
+    /// The most `in_flight` has reached, charged to the merge's budget: a
+    /// high-water, so the charge does not move down and up with each batch.
+    held: Charge,
     closed: bool,
     /// The takers parked on the bound, so a test can tell one is waiting.
     #[cfg(test)]
@@ -321,9 +344,13 @@ struct DecodedBytesState {
 }
 
 impl DecodedBytes {
-    fn new(limit: u64) -> Self {
+    /// A bound of `limit`, charging what is in flight to `budget`.
+    fn new(limit: u64, budget: Option<&Arc<ConnectionMemoryBudget>>) -> Self {
         Self {
-            state: Mutex::default(),
+            state: Mutex::new(DecodedBytesState {
+                held: Charge::on(budget),
+                ..DecodedBytesState::default()
+            }),
             changed: Condvar::new(),
             limit,
         }
@@ -354,10 +381,12 @@ impl DecodedBytes {
             return false;
         }
         state.in_flight = state.in_flight.saturating_add(bytes);
+        state.charge();
         true
     }
 
-    /// Give back `bytes` of a batch that has been encoded.
+    /// Give back `bytes` of a batch that has been encoded. The charge, a
+    /// high-water, stays.
     fn give_back(&self, bytes: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.in_flight = state.in_flight.saturating_sub(bytes);
@@ -388,6 +417,14 @@ impl DecodedBytes {
     }
 }
 
+impl DecodedBytesState {
+    /// Charge what is in flight now, if more than ever before.
+    fn charge(&mut self) {
+        self.held
+            .at_least(usize::try_from(self.in_flight).unwrap_or(usize::MAX));
+    }
+}
+
 /// A decoded batch on its way from a merge's decoder to its encoder: the
 /// rows, their stats, and what they decode to, by
 /// [`decoded_bytes`].
@@ -411,6 +448,7 @@ impl Drop for CloseOnDrop<'_> {
 /// them. The first error, the decoder's or `consume`'s, ends both.
 fn decode_alongside<I>(
     ahead_bytes: u64,
+    budget: Option<&Arc<ConnectionMemoryBudget>>,
     decode: impl FnOnce() -> Result<I, BuildError> + Send,
     stats_of: impl Fn(&RecordBatch) -> Result<SuperfileStats, BuildError> + Send,
     mut consume: impl FnMut(RecordBatch, SuperfileStats, Duration) -> Result<(), BuildError>,
@@ -418,7 +456,7 @@ fn decode_alongside<I>(
 where
     I: Iterator<Item = Result<RecordBatch, BuildError>>,
 {
-    let in_flight = DecodedBytes::new(ahead_bytes);
+    let in_flight = DecodedBytes::new(ahead_bytes, budget);
     let (sender, decoded) = sync_channel::<DecodedBatch>(DECODED_BATCHES_AHEAD);
     thread::scope(|scope| -> Result<(), BuildError> {
         // Owned here, so a consume that fails drops them on the way out:
@@ -646,6 +684,86 @@ fn reorder_plan(
         terms_per_doc,
         chunk_docs: n_docs.div_ceil(runs.max(1)),
     })
+}
+
+/// Bytes a run's forward index takes, estimated before it is built from the terms it copies and
+/// each doc's start. Its renumbering table is sized by term ids, known only once it is built.
+fn forward_index_estimate(docs: &[&[u32]]) -> usize {
+    let postings: usize = docs.iter().map(|doc| doc.len()).sum();
+    (postings + docs.len() + 1) * size_of::<u32>()
+}
+
+/// A run's forward index over `docs`, with `held` charging `run_held` and the index: its
+/// estimate while it is built, then at least what the built index holds.
+fn charged_forward_index(docs: &[&[u32]], run_held: usize, held: &mut Charge) -> ForwardIndex {
+    held.to(run_held + forward_index_estimate(docs));
+    let fwd = ForwardIndex::from_docs(docs);
+    held.at_least(run_held + fwd.bytes_with_renumbering());
+    fwd
+}
+
+/// What a merge holds to place its rows in the output: each row's doc id there, each column's
+/// doc lengths, and the charges for them.
+struct ReorderMaps {
+    /// Each row's doc id in the output, when the merge sets one.
+    new_of_row: Option<Vec<u32>>,
+    /// Each column's doc lengths, scattered into place when the merge sets doc ids.
+    out_lengths: Vec<Vec<u32>>,
+    /// The maps and the rows they map, given back where they are freed, before the finish.
+    held: Charge,
+    /// The order, which the blob keeps as its doc map through the finish.
+    order_held: Charge,
+}
+
+/// The maps of a merge over `rows_of` that sets doc ids, given `Some` chosen `order` (itself
+/// `None` for arrival order), or `None` for one that keeps them, charged to `budget`.
+fn reorder_maps(
+    order: Option<&Option<Vec<u32>>>,
+    n_out_docs: u32,
+    n_fts_columns: u32,
+    rows_of: &[Vec<Option<RowId>>],
+    budget: Option<&Arc<ConnectionMemoryBudget>>,
+) -> ReorderMaps {
+    // The inverse, which is what the per-input remap needs: the doc id a row is stored under.
+    // Without a chosen order a row is stored under its own number.
+    let new_of_row: Option<Vec<u32>> = order.map(|order| match order {
+        Some(order) => {
+            let mut inv = vec![0u32; order.len()];
+            for (new_id, &row) in order.iter().enumerate() {
+                inv[row as usize] = new_id as u32;
+            }
+            inv
+        }
+        None => (0..n_out_docs).collect(),
+    });
+    let order_held = Charge::of(budget, || {
+        order.and_then(Option::as_ref).map_or(0, Vec::capacity) * size_of::<u32>()
+    });
+    // Doc lengths are scattered rather than appended when the order moves, so they are
+    // collected per column and pushed once.
+    let out_lengths: Vec<Vec<u32>> = match new_of_row.is_some() {
+        true => (0..n_fts_columns)
+            .map(|_| vec![0u32; n_out_docs as usize])
+            .collect(),
+        false => Vec::new(),
+    };
+    let held = Charge::of(budget, || {
+        let lengths: usize = out_lengths.iter().map(Vec::capacity).sum();
+        let rows: usize = rows_of.iter().map(Vec::capacity).sum();
+        (new_of_row.as_ref().map_or(0, Vec::capacity) + lengths) * size_of::<u32>()
+            + rows * size_of::<Option<RowId>>()
+    });
+    ReorderMaps {
+        new_of_row,
+        out_lengths,
+        held,
+        order_held,
+    }
+}
+
+/// Charge the decoded rows of `batches` to a merge's `budget` while they are held.
+fn charge_rows(budget: Option<&Arc<ConnectionMemoryBudget>>, batches: &[RecordBatch]) -> Charge {
+    Charge::of(budget, || batches.iter().map(decoded_bytes).sum())
 }
 
 /// What the term picking knows about one output row: how many of its
@@ -896,12 +1014,12 @@ fn term_bucket(term: &[u8]) -> u32 {
 /// first `n_fts_columns` text columns, where `rows_by_blob[i][doc]` is
 /// `Some` for the documents of input `i` the merge keeps.
 ///
-/// The inputs are counted side by side, each thread into its own table,
-/// and the tables summed: counts come out the same in any order. An input
-/// that keeps every document contributes each term's stored count, read
-/// from the term's header, so no posting is decoded for it; one that
-/// drops documents has its postings walked, since only the surviving ones
-/// count.
+/// The inputs are counted side by side into one shared table, so a merge
+/// holds a single table however many threads count, and the counts come
+/// out the same in any order. An input that keeps every document
+/// contributes each term's stored count, read from the term's header, so
+/// no posting is decoded for it; one that drops documents has its postings
+/// walked, since only the surviving ones count.
 fn term_document_counts<T: Sync>(
     readers: &[(Arc<SuperfileReader>, Option<Arc<RoaringBitmap>>)],
     rows_by_blob: &[Vec<Option<T>>],
@@ -913,45 +1031,55 @@ fn term_document_counts<T: Sync>(
             "fts merge: counting terms for the document order failed: {e}"
         )))
     };
+    let mut counts = vec![0u32; n_buckets];
+    let df = as_atomic(&mut counts);
     readers
         .par_iter()
         .zip(rows_by_blob.par_iter())
-        .try_fold(
-            || vec![0u32; n_buckets],
-            |mut df, ((reader, _), rows)| -> Result<Vec<u32>, BuildError> {
-                let fts = reader.fts().ok_or(BuildError::BatchReadError)?;
-                let keeps_every_doc = rows.iter().all(Option::is_some);
-                for column_id in 0..n_fts_columns {
-                    match keeps_every_doc {
-                        true => fts.for_each_term_df(
-                            column_id,
-                            |term| Some(term_bucket(term)),
-                            |&t, term_df| df[t as usize] += term_df,
-                        ),
-                        false => fts.for_each_term_doc(
+        .try_for_each(|((reader, _), rows)| -> Result<(), BuildError> {
+            let fts = reader.fts().ok_or(BuildError::BatchReadError)?;
+            let keeps_every_doc = rows.iter().all(Option::is_some);
+            for column_id in 0..n_fts_columns {
+                match keeps_every_doc {
+                    true => fts.for_each_term_df(
+                        column_id,
+                        |term| Some(term_bucket(term)),
+                        |&t, term_df| {
+                            df[t as usize].fetch_add(term_df, Ordering::Relaxed);
+                        },
+                    ),
+                    false => {
+                        // A term's postings arrive together, so runs of one bucket
+                        // are summed before one shared add.
+                        let mut pending: Option<(u32, u32)> = None;
+                        let walked = fts.for_each_term_doc(
                             column_id,
                             |term| Some(term_bucket(term)),
                             |&t, local_doc| {
-                                if rows[local_doc as usize].is_some() {
-                                    df[t as usize] += 1;
+                                if rows[local_doc as usize].is_none() {
+                                    return;
+                                }
+                                match &mut pending {
+                                    Some((bucket, n)) if *bucket == t => *n += 1,
+                                    _ => {
+                                        if let Some((bucket, n)) = pending.replace((t, 1)) {
+                                            df[bucket as usize].fetch_add(n, Ordering::Relaxed);
+                                        }
+                                    }
                                 }
                             },
-                        ),
+                        );
+                        if let Some((bucket, n)) = pending {
+                            df[bucket as usize].fetch_add(n, Ordering::Relaxed);
+                        }
+                        walked
                     }
-                    .map_err(count_failed)?;
                 }
-                Ok(df)
-            },
-        )
-        .try_reduce(
-            || vec![0u32; n_buckets],
-            |mut a, b| {
-                for (x, y) in a.iter_mut().zip(&b) {
-                    *x += y;
-                }
-                Ok(a)
-            },
-        )
+                .map_err(count_failed)?;
+            }
+            Ok(())
+        })?;
+    Ok(counts)
 }
 
 /// How many documents carry a term set no other document carries, for the
@@ -1297,11 +1425,20 @@ pub struct BuilderOptions {
     /// `None` outside compaction, where there is no run to honour and the
     /// configured value is the only one there is.
     pub(crate) merge_input_mb: Option<u64>,
+    /// The connection's memory budget, which a compaction merge charges the
+    /// buffers it holds to, as it holds them. `None` outside compaction.
+    pub(crate) merge_budget: Option<Arc<ConnectionMemoryBudget>>,
     /// Range-indexed columns, by name: each must be a stored scalar column
     /// of `schema` of a type [`KeyKind::of`] keys. The superfile carries a
     /// range index region over them (`superfile::range`), built from the
     /// rows as the Parquet body stores them. May be empty.
     pub(crate) range_columns: Vec<String>,
+    /// Columns whose JSON paths the superfile stores typed, by name, each
+    /// with the most paths it types: each must be a stored text column of
+    /// `schema`. The superfile carries the typed JSON paths region over them
+    /// (`superfile::json_paths`), built from the rows as the Parquet body
+    /// stores them. May be empty.
+    pub(crate) json_paths: Vec<(String, usize)>,
     /// Finish on the calling thread alone: no join or parallel encode
     /// inside the pool. Set for a build that is itself one of many pool
     /// tasks running side by side, such as a piece of an append, where a
@@ -1466,6 +1603,7 @@ pub(crate) fn with_raw_id_sidecar_from_self(bytes: &bytes::Bytes) -> bytes::Byte
         raw_ids.as_slice(),
         raw_ids.len() as u64,
         RangeStream::none(),
+        PathsRegion::none(),
         &kvs,
         &mut out,
     )
@@ -1513,7 +1651,9 @@ impl BuilderOptions {
             schema_id: 1,
             field_ids_outside_schema: HashMap::new(),
             merge_input_mb: None,
+            merge_budget: None,
             range_columns: Vec::new(),
+            json_paths: Vec::new(),
             finish_serial: false,
             scratch: None,
             body_omits: HashSet::new(),
@@ -1538,19 +1678,51 @@ impl BuilderOptions {
         self
     }
 
+    /// Store typed JSON paths for `columns`, each with its cap (see
+    /// [`BuilderOptions::json_paths`]).
+    pub(crate) fn with_json_paths(mut self, columns: Vec<(String, usize)>) -> Self {
+        self.json_paths = columns;
+        self
+    }
+
+    /// The typed-paths columns as the region builder takes them, those of
+    /// them `schema` holds: each with its field id and cap.
+    fn json_paths_columns_in(&self, schema: &Schema) -> Vec<JsonPathsColumn> {
+        self.json_paths
+            .iter()
+            .filter(|(name, _)| schema.index_of(name).is_ok())
+            .filter_map(|(name, cap)| {
+                Some(JsonPathsColumn {
+                    name: name.clone(),
+                    field_id: self.field_id_of_column(name)?.0,
+                    cap: *cap,
+                })
+            })
+            .collect()
+    }
+
     /// The range-indexed columns as the region builder takes them: each
     /// with its field id and key kind, named as the table names it. A
     /// column whose type has no key is left out: there is nothing to index.
     /// Resolved against the rows a region is built from by
     /// [`range_specs_in`].
     fn range_column_specs(&self) -> Vec<RangeColumnSpec> {
+        let fields = self.schema.fields();
+        // Each name is found where `field_with_name` finds it, the first of
+        // it: only a wanted list equal to the schema's names takes the
+        // in-order shortcut, and a range list never repeats a column.
+        let at = positions_by_name(
+            self.range_columns.iter().map(String::as_str),
+            fields.iter().map(|f| f.name().as_str()),
+        );
         self.range_columns
             .iter()
-            .filter_map(|name| {
-                let field = self.schema.field_with_name(name).ok()?;
+            .zip(at.iter())
+            .filter_map(|(name, at)| {
+                let field = &fields[at?];
                 Some(RangeColumnSpec {
                     name: name.clone(),
-                    field_id: self.field_id_of_column(name)?.0,
+                    field_id: self.field_id_with(name, Some(field))?.0,
                     kind: KeyKind::of(field.data_type())?,
                 })
             })
@@ -1562,6 +1734,13 @@ impl BuilderOptions {
     /// configured value.
     pub(crate) fn with_merge_input_mb(mut self, mb: Option<u64>) -> Self {
         self.merge_input_mb = mb;
+        self
+    }
+
+    /// Charge the merge's buffers to `budget` (see
+    /// [`BuilderOptions::merge_budget`]).
+    pub(crate) fn with_merge_budget(mut self, budget: Arc<ConnectionMemoryBudget>) -> Self {
+        self.merge_budget = Some(budget);
         self
     }
 
@@ -1586,6 +1765,7 @@ impl BuilderOptions {
             encode_groups_together: !self.finish_serial,
             held_group_bytes: HELD_GROUP_BYTES,
             scratch: self.scratch_dir(),
+            budget: self.merge_budget.clone(),
         }
     }
 
@@ -1613,15 +1793,19 @@ impl BuilderOptions {
     /// The field id of `column`: the one recorded for a column outside
     /// the schema, else the one stamped on the schema's field.
     pub(crate) fn field_id_of_column(&self, column: &str) -> Option<FieldId> {
+        // Not arrow's `field_with_name`: its error for a column the schema
+        // does not hold spells out every column that it does.
+        let field = self.schema.fields().find(column).map(|(_, f)| f.as_ref());
+        self.field_id_with(column, field)
+    }
+
+    /// The field id of `column`, whose field in the schema is `field`: an id
+    /// recorded outside the schema first, else the field's own.
+    fn field_id_with(&self, column: &str, field: Option<&Field>) -> Option<FieldId> {
         self.field_ids_outside_schema
             .get(column)
             .copied()
-            .or_else(|| {
-                self.schema
-                    .field_with_name(column)
-                    .ok()
-                    .and_then(field_id_of)
-            })
+            .or_else(|| field.and_then(field_id_of))
     }
 
     /// Lower each FTS column's carried analysis revision to the lowest
@@ -1946,11 +2130,12 @@ impl BuilderOptions {
             .unwrap_or_default();
         let own: Vec<&FtsConfig> = self.text_columns().collect();
         let mut matched = 0usize;
-        for own in &own {
-            let Some(other) = remote.iter().find(|other| self.same_fts_column(own, other)) else {
+        let matching = self.fts_columns_matching(&own, &remote);
+        for (config, at) in own.iter().zip(matching) {
+            let Some(at) = at else {
                 continue;
             };
-            check_fts_column_pair(own, other)?;
+            check_fts_column_pair(config, remote[at])?;
             matched += 1;
         }
         if matched == own.len() && matched == remote.len() {
@@ -1958,6 +2143,43 @@ impl BuilderOptions {
         } else {
             Ok(FtsCarry::Reanalyze)
         }
+    }
+
+    /// For each of `own`, the place in `remote` of the first column that is
+    /// the same one ([`Self::same_fts_column`]).
+    ///
+    /// Each list and the schema are read once. Tested pair by pair, with the
+    /// schema searched for every pair, the work grows with the cube of the
+    /// table's width: a merge of 60 one-row files took 0.8 s over 200 columns
+    /// and 4.4 s over 400, with their updates waiting on it.
+    fn fts_columns_matching(
+        &self,
+        own: &[&FtsConfig],
+        remote: &[&ColumnMeta],
+    ) -> Vec<Option<usize>> {
+        let fields = columns_by_name(&self.schema);
+        let mut by_id: HashMap<FieldId, usize> = HashMap::new();
+        let mut by_name: HashMap<&str, usize> = HashMap::new();
+        let mut by_name_without_id: HashMap<&str, usize> = HashMap::new();
+        for (at, other) in remote.iter().enumerate() {
+            by_name.entry(&other.name).or_insert(at);
+            match other.field_id {
+                Some(id) => by_id.entry(id).or_insert(at),
+                None => by_name_without_id.entry(&other.name).or_insert(at),
+            };
+        }
+        own.iter()
+            .map(|own| {
+                let column = own.column.as_str();
+                match self.field_id_with(column, fields.get(column).map(|&(_, field)| field)) {
+                    Some(id) => {
+                        let named = by_name_without_id.get(column).copied();
+                        by_id.get(&id).copied().into_iter().chain(named).min()
+                    }
+                    None => by_name.get(column).copied(),
+                }
+            })
+            .collect()
     }
 
     /// The full-text columns other than the flag index.
@@ -2283,31 +2505,35 @@ impl SuperfileBuilder {
             ));
         }
 
-        // 2. Each FTS column present in the schema must be LargeUtf8. A
-        //    stored column must be present (its text both feeds the index
+        // 2. Each FTS column present in the schema must be LargeUtf8, or a
+        //    list of strings under the `keyword` analyzer without
+        //    positions. A stored column must be present (its text both feeds the index
         //    and ships in Parquet). An unstored column may be absent —
         //    that's the merge-source shape, where the stored schema never
         //    had it and its postings are carried across prebuilt; when it
         //    IS present (ingest shape) it's tokenized and then dropped
         //    from the Parquet-bound rows.
-        let mut fts_col_idxs = Vec::with_capacity(opts.fts_columns.len());
-        for fc in &opts.fts_columns {
-            let idx = match opts.schema.index_of(&fc.column) {
-                Ok(idx) => idx,
-                Err(_) if !fc.stored || opts.body_omits.contains(&fc.column) => {
-                    fts_col_idxs.push(None);
-                    continue;
-                }
-                Err(_) => return Err(BuildError::FtsColumnMissing(fc.column.clone())),
+        let fts_col_idxs = fts_column_positions(&opts.schema, &opts.fts_columns);
+        for (fc, idx) in opts.fts_columns.iter().zip(&fts_col_idxs) {
+            let idx = match *idx {
+                Some(idx) => idx,
+                None if !fc.stored || opts.body_omits.contains(&fc.column) => continue,
+                None => return Err(BuildError::FtsColumnMissing(fc.column.clone())),
             };
             let f = opts.schema.field(idx);
-            if f.data_type() != &DataType::LargeUtf8 {
+            if is_string_list(f.data_type()) {
+                if let Some(reason) = list_index_refusal(fc.analyzer, fc.positions) {
+                    return Err(BuildError::FtsListColumn {
+                        column: fc.column.clone(),
+                        reason,
+                    });
+                }
+            } else if f.data_type() != &DataType::LargeUtf8 {
                 return Err(BuildError::FtsColumnMustBeLargeUtf8 {
                     column: fc.column.clone(),
                     actual: format!("{:?}", f.data_type()),
                 });
             }
-            fts_col_idxs.push(Some(idx));
         }
 
         // The Parquet body keeps every ingest column except unstored FTS
@@ -3135,152 +3361,79 @@ impl SuperfileBuilder {
         let mut packed_cells: Vec<(u32, MergedIvfSubsection)> = Vec::new();
         let mut all_stable_ids: Vec<i128> = Vec::new();
 
-        if any_tombstones {
-            // Materialize → filter by file-local tombstone id → rebuild per cell.
-            // The fine-cluster count is re-derived from the surviving row count at
-            // rebuild time (see the build loop) so a merged cell is re-clustered
-            // to the fine-run byte target rather than inheriting a source width.
-            // Per cell: how many fragments fed it, and its surviving rows.
-            let mut by_cell: HashMap<u32, (usize, Vec<MaterializedIvfRow>)> = HashMap::new();
-            let materialize_span = detail_span!("multi_cell_merge.materialize").entered();
-            for (reader_idx, input) in inputs.iter().enumerate() {
-                let deleted = &input.deleted;
-                let Some(v) = packed[reader_idx] else {
+        // Each cell's fragments. A cell's bytes are read when its turn comes, so
+        // the merge holds one cell at a time.
+        let mut by_cell: HashMap<u32, Vec<CellFragment<'_>>> = HashMap::new();
+        for (reader_idx, input) in inputs.iter().enumerate() {
+            let Some(reader) = packed[reader_idx] else {
+                continue;
+            };
+            let superseded = superseded_per_reader.get(reader_idx);
+            let columns: Vec<&ColumnReader> = reader.vector_columns_config().collect();
+            let mut next_doc = 0u32;
+            for (slot, &cell_id) in reader.packed_cell_ids().iter().enumerate() {
+                let n_docs = columns.get(slot).ok_or(BuildError::VectorReadError)?.n_docs;
+                let first_doc = next_doc;
+                next_doc = next_doc.saturating_add(n_docs);
+                // A superseded cell's rows live in its replacement's file.
+                if superseded.is_some_and(|s| s.contains(&cell_id)) {
                     continue;
+                }
+                let deleted = input.deleted.as_deref();
+                let n_deleted =
+                    deleted.map_or(0, |d| d.range_cardinality(first_doc..next_doc)) as usize;
+                let fragment = CellFragment {
+                    reader,
+                    slot,
+                    first_doc,
+                    deleted: deleted.filter(|_| n_deleted > 0),
+                    n_live: n_docs as usize - n_deleted,
                 };
-                let superseded = superseded_per_reader.get(reader_idx);
-                let mut file_doc_base = 0u32;
-                let cell_cols: Vec<&ColumnReader> = v.vector_columns_config().collect();
-                for (ci, &cell_id) in v.packed_cell_ids().iter().enumerate() {
-                    let col = cell_cols.get(ci).ok_or(BuildError::VectorReadError)?;
-                    // A superseded cell's rows live in replacement children in
-                    // another superfile; skip them here but still advance the
-                    // file-local doc base so the tombstone bitmap stays aligned.
-                    if superseded.is_some_and(|s| s.contains(&cell_id)) {
-                        file_doc_base = file_doc_base.saturating_add(col.n_docs);
-                        continue;
-                    }
-                    let mut rows = v.materialized_cell_rows_at(ci)?;
-                    if let Some(deny) = deleted.as_ref() {
-                        rows.retain(|r| !deny.contains(file_doc_base + r.local_doc_id));
-                    }
-                    file_doc_base = file_doc_base.saturating_add(col.n_docs);
-                    if rows.is_empty() {
-                        continue;
-                    }
-                    let (fragments, cell_rows) = by_cell.entry(cell_id).or_default();
-                    *fragments += 1;
-                    cell_rows.extend(rows);
+                if fragment.n_live > 0 {
+                    by_cell.entry(cell_id).or_default().push(fragment);
                 }
             }
-            drop(materialize_span);
+        }
 
-            let mut cell_ids: Vec<u32> = by_cell.keys().copied().collect();
-            cell_ids.sort_unstable();
-            record("splice_cells", 0);
-            record("rebuild_cells", cell_ids.len());
-            for cell_id in cell_ids {
-                let (fragments, mut rows) = by_cell.remove(&cell_id).expect("cell present");
-                let _span = cell_span(cell_id, fragments, rows.len()).entered();
-                record("path", "rebuild");
-                for (i, row) in rows.iter_mut().enumerate() {
-                    row.local_doc_id = i as u32;
-                }
-                let stable_ids: Vec<i128> = rows.iter().map(|r| r.stable_id).collect();
-                let n_cent = effective_fine_n_cent(vec_cfg.dim, vec_cfg.rerank_codec, rows.len());
-                let merged = build_merged_subsection_from_materialized_in(
-                    vec_cfg.clone(),
-                    n_cent.max(1),
-                    rows,
-                    &scratch,
-                )?;
-                if stable_ids.len() != merged.n_docs as usize {
-                    return Err(BuildError::VectorSchemaMismatch(format!(
-                        "cell {cell_id}: stable_ids len {} != merged n_docs {}",
-                        stable_ids.len(),
-                        merged.n_docs
-                    )));
-                }
-                all_stable_ids.extend_from_slice(&stable_ids);
-                packed_cells.push((cell_id, merged));
-            }
-        } else {
-            // Track each cell fragment's source `(reader, column-slot)` next to
-            // its parsed merge input: fragments that agree on fine `n_cent`
-            // byte-splice, disagreeing ones re-materialize from those sources.
-            let mut by_cell: HashMap<u32, Vec<(usize, usize, Sq8IvfMergeInput)>> = HashMap::new();
-            for (reader_idx, v) in packed.iter().enumerate() {
-                let Some(v) = v else {
-                    continue;
-                };
-                let superseded = superseded_per_reader.get(reader_idx);
-                for (ci, &cell_id) in v.packed_cell_ids().iter().enumerate() {
-                    if superseded.is_some_and(|s| s.contains(&cell_id)) {
-                        continue;
-                    }
-                    let inp = v.sq8_ivf_merge_input_at(ci, 0)?;
-                    by_cell
-                        .entry(cell_id)
-                        .or_default()
-                        .push((reader_idx, ci, inp));
-                }
-            }
-
-            let mut cell_ids: Vec<u32> = by_cell.keys().copied().collect();
-            cell_ids.sort_unstable();
-            // [optmerge] per-phase split: cells taking the cheap byte-splice
-            // (I/O + memcpy) vs the full decode/re-cluster/re-encode rebuild, and
-            // the wall in each. Gated, off by default.
-            let __merge_timers = global().diagnostics.optimize_phase_timers;
-            let mut __splice_cells = 0usize;
-            let mut __rebuild_cells = 0usize;
-            let mut __splice_ns: u128 = 0;
-            let mut __rebuild_ns: u128 = 0;
-            for cell_id in cell_ids {
-                let sources = by_cell.remove(&cell_id).expect("cell present");
-                let merged_docs: usize =
-                    sources.iter().map(|(_, _, inp)| inp.n_docs as usize).sum();
-                let _span = cell_span(cell_id, sources.len(), merged_docs).entered();
+        // [optmerge] per-phase split: cells taking the cheap byte-splice
+        // (I/O + memcpy) vs the full decode/re-cluster/re-encode rebuild, and
+        // the wall in each. Gated, off by default.
+        let __merge_timers = global().diagnostics.optimize_phase_timers;
+        let mut __splice_cells = 0usize;
+        let mut __rebuild_cells = 0usize;
+        let mut __splice_ns: u128 = 0;
+        let mut __rebuild_ns: u128 = 0;
+        let merge_span = Span::current();
+        let merge_cell =
+            |cell_id: u32, sources: &[CellFragment<'_>]| -> Result<MergedCell, BuildError> {
+                let mut fragments = sources
+                    .iter()
+                    .map(|f| f.reader.sq8_ivf_merge_input_at(f.slot, 0))
+                    .collect::<Result<Vec<Sq8IvfMergeInput>, BuildError>>()?;
+                let merged_docs: usize = sources.iter().map(|f| f.n_live).sum();
+                // A cell that lost rows is reclustered: joining clusters copies every row.
+                let any_deleted = sources.iter().any(|f| f.deleted.is_some());
+                let _span = merge_span
+                    .in_scope(|| cell_span(cell_id, sources.len(), merged_docs))
+                    .entered();
                 let __mt = std::time::Instant::now();
-                let same_shape = sources
-                    .windows(2)
-                    .all(|pair| pair[0].2.n_cent == pair[1].2.n_cent);
-                // Byte-splice concatenates cluster-i with cluster-i positionally,
-                // so it emits the SOURCE fine-cluster count. That stays near the
-                // fine-run byte target only while the merged union still fits that
-                // many clusters; once the union crosses the target the spliced
-                // clusters fatten, their summary centroids drift to the blob's
-                // center of mass, and cell routing misranks (recall caps, cold
-                // reads balloon). Take the fast splice only when the union still
-                // fits the source width; otherwise fall through to the rebuild
-                // path, which re-clusters to the re-derived width. Compare
-                // against the EFFECTIVE count the build would store (byte target
-                // passed through the small-cell cap), not the raw byte target —
-                // a sub-threshold cell whose byte target exceeds the cap stores
-                // the capped count, so a raw-target gate would reject the splice
-                // and rebuild it on every compaction only to re-derive that same
-                // capped count.
-                let fits_target =
-                    effective_fine_n_cent(sources[0].2.dim, sources[0].2.rerank_codec, merged_docs)
-                        <= sources[0].2.n_cent;
-                record(
-                    "path",
-                    if same_shape && fits_target {
-                        "splice"
-                    } else {
-                        "rebuild"
-                    },
-                );
-                if same_shape && fits_target {
-                    let mut inputs: Vec<Sq8IvfMergeInput> =
-                        sources.into_iter().map(|(_, _, inp)| inp).collect();
+                let parsed: Vec<&Sq8IvfMergeInput> = fragments.iter().collect();
+                let splice = !any_deleted && splice_compatible(&parsed, merged_docs);
+                // A rebuilt cell keeps its fragments' codec: the table's own codec may
+                // be one the cell build cannot write (fp32), which hidden cells never hold.
+                let rebuild_cfg = VectorConfig {
+                    rerank_codec: parsed[0].rerank_codec,
+                    ..vec_cfg.clone()
+                };
+                record("path", if splice { "splice" } else { "rebuild" });
+                if splice {
                     let mut doc_base = 0u32;
-                    for inp in &mut inputs {
+                    for inp in &mut fragments {
                         inp.doc_id_offset = doc_base;
                         doc_base = doc_base.saturating_add(inp.n_docs);
                     }
-                    let merged = merge_sq8_ivf_subsections_from_parsed(&inputs)?;
-                    let cell_ids_col = stable_ids_in_merged_local_order(&inputs)?;
+                    let merged = merge_sq8_ivf_subsections_from_parsed(&fragments, Some(&scratch))?;
+                    let cell_ids_col = stable_ids_in_merged_local_order(&fragments)?;
                     if cell_ids_col.len() != merged.n_docs as usize {
                         return Err(BuildError::VectorSchemaMismatch(format!(
                             "cell {cell_id}: stable_ids len {} != merged n_docs {}",
@@ -3288,60 +3441,79 @@ impl SuperfileBuilder {
                             merged.n_docs
                         )));
                     }
-                    all_stable_ids.extend_from_slice(&cell_ids_col);
-                    packed_cells.push((cell_id, merged));
-                    __splice_ns += __mt.elapsed().as_nanos();
-                    __splice_cells += 1;
-                    continue;
+                    return Ok(MergedCell {
+                        merged,
+                        stable_ids: cell_ids_col,
+                        reclustered: false,
+                        took: __mt.elapsed(),
+                    });
                 }
-                // Reached when the sources disagree on fine `n_cent` (a small
-                // delta drain merging into a larger base) OR agree but their
-                // union no longer fits that width. Byte-splice is positional per
-                // cluster, so rebuild this cell from materialized rows and
-                // re-cluster to the fine-run byte target re-derived from the
-                // merged row count — same path the tombstone branch uses.
-                let mut rows: Vec<MaterializedIvfRow> = Vec::new();
-                for (reader_idx, ci, _) in sources {
-                    let v = inputs[reader_idx]
-                        .reader
-                        .vec()
-                        .ok_or(BuildError::VectorReadError)?;
-                    rows.extend(v.materialized_cell_rows_at(ci)?);
+                let joined = match any_deleted {
+                    true => None,
+                    false => splice_shared_clusters(&parsed, Some(&scratch))?,
+                };
+                if let Some((merged, cell_ids_col)) = joined {
+                    record("path", "join");
+                    return Ok(MergedCell {
+                        merged,
+                        stable_ids: cell_ids_col,
+                        reclustered: false,
+                        took: __mt.elapsed(),
+                    });
                 }
-                for (i, row) in rows.iter_mut().enumerate() {
-                    row.local_doc_id = i as u32;
+                // Reached when the sources do not share their centroids (a small
+                // delta drain merging into a larger base, or fragments trained
+                // apart) OR share them but their union no longer fits that width.
+                // Byte-splice is positional per cluster, so recluster this cell to the
+                // fine-run byte target re-derived from the merged row count.
+                let (merged, stable_ids) =
+                    recluster_cell_on_disk(rebuild_cfg, cell_id, sources, merged_docs, &scratch)?;
+                Ok(MergedCell {
+                    merged,
+                    stable_ids,
+                    reclustered: true,
+                    took: __mt.elapsed(),
+                })
+            };
+        // Cells merge in parallel, a group at a time, and are kept in cell order.
+        let mut cells: Vec<(u32, Vec<CellFragment<'_>>)> = by_cell.into_iter().collect();
+        cells.sort_unstable_by_key(|(cell_id, _)| *cell_id);
+        let live_rows = |(_, sources): &(u32, Vec<CellFragment<'_>>)| {
+            sources.iter().map(|f| f.n_live).sum::<usize>()
+        };
+        let mut rest = cells.as_slice();
+        while !rest.is_empty() {
+            let (group, after) = rest.split_at(parallel_cells(rest.iter().map(live_rows)));
+            let merged = group
+                .par_iter()
+                .map(|(cell_id, sources)| merge_cell(*cell_id, sources))
+                .collect::<Result<Vec<_>, _>>()?;
+            for ((cell_id, _), cell) in group.iter().zip(merged) {
+                all_stable_ids.extend_from_slice(&cell.stable_ids);
+                packed_cells.push((*cell_id, cell.merged));
+                match cell.reclustered {
+                    true => {
+                        __rebuild_ns += cell.took.as_nanos();
+                        __rebuild_cells += 1;
+                    }
+                    false => {
+                        __splice_ns += cell.took.as_nanos();
+                        __splice_cells += 1;
+                    }
                 }
-                let stable_ids: Vec<i128> = rows.iter().map(|r| r.stable_id).collect();
-                let n_cent = effective_fine_n_cent(vec_cfg.dim, vec_cfg.rerank_codec, rows.len());
-                let merged = build_merged_subsection_from_materialized_in(
-                    vec_cfg.clone(),
-                    n_cent.max(1),
-                    rows,
-                    &scratch,
-                )?;
-                if stable_ids.len() != merged.n_docs as usize {
-                    return Err(BuildError::VectorSchemaMismatch(format!(
-                        "cell {cell_id}: stable_ids len {} != merged n_docs {}",
-                        stable_ids.len(),
-                        merged.n_docs
-                    )));
-                }
-                all_stable_ids.extend_from_slice(&stable_ids);
-                packed_cells.push((cell_id, merged));
-                __rebuild_ns += __mt.elapsed().as_nanos();
-                __rebuild_cells += 1;
             }
-            record("splice_cells", __splice_cells);
-            record("rebuild_cells", __rebuild_cells);
-            if __merge_timers {
-                eprintln!(
-                    "[optmerge] cells splice {} ({:.1}s)  rebuild {} ({:.1}s)",
-                    __splice_cells,
-                    __splice_ns as f64 / 1e9,
-                    __rebuild_cells,
-                    __rebuild_ns as f64 / 1e9,
-                );
-            }
+            rest = after;
+        }
+        record("splice_cells", __splice_cells);
+        record("rebuild_cells", __rebuild_cells);
+        if __merge_timers {
+            eprintln!(
+                "[optmerge] cells splice {} ({:.1}s)  rebuild {} ({:.1}s)",
+                __splice_cells,
+                __splice_ns as f64 / 1e9,
+                __rebuild_cells,
+                __rebuild_ns as f64 / 1e9,
+            );
         }
 
         // Each output row's input and file row, in the packed-cell order. A
@@ -3776,6 +3948,7 @@ impl SuperfileBuilder {
         n_out_docs: u32,
         rows_of: &[Vec<Option<RowId>>],
         merge_input_mb: Option<u64>,
+        budget: Option<&Arc<ConnectionMemoryBudget>>,
     ) -> Result<Option<Vec<u32>>, BuildError> {
         if (n_out_docs as usize) <= REORDER_MIN_DOCS {
             return Ok(None);
@@ -3858,6 +4031,16 @@ impl SuperfileBuilder {
         .entered();
         let n = n_out_docs as usize;
         let mut order: Vec<u32> = Vec::with_capacity(n);
+        // What the choice holds throughout, charged with each run's slots
+        // and picks while the run is chosen.
+        let held_throughout = rows_by_blob
+            .iter()
+            .map(|rows| rows.capacity() * size_of::<Option<RowId>>())
+            .sum::<usize>()
+            + (df.capacity() + row_lengths.capacity() + order.capacity()) * size_of::<u32>()
+            + span_of.capacity() * size_of::<Option<(usize, usize)>>();
+        let mut held = Charge::on(budget);
+        held.to(held_throughout);
         let mut grouped_any = false;
         let mut first_row = 0usize;
         while first_row < n {
@@ -3865,6 +4048,11 @@ impl SuperfileBuilder {
             let run = past_row - first_row;
             let mut slots: Vec<u32> = vec![0; run * terms_per_doc];
             let mut picks: Vec<RowPick> = vec![RowPick::default(); run];
+            // With the slot counts, as many as the slots, whether or not the
+            // run's inputs interleave and need them.
+            let run_bytes =
+                2 * slots.capacity() * size_of::<u32>() + picks.capacity() * size_of::<RowPick>();
+            held.to(held_throughout + run_bytes);
             let collect_span = detail_span!("merge_order_collect", docs = run).entered();
             let picker = TermPicker {
                 n_fts_columns,
@@ -3963,7 +4151,14 @@ impl SuperfileBuilder {
                         by_depth = tracing::field::Empty,
                     )
                     .entered();
-                    let fwd = ForwardIndex::from_docs(&docs);
+                    // The forward index is built while the run's slots, picks and docs are held.
+                    let run_held = held_throughout
+                        + slots.capacity() * size_of::<u32>()
+                        + picks.capacity() * size_of::<RowPick>()
+                        + docs.capacity() * size_of::<&[u32]>();
+                    let fwd = charged_forward_index(&docs, run_held, &mut held).renumbered();
+                    // Held at peak through the bisection, over by the docs list and renumbering
+                    // table (at most 16 MiB); the next run's `held.to` resets it.
                     drop(docs);
                     let (mut run_order, report) =
                         bisect_order_reported(&fwd, BisectParams::default());
@@ -4083,12 +4278,14 @@ impl SuperfileBuilder {
         out: &mut MergeOut,
     ) -> Result<(), BuildError> {
         let mut feed = self.row_feed(out.reanalyze, out.flags);
+        let budget = self.opts.merge_budget.clone();
         for input in inputs {
             let opts = self.opts.clone();
             let values = value_bytes_per_row(&input.reader.parquet_metadata());
             let batch_rows = out.window.batch_rows(&values, &opts.schema, None);
             decode_alongside(
                 out.window.ahead_bytes,
+                budget.as_ref(),
                 || input.batches_of(&opts, batch_rows),
                 SuperfileStats::try_compute_from_record_batch,
                 |record_batch, batch_stats, waited| {
@@ -4225,8 +4422,10 @@ impl SuperfileBuilder {
         let schema = self.pass_schema(fields)?;
         let mut feed = self.pass_feed(fields, first_doc, out.reanalyze, out.flags);
         let holds_ids = feed.holds_ids;
+        let budget = self.opts.merge_budget.clone();
         decode_alongside(
             out.window.ahead_bytes,
+            budget.as_ref(),
             move || Ok(source.batches(schema)),
             move |batch| pass_stats(holds_ids, batch),
             |batch, batch_stats, waited| {
@@ -4501,6 +4700,7 @@ impl SuperfileBuilder {
             }
             firsts.push(input_firsts);
         }
+        let _rows_held = charge_rows(self.opts.merge_budget.as_ref(), &batches);
         out.timings.read_parquet += start.elapsed();
         let locate = |&(input, index): &(u32, u32)| -> Result<(usize, usize), BuildError> {
             let (input, index) = (input as usize, index as usize);
@@ -4560,6 +4760,13 @@ impl SuperfileBuilder {
                 .is_ok_and(|id| id == 0);
         let wide = superfile_builder.parquet_schema.fields().len() > window.pass_fields;
         let schema = &superfile_builder.parquet_schema;
+        // The preordered batches a held merge keeps until its body finishes.
+        let held_rows = match &rows {
+            MergeRows::Held(batches, _) => {
+                charge_rows(superfile_builder.opts.merge_budget.as_ref(), batches)
+            }
+            _ => Charge::default(),
+        };
         let (mut body, stats) = match rows {
             MergeRows::InputOrder if wide && passable => (
                 MergeBody::Passes(PassBodyEncoder::new(schema, plan)?),
@@ -4689,6 +4896,7 @@ impl SuperfileBuilder {
             .map(|input| (Arc::clone(&input.reader), input.deleted.clone()))
             .collect();
         let merge_input_mb = superfile_builder.opts.merge_input_mb;
+        let reorder_budget = superfile_builder.opts.merge_budget.clone();
         // The body is written in arrival order whatever order the blob
         // stores its documents under, so the rows are copied while the
         // order is chosen. The copy is one decode-and-encode stream over
@@ -4704,6 +4912,7 @@ impl SuperfileBuilder {
                     n_out_docs,
                     &rows_of,
                     merge_input_mb,
+                    reorder_budget.as_ref(),
                 ),
                 false => Ok(None),
             },
@@ -4731,31 +4940,18 @@ impl SuperfileBuilder {
         let order = order?;
         copied?;
         drop(readers);
-        // The inverse, which is what the per-input remap needs: the doc
-        // id a row is stored under. Without a chosen order a row is
-        // stored under its own number.
-        let new_of_row: Option<Vec<u32>> = match reorder {
-            false => None,
-            true => Some(match &order {
-                Some(order) => {
-                    let mut inv = vec![0u32; order.len()];
-                    for (new_id, &row) in order.iter().enumerate() {
-                        inv[row as usize] = new_id as u32;
-                    }
-                    inv
-                }
-                None => (0..n_out_docs).collect(),
-            }),
-        };
-
-        // Doc lengths are scattered rather than appended when the order
-        // moves, so they are collected per column and pushed once.
-        let mut out_lengths: Vec<Vec<u32>> = match new_of_row.is_some() {
-            true => (0..n_fts_columns)
-                .map(|_| vec![0u32; n_out_docs as usize])
-                .collect(),
-            false => Vec::new(),
-        };
+        let ReorderMaps {
+            new_of_row,
+            mut out_lengths,
+            held: maps_held,
+            order_held: _order_held,
+        } = reorder_maps(
+            reorder.then_some(&order),
+            n_out_docs,
+            n_fts_columns,
+            &rows_of,
+            reorder_budget.as_ref(),
+        );
         #[cfg(test)]
         if merge == PostingMerge::Accumulator && new_of_row.is_some() {
             // A feed that is not ascending per term is only sorted by the
@@ -4831,8 +5027,9 @@ impl SuperfileBuilder {
         drop(out_lengths);
         drop(new_of_row);
         drop(rows_of);
+        drop(maps_held);
         if let Some(fb) = superfile_builder.fts_builder.as_mut() {
-            fb.set_sorted_inputs(sorted_inputs);
+            fb.set_sorted_inputs(sorted_inputs, superfile_builder.opts.merge_budget.clone());
         }
 
         if let MergeBody::Held(body, batches) = &mut body {
@@ -4869,6 +5066,7 @@ impl SuperfileBuilder {
             return Ok(out.stats);
         }
         let body = body.finish()?;
+        drop(held_rows);
         drop(finish_span);
 
         // The sidecar's blocks come back off scratch through an independent
@@ -4993,6 +5191,8 @@ impl SuperfileBuilder {
                 ids_length: 0,
                 range_offset: 0,
                 range_length: 0,
+                paths_offset: 0,
+                paths_length: 0,
             });
         }
         let n_docs = self.next_local_doc_id as u64;
@@ -5075,7 +5275,13 @@ impl SuperfileBuilder {
             &self.opts.id_column,
         ));
         let range = range_region_of_batches(&self.batches, &self.parquet_schema, &self.opts)?;
-        splice_body_and_blobs_to(body, fts_file, vec_file, ids, range, &kvs, output)
+        let paths = paths_region_of_batches(
+            &self.batches,
+            &self.parquet_schema,
+            &body.row_group_rows(),
+            &self.opts,
+        )?;
+        splice_body_and_blobs_to(body, fts_file, vec_file, ids, range, paths, &kvs, output)
     }
 
     /// Finish the build with a Parquet body the caller **already encoded** —
@@ -5125,7 +5331,8 @@ impl SuperfileBuilder {
         // the range region reads its columns back from the body.
         let (rows, metadata) = body.rows_source().map_err(BuildError::Io)?;
         let range = range_region_of_body(rows, metadata, &self.opts)?;
-        splice_body_and_blobs_to(body, fts_file, vec_file, ids, range, &kvs, output)
+        let paths = paths_region_of_body(|| body.rows_source(), &self.opts)?;
+        splice_body_and_blobs_to(body, fts_file, vec_file, ids, range, paths, &kvs, output)
     }
 
     /// Rebuild the FTS index from `source`'s stored text, touching nothing
@@ -5280,7 +5487,7 @@ impl SuperfileBuilder {
                 .ok_or_else(malformed)?;
             Ok((len > 0).then_some(at..end))
         };
-        // Blobs follow the body (FTS, vector, ids, range), so it ends at the first one the file
+        // Blobs follow the body (FTS, vector, ids, range, typed paths), so it ends at the first one the file
         // holds; a file with none, such as an old boolean-only one, ends at the footer.
         let vec_region = region(kv::VEC_OFFSET, kv::VEC_LENGTH)?;
         let ids_region = region(kv::IDS_OFFSET, kv::IDS_LENGTH)?;
@@ -5289,6 +5496,7 @@ impl SuperfileBuilder {
             vec_region.clone(),
             ids_region.clone(),
             region(kv::RANGE_OFFSET, kv::RANGE_LENGTH)?,
+            region(kv::PATHS_OFFSET, kv::PATHS_LENGTH)?,
         ]
         .into_iter()
         .flatten()
@@ -5354,6 +5562,8 @@ impl SuperfileBuilder {
         // again from the carried rows, so a column range-indexed since the
         // source was written gets its region here.
         let range = range_region_of_body(body.clone(), source.parquet_metadata(), &self.opts)?;
+        let paths =
+            paths_region_of_body(|| Ok((body.clone(), source.parquet_metadata())), &self.opts)?;
         splice_carried_body_to(
             Cursor::new(&body),
             body.len() as u64,
@@ -5365,6 +5575,7 @@ impl SuperfileBuilder {
             Cursor::new(&ids_bytes),
             ids_bytes.len() as u64,
             range,
+            paths,
             &kvs,
             output,
         )
@@ -5460,6 +5671,7 @@ impl SuperfileBuilder {
             // A hidden vector-index file holds the ids alone: no column to
             // range-index.
             RangeStream::none(),
+            PathsRegion::none(),
             &kvs,
             &mut output,
         )?;
@@ -5501,9 +5713,11 @@ fn superfile_kvs(
     ];
     if !options.fts_columns.is_empty() {
         // Each column records its own analysis filters, in declaration order.
+        let columns = columns_by_name(&options.schema);
+        let field_id = |c: &str| options.field_id_with(c, columns.get(c).map(|&(_, field)| field));
         kvs.push((
             kv::FTS_COLUMNS.into(),
-            fts_columns_json(&options.fts_columns, |c| options.field_id_of_column(c)),
+            fts_columns_json(&options.fts_columns, field_id),
         ));
     }
     if !options.vector_columns.is_empty() {
@@ -5642,6 +5856,127 @@ impl StableIdLocations {
             .filter(|(_, claimed)| !**claimed)
             .map(|(&(_, _, input, row), _)| (input, row))
     }
+}
+
+/// One merge input's rows of a cell.
+struct CellFragment<'a> {
+    reader: &'a VectorReader,
+    /// The cell's column in `reader`.
+    slot: usize,
+    /// The file row of the cell's first row.
+    first_doc: u32,
+    /// The input's deleted file rows, `None` when none are in this cell.
+    deleted: Option<&'a RoaringBitmap>,
+    /// Rows of the cell that are not deleted.
+    n_live: usize,
+}
+
+/// One output cell of a merge.
+struct MergedCell {
+    merged: MergedIvfSubsection,
+    /// Its rows' stable ids, by local row.
+    stable_ids: Vec<i128>,
+    /// Whether its rows were clustered again rather than joined.
+    reclustered: bool,
+    took: Duration,
+}
+
+/// How many cells to merge at once, given the live rows of each cell still to
+/// merge: as many from the front as hold [`PARALLEL_MERGE_MAX_ROWS`] between
+/// them, and at least one.
+fn parallel_cells(cell_rows: impl Iterator<Item = usize>) -> usize {
+    let mut rows = 0usize;
+    let fit = cell_rows
+        .take_while(|&n| {
+            rows += n;
+            rows <= PARALLEL_MERGE_MAX_ROWS
+        })
+        .count();
+    fit.max(1)
+}
+
+/// Recluster one cell from its fragments' live rows: the cell and its rows'
+/// stable ids, by local row. Rows pass through a file a
+/// piece at a time and the finished cell stays in one, so memory does not grow
+/// with the cell.
+fn recluster_cell_on_disk(
+    cfg: VectorConfig,
+    cell_id: u32,
+    fragments: &[CellFragment<'_>],
+    n_rows: usize,
+    scratch: &Path,
+) -> Result<(MergedIvfSubsection, Vec<i128>), BuildError> {
+    let dir = tempfile::Builder::new()
+        .prefix("recluster-")
+        .tempdir_in(scratch)?;
+    let rabitq_len = BitQuantizer::new(cfg.dim).code_bytes();
+    let mut spill = MaterializedRowSpillWriter::create(dir.path(), cell_id, cfg.dim, rabitq_len)?;
+    for fragment in fragments {
+        let is_live = |row: &&MaterializedIvfRow| {
+            fragment
+                .deleted
+                .is_none_or(|d| !d.contains(fragment.first_doc + row.local_doc_id))
+        };
+        let mut at = 0;
+        loop {
+            let rows = fragment
+                .reader
+                .materialized_cell_rows_range_at(fragment.slot, at..at + RECLUSTER_PIECE_ROWS)?;
+            if rows.is_empty() {
+                break;
+            }
+            // The spill knows a quantizer by its address, which the next piece may reuse.
+            spill.begin_batch();
+            for row in rows.iter().filter(is_live) {
+                spill.append(row)?;
+            }
+            at += rows.len();
+        }
+    }
+    let spill = spill.finish()?;
+    if spill.n_rows() != n_rows {
+        return Err(BuildError::VectorSchemaMismatch(format!(
+            "cell {cell_id}: read {} of its {n_rows} rows",
+            spill.n_rows()
+        )));
+    }
+    let n_cent = effective_fine_n_cent(cfg.dim, cfg.rerank_codec, n_rows).max(1);
+    let output = NamedTempFile::new_in(scratch)?;
+    let ids_path = dir.path().join("cell.ids");
+    let built = build_merged_subsection_from_spilled_materialized(
+        cfg,
+        n_cent,
+        &spill,
+        output.path(),
+        &ids_path,
+        dir.path(),
+        None,
+    )?;
+    let stable_ids = fs::read(&ids_path)?
+        .as_chunks::<STABLE_ID_BYTES>()
+        .0
+        .iter()
+        .map(|id| i128::from_le_bytes(*id))
+        .collect::<Vec<_>>();
+    let bytes = mmap_temp_file_bytes(output)?;
+    if stable_ids.len() != n_rows || bytes.len() as u64 != built.subsection_len {
+        return Err(BuildError::VectorSchemaMismatch(format!(
+            "cell {cell_id}: reclustered into {} rows and {} bytes, expected {n_rows} and {}",
+            stable_ids.len(),
+            bytes.len(),
+            built.subsection_len
+        )));
+    }
+    let merged = MergedIvfSubsection {
+        bytes,
+        n_cent: built.n_cent,
+        n_docs: built.n_docs,
+        rerank_codec: built.rerank_codec,
+        summary_offset_in_sub: built.summary_offset_in_sub,
+        codec_meta_offset_in_sub: built.codec_meta_offset_in_sub,
+        codec_meta_size: built.codec_meta_size,
+    };
+    Ok((merged, stable_ids))
 }
 
 /// A multi-cell merge input's packed cells: its vector reader, or `None` for
@@ -5784,6 +6119,35 @@ fn stable_id_locations(
     StableIdLocations::new(rows, refuse_shared)
 }
 
+/// `schema`'s columns by name, each with its place: the first of a repeated
+/// name, as arrow's `index_of` finds it. For looking up many of them, which
+/// one at a time costs a pass over the schema each.
+fn columns_by_name(schema: &Schema) -> HashMap<&str, (usize, &Field)> {
+    let mut columns = HashMap::with_capacity(schema.fields().len());
+    for (at, field) in schema.fields().iter().enumerate() {
+        columns
+            .entry(field.name().as_str())
+            .or_insert((at, field.as_ref()));
+    }
+    columns
+}
+
+/// Where each of `fts_columns` sits in `schema`; `None` for one it does not
+/// hold. A table without text columns does not pay for a pass over its schema.
+pub(crate) fn fts_column_positions(
+    schema: &Schema,
+    fts_columns: &[FtsConfig],
+) -> Vec<Option<usize>> {
+    if fts_columns.is_empty() {
+        return Vec::new();
+    }
+    let columns = columns_by_name(schema);
+    fts_columns
+        .iter()
+        .map(|fc| columns.get(fc.column.as_str()).map(|&(at, _)| at))
+        .collect()
+}
+
 /// The FTS builder `opts` describes, with every text column registered
 /// under its analysis chain and the table's length statistics; `None`
 /// for a build without text columns.
@@ -5799,7 +6163,13 @@ fn fts_builder_for(opts: &BuilderOptions) -> Result<Option<FtsBuilder>, BuildErr
         // The whole chain, not just the base: a column that declares a
         // stopword set or a stemmer must be indexed through them, or the
         // postings would hold unfiltered terms while every query filtered.
-        let tok = chain_tokenizer(fc.analyzer, fc.stopwords, fc.stemmer);
+        let tok = match fc.analyzer {
+            // The terms of the revision the column records: a build carrying
+            // an older one writes that revision's terms, which a query reads
+            // the file by.
+            Analyzer::JsonPath => Arc::new(JsonPathTokenizer::at_revision(fc.analysis_revision())),
+            _ => chain_tokenizer(fc.analyzer, fc.stopwords, fc.stemmer),
+        };
         let id =
             fb.register_column_with_tokenizer(fc.column.clone(), fc.positions, tok, fc.bm25)?;
         if let Some(corpus) = opts.fts_corpus_stats.get(&fc.column) {
@@ -5817,7 +6187,8 @@ fn fts_builder_for(opts: &BuilderOptions) -> Result<Option<FtsBuilder>, BuildErr
 /// document ids from `first_doc` on. `fts_col_idxs` is where each FTS
 /// column sits in the batch's schema; an unstored column absent from the
 /// schema (the merge-source shape) has no text here, and its postings
-/// arrive prebuilt.
+/// arrive prebuilt. A list column is indexed element by element (see
+/// [`index_list_rows`]).
 pub(crate) fn index_fts_rows(
     fb: &mut FtsBuilder,
     fts_col_idxs: &[Option<usize>],
@@ -5833,6 +6204,10 @@ pub(crate) fn index_fts_rows(
             continue;
         };
         let arr = batch.column(schema_idx);
+        if is_string_list(arr.data_type()) {
+            index_list_rows(fb, col_id as u32, arr.as_ref(), first_doc)?;
+            continue;
+        }
         let strs = arr
             .as_any()
             .downcast_ref::<LargeStringArray>()
@@ -5846,6 +6221,42 @@ pub(crate) fn index_fts_rows(
             }
         }
     }
+    Ok(())
+}
+
+/// Index `list`, a `keyword` list column's rows, into `fb` as its column
+/// `column`, the rows taking document ids from `first_doc` on. Each
+/// distinct element of a row is one term of the row's document, whole, so
+/// a lookup of any element finds the row; the row's length is its count of
+/// distinct elements, and a null or empty list is an empty document. A
+/// row's postings go in as prebuilt ones, as the flag index's do: the
+/// elements are already the terms.
+fn index_list_rows(
+    fb: &mut FtsBuilder,
+    column: u32,
+    list: &dyn Array,
+    first_doc: u32,
+) -> Result<(), BuildError> {
+    let mut elements: Vec<(usize, &str)> = Vec::new();
+    each_list_element(list, |row, element| elements.push((row, element)));
+    // By row, so each term's documents go in ascending, as the postings
+    // must; a repeated element of a row is one term of it.
+    elements.sort_unstable();
+    elements.dedup();
+    let mut lengths = vec![0u32; list.len()];
+    for (row, element) in elements {
+        let doc = u32::try_from(row)
+            .ok()
+            .and_then(|row| first_doc.checked_add(row))
+            .ok_or_else(|| {
+                BuildError::Io(Error::other(format!(
+                    "list row {row} from document {first_doc} is past u32"
+                )))
+            })?;
+        fb.add_prebuilt_term_posting(column, element, FtsDocId::new(doc), 1, &[])?;
+        lengths[row] += 1;
+    }
+    fb.append_prebuilt_doc_lengths(column, &lengths);
     Ok(())
 }
 
@@ -6137,13 +6548,18 @@ type RangeRegion = RangeStream<Box<dyn Read>>;
 /// still found and a dropped name reused for a new column never picks up
 /// the old column's values.
 fn range_specs_in(specs: Vec<RangeColumnSpec>, schema: &Schema) -> Vec<RangeColumnSpec> {
+    // Per wanted id, the first field carrying it: one walk of `schema`, not one per spec.
+    let at = first_positions(
+        specs.iter().map(|spec| spec.field_id),
+        schema
+            .fields()
+            .iter()
+            .map(|f| field_id_of(f).map(|id| id.0)),
+    );
     specs
         .into_iter()
         .filter_map(|spec| {
-            let field = schema
-                .fields()
-                .iter()
-                .find(|f| field_id_of(f).is_some_and(|id| id.0 == spec.field_id))?;
+            let field = schema.field(at[&spec.field_id]? as usize);
             (KeyKind::of(field.data_type()) == Some(spec.kind)).then(|| RangeColumnSpec {
                 name: field.name().clone(),
                 ..spec
@@ -6247,6 +6663,80 @@ fn range_region_of_body<R: ChunkReader + 'static>(
     )
 }
 
+/// The typed JSON paths region over rows the build holds decoded: `batches`,
+/// in the order the body encodes them, under `schema`, cut into the body's
+/// row groups of `row_groups` rows. No region when `opts` stores no column's
+/// paths typed, or the rows hold no JSON path.
+fn paths_region_of_batches(
+    batches: &[RecordBatch],
+    schema: &Schema,
+    row_groups: &[usize],
+    opts: &BuilderOptions,
+) -> Result<PathsRegion, BuildError> {
+    let columns = opts.json_paths_columns_in(schema);
+    if columns.is_empty() {
+        return Ok(PathsRegion::none());
+    }
+    json_paths::build_region(
+        || Ok(batches.iter().cloned().map(Ok)),
+        row_groups,
+        &columns,
+        opts.compression,
+        &opts.scratch_dir(),
+    )
+    .map_err(|e| BuildError::Io(e.into()))
+}
+
+/// The typed JSON paths region over the rows of a Parquet body, for the
+/// columns `opts` stores typed paths of: for a body whose rows the build no
+/// longer holds, or never decoded. `open` gives the body and its metadata;
+/// the rows are read twice, projecting those columns alone, and the
+/// region's row groups repeat the body's.
+fn paths_region_of_body<R, O>(open: O, opts: &BuilderOptions) -> Result<PathsRegion, BuildError>
+where
+    R: ChunkReader + 'static,
+    O: Fn() -> io::Result<(R, Arc<ParquetMetaData>)>,
+{
+    if opts.json_paths.is_empty() {
+        return Ok(PathsRegion::none());
+    }
+    let parquet = |e: ParquetError| BuildError::Io(Error::other(e));
+    let (_, metadata) = open().map_err(BuildError::Io)?;
+    let row_groups: Vec<usize> = metadata
+        .row_groups()
+        .iter()
+        .map(|rg| rg.num_rows() as usize)
+        .collect();
+    let arrow_meta =
+        ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new()).map_err(parquet)?;
+    let columns = opts.json_paths_columns_in(arrow_meta.schema());
+    if columns.is_empty() {
+        return Ok(PathsRegion::none());
+    }
+    let roots: Vec<usize> = columns
+        .iter()
+        .filter_map(|c| arrow_meta.schema().index_of(&c.name).ok())
+        .collect();
+    let projection = ProjectionMask::roots(arrow_meta.parquet_schema(), roots);
+    let read = || -> Result<_, json_paths::RegionError> {
+        let (body, metadata) = open()?;
+        let arrow_meta = ArrowReaderMetadata::try_new(metadata, ArrowReaderOptions::new())?;
+        Ok(
+            ParquetRecordBatchReaderBuilder::new_with_metadata(body, arrow_meta)
+                .with_projection(projection.clone())
+                .build()?,
+        )
+    };
+    json_paths::build_region(
+        read,
+        &row_groups,
+        &columns,
+        opts.compression,
+        &opts.scratch_dir(),
+    )
+    .map_err(|e| BuildError::Io(e.into()))
+}
+
 /// Splice an encoded body, the two on-disk blobs, the packed stable-id
 /// sidecar and the range index region to `output`, streaming the blobs
 /// off disk so neither is ever resident. Cheap relative to the encode —
@@ -6257,6 +6747,7 @@ fn splice_body_and_blobs_to<W: Write, R: Read>(
     vec_file: NamedTempFile,
     ids: PackedIdOutput<R>,
     range: RangeRegion,
+    paths: PathsRegion,
     kvs: &[(String, String)],
     output: W,
 ) -> Result<ParquetLayout, BuildError> {
@@ -6277,6 +6768,7 @@ fn splice_body_and_blobs_to<W: Write, R: Read>(
         Cursor::new(directory).chain(blocks),
         ids_length,
         range,
+        paths,
         &kvs,
         output,
     )?;
@@ -6304,8 +6796,7 @@ fn finish_index_blobs_streamed<Wf: Write + Send, Wv: Write + Send>(
                 "mixed ivf, cell_posting, and multi-cell builders".into(),
             ));
         }
-        let vec_blob = crate::superfile::vector::builder::finish_multi_cell_blob(&cells)?;
-        vec_out.write_all(&vec_blob).map_err(BuildError::Io)?;
+        finish_merged_cells_to(&cells, vec_out)?;
         if let Some(fb) = fts_builder {
             fb.finish_to(fts_out)?;
         }
@@ -7163,7 +7654,6 @@ mod tests {
     use parquet::{
         file::{
             metadata::{ColumnChunkMetaData, FileMetaData, ParquetMetaData, RowGroupMetaData},
-            page_index::column_index::ColumnIndexMetaData,
             statistics::Statistics,
         },
         schema::{parser::parse_message_type, types::SchemaDescriptor},
@@ -7183,7 +7673,7 @@ mod tests {
                 sorted_merge::TERMS_PER_CHUNK,
             },
             vector::{
-                builder::build_merged_subsection_from_materialized,
+                builder::{build_merged_subsection_from_materialized, finish_multi_cell_blob},
                 cell_posting::EncodedCellRow,
                 rerank_codec::{RerankCodec, SQ8_FIXED_OFFSET, SQ8_FIXED_SCALE},
             },
@@ -7322,6 +7812,27 @@ mod tests {
         );
         let err = SuperfileBuilder::new(opts).expect_err("expected error");
         assert!(matches!(err, BuildError::FtsColumnMissing(_)));
+    }
+
+    /// A schema that repeats a name: a lookup finds the first column of that
+    /// name, its place and its field id, as arrow's `index_of` does.
+    #[test]
+    fn a_repeated_name_finds_the_first_column() {
+        let schema = Schema::new(vec![
+            Field::new("doc_id", DataType::Decimal128(38, 0), false),
+            with_field_id(&Field::new("title", DataType::LargeUtf8, false), FieldId(7)),
+            with_field_id(&Field::new("title", DataType::LargeUtf8, false), FieldId(9)),
+            Field::new("body", DataType::LargeUtf8, false),
+        ]);
+        let first = schema.index_of("title").expect("title");
+        let (at, field) = columns_by_name(&schema)["title"];
+        assert_eq!((at, field_id_of(field)), (first, Some(FieldId(7))));
+        let wanted = ["body", "title", "absent"].map(FtsConfig::new);
+        assert_eq!(
+            fts_column_positions(&schema, &wanted),
+            vec![Some(3), Some(first), None],
+            "in the order asked for"
+        );
     }
 
     #[test]
@@ -8239,6 +8750,66 @@ mod tests {
         b.set_prebuilt_multi_cell_ivfs(packed).expect("pack");
         let bytes = b.finish().expect("finish");
         Arc::new(SuperfileReader::open(Bytes::from(bytes)).expect("open"))
+    }
+
+    /// Keeps what is written and the size of the largest single write.
+    #[derive(Default)]
+    struct LargestWrite {
+        bytes: Vec<u8>,
+        largest: usize,
+    }
+
+    impl Write for LargestWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.largest = self.largest.max(buf.len());
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn merged_cells_reach_the_vector_blob_one_at_a_time() {
+        const DIM: usize = 16;
+        const CELL_ROWS: usize = 64;
+        let cfg = VectorConfig {
+            column: "emb".into(),
+            dim: DIM,
+            rot_seed: 1,
+            metric: Metric::L2Sq,
+            rerank_codec: RerankCodec::Sq8Residual,
+            provided_centroids: None,
+        };
+        let cells: Vec<(u32, MergedIvfSubsection)> = (0..4)
+            .map(|cell_id| {
+                let rows = sq8_cell_rows(0, cell_id, CELL_ROWS, RerankCodec::Sq8Residual, DIM);
+                let cell = build_merged_subsection_from_materialized(cfg.clone(), 2, rows)
+                    .expect("cell subsection");
+                (cell_id, cell)
+            })
+            .collect();
+        let largest_cell = cells
+            .iter()
+            .map(|(_, c)| c.bytes.len())
+            .max()
+            .expect("cells");
+        let whole = finish_multi_cell_blob(&cells).expect("pack");
+        let mut written = LargestWrite::default();
+        finish_index_blobs_streamed(
+            None,
+            None,
+            None,
+            Some(cells),
+            &mut Vec::new(),
+            &mut written,
+            true,
+        )
+        .expect("stream");
+        assert_eq!(written.bytes, whole);
+        assert_eq!(written.largest, largest_cell);
     }
 
     #[test]
@@ -10062,8 +10633,7 @@ mod tests {
     /// Per row group and column chunk of `metadata`: whether the chunk has
     /// a dictionary page, a column index entry and an offset index entry.
     fn page_index_shape(metadata: &ParquetMetaData) -> Vec<Vec<(bool, bool, bool)>> {
-        let columns = metadata.column_index();
-        let offsets = metadata.offset_index();
+        let index = metadata.page_index();
         metadata
             .row_groups()
             .iter()
@@ -10073,10 +10643,12 @@ mod tests {
                     .map(|c| {
                         (
                             group.column(c).dictionary_page_offset().is_some(),
-                            columns.is_some_and(|index| {
-                                !matches!(index[g][c], ColumnIndexMetaData::NONE)
+                            index.is_some_and(|index| index.column_index(g, c).is_some()),
+                            index.is_some_and(|index| {
+                                index
+                                    .page_locations(g, c)
+                                    .is_some_and(|pages| !pages.is_empty())
                             }),
-                            offsets.is_some_and(|index| !index[g][c].page_locations().is_empty()),
                         )
                     })
                     .collect()
@@ -10167,11 +10739,17 @@ mod tests {
         );
         let merge = reader.arrow_metadata(true).expect("merge metadata");
         assert!(
-            merge.metadata().offset_index().is_some(),
+            merge
+                .metadata()
+                .page_index()
+                .is_some_and(|i| i.has_offset_indexes()),
             "the merge skips by it"
         );
         assert!(
-            merge.metadata().column_index().is_none(),
+            !merge
+                .metadata()
+                .page_index()
+                .is_some_and(|i| i.has_column_indexes()),
             "the merge reads no column index"
         );
         assert!(
@@ -10182,8 +10760,11 @@ mod tests {
             .parquet_metadata_with_page_index()
             .await
             .expect("query page index");
-        assert!(query.column_index().is_some(), "a query still prunes by it");
-        assert!(query.offset_index().is_some());
+        assert!(
+            query.page_index().is_some_and(|i| i.has_column_indexes()),
+            "a query still prunes by it"
+        );
+        assert!(query.page_index().is_some_and(|i| i.has_offset_indexes()));
         assert!(
             page_index_shape(&query)
                 .iter()
@@ -10215,6 +10796,73 @@ mod tests {
         let merged =
             assert_same_merge(narrow, wide, "an input of no rows mid-group").expect("rows survive");
         assert_eq!(merged.n_docs(), 19);
+    }
+
+    /// Matching every full-text column at once gives the column a pair by pair
+    /// search finds, whatever has an id and whichever names repeat, in the file
+    /// or in the schema: the first one of the file with the same id, or, where
+    /// either side has no id, name.
+    #[test]
+    fn full_text_columns_are_matched_as_pair_by_pair() {
+        const CASES: u64 = 400;
+        const NAMES: u32 = 5;
+        let titled = BuilderOptions::new(
+            schema_with_fts(),
+            "doc_id",
+            vec![FtsConfig::new("title")],
+            vec![],
+        );
+        let file = merge_input(&titled, 0, &sorted_merge_docs(0, 0, 1));
+        let fts = file.fts().expect("full-text index");
+        let any_column = fts.fts_columns_config().next().expect("a column").clone();
+        let mut rng = StdRng::seed_from_u64(0xC01);
+        for _ in 0..CASES {
+            let name = |n: u32| format!("c{n}");
+            let id = |rng: &mut StdRng| rng.random_bool(0.6).then(|| rng.random_range(1..=NAMES));
+            // Every name twice, so that some fields repeat one, under
+            // another id or none.
+            let fields: Vec<Field> = (0..NAMES)
+                .chain(0..NAMES)
+                .filter_map(|n| {
+                    let field = Field::new(name(n), DataType::LargeUtf8, true);
+                    match rng.random_range(0..3) {
+                        0 => None,
+                        1 => Some(field),
+                        _ => Some(with_field_id(&field, FieldId(rng.random_range(1..=NAMES)))),
+                    }
+                })
+                .collect();
+            let own: Vec<FtsConfig> = (0..NAMES).map(|n| FtsConfig::new(name(n))).collect();
+            let mut opts =
+                BuilderOptions::new(Arc::new(Schema::new(fields)), "doc_id", own, vec![]);
+            if let Some(outside) = id(&mut rng) {
+                opts.field_ids_outside_schema
+                    .insert(name(rng.random_range(0..NAMES)), FieldId(outside));
+            }
+            let remote: Vec<ColumnMeta> = (0..rng.random_range(0..8))
+                .map(|_| {
+                    let mut column = any_column.clone();
+                    column.name = name(rng.random_range(0..NAMES));
+                    column.field_id = id(&mut rng).map(FieldId);
+                    column
+                })
+                .collect();
+            let remote: Vec<&ColumnMeta> = remote.iter().collect();
+            let own: Vec<&FtsConfig> = opts.text_columns().collect();
+            let pair_by_pair: Vec<Option<usize>> = own
+                .iter()
+                .map(|own| {
+                    remote
+                        .iter()
+                        .position(|other| opts.same_fts_column(own, other))
+                })
+                .collect();
+            assert_eq!(
+                opts.fts_columns_matching(&own, &remote),
+                pair_by_pair,
+                "{own:?} in {remote:?}"
+            );
+        }
     }
 
     /// A merge that re-analyzes its inputs' text, because one was written
@@ -10459,7 +11107,10 @@ mod tests {
         assert!(reader.parquet_metadata().num_row_groups() > 1);
         let metadata = reader.arrow_metadata(true).expect("indexed metadata");
         assert!(
-            metadata.metadata().offset_index().is_some(),
+            metadata
+                .metadata()
+                .page_index()
+                .is_some_and(|i| i.has_offset_indexes()),
             "the page index is loaded"
         );
         for case in 0..CASES {
@@ -10506,7 +11157,7 @@ mod tests {
     #[test]
     fn decoded_bytes_hold_the_decoder_to_the_bound() {
         const LIMIT: u64 = 100;
-        let bytes = DecodedBytes::new(LIMIT);
+        let bytes = DecodedBytes::new(LIMIT, None);
         assert!(
             bytes.take(3 * LIMIT),
             "a batch passes when none is in flight"
@@ -10527,6 +11178,196 @@ mod tests {
             assert!(!waiter.join().expect("waiter"), "closing stops it");
         });
         assert!(!bytes.take(0), "nothing is taken once closed");
+    }
+
+    /// The bytes in flight are charged as a high-water: giving a batch back
+    /// keeps the charge, so the budget does not move down and up (waking
+    /// waiting reads) with each batch, and all of it is given back at the end.
+    #[test]
+    fn decoded_bytes_charge_their_high_water_until_dropped() {
+        const LIMIT: u64 = 100;
+        let budget = ConnectionMemoryBudget::measured();
+        let bytes = DecodedBytes::new(LIMIT, Some(&budget));
+        assert!(bytes.take(LIMIT));
+        bytes.give_back(LIMIT);
+        assert_eq!(
+            budget.used(),
+            LIMIT as usize,
+            "a batch given back stays charged"
+        );
+        assert!(bytes.take(LIMIT / 2));
+        assert_eq!(
+            budget.used(),
+            LIMIT as usize,
+            "a smaller batch charges nothing more"
+        );
+        drop(bytes);
+        assert_eq!(budget.used(), 0, "all of it is given back at the end");
+    }
+
+    /// How far over what a run's forward index holds its charge may be.
+    const FORWARD_INDEX_CHARGE_MARGIN: usize = 2;
+    /// Terms each doc of [`full_slot_docs`] carries, more than a doc keeps.
+    const FULL_SLOT_TERMS: u32 = 24;
+    /// Words [`full_slot_docs`] draws from, so each is in a few hundred docs.
+    const FULL_SLOT_VOCABULARY: u32 = 300;
+
+    /// Docs that each carry more selective terms than a doc keeps, so every one fills its slots.
+    fn full_slot_docs(_input: u32, first_id: u32, docs: u32) -> Vec<(String, String)> {
+        (first_id..first_id + docs)
+            .map(|id| {
+                let words: Vec<String> = full_slot_terms(id, FULL_SLOT_TERMS)
+                    .map(|term| format!("w{term}"))
+                    .collect();
+                (words.join(" "), format!("z{id}"))
+            })
+            .collect()
+    }
+
+    /// The first `n` terms of doc `id` in [`full_slot_docs`], as word numbers.
+    fn full_slot_terms(id: u32, n: u32) -> impl Iterator<Item = u32> {
+        (0..n).map(move |k| (id * 7 + k * 13) % FULL_SLOT_VOCABULARY)
+    }
+
+    /// Rows in the charge tests.
+    const CHARGED_ROWS: u32 = 500;
+    /// Text columns in the maps charge test.
+    const CHARGED_COLUMNS: u32 = 2;
+
+    /// The maps a merge places its rows with are charged while held, the order apart and
+    /// through the finish, and given back when dropped.
+    #[test]
+    fn the_maps_a_merge_places_rows_with_are_charged_until_dropped() {
+        let n = CHARGED_ROWS as usize;
+        let rows_of = vec![vec![None; n]];
+        let rows_bytes = rows_of[0].capacity() * size_of::<Option<RowId>>();
+        let order = Some((0..CHARGED_ROWS).rev().collect::<Vec<u32>>());
+        let budget = ConnectionMemoryBudget::measured();
+        let maps = reorder_maps(
+            Some(&order),
+            CHARGED_ROWS,
+            CHARGED_COLUMNS,
+            &rows_of,
+            Some(&budget),
+        );
+        assert_eq!(
+            maps.new_of_row.as_deref(),
+            order.as_deref(),
+            "a reversed order is its own inverse"
+        );
+        let order_bytes = n * size_of::<u32>();
+        let maps_bytes = (1 + CHARGED_COLUMNS as usize) * n * size_of::<u32>() + rows_bytes;
+        assert_eq!(budget.charged(), order_bytes + maps_bytes);
+        drop(maps.held);
+        assert_eq!(budget.charged(), order_bytes, "the order outlives the maps");
+        drop(maps.order_held);
+        assert_eq!(budget.charged(), 0);
+
+        let kept = reorder_maps(None, CHARGED_ROWS, CHARGED_COLUMNS, &rows_of, Some(&budget));
+        assert!(kept.new_of_row.is_none() && kept.out_lengths.is_empty());
+        assert_eq!(
+            budget.charged(),
+            rows_bytes,
+            "a merge that keeps doc ids holds its rows"
+        );
+        drop(kept);
+        assert_eq!((budget.charged(), budget.used()), (0, 0));
+    }
+
+    /// Decoded rows a merge holds are charged while held and given back when dropped.
+    #[test]
+    fn decoded_rows_are_charged_until_dropped() {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let column = Int64Array::from_iter_values(0..i64::from(CHARGED_ROWS));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(column)]).expect("batch");
+        let batches = vec![batch.clone(), batch];
+        let budget = ConnectionMemoryBudget::measured();
+        let held = charge_rows(Some(&budget), &batches);
+        let bytes: usize = batches.iter().map(decoded_bytes).sum();
+        assert!(bytes > 0);
+        assert_eq!(budget.charged(), bytes);
+        drop(held);
+        assert_eq!((budget.charged(), budget.used()), (0, 0));
+    }
+
+    /// A run's forward index is estimated before it is built within 2x of what the built index
+    /// holds, either way, and charged the estimate, then at least what it holds.
+    #[test]
+    fn a_forward_index_estimate_covers_what_the_index_holds() {
+        /// Docs in the run.
+        const RUN: u32 = 2_600;
+        /// What the run holds besides its forward index.
+        const RUN_HELD: usize = 1_000;
+        let terms: Vec<Vec<u32>> = (0..RUN)
+            .map(|id| full_slot_terms(id, REORDER_TERMS_PER_DOC as u32).collect())
+            .collect();
+        let docs: Vec<&[u32]> = terms.iter().map(Vec::as_slice).collect();
+        let held = ForwardIndex::from_docs(&docs).bytes_with_renumbering();
+        let estimate = forward_index_estimate(&docs);
+        assert!(
+            estimate <= FORWARD_INDEX_CHARGE_MARGIN * held
+                && held <= FORWARD_INDEX_CHARGE_MARGIN * estimate,
+            "forward index estimated {estimate} for {held} held"
+        );
+        let budget = ConnectionMemoryBudget::measured();
+        let mut charge = Charge::on(Some(&budget));
+        charged_forward_index(&docs, RUN_HELD, &mut charge);
+        assert_eq!(
+            budget.charged(),
+            RUN_HELD + estimate.max(held),
+            "charged the estimate, then at least what the index holds"
+        );
+        drop(charge);
+        assert_eq!(budget.charged(), 0);
+    }
+
+    /// A reordering merge's peak charge covers at least what its order and per-row maps take,
+    /// or, where every doc fills its slots, a run's slots and forward index together, and it
+    /// gives everything back.
+    #[test]
+    fn a_reordering_merge_peaks_at_least_at_what_it_holds_and_gives_it_back() {
+        /// A doc's entry in the order: one `u32`.
+        const ORDER_BYTES_PER_DOC: usize = size_of::<u32>();
+        /// A doc's entries in the maps: its inverse and one column's doc
+        /// length, a `u32` each, and its row.
+        const MAPS_BYTES_PER_DOC: usize = 2 * size_of::<u32>() + size_of::<Option<RowId>>();
+        /// A full doc's slots and its copy in the forward index, a `u32` per kept term each.
+        const FORWARD_BYTES_PER_DOC: usize = 2 * REORDER_TERMS_PER_DOC * size_of::<u32>();
+        for (make, bytes_per_doc) in [
+            (
+                sorted_merge_docs as fn(u32, u32, u32) -> Vec<(String, String)>,
+                ORDER_BYTES_PER_DOC + MAPS_BYTES_PER_DOC,
+            ),
+            (full_slot_docs, FORWARD_BYTES_PER_DOC),
+        ] {
+            let sizes = [2_600, 2_600];
+            let docs: usize = sizes.iter().map(|&n| n as usize).sum();
+            assert!(docs > REORDER_MIN_DOCS, "premise: the merge reorders");
+            let inputs = same_shape_inputs(&merge_inputs_of_sizes(&sizes, false, &[], make));
+            let budget = ConnectionMemoryBudget::measured();
+            let opts = BuilderOptions::new_from_reader(&inputs[0].reader)
+                .with_merge_budget(Arc::clone(&budget));
+            let mut merged = Vec::new();
+            SuperfileBuilder::fts_merge_to(
+                &inputs,
+                opts,
+                &mut merged,
+                PostingMerge::TermByTerm,
+                None,
+            )
+            .expect("merge");
+            assert!(
+                SuperfileReader::open(Bytes::from(merged))
+                    .expect("open")
+                    .fts()
+                    .expect("fts")
+                    .has_doc_map(),
+                "premise: the merge chose its own order"
+            );
+            let peak = budget.peak();
+            assert!(peak >= docs * bytes_per_doc, "peak charge {peak}");
+            assert_eq!(budget.used(), 0, "and given back");
+        }
     }
 
     #[tokio::test]
@@ -12024,10 +12865,13 @@ mod tests {
         let mut fb = FtsBuilder::new();
         fb.register_column("title".into(), false).expect("register");
         fb.add_doc(0, 0, "hello").expect("add doc");
-        fb.set_sorted_inputs(vec![SortedInput {
-            reader: input,
-            remap: vec![None; docs as usize],
-        }]);
+        fb.set_sorted_inputs(
+            vec![SortedInput {
+                reader: input,
+                remap: vec![None; docs as usize],
+            }],
+            None,
+        );
         assert!(
             fb.finish().is_err(),
             "accumulated postings must not be dropped"
@@ -12541,6 +13385,7 @@ mod tests {
             raw_ids.as_slice(),
             raw_ids.len() as u64,
             RangeStream::none(),
+            PathsRegion::none(),
             &kvs,
             &mut out,
         )
@@ -12599,7 +13444,7 @@ mod tests {
             .await
             .expect("load the page index");
         assert!(
-            loaded.offset_index().is_some(),
+            loaded.page_index().is_some_and(|i| i.has_offset_indexes()),
             "the fixture must carry a page index, or nothing here is tested"
         );
 
@@ -14494,7 +15339,8 @@ mod tests {
     /// fine-run byte target) instead of inheriting the source's 4.
     #[test]
     fn multi_cell_merge_rebuilds_cells_with_mismatched_fine_width() {
-        // Cell 0 disagrees on width (4 vs 1); cell 1 agrees (splice path).
+        // Cell 0 disagrees on width (4 vs 1). Cell 1 agrees on width, but its
+        // fragments were trained apart, so their clusters differ and it rebuilds too.
         let a = pack_cells_superfile(1_000, &[(0, 6, 4), (1, 2, 2)]);
         let b = pack_cells_superfile(2_000, &[(0, 2, 1), (1, 3, 2)]);
 
@@ -14510,8 +15356,82 @@ mod tests {
         let cols: Vec<_> = v.vector_columns_config().collect();
         assert_eq!(cols[0].n_docs, 8); // 6 + 2 rebuilt from materialized rows
         assert_eq!(cols[0].n_cent, 1); // re-derived to the byte target, not max(4,1)
-        assert_eq!(cols[1].n_docs, 5); // 2 + 3 byte-spliced (union fits width 2)
-        assert_eq!(cols[1].n_cent, 2);
+        assert_eq!(cols[1].n_docs, 5); // 2 + 3 rebuilt: same width, different clusters
+        assert_eq!(cols[1].n_cent, 1); // re-derived to the byte target
+    }
+
+    /// Cells merge together up to the row limit, and one past it merges alone.
+    #[test]
+    fn parallel_cells_stop_at_the_row_limit() {
+        const HALF: usize = PARALLEL_MERGE_MAX_ROWS / 2;
+        assert_eq!(parallel_cells([HALF, HALF, 1].into_iter()), 2);
+        assert_eq!(parallel_cells([1, 2, 3].into_iter()), 3);
+        assert_eq!(
+            parallel_cells([PARALLEL_MERGE_MAX_ROWS + 1, 1].into_iter()),
+            1
+        );
+    }
+
+    /// Rows deleted from one cell, on both sides of a read piece's end, are
+    /// gone after the merge; every other row of every cell keeps its bytes.
+    #[test]
+    fn multi_cell_merge_drops_deleted_rows_read_in_pieces() {
+        const OTHER_CELL_ROWS: usize = 300;
+        let codec = RerankCodec::Sq8FixedResidual;
+        let big_rows = RECLUSTER_PIECE_ROWS + OTHER_CELL_ROWS;
+        let a = pack_cells_superfile_with_codec(
+            1_000_000,
+            &[(0, OTHER_CELL_ROWS, 1), (300, big_rows, 4)],
+            codec,
+        );
+        let b = pack_cells_superfile_with_codec(
+            2_000_000,
+            &[(0, OTHER_CELL_ROWS, 1), (300, OTHER_CELL_ROWS, 1)],
+            codec,
+        );
+        let first_big = OTHER_CELL_ROWS as u32;
+        let gone = [
+            first_big,
+            first_big + RECLUSTER_PIECE_ROWS as u32 - 1,
+            first_big + RECLUSTER_PIECE_ROWS as u32,
+        ];
+        let mut want = rerank_payloads(&a);
+        for file_row in gone {
+            let id = 1_000_000 + 300 * 100 + i128::from(file_row - first_big);
+            assert!(want.remove(&id).is_some(), "row {id} is in the input");
+        }
+        want.extend(rerank_payloads(&b));
+
+        let deleted = Arc::new(RoaringBitmap::from_iter(gone));
+        let (merged_bytes, stats) = SuperfileBuilder::build_from_multi_cell_sq8_ivf_readers(
+            &[(a, Some(deleted)), (b, None)],
+            &[],
+        )
+        .expect("merge");
+        assert_eq!(stats.n_docs as usize, want.len());
+        let merged = SuperfileReader::open(Bytes::from(merged_bytes)).expect("open merged");
+        assert_eq!(rerank_payloads(&merged), want);
+    }
+
+    /// A cell read in more than one piece is reclustered with every row kept
+    /// once, under its own id and with its stored bytes unchanged.
+    #[test]
+    fn multi_cell_merge_reclusters_a_cell_read_in_pieces() {
+        const SECOND_FRAGMENT_ROWS: usize = 300;
+        let codec = RerankCodec::Sq8FixedResidual;
+        let first_rows = RECLUSTER_PIECE_ROWS + SECOND_FRAGMENT_ROWS;
+        let a = pack_cells_superfile_with_codec(1_000_000, &[(0, first_rows, 4)], codec);
+        let b = pack_cells_superfile_with_codec(2_000_000, &[(0, SECOND_FRAGMENT_ROWS, 1)], codec);
+        let mut want = rerank_payloads(&a);
+        want.extend(rerank_payloads(&b));
+        assert_eq!(want.len(), first_rows + SECOND_FRAGMENT_ROWS);
+
+        let (merged_bytes, stats) =
+            SuperfileBuilder::build_from_multi_cell_sq8_ivf_readers(&[(a, None), (b, None)], &[])
+                .expect("merge");
+        assert_eq!(stats.n_docs as usize, want.len());
+        let merged = SuperfileReader::open(Bytes::from(merged_bytes)).expect("open merged");
+        assert_eq!(rerank_payloads(&merged), want);
     }
 
     /// Regression: two fragments of the SAME cell that agree on fine `n_cent`
@@ -14712,5 +15632,98 @@ mod tests {
         let plan = opts.body_plan(&schema);
         assert_eq!(plan.dictionary_candidates, vec!["_id", "note", "qty"]);
         assert_eq!(plan.row_group_size, opts.row_group_size);
+    }
+
+    /// The range columns resolve as a scan per column resolves them: by name
+    /// against the builder's schema (an id recorded outside it first), then
+    /// by id against the rows' schema, under the rows' name. A column absent
+    /// from either, keyed another way in the rows, or with no key is left
+    /// out; a repeated name or id takes its first field; the order is the
+    /// builder's.
+    #[test]
+    fn range_columns_resolve_as_a_scan_per_column_does() {
+        let with_id = |name: &str, id: u32, data_type: DataType| {
+            with_field_id(&Field::new(name, data_type, true), FieldId(id))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8, false),
+            with_id("a", 1, DataType::Int64),
+            with_id("b", 2, DataType::Utf8),
+            with_id("c", 3, DataType::Float64),
+            with_id("a", 9, DataType::Int64),
+            with_id("d", 4, DataType::UInt32),
+            Field::new("e", DataType::Int64, true),
+            Field::new("f", DataType::Int64, true),
+        ]));
+        let mut opts = BuilderOptions::new(schema, "_id", vec![], vec![]).with_range_columns(
+            ["d", "missing", "a", "b", "e", "f", "c"]
+                .map(String::from)
+                .to_vec(),
+        );
+        opts.field_ids_outside_schema
+            .insert("e".to_string(), FieldId(5));
+        opts.field_ids_outside_schema
+            .insert("c".to_string(), FieldId(6));
+        let plain = |specs: Vec<RangeColumnSpec>| -> Vec<(String, u32, KeyKind)> {
+            specs
+                .into_iter()
+                .map(|s| (s.name, s.field_id, s.kind))
+                .collect()
+        };
+        let specs_by_scan: Vec<RangeColumnSpec> = opts
+            .range_columns
+            .iter()
+            .filter_map(|name| {
+                let field = opts.schema.field_with_name(name).ok()?;
+                Some(RangeColumnSpec {
+                    name: name.clone(),
+                    field_id: opts.field_id_of_column(name)?.0,
+                    kind: KeyKind::of(field.data_type())?,
+                })
+            })
+            .collect();
+        assert_eq!(
+            plain(opts.range_column_specs()),
+            plain(specs_by_scan.clone())
+        );
+        // Pinned, since the scan above shares `field_id_of_column`: an id
+        // recorded outside the schema wins over the field's own (`c`).
+        let ids: Vec<(String, u32)> = specs_by_scan
+            .iter()
+            .map(|s| (s.name.clone(), s.field_id))
+            .collect();
+        assert_eq!(
+            ids,
+            [("d", 4), ("a", 1), ("e", 5), ("c", 6)].map(|(name, id)| (name.to_string(), id))
+        );
+
+        let in_rows_by_scan = |rows: &Schema| -> Vec<RangeColumnSpec> {
+            specs_by_scan
+                .iter()
+                .filter_map(|spec| {
+                    let field = rows
+                        .fields()
+                        .iter()
+                        .find(|f| field_id_of(f).is_some_and(|id| id.0 == spec.field_id))?;
+                    (KeyKind::of(field.data_type()) == Some(spec.kind)).then(|| RangeColumnSpec {
+                        name: field.name().clone(),
+                        ..spec.clone()
+                    })
+                })
+                .collect()
+        };
+        let renamed = Schema::new(vec![
+            with_id("e2", 5, DataType::Int32),
+            with_id("a2", 1, DataType::Int64),
+            with_id("c2", 6, DataType::Utf8),
+            with_id("a3", 1, DataType::Int64),
+        ]);
+        for rows in [opts.schema.as_ref().clone(), renamed, Schema::empty()] {
+            assert_eq!(
+                plain(range_specs_in(specs_by_scan.clone(), &rows)),
+                plain(in_rows_by_scan(&rows)),
+                "{rows:?}"
+            );
+        }
     }
 }

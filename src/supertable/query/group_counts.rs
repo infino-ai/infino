@@ -74,7 +74,7 @@ impl TableProvider for GroupCounts {
     async fn scan(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -106,7 +106,7 @@ impl TableProvider for GroupCounts {
         let exec: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(
             &[vec![batch]],
             Arc::clone(&self.schema),
-            projection.cloned(),
+            projection.map(<[usize]>::to_vec),
         )?;
         Ok(exec)
     }

@@ -32,7 +32,7 @@ uv add infino            # add to a uv-managed project
 uv pip install infino    # install into the active environment
 ```
 
-Requires Python 3.9 or newer. `pyarrow` is installed as a dependency;
+Requires Python 3.10 or newer. `pyarrow` is installed as a dependency;
 `pandas` is optional and used only if you pass DataFrames.
 
 ## Quickstart

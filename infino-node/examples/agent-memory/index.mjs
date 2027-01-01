@@ -20,7 +20,7 @@
 
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
-import { connect, IndexSpec } from "infino";
+import { connect, IndexSpec } from "@infino-ai/infino";
 import { pipeline } from "@huggingface/transformers";
 
 // --- a tiny local embedder: no API key, downloads once then cached -----------
@@ -34,7 +34,7 @@ const embed = async (text) => {
 // --- load one real conversation (key-free, from the public dataset) ----------
 // LOCOMO is a public dataset of long, multi-session conversations — a natural
 // stand-in for an agent's chat history with a user.
-const SOURCE = "https://raw.githubusercontent.com/snap-research/locomo/main/data/locomo10.json";
+const SOURCE = "https://raw.githubusercontent.com/snap-research/locomo/3eb6f2c585f5e1699204e3c3bdf7adc5c28cb376/data/locomo10.json";
 
 async function fetchJson(url, attempt = 0) {
   try {

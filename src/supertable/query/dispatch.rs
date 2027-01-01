@@ -73,7 +73,7 @@ use crate::{
         query::{
             SuperfileHit,
             exec::common::{stamp_stable_ids, take_rows_byte_source, take_rows_object_store},
-            superfile_reader::{OpenTierCounts, superfile_reader_tiered},
+            superfile_reader::{OpenTierCounts, superfile_reader_tiered, superfile_rows_tiered},
             vector::row_id_from_manifest_entry,
         },
         reader_cache::{
@@ -98,6 +98,29 @@ pub(crate) async fn open_reader(
     open_reader_tiered(store, disk_cache, storage, entry, intent)
         .await
         .map(|(reader, _)| reader)
+}
+
+/// [`open_reader`] for a caller that reads only rows: the reader's vector
+/// index may be unopened (see [`superfile_rows_tiered`]).
+pub(crate) async fn open_rows(
+    store: &Arc<dyn SuperfileReaderCache>,
+    disk_cache: Option<&Arc<DiskCacheStore>>,
+    storage: Option<&Arc<dyn StorageProvider>>,
+    entry: &SuperfileEntry,
+    intent: ReadIntent,
+) -> Result<Arc<SuperfileReader>, QueryError> {
+    superfile_rows_tiered(
+        store,
+        disk_cache,
+        storage,
+        &entry.uri,
+        &entry.storage_path(),
+        entry.subsection_offsets.as_ref(),
+        intent,
+    )
+    .await
+    .map(|(reader, _)| reader)
+    .map_err(QueryError::store)
 }
 
 /// [`open_reader`], also saying which cache tier served the file, for a
@@ -766,40 +789,27 @@ where
     .await
 }
 
-/// [`fanout_with`] for units the caller has ordered by how much they can
-/// still contribute: at most `window(answered)` units are in flight once
-/// `answered` of them have answered, units start in the given order, and
-/// `skip_before_open` is asked about each unit just before its superfile
-/// would be opened — so a unit that can no longer
-/// change the outcome (its score ceiling is below the running k-th score)
-/// is never opened at all. Results come back in completion order, which
-/// the callers here merge order-independently.
-///
-/// The window is the trade: strictly sequential opens maximise skips but
-/// serialise I/O; a wider window keeps the CPU busy while the first results
-/// raise the floor for the rest.
-///
-/// Records its opens by tier as [`fanout_with`] does. A skipped unit is
-/// never opened, so it is not counted.
-/// The units of a fan-out: each superfile (or a slice of one) with the
-/// parameters its kernel runs under.
-/// Opens issued in all ahead of a plan that is still resolving. Enough to
-/// overlap the plan's round trip with real work; few enough that a plan
-/// which keeps a dozen superfiles out of a thousand has wasted little. The
-/// full window applies once the plan is in, or where there is none.
-/// Measured at a billion documents against object storage: a full window
-/// issued ahead of the plan opened sixty-four superfiles a merge then ruled
-/// out, more bytes than the whole pruned query; a window of eight that
-/// refilled as opens finished issued fifty.
-const PENDING_PLAN_WINDOW: usize = 8;
+test_visible! {
+    /// Opens issued in all ahead of a plan that is still resolving. Enough to
+    /// overlap the plan's round trip with real work; few enough that a plan
+    /// which keeps a dozen superfiles out of a thousand has wasted little. The
+    /// full window applies once the plan is in, or where there is none.
+    /// Measured at a billion documents against object storage: a full window
+    /// issued ahead of the plan opened sixty-four superfiles a merge then ruled
+    /// out, more bytes than the whole pruned query; a window of eight that
+    /// refilled as opens finished issued fifty.
+    const PENDING_PLAN_WINDOW: usize = 8;
+}
 
-/// Windows of units a fan-out must have for the cap above to apply. A plan
-/// is worth waiting for where it can rule out more than a window or two of
-/// opens; on a table of a few windows the opens that would run ahead of it
-/// are most of the query, and holding them costs the plan's round trip for
-/// nothing. Measured at a hundred million documents, 112 superfiles: the
-/// cap cost 13% at k=100, where the merge rarely prunes.
-const PENDING_PLAN_MIN_WINDOWS: usize = 4;
+test_visible! {
+    /// Windows of units a fan-out must have for the cap above to apply. A plan
+    /// is worth waiting for where it can rule out more than a window or two of
+    /// opens; on a table of a few windows the opens that would run ahead of it
+    /// are most of the query, and holding them costs the plan's round trip for
+    /// nothing. Measured at a hundred million documents, 112 superfiles: the
+    /// cap cost 13% at k=100, where the merge rarely prunes.
+    const PENDING_PLAN_MIN_WINDOWS: usize = 4;
+}
 
 /// Opens in flight until the first of them have answered. The running floor
 /// is what lets a kernel skip posting blocks and the fan-out skip whole
@@ -811,6 +821,8 @@ const PENDING_PLAN_MIN_WINDOWS: usize = 4;
 /// answered.
 const FLOOR_WINDOW: usize = 64;
 
+/// The units of a fan-out: each superfile (or a slice of one) with the
+/// parameters its kernel runs under.
 pub(crate) type Units<P> = Vec<(Arc<SuperfileEntry>, P)>;
 /// What a plan that arrives while a fan-out runs does to the units not yet
 /// issued: given them, it returns the ones to go on with in the order to
@@ -822,6 +834,15 @@ pub(crate) type Replan<'a, P, R> = Box<dyn FnOnce(Units<P>) -> (Units<P>, Vec<R>
 pub(crate) type ReplanFuture<'a, P, R> =
     Pin<Box<dyn Future<Output = Option<Replan<'a, P, R>>> + Send + 'a>>;
 
+/// [`fanout_with`] for units the caller has ordered by how much they can
+/// still contribute: at most `window(answered)` units are in flight once
+/// `answered` of them have answered, units start in the given order, and
+/// `skip_before_open` is asked about each unit just before its superfile
+/// would be opened, so a unit that can no longer change the outcome (its
+/// score ceiling is below the running k-th score) is never opened at all.
+/// Results come back in completion order, which the callers here merge
+/// order-independently.
+///
 /// The ordered fan-out, with an optional plan that arrives while it runs:
 /// the units are issued in the order given, `window` at a time, and when
 /// `replan` resolves the units not yet issued are handed to it and replaced
@@ -830,6 +851,13 @@ pub(crate) type ReplanFuture<'a, P, R> =
 /// are in flight until that many have answered, so a running floor forms
 /// before the window opens wide; a caller whose window is already the one it
 /// wants from the start passes `false`.
+///
+/// The window is the trade: strictly sequential opens maximise skips but
+/// serialise I/O; a wider window keeps the CPU busy while the first results
+/// raise the floor for the rest.
+///
+/// Records its opens by tier as [`fanout_with`] does. A skipped unit is
+/// never opened, so it is not counted.
 pub(crate) async fn fanout_with_ordered<'a, P, R, B, Fut, S, W>(
     reader: &SupertableReader,
     units: Vec<(Arc<SuperfileEntry>, P)>,

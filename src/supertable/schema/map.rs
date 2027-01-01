@@ -16,7 +16,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{ArrowError, DataType, SchemaRef};
 
 use super::{
@@ -260,7 +260,9 @@ impl FileSchemaMap {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        RecordBatch::try_new(Arc::clone(out), columns)
+        // Stated, as a read of no column has no array to take it from.
+        let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+        RecordBatch::try_new_with_options(Arc::clone(out), columns, &rows)
     }
 }
 
@@ -536,6 +538,22 @@ mod tests {
         assert!(Arc::ptr_eq(adapted.column(2), adapted.column(4)));
         assert!(!Arc::ptr_eq(adapted.column(1), adapted.column(2)));
         assert!(Arc::ptr_eq(adapted.column(0), read.column(0)));
+    }
+
+    /// A read of no column keeps its rows.
+    #[test]
+    fn a_batch_of_no_column_keeps_its_row_count() {
+        const ROWS: usize = 3;
+        let file = physical(Vec::new());
+        let map = FileSchemaMap::new(&table(), "_id", &file);
+        let none: SchemaRef = Arc::new(Schema::empty());
+        let read = RecordBatch::try_new_with_options(
+            Arc::clone(&none),
+            Vec::new(),
+            &RecordBatchOptions::new().with_row_count(Some(ROWS)),
+        )
+        .expect("batch");
+        assert_eq!(map.adapt(&read, &none).expect("adapt").num_rows(), ROWS);
     }
 
     #[test]

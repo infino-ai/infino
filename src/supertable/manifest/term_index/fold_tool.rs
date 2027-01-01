@@ -23,7 +23,7 @@
 //! the `term_index::fold` target.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs, io,
     path::{Path, PathBuf},
     str::FromStr,
@@ -88,7 +88,9 @@ fn present_sources(dir: &Path, layers: &[Layer]) -> Option<Vec<Vec<SliceFile>>> 
     let complete = layers.iter().zip(&files).all(|(layer, files)| {
         layer.slices.iter().zip(files).all(|(slice, file)| {
             matches!(&file.source, SliceSource::Local(path) if path.is_file())
-                && (slice.tier.is_none() || tier_path(dir, &slice.content_hash).is_file())
+                && slice
+                    .tier
+                    .is_none_or(|tier| tier_path(dir, &tier).is_file())
         })
     });
     complete.then_some(files)
@@ -194,7 +196,11 @@ fn fold_timing() {
     let dropped = ordinals.iter().filter(|o| o.is_none()).count();
     let new_superfiles: Vec<_> = manifest.superfiles.iter().map(|e| e.superfile_id).collect();
     let policy = BuildPolicy {
-        scoring_by_ordinal: Arc::new(scoring_by_ordinal(&manifest, &new_superfiles)),
+        scoring_by_ordinal: Arc::new(scoring_by_ordinal(
+            &manifest,
+            manifest.get_all_superfiles(),
+            &new_superfiles,
+        )),
         merge_ranges: n_ranges,
         scratch_root: Some(scratch.join(OUT_DIR)),
         ..manifest.options.term_index_build_policy()
@@ -222,6 +228,7 @@ fn fold_timing() {
                 &ordinals,
                 &policy,
                 &io,
+                &HashSet::new(),
                 None,
             ))
             .expect("fold");
@@ -261,7 +268,9 @@ fn fold_timing() {
         .flat_map(|layer| &layer.slices)
         .map(|slice| {
             file_len(&super::slice_file_path(&scratch, &slice.content_hash))
-                + file_len(&tier_path(&scratch, &slice.content_hash))
+                + slice
+                    .tier
+                    .map_or(0, |tier| file_len(&tier_path(&scratch, &tier)))
         })
         .sum();
 

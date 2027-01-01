@@ -186,8 +186,12 @@ export interface ConnectOptions {
   cacheBudgetBytes?: number;
   /**
    * Per-connection heap budget in bytes: the working memory ingesting and
-   * querying use. Crossing it throws an Error whose message starts with
-   * `ConnectionMemoryBudgetError:`, instead of risking an out-of-memory crash.
+   * querying use. The merges `optimize` runs are partly counted (their rows,
+   * column writers, postings and document order) but never refused, so
+   * ingesting and querying are refused sooner while one runs; the rest of what
+   * merges and `optimize` hold is not counted yet. Crossing it throws an Error
+   * whose message starts with `ConnectionMemoryBudgetError:`, instead of
+   * risking an out-of-memory crash.
    * `0` or omitted measures without enforcing. Separate from `cacheBudgetBytes`
    * (the disk cache). See
    * https://infino.ai/docs/guides/storage#connection-memory-budget

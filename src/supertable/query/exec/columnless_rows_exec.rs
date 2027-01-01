@@ -9,10 +9,10 @@ use std::{fmt, sync::Arc};
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::{
-    common::{Statistics, stats::Precision},
+    common::{Statistics, stats::Precision, tree_node::TreeNodeRecursion},
     error::{DataFusionError, Result as DfResult},
     execution::TaskContext,
-    physical_expr::LexOrdering,
+    physical_expr::{LexOrdering, PhysicalExpr},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
         stream::RecordBatchStreamAdapter,
@@ -61,6 +61,13 @@ impl DisplayAs for ColumnlessRowsExec {
 impl ExecutionPlan for ColumnlessRowsExec {
     fn name(&self) -> &'static str {
         "ColumnlessRowsExec"
+    }
+    /// Evaluates no expressions of its own.
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -134,7 +141,10 @@ impl PartitionStream for ColumnlessRows {
 
 #[cfg(test)]
 mod tests {
-    use datafusion::prelude::SessionContext;
+    use datafusion::{
+        physical_plan::{StatisticsArgs, StatisticsContext},
+        prelude::SessionContext,
+    };
     use futures::StreamExt;
 
     use super::*;
@@ -150,7 +160,9 @@ mod tests {
     async fn the_rows_come_a_batch_at_a_time_and_the_statistics_count_them() {
         let total = 3 * BATCH as u64 + 5;
         let exec = ColumnlessRowsExec::try_new(total, BATCH).expect("exec");
-        let statistics = exec.partition_statistics(None).expect("statistics");
+        let statistics = StatisticsContext::new()
+            .compute(&exec, &StatisticsArgs::new())
+            .expect("statistics");
         assert_eq!(statistics.num_rows, Precision::Exact(total as usize));
         let context = SessionContext::new().task_ctx();
         let rows: Vec<usize> = exec
@@ -171,7 +183,8 @@ mod tests {
     async fn a_count_of_billions_of_rows_makes_its_batches_as_they_are_read() {
         let exec = ColumnlessRowsExec::try_new(HUGE_TOTAL, BATCH).expect("exec");
         assert_eq!(
-            exec.partition_statistics(None)
+            StatisticsContext::new()
+                .compute(&exec, &StatisticsArgs::new())
                 .expect("statistics")
                 .num_rows,
             Precision::Exact(HUGE_TOTAL as usize)

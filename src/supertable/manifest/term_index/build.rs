@@ -22,7 +22,7 @@
 
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{BTreeMap, BinaryHeap, HashMap, VecDeque, btree_map::Entry},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque, btree_map::Entry},
     fmt,
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
@@ -31,12 +31,13 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, LazyLock, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
     },
     time::Instant,
 };
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use memmap2::Mmap;
 use rayon::{ThreadPool, current_num_threads, prelude::*};
@@ -97,6 +98,14 @@ pub(crate) const HEAD_DEPTH: usize = 512;
 /// Most documents a superfile keeps per term, whatever the caller asks.
 pub(crate) const HEAD_DEPTH_MAX: usize = 4096;
 
+/// Each superfile's scoring facts per full-text column, by superfile id.
+pub(crate) type SuperfileScoring = HashMap<Uuid, BTreeMap<FieldId, ColumnScoring>>;
+
+/// [`SuperfileScoring`] laid out when it is first read. It holds an entry per
+/// superfile and column, and most commits run no fold to read it.
+pub(crate) type LazyScoring =
+    LazyLock<SuperfileScoring, Box<dyn FnOnce() -> SuperfileScoring + Send>>;
+
 /// Knobs the build takes from its caller.
 #[derive(Debug, Clone)]
 pub(crate) struct BuildPolicy {
@@ -142,7 +151,13 @@ pub(crate) struct BuildPolicy {
     /// follows the commit keys the layers it merges by ordinal from this
     /// map and the root it folds. Empty, a fold keys at
     /// [`ColumnScoring::default`] like any merge without the table.
-    pub(crate) scoring_by_superfile: Arc<HashMap<Uuid, BTreeMap<FieldId, ColumnScoring>>>,
+    pub(crate) scoring_by_superfile: Arc<LazyScoring>,
+    /// Where that fold finds the scoring of a superfile
+    /// `scoring_by_superfile` leaves out, as a commit through a handle that
+    /// holds only some of the manifest's parts does. Asked only for the
+    /// superfiles of the layers a fold merges. `None`, they key at
+    /// [`ColumnScoring::default`].
+    pub(crate) scoring_source: Option<Arc<dyn ScoringSource>>,
     /// Bytes a merge cursor reads from a tier object at a time; see
     /// [`TIER_READ_WINDOW_BYTES`].
     pub(crate) tier_read_window_bytes: u64,
@@ -169,6 +184,18 @@ pub(crate) struct BuildPolicy {
     /// thread that ran it, so a test can watch what happens meanwhile.
     #[cfg(test)]
     pub(crate) after_range: Option<RangeHook>,
+}
+
+/// The scoring of superfiles a commit's fold keys tiers by, read from the
+/// manifest the commit builds on (see [`BuildPolicy::scoring_source`]).
+#[async_trait]
+pub(crate) trait ScoringSource: fmt::Debug + Send + Sync {
+    /// The scoring of each of `superfiles`, given with its smallest doc id,
+    /// that the manifest lists. One it does not list is left out.
+    async fn scoring_of(
+        &self,
+        superfiles: &[(Uuid, i128)],
+    ) -> Result<HashMap<Uuid, BTreeMap<FieldId, ColumnScoring>>, TermIndexError>;
 }
 
 /// A test's callback on [`BuildPolicy::after_range`].
@@ -267,7 +294,8 @@ impl Default for BuildPolicy {
             scratch_root: None,
             merge_ranges: None,
             scoring_by_ordinal: Arc::new(Vec::new()),
-            scoring_by_superfile: Arc::new(HashMap::new()),
+            scoring_by_superfile: Arc::new(LazyLock::new(Box::new(HashMap::new))),
+            scoring_source: None,
             tier_read_window_bytes: TIER_READ_WINDOW_BYTES,
             merge_marks_per_range: MARKS_PER_RANGE,
             one_mark_slices_per_range: ONE_MARK_SLICES_PER_RANGE,
@@ -1435,6 +1463,37 @@ impl TermHeadSink for HeadSink {
     }
 }
 
+/// Every key a contribution file lists, in order.
+#[cfg(test)]
+pub(crate) fn contribution_keys(path: &Path) -> Result<Vec<Vec<u8>>, TermIndexError> {
+    let mut reader = ContributionReader::open_at(path, 0)?;
+    let mut keys = Vec::new();
+    while let Some(record) = reader.next_in(None, None)? {
+        keys.push(record.key);
+    }
+    Ok(keys)
+}
+
+/// Every record a contribution file lists, in order: its key, its
+/// posting's df, bound and tail, and how many documents its head holds.
+#[cfg(test)]
+pub(crate) fn contribution_heads(
+    path: &Path,
+) -> Result<Vec<(Vec<u8>, u64, f32, f32, usize)>, TermIndexError> {
+    let mut reader = ContributionReader::open_at(path, 0)?;
+    let mut records = Vec::new();
+    while let Some(record) = reader.next_in(None, None)? {
+        records.push((
+            record.key,
+            record.posting.df,
+            record.posting.bound,
+            record.posting.tail,
+            record.head.len(),
+        ));
+    }
+    Ok(records)
+}
+
 /// The first record on which two contributions differ, described, or
 /// `None` when they are the same record for record.
 #[cfg(test)]
@@ -1851,6 +1910,12 @@ struct LayerWriter {
     keeps_sent: bool,
     /// The tier objects of the slices cut so far, keyed by content hash.
     tier_bytes: Vec<(ContentHash, BuiltBytes)>,
+    /// The tier objects this writer handed over so far. Two of its slices
+    /// can cut the same tier bytes, which are one object under one file
+    /// name, so a repeat is handed over once. Writers of other key ranges
+    /// spill to their own directories, so a repeat across them is only a
+    /// second store of the same bytes.
+    tiers_cut: HashSet<ContentHash>,
     /// Where cut slices and tier objects are spilled, when they are.
     spill: Option<Arc<TempDir>>,
     target_bytes: usize,
@@ -1912,6 +1977,7 @@ impl LayerWriter {
             slices: Vec::new(),
             slice_bytes: Vec::new(),
             tier_bytes: Vec::new(),
+            tiers_cut: HashSet::new(),
             sink: None,
             keeps_sent: true,
             spill,
@@ -2254,8 +2320,8 @@ impl LayerWriter {
     }
 
     /// Cut the open slice, and its tier object when it has one. A spilled
-    /// slice is named by its hash and its tier object beside it by the same
-    /// hash, as [`tier_path`] places them for a merge.
+    /// slice is named by its hash and its tier object by its own, as
+    /// [`tier_path`] places them for a merge.
     fn cut(&mut self) -> Result<(), TermIndexError> {
         let started = Instant::now();
         let object = self.current_tier.finish()?;
@@ -2263,9 +2329,19 @@ impl LayerWriter {
         if let Some((reference, bytes)) =
             mem::replace(&mut self.current, SliceBuilder::new()).finish(tier)
         {
-            let stem = reference.content_hash.to_hex();
+            let object = match object {
+                // Another slice cut the same bytes, already handed over.
+                Some((hash, bytes)) if !self.tiers_cut.insert(hash) => {
+                    if let ObjectBytes::File(path, _) = bytes {
+                        // The scratch directory goes with the writer anyway.
+                        let _ = fs::remove_file(path);
+                    }
+                    None
+                }
+                object => object,
+            };
             if let Some((hash, bytes)) = object {
-                let name = format!("{stem}.{TIER_FILE_EXTENSION}");
+                let name = tier_file_name(&hash);
                 let kept = match bytes {
                     ObjectBytes::Resident(bytes) => self.keep(&name, bytes)?,
                     ObjectBytes::File(path, len) => {
@@ -2288,7 +2364,7 @@ impl LayerWriter {
                     ("tier", hash, kept),
                 )?;
             }
-            let kept = self.keep(&format!("{stem}.slice"), bytes)?;
+            let kept = self.keep(&format!("{}.slice", reference.content_hash.to_hex()), bytes)?;
             hand_over(
                 self.sink.as_ref(),
                 self.keeps_sent,
@@ -2301,8 +2377,8 @@ impl LayerWriter {
         Ok(())
     }
 
-    /// The layer, its slices and their tier objects, each written beside
-    /// the slice that names it, and what the writer spent its time on.
+    /// The layer, its slices and their tier objects, each tier object once
+    /// under its own hash, and what the writer spent its time on.
     #[allow(clippy::type_complexity)]
     fn finish(
         mut self,
@@ -2662,6 +2738,8 @@ pub(crate) struct SliceFile {
     /// What the ordinals stored in the slice are relative to: its layer's
     /// base.
     pub(crate) base: u32,
+    /// The slice's tier object, when it has one.
+    pub(crate) tier: Option<ContentHash>,
 }
 
 impl SliceFile {
@@ -2671,8 +2749,20 @@ impl SliceFile {
             SliceSource::Remote(remote) => Ok((remote.len, remote.tier_len)),
             SliceSource::Local(path) => Ok((
                 fs::metadata(path)?.len(),
-                fs::metadata(path.with_extension(TIER_FILE_EXTENSION)).map_or(0, |m| m.len()),
+                self.tier_file()
+                    .and_then(|tier| fs::metadata(tier).ok())
+                    .map_or(0, |m| m.len()),
             )),
+        }
+    }
+
+    /// Where a slice on local disk finds its tier object: beside it, named
+    /// by the object's own hash. `None` for a streamed slice or one without
+    /// a tier.
+    fn tier_file(&self) -> Option<PathBuf> {
+        match &self.source {
+            SliceSource::Local(path) => Some(tier_path(path.parent()?, &self.tier?)),
+            SliceSource::Remote(_) => None,
         }
     }
 }
@@ -2848,6 +2938,7 @@ impl LayerCursor {
             let Some(file) = self.files.pop_front() else {
                 return Ok(None);
             };
+            let tier_file = file.tier_file();
             // The tier window fetched ahead was the last slice's.
             if let Some((_, _, fetch)) = self.next_window.take() {
                 fetch.abort();
@@ -2871,7 +2962,7 @@ impl LayerCursor {
                 SliceSource::Local(path) => {
                     self.bytes = map_file(&path)?;
                     self.decode_secs += started.elapsed().as_secs_f64();
-                    self.tier_file = Some(path.with_extension(TIER_FILE_EXTENSION));
+                    self.tier_file = tier_file;
                     self.remote = None;
                 }
             }
@@ -3005,14 +3096,21 @@ impl LayerCursor {
     }
 }
 
-/// Extension of a slice's tier object on local disk, beside the slice file
-/// that shares its stem.
+/// Extension of a tier object's file on local disk, named by the object's
+/// own hash (see [`tier_path`]).
 const TIER_FILE_EXTENSION: &str = "tier";
 
-/// Where a slice's tier object sits on local disk once downloaded or
-/// spilled: beside the slice file, named by the slice's hash.
-pub(crate) fn tier_path(dir: &Path, slice_hash: &ContentHash) -> PathBuf {
-    dir.join(format!("{}.{TIER_FILE_EXTENSION}", slice_hash.to_hex()))
+/// Where a tier object sits on local disk once downloaded or spilled:
+/// beside the slices that name it, by its own hash. Not by a slice's: a
+/// slice's hash does not cover its tier, and two layers can write the same
+/// slice over different tiers, whose best documents would then share a file.
+pub(crate) fn tier_path(dir: &Path, tier: &ContentHash) -> PathBuf {
+    dir.join(tier_file_name(tier))
+}
+
+/// The file name [`tier_path`] gives the tier object `tier`.
+fn tier_file_name(tier: &ContentHash) -> String {
+    format!("{}.{TIER_FILE_EXTENSION}", tier.to_hex())
 }
 
 /// The new ordinal of old ordinal `old` under `ordinals`; `None` for a

@@ -91,7 +91,7 @@ use crate::{
     utils::{
         disk::disk_space,
         nulls::null_row_bytes,
-        trace::{RegionUsage, detail_span, record},
+        trace::{RegionUsage, TableRole, detail_span, record},
     },
 };
 
@@ -525,7 +525,7 @@ pub(crate) mod plan;
 #[cfg(test)]
 pub(crate) use plan::select;
 pub(crate) use plan::{CompactionJob, SuperfileStats, max_merge_input_bytes};
-use plan::{MIB, MergeMemory, select_within, split_stats_by_drain_state};
+use plan::{MIB, MergeMemory, select_size_tiered, select_within, split_stats_by_drain_state};
 
 /// Cap on compaction input opens in flight, counted across the whole process
 /// rather than per merge. Several merges run at once, and it is their combined
@@ -810,12 +810,23 @@ impl Supertable {
             .await
             .unwrap_or_else(|_| memory_budget());
             let memory = table.merge_memory(host);
+            let by_size_tier = table.merges_by_size_tier();
             for stats in &stat_groups {
-                let jobs = select_within(stats, cfg, &memory);
+                let jobs = match by_size_tier {
+                    true => select_size_tiered(stats, cfg, &memory),
+                    false => select_within(stats, cfg, &memory),
+                };
+                // The table's superfile and column counts tell one table's
+                // pass from another's in a log that mixes several, and the
+                // jobs' input bytes and rows are the backlog this pass merges.
                 info!(
                     role = table.role().as_str(),
                     jobs = jobs.len(),
                     concurrency,
+                    superfiles = listed.len(),
+                    columns = memory.fields,
+                    input_mib = jobs.iter().map(|job| job.input_bytes).sum::<u64>() / MIB,
+                    rows = jobs.iter().map(|job| job.live_docs).sum::<u64>(),
                     "compaction jobs planned"
                 );
                 if phase_timers {
@@ -992,16 +1003,13 @@ impl Supertable {
         let storage = manifest.options.storage.clone();
 
         // A merge maps its inputs and streams its rows through a window
-        // bounded by bytes (see `MergeMemory`), and nothing here reserves
-        // memory for it.
-        // Deliberately not reserved from `connection_memory_budget`: that budget
-        // bounds what search and ingest may hold on behalf of a connection, and
-        // a merge is neither. Charging it here made the optimizer's footprint a
-        // function of a knob set for queries — and with several merges running,
-        // a pass could be refused for a budget a serial pass fit inside, on a
-        // machine with the memory to spare. What bounds a merge is the host:
-        // the runner admits one at a time against free memory, and
-        // `max_merge_input_mb` caps the input bytes a single job may pack.
+        // bounded by bytes (see `MergeMemory`). What bounds it is the host:
+        // the runner admits merges against free memory, and
+        // `max_merge_input_mb` caps the input bytes one job may pack. Its
+        // rows, column writers, postings and document order are charged to
+        // `connection_memory_budget` as it holds them, never refused: the
+        // merge runs as it would anyway, and ingest and queries see the memory
+        // it takes. Its vector-index buffers are not charged yet.
 
         let semaphore = input_open_permits();
         let mut superfile_readers_tasks = JoinSet::new();
@@ -1098,7 +1106,8 @@ impl Supertable {
         let builder_options = table_options
             .storing_only(&populated)
             .with_fts_corpus_stats(manifest.fts_corpus_stats(superfiles))
-            .with_merge_input_mb(merge_input_mb);
+            .with_merge_input_mb(merge_input_mb)
+            .with_merge_budget(Arc::clone(&self.inner().options.connection_memory_budget));
         // The build is long, synchronous CPU work, so it runs on the
         // maintenance pool rather than the thread driving this future.
         // `run_on_pool` needs a `'static` closure, so everything it reads —
@@ -1642,7 +1651,11 @@ impl Supertable {
                 contributions: term_contributions.len(),
                 layer: reserved_layer.take(),
             }];
-            let attempt_outcome = try_commit_attempt(
+            // Boxed: a commit attempt's future is hundreds of KB, and held
+            // inline it makes every enclosing compaction future that size
+            // too, which a debug build copies onto the stack at each poll
+            // frame up the chain - past a 2 MiB blocking thread's stack.
+            let attempt_outcome = Box::pin(try_commit_attempt(
                 storage.clone(),
                 Arc::clone(&opts),
                 Arc::clone(&current),
@@ -1657,7 +1670,9 @@ impl Supertable {
                 Some(&mut rebuilt_parts),
                 Some(&mut fence),
                 Some((&ticket, &current)),
-            )
+                &inner.commit_contention,
+                None,
+            ))
             .instrument(detail_span!(
                 "compaction_commit_attempt",
                 attempt = attempt,
@@ -1673,6 +1688,20 @@ impl Supertable {
                 Ok(new_manifest) => {
                     record("attempts", attempt + 1);
                     record("committed", batch.len());
+                    // One line per landed merge commit, so a log can count how
+                    // fast a table's merges land against how fast it is loaded.
+                    info!(
+                        jobs = batch.len(),
+                        attempts = attempt + 1,
+                        superfiles_added = new_entries.len(),
+                        superfiles_removed = entries_to_remove.len(),
+                        rows = entries_to_remove
+                            .iter()
+                            .map(|entry| entry.n_docs)
+                            .sum::<u64>(),
+                        secs = started.elapsed().as_secs_f64(),
+                        "compaction committed"
+                    );
                     // This attempt's own removals, resolved against its own base above, so a
                     // retry that found fewer inputs records only those.
                     inner.note_superseded(&current, &new_manifest, &entries_to_remove);
@@ -1898,6 +1927,25 @@ impl Supertable {
             .await
     }
 
+    /// Whether this table merges by size tier rather than packing to a target
+    /// size: the hidden vector index does, so a cell's clusters keep being
+    /// retrained as it grows.
+    fn merges_by_size_tier(&self) -> bool {
+        self.role() == TableRole::VectorIndex
+    }
+
+    /// Whether merges read their inputs from this host's disk: the table is
+    /// stored there, or has a disk cache. Otherwise a merge holds each input in
+    /// memory whole.
+    fn maps_merge_inputs(&self) -> bool {
+        let options = &self.inner().options;
+        options.disk_cache.is_some()
+            || options
+                .storage
+                .as_ref()
+                .is_some_and(|storage| storage.local_path("").is_some())
+    }
+
     /// What this table's merges hold (see [`MergeMemory`]), and, from the
     /// host reading `host` (`(available, total)` bytes), the most one may be
     /// planned to: what the host has free beyond the share the runner keeps
@@ -1910,6 +1958,13 @@ impl Supertable {
             fields: scalar_schema.fields().len() as u64,
             indexed: !manifest.fts_configs().is_empty() || !manifest.vector_configs().is_empty(),
             gathered: !manifest.vector_configs().is_empty(),
+            training_row_bytes: manifest
+                .vector_configs()
+                .iter()
+                .map(|config| (config.dim * size_of::<f32>()) as u64)
+                .max()
+                .unwrap_or(0),
+            reclaimable: self.merges_by_size_tier() && self.maps_merge_inputs(),
             limit: host.map(|(available, _)| {
                 available.saturating_mul(100 - MERGE_MEMORY_RESERVE_PERCENT) / 100
             }),
@@ -3484,7 +3539,7 @@ mod tests {
         superfile::{
             builder::{
                 DEFAULT_ROW_GROUP_ROWS, FtsConfig, MERGE_COLUMN_BYTES, MERGE_DECODED_WINDOW_BYTES,
-                MERGE_GATHERED_READ_BYTES, PASS_FIELDS, VectorConfig,
+                MERGE_GATHERED_READ_BYTES, PARALLEL_MERGE_MAX_ROWS, PASS_FIELDS, VectorConfig,
             },
             fts::{bm25::Bm25Params, reader::Bm25SearchOptions},
             reader::SuperfileReader,
@@ -3526,6 +3581,8 @@ mod tests {
         fields: 0,
         indexed: true,
         gathered: false,
+        training_row_bytes: 0,
+        reclaimable: false,
         limit: None,
     };
 
@@ -5035,14 +5092,14 @@ mod tests {
         );
     }
 
-    /// A merge is not charged to the connection memory budget.
+    /// A merge charges the buffers it holds to the connection memory budget
+    /// but is never refused by it, and gives them all back when it ends.
     ///
-    /// That budget bounds what search and ingest may hold for a connection; an
-    /// optimize is neither, and sizing it from a knob set for queries meant a
-    /// pass could be refused on a machine with the memory to spare — the more
-    /// easily the more merges ran at once. The host is what bounds a merge.
+    /// Refusing would fail a pass on a machine with the memory to spare,
+    /// which is why the host, not the budget, bounds a merge; counting it
+    /// lets search and ingest see the memory it holds.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_merge_is_not_charged_to_the_connection_budget() {
+    async fn a_merge_is_charged_to_the_connection_budget_but_never_refused() {
         let dir = TempDir::new().expect("tempdir");
         let storage: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
@@ -5059,15 +5116,22 @@ mod tests {
         }
 
         // Reopened with a budget that cannot admit a single byte.
+        let budget = ConnectionMemoryBudget::with_limit(1);
         let mut opts = default_supertable_options().with_storage(Arc::clone(&storage));
-        opts.connection_memory_budget = ConnectionMemoryBudget::with_limit(1);
+        opts.connection_memory_budget = Arc::clone(&budget);
         let st = Supertable::create(opts).expect("reopen supertable");
 
         let reader = st.reader().expect("reader");
         let superfiles: Vec<Arc<SuperfileEntry>> = reader.manifest().get_all_superfiles().to_vec();
+        let (before, peak_before) = (budget.used(), budget.peak());
         st.merge_superfiles(&superfiles, &no_tombstones())
             .await
-            .expect("a merge must not be refused by a budget that is not about it");
+            .expect("a merge is never refused by the budget");
+        assert!(
+            budget.peak() > peak_before,
+            "the merge charged what it held"
+        );
+        assert_eq!(budget.used(), before, "and gave it all back");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -8363,6 +8427,24 @@ mod tests {
         assert!(charges.temp_files_fit(&job, OUTPUT_BYTES * MERGE_TEMP_FILES_PER_OUTPUT_BYTE));
     }
 
+    /// A vector table's merge is charged the rows its cells train on, up to
+    /// the most rows whose cells train at once.
+    #[test]
+    fn a_merge_is_charged_the_rows_its_cells_train_on() {
+        const VECTOR_BYTES: u64 = 3_072;
+        const ROWS: u64 = 4_000_000;
+        let memory = MergeMemory {
+            training_row_bytes: VECTOR_BYTES,
+            ..MergeMemory::default()
+        };
+        let held = |live_docs| memory.footprint(0, 0, live_docs, 1);
+        assert_eq!(held(0), 0);
+        assert_eq!(held(ROWS), ROWS / 4 * VECTOR_BYTES);
+        let most = PARALLEL_MERGE_MAX_ROWS as u64;
+        assert_eq!(held(10 * most), held(most));
+        assert_eq!(MergeMemory::default().footprint(0, 0, ROWS, 1), 0);
+    }
+
     #[test]
     fn a_merge_is_charged_its_decoded_rows_up_to_the_window() {
         let job = |live_docs| CompactionJob {
@@ -10580,6 +10662,80 @@ mod tests {
             "the tombstone must land once the last merge publishes"
         );
         assert_eq!(before_docs, st.reader().expect("reader").n_docs_total());
+    }
+
+    /// A delete that waits on a merge another process runs lands on the merged
+    /// superfile. The merge moves only the pointer in storage, so the delete's
+    /// own handle, which waits through it, learns of it by reading the
+    /// manifest again: from memory it would meet the replaced superfile's
+    /// seal until its budget ran out, or until the seal went stale, and then
+    /// land its bit where no reader looks. The test above cannot tell, since
+    /// its delete and its merges share one handle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_waiting_on_another_process_s_merge_lands_on_its_output() {
+        /// Fewer attempts than would outlast the seal, so a delete that never
+        /// sees the merge fails here rather than after two minutes.
+        const SEALED_RETRY_BUDGET: u32 = 4;
+
+        let dir = TempDir::new().expect("tempdir");
+        let compactor = make_st(&dir);
+        let doomed = "alpha first";
+        for term in ["alpha", "bravo"] {
+            commit_titles(
+                &compactor,
+                &[&format!("{term} first"), &format!("{term} second")],
+            );
+        }
+        let live = listed_ids(&compactor);
+        let storage = ParkedDeleteStorage::new(&dir);
+        let deleter = Supertable::open(
+            default_supertable_options()
+                .with_storage(Arc::clone(&storage) as Arc<dyn StorageProvider>)
+                .with_max_sealed_retries(SEALED_RETRY_BUDGET),
+        )
+        .expect("open the deleter");
+        let prepared = compactor
+            .prepare_compaction_job(
+                CompactionJob {
+                    partition_key: Vec::new(),
+                    inputs: live.clone(),
+                    ..CompactionJob::default()
+                },
+                DEFAULT_STALE_SEAL_TIMEOUT,
+            )
+            .await
+            .expect("prepare");
+
+        storage.hold_after_reads_of(&live);
+        let delete = task::spawn_blocking(move || {
+            deleter
+                .delete(col("title").eq(lit(doomed)))
+                .map(|s| (s.matched(), s.n_tombstoned()))
+        });
+        storage
+            .parked
+            .acquire()
+            .await
+            .expect("parked never closes")
+            .forget();
+        let committed = compactor.commit_compaction_batch(vec![prepared]).await;
+        storage.release();
+        let deleted = delete.await.expect("delete task");
+        committed.expect("the merge commits");
+        assert_eq!(
+            deleted.expect("the delete follows the merge"),
+            (1, 1),
+            "one row matched and one deleted"
+        );
+
+        let checker =
+            Supertable::open(default_supertable_options().with_storage(local_storage(&dir)))
+                .expect("open checker");
+        let again = task::spawn_blocking(move || checker.delete(col("title").eq(lit(doomed))))
+            .await
+            .expect("delete task")
+            .expect("delete");
+        assert_eq!(again.matched(), 0, "the row is gone for every later open");
     }
 
     /// A batch that loses the manifest CAS retries as a batch: the merges are

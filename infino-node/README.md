@@ -33,7 +33,7 @@ toolchain required. Supported platforms:
 | Linux (glibc)         | x64, arm64    |
 | Linux (musl / Alpine) | x64, arm64    |
 
-Requires Node.js >= 18. `apache-arrow` is installed as a dependency and used at
+Requires Node.js >= 20. `apache-arrow` is installed as a dependency and used at
 the boundary (passing in `Table`s, or `{ arrow: true }` results).
 
 ## Quickstart
@@ -77,6 +77,18 @@ CommonJS works too — `const { connect, IndexSpec } = require("@infino-ai/infin
 > The API is synchronous. In a long-running server, run calls in a
 > [`worker_thread`](https://nodejs.org/api/worker_threads.html) so a query
 > doesn't block the event loop.
+
+## Infino Cloud
+
+The same API works against Infino Cloud, the hosted service. Pass an
+`https://` URI and an API key (or set `INFINO_API_KEY`):
+
+```javascript
+const db = connect("https://api.platform.infino.ws/my-app", { apiKey: "inf_..." });
+```
+
+See [infino.ai/docs](https://infino.ai/docs) to get a key and for what the
+hosted service adds.
 
 ## Documentation
 

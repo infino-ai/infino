@@ -8,9 +8,10 @@
 //! source cluster's quantizer differs from the destination — no fp32 corpus
 //! buffer and no re-kmeans.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::Path, ptr, sync::Arc};
 
 use bytemuck::cast_slice;
+use bytes::Bytes;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -20,7 +21,6 @@ use crate::{
         builder::survivor_rows,
         format::{
             CRC_BYTES,
-            checksum::crc32c,
             vec::{
                 CLUSTER_IDX_ENTRY_BYTES, DOC_ID_BYTES, STABLE_ID_BYTES, SUB_HEADER_SIZE, U32_BYTES,
                 U64_BYTES, sub_hdr,
@@ -29,8 +29,8 @@ use crate::{
         id_space::RowId,
         vector::{
             builder::{
-                IvfSubsectionLayout, alloc_ivf_subsection_with_header, centroid_storage_order,
-                effective_cell_n_cent, fixed_sq8_quantizer, write_ivf_cluster_blocks,
+                IvfSubsectionLayout, centroid_storage_order, effective_cell_n_cent,
+                finish_ivf_subsection, fixed_sq8_quantizer, ivf_subsection_head,
             },
             cell_posting::{EncodedCellRow, sq8_quant_params_equal},
             distance::{
@@ -98,9 +98,39 @@ pub(crate) fn effective_fine_n_cent(dim: usize, rerank_codec: RerankCodec, n_row
     effective_cell_n_cent(fine_run_target_n_cent(dim, rerank_codec, n_rows), n_rows)
 }
 
+/// Whether one cell's fragments can be byte-spliced into `merged_docs` rows.
+///
+/// The splice merges cluster `c` of every input with cluster `c` of the others
+/// and averages their centroids, so it is right only when cluster `c` is the
+/// same cluster in every input: the inputs carry identical centroids. Fragments
+/// trained separately, even at the same width, hold unrelated clusters at the
+/// same position, and averaging them leaves centroids that sit between regions
+/// and route queries to the wrong rows. The union must also still fit the width
+/// the build would store (see [`effective_fine_n_cent`]).
+pub(crate) fn splice_compatible(inputs: &[&Sq8IvfMergeInput], merged_docs: usize) -> bool {
+    let Some(first) = inputs.first() else {
+        return false;
+    };
+    let same_centroids = inputs.iter().all(|inp| {
+        inp.n_cent == first.n_cent
+            && inp.dim == first.dim
+            && centroid_bytes(inp) == centroid_bytes(first)
+    });
+    same_centroids
+        && effective_fine_n_cent(first.dim, first.rerank_codec, merged_docs) <= first.n_cent
+}
+
+/// The fp32-le centroid bytes of one merge input, `n_cent × dim × 4`.
+fn centroid_bytes(inp: &Sq8IvfMergeInput) -> &[u8] {
+    let len = inp.n_cent * inp.dim * size_of::<f32>();
+    inp.sub
+        .get(inp.centroids_off..inp.centroids_off + len)
+        .unwrap_or_default()
+}
+
 /// One input superfile column for byte-splice merge.
 pub(crate) struct Sq8IvfMergeInput {
-    pub sub: Vec<u8>,
+    pub sub: Bytes,
     pub dim: usize,
     pub n_cent: usize,
     pub n_docs: u32,
@@ -128,7 +158,7 @@ pub(crate) struct Sq8IvfMergeInput {
 
 /// Output of a byte-splice merge, ready for [`super::builder::VectorBuilder::set_prebuilt_subsection`].
 pub(crate) struct MergedIvfSubsection {
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
     pub n_cent: usize,
     pub n_docs: u32,
     pub rerank_codec: RerankCodec,
@@ -228,7 +258,7 @@ pub(crate) fn merge_sq8_ivf_subsections(
         out_bytes = tracing::field::Empty,
     )
     .entered();
-    let merged = merge_sq8_ivf_subsections_from_parsed(&parsed)?;
+    let merged = merge_sq8_ivf_subsections_from_parsed(&parsed, None)?;
     record("out_bytes", merged.bytes.len() as u64);
     Ok(merged)
 }
@@ -237,6 +267,7 @@ pub(crate) fn merge_sq8_ivf_subsections(
 /// (used when packing/unpacking multi-cell v2 blobs per `global_cell_id`).
 pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
     parsed: &[Sq8IvfMergeInput],
+    scratch: Option<&Path>,
 ) -> Result<MergedIvfSubsection, BuildError> {
     if parsed.is_empty() {
         return Err(BuildError::VectorSchemaMismatch(
@@ -425,12 +456,7 @@ pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
         stable_ids_region_bytes,
     );
 
-    let mut bytes = alloc_ivf_subsection_with_header(
-        &layout,
-        codec_meta_size,
-        &summary_centroid,
-        &out_centroids,
-    );
+    let mut head = ivf_subsection_head(&layout, codec_meta_size, &summary_centroid, &out_centroids);
 
     // codec_meta layout comes from the codec's own ops: the residual family
     // lays out `[scale | offset | norms?]`; Sq16 lays out `[norms?]` at the
@@ -443,10 +469,10 @@ pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
     if let (Some(scale_off), Some(offset_off)) = (meta_layout.scale_off, meta_layout.offset_off) {
         for c in 0..n_cent {
             let sc_off = scale_off + c * dim * 4;
-            bytes[sc_off..sc_off + dim * 4]
+            head[sc_off..sc_off + dim * 4]
                 .copy_from_slice(cast_slice(&dst_scale[c * dim..c * dim + dim]));
             let oc_off = offset_off + c * dim * 4;
-            bytes[oc_off..oc_off + dim * 4]
+            head[oc_off..oc_off + dim * 4]
                 .copy_from_slice(cast_slice(&dst_offset[c * dim..c * dim + dim]));
         }
     }
@@ -464,14 +490,15 @@ pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
     // the merged local doc id.
     let stable_ids_region_off = layout.stable_ids_off;
 
-    write_ivf_cluster_blocks(
-        &mut bytes,
+    let bytes = finish_ivf_subsection(
+        head,
         &layout,
         &cluster_order,
         &merged_counts,
         code_bytes,
         per_vec_bytes,
-        |bytes, centroid_id, blk| {
+        scratch,
+        |head, block, centroid_id, blk| {
             let scale_c = &dst_scale[centroid_id * dim..centroid_id * dim + dim];
             let offset_c = &dst_offset[centroid_id * dim..centroid_id * dim + dim];
             let mut out_i = 0usize;
@@ -481,9 +508,9 @@ pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
                 if count == 0 {
                     continue;
                 }
-                let block = inp.per_cluster_blocks_off + doc_off * inp.stride;
-                let doc_ids_at = block + count * inp.code_bytes;
-                let full_at = block + count * (inp.code_bytes + id_bytes);
+                let src_block = inp.per_cluster_blocks_off + doc_off * inp.stride;
+                let doc_ids_at = src_block + count * inp.code_bytes;
+                let full_at = src_block + count * (inp.code_bytes + id_bytes);
 
                 for i in 0..count {
                     let src_local = block_doc_id(&inp.sub, doc_ids_at, i);
@@ -494,14 +521,15 @@ pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
                     };
                     let local_id = survivor + inp.doc_id_offset;
 
-                    bytes[blk.codes_base + out_i * code_bytes
+                    block[blk.codes_base + out_i * code_bytes
                         ..blk.codes_base + (out_i + 1) * code_bytes]
                         .copy_from_slice(
-                            &inp.sub[block + i * inp.code_bytes..block + (i + 1) * inp.code_bytes],
+                            &inp.sub[src_block + i * inp.code_bytes
+                                ..src_block + (i + 1) * inp.code_bytes],
                         );
 
                     let id_off = blk.ids_base + out_i * id_bytes;
-                    bytes[id_off..id_off + id_bytes].copy_from_slice(&local_id.to_le_bytes());
+                    block[id_off..id_off + id_bytes].copy_from_slice(&local_id.to_le_bytes());
 
                     // Carry the stable `_id` to the merged region at the same
                     // (remapped) local id. `produce_region` guarantees every
@@ -512,7 +540,7 @@ pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
                             src_local,
                         )?;
                         let p = region_off + (local_id as usize) * STABLE_ID_BYTES;
-                        bytes[p..p + STABLE_ID_BYTES].copy_from_slice(&sid.to_le_bytes());
+                        head[p..p + STABLE_ID_BYTES].copy_from_slice(&sid.to_le_bytes());
                     }
 
                     let rowb = full_at + i * inp.per_vec_bytes;
@@ -521,7 +549,7 @@ pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
                         // Single-plane fixed-grid codec (Sq16): the body is
                         // portable across cluster changes, so a merge is a
                         // verbatim byte copy with the norm read off the grid.
-                        bytes[full_off..full_off + per_vec_bytes]
+                        block[full_off..full_off + per_vec_bytes]
                             .copy_from_slice(&inp.sub[rowb..rowb + per_vec_bytes]);
                         store_norm.then(|| {
                             ops.decoded_norm_sq(&inp.sub[rowb..rowb + per_vec_bytes], dim, &[], &[])
@@ -530,7 +558,7 @@ pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
                         let src_scale = &inp.scale[centroid_id * dim..centroid_id * dim + dim];
                         let src_offset = &inp.offset[centroid_id * dim..centroid_id * dim + dim];
                         if sq8_quant_params_equal(src_scale, src_offset, scale_c, offset_c) {
-                            bytes[full_off..full_off + dim * 2]
+                            block[full_off..full_off + dim * 2]
                                 .copy_from_slice(&inp.sub[rowb..rowb + dim * 2]);
                             store_norm.then(|| {
                                 ops.decoded_norm_sq(
@@ -571,14 +599,14 @@ pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
                                 &mut row_buf,
                                 store_norm,
                             )?;
-                            bytes[full_off..full_off + dim * 2].copy_from_slice(&row_buf);
+                            block[full_off..full_off + dim * 2].copy_from_slice(&row_buf);
                             n
                         }
                     };
 
                     if let (Some(norms_off), Some(n_sq)) = (norms_block_off, norm_sq) {
                         let n_off = norms_off + (blk.first_row + out_i) * 4;
-                        bytes[n_off..n_off + 4].copy_from_slice(&n_sq.to_le_bytes());
+                        head[n_off..n_off + 4].copy_from_slice(&n_sq.to_le_bytes());
                     }
                     out_i += 1;
                 }
@@ -587,9 +615,6 @@ pub(crate) fn merge_sq8_ivf_subsections_from_parsed(
             Ok(())
         },
     )?;
-
-    let crc = crc32c(&bytes);
-    bytes.extend_from_slice(&crc.to_le_bytes());
 
     Ok(MergedIvfSubsection {
         bytes,
@@ -655,13 +680,99 @@ pub(crate) fn stable_ids_in_merged_local_order(
 pub(crate) fn splice_fragments_into_cell(
     fragments: &[(&Sq8IvfMergeInput, usize, &[i128])],
 ) -> Result<Option<(MergedIvfSubsection, Vec<i128>)>, BuildError> {
-    if fragments.is_empty() {
+    let clusters: Vec<Vec<ClusterPiece<'_>>> = fragments.iter().map(|&f| vec![f]).collect();
+    splice_clusters_into_cell(&clusters, None)
+}
+
+/// One cluster of one merge input: `(input, cluster within it, its stable ids)`.
+type ClusterPiece<'a> = (&'a Sq8IvfMergeInput, usize, &'a [i128]);
+
+/// Smallest share of an input's clusters, as a divisor, that must also be in
+/// another input for [`splice_shared_clusters`] to join them.
+const SHARED_CLUSTERS_MIN_DIVISOR: usize = 2;
+
+/// Clusters a cell's rows call for, as a percentage of the clusters it has,
+/// from which [`splice_shared_clusters`] leaves the cell to be trained again.
+const OVERFULL_CELL_PERCENT: usize = 125;
+
+/// Join one cell's inputs cluster by cluster: clusters with bit-identical
+/// centroids become one, and every other cluster is copied as it is. No row is
+/// re-encoded and no centroid is trained.
+///
+/// `None` when the inputs were trained apart (an input shares fewer than half
+/// of its clusters with the others), when the joined clusters would hold too
+/// many rows each (see [`OVERFULL_CELL_PERCENT`]), or when the codec fits a quantizer per
+/// cluster or an input has no stable ids, so rows cannot be copied verbatim.
+pub(crate) fn splice_shared_clusters(
+    inputs: &[&Sq8IvfMergeInput],
+    scratch: Option<&Path>,
+) -> Result<Option<(MergedIvfSubsection, Vec<i128>)>, BuildError> {
+    if inputs.len() < 2 {
         return Ok(None);
     }
-    let dim = fragments[0].0.dim;
-    let metric = fragments[0].0.metric;
-    let codec = fragments[0].0.rerank_codec;
-    for (inp, _, _) in &fragments[1..] {
+    let mut by_centroid: HashMap<&[u8], usize> = HashMap::new();
+    let mut clusters: Vec<Vec<ClusterPiece<'_>>> = Vec::new();
+    for &inp in inputs {
+        let Some(stable_ids) = inp.stable_ids.as_deref() else {
+            return Ok(None);
+        };
+        if inp.rerank_codec.carries_cluster_quant_meta() || inp.survivors.is_some() {
+            return Ok(None);
+        }
+        let stride = inp.dim * size_of::<f32>();
+        for (c, centroid) in centroid_bytes(inp).chunks_exact(stride).enumerate() {
+            if cluster_entry(&inp.sub, inp.cluster_idx_off, c).1 == 0 {
+                continue;
+            }
+            let at = *by_centroid.entry(centroid).or_insert_with(|| {
+                clusters.push(Vec::new());
+                clusters.len() - 1
+            });
+            clusters[at].push((inp, c, stable_ids));
+        }
+    }
+    for &inp in inputs {
+        let of_input = |pieces: &&Vec<ClusterPiece<'_>>| {
+            pieces
+                .iter()
+                .any(|(piece_of, _, _)| ptr::eq(*piece_of, inp))
+        };
+        let own = clusters.iter().filter(of_input).count();
+        let shared = clusters
+            .iter()
+            .filter(of_input)
+            .filter(|pieces| {
+                pieces
+                    .iter()
+                    .any(|(piece_of, _, _)| !ptr::eq(*piece_of, inp))
+            })
+            .count();
+        if shared * SHARED_CLUSTERS_MIN_DIVISOR < own {
+            return Ok(None);
+        }
+    }
+    let docs = inputs.iter().map(|inp| inp.n_docs as usize).sum();
+    let wanted = effective_fine_n_cent(inputs[0].dim, inputs[0].rerank_codec, docs);
+    if wanted * 100 >= clusters.len() * OVERFULL_CELL_PERCENT {
+        return Ok(None);
+    }
+    splice_clusters_into_cell(&clusters, scratch)
+}
+
+/// Build one cell whose output cluster `k` holds the rows of every piece in
+/// `clusters[k]`, copied verbatim under the first piece's centroid and
+/// quantizer. Pieces joined in one cluster must share both.
+fn splice_clusters_into_cell(
+    clusters: &[Vec<ClusterPiece<'_>>],
+    scratch: Option<&Path>,
+) -> Result<Option<(MergedIvfSubsection, Vec<i128>)>, BuildError> {
+    let Some(&(first, _, _)) = clusters.iter().flatten().next() else {
+        return Ok(None);
+    };
+    let dim = first.dim;
+    let metric = first.metric;
+    let codec = first.rerank_codec;
+    for (inp, _, _) in clusters.iter().flatten() {
         if inp.dim != dim || inp.metric != metric || inp.rerank_codec != codec {
             return Err(BuildError::VectorSchemaMismatch(
                 "fragment splice inputs must share dim, metric, and codec".into(),
@@ -676,10 +787,15 @@ pub(crate) fn splice_fragments_into_cell(
     // this to lay out either `[scale|offset|norms]` or norms-only.
     let has_cluster_quant = codec.carries_cluster_quant_meta();
 
-    let out_n_cent = fragments.len();
-    let counts: Vec<u32> = fragments
+    let out_n_cent = clusters.len();
+    let counts: Vec<u32> = clusters
         .iter()
-        .map(|(inp, c, _)| cluster_entry(&inp.sub, inp.cluster_idx_off, *c).1 as u32)
+        .map(|pieces| {
+            pieces
+                .iter()
+                .map(|(inp, c, _)| cluster_entry(&inp.sub, inp.cluster_idx_off, *c).1 as u32)
+                .sum()
+        })
         .collect();
     let n_docs: u32 = counts.iter().sum();
     if n_docs == 0 {
@@ -693,11 +809,14 @@ pub(crate) fn splice_fragments_into_cell(
     let store_norm = matches!(metric, Metric::L2Sq | Metric::Cosine);
     let id_bytes = DOC_ID_BYTES;
 
-    // Output cluster k = fragment k: copy its centroid + Sq8 calibration verbatim.
+    // Output cluster k takes its first piece's centroid + Sq8 calibration verbatim.
     let mut out_centroids = vec![0.0f32; out_n_cent * dim];
     let mut dst_scale = vec![1.0f32; out_n_cent * dim];
     let mut dst_offset = vec![0.0f32; out_n_cent * dim];
-    for (k, (inp, c, _)) in fragments.iter().enumerate() {
+    for (k, pieces) in clusters.iter().enumerate() {
+        let Some((inp, c, _)) = pieces.first() else {
+            continue;
+        };
         let co = inp.centroids_off + c * dim * 4;
         decode_f32_le_into(
             &inp.sub[co..co + dim * 4],
@@ -727,12 +846,7 @@ pub(crate) fn splice_fragments_into_cell(
         stable_ids_region_bytes,
     );
 
-    let mut bytes = alloc_ivf_subsection_with_header(
-        &layout,
-        codec_meta_size,
-        &summary_centroid,
-        &out_centroids,
-    );
+    let mut head = ivf_subsection_head(&layout, codec_meta_size, &summary_centroid, &out_centroids);
 
     // codec_meta layout: the residual family writes per-cluster [scale|offset]
     // blocks (one dim-slot per output cluster) then the per-doc norm table;
@@ -740,8 +854,8 @@ pub(crate) fn splice_fragments_into_cell(
     let sq8_norms_block_off = if has_cluster_quant {
         let scale_off = layout.codec_meta_off;
         let offset_off = scale_off + out_n_cent * dim * 4;
-        bytes[scale_off..scale_off + out_n_cent * dim * 4].copy_from_slice(cast_slice(&dst_scale));
-        bytes[offset_off..offset_off + out_n_cent * dim * 4]
+        head[scale_off..scale_off + out_n_cent * dim * 4].copy_from_slice(cast_slice(&dst_scale));
+        head[offset_off..offset_off + out_n_cent * dim * 4]
             .copy_from_slice(cast_slice(&dst_offset));
         store_norm.then_some(offset_off + out_n_cent * dim * 4)
     } else {
@@ -752,60 +866,69 @@ pub(crate) fn splice_fragments_into_cell(
     let mut out_stable_ids = vec![0i128; n_docs as usize];
     let cluster_order = centroid_storage_order(&out_centroids, out_n_cent, dim);
 
-    write_ivf_cluster_blocks(
-        &mut bytes,
+    let bytes = finish_ivf_subsection(
+        head,
         &layout,
         &cluster_order,
         &counts,
         code_bytes,
         per_vec_bytes,
-        |bytes, centroid_id, blk| {
-            // Output cluster `centroid_id` = fragment `centroid_id`, verbatim.
-            let (inp, src_cluster, sids) = fragments[centroid_id];
+        scratch,
+        |head, block, centroid_id, blk| {
             let scale_c = &dst_scale[centroid_id * dim..centroid_id * dim + dim];
             let offset_c = &dst_offset[centroid_id * dim..centroid_id * dim + dim];
-            let (doc_off, count) = cluster_entry(&inp.sub, inp.cluster_idx_off, src_cluster);
-            let block = inp.per_cluster_blocks_off + doc_off * inp.stride;
-            let doc_ids_at = block + count * inp.code_bytes;
-            let full_at = block + count * (inp.code_bytes + id_bytes);
-            for i in 0..count {
-                let out_row = blk.first_row + i; // fresh global local doc id
-                bytes[blk.codes_base + i * code_bytes..blk.codes_base + (i + 1) * code_bytes]
-                    .copy_from_slice(
-                        &inp.sub[block + i * inp.code_bytes..block + (i + 1) * inp.code_bytes],
-                    );
-                let id_off = blk.ids_base + i * id_bytes;
-                bytes[id_off..id_off + id_bytes].copy_from_slice(&(out_row as u32).to_le_bytes());
+            let mut written = 0;
+            for &(inp, src_cluster, sids) in &clusters[centroid_id] {
+                let (doc_off, count) = cluster_entry(&inp.sub, inp.cluster_idx_off, src_cluster);
+                let src_block = inp.per_cluster_blocks_off + doc_off * inp.stride;
+                let doc_ids_at = src_block + count * inp.code_bytes;
+                let full_at = src_block + count * (inp.code_bytes + id_bytes);
+                for src in 0..count {
+                    let i = written + src;
+                    let out_row = blk.first_row + i; // fresh global local doc id
+                    block[blk.codes_base + i * code_bytes..blk.codes_base + (i + 1) * code_bytes]
+                        .copy_from_slice(
+                            &inp.sub[src_block + src * inp.code_bytes
+                                ..src_block + (src + 1) * inp.code_bytes],
+                        );
+                    let id_off = blk.ids_base + i * id_bytes;
+                    block[id_off..id_off + id_bytes]
+                        .copy_from_slice(&(out_row as u32).to_le_bytes());
 
-                let src_local = block_doc_id(&inp.sub, doc_ids_at, i);
-                let sid = stable_id_at(sids, src_local)?;
-                out_stable_ids[out_row] = sid;
-                if let Some(region_off) = stable_ids_region_off {
-                    let p = region_off + out_row * STABLE_ID_BYTES;
-                    bytes[p..p + STABLE_ID_BYTES].copy_from_slice(&sid.to_le_bytes());
-                }
+                    let src_local = block_doc_id(&inp.sub, doc_ids_at, src);
+                    let sid = stable_id_at(sids, src_local)?;
+                    out_stable_ids[out_row] = sid;
+                    if let Some(region_off) = stable_ids_region_off {
+                        let p = region_off + out_row * STABLE_ID_BYTES;
+                        head[p..p + STABLE_ID_BYTES].copy_from_slice(&sid.to_le_bytes());
+                    }
 
-                // Rerank: verbatim — the output cluster uses this fragment's own
-                // calibration, so no transcode is ever needed.
-                let rowb = full_at + i * inp.per_vec_bytes;
-                let full_off = blk.rerank_base + i * per_vec_bytes;
-                bytes[full_off..full_off + dim * 2].copy_from_slice(&inp.sub[rowb..rowb + dim * 2]);
-                if store_norm && let Some(norms_off) = sq8_norms_block_off {
-                    let n_sq = codec
-                        .ops()
-                        .expect("mergeable codec has cold-path ops")
-                        .decoded_norm_sq(&inp.sub[rowb..rowb + dim * 2], dim, scale_c, offset_c);
-                    let n_off = norms_off + out_row * 4;
-                    bytes[n_off..n_off + 4].copy_from_slice(&n_sq.to_le_bytes());
+                    // Rerank: verbatim — the output cluster uses this fragment's own
+                    // calibration, so no transcode is ever needed.
+                    let rowb = full_at + src * inp.per_vec_bytes;
+                    let full_off = blk.rerank_base + i * per_vec_bytes;
+                    block[full_off..full_off + dim * 2]
+                        .copy_from_slice(&inp.sub[rowb..rowb + dim * 2]);
+                    if store_norm && let Some(norms_off) = sq8_norms_block_off {
+                        let n_sq = codec
+                            .ops()
+                            .expect("mergeable codec has cold-path ops")
+                            .decoded_norm_sq(
+                                &inp.sub[rowb..rowb + dim * 2],
+                                dim,
+                                scale_c,
+                                offset_c,
+                            );
+                        let n_off = norms_off + out_row * 4;
+                        head[n_off..n_off + 4].copy_from_slice(&n_sq.to_le_bytes());
+                    }
                 }
+                written += count;
             }
-            debug_assert_eq!(count, blk.count);
+            debug_assert_eq!(written, blk.count);
             Ok(())
         },
     )?;
-
-    let crc = crc32c(&bytes);
-    bytes.extend_from_slice(&crc.to_le_bytes());
 
     Ok(Some((
         MergedIvfSubsection {
@@ -1007,7 +1130,7 @@ pub(crate) fn sq8_ivf_merge_input_from_subsection(
     let code_bytes = quant.code_bytes();
     let per_vec_bytes = rerank_codec.per_vector_bytes(dim);
     Ok(Sq8IvfMergeInput {
-        sub: sub.to_vec(),
+        sub: Bytes::copy_from_slice(sub),
         dim,
         n_cent,
         n_docs,
@@ -1256,7 +1379,7 @@ mod tests {
         want.extend((0..ROWS as i128).map(|i| 2_000 + i));
         assert_eq!(ids, want);
 
-        let merged = merge_sq8_ivf_subsections_from_parsed(&inputs).expect("splice");
+        let merged = merge_sq8_ivf_subsections_from_parsed(&inputs, None).expect("splice");
         assert_eq!(merged.n_docs as usize, ids.len(), "one id per merged doc");
     }
 
@@ -1315,6 +1438,197 @@ mod tests {
         };
         build_merged_subsection_from_fp32(cfg, N_CENT, Arc::new(vectors), &ids, &scratch_root())
             .expect("Sq16 cell build")
+    }
+
+    /// A one-row-per-cluster Sq16 cell built on `centroids`, for the splice gate.
+    fn sq16_cell_on(centroids: Vec<f32>, id_base: i128) -> Sq8IvfMergeInput {
+        let vectors: Vec<f32> = centroids.clone();
+        let rows = centroids.len() / DIM;
+        let ids: Vec<i128> = (0..rows as i128).map(|i| id_base + i).collect();
+        let cfg = VectorConfig {
+            column: "emb".into(),
+            dim: DIM,
+            rot_seed: 7,
+            metric: Metric::Cosine,
+            rerank_codec: RerankCodec::Sq16,
+            provided_centroids: Some(Arc::from(centroids)),
+        };
+        let built =
+            build_merged_subsection_from_fp32(cfg, rows, Arc::new(vectors), &ids, &scratch_root())
+                .expect("Sq16 cell build");
+        sq8_ivf_merge_input_from_subsection(
+            &built.bytes,
+            DIM,
+            built.n_cent,
+            built.n_docs,
+            Metric::Cosine,
+            RerankCodec::Sq16,
+            None,
+        )
+        .expect("merge input")
+    }
+
+    /// Unit axis `axis` of the fixture dimension.
+    fn axis(axis: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; DIM];
+        v[axis] = 1.0;
+        v
+    }
+
+    /// Inputs sharing centroids join cluster by cluster: each shared cluster holds
+    /// both inputs' rows once, a cluster only one input has is kept, and inputs
+    /// trained apart are left to a rebuild.
+    #[test]
+    fn shared_clusters_join_and_unrelated_inputs_do_not() {
+        const SECOND_ID_BASE: i128 = 100;
+        const SHARED: usize = 2;
+        let grid: Vec<f32> = (0..N_CENT).flat_map(axis).collect();
+        let part: Vec<f32> = (0..SHARED).chain([N_CENT]).flat_map(axis).collect();
+        let apart: Vec<f32> = (0..N_CENT).flat_map(|c| axis(N_CENT + c)).collect();
+        let base = with_ids(sq16_cell_on(grid, 0), 0);
+        let delta = with_ids(sq16_cell_on(part, SECOND_ID_BASE), SECOND_ID_BASE);
+        let (joined, ids) = splice_shared_clusters(&[&base, &delta], None)
+            .expect("splice")
+            .expect("most of the smaller input's clusters are shared");
+        assert_eq!(
+            joined.n_cent,
+            N_CENT + 1,
+            "one new cluster, the rest joined"
+        );
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        let mut want: Vec<i128> = (0..N_CENT as i128).collect();
+        want.extend((0..=SHARED as i128).map(|i| SECOND_ID_BASE + i));
+        assert_eq!(sorted, want, "every row once");
+
+        let merged = sq8_ivf_merge_input_from_subsection(
+            &joined.bytes,
+            DIM,
+            joined.n_cent,
+            joined.n_docs,
+            Metric::Cosine,
+            RerankCodec::Sq16,
+            Some(ids),
+        )
+        .expect("reparse");
+        // Each row was built on its own centroid, so its cluster must still be that centroid.
+        for (inp, n) in [(&base, N_CENT), (&delta, SHARED + 1)] {
+            for c in 0..n {
+                let (centroid, rows) = cluster_rows(inp, c);
+                let (_, joined_rows) = (0..merged.n_cent)
+                    .map(|m| cluster_rows(&merged, m))
+                    .find(|(m, _)| *m == centroid)
+                    .expect("centroid kept");
+                assert!(rows.iter().all(|row| joined_rows.contains(row)));
+            }
+        }
+
+        let unrelated = with_ids(sq16_cell_on(apart, SECOND_ID_BASE), SECOND_ID_BASE);
+        assert!(
+            splice_shared_clusters(&[&base, &unrelated], None)
+                .expect("splice")
+                .is_none()
+        );
+    }
+
+    /// Inputs that share their centroids are left to a rebuild once the joined
+    /// clusters would hold too many rows each.
+    #[test]
+    fn overfull_shared_clusters_are_left_to_a_rebuild() {
+        const SECOND_ROWS: usize = 64;
+        let one_cluster = |rows: usize, id_base: i128| {
+            let ids: Vec<i128> = (0..rows as i128).map(|i| id_base + i).collect();
+            let cfg = VectorConfig {
+                column: "emb".into(),
+                dim: DIM,
+                rot_seed: 7,
+                metric: Metric::Cosine,
+                rerank_codec: RerankCodec::Sq16,
+                provided_centroids: Some(Arc::from(axis(0))),
+            };
+            let vectors = Arc::new(axis(0).repeat(rows));
+            let built = build_merged_subsection_from_fp32(cfg, 1, vectors, &ids, &scratch_root())
+                .expect("Sq16 cell build");
+            sq8_ivf_merge_input_from_subsection(
+                &built.bytes,
+                DIM,
+                built.n_cent,
+                built.n_docs,
+                Metric::Cosine,
+                RerankCodec::Sq16,
+                Some(ids),
+            )
+            .expect("merge input")
+        };
+        let rows_for_two = (1..)
+            .find(|&n| effective_fine_n_cent(DIM, RerankCodec::Sq16, n) > 1)
+            .expect("rows that call for two clusters");
+        let joins = |rows: usize| {
+            let (a, b) = (one_cluster(rows, 0), one_cluster(SECOND_ROWS, rows as i128));
+            splice_shared_clusters(&[&a, &b], None)
+                .expect("splice")
+                .is_some()
+        };
+        assert!(
+            joins(rows_for_two - 1 - SECOND_ROWS),
+            "one cluster is enough"
+        );
+        assert!(!joins(rows_for_two - SECOND_ROWS), "two are called for");
+    }
+
+    /// `inp` with stable ids `id_base..`, by local row.
+    fn with_ids(mut inp: Sq8IvfMergeInput, id_base: i128) -> Sq8IvfMergeInput {
+        inp.stable_ids = Some((0..i128::from(inp.n_docs)).map(|i| id_base + i).collect());
+        inp
+    }
+
+    /// A cluster's centroid bytes and its rows as `(stable id, code, rerank bytes)`.
+    fn cluster_rows(inp: &Sq8IvfMergeInput, c: usize) -> (Vec<u8>, Vec<(i128, Vec<u8>, Vec<u8>)>) {
+        let stride = inp.dim * size_of::<f32>();
+        let centroid = centroid_bytes(inp)[c * stride..(c + 1) * stride].to_vec();
+        let (doc_off, count) = cluster_entry(&inp.sub, inp.cluster_idx_off, c);
+        let block = inp.per_cluster_blocks_off + doc_off * inp.stride;
+        let ids_at = block + count * inp.code_bytes;
+        let rerank_at = ids_at + count * DOC_ID_BYTES;
+        let rows = (0..count)
+            .map(|i| {
+                let id = block_doc_id(&inp.sub, ids_at, i) as usize;
+                (
+                    inp.stable_ids.as_ref().expect("ids")[id],
+                    inp.sub[block + i * inp.code_bytes..block + (i + 1) * inp.code_bytes].to_vec(),
+                    inp.sub[rerank_at + i * inp.per_vec_bytes
+                        ..rerank_at + (i + 1) * inp.per_vec_bytes]
+                        .to_vec(),
+                )
+            })
+            .collect();
+        (centroid, rows)
+    }
+
+    /// Two fragments of the same width splice only when their clusters are the
+    /// same clusters. Fragments trained apart hold unrelated clusters at the same
+    /// position; splicing them averaged those centroids into points between
+    /// regions.
+    #[test]
+    fn splice_requires_identical_centroids() {
+        let grid: Vec<f32> = (0..N_CENT).flat_map(axis).collect();
+        let other: Vec<f32> = (0..N_CENT).flat_map(|c| axis(N_CENT + c)).collect();
+        let base = sq16_cell_on(grid.clone(), 0);
+        let same = sq16_cell_on(grid, 100);
+        let apart = sq16_cell_on(other, 200);
+        assert_eq!(
+            base.n_cent, apart.n_cent,
+            "both fragments have the same width"
+        );
+        let rows = (base.n_docs + same.n_docs) as usize;
+        assert!(
+            splice_compatible(&[&base, &same], rows),
+            "fragments sharing their centroids splice"
+        );
+        assert!(
+            !splice_compatible(&[&base, &apart], rows),
+            "fragments trained apart rebuild instead of averaging unrelated clusters"
+        );
     }
 
     /// Sq16 multi-batch splice: a cell whose fragments span two drain batches
@@ -1461,7 +1775,7 @@ mod tests {
             "fixture must produce an all-empty cluster"
         );
 
-        let merged = merge_sq8_ivf_subsections_from_parsed(&inputs).expect("splice merge");
+        let merged = merge_sq8_ivf_subsections_from_parsed(&inputs, None).expect("splice merge");
         let so_bytes = merged.n_cent * DIM * 4;
         let meta = &merged.bytes
             [merged.codec_meta_offset_in_sub..merged.codec_meta_offset_in_sub + 2 * so_bytes];
@@ -1510,8 +1824,10 @@ mod tests {
             .expect("fixture has a populated cluster");
         let block = input.per_cluster_blocks_off + doc_off * input.stride;
         let first_doc_id = block + count * input.code_bytes;
-        input.sub[first_doc_id..first_doc_id + DOC_ID_BYTES]
+        let mut sub = input.sub.to_vec();
+        sub[first_doc_id..first_doc_id + DOC_ID_BYTES]
             .copy_from_slice(&(ROWS as u32).to_le_bytes());
+        input.sub = sub.into();
 
         let fragments = [(&input, cluster, stable_ids.as_slice())];
         let error = match splice_fragments_into_cell(&fragments) {
@@ -1618,7 +1934,7 @@ mod tests {
         );
 
         let before = transcode_clamped_components();
-        let merged = merge_sq8_ivf_subsections_from_parsed(&inputs).expect("union merge");
+        let merged = merge_sq8_ivf_subsections_from_parsed(&inputs, None).expect("union merge");
         assert_eq!(
             transcode_clamped_components() - before,
             0,

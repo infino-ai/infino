@@ -641,8 +641,9 @@ fn gc_drops_disk_cache_copies_of_deleted_superfiles() {
 const HIDDEN_DIM: usize = 16;
 /// Random-rotation seed for the fixture's vector index.
 const HIDDEN_ROT_SEED: u64 = 37;
-/// Commit + drain rounds. The hidden profile merges a cell on any two shards,
-/// so two rounds already leave superseded inputs for gc to reclaim.
+/// Commit + drain rounds. A cell whose newer shards hold half of what its
+/// largest one does is merged whole, so two equal rounds already leave
+/// superseded inputs for gc to reclaim.
 const HIDDEN_ROUNDS: usize = 3;
 
 fn hidden_vector_options() -> SupertableOptions {
@@ -702,7 +703,7 @@ fn gc_on_the_hidden_vector_index_drops_its_cache_copies() {
     // 1. Each round commits rows and drains them into hidden cells, so a cell
     //    accumulates shards across rounds. The explicit drain matters: without
     //    it the whole corpus drains in one pass and nothing is superseded.
-    // 2. Compaction merges each cell (the hidden profile merges on two shards).
+    // 2. Compaction merges each cell, grown enough by the equal rounds.
     // 3. The hidden GC deletes the superseded shards, and must drop their cache
     //    copies. Counted after the user sweep, so the drops are its own.
     let dir = TempDir::new().expect("tempdir");

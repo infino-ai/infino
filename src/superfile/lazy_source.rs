@@ -206,6 +206,11 @@ pub trait LazyByteSource: Send + Sync {
     /// move still follows it. Downloads nothing. Does nothing by default.
     fn note_read(&self, _start: u64, _len: u64) {}
 
+    /// A reader is about to decode rows of the object, whatever bytes it reads them from. A
+    /// cache armed to download the object whole on that starts the download. Does nothing by
+    /// default.
+    fn decoding_rows(&self) {}
+
     /// How the cache in front of the object sizes a miss's download, so a
     /// caller reading ahead can keep clear of other reads' downloads. `None`
     /// (the default) when nothing caches the object.
@@ -817,6 +822,10 @@ impl LazyByteSource for LazySubSource {
         }
     }
 
+    fn decoding_rows(&self) {
+        self.inner.decoding_rows();
+    }
+
     fn held_buffers(&self, out: &mut Vec<Bytes>) {
         self.inner.held_buffers(out);
     }
@@ -958,6 +967,10 @@ impl LazyByteSource for PrefetchedSource {
 
     fn note_read(&self, start: u64, len: u64) {
         self.inner.note_read(start, len);
+    }
+
+    fn decoding_rows(&self) {
+        self.inner.decoding_rows();
     }
 
     fn cache_blocks(&self) -> Option<CacheBlocks> {

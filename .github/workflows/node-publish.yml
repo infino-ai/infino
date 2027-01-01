@@ -75,7 +75,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: ${{ !matrix.musl }}
         with:
-          node-version: "20"
+          node-version: "24"
       - uses: Swatinem/rust-cache@v2
         if: ${{ !matrix.musl && !matrix.glibc_image }}
         with:
@@ -197,7 +197,7 @@ jobs:
         run: python3 scripts/check_version_sync.py
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
       # All platform binaries land flattened into infino-node/artifacts/;
       # `napi artifacts` matches each by the triple in its filename.

@@ -99,10 +99,13 @@ use std::{any::Any, borrow::Cow, sync::Arc};
 
 use rust_stemmers::{Algorithm, Stemmer as Snowball};
 
-use super::tokenize::{
-    KEYWORD_TOKENIZER, KeywordTokenizer, PATTERN_TOKENIZER, PatternTokenizer,
-    SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER, SplitByNonAlphaTokenizer, StandardTokenizer,
-    Tokenizer,
+use super::{
+    json_path::{JSON_PATH_TOKENIZER, JsonPathTokenizer},
+    tokenize::{
+        KEYWORD_TOKENIZER, KeywordTokenizer, PATTERN_TOKENIZER, PatternTokenizer,
+        SPLIT_BY_NON_ALPHA_TOKENIZER, STANDARD_TOKENIZER, SplitByNonAlphaTokenizer,
+        StandardTokenizer, Tokenizer,
+    },
 };
 use crate::superfile::error::ReadError;
 
@@ -230,6 +233,12 @@ const PATTERN_REVISION: u32 = 1;
 /// the same reason as [`KEYWORD_REVISION`].
 const SPLIT_BY_NON_ALPHA_REVISION: u32 = 1;
 
+/// The `json_path` tokenizer's analysis revision. Started at 1 for the same
+/// reason as [`KEYWORD_REVISION`]. At 2: a node below an array is also
+/// written under its positioned path
+/// ([`POSITIONS_REVISION`](super::json_path::POSITIONS_REVISION)).
+const JSON_PATH_REVISION: u32 = 2;
+
 /// The base tokenizer a column's analysis starts from. A column names it
 /// with [`FtsField::analyzer`](crate::FtsField::analyzer); see there for
 /// what each one indexes.
@@ -254,11 +263,16 @@ pub enum Analyzer {
     /// all hold `email`. Non-ASCII characters stay inside their token. For
     /// log text. Takes no stopwords or stemmer.
     SplitByNonAlpha,
+    /// Index a column of JSON documents by path: every node's path, value
+    /// and words, for the JSON functions to look up, beside the `standard`
+    /// words of the whole text, so a column-wide search reads as it does on
+    /// a `standard` column. Takes no stopwords or stemmer.
+    JsonPath,
 }
 
 impl Analyzer {
     /// Resolve an analyzer by name — `"standard"`, `"keyword"`,
-    /// `"pattern"` or `"split_by_non_alpha"` — or `None` for a name this
+    /// `"pattern"`, `"split_by_non_alpha"` or `"json_path"` — or `None` for a name this
     /// engine does not ship. Exact match, like [`Stopwords::from_name`].
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
@@ -266,6 +280,7 @@ impl Analyzer {
             KEYWORD_TOKENIZER => Some(Self::Keyword),
             PATTERN_TOKENIZER => Some(Self::Pattern),
             SPLIT_BY_NON_ALPHA_TOKENIZER => Some(Self::SplitByNonAlpha),
+            JSON_PATH_TOKENIZER => Some(Self::JsonPath),
             _ => None,
         }
     }
@@ -277,6 +292,7 @@ impl Analyzer {
             Self::Keyword => KEYWORD_TOKENIZER,
             Self::Pattern => PATTERN_TOKENIZER,
             Self::SplitByNonAlpha => SPLIT_BY_NON_ALPHA_TOKENIZER,
+            Self::JsonPath => JSON_PATH_TOKENIZER,
         }
     }
 
@@ -286,6 +302,7 @@ impl Analyzer {
             Self::Keyword => KEYWORD_REVISION,
             Self::Pattern => PATTERN_REVISION,
             Self::SplitByNonAlpha => SPLIT_BY_NON_ALPHA_REVISION,
+            Self::JsonPath => JSON_PATH_REVISION,
         }
     }
 }
@@ -577,6 +594,7 @@ pub(crate) fn chain_tokenizer(
         Analyzer::Keyword => return Arc::new(KeywordTokenizer),
         Analyzer::Pattern => return Arc::new(PatternTokenizer),
         Analyzer::SplitByNonAlpha => return Arc::new(SplitByNonAlphaTokenizer),
+        Analyzer::JsonPath => return Arc::new(JsonPathTokenizer::default()),
         Analyzer::Standard => {}
     }
     if stopwords == Stopwords::None && stemmer == Stemmer::None {

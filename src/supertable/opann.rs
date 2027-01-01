@@ -36,7 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rayon::{current_num_threads, prelude::*};
+use rayon::prelude::*;
 
 // Re-exported for the drain caller (`writer.rs`), which owns the coarse
 // router across the batch loop and so must name these types.
@@ -57,7 +57,7 @@ use crate::{
         },
         reader::CellFineCalibrationView,
         rotation::RandomRotation,
-        spill::SpilledCellRows,
+        spill::{MaterializedRowSpillReader, SpilledCellRows},
     },
     supertable::{
         error::BuildError,
@@ -1057,23 +1057,49 @@ const RERANK_LAW_EST_BINS: usize = 4096;
 const WIDTH_LAW_SAMPLE_SEED: u64 = 0x51ED_CA1B;
 /// Rows decoded per chunk while scoring a spilled cell.
 const WIDTH_LAW_SCORE_CHUNK: usize = 1024;
-/// Chunks of a spilled cell read ahead per thread of the pool that scores
-/// them: each read wave holds this many chunks per thread, so a thread that
-/// finishes early takes another chunk rather than waiting on the wave's
-/// slowest one.
-const WIDTH_LAW_SCORE_CHUNKS_PER_THREAD: usize = 2;
 
-/// Most rows of a spilled cell of `n_rows` rows that
-/// [`WidthLawCalibration::score_cell`] holds decoded at once on a pool of
-/// `threads` threads: one read wave.
-pub(crate) fn width_law_wave_rows(n_rows: usize, threads: usize) -> usize {
-    n_rows.min(
-        threads
-            .max(1)
-            .saturating_mul(WIDTH_LAW_SCORE_CHUNKS_PER_THREAD)
-            .saturating_mul(WIDTH_LAW_SCORE_CHUNK),
-    )
+/// Most bytes of candidates and estimate histogram one query holds in an
+/// accumulator over a cell of `rows` rows: its candidates, at most one per
+/// row up to their high water, in the slots a `Vec` grows to, and its
+/// histogram.
+fn width_law_query_score_bytes(rows: usize) -> usize {
+    let candidates = rows
+        .min(WIDTH_LAW_TOPS_HIGH_WATER + 1)
+        .next_power_of_two()
+        // A growing `Vec` allocates at least 4 slots.
+        .max(4);
+    candidates * size_of::<(f32, u32, i128, f32)>() + RERANK_LAW_EST_BINS * size_of::<u64>()
 }
+
+/// One query's place in an accumulator: its [`QueryTops`], and a share of the
+/// map that holds the histograms, four entries per query whatever the map's
+/// load.
+const WIDTH_LAW_QUERY_SLOT_BYTES: usize =
+    size_of::<QueryTops>() + 4 * size_of::<(usize, Vec<u64>)>();
+
+/// Fewest rows a scoring worker is given: a smaller cell scores faster than
+/// a thread starts and a second accumulator merges.
+const WIDTH_LAW_ROWS_PER_SCORE_WORKER: usize = 64 * 1024;
+
+/// How many workers score a cell of `rows` rows on a pool of `threads`:
+/// one per [`WIDTH_LAW_ROWS_PER_SCORE_WORKER`] rows, at least one and at
+/// most `threads`.
+pub(crate) fn width_law_score_workers(rows: usize, threads: usize) -> usize {
+    (rows / WIDTH_LAW_ROWS_PER_SCORE_WORKER).clamp(1, threads.max(1))
+}
+
+/// Most memory one worker of [`WidthLawCalibration::score_cell`] holds at
+/// once, scoring a cell of `rows` rows of `dim` dimensions decoded at
+/// `row_bytes` each: one accumulator (every query's candidates, histogram and
+/// place, and a row's scratch) and one decoded chunk.
+pub(crate) fn width_law_scoring_bytes(rows: usize, dim: usize, row_bytes: u64) -> u64 {
+    let accumulator = (WIDTH_LAW_QUERY_SAMPLE
+        * (width_law_query_score_bytes(rows) + WIDTH_LAW_QUERY_SLOT_BYTES)
+        + dim * size_of::<f32>()) as u64;
+    let chunk = rows.min(WIDTH_LAW_SCORE_CHUNK) as u64;
+    accumulator.saturating_add(chunk.saturating_mul(row_bytes))
+}
+
 /// Length past which a query's exact top-k accumulator is compacted (dedup by
 /// stable id, truncate to [`WIDTH_LAW_MAX_K`]). Merging appends a cell's
 /// candidates and compacts only here, so a compaction always admits at least
@@ -1849,10 +1875,8 @@ pub(crate) struct ScoreProfile {
     pub(crate) estimate: Duration,
     /// Dequantize plus one exact distance per query, per row.
     pub(crate) exact: Duration,
-    /// Cutting each chunk's per-query candidates back to the largest law `k`.
-    pub(crate) trim: Duration,
-    /// The final merge into the shared accumulators, lock waits included.
-    pub(crate) merge: Duration,
+    /// Workers that found rows to score.
+    pub(crate) workers: usize,
 }
 
 /// A clock read for [`ScoreProfile`]; `None` unless detailed tracing is
@@ -1868,74 +1892,40 @@ fn add_elapsed(total: &mut Duration, start: Option<Instant>) {
     }
 }
 
-/// One thread's share of a read wave in [`WidthLawCalibration::score_cell`]:
-/// what [`ScoreSink`] accumulates for the chunks that thread scored, with
-/// the scratch it scores them in.
-struct ChunkScore {
-    partial: Vec<Vec<(f32, u32, i128, f32)>>,
+/// What [`WidthLawCalibration::score_cell`] scores one cell into: each
+/// query's best candidates and its estimate histogram, with the scratch a row
+/// is decoded into.
+struct ScoreAccumulator {
+    partial: Vec<QueryTops>,
     hist_local: HashMap<usize, Vec<u64>>,
-    profile: ScoreProfile,
     scratch: Vec<f32>,
 }
 
-impl ChunkScore {
-    fn empty(n_queries: usize, dim: usize) -> Self {
+impl ScoreAccumulator {
+    fn new(n_queries: usize, dim: usize) -> Self {
         Self {
-            partial: vec![Vec::new(); n_queries],
+            partial: (0..n_queries).map(|_| QueryTops::default()).collect(),
             hist_local: HashMap::new(),
-            profile: ScoreProfile::default(),
             scratch: vec![0f32; dim],
         }
     }
-
-    /// Score `rows` of `cell` into this accumulator, as the single pass does
-    /// chunk after chunk. The drain never calibrates the router fanout (no
-    /// `FanoutScoreCtx`), so the prefix partials stay empty.
-    fn score(
-        &mut self,
-        calibration: &WidthLawCalibration,
-        frozen: &WidthLawQueries,
-        cell: u32,
-        rows: &[MaterializedIvfRow],
-        members: &[usize],
-    ) {
-        let mut prefix_partial: Vec<Vec<PrefixCand>> = Vec::new();
-        let mut sink = ScoreSink {
-            partial: &mut self.partial,
-            hist_local: &mut self.hist_local,
-            prefix_partial: &mut prefix_partial,
-            profile: &mut self.profile,
-        };
-        calibration.score_slice(
-            frozen,
-            cell,
-            rows,
-            members,
-            &mut self.scratch,
-            &mut sink,
-            None,
-        );
-    }
-
-    /// Add `other`'s candidates, counts and time into this accumulator.
-    fn absorb(&mut self, other: Self) {
-        fold_candidates(&mut self.partial, other.partial);
-        for (qi, delta) in other.hist_local {
-            add_counts(self.hist_local.entry(qi).or_default(), delta);
-        }
-        self.profile.estimate += other.profile.estimate;
-        self.profile.exact += other.profile.exact;
-        self.profile.trim += other.profile.trim;
-    }
 }
 
-/// Fold per-query candidates `from` into `into`, keeping each query's best
-/// [`WIDTH_LAW_MAX_K`] by the total order a single pass keeps them in, so the
-/// result does not depend on how the rows were split up.
-fn fold_candidates(into: &mut [Vec<(f32, u32, i128, f32)>], from: Vec<Vec<(f32, u32, i128, f32)>>) {
-    for (acc, cand) in into.iter_mut().zip(from) {
-        acc.extend(cand);
-        truncate_ascending(acc, WIDTH_LAW_MAX_K);
+/// The rows of one spilled cell not yet handed to a scoring worker. Each
+/// worker takes the next chunk under the lock and scores it outside it.
+struct SpillChunks {
+    reader: MaterializedRowSpillReader,
+    rows: usize,
+    remaining: usize,
+}
+
+impl SpillChunks {
+    fn new(spill: &SpilledCellRows) -> Result<Mutex<Self>, BuildError> {
+        Ok(Mutex::new(Self {
+            reader: spill.reader()?,
+            rows: spill.n_rows(),
+            remaining: spill.n_rows(),
+        }))
     }
 }
 
@@ -1956,7 +1946,7 @@ fn add_counts(slot: &mut Vec<u64>, delta: Vec<u64>) {
 /// deltas, and (only when the fanout is being calibrated) the prefix-pool
 /// partials. Bundled so the scoring core stays under the argument limit.
 struct ScoreSink<'a> {
-    partial: &'a mut [Vec<(f32, u32, i128, f32)>],
+    partial: &'a mut [QueryTops],
     hist_local: &'a mut HashMap<usize, Vec<u64>>,
     /// Empty when the fanout is not being calibrated.
     prefix_partial: &'a mut [Vec<PrefixCand>],
@@ -2117,28 +2107,22 @@ impl WidthLawCalibration {
         self.frozen = Some(WidthLawQueries { queries, ids });
     }
 
-    /// Score every row of one spilled cell against the frozen queries and
-    /// merge into the per-query candidate lists. Safe to call from the
-    /// pack fan-out workers; the merge takes one lock per cell. Returns
-    /// where the time went, for the caller's trace: with the
-    /// `detailed-tracing` clock on, each phase's time is summed over the
-    /// threads that scored the cell's chunks.
+    /// Score every row of one spilled cell against the frozen queries, then
+    /// merge the cell into [`Self::tops`]. Returns where the time went,
+    /// summed over the workers.
     ///
-    /// The cell's chunks are scored in parallel on the current rayon pool
-    /// (the drain's pool, from its fan-out workers). Every row costs one
-    /// exact distance per frozen query, so a cell of millions of rows scored
-    /// on one thread held the drain on one core while the rest of its pool
-    /// sat idle. Each thread scores the chunks it takes into accumulators of
-    /// its own, and those are combined (see [`fold_candidates`]): each
-    /// query's best [`WIDTH_LAW_MAX_K`] candidates by the same total order a
-    /// single pass keeps, with histogram counts added, so the result is the
-    /// one a single pass produces. A wave holds its decoded chunks
-    /// ([`width_law_wave_rows`]) and one accumulator per thread; the
-    /// drain's cell build cost counts the chunks.
+    /// `workers` workers score it in parallel on the calling thread's rayon
+    /// pool. One runs only when a thread of the pool is free, so scoring
+    /// never runs on more threads than the pool has, and one that starts
+    /// after the rows run out scores nothing. Beside the spill
+    /// reader's own buffers, each worker holds [`width_law_scoring_bytes`] at
+    /// most. While the calling thread waits for the last chunks it may run
+    /// other work of the pool, whose memory its caller has already charged.
     pub(crate) fn score_cell(
         &self,
         cell: u32,
         spill: &SpilledCellRows,
+        workers: usize,
     ) -> Result<ScoreProfile, BuildError> {
         let Some(frozen) = self.frozen.as_ref() else {
             return Err(BuildError::Store(
@@ -2146,71 +2130,101 @@ impl WidthLawCalibration {
             ));
         };
         let mut profile = ScoreProfile::default();
-        let n_queries = frozen.ids.len();
-        if n_queries == 0 {
+        if frozen.ids.is_empty() {
             return Ok(profile);
         }
-        // The cell's candidates and counts, from every wave.
-        let mut cell_score = ChunkScore::empty(n_queries, 0);
         let members = self.pool_members(cell);
         profile.pool_queries = members.len();
-        let wave = current_num_threads().max(1) * WIDTH_LAW_SCORE_CHUNKS_PER_THREAD;
-        let mut reader = spill.reader()?;
-        let mut remaining = spill.n_rows();
-        while remaining > 0 {
-            let read_t0 = profile_clock();
-            let mut chunks = Vec::with_capacity(wave);
-            while chunks.len() < wave && remaining > 0 {
-                let chunk = reader.next_chunk(WIDTH_LAW_SCORE_CHUNK.min(remaining))?;
-                if chunk.is_empty() {
-                    return Err(BuildError::Store(format!(
-                        "width-law score of cell {cell}: spill ended with {remaining} of {} rows unread",
-                        spill.n_rows()
-                    )));
-                }
-                remaining -= chunk.len();
-                chunks.push(chunk);
-            }
-            add_elapsed(&mut profile.read, read_t0);
-            // Each split job rayon makes scores its chunks into one
-            // accumulator of its own (one per job, not one per thread: a wave
-            // can hold up to one per chunk), each holding every frozen
-            // query's candidates until its slice cuts them back; the jobs'
-            // accumulators are combined pairwise.
-            let wave_score = chunks
-                .par_iter()
-                .fold(
-                    || ChunkScore::empty(n_queries, self.dim),
-                    |mut score, chunk| {
-                        score.score(self, frozen, cell, chunk, &members);
-                        score
-                    },
-                )
-                .reduce(
-                    || ChunkScore::empty(n_queries, self.dim),
-                    |mut left, right| {
-                        left.absorb(right);
-                        left
-                    },
-                );
-            drop(chunks);
-            let fold_t0 = profile_clock();
-            cell_score.absorb(wave_score);
-            add_elapsed(&mut profile.trim, fold_t0);
+        let chunks = SpillChunks::new(spill)?;
+        let score = || {
+            let mut worker_profile = ScoreProfile::default();
+            self.score_spill(frozen, cell, &chunks, &members, &mut worker_profile)
+                .map(|scored| (scored, worker_profile))
+        };
+        // Merge only a cell every worker scored to its end: an error or a
+        // panic re-raised by the collect leaves nothing merged.
+        let scored = (0..workers.max(1))
+            .into_par_iter()
+            .map(|_| score())
+            .collect::<Result<Vec<_>, _>>()?;
+        for (accumulator, worker_profile) in scored {
+            profile.read += worker_profile.read;
+            profile.estimate += worker_profile.estimate;
+            profile.exact += worker_profile.exact;
+            let Some(accumulator) = accumulator else {
+                continue;
+            };
+            profile.workers += 1;
+            let partial = accumulator
+                .partial
+                .into_iter()
+                .map(|tops| tops.cands)
+                .collect();
+            self.merge_partial(partial, accumulator.hist_local, None);
         }
-        let ChunkScore {
-            partial,
-            hist_local,
-            profile: scored,
-            ..
-        } = cell_score;
-        profile.estimate += scored.estimate;
-        profile.exact += scored.exact;
-        profile.trim += scored.trim;
-        let merge_t0 = profile_clock();
-        self.merge_partial(partial, hist_local, None);
-        add_elapsed(&mut profile.merge, merge_t0);
         Ok(profile)
+    }
+
+    /// One [`Self::score_cell`] worker: takes chunks from `chunks` until none
+    /// are left, and scores them into an accumulator of its own, made at its
+    /// first chunk. `None` if it found no rows left. A worker that fails
+    /// leaves no rows for the others.
+    fn score_spill(
+        &self,
+        frozen: &WidthLawQueries,
+        cell: u32,
+        chunks: &Mutex<SpillChunks>,
+        members: &[usize],
+        profile: &mut ScoreProfile,
+    ) -> Result<Option<ScoreAccumulator>, BuildError> {
+        let mut scored: Option<ScoreAccumulator> = None;
+        let mut prefix_partial: Vec<Vec<PrefixCand>> = Vec::new();
+        loop {
+            let rows = {
+                let mut chunks = chunks.lock().unwrap_or_else(PoisonError::into_inner);
+                if chunks.remaining == 0 {
+                    break;
+                }
+                let read_t0 = profile_clock();
+                let want = WIDTH_LAW_SCORE_CHUNK.min(chunks.remaining);
+                let rows = match chunks.reader.next_chunk(want) {
+                    Ok(rows) if !rows.is_empty() => rows,
+                    Ok(_) => {
+                        let unread = chunks.remaining;
+                        chunks.remaining = 0;
+                        return Err(BuildError::Store(format!(
+                            "width-law score of cell {cell}: spill ended with {unread} of {} rows unread",
+                            chunks.rows
+                        )));
+                    }
+                    Err(error) => {
+                        chunks.remaining = 0;
+                        return Err(error.into());
+                    }
+                };
+                add_elapsed(&mut profile.read, read_t0);
+                chunks.remaining -= rows.len();
+                rows
+            };
+            let accumulator =
+                scored.get_or_insert_with(|| ScoreAccumulator::new(frozen.ids.len(), self.dim));
+            let mut sink = ScoreSink {
+                partial: &mut accumulator.partial,
+                hist_local: &mut accumulator.hist_local,
+                prefix_partial: &mut prefix_partial,
+                profile,
+            };
+            self.score_slice(
+                frozen,
+                cell,
+                &rows,
+                members,
+                &mut accumulator.scratch,
+                &mut sink,
+                None,
+            );
+        }
+        Ok(scored)
     }
 
     /// [`Self::score_cell`] for already-materialized rows: an exhaustive fp32
@@ -2234,7 +2248,7 @@ impl WidthLawCalibration {
         if n_queries == 0 {
             return Ok(());
         }
-        let mut partial: Vec<Vec<(f32, u32, i128, f32)>> = vec![Vec::new(); n_queries];
+        let mut partial: Vec<QueryTops> = (0..n_queries).map(|_| QueryTops::default()).collect();
         let members = self.pool_members(cell);
         let mut hist_local: HashMap<usize, Vec<u64>> = HashMap::new();
         // Prefix pools are collected only when the caller calibrates the router
@@ -2264,7 +2278,7 @@ impl WidthLawCalibration {
             );
         }
         self.merge_partial(
-            partial,
+            partial.into_iter().map(|tops| tops.cands).collect(),
             hist_local,
             fanout.map(|ctx| (prefix_partial, ctx.prefix_cap)),
         );
@@ -2591,10 +2605,9 @@ impl WidthLawCalibration {
         );
     }
 
-    /// One-lock merge of a cell's scored partials into the per-query
-    /// accumulators, plus its estimate-histogram deltas — the
-    /// correctness-bearing epilogue shared by [`Self::score_cell`] and
-    /// [`Self::score_rows`].
+    /// One-lock merge of scored partials (one cell's, or one
+    /// [`Self::score_rows`] call's) into the per-query accumulators, plus
+    /// their estimate-histogram deltas.
     fn merge_partial(
         &self,
         partial: Vec<Vec<(f32, u32, i128, f32)>>,
@@ -2641,7 +2654,7 @@ impl WidthLawCalibration {
     }
 
     /// Shared scoring core: one chunk of rows against the frozen queries,
-    /// appended to `partial` and re-bounded to the merge's `k_max`. For
+    /// pushed into `partial`, which [`QueryTops::push`] keeps bounded. For
     /// queries whose distractor pool contains `cell`, every row's 1-bit
     /// estimate — the SAME `estimate_dot_rotated_with_total` the scan's
     /// shortlist ranks by — is histogrammed into `hist_local`, and each
@@ -2658,7 +2671,6 @@ impl WidthLawCalibration {
         sink: &mut ScoreSink,
         fanout: Option<&FanoutScoreCtx>,
     ) {
-        let k_max = WIDTH_LAW_MAX_K;
         let rl = self.rerank.as_ref();
         let mut est_of = vec![f32::NEG_INFINITY; frozen.ids.len()];
         // Exact time is the loop's time minus the estimate time, so a row
@@ -2750,12 +2762,6 @@ impl WidthLawCalibration {
             sink.profile.exact += loop_t0.elapsed().saturating_sub(estimate);
         }
         sink.profile.estimate += estimate;
-        // Bound the per-cell partials the same way the merge does.
-        let trim_t0 = profile_clock();
-        for cand in sink.partial.iter_mut() {
-            truncate_ascending(cand, k_max);
-        }
-        add_elapsed(&mut sink.profile.trim, trim_t0);
         if let Some(ctx) = fanout {
             for cand in sink.prefix_partial.iter_mut() {
                 truncate_prefix_ascending(cand, ctx.prefix_cap);
@@ -2933,7 +2939,11 @@ impl WidthLawCalibration {
         // NOT: easy queries would subsidize hard ones below target).
         let mut rerank_ranks: [Vec<u64>; WIDTH_LAW_KS.len()] = Default::default();
         let mut rank_of_cell = vec![0u32; n_cells];
-        for (qi, cand) in tops.iter().enumerate() {
+        // [`compact_candidates`] left each query's candidates one entry per
+        // stable id, nearest first and equal distances by id: which of several
+        // equidistant rows falls inside a point's `k` is fixed by the
+        // candidates, never by the order they were scored in.
+        for (qi, nearest) in tops.iter().enumerate() {
             let q = &frozen.queries[qi * self.dim..(qi + 1) * self.dim];
             let ranked = grid.rank_cells(self.metric, q);
             for (rank, (cell, _)) in ranked.iter().enumerate() {
@@ -2941,12 +2951,8 @@ impl WidthLawCalibration {
                     *slot = rank as u32;
                 }
             }
-            // [`compact_candidates`] keeps one entry per stable id, so the
-            // accumulator only needs ranking by score for the prefix walk.
-            let mut sorted = cand.clone();
-            sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             for (ki, &k) in WIDTH_LAW_KS.iter().enumerate() {
-                if sorted.len() < k {
+                if nearest.len() < k {
                     // Below this point's k: the query measures the smaller
                     // points and sits out this one.
                     continue;
@@ -2955,7 +2961,7 @@ impl WidthLawCalibration {
                 // Per-rank counts of this query's top-k, then a prefix walk
                 // accumulates the mean coverage curve.
                 let mut per_rank = vec![0u32; n_cells];
-                for (_, cell, _, _) in &sorted[..k] {
+                for (_, cell, _, _) in &nearest[..k] {
                     // Candidate cell ids come from the same drain that built
                     // `grid` and split parents keep their slot when
                     // superseded, so an out-of-range id is unreachable today
@@ -2973,7 +2979,7 @@ impl WidthLawCalibration {
                     coverage_sq_sums[ki][rank] += x * x;
                 }
                 let mut per_fine_rank = vec![0u32; max_fine];
-                for (_, cell, id, _) in &sorted[..k] {
+                for (_, cell, id, _) in &nearest[..k] {
                     // Look up the rank observed for the SURVIVING copy's
                     // cell — a boundary replica's rank in another cell's
                     // fine geometry would mis-measure the depth this
@@ -2989,7 +2995,7 @@ impl WidthLawCalibration {
                     // histogram) pool as MAX: they push the coverage
                     // crossing up or leave the point unsupported —
                     // conservative both ways.
-                    for (_, _, _, est) in &sorted[..k] {
+                    for (_, _, _, est) in &nearest[..k] {
                         if est.is_finite() && !prefix[qi].is_empty() {
                             rerank_ranks[ki].push(prefix[qi][rl.bin(qi, *est)]);
                         } else {
@@ -3138,12 +3144,9 @@ fn router_fanout_law(
     let mut sum = vec![[0f64; WIDTH_LAW_KS.len()]; ladder.len()];
     let mut cnt = vec![[0usize; WIDTH_LAW_KS.len()]; ladder.len()];
     for (qi, pool) in prefix_pools.iter().enumerate() {
-        // GT ids: the query's exact top-k, nearest first. `tops` already
-        // holds one entry per stable id (merge dedups), so ordering by
-        // distance yields the distinct-neighbour truth.
-        let mut gt_sorted = tops.get(qi).cloned().unwrap_or_default();
-        gt_sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let gt_ids: Vec<i128> = gt_sorted.iter().map(|c| c.2).collect();
+        // GT ids: the query's exact top-k, which [`compact_candidates`] left
+        // one entry per stable id, nearest first, equal distances by id.
+        let gt_ids: Vec<i128> = tops.get(qi).into_iter().flatten().map(|c| c.2).collect();
         let per_fanout = recall_by_fanout_for_query(pool, &gt_ids, &ladder, calib_k);
         for (fi, arr) in per_fanout.iter().enumerate() {
             for ki in 0..WIDTH_LAW_KS.len() {
@@ -3178,25 +3181,38 @@ struct QueryTops {
     cands: Vec<(f32, u32, i128, f32)>,
     /// The `k`-th distance ([`WIDTH_LAW_MAX_K`]) at the last compaction that
     /// kept a full `k`; `None` until one has. A candidate strictly farther
-    /// than it can never enter the top-k — `k` distinct ids are already at
-    /// or nearer — so [`Self::merge`] drops it rather than buffering it.
+    /// than it can never enter the top-k, as `k` distinct ids are already at
+    /// or nearer, so [`Self::merge`] and [`Self::push`] drop it.
     /// Compactions only ever lower it.
     bound: Option<f32>,
-    /// Compactions [`Self::merge`] has run, for the test that pins them to
+    /// Compactions run, for the test that pins them to
     /// one per `k` admitted candidates rather than one per cell.
     #[cfg(test)]
     compactions: usize,
 }
 
 impl QueryTops {
-    /// Append one cell's candidates, skipping those past [`Self::bound`],
-    /// and compact once the buffer passes [`WIDTH_LAW_TOPS_HIGH_WATER`] (or
+    /// Append candidates, skipping those past [`Self::bound`], and compact
+    /// once the buffer passes [`WIDTH_LAW_TOPS_HIGH_WATER`] (or
     /// [`WIDTH_LAW_MAX_K`], while there is no bound yet).
     fn merge(&mut self, cand: Vec<(f32, u32, i128, f32)>) {
-        let k = WIDTH_LAW_MAX_K;
         let bound = self.bound;
         self.cands
             .extend(cand.into_iter().filter(|c| within_bound(bound, c.0)));
+        self.settle();
+    }
+
+    /// [`Self::merge`] for one candidate.
+    fn push(&mut self, cand: (f32, u32, i128, f32)) {
+        if within_bound(self.bound, cand.0) {
+            self.cands.push(cand);
+            self.settle();
+        }
+    }
+
+    /// Compact once the buffer passes its high water, and lower the bound.
+    fn settle(&mut self) {
+        let k = WIDTH_LAW_MAX_K;
         // Until a compaction has kept a full `k` there is no bound to filter
         // by, so the first compaction comes as soon as `k` could be full.
         let high_water = if self.bound.is_some() {
@@ -3255,6 +3271,9 @@ fn within_bound(bound: Option<f32>, dist: f32) -> bool {
 /// [`WidthLawCalibration::merge_partial`] appends and compacts only past
 /// [`WIDTH_LAW_TOPS_HIGH_WATER`], and [`WidthLawCalibration::finish`]
 /// compacts once more before reading.
+///
+/// The kept candidates are left nearest first, equal distances by stable id:
+/// the one order [`WidthLawCalibration::finish`] reads them in.
 fn compact_candidates(acc: &mut Vec<(f32, u32, i128, f32)>, cap: usize) {
     acc.sort_unstable_by(|a, b| {
         a.2.cmp(&b.2)
@@ -3266,6 +3285,9 @@ fn compact_candidates(acc: &mut Vec<(f32, u32, i128, f32)>, cap: usize) {
             // copy's cell, so an arbitrary keep would make the stamped
             // depth law nondeterministic across runs.
             .then_with(|| a.1.cmp(&b.1))
+            // Last, the estimate itself, so the kept copy is a function of
+            // the candidates alone, never of the order they were scored in.
+            .then_with(|| a.3.total_cmp(&b.3))
     });
     acc.dedup_by_key(|c| c.2);
     truncate_ascending(acc, cap);
@@ -3283,14 +3305,13 @@ fn merge_candidates(
     compact_candidates(acc, cap);
 }
 
-/// Keep the ascending-best `cap` candidates in place. Equal distances order
-/// by stable id, so which of several equidistant rows keeps the last slot is
-/// fixed by the candidates alone, never by the order cells merged in.
+/// Order candidates nearest first and keep the first `cap`. Equal distances
+/// order by stable id, so the order, and which of several equidistant rows
+/// keeps the last slot, is fixed by the candidates alone, never by the order
+/// cells merged in.
 fn truncate_ascending(cand: &mut Vec<(f32, u32, i128, f32)>, cap: usize) {
-    if cand.len() > cap {
-        cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-        cand.truncate(cap);
-    }
+    cand.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    cand.truncate(cap);
 }
 
 /// One pass-1 shortlist candidate, ordered by 1-bit estimate (higher = nearer).
@@ -3483,7 +3504,11 @@ pub(crate) fn insert_split_centroid(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        fs,
+        path::Path,
+        sync::{Arc, Barrier, Condvar},
+    };
 
     use bytes::Bytes;
     use rayon::ThreadPoolBuilder;
@@ -3533,7 +3558,8 @@ mod tests {
         }
     }
 
-    /// Each query's candidates in `cal`, in one order.
+    /// Each query's top-k in `cal`, with every scored row merged in, in one
+    /// order.
     fn sorted_tops(cal: &WidthLawCalibration) -> Vec<Vec<(f32, u32, i128, f32)>> {
         cal.tops
             .lock()
@@ -3541,13 +3567,14 @@ mod tests {
             .iter()
             .map(|tops| {
                 let mut cands = tops.cands.clone();
-                cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                compact_candidates(&mut cands, WIDTH_LAW_MAX_K);
                 cands
             })
             .collect()
     }
 
-    /// Each query's 1-bit estimate histogram in `cal`.
+    /// Each query's estimate histogram in `cal`, with every scored row
+    /// merged in.
     fn estimate_hists(cal: &WidthLawCalibration) -> Vec<Vec<u64>> {
         cal.rerank
             .as_ref()
@@ -3558,24 +3585,112 @@ mod tests {
             .clone()
     }
 
-    /// The drain's spilled scorer reads a cell in waves of chunks and scores
-    /// each wave's chunks in parallel. A cell spanning several waves, ending
-    /// in a short chunk, with more rows than any query keeps, must leave
-    /// exactly the candidates and estimate histograms the in-memory single
-    /// pass leaves.
+    /// `rows` of `cell` spilled under `directory`, as the drain spills them.
+    fn spill_cell(
+        directory: &Path,
+        cell: u32,
+        dim: usize,
+        rows: &[MaterializedIvfRow],
+    ) -> SpilledCellRows {
+        let mut writer = MaterializedRowSpillWriter::create(directory, cell, dim, dim / 8)
+            .expect("spill writer");
+        for row in rows {
+            writer.append(row).expect("spill row");
+        }
+        writer.finish().expect("finish spill")
+    }
+
+    /// Each query's top-k by its definition, from every row's candidate
+    /// scored on its own: the nearest copy of each stable id (a rankable
+    /// estimate, then the lower cell, then the estimate, on a tie), then the
+    /// nearest [`WIDTH_LAW_MAX_K`] ids by distance, then id. With
+    /// `per_cell_cut`, each cell is first cut to its nearest
+    /// [`WIDTH_LAW_MAX_K`] candidates before any dedup, as the drain did when
+    /// it kept a top-k per cell.
+    fn oracle_tops(
+        cal: &WidthLawCalibration,
+        cells: &[(u32, Vec<MaterializedIvfRow>)],
+        per_cell_cut: bool,
+    ) -> Vec<Vec<(f32, u32, i128, f32)>> {
+        let frozen = cal.frozen.as_ref().expect("frozen");
+        let n_queries = frozen.ids.len();
+        let mut all: Vec<Vec<(f32, u32, i128, f32)>> = vec![Vec::new(); n_queries];
+        for (cell, rows) in cells {
+            let members = cal.pool_members(*cell);
+            let mut of_cell: Vec<Vec<(f32, u32, i128, f32)>> = vec![Vec::new(); n_queries];
+            for row in rows {
+                let mut partial: Vec<QueryTops> =
+                    (0..n_queries).map(|_| QueryTops::default()).collect();
+                let mut sink = ScoreSink {
+                    partial: &mut partial,
+                    hist_local: &mut HashMap::new(),
+                    prefix_partial: &mut Vec::new(),
+                    profile: &mut ScoreProfile::default(),
+                };
+                let mut scratch = vec![0f32; cal.dim];
+                cal.score_slice(
+                    frozen,
+                    *cell,
+                    std::slice::from_ref(row),
+                    &members,
+                    &mut scratch,
+                    &mut sink,
+                    None,
+                );
+                for (qi, tops) in partial.into_iter().enumerate() {
+                    of_cell[qi].extend(tops.cands);
+                }
+            }
+            for (qi, mut cands) in of_cell.into_iter().enumerate() {
+                if per_cell_cut {
+                    cands.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                    cands.truncate(WIDTH_LAW_MAX_K);
+                }
+                all[qi].extend(cands);
+            }
+        }
+        all.into_iter()
+            .map(|cands| {
+                let mut nearest: HashMap<i128, (f32, u32, i128, f32)> = HashMap::new();
+                for cand in cands {
+                    let key = |c: &(f32, u32, i128, f32)| (c.0, !c.3.is_finite(), c.1, c.3);
+                    let better = |a: &(f32, u32, i128, f32), b: &(f32, u32, i128, f32)| {
+                        let (a, b) = (key(a), key(b));
+                        a.0.total_cmp(&b.0)
+                            .then_with(|| a.1.cmp(&b.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                            .then_with(|| a.3.total_cmp(&b.3))
+                            == Ordering::Less
+                    };
+                    nearest
+                        .entry(cand.2)
+                        .and_modify(|kept| {
+                            if better(&cand, kept) {
+                                *kept = cand;
+                            }
+                        })
+                        .or_insert(cand);
+                }
+                let mut kept: Vec<_> = nearest.into_values().collect();
+                kept.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                kept.truncate(WIDTH_LAW_MAX_K);
+                kept
+            })
+            .collect()
+    }
+
+    /// The drain scores a cell from its spill. A cell of several chunks,
+    /// ending in a short one, with more rows than any query keeps, must leave
+    /// exactly the candidates and estimate histograms that scoring the same
+    /// rows in memory leaves, however many workers share its chunks.
     #[test]
-    fn a_cell_scored_in_parallel_chunks_matches_a_single_pass() {
+    fn a_spilled_cell_scores_like_the_same_rows_in_memory() {
         const DIM: usize = 8;
         const N_CELLS: usize = 4;
-        const POOL_THREADS: usize = 3;
-        /// Rows past the waves' whole chunks, so the last chunk is short.
+        /// Rows past the whole chunks, so the last chunk is short.
         const SHORT_CHUNK_ROWS: usize = 17;
-        /// Two read waves on the pool above, then a short chunk.
-        const ROWS: usize =
-            WIDTH_LAW_SCORE_CHUNK * POOL_THREADS * WIDTH_LAW_SCORE_CHUNKS_PER_THREAD * 2
-                + SHORT_CHUNK_ROWS;
-        const { assert!(ROWS > WIDTH_LAW_MAX_K) };
-
+        const ROWS: usize = WIDTH_LAW_SCORE_CHUNK * 5 + SHORT_CHUNK_ROWS;
+        const { assert!(ROWS > WIDTH_LAW_TOPS_HIGH_WATER) };
         let grid = axis_grid(N_CELLS, DIM, ROWS);
         let query_rows: Vec<MaterializedIvfRow> = (0..6)
             .map(|q| {
@@ -3587,10 +3702,6 @@ mod tests {
                 )
             })
             .collect();
-        let pool = ThreadPoolBuilder::new()
-            .num_threads(POOL_THREADS)
-            .build()
-            .expect("pool");
         for metric in [Metric::Cosine, Metric::L2Sq, Metric::NegDot] {
             let build = || {
                 let mut cal = WidthLawCalibration::new(DIM, metric, shipped_target_recall());
@@ -3612,22 +3723,388 @@ mod tests {
                 .score_rows(cell, &rows, None)
                 .expect("single-pass score_rows");
 
-            let parallel = build();
-            let directory = tempdir().expect("tempdir");
-            let mut writer =
-                MaterializedRowSpillWriter::create(directory.path(), cell, DIM, DIM / 8)
-                    .expect("spill writer");
-            for row in &rows {
-                writer.append(row).expect("spill row");
-            }
-            let spill = writer.finish().expect("finish spill");
-            pool.install(|| parallel.score_cell(cell, &spill))
-                .expect("score_cell");
-
-            assert_eq!(sorted_tops(&single), sorted_tops(&parallel), "{metric:?}");
             let hists = estimate_hists(&single);
             assert!(hists.iter().any(|h| !h.is_empty()), "{metric:?}");
-            assert_eq!(hists, estimate_hists(&parallel), "{metric:?}");
+            let directory = tempdir().expect("tempdir");
+            let spill = spill_cell(directory.path(), cell, DIM, &rows);
+            // More workers than whole chunks too, so one finds none left.
+            for workers in [1, 3, 8] {
+                let chunked = build();
+                chunked
+                    .score_cell(cell, &spill, workers)
+                    .expect("score_cell");
+                let case = format!("{metric:?}, {workers} workers");
+                assert_eq!(sorted_tops(&single), sorted_tops(&chunked), "{case}");
+                assert_eq!(hists, estimate_hists(&chunked), "{case}");
+            }
+        }
+    }
+
+    /// The query rows [`calibration_rows_with_duplicates`] is scored against:
+    /// ids clear of every scored id, so no self-hit masks a candidate.
+    fn calibration_query_rows(dim: usize, n_cells: usize) -> Vec<MaterializedIvfRow> {
+        (0..6)
+            .map(|q| {
+                calibration_row(
+                    dim,
+                    (900_000 + q) as i128,
+                    (q % n_cells) as u32,
+                    (7 + q * 1000) as u32,
+                )
+            })
+            .collect()
+    }
+
+    /// Rows of four cells, several chunks each and none a whole number of
+    /// chunks: a large group of one vector under distinct ids, so every
+    /// query's k-th nearest row falls inside a run of equal distances;
+    /// varied rows; one id in two cells at one distance and one id in two
+    /// cells at two distances. With `within_cell_duplicate`, one id also
+    /// sits twice in one cell, which a top-k cut per cell spends two slots
+    /// on.
+    fn calibration_rows_with_duplicates(
+        dim: usize,
+        within_cell_duplicate: bool,
+    ) -> Vec<(u32, Vec<MaterializedIvfRow>)> {
+        const N_CELLS: u32 = 4;
+        const TIED_ROWS: usize = 3_600;
+        const VARIED_ROWS: usize = 800;
+        let mut cells: Vec<(u32, Vec<MaterializedIvfRow>)> =
+            (0..N_CELLS).map(|cell| (cell, Vec::new())).collect();
+        for i in 0..TIED_ROWS {
+            let cell = i as u32 % N_CELLS;
+            cells[cell as usize]
+                .1
+                .push(calibration_row(dim, (i + 1) as i128, cell, 5));
+        }
+        for i in 0..VARIED_ROWS {
+            let cell = i as u32 % N_CELLS;
+            let id = (10_001 + i) as i128;
+            cells[cell as usize]
+                .1
+                .push(calibration_row(dim, id, cell, (i * 7 + 3) as u32));
+        }
+        cells[0].1.push(calibration_row(dim, 50_000, 0, 77));
+        cells[1].1.push(calibration_row(dim, 50_000, 1, 77));
+        cells[2].1.push(calibration_row(dim, 50_001, 2, 78));
+        cells[3].1.push(calibration_row(dim, 50_001, 3, 79));
+        if within_cell_duplicate {
+            cells[0].1.push(calibration_row(dim, 50_002, 0, 80));
+            cells[0].1.push(calibration_row(dim, 50_002, 0, 81));
+        }
+        cells
+    }
+
+    /// One fine-cluster view per cell, ranking each scored row's cluster
+    /// (its id mod 3) against three fine centroids.
+    fn fine_views(
+        dim: usize,
+        cells: &[(u32, Vec<MaterializedIvfRow>)],
+    ) -> Vec<CellFineCalibrationView> {
+        let mut centroids = vec![0f32; 3 * dim];
+        for f in 0..3 {
+            centroids[f * dim + f] = 1.0;
+        }
+        cells
+            .iter()
+            .map(|(cell, rows)| CellFineCalibrationView {
+                cell_id: Some(*cell),
+                dim,
+                n_fine: 3,
+                fine_centroids_bytes: fp32_le_bytes(&centroids),
+                cluster_of_stable: rows
+                    .iter()
+                    .map(|row| (row.stable_id, (row.stable_id % 3) as u32))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Each query keeps its nearest distinct rows by one total order, so
+    /// scoring cells at once, each merged as it ends, leaves the same top-k
+    /// and the same laws whatever the pool's width and whatever order the
+    /// cells come in: equal to the definition, to the single pass per cell,
+    /// and, with no id twice in one cell, to a top-k cut per cell. Shards
+    /// observed at once each see every scored row.
+    #[test]
+    fn scoring_keeps_each_querys_nearest_distinct_rows_however_the_rows_are_split() {
+        const DIM: usize = 8;
+        const N_CELLS: usize = 4;
+        let query_rows = calibration_query_rows(DIM, N_CELLS);
+        for within_cell_duplicate in [false, true] {
+            let cells = calibration_rows_with_duplicates(DIM, within_cell_duplicate);
+            for (_, rows) in &cells {
+                assert!(
+                    rows.len() > WIDTH_LAW_SCORE_CHUNK && rows.len() % WIDTH_LAW_SCORE_CHUNK != 0
+                );
+            }
+            let grid = axis_grid(N_CELLS, DIM, cells[0].1.len());
+            let directory = tempdir().expect("tempdir");
+            let spills: Vec<(u32, SpilledCellRows)> = cells
+                .iter()
+                .map(|(cell, rows)| (*cell, spill_cell(directory.path(), *cell, DIM, rows)))
+                .collect();
+            let views = fine_views(DIM, &cells);
+            for metric in [Metric::Cosine, Metric::L2Sq, Metric::NegDot] {
+                let build = || {
+                    let mut cal = WidthLawCalibration::new(DIM, metric, shipped_target_recall());
+                    for qr in &query_rows {
+                        cal.offer(qr);
+                    }
+                    cal.freeze(&grid, 0x1234_5678, RERANK_LAW_POOL_CELLS);
+                    cal
+                };
+                let reference = build();
+                let oracle = oracle_tops(&reference, &cells, false);
+                assert!(
+                    oracle.iter().all(|tops| tops.len() == WIDTH_LAW_MAX_K),
+                    "every query keeps a full top-k"
+                );
+                if !within_cell_duplicate {
+                    assert_eq!(oracle_tops(&reference, &cells, true), oracle, "{metric:?}");
+                }
+                for (cell, rows) in &cells {
+                    reference.score_rows(*cell, rows, None).expect("score_rows");
+                }
+                assert_eq!(sorted_tops(&reference), oracle, "single pass, {metric:?}");
+                let hists = estimate_hists(&reference);
+                reference.observe_shard_views(&views);
+                let laws = reference.finish(&grid, None).expect("single-pass laws");
+                assert!(
+                    laws.fine_for_k.iter().any(|&fine| fine > 0),
+                    "fine ranks were observed"
+                );
+
+                for threads in [1, 3, 16] {
+                    let pool = ThreadPoolBuilder::new()
+                        .num_threads(threads)
+                        .build()
+                        .expect("pool");
+                    for reversed in [false, true] {
+                        let mut order: Vec<&(u32, SpilledCellRows)> = spills.iter().collect();
+                        if reversed {
+                            order.reverse();
+                        }
+                        let scored = build();
+                        // A reversed order also splits each cell's chunks
+                        // between workers.
+                        let workers = if reversed { 3 } else { 1 };
+                        pool.install(|| {
+                            order.par_iter().try_for_each(|(cell, spill)| {
+                                scored.score_cell(*cell, spill, workers).map(|_| ())
+                            })
+                        })
+                        .expect("score_cell");
+                        // One shard per cell, observed at once as the drain
+                        // observes its shards.
+                        pool.install(|| {
+                            views
+                                .par_chunks(1)
+                                .for_each(|shard| scored.observe_shard_views(shard))
+                        });
+                        let case = format!("{metric:?}, {threads} threads, reversed {reversed}");
+                        assert_eq!(sorted_tops(&scored), oracle, "{case}");
+                        assert_eq!(estimate_hists(&scored), hists, "{case}");
+                        let scored_laws = scored.finish(&grid, None).expect("scored laws");
+                        assert_eq!(scored_laws.width_for_k, laws.width_for_k, "{case}");
+                        assert_eq!(scored_laws.rerank_for_k, laws.rerank_for_k, "{case}");
+                        assert_eq!(scored_laws.fine_for_k, laws.fine_for_k, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scoring sets aside a row's scratch, a float per dimension, which the
+    /// other terms hide at the dimensions a test can score.
+    #[test]
+    fn scoring_sets_aside_a_rows_scratch() {
+        const DIM: usize = 8192;
+        assert_eq!(
+            width_law_scoring_bytes(1, DIM, 0) - width_law_scoring_bytes(1, 0, 0),
+            (DIM * size_of::<f32>()) as u64
+        );
+    }
+
+    /// A cell is split only past a worker's worth of rows, and never across
+    /// more workers than the pool has threads.
+    #[test]
+    fn a_cell_takes_a_worker_per_rows_up_to_the_pool() {
+        let rows = WIDTH_LAW_ROWS_PER_SCORE_WORKER;
+        assert_eq!(width_law_score_workers(rows - 1, 16), 1);
+        assert_eq!(width_law_score_workers(4 * rows, 16), 4);
+        assert_eq!(width_law_score_workers(64 * rows, 16), 16);
+        assert_eq!(width_law_score_workers(64 * rows, 0), 1);
+    }
+
+    /// A cell scores only on threads of its pool that are free: with every
+    /// other thread busy, the calling thread scores every chunk itself.
+    #[test]
+    fn a_cell_scores_only_on_free_threads_of_its_pool() {
+        const DIM: usize = 8;
+        const ROWS: usize = WIDTH_LAW_SCORE_CHUNK * 16;
+        let query_rows = calibration_query_rows(DIM, 4);
+        let grid = axis_grid(4, DIM, ROWS);
+        let rows: Vec<MaterializedIvfRow> = (0..ROWS)
+            .map(|i| calibration_row(DIM, (i + 1) as i128, 0, (i * 13) as u32))
+            .collect();
+        let mut cal = WidthLawCalibration::new(DIM, Metric::L2Sq, shipped_target_recall());
+        for qr in &query_rows {
+            cal.offer(qr);
+        }
+        cal.freeze(&grid, 0x1234_5678, RERANK_LAW_POOL_CELLS);
+        let directory = tempdir().expect("tempdir");
+        let spill = spill_cell(directory.path(), 0, DIM, &rows);
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .expect("pool");
+        // Three of the four threads run jobs that wait, as compaction's would,
+        // until the cell is scored. The barrier holds until all three run.
+        let started = Arc::new(Barrier::new(4));
+        let released = Arc::new((Mutex::new(false), Condvar::new()));
+        for _ in 0..3 {
+            let (started, released) = (Arc::clone(&started), Arc::clone(&released));
+            pool.spawn(move || {
+                started.wait();
+                let (done, wake) = &*released;
+                let mut done = done.lock().expect("released");
+                while !*done {
+                    done = wake.wait(done).expect("released");
+                }
+            });
+        }
+        started.wait();
+        let profile = pool.install(|| cal.score_cell(0, &spill, 4));
+        let (done, wake) = &*released;
+        *done.lock().expect("released") = true;
+        wake.notify_all();
+        assert_eq!(profile.expect("score_cell").workers, 1);
+    }
+
+    /// A cell holds at most what is set aside for its rows, a small cell is
+    /// set aside less, and a full query in a large cell holds its share.
+    #[test]
+    fn scoring_a_cell_holds_at_most_what_is_set_aside() {
+        const DIM: usize = 16;
+        const N_CELLS: usize = 4;
+        const SMALL: usize = 300;
+        const LARGE: usize = WIDTH_LAW_SCORE_CHUNK * 4 + 300;
+        // More query rows than the sample keeps, so it holds a full sample.
+        let query_rows: Vec<MaterializedIvfRow> = (0..2 * WIDTH_LAW_QUERY_SAMPLE)
+            .map(|q| {
+                calibration_row(
+                    DIM,
+                    (900_000 + q) as i128,
+                    (q % N_CELLS) as u32,
+                    (q * 7919 + 7) as u32,
+                )
+            })
+            .collect();
+        let grid = axis_grid(N_CELLS, DIM, LARGE);
+        let mut cal = WidthLawCalibration::new(DIM, Metric::L2Sq, shipped_target_recall());
+        for qr in &query_rows {
+            cal.offer(qr);
+        }
+        cal.freeze(&grid, 0x1234_5678, RERANK_LAW_POOL_CELLS);
+        let frozen = cal.frozen.as_ref().expect("frozen");
+        let members = cal.pool_members(0);
+        assert!(width_law_scoring_bytes(SMALL, DIM, 0) < width_law_scoring_bytes(LARGE, DIM, 0));
+        for n_rows in [SMALL, LARGE] {
+            let rows: Vec<MaterializedIvfRow> = (0..n_rows)
+                .map(|i| calibration_row(DIM, (i + 1) as i128, 0, (i * 13) as u32))
+                .collect();
+            let directory = tempdir().expect("tempdir");
+            let spill = spill_cell(directory.path(), 0, DIM, &rows);
+            let chunks = SpillChunks::new(&spill).expect("spill reader");
+            let accumulator = cal
+                .score_spill(frozen, 0, &chunks, &members, &mut ScoreProfile::default())
+                .expect("score_spill")
+                .expect("the cell has rows");
+            assert_eq!(accumulator.partial.len(), WIDTH_LAW_QUERY_SAMPLE);
+            let per_query = width_law_query_score_bytes(n_rows) as u64;
+            // The map's buckets, at most twice its capacity, each an entry and
+            // a control byte, and a group of control bytes.
+            let map =
+                2 * accumulator.hist_local.capacity() * (size_of::<(usize, Vec<u64>)>() + 1) + 16;
+            let mut held_in_all = accumulator.partial.capacity() * size_of::<QueryTops>()
+                + accumulator.scratch.capacity() * size_of::<f32>()
+                + map;
+            let mut most_held = 0;
+            for (qi, tops) in accumulator.partial.iter().enumerate() {
+                assert!(
+                    tops.cands.len() <= WIDTH_LAW_TOPS_HIGH_WATER,
+                    "{n_rows} rows: query {qi} held {} candidates",
+                    tops.cands.len()
+                );
+                let held = tops.cands.capacity() * size_of::<(f32, u32, i128, f32)>()
+                    + accumulator
+                        .hist_local
+                        .get(&qi)
+                        .map_or(0, |bins| bins.capacity() * size_of::<u64>());
+                assert!(
+                    held as u64 <= per_query,
+                    "{n_rows} rows: query {qi} holds {held} bytes, {per_query} set aside"
+                );
+                most_held = most_held.max(held as u64);
+                held_in_all += held;
+            }
+            if n_rows == LARGE {
+                assert_eq!(most_held, per_query, "a full query holds what is set aside");
+            }
+            let set_aside = width_law_scoring_bytes(n_rows, DIM, 0);
+            assert!(
+                held_in_all as u64 <= set_aside,
+                "{n_rows} rows: the accumulator holds {held_in_all} bytes, {set_aside} set aside"
+            );
+        }
+    }
+
+    /// A spill that cannot be opened, or that ends before its rows do, is an
+    /// error of the cell, and merges nothing of it, even the chunks some
+    /// worker scored before another failed.
+    #[test]
+    fn an_unreadable_spill_is_an_error() {
+        const DIM: usize = 8;
+        const ROWS: usize = WIDTH_LAW_SCORE_CHUNK * 4;
+        let query_rows = calibration_query_rows(DIM, 4);
+        let grid = axis_grid(4, DIM, ROWS);
+        let rows: Vec<MaterializedIvfRow> = (0..ROWS)
+            .map(|i| calibration_row(DIM, (i + 1) as i128, 0, (i * 13) as u32))
+            .collect();
+        for truncated in [false, true] {
+            for workers in [1, 3] {
+                let mut cal = WidthLawCalibration::new(DIM, Metric::L2Sq, shipped_target_recall());
+                for qr in &query_rows {
+                    cal.offer(qr);
+                }
+                cal.freeze(&grid, 0x1234_5678, RERANK_LAW_POOL_CELLS);
+                let directory = tempdir().expect("tempdir");
+                let spill = spill_cell(directory.path(), 0, DIM, &rows);
+                if truncated {
+                    // The rows file, the larger of the two, loses its second
+                    // half, so the spill opens and ends partway.
+                    let rows_file = fs::read_dir(directory.path())
+                        .expect("spill dir")
+                        .map(|entry| entry.expect("spill entry").path())
+                        .max_by_key(|path| fs::metadata(path).expect("spill file").len())
+                        .expect("a spill file");
+                    let len = fs::metadata(&rows_file).expect("rows file").len();
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&rows_file)
+                        .and_then(|file| file.set_len(len / 2))
+                        .expect("truncate rows file");
+                } else {
+                    spill.remove_files();
+                }
+                let case = format!("truncated {truncated}, {workers} workers");
+                assert!(cal.score_cell(0, &spill, workers).is_err(), "{case}");
+                assert!(
+                    sorted_tops(&cal).iter().all(Vec::is_empty),
+                    "{case}: nothing of the cell is merged"
+                );
+            }
         }
     }
 
@@ -3904,7 +4381,7 @@ mod tests {
                     writer.append(row).expect("spill row");
                 }
                 let spill = writer.finish().expect("finish spill");
-                let profile = cal_c.score_cell(*cell, &spill).expect("score_cell");
+                let profile = cal_c.score_cell(*cell, &spill, 1).expect("score_cell");
                 assert_eq!(profile.pool_queries, cal_c.pool_members(*cell).len());
                 pooled_cells += usize::from(profile.pool_queries > 0);
             }
@@ -5257,15 +5734,14 @@ mod tests {
 
     /// Merging cell by cell, in any order, keeps exactly what one compaction
     /// of every candidate keeps — the same rows, the same surviving replica
-    /// copy — including which of several equidistant rows take the last
-    /// slots.
+    /// copy, in the same order, including which of several equidistant rows
+    /// take the last slots.
     #[test]
     fn query_tops_merge_in_any_order_matches_one_compaction() {
         let cells = planted_cells();
         let mut expected = Vec::new();
         merge_candidates(&mut expected, cells.concat(), WIDTH_LAW_MAX_K);
         assert_eq!(expected.len(), WIDTH_LAW_MAX_K);
-        expected.sort_by_key(|c| c.2);
 
         // The fixture must exercise the tie: more distinct rows sit at the
         // k-th distance than the top-k keeps.
@@ -5291,9 +5767,33 @@ mod tests {
                 acc.merge(cells[cell].clone());
             }
             compact_candidates(&mut acc.cands, WIDTH_LAW_MAX_K);
-            acc.cands.sort_by_key(|c| c.2);
             assert_eq!(acc.cands, expected);
         }
+    }
+
+    /// A compaction leaves its candidates nearest first, equal distances by
+    /// stable id, whether or not it drops any: the width-law walks read them
+    /// in that order.
+    #[test]
+    fn compaction_leaves_candidates_nearest_first() {
+        let ninf = f32::NEG_INFINITY;
+        // Ids run against distance, and 2 ties 3 as 4 ties 5, so id order,
+        // scoring order and nearest first all differ.
+        let cands = vec![
+            (0.4, 0, 6, ninf),
+            (0.2, 1, 5, ninf),
+            (0.2, 0, 4, ninf),
+            (0.1, 1, 3, ninf),
+            (0.1, 0, 2, ninf),
+            (0.3, 1, 1, ninf),
+        ];
+        let kept_ids = |cap: usize| {
+            let mut acc = cands.clone();
+            compact_candidates(&mut acc, cap);
+            acc.iter().map(|c| c.2).collect::<Vec<_>>()
+        };
+        assert_eq!(kept_ids(cands.len()), [2, 3, 4, 5, 1, 6], "none dropped");
+        assert_eq!(kept_ids(4), [2, 3, 4, 5], "the two farthest dropped");
     }
 
     /// A small cell's candidates are appended, not merged by re-sorting the

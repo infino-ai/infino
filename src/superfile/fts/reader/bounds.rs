@@ -61,11 +61,17 @@ impl BoundDecoder {
     /// superfile's own statistics give, which is what the bounds were
     /// baked with.
     pub(super) fn new(col: &ColumnMeta, idf_weight: f32, local_idf: f32) -> Self {
+        Self::with_bound_scale(col.bound_scale(), idf_weight, local_idf)
+    }
+
+    /// [`Self::new`] at a column bound scale the caller already has, for a
+    /// caller that must not read the norms [`ColumnMeta::bound_scale`] may
+    /// read (see [`ColumnMeta::unread_bound_scale`]).
+    pub(super) fn with_bound_scale(bound_scale: f32, idf_weight: f32, local_idf: f32) -> Self {
         let idf_ratio = match local_idf > 0.0 && idf_weight != local_idf {
             true => idf_weight / local_idf,
             false => 1.0,
         };
-        let bound_scale = col.bound_scale();
         // Both factors, not their product: two factors away from one can
         // multiply to exactly one and still owe the slack.
         let scale = match idf_ratio == 1.0 && bound_scale == 1.0 {

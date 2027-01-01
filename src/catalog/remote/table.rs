@@ -666,6 +666,7 @@ mod tests {
     use arrow_schema::{ArrowError, DataType, Field, Schema};
     use datafusion::{
         common::TableReference,
+        config::SqlParserOptions,
         datasource::{empty::EmptyTable, provider_as_source},
         logical_expr::{LogicalPlanBuilder, in_subquery},
         prelude::{col, lit},
@@ -699,9 +700,6 @@ mod tests {
 
     /// Columns the wide OR chain covers: more than the server's parser nests.
     const WIDE_OR_COLUMNS: usize = 64;
-    /// The parser's recursion limit on the server, DataFusion's default
-    /// (`sql_parser.recursion_limit`).
-    const SERVER_RECURSION_LIMIT: usize = 50;
     /// The stack the wide-expression test runs on: building and printing an
     /// expression this deep recurses once per level, which an unoptimized
     /// build's frames overflow on a test thread's default stack.
@@ -768,7 +766,8 @@ mod tests {
         let and_kept = format!("({} IS NOT NULL AND {} IS NULL) OR", column(0), column(1));
         assert!(sql.contains(&and_kept), "{sql}");
         DFParserBuilder::new(sql.as_str())
-            .with_recursion_limit(SERVER_RECURSION_LIMIT)
+            // The server parses under DataFusion's default limit.
+            .with_recursion_limit(SqlParserOptions::default().recursion_limit.get())
             .build()
             .and_then(|mut parser| parser.parse_statements())
             .unwrap_or_else(|e| panic!("the server's parser refuses it: {e}\n{sql}"));
