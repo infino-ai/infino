@@ -456,13 +456,14 @@ all.
 A fold that loses its publish to commits is applied to the root they
 published, so its retry writes one root: the layers it replaced give way
 to its output wherever they now sit. A fold that renumbered has the
-commits' layers added after it instead, padded so their ordinals hold; a
-later renumbering drops the padding. Commits fold only layers up to an
-eighth of a slice, and once one folds a layer an optimize fold read, later
-optimize folds leave commits the newest run of those layers, until an
-optimize finds no commit since the last one. A posting is followed only if
-its superfile is still live in the reader's manifest, so a removal never
-invalidates the index.
+commits' layers added after it instead, moved down to where its shorter
+list ends; if one of them cannot move, the list is padded so their
+ordinals hold, and a later renumbering drops the padding. Commits fold
+only layers up to an eighth of a slice, and once one folds a layer an
+optimize fold read, later optimize folds leave commits the newest run of
+those layers, until an optimize finds no commit since the last one. A
+posting is followed only if its superfile is still live in the reader's
+manifest, so a removal never invalidates the index.
 
 Queries use it at every tier. Superfile selection for a term or prefix
 is exact for every superfile the index lists. The choice of which
