@@ -1998,21 +1998,20 @@ impl SupertableProvider {
 
     /// The column, the number of values and the table's rows holding them when `filter` keeps a
     /// `keyword` column whose values the table counts ([`Self::exact_value_counts`]) to some
-    /// values (see [`string_values_of`]), deleted rows included. `None` for any other filter: a
+    /// values (see [`listed_values`]), deleted rows included. `None` for any other filter: a
     /// `text_match` on the column is answered by the same postings, but the filter above the
     /// scan applies its own guess to it, so a count would be cut again.
     fn keyword_values_rows<'a>(&self, filter: &'a Expr) -> Option<(&'a str, usize, u64)> {
-        let (column, mut values) = string_values_of(filter)?;
+        let mut values = HashSet::new();
+        let column = listed_values(filter, EqualityTarget::Bare(&self.schema), &mut values)?;
         if !is_keyword_column(&self.manifest, column) {
             return None;
         }
         let counts = self.exact_value_counts(column)?;
-        values.sort_unstable();
-        values.dedup();
         let rows = counts
             .entries()
             .iter()
-            .filter(|(counted, _)| scalar_str(counted).is_some_and(|value| values.contains(&value)))
+            .filter(|(counted, _)| scalar_str(counted).is_some_and(|value| values.contains(value)))
             .map(|(_, rows)| rows)
             .sum();
         Some((column, values.len(), rows))
@@ -6020,51 +6019,6 @@ fn exact_limit_rows(
     }
 }
 
-/// The column and the string values `filter` keeps it to: `column = 'value'`, `column IN
-/// ('a', 'b')`, or an `OR` of those on one column. `None` for any other filter.
-fn string_values_of(filter: &Expr) -> Option<(&str, Vec<&str>)> {
-    match filter {
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Eq,
-            right,
-        }) => match (left.as_ref(), right.as_ref()) {
-            (Expr::Column(column), Expr::Literal(value, _))
-            | (Expr::Literal(value, _), Expr::Column(column)) => {
-                Some((&column.name, vec![scalar_str(value)?]))
-            }
-            _ => None,
-        },
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Or,
-            right,
-        }) => {
-            let (column, mut values) = string_values_of(left)?;
-            let (other, more) = string_values_of(right)?;
-            (column == other).then(|| {
-                values.extend(more);
-                (column, values)
-            })
-        }
-        Expr::InList(list) if !list.negated => {
-            let Expr::Column(column) = list.expr.as_ref() else {
-                return None;
-            };
-            let values = list
-                .list
-                .iter()
-                .map(|item| match item {
-                    Expr::Literal(value, _) => scalar_str(value),
-                    _ => None,
-                })
-                .collect::<Option<Vec<&str>>>()?;
-            Some((&column.name, values))
-        }
-        _ => None,
-    }
-}
-
 /// The distinct values expected among `kept` of a column's `rows` rows, its `distinct` values
 /// spread evenly: a value is missed when none of its `rows / distinct` rows is kept, with odds
 /// `(1 - kept / rows)^(rows / distinct)`, taken through `ln_1p` so a small share keeps its
@@ -7833,13 +7787,13 @@ impl TableProvider for SupertableProvider {
         // values) is far off for a common value, and a join hashes the side it
         // believes smaller. The column is held to those values and no NULL, so
         // the filter above cuts nothing more for an equality, nor, through
-        // `CountedValuesFilter`, for an `IN` or an `OR`. Every other column keeps the share of its NULLs and the
-        // distinct values the kept rows are expected to hold
-        // ([`distinct_among`]): capped at the rows, a column of many values
-        // would look like a value per row and DataFusion would cut a second
-        // conjunct on it to one row; scaled by the share, the conjunct would
-        // cut too little. Two such filters, or a scan of part of the table,
-        // keep the estimate above.
+        // `CountedValuesFilter`, for an `IN` or an `OR`. Every other column
+        // keeps the share of its NULLs and the distinct values the kept rows
+        // are expected to hold ([`distinct_among`]): capped at the rows, a
+        // column of many values would look like a value per row and DataFusion
+        // would cut a second conjunct on it to one row; scaled by the share,
+        // the conjunct would cut too little. Two such filters, or a scan of
+        // part of the table, keep the estimate above.
         let whole_table = self.manifest.complete_flat_superfiles().is_some()
             && whole_rows == self.manifest.n_docs_total();
         let counted = whole_table
@@ -9071,7 +9025,7 @@ fn collect_lowercased_value_sets(
         return collect_lowercased_value_sets(&be.right, schema, fts_cols, out);
     }
     let mut values = HashSet::new();
-    if let Some(column) = lowercased_values(expr, &mut values)
+    if let Some(column) = listed_values(expr, EqualityTarget::Lowered, &mut values)
         && schema.field_with_name(column).is_ok()
         && (values.len() != 1 || !fts_cols.contains(column))
     {
@@ -9082,9 +9036,13 @@ fn collect_lowercased_value_sets(
     }
 }
 
-/// Add to `values` the texts `expr` lists for one `lower(column)`, and return the column: an
-/// equality, an `IN` list, or an `OR` of equalities. `None` for any other shape.
-fn lowercased_values<'a>(expr: &'a Expr, values: &mut HashSet<String>) -> Option<&'a str> {
+/// Add to `values` the texts `expr` lists for one column, as `target` reads it, and return the
+/// column: an equality, an `IN` list, or an `OR` of equalities. `None` for any other shape.
+fn listed_values<'a>(
+    expr: &'a Expr,
+    target: EqualityTarget<'_>,
+    values: &mut HashSet<String>,
+) -> Option<&'a str> {
     let mut add = |value: &ScalarValue| {
         // A NULL matches no row.
         if !value.is_null() {
@@ -9093,19 +9051,19 @@ fn lowercased_values<'a>(expr: &'a Expr, values: &mut HashSet<String>) -> Option
         Some(())
     };
     let Expr::InList(il) = expr else {
-        return or_of_equalities(expr, EqualityTarget::Lowered, &mut add);
+        return or_of_equalities(expr, target, &mut add);
     };
     if il.negated {
         return None;
     }
-    let column = lowercased_column(&il.expr)?;
+    let column = target.column(&il.expr)?;
     for value in &il.list {
         let Expr::Literal(value, _) = value else {
             return None;
         };
         add(value)?;
     }
-    Some(&column.name)
+    Some(column)
 }
 
 /// Push a `NullCheck` leaf when `inner` is a bare column in the schema;
@@ -18303,13 +18261,18 @@ pub(crate) mod tests {
             Precision::Inexact(hot_or_warm).with_estimated_selectivity(DEFAULT_FILTER_SELECTIVITY),
             "{compound}"
         );
-        // A list of one value repeated keeps that value's rows.
-        let repeated = "SELECT n FROM supertable WHERE few IN ('hot', 'hot', 'hot', 'hot')";
-        assert_eq!(
-            filtered_rows(&prepared_plan_of(&reader, repeated)),
-            Precision::Inexact(hot.few),
-            "{repeated}"
-        );
+        // A list of one value repeated, or beside a NULL, which matches no row, keeps that
+        // value's rows.
+        for sql in [
+            "SELECT n FROM supertable WHERE few IN ('hot', 'hot', 'hot', 'hot')",
+            "SELECT n FROM supertable WHERE few IN ('hot', NULL)",
+        ] {
+            assert_eq!(
+                filtered_rows(&prepared_plan_of(&reader, sql)),
+                Precision::Inexact(hot.few),
+                "{sql}"
+            );
+        }
         let beside = "SELECT n FROM supertable WHERE few IN ('hot', 'warm') AND many = 'hot'";
         let plan = prepared_plan_of(&reader, beside);
         assert_eq!(
@@ -18397,23 +18360,26 @@ pub(crate) mod tests {
         let dir = TempDir::new().expect("tempdir");
         let st = counted_keyword_table(&dir);
         let reader = st.reader().expect("reader");
+        let returned = |filter: &str| -> usize {
+            let sql = format!("SELECT n FROM supertable WHERE {filter}");
+            reader
+                .query_sql(&sql)
+                .expect(&sql)
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum()
+        };
         for CountedValue { value, few, many } in COUNTED_VALUES {
             for (column, rows) in [("few", few), ("many", many)] {
-                let sql = format!("SELECT n FROM supertable WHERE {column} = '{value}'");
-                let returned: usize = reader
-                    .query_sql(&sql)
-                    .expect("rows")
-                    .iter()
-                    .map(RecordBatch::num_rows)
-                    .sum();
-                assert_eq!(returned, rows, "{sql}");
+                let filter = format!("{column} = '{value}'");
+                assert_eq!(returned(&filter), rows, "{filter}");
                 let count = format!("SELECT count(*) FROM supertable WHERE {column} = '{value}'");
                 assert_eq!(answer_count(&reader, &count), rows as i64, "{count}");
             }
         }
         let absent = format!("SELECT count(*) FROM supertable WHERE few = '{COUNTED_ABSENT}'");
         assert_eq!(answer_count(&reader, &absent), 0, "{absent}");
-        // Values together, one of them absent, keep the rows of those present.
+        // Values together, one of them absent or NULL, keep the rows of those present.
         let hot_or_warm = few_rows("hot").len() + few_rows("warm").len();
         for (filter, rows) in [
             ("few IN ('hot', 'warm')", hot_or_warm),
@@ -18422,15 +18388,9 @@ pub(crate) mod tests {
                 &format!("few IN ('hot', '{COUNTED_ABSENT}')"),
                 few_rows("hot").len(),
             ),
+            ("few IN ('hot', NULL)", few_rows("hot").len()),
         ] {
-            let sql = format!("SELECT n FROM supertable WHERE {filter}");
-            let returned: usize = reader
-                .query_sql(&sql)
-                .expect("rows")
-                .iter()
-                .map(RecordBatch::num_rows)
-                .sum();
-            assert_eq!(returned, rows, "{sql}");
+            assert_eq!(returned(filter), rows, "{filter}");
         }
         let join = format!(
             "SELECT count(*) FROM supertable a JOIN supertable b \

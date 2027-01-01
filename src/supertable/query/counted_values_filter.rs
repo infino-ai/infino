@@ -109,56 +109,52 @@ fn counted_values_below(input: &Arc<dyn ExecutionPlan>) -> Option<&str> {
     }
 }
 
-/// Whether `expr` keeps `column` to some string values: `column = value`, a `column IN` list
-/// of them, or an `OR` of those.
+/// Whether `expr` keeps `column` to some string values, as the scan counts them: `column =
+/// value`, a `column IN` list of them, or an `OR` of those.
 fn values_of(expr: &Arc<dyn PhysicalExpr>, column: &str) -> bool {
-    let is_column = |expr: &Arc<dyn PhysicalExpr>| {
-        expr.downcast_ref::<Column>()
-            .is_some_and(|named| named.name() == column)
-    };
-    // A string, as the scan counts: no NULL, nor a value of another type.
-    let is_literal = |expr: &Arc<dyn PhysicalExpr>| {
-        expr.downcast_ref::<Literal>()
-            .and_then(|literal| literal.value().try_as_str())
-            .is_some_and(|value| value.is_some())
-    };
+    let is_column = |named: &Column| named.name() == column;
+    let is_string = |literal: &Literal| literal.value().try_as_str().is_some();
     if let Some(list) = expr.downcast_ref::<InListExpr>() {
-        return !list.negated() && is_column(list.expr()) && list.list().iter().all(is_literal);
+        return !list.negated()
+            && list.expr().downcast_ref::<Column>().is_some_and(is_column)
+            && list
+                .list()
+                .iter()
+                .all(|item| item.downcast_ref::<Literal>().is_some_and(is_string));
     }
-    let Some(binary) = expr.downcast_ref::<BinaryExpr>() else {
-        return false;
-    };
-    match binary.op() {
-        Operator::Or => values_of(binary.left(), column) && values_of(binary.right(), column),
-        Operator::Eq => {
-            (is_column(binary.left()) && is_literal(binary.right()))
-                || (is_literal(binary.left()) && is_column(binary.right()))
-        }
-        _ => false,
+    if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
+        && *binary.op() == Operator::Or
+    {
+        return values_of(binary.left(), column) && values_of(binary.right(), column);
     }
+    column_equals(expr).is_some_and(|(named, literal)| is_column(named) && is_string(literal))
 }
 
 /// Whether DataFusion estimates `expr` without its default selectivity: `column = literal` on
 /// a column whose distinct values `input` gives.
 fn estimated_equality(expr: &Arc<dyn PhysicalExpr>, input: &Statistics) -> bool {
-    let Some(binary) = expr.downcast_ref::<BinaryExpr>() else {
-        return false;
-    };
-    let column = match (
-        binary.left().downcast_ref::<Column>(),
-        binary.right().downcast_ref::<Literal>(),
-        binary.left().downcast_ref::<Literal>(),
-        binary.right().downcast_ref::<Column>(),
-    ) {
-        (Some(column), Some(_), ..) | (.., Some(_), Some(column)) => column,
-        _ => return false,
-    };
-    *binary.op() == Operator::Eq
-        && input
-            .column_statistics
-            .get(column.index())
-            .and_then(|statistics| statistics.distinct_count.get_value())
-            .is_some_and(|&distinct| distinct > 0)
+    column_equals(expr)
+        .and_then(|(column, _)| input.column_statistics.get(column.index()))
+        .and_then(|statistics| statistics.distinct_count.get_value())
+        .is_some_and(|&distinct| distinct > 0)
+}
+
+/// The column and the literal of `expr` when it is `column = literal`, either way round.
+fn column_equals(expr: &Arc<dyn PhysicalExpr>) -> Option<(&Column, &Literal)> {
+    let binary = expr
+        .downcast_ref::<BinaryExpr>()
+        .filter(|binary| *binary.op() == Operator::Eq)?;
+    [
+        (binary.left(), binary.right()),
+        (binary.right(), binary.left()),
+    ]
+    .into_iter()
+    .find_map(|(column, literal)| {
+        Some((
+            column.downcast_ref::<Column>()?,
+            literal.downcast_ref::<Literal>()?,
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -167,7 +163,6 @@ mod tests {
 
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::{
-        common::ScalarValue,
         config::ConfigOptions,
         logical_expr::Operator,
         physical_expr::{
@@ -254,7 +249,13 @@ mod tests {
             (KEEP_EVERY_ROW, Some(DEFAULT_SELECTIVITY))
         );
         let both = Arc::new(BinaryExpr::new(hot_or_warm(), Operator::And, opaque()));
-        let null = few_in(vec![lit("hot"), lit(ScalarValue::Utf8(None))]);
+        let title_in = in_list(
+            col("title", &schema()).expect("title"),
+            vec![lit("hot"), lit("warm")],
+            &false,
+            &schema(),
+        )
+        .expect("in list");
         for (why, plan) in [
             (
                 "a conjunct DataFusion cannot estimate",
@@ -264,7 +265,10 @@ mod tests {
                 "a scan that counted nothing",
                 filter(hot_or_warm(), meter(false)),
             ),
-            ("a NULL the scan does not count", filter(null, meter(true))),
+            (
+                "values of a column the scan did not count",
+                filter(title_in, meter(true)),
+            ),
         ] {
             assert_eq!(selectivities(plan), (DEFAULT_SELECTIVITY, None), "{why}");
         }
