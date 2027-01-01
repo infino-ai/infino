@@ -179,7 +179,8 @@ in memory or on object storage.
 
 - [**infino-mcp**](https://github.com/infino-ai/infino-mcp): keyword, semantic, hybrid and SQL
   retrieval for any MCP client (Claude Code, Claude Desktop, Cursor, VS Code). Local embedding
-  model, read-only by default. `npm i @infino-ai/mcp-server`, or from the MCP Registry.
+  model, optional read-only mode (`INFINO_MCP_READ_ONLY=1`). `npm i @infino-ai/mcp-server`, or from
+  the MCP Registry.
 - [**supergrep**](https://github.com/infino-ai/supergrep): code search for coding agents such as
   Claude Code. `find`, ranked `search` and SQL over an Infino index of your repositories, so
   agents find answers faster and at lower cost.
