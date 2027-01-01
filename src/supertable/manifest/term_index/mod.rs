@@ -209,6 +209,14 @@ const SLICE_LOOKUP_CONCURRENCY: usize = 64;
 /// more for its blocks and runs.
 const SMALL_SLICE_BYTES: u64 = 256 * 1024;
 
+/// Small objects [`fetch_to_use`] saves to the local disk at once without
+/// their readers waiting: at most this many times [`SMALL_SLICE_BYTES`] held
+/// for it, 16 MiB.
+const BACKGROUND_SAVES: usize = 64;
+
+/// The turns of [`BACKGROUND_SAVES`], shared by every table of the process.
+static BACKGROUND_SAVE_TURNS: Semaphore = Semaphore::const_new(BACKGROUND_SAVES);
+
 /// Most slices remembered in each of `read_whole` and `unpromotable`
 /// ([`TierChunks`]), at about 100 bytes each, so about 6 MiB per set when
 /// full.
@@ -3776,6 +3784,59 @@ async fn fetch_verified(
     {
         return Ok(Bytes::from(cached));
     }
+    let bytes = fetch_from_storage(storage, uri, hash).await?;
+    if let Some(cache) = disk_cache {
+        cache.put(*hash, bytes.clone()).await;
+    }
+    Ok(bytes)
+}
+
+/// [`fetch_verified`] for a caller about to use the bytes, which does not
+/// wait for the copy of a small object ([`SMALL_SLICE_BYTES`]) to be written
+/// and synced to the local disk. Every commit writes a new root and, for a few
+/// rows, a small slice, so the first read or write after one always misses
+/// the disk cache. The copy is saved by a task of its own, and the cache
+/// answers from memory until it lands. Past
+/// [`BACKGROUND_SAVES`] at once, and for a larger object, the caller waits.
+async fn fetch_to_use(
+    storage: &dyn StorageProvider,
+    disk_cache: Option<&Arc<MetadataDiskCache>>,
+    uri: &str,
+    hash: &ContentHash,
+) -> Result<Bytes, TermIndexError> {
+    let Some(cache) = disk_cache else {
+        return fetch_from_storage(storage, uri, hash).await;
+    };
+    if let Some(cached) = cache.get(hash).await {
+        return Ok(Bytes::from(cached));
+    }
+    let bytes = fetch_from_storage(storage, uri, hash).await?;
+    let turn = match bytes.len() as u64 <= SMALL_SLICE_BYTES {
+        true => BACKGROUND_SAVE_TURNS.try_acquire().ok(),
+        false => None,
+    };
+    match turn {
+        Some(turn) => {
+            if let Ok(saving) = cache.begin_put(*hash, bytes.clone()) {
+                task::spawn(async move {
+                    let _ = saving.await;
+                    drop(turn);
+                });
+            }
+        }
+        None => {
+            cache.put(*hash, bytes.clone()).await;
+        }
+    }
+    Ok(bytes)
+}
+
+/// Fetch a content-addressed object from storage and check its hash.
+async fn fetch_from_storage(
+    storage: &dyn StorageProvider,
+    uri: &str,
+    hash: &ContentHash,
+) -> Result<Bytes, TermIndexError> {
     let (bytes, _meta) = storage.get(uri).await?;
     // Hashing a slice of several megabytes on the async worker would
     // stall every other unit that worker polls, so it runs off-thread.
@@ -3787,9 +3848,6 @@ async fn fetch_verified(
             .map_err(|e| TermIndexError::Build(format!("hash task: {e}")))?;
     if !matches {
         return Err(TermIndexError::HashMismatch);
-    }
-    if let Some(cache) = disk_cache {
-        cache.put(*hash, bytes.clone()).await;
     }
     Ok(bytes)
 }
@@ -3809,8 +3867,7 @@ pub(crate) async fn load_root_through(
     disk_cache: Option<&Arc<MetadataDiskCache>>,
     reference: &RoutingRef,
 ) -> Result<Root, TermIndexError> {
-    let bytes =
-        fetch_verified(storage, disk_cache, &reference.uri, &reference.content_hash).await?;
+    let bytes = fetch_to_use(storage, disk_cache, &reference.uri, &reference.content_hash).await?;
     Root::decode(&bytes)
 }
 
@@ -4261,7 +4318,7 @@ impl TermIndex {
         disk_cache: Option<Arc<MetadataDiskCache>>,
         reference: &RoutingRef,
     ) -> Result<Self, TermIndexError> {
-        let bytes = fetch_verified(
+        let bytes = fetch_to_use(
             storage.as_ref(),
             disk_cache.as_ref(),
             &reference.uri,
@@ -5306,8 +5363,9 @@ impl TermIndex {
     }
 
     /// Bytes `range` of slice `hash`: from its copy on local disk when there,
-    /// else from the object store. The caller checks them by their crc, so
-    /// the disk copy is not hashed whole for one piece.
+    /// or from memory while that copy is being written, else from the object
+    /// store. The caller checks them by their crc, so the disk copy is not
+    /// hashed whole for one piece.
     /// - A copy evicted meanwhile, or unreadable: read from the object store.
     /// - A copy cut short: also dropped from the disk cache, so the next lookup
     ///   doesn't pay for it again and a promotion writes it back sound.
@@ -5316,7 +5374,11 @@ impl TermIndex {
         hash: &ContentHash,
         range: Range<u64>,
     ) -> Result<Bytes, TermIndexError> {
-        if let Some(cache) = self.disk_cache.as_ref().filter(|c| c.contains(hash)) {
+        let cache = self.disk_cache.as_ref();
+        if let Some(bytes) = cache.and_then(|c| c.saving_range(hash, &range)) {
+            return Ok(bytes);
+        }
+        if let Some(cache) = cache.filter(|c| c.contains(hash)) {
             let (cache, key, at) = (Arc::clone(cache), *hash, range.clone());
             let len = (at.end - at.start) as usize;
             let read = task::spawn_blocking(move || {
@@ -5444,7 +5506,7 @@ impl TermIndex {
             return Ok((bytes, held));
         }
         let uri = slice_uri(hash);
-        let fetch = || fetch_verified(self.storage.as_ref(), self.disk_cache.as_ref(), &uri, hash);
+        let fetch = || fetch_to_use(self.storage.as_ref(), self.disk_cache.as_ref(), &uri, hash);
         let bytes = match self.disk_cache.as_ref().is_some_and(|c| c.contains(hash)) {
             // Lookups racing for a slice on local disk wait for one read of it
             // rather than each holding a copy.
@@ -10222,6 +10284,82 @@ mod tests {
             .expect("entries")
             .superfile_id;
         assert!(index.is_indexed(&newest), "the new superfile is listed");
+    }
+
+    #[tokio::test]
+    async fn a_root_load_does_not_wait_for_its_copy_on_local_disk() {
+        // A root loaded from the object store with an empty disk cache.
+        //  - the load returns before the copy is on local disk: this runtime
+        //    runs one task at a time, and the load ends without letting the
+        //    one that saves the copy run;
+        //  - a load that comes before it lands is answered from memory;
+        //  - the copy lands by itself, and the next load reads it from there.
+        // This test pins that the first read or write after a commit does not
+        // wait for a sync of the local disk.
+        let (_dir, storage, reference) = task::spawn_blocking(|| {
+            let (dir, storage, st) = fresh_table();
+            commit_layer(&st, 0);
+            let reader = st.reader().expect("reader");
+            let reference = reader.manifest().term_index_ref().cloned();
+            (dir, storage, reference.expect("a root"))
+        })
+        .await
+        .expect("table");
+        let cache_dir = TempDir::new().expect("cache dir");
+        let disk = MetadataDiskCache::new(cache_dir.path().to_path_buf(), DISK_CACHE_BYTES, None)
+            .expect("cache");
+        let faults = FaultStorage::wrap(storage);
+        let load = || load_root_through(faults.as_ref(), Some(&disk), &reference);
+        load().await.expect("load from storage");
+        assert!(!disk.contains(&reference.content_hash), "not waited for");
+        faults.fail(FaultOp::Get, ROOT_URI_FRAGMENT, usize::MAX);
+        load().await.expect("load from the copy being saved");
+        for _ in 0..PROMOTION_WAIT_POLLS {
+            if disk.contains(&reference.content_hash) {
+                break;
+            }
+            sleep(PROMOTION_WAIT_POLL).await;
+        }
+        assert!(disk.contains(&reference.content_hash), "the copy lands");
+        // Reads the file only, never the bytes in memory.
+        disk.read_range(&reference.content_hash, 0, 1)
+            .expect("the copy is on disk");
+        load().await.expect("load from local disk");
+    }
+
+    #[tokio::test]
+    async fn a_range_of_a_slice_being_saved_is_read_from_memory() {
+        // A slice fetched whole, its copy not on local disk yet: this runtime
+        // runs one task at a time, and nothing here lets the one that saves
+        // the copy run. With storage refusing ranged reads:
+        //  - a range within the slice is answered from memory;
+        //  - one past its end is not, and goes to storage.
+        let (_dir, storage, reference) = task::spawn_blocking(|| {
+            let (dir, storage, st) = fresh_table();
+            commit_layer(&st, 0);
+            let reader = st.reader().expect("reader");
+            let reference = reader.manifest().term_index_ref().cloned();
+            (dir, storage, reference.expect("a root"))
+        })
+        .await
+        .expect("table");
+        let root = load_root(storage.as_ref(), &reference).await.expect("root");
+        let hash = root.layers[0].slices[0].content_hash;
+        let cache_dir = TempDir::new().expect("cache dir");
+        let disk = MetadataDiskCache::new(cache_dir.path().to_path_buf(), DISK_CACHE_BYTES, None)
+            .expect("cache");
+        let faults = FaultStorage::wrap(storage);
+        faults.fail(FaultOp::GetRange, SLICE_URI_FRAGMENT, usize::MAX);
+        let whole = fetch_to_use(faults.as_ref(), Some(&disk), &slice_uri(&hash), &hash)
+            .await
+            .expect("whole slice");
+        let index = TermIndex::new(root, String::new(), faults, Some(Arc::clone(&disk)));
+        let len = whole.len() as u64;
+        let range = index.slice_range(&hash, 1..len).await;
+        assert_eq!(range.expect("from memory"), whole.slice(1..));
+        assert!(!disk.contains(&hash), "the copy is not on disk yet");
+        let past_end = index.slice_range(&hash, 1..len + 1).await;
+        assert!(matches!(past_end, Err(TermIndexError::Storage(_))));
     }
 
     /// A slice fetched whole once (its ranged reads failing) is served from
