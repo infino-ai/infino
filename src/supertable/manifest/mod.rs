@@ -4115,14 +4115,16 @@ pub(crate) struct ListPut {
 ///
 /// The walk follows the table's published history, the lists the pointer has
 /// named, back from `current` through each list's parent. `current` settles the
-/// usual cases with no read: it is `landed`, it was built on `landed`, it is
-/// older than `landed`, or it was built on a list older than `landed`, as when a
-/// peer's commit stepped over it. Otherwise each step reads one list and decodes
-/// only its id, parent and token. The walk ends at a list built on `landed`'s
-/// id, so published, or at a parent older than it, when the history stepped
-/// over it. A list built on `landed`'s id settles it without reading `landed`
-/// back: the pointer named the list at that id, and that list is `landed`, since
-/// the commit created it there and no commit takes an id a list already holds.
+/// usual cases with no read: it is `landed`, it is older than `landed`, or it was
+/// built on a list older than `landed`, as when a peer's commit stepped over it.
+/// Otherwise each step reads one list and decodes only its id, parent and token.
+/// The walk ends at `landed`, matched by id and commit token, or at a list or a
+/// parent older than it, when the history stepped over it. The id alone is not
+/// enough: a sweep may reclaim a list the pointer never named, and a later
+/// commit may then take its id. So `landed` itself must still be stored: once
+/// a later commit's reclaim has deleted it, or another list has taken its id
+/// since, the answer is no, as where the history ends. A commit that did
+/// publish may then list its rows twice, but never loses them.
 ///
 /// Where the table's own history ends first, at a list an older engine wrote
 /// without naming its parent or one a sweep has reclaimed, or where there is no
@@ -4145,7 +4147,6 @@ pub(crate) async fn landed_list_published(
         let parent = match list.parent_manifest_id {
             _ if list.manifest_id < landed_id => return Ok(false),
             Some(parent) if parent < landed_id => return Ok(false),
-            Some(parent) if parent == landed_id => return Ok(true),
             // A list is built on an older one, so a healthy table never names
             // a parent at or past the list's own id; stop rather than loop.
             Some(parent) if parent < list.manifest_id => parent,
@@ -11379,6 +11380,12 @@ mod tests {
         // one that was answered with a permanent fault did not, and keeps its
         // error without reading the history.
         let (_dir, storage) = local_storage();
+        write_manifest(
+            storage.as_ref(),
+            &lineage_list(2, Some(1), Uuid::nil().as_u128()),
+        )
+        .await
+        .expect("this commit's list");
         let peer = lineage_list(4, Some(2), PEER_TOKEN);
         write_manifest(storage.as_ref(), &peer)
             .await
@@ -18143,8 +18150,8 @@ mod tests {
     async fn the_walk_finds_the_landed_list_far_back_past_lists_off_the_history() {
         // Lists 6 and 20 landed but lost their swaps, so the history steps
         // over both. From the reloaded list at the head, the walk reaches the
-        // list built on the landed list at 5 reading one list per step on the
-        // history, and neither of those nor the landed list itself.
+        // landed list at 5 reading one list per step on the history, and
+        // neither of those.
         const ORPHANS: [u64; 2] = [LANDED_ID + 1, 20];
         let directory = TempDir::new().expect("tempdir");
         let (faults, meter, current) = stored_history(
@@ -18159,7 +18166,7 @@ mod tests {
             WALK_HISTORY_LISTS,
         )
         .await;
-        for unread in ORPHANS.into_iter().chain([LANDED_ID]) {
+        for unread in ORPHANS {
             faults.fail(FaultOp::Get, &manifest_uri(unread), usize::MAX);
         }
         assert!(
@@ -18167,12 +18174,8 @@ mod tests {
                 .await
                 .expect("the history is whole")
         );
-        assert_eq!(
-            faults.fired(),
-            0,
-            "no list off the history, nor the landed one, was read"
-        );
-        let expected: Vec<String> = (LANDED_ID + 1..WALK_HISTORY_LISTS)
+        assert_eq!(faults.fired(), 0, "no list off the history was read");
+        let expected: Vec<String> = (LANDED_ID..WALK_HISTORY_LISTS)
             .filter(|id| !ORPHANS.contains(id))
             .rev()
             .map(manifest_uri)
@@ -18183,13 +18186,12 @@ mod tests {
     #[tokio::test]
     async fn the_reloaded_list_settles_the_usual_cases_without_a_read() {
         // A reload holding no list, or one short of the landed list, means
-        // nothing was published; the landed list itself, or one built on it,
-        // means the commit's own swap went through; a list built on one older
-        // than the landed list means a peer stepped over it. None of these
-        // reads a list.
+        // nothing was published; the landed list itself means the commit's own
+        // swap went through; a list built on one older than the landed list
+        // means a peer stepped over it. None of these reads a list.
         let built_on_one_before = |id: u64| id.checked_sub(1);
         let peer_stepped_over = |id: u64| id.checked_sub(if id == LANDED_ID + 1 { 2 } else { 1 });
-        let cases: [(&str, &dyn Fn(u64) -> Option<u64>, Option<u64>, bool); 5] = [
+        let cases: [(&str, &dyn Fn(u64) -> Option<u64>, Option<u64>, bool); 4] = [
             ("no list loaded", &built_on_one_before, None, false),
             (
                 "loaded short of the landed list",
@@ -18201,12 +18203,6 @@ mod tests {
                 "loaded the landed list",
                 &built_on_one_before,
                 Some(LANDED_ID),
-                true,
-            ),
-            (
-                "built on the landed list",
-                &built_on_one_before,
-                Some(LANDED_ID + 1),
                 true,
             ),
             (
@@ -18231,6 +18227,46 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{case}: {e}"));
             assert_eq!(answer, published, "{case}");
             assert_eq!(reads(&meter), Vec::<String>::new(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_walk_checks_the_token_of_the_list_at_the_landed_id() {
+        // A list built on the landed list's id is read back and its token
+        // checked: a sweep may have reclaimed the landed list, never published,
+        // and a peer's commit taken its id since. A landed list no longer
+        // stored at all answers no, though a later commit's reclaim may have
+        // deleted it after it was published: the rows may be listed twice
+        // rather than lost.
+        for (case, token_at_landed, published) in [
+            ("the landed list", Some(OWN_TOKEN), true),
+            ("a peer's list at its id", Some(PEER_TOKEN), false),
+            ("nothing stored at its id", None, false),
+        ] {
+            let directory = TempDir::new().expect("tempdir");
+            let (faults, meter, current) = stored_history(
+                &directory,
+                |id| id.checked_sub(1),
+                |id| match token_at_landed {
+                    Some(token) if id == LANDED_ID => token,
+                    _ => PEER_TOKEN,
+                },
+                LANDED_ID + 1,
+            )
+            .await;
+            if token_at_landed.is_none() {
+                remove_file(directory.path().join(manifest_uri(LANDED_ID)))
+                    .expect("reclaim the landed list");
+            }
+            let answer = landed_list_published(faults.as_ref(), Some(current), landed())
+                .await
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(answer, published, "{case}");
+            let read: Vec<String> = token_at_landed
+                .map(|_| manifest_uri(LANDED_ID))
+                .into_iter()
+                .collect();
+            assert_eq!(reads(&meter), read, "{case}");
         }
     }
 
