@@ -72,13 +72,13 @@ use arrow_array::RecordBatch;
 use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use roaring::RoaringBitmap;
-use tokio::{task::JoinHandle, time::sleep};
+use tokio::time::sleep;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::{
     config::DEFAULT_STALE_SEAL_TIMEOUT_MS,
-    runtime_bridge::{bridge_on_runtime, bridge_sync_to_async, run_on_pool},
+    runtime_bridge::{bridge_sync_to_async, run_on_pool},
     runtime_metrics::op_stats::{OpStatsCollector, timed_kernel},
     storage::{StorageError, StorageProvider},
     superfile::{
@@ -1300,7 +1300,7 @@ pub(crate) async fn land_update_tombstones(
     let lease_span = granted_lease_span(wal_doc);
     let landed = async {
         let (mut doc, etag) =
-            settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span, None).await?;
+            settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span).await?;
         // Persisted before the append, so the commit's stamps (read from the
         // settled targets) are the same on any replay.
         renew_lease(&mut doc, lease_span, Utc::now());
@@ -1423,18 +1423,6 @@ pub async fn run_tombstone_phase(
     wal_doc: &WalStateDoc,
     wal_etag: &Etag,
 ) -> Result<(TombstonePhaseOutcome, WalStateDoc, Etag), TombstonePhaseError> {
-    run_tombstone_phase_ahead(supertable, wal_store, wal_doc, wal_etag, None).await
-}
-
-/// [`run_tombstone_phase`] with its targets' coordinates looked up ahead,
-/// while the update's earlier steps ran (see [`resolve_ahead`]).
-pub(crate) async fn run_tombstone_phase_ahead(
-    supertable: &Supertable,
-    wal_store: &WalStore,
-    wal_doc: &WalStateDoc,
-    wal_etag: &Etag,
-    ahead: Option<ResolvedAhead>,
-) -> Result<(TombstonePhaseOutcome, WalStateDoc, Etag), TombstonePhaseError> {
     // Pre-condition: state ↔ op-kind compatibility. The
     // tombstone phase only runs from `Appended` (UPDATE) or
     // `Intent` (DELETE); a `Complete` WAL is the idempotent
@@ -1459,7 +1447,7 @@ pub(crate) async fn run_tombstone_phase_ahead(
             return Err(TombstonePhaseError::InvalidPreState { op_kind, state });
         }
     }
-    do_tombstone_apply(supertable, wal_store, wal_doc, wal_etag, ahead).await
+    do_tombstone_apply(supertable, wal_store, wal_doc, wal_etag).await
 }
 
 /// Refuse a delete whose fence token a writer of a later epoch has passed,
@@ -1931,7 +1919,6 @@ async fn do_tombstone_apply(
     wal_store: &WalStore,
     wal_doc: &WalStateDoc,
     wal_etag: &Etag,
-    ahead: Option<ResolvedAhead>,
 ) -> Result<(TombstonePhaseOutcome, WalStateDoc, Etag), TombstonePhaseError> {
     let inner = supertable.inner();
     // Sampled before the loop starts moving `expires_at`: deriving the
@@ -1945,7 +1932,7 @@ async fn do_tombstone_apply(
         .map(|e| e.target_id.0)
         .collect();
     let (mut wal_cur, mut etag_cur) =
-        settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span, ahead).await?;
+        settle_targets(supertable, wal_store, wal_doc, wal_etag, lease_span).await?;
     // The superfiles this run landed bits in. For an update these bits came
     // after its append (an older engine appended first), so no stamp in the
     // manifest covers them yet.
@@ -2029,7 +2016,6 @@ async fn settle_targets(
     wal_doc: &WalStateDoc,
     wal_etag: &Etag,
     lease_span: Option<ChronoDuration>,
-    ahead: Option<ResolvedAhead>,
 ) -> Result<(WalStateDoc, Etag), TombstonePhaseError> {
     let inner = supertable.inner();
     if inner.options.storage.is_none() {
@@ -2045,7 +2031,6 @@ async fn settle_targets(
         &mut wal_cur,
         &mut etag_cur,
         lease_span,
-        ahead,
     )
     .await
     {
@@ -2072,7 +2057,6 @@ async fn tombstone_rounds(
     wal_cur: &mut WalStateDoc,
     etag_cur: &mut Etag,
     lease_span: Option<ChronoDuration>,
-    mut ahead: Option<ResolvedAhead>,
 ) -> Result<(), TombstonePhaseError> {
     let inner = supertable.inner();
     // Batched target loop. Every `Pending` entry is resolved in one
@@ -2136,18 +2120,8 @@ async fn tombstone_rounds(
         let pending_ids: Vec<RowId> = pending.iter().map(|(_, target_id)| *target_id).collect();
 
         // One manifest sweep for the whole pending set, instead of a
-        // manifest walk plus a full `_id`-column scan per target. The
-        // first round takes the lookup made ahead for this same set, when
-        // there is one; a later round's set was sent back by a seal and is
-        // looked up again.
-        let ahead = match ahead.take() {
-            Some(ahead) if ahead.covers(&pending_ids) => ahead.hits().await,
-            _ => None,
-        };
-        let resolved = match ahead {
-            Some(resolved) => resolved,
-            None => resolve_all(inner, &pending_ids).await?,
-        };
+        // manifest walk plus a full `_id`-column scan per target.
+        let resolved = resolve_all(inner, &pending_ids).await?;
 
         let mut doc_ids_in_superfile_map = HashMap::<Uuid, Vec<(u32, usize)>>::new();
         for &(idx, target_id) in &pending {
@@ -2613,78 +2587,6 @@ fn update_stamps_owed(
         .collect()
 }
 
-/// The coordinates of an update's pending targets, looked up on a task of
-/// its own while the update's earlier steps run (see [`resolve_ahead`]).
-pub(crate) struct ResolvedAhead {
-    targets: Vec<i128>,
-    found: JoinHandle<Result<HashMap<RowId, (Uuid, u32)>, TombstonePhaseError>>,
-}
-
-impl ResolvedAhead {
-    /// Whether it was looked up for exactly `pending`.
-    fn covers(&self, pending: &[RowId]) -> bool {
-        sorted_targets(pending.iter().copied()) == self.targets
-    }
-
-    /// What the lookup found. `None` when it failed: the replacement rows are
-    /// published by now, and a lookup made now, against the newest manifest,
-    /// can still find what this one could not read.
-    async fn hits(self) -> Option<HashMap<RowId, (Uuid, u32)>> {
-        match self.found.await {
-            Ok(Ok(found)) => Some(found),
-            Ok(Err(error)) => {
-                warn!(error = %error, "looking an update's targets up ahead failed; looking again");
-                None
-            }
-            Err(error) => {
-                warn!(error = %error, "looking an update's targets up ahead stopped; looking again");
-                None
-            }
-        }
-    }
-}
-
-/// The ids of `targets`, sorted, each once.
-fn sorted_targets(targets: impl Iterator<Item = RowId>) -> Vec<i128> {
-    let mut ids: Vec<i128> = targets.map(|t| t.0).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
-
-/// Start looking up where update `wal_doc`'s pending targets are, for its
-/// tombstone phase to take, when the update publishes its replacement rows
-/// before it retires the old ones (see [`publishes_before_retiring`]). The
-/// targets are known once the WAL is built, and the lookup is a read: run
-/// beside the WAL writes and the append, it is not a round of its own
-/// after them. Coordinates from a manifest a merge has since replaced are
-/// what a lookup made just before the bits land can meet too: the merge
-/// seals the old superfile's sidecar, and the sealed round looks its
-/// targets up again.
-pub(crate) fn resolve_ahead(
-    supertable: &Supertable,
-    wal_doc: &WalStateDoc,
-) -> Option<ResolvedAhead> {
-    if !publishes_before_retiring(wal_doc) {
-        return None;
-    }
-    let pending: Vec<RowId> = wal_doc
-        .tombstone_progress
-        .iter()
-        .filter(|e| e.outcome == TombstoneOutcome::Pending)
-        .map(|e| e.target_id)
-        .collect();
-    if pending.is_empty() {
-        return None;
-    }
-    let inner = Arc::clone(supertable.inner());
-    let targets = sorted_targets(pending.iter().copied());
-    let found = supertable
-        .query_runtime()
-        .spawn(async move { resolve_all(&inner, &pending).await });
-    Some(ResolvedAhead { targets, found })
-}
-
 /// Resolve every `target_id` of one mutation against the current
 /// manifest snapshot in a single batched sweep.
 ///
@@ -2715,7 +2617,9 @@ async fn resolve_targets_in_manifest(
     // Sorted + deduped once: `id_lookup_many` requires it, and it
     // turns "which of my targets could this superfile own?" into a
     // pair of binary searches per manifest entry.
-    let pending = sorted_targets(targets.iter().copied());
+    let mut pending: Vec<i128> = targets.iter().map(|t| t.0).collect();
+    pending.sort_unstable();
+    pending.dedup();
     if pending.is_empty() {
         return Ok(HashMap::new());
     }
@@ -3158,7 +3062,7 @@ mod tests {
     //! matching the existing persistence-layer test pattern
     //! used elsewhere in this crate.
 
-    use std::{fs, future};
+    use std::fs;
 
     use arrow::ipc::writer::StreamWriter;
     use arrow_array::{Array, Decimal128Array, LargeStringArray};
@@ -5893,44 +5797,6 @@ mod tests {
         let bitmap = read_sidecar_bitmap(&ws, sf_id).await;
         let collected: Vec<u32> = bitmap.iter().collect();
         assert_eq!(collected, vec![0u32, 2, 3]);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_lookup_ahead_that_fails_is_made_again() {
-        // Two deletes, each given a lookup made ahead of it that did not end
-        // well: one that failed, and one whose task stopped.
-        //  - each delete looks its target up itself and retires the row.
-        // This test pins that a lookup made early cannot fail a mutation: an
-        // update has published its new rows by the time it asks.
-        let (_dir, st, ws, sf_id, id_min, _id_max) =
-            published_superfile_fixture(&["a", "b", "c"], 31_000).await;
-        let failed = tokio::spawn(async {
-            Err(TombstonePhaseError::IdLookupFailed {
-                targets: "one".to_string(),
-                message: "the file could not be read".to_string(),
-            })
-        });
-        let stopped = tokio::spawn(future::pending());
-        stopped.abort();
-        for (wal_id, target, found) in [(205, id_min, failed), (206, id_min + 2, stopped)] {
-            let (wal, etag) = create_delete_wal(&ws, wal_id, &[target]).await;
-            let ahead = ResolvedAhead {
-                targets: vec![target],
-                found,
-            };
-            let (outcome, _, _) = run_tombstone_phase_ahead(&st, &ws, &wal, &etag, Some(ahead))
-                .await
-                .expect("looked up again");
-            assert_eq!(
-                outcome,
-                TombstonePhaseOutcome::Applied {
-                    n_tombstoned: 1,
-                    n_not_found: 0,
-                }
-            );
-        }
-        let retired: Vec<u32> = read_sidecar_bitmap(&ws, sf_id).await.iter().collect();
-        assert_eq!(retired, vec![0, 2]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
