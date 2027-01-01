@@ -1659,9 +1659,7 @@ impl PathsDirectory {
     /// bytes [`PathsDirectory::column_entries`] reads.
     #[cfg(any(test, feature = "test-helpers"))]
     pub(crate) fn column_range(&self, field_id: u32) -> Option<Range<u64>> {
-        let blocks = self.column_blocks(field_id);
-        let (first, last) = (blocks.first()?, blocks.last()?);
-        Some(first.offset..last.offset + u64::from(last.length))
+        span(self.column_blocks(field_id))
     }
 
     /// Every entry of `field_id`, in key order, from `bytes`, the range
@@ -1679,11 +1677,35 @@ impl PathsDirectory {
         Ok(entries)
     }
 
+    /// The range of the region every block is in, if any: the bytes
+    /// [`PathsDirectory::every_entry`] reads. The blocks lie between the
+    /// directory and the typed values, so the range holds neither.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub(crate) fn blocks_range(&self) -> Option<Range<u64>> {
+        span(&self.blocks)
+    }
+
+    /// Every entry of every column, in key order, from `bytes`, the range
+    /// [`PathsDirectory::blocks_range`] located.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub(crate) fn every_entry(&self, bytes: &[u8]) -> Result<Vec<PathEntry>, Malformed> {
+        let start = self.blocks.first().map_or(0, |b| b.offset);
+        decode_blocks(&self.blocks, bytes, start)
+    }
+
     /// Every entry of the region `bytes`, in key order.
     #[cfg(test)]
     pub(crate) fn entries(&self, region: &[u8]) -> Result<Vec<PathEntry>, Malformed> {
         decode_blocks(&self.blocks, region, 0)
     }
+}
+
+/// The range of the region from the first of `blocks` to the end of the
+/// last, if any. Blocks lie in key order, one after another.
+#[cfg(any(test, feature = "test-helpers"))]
+fn span(blocks: &[BlockRef]) -> Option<Range<u64>> {
+    let (first, last) = (blocks.first()?, blocks.last()?);
+    Some(first.offset..last.offset + u64::from(last.length))
 }
 
 /// Check and decode `blocks` from `bytes`, which start at `start` in the

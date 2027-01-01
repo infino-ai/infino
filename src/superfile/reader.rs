@@ -1964,6 +1964,61 @@ impl SuperfileReader {
         }
     }
 
+    test_visible! {
+        /// [`Self::json_path_summaries`] of every column at once, keyed by
+        /// column name, from one read of the directory and one of the
+        /// blocks, rather than a directory read per column. A column absent
+        /// from the map is one that call answers `None` for; a superfile
+        /// that keeps no dictionary gives an empty map. The blocks are
+        /// checked and decoded on the rayon pool, not the async thread.
+        ///
+        /// A directory or a block that cannot be read is an error for the
+        /// whole call, as any column's paths may be in a damaged block. A
+        /// caller that wants what can still be read calls
+        /// [`Self::json_path_summaries`] per column on an error: that fails
+        /// only for the columns whose blocks are damaged.
+        #[cfg(any(test, feature = "test-helpers"))]
+        async fn json_path_summaries_by_column(
+            &self,
+        ) -> Result<HashMap<String, Vec<PathSummary>>, ReadError> {
+            let Some(loc) = self.paths_region else {
+                return Ok(HashMap::new());
+            };
+            let malformed = |error: json_paths::Malformed| ReadError::Malformed(error.to_string());
+            let head = self.paths_region_bytes(loc, 0..loc.directory_len).await?;
+            let directory = PathsDirectory::parse(&head).map_err(malformed)?;
+            let blocks = match directory.blocks_range() {
+                Some(range) => Some(self.paths_region_bytes(loc, range).await?),
+                None => None,
+            };
+            let schema = Arc::clone(self.schema());
+            run_on_pool_unless_blocking(None, "JSON path summaries", move || {
+                let mut by_field: HashMap<u32, Vec<PathSummary>> = HashMap::new();
+                if let Some(blocks) = &blocks {
+                    for entry in directory.every_entry(blocks)? {
+                        by_field
+                            .entry(entry.field_id)
+                            .or_default()
+                            .push(PathSummary::of(entry));
+                    }
+                }
+                Ok(schema
+                    .fields()
+                    .iter()
+                    .filter_map(|field| {
+                        let field_id = field_id_of(field)?.0;
+                        directory.column(field_id)?;
+                        let summaries = by_field.remove(&field_id).unwrap_or_default();
+                        Some((field.name().clone(), summaries))
+                    })
+                    .collect())
+            })
+            .await
+            .map_err(|_| ReadError::TaskDropped("JSON path summaries"))?
+            .map_err(malformed)
+        }
+    }
+
     /// The footer a table's scans of this superfile prune by: `derive`
     /// applied to `indexed`, the page-indexed footer
     /// ([`Self::parquet_metadata_with_page_index`]), on the first call, and

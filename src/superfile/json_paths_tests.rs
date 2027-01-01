@@ -926,10 +926,15 @@ const SUMMARY_CAP: usize = 256;
 /// Rows of the summaries test, enough for typed values to outweigh paths.
 const SUMMARY_ROWS: usize = 500;
 
-/// The summaries of one column are read from the directory and that
-/// column's blocks alone.
-#[test]
-fn summaries_of_a_column_read_only_its_blocks() {
+/// A superfile holding [`SUMMARY_COLUMNS`] and a column `plain` of text
+/// that is not JSON, with the field id of each JSON column.
+fn summary_superfile() -> (Vec<u8>, [u32; 5]) {
+    summary_superfile_with(true)
+}
+
+/// [`summary_superfile`], keeping a JSON path dictionary for its JSON
+/// columns only when `json_paths` is set.
+fn summary_superfile_with(json_paths: bool) -> (Vec<u8>, [u32; 5]) {
     let mut fields = vec![
         Field::new("_id", DataType::Decimal128(38, 0), false),
         Field::new("plain", DataType::LargeUtf8, true),
@@ -955,21 +960,43 @@ fn summaries_of_a_column_read_only_its_blocks() {
     }
     let schema = Arc::new(Schema::new(fields));
     let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).expect("batch");
-    let opts = BuilderOptions::new(
+    let mut opts = BuilderOptions::new(
         schema,
         "_id",
         SUMMARY_COLUMNS.map(|(name, _)| FtsConfig::new(name)).into(),
         vec![],
-    )
-    .with_json_paths(
-        SUMMARY_COLUMNS
-            .map(|(name, _)| (name.into(), SUMMARY_CAP))
-            .into(),
     );
+    if json_paths {
+        opts = opts.with_json_paths(
+            SUMMARY_COLUMNS
+                .map(|(name, _)| (name.into(), SUMMARY_CAP))
+                .into(),
+        );
+    }
     let ids = SUMMARY_COLUMNS.map(|(name, _)| opts.field_id_of_column(name).expect("field id").0);
     let mut builder = SuperfileBuilder::new(opts).expect("builder");
     builder.add_batch(&batch, &[]).expect("rows");
     let bytes = builder.finish().expect("finish");
+    (bytes, ids)
+}
+
+/// A superfile of `bytes` opened lazily, with the source that records its
+/// reads, cleared of the open's own.
+fn open_recorded(bytes: Vec<u8>) -> (SuperfileReader, Arc<RecordingSource>) {
+    let source = Arc::new(RecordingSource {
+        inner: BytesLazyByteSource::new(Bytes::from(bytes)),
+        reads: Mutex::default(),
+    });
+    let reader = block_on(SuperfileReader::open_lazy(Arc::clone(&source) as _)).expect("lazy open");
+    source.reads.lock().expect("reads").clear();
+    (reader, source)
+}
+
+/// The summaries of one column are read from the directory and that
+/// column's blocks alone.
+#[test]
+fn summaries_of_a_column_read_only_its_blocks() {
+    let (bytes, ids) = summary_superfile();
 
     let kv_map = read_kv_metadata(&bytes).expect("kv");
     let number = |key: &str| -> usize { kv_map[key].parse().expect("number") };
@@ -982,13 +1009,7 @@ fn summaries_of_a_column_read_only_its_blocks() {
 
     // Opens lazily, and returns the column's summaries and the reads they took.
     let summaries = |bytes: Vec<u8>, column: &str| {
-        let source = Arc::new(RecordingSource {
-            inner: BytesLazyByteSource::new(Bytes::from(bytes)),
-            reads: Mutex::default(),
-        });
-        let reader =
-            block_on(SuperfileReader::open_lazy(Arc::clone(&source) as _)).expect("lazy open");
-        source.reads.lock().expect("reads").clear();
+        let (reader, source) = open_recorded(bytes);
         let found = block_on(reader.json_path_summaries(column));
         let reads = take(&mut *source.reads.lock().expect("reads"));
         (found, reads)
@@ -1038,6 +1059,56 @@ fn summaries_of_a_column_read_only_its_blocks() {
     damaged[damaged_at] ^= 1;
     assert!(summaries(damaged.clone(), "fourth").0.is_err());
     assert!(summaries(damaged, "first").0.is_ok());
+}
+
+/// The summaries of every column at once are what each column's own call
+/// returns, read from the directory and the blocks in two requests, without
+/// the typed values.
+#[test]
+fn summaries_of_every_column_read_the_blocks_once() {
+    let (bytes, _) = summary_superfile();
+    let kv_map = read_kv_metadata(&bytes).expect("kv");
+    let number = |key: &str| -> u64 { kv_map[key].parse().expect("number") };
+    let (offset, len) = (number(kv::PATHS_OFFSET), number(kv::PATHS_LENGTH));
+    let directory_len = number(kv::PATHS_DIRECTORY_LENGTH);
+    let region = &bytes[offset as usize..(offset + len) as usize];
+    let directory = PathsDirectory::parse(&region[..directory_len as usize]).expect("directory");
+    let typed = directory.typed.clone().expect("typed values");
+    let blocks = directory.blocks_range().expect("blocks");
+    assert!(blocks.end <= typed.start);
+
+    let (reader, source) = open_recorded(bytes.clone());
+    let every = block_on(reader.json_path_summaries_by_column()).expect("summaries");
+    let reads = take(&mut *source.reads.lock().expect("reads"));
+    assert_eq!(
+        reads,
+        [
+            offset..offset + directory_len,
+            offset + blocks.start..offset + blocks.end
+        ]
+    );
+    let mut columns: Vec<&str> = every.keys().map(String::as_str).collect();
+    columns.sort_unstable();
+    let mut want: Vec<&str> = SUMMARY_COLUMNS.map(|(name, _)| name).into();
+    want.sort_unstable();
+    assert_eq!(columns, want, "every JSON column and no other");
+    for name in ["plain", "missing"].into_iter().chain(want) {
+        let one = block_on(reader.json_path_summaries(name)).expect("one column");
+        assert_eq!(every.get(name).cloned(), one, "{name}");
+    }
+
+    // A damaged block fails the whole call, as any column could be in it.
+    let damaged_at = (offset + directory.blocks.last().expect("blocks").offset) as usize;
+    let mut damaged = bytes;
+    damaged[damaged_at] ^= 1;
+    assert!(block_on(open_recorded(damaged).0.json_path_summaries_by_column()).is_err());
+
+    // A superfile that keeps no dictionary gives an empty map, and reads
+    // nothing for it.
+    let (reader, source) = open_recorded(summary_superfile_with(false).0);
+    let none = block_on(reader.json_path_summaries_by_column()).expect("no dictionary");
+    assert!(none.is_empty());
+    assert!(source.reads.lock().expect("reads").is_empty());
 }
 
 #[test]
