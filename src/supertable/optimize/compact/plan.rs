@@ -1005,18 +1005,10 @@ impl PendingJob {
         if size_ready || count_ready || converging || reclaiming {
             // Inputs merge in id order, which is ingest order and does not
             // depend on how ingest cut the rows into superfiles.
-            jobs.push(CompactionJob {
-                partition_key: key.to_vec(),
-                inputs: mem::take(&mut self.members),
-                input_live_docs: mem::take(&mut self.member_live_docs),
-                estimated_output_bytes: self.live_bytes,
-                input_bytes: self.raw_bytes,
-                live_docs: self.live_docs,
-                input_rows: Some(self.raw_docs),
-                merge_input_mb,
-            });
+            push_job(key, self, merge_input_mb, jobs);
+        } else {
+            *self = PendingJob::default();
         }
-        *self = PendingJob::default();
     }
 }
 
@@ -1035,6 +1027,14 @@ pub(in crate::supertable::optimize::compact) mod tests {
         config::CompactionSettings, superfile::builder::REORDER_MIN_DOCS,
         supertable::optimize::compact::expected_merge_footprint,
     };
+
+    /// The memory of a merge of a full-text table, its width aside.
+    fn fts_merge() -> MergeMemory {
+        MergeMemory {
+            fts: true,
+            ..MergeMemory::default()
+        }
+    }
 
     pub(in crate::supertable::optimize::compact) fn mib(n: u64) -> u64 {
         n * MIB
@@ -1862,10 +1862,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
     /// inputs hold; with its tokens known, it is.
     #[test]
     fn a_full_text_merge_of_unknown_terms_is_charged_no_postings_merge() {
-        let fts = MergeMemory {
-            fts: true,
-            ..MergeMemory::default()
-        };
+        let fts = fts_merge();
         assert_eq!(
             fts.postings_merge_bytes(SMALL_MERGE_ROWS, InputWidths::default()),
             0
@@ -1891,10 +1888,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
         };
         let plain = MergeMemory::default();
         assert_eq!(plain.postings_merge_bytes(SMALL_MERGE_ROWS, widths), 0);
-        let fts = MergeMemory {
-            fts: true,
-            ..MergeMemory::default()
-        };
+        let fts = fts_merge();
         assert!(
             fts.postings_merge_bytes(SMALL_MERGE_ROWS, widths) > 0,
             "guard: a full-text table's merge holds its postings"
@@ -1956,6 +1950,8 @@ pub(in crate::supertable::optimize::compact) mod tests {
     const RUN_ROW_BYTES: u64 = 16 * 4 + 8 + 16 + 16 * 4 + 4;
     /// The table a run renumbers its terms through: 2^22 buckets of 4 B.
     const RENUMBER_BYTES: u64 = 16 * MIB;
+    /// The forward index's start one past its last row, 4 B.
+    const RUN_END_BYTES: u64 = 4;
     /// An input's row span in the order: an optional pair of 8 B bounds.
     const ORDER_SPAN_BYTES: u64 = 24;
     /// What the order maps an input row to: its output row, 8 B.
@@ -1988,10 +1984,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
     /// full-text column holds none of it.
     #[test]
     fn a_full_text_merge_is_charged_the_terms_it_walks() {
-        let fts = MergeMemory {
-            fts: true,
-            ..MergeMemory::default()
-        };
+        let fts = fts_merge();
         let widths = |fts_terms, fts_tokens| InputWidths {
             decoded_row: Some(0),
             fts_tokens,
@@ -2014,10 +2007,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
     /// it drops too, in its order and in its postings merge.
     #[test]
     fn a_full_text_merge_is_charged_a_map_entry_for_each_deleted_input_row() {
-        let fts = MergeMemory {
-            fts: true,
-            ..MergeMemory::default()
-        };
+        let fts = fts_merge();
         let widths = |input_rows| InputWidths {
             decoded_row: Some(0),
             fts_tokens: Some(ORDERED_ROWS * REORDER_TERMS_PER_DOC as u64),
@@ -2041,10 +2031,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
     /// to group by.
     #[test]
     fn a_full_text_merge_is_charged_its_document_order() {
-        let fts = MergeMemory {
-            fts: true,
-            ..MergeMemory::default()
-        };
+        let fts = fts_merge();
         let tokens = Some(ORDERED_ROWS * REORDER_TERMS_PER_DOC as u64);
         assert_eq!(
             order_charge(&fts, ORDERED_ROWS, tokens, ORDER_INPUT_MB),
@@ -2052,6 +2039,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
                 + ORDER_DF_BYTES
                 + ORDER_SPAN_BYTES
                 + ORDERED_ROWS * RUN_ROW_BYTES
+                + RUN_END_BYTES
                 + RENUMBER_BYTES
         );
         let few = REORDER_MIN_DOCS as u64;
@@ -2073,10 +2061,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
     /// charged the larger of the two, not both.
     #[test]
     fn a_full_text_merge_is_charged_its_order_or_its_maps_not_both() {
-        let fts = MergeMemory {
-            fts: true,
-            ..MergeMemory::default()
-        };
+        let fts = fts_merge();
         let both = MergeMemory {
             indexed: true,
             ..fts
@@ -2104,10 +2089,7 @@ pub(in crate::supertable::optimize::compact) mod tests {
     /// what decides its width when the cap would split the merge.
     #[test]
     fn a_full_text_merge_of_unknown_tokens_counts_a_full_row_of_them() {
-        let fts = MergeMemory {
-            fts: true,
-            ..MergeMemory::default()
-        };
+        let fts = fts_merge();
         let full = Some(SPLIT_ROWS * REORDER_TERMS_PER_DOC as u64);
         let two = Some(SPLIT_ROWS * 2);
         let unknown = order_charge(&fts, SPLIT_ROWS, None, SPLIT_INPUT_MB);

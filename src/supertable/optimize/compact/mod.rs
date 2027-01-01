@@ -11952,15 +11952,7 @@ mod tests {
     /// in the same pass.
     #[tokio::test(flavor = "multi_thread")]
     async fn admission_cuts_a_job_to_the_budget_room() {
-        let batches: Vec<RecordBatch> = (0..GATE_COMMITS)
-            .map(|c| {
-                let titles: Vec<String> = (0..CUT_COMMIT_ROWS)
-                    .map(|r| gate_title(c * CUT_COMMIT_ROWS + r))
-                    .collect();
-                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
-                build_title_batch(&titles)
-            })
-            .collect();
+        let batches = text_batches(CUT_COMMIT_ROWS, gate_title);
         let dir = TempDir::new().expect("tempdir");
         let sizing = ConnectionMemoryBudget::measured();
         let st = gate_table(&dir, default_supertable_options, &batches, &sizing);
@@ -12082,6 +12074,18 @@ mod tests {
     /// The deleted gate table loses every this many rows: half of them.
     const GATE_DELETED_EVERY: u32 = 2;
 
+    /// [`GATE_COMMITS`] title batches of `rows` rows each, row `i` of the
+    /// whole run holding `text(i)`.
+    fn text_batches(rows: usize, text: fn(usize) -> String) -> Vec<RecordBatch> {
+        (0..GATE_COMMITS)
+            .map(|c| {
+                let texts: Vec<String> = (0..rows).map(|r| text(c * rows + r)).collect();
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                build_title_batch(&texts)
+            })
+            .collect()
+    }
+
     /// A short title of [`GATE_TITLE_WORDS`] words for row `row`.
     fn gate_title(row: usize) -> String {
         (0..GATE_TITLE_WORDS)
@@ -12110,6 +12114,17 @@ mod tests {
             .map(|w| format!("u{}", row * GATE_LONG_WORDS + w))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// Options for a table of `schema` with no index, written by
+    /// [`one_writer`].
+    fn unindexed(schema: &Arc<Schema>) -> impl Fn() -> SupertableOptions {
+        let schema = Arc::clone(schema);
+        move || {
+            one_writer(
+                SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
+            )
+        }
     }
 
     /// One writer thread, so each commit writes one superfile.
@@ -12218,12 +12233,7 @@ mod tests {
                 .expect("batch")
             })
             .collect();
-        let make = || {
-            one_writer(
-                SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
-            )
-        };
-        assert_estimate_meets_the_charge("narrow", make, batches).await;
+        assert_estimate_meets_the_charge("narrow", unindexed(&schema), batches).await;
     }
 
     /// A table more than two passes of columns wide. Its merge decodes every
@@ -12249,12 +12259,7 @@ mod tests {
                 RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch")
             })
             .collect();
-        let make = || {
-            one_writer(
-                SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
-            )
-        };
-        assert_estimate_meets_the_charge("wide", make, batches).await;
+        assert_estimate_meets_the_charge("wide", unindexed(&schema), batches).await;
     }
 
     /// A table whose text is a few values, stored as a dictionary.
@@ -12282,12 +12287,7 @@ mod tests {
                 .expect("batch")
             })
             .collect();
-        let make = || {
-            one_writer(
-                SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
-            )
-        };
-        assert_estimate_meets_the_charge("lowcard", make, batches).await;
+        assert_estimate_meets_the_charge("lowcard", unindexed(&schema), batches).await;
     }
 
     /// A merge of the dictionary table: few values, each far wider decoded
@@ -12333,12 +12333,7 @@ mod tests {
                 .expect("batch")
             })
             .collect();
-        let make = || {
-            one_writer(
-                SupertableOptions::new(Arc::clone(&schema), vec![], vec![]).expect("options"),
-            )
-        };
-        assert_estimate_meets_the_charge("weblog", make, batches).await;
+        assert_estimate_meets_the_charge("weblog", unindexed(&schema), batches).await;
     }
 
     /// The dictionary table's commits: few distinct values, each
@@ -13064,15 +13059,7 @@ mod tests {
     /// A full-text table of short titles, more rows than a row group.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_estimate_meets_the_charge_of_a_full_text_merge() {
-        let batches = (0..GATE_COMMITS)
-            .map(|c| {
-                let titles: Vec<String> = (0..GATE_FTS_ROWS)
-                    .map(|r| gate_title(c * GATE_FTS_ROWS + r))
-                    .collect();
-                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
-                build_title_batch(&titles)
-            })
-            .collect();
+        let batches = text_batches(GATE_FTS_ROWS, gate_title);
         assert_estimate_meets_the_charge("fts", default_supertable_options, batches).await;
     }
 
@@ -13082,15 +13069,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "a million-row merge; run by name"]
     async fn the_estimate_meets_the_charge_of_a_million_row_full_text_merge() {
-        let batches = (0..GATE_COMMITS)
-            .map(|c| {
-                let texts: Vec<String> = (0..GATE_SCALE_ROWS)
-                    .map(|r| gate_long_text(c * GATE_SCALE_ROWS + r))
-                    .collect();
-                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-                build_title_batch(&texts)
-            })
-            .collect();
+        let batches = text_batches(GATE_SCALE_ROWS, gate_long_text);
         assert_estimate_meets_the_charge("fts-scale", default_supertable_options, batches).await;
     }
 
@@ -13098,15 +13077,7 @@ mod tests {
     /// the order has slots, and more rows than a row group.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_estimate_meets_the_charge_of_a_long_text_merge() {
-        let batches = (0..GATE_COMMITS)
-            .map(|c| {
-                let texts: Vec<String> = (0..GATE_LONG_ROWS)
-                    .map(|r| gate_long_text(c * GATE_LONG_ROWS + r))
-                    .collect();
-                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-                build_title_batch(&texts)
-            })
-            .collect();
+        let batches = text_batches(GATE_LONG_ROWS, gate_long_text);
         assert_estimate_meets_the_charge("fts-long", default_supertable_options, batches).await;
     }
 
@@ -13114,15 +13085,7 @@ mod tests {
     /// the merge maps the deleted rows too.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_estimate_meets_the_charge_of_a_full_text_merge_half_deleted() {
-        let batches = (0..GATE_COMMITS)
-            .map(|c| {
-                let titles: Vec<String> = (0..GATE_FTS_ROWS)
-                    .map(|r| gate_title(c * GATE_FTS_ROWS + r))
-                    .collect();
-                let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
-                build_title_batch(&titles)
-            })
-            .collect();
+        let batches = text_batches(GATE_FTS_ROWS, gate_title);
         assert_estimate_meets_the_charge_deleting(
             "fts-deleted",
             default_supertable_options,
@@ -13136,15 +13099,7 @@ mod tests {
     /// postings, which the merge writes postings for one term at a time.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_estimate_meets_the_charge_of_a_merge_of_unique_words() {
-        let batches = (0..GATE_COMMITS)
-            .map(|c| {
-                let texts: Vec<String> = (0..GATE_LONG_ROWS)
-                    .map(|r| gate_unique_text(c * GATE_LONG_ROWS + r))
-                    .collect();
-                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-                build_title_batch(&texts)
-            })
-            .collect();
+        let batches = text_batches(GATE_LONG_ROWS, gate_unique_text);
         assert_estimate_meets_the_charge("fts-unique", default_supertable_options, batches).await;
     }
 

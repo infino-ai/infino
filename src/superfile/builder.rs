@@ -689,8 +689,16 @@ fn reorder_plan(
 /// Bytes a run's forward index takes, estimated before it is built from the terms it copies and
 /// each doc's start. Its renumbering table is sized by term ids, known only once it is built.
 fn forward_index_estimate(docs: &[&[u32]]) -> usize {
-    let postings: usize = docs.iter().map(|doc| doc.len()).sum();
-    (postings + docs.len() + 1) * size_of::<u32>()
+    forward_index_bytes(docs.iter().map(|doc| doc.len()).sum(), docs.len())
+}
+
+/// A forward index's terms and row starts: `postings` terms over `docs` rows, one start per row
+/// and one past the last.
+fn forward_index_bytes(postings: usize, docs: usize) -> usize {
+    postings
+        .saturating_add(docs)
+        .saturating_add(1)
+        .saturating_mul(size_of::<u32>())
 }
 
 /// A run's forward index over `docs`, with `held` charging `run_held` and the index: its
@@ -920,13 +928,10 @@ fn slots_and_picks_bytes(slots: usize, picks: usize) -> usize {
 }
 
 /// What one run of the document order holds while its forward index is
-/// built: its slots and picks once their counts are given back
-/// (`slots_and_picks`), its `docs` rows' slices of their terms, and the
-/// index's `index_bytes`.
-fn forward_index_held(slots_and_picks: usize, docs: usize, index_bytes: usize) -> usize {
-    slots_and_picks
-        .saturating_add(docs.saturating_mul(size_of::<&[u32]>()))
-        .saturating_add(index_bytes)
+/// built, beside the index: its slots and picks once their counts are given
+/// back (`slots_and_picks`), and its `docs` rows' slices of their terms.
+fn forward_index_held(slots_and_picks: usize, docs: usize) -> usize {
+    slots_and_picks.saturating_add(docs.saturating_mul(size_of::<&[u32]>()))
 }
 
 /// What choosing the document order holds throughout, beside each run:
@@ -957,12 +962,10 @@ fn order_held_bytes(
 /// table its terms are renumbered through.
 fn run_forward_index_bytes(docs: usize, terms_per_doc: usize) -> usize {
     let slots = docs.saturating_mul(terms_per_doc);
-    // A term for each slot and a start for each row, at the most.
-    let index = slots
-        .saturating_add(docs)
-        .saturating_mul(size_of::<u32>())
-        .saturating_add(TERM_BUCKET_TABLE_BYTES);
-    forward_index_held(slots_and_picks_bytes(slots, docs), docs, index)
+    // A term for each slot, at the most.
+    forward_index_held(slots_and_picks_bytes(slots, docs), docs)
+        .saturating_add(forward_index_bytes(slots, docs))
+        .saturating_add(TERM_BUCKET_TABLE_BYTES)
 }
 
 /// What choosing the document order of a merge of `n_docs` rows charges at
@@ -4219,7 +4222,7 @@ impl SuperfileBuilder {
                     // The forward index is built while the run's slots, picks and docs are held.
                     let slots_and_picks = slots_and_picks_bytes(slots.capacity(), picks.capacity());
                     let run_held =
-                        held_throughout + forward_index_held(slots_and_picks, docs.capacity(), 0);
+                        held_throughout + forward_index_held(slots_and_picks, docs.capacity());
                     let fwd = charged_forward_index(&docs, run_held, &mut held).renumbered();
                     // Held at peak through the bisection, over by the docs list and renumbering
                     // table (at most 16 MiB); the next run's `held.to` resets it.

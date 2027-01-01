@@ -977,7 +977,7 @@ impl Charge {
         if n > self.size {
             budget.grow_charged(n - self.size);
         } else if n < self.size {
-            budget.release_charged(self.size - n, false);
+            budget.release_charged(self.size - n, /* wake */ false);
         }
         self.size = n;
     }
@@ -1008,7 +1008,7 @@ impl Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         if let Some(budget) = &self.budget {
-            budget.release_charged(self.size, true);
+            budget.release_charged(self.size, /* wake */ true);
         }
     }
 }
