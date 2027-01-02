@@ -18,6 +18,7 @@ use std::{error::Error, fmt::Display, path::PathBuf};
 use arrow_schema::ArrowError;
 use datafusion::error::DataFusionError;
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{
     memory::datafusion_pool::is_spill_limit_refusal,
@@ -219,7 +220,7 @@ pub enum BuildError {
     /// table. Its own variant so the public mapping can say so rather than
     /// report a backend fault.
     #[error("commit outcome unknown: {0}")]
-    OutcomeUnknown(String),
+    OutcomeUnknown(UnknownOutcome),
 
     /// A concurrent writer won the manifest CAS and the commit's retry
     /// budget ran out. Carried as its own variant rather than folded into
@@ -279,7 +280,7 @@ impl BuildError {
             BuildError::WriteContention => BuildError::WriteContention,
             BuildError::SupertableInUse => BuildError::SupertableInUse,
             BuildError::Fenced(message) => BuildError::Fenced(message.clone()),
-            BuildError::OutcomeUnknown(message) => BuildError::OutcomeUnknown(message.clone()),
+            BuildError::OutcomeUnknown(unknown) => BuildError::OutcomeUnknown(unknown.clone()),
             other => BuildError::Store(other.to_string()),
         }
     }
@@ -406,7 +407,7 @@ impl From<CommitError> for BuildError {
                 | BuildError::Fenced(_)),
             ) => inner,
             CommitError::Fenced(message) => BuildError::Fenced(message),
-            CommitError::OutcomeUnknown(message) => BuildError::OutcomeUnknown(message),
+            CommitError::OutcomeUnknown(unknown) => BuildError::OutcomeUnknown(unknown),
             other if other.is_conflict() => BuildError::WriteContention,
             other if other.is_permission_denied() => {
                 BuildError::PermissionDenied(other.to_string())
@@ -505,7 +506,24 @@ pub enum CommitError {
     /// may be in the table, and committing them again could list them twice,
     /// so the commit stops here.
     #[error("commit outcome unknown: {0}")]
-    OutcomeUnknown(String),
+    OutcomeUnknown(UnknownOutcome),
+}
+
+/// Why a commit cannot tell whether it published, and the list it wrote that
+/// the table may have published: a later commit of the same rows looks for
+/// that list in the table's history before publishing them again.
+#[derive(Debug, Clone, Error)]
+#[error("{why}")]
+pub struct UnknownOutcome {
+    /// The id and commit token of the list the commit wrote.
+    pub(crate) list: (u64, Uuid),
+    why: String,
+}
+
+impl UnknownOutcome {
+    pub(crate) fn new(list: (u64, Uuid), why: String) -> Self {
+        Self { list, why }
+    }
 }
 
 impl CommitError {

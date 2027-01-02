@@ -886,6 +886,7 @@ mod tests {
             format::fts::{REPAIR_RELEASE, VERSION_MIN_RELEASE},
         },
         supertable::{
+            error::UnknownOutcome,
             manifest::term_index::TermIndexError,
             wal::{
                 WalStoreError,
@@ -1818,19 +1819,30 @@ mod tests {
     /// mutation a batched commit stopped at.
     #[test]
     fn an_unknown_commit_outcome_is_unavailable_from_every_write() {
-        let unknown = || SupertableCommitError::OutcomeUnknown("lost".into());
+        let unknown = || {
+            SupertableCommitError::OutcomeUnknown(UnknownOutcome::new(
+                (1, Uuid::nil()),
+                "lost".into(),
+            ))
+        };
         let update =
             || MutationError::AppendPhase(AppendPhaseError::ManifestCommit(Box::new(unknown())));
         for (path, public) in [
             ("append commit", InfinoError::from(unknown())),
             (
                 "append build",
-                InfinoError::from(SupertableBuildError::OutcomeUnknown("lost".into())),
+                InfinoError::from(SupertableBuildError::OutcomeUnknown(UnknownOutcome::new(
+                    (1, Uuid::nil()),
+                    "lost".into(),
+                ))),
             ),
             (
                 "append flush",
                 InfinoError::from(MutationCommitError::AppendFlush(
-                    SupertableBuildError::OutcomeUnknown("lost".into()),
+                    SupertableBuildError::OutcomeUnknown(UnknownOutcome::new(
+                        (1, Uuid::nil()),
+                        "lost".into(),
+                    )),
                 )),
             ),
             ("update", InfinoError::from(update())),

@@ -122,7 +122,7 @@ use crate::{
     },
     supertable::{
         CommitError,
-        error::ManifestError,
+        error::{ManifestError, UnknownOutcome},
         idempotency::{self, IdempotencyToken, OwnedToken, TokenStatus},
         manifest::{
             commit::{
@@ -4151,6 +4151,7 @@ pub(crate) async fn landed_list_published(
             Some(parent) if parent < list.manifest_id => parent,
             Some(_) => {
                 return Err(outcome_unknown(
+                    landed,
                     list.manifest_id,
                     &"its parent is not older",
                 ));
@@ -4164,7 +4165,7 @@ pub(crate) async fn landed_list_published(
                 return Ok(false);
             }
         };
-        list = match read_lineage(storage, parent, &manifest_uri(parent)).await? {
+        list = match read_lineage(storage, landed, parent, &manifest_uri(parent)).await? {
             Some(list) => list,
             None => return answer_past_reclaimed_list(storage, parent, landed).await,
         };
@@ -4189,7 +4190,7 @@ async fn answer_past_reclaimed_list(
     let stored = if missing == landed_id {
         None
     } else {
-        read_lineage(storage, landed_id, &manifest_uri(landed_id)).await?
+        read_lineage(storage, landed, landed_id, &manifest_uri(landed_id)).await?
     };
     match stored {
         Some(list) if list.commit_token == landed_token => {
@@ -4202,6 +4203,7 @@ async fn answer_past_reclaimed_list(
             Ok(false)
         }
         _ => Err(outcome_unknown(
+            landed,
             missing,
             &format!("it was reclaimed, and list {landed_id} is no longer this commit's"),
         )),
@@ -4209,26 +4211,29 @@ async fn answer_past_reclaimed_list(
 }
 
 /// The lineage of list `id`, read from `uri`; `None` when it is not in
-/// storage. [`CommitError::OutcomeUnknown`] when the read or the decode fails:
-/// the walk needing it cannot go on.
+/// storage. [`CommitError::OutcomeUnknown`] for `landed` when the read or the
+/// decode fails: the walk needing it cannot go on.
 async fn read_lineage(
     storage: &dyn StorageProvider,
+    landed: (u64, Uuid),
     id: u64,
     uri: &str,
 ) -> Result<Option<ListLineage>, CommitError> {
     match storage.get(uri).await {
         Ok((bytes, _)) => decode_lineage(&bytes)
             .map(Some)
-            .map_err(|e| outcome_unknown(id, &e)),
+            .map_err(|e| outcome_unknown(landed, id, &e)),
         Err(StorageError::NotFound { .. }) => Ok(None),
-        Err(e) => Err(outcome_unknown(id, &e)),
+        Err(e) => Err(outcome_unknown(landed, id, &e)),
     }
 }
 
-/// The error a [`landed_list_published`] walk ends with when list `id` stops it.
-fn outcome_unknown(id: u64, why: &dyn Display) -> CommitError {
-    CommitError::OutcomeUnknown(format!(
-        "the table's history could not be followed past list {id}: {why}"
+/// The error a [`landed_list_published`] walk for `landed` ends with when list
+/// `id` stops it.
+fn outcome_unknown(landed: (u64, Uuid), id: u64, why: &dyn Display) -> CommitError {
+    CommitError::OutcomeUnknown(UnknownOutcome::new(
+        landed,
+        format!("the table's history could not be followed past list {id}: {why}"),
     ))
 }
 
@@ -8525,10 +8530,15 @@ async fn settle_pointer_write(
                 Recheck::History(_) if read_error.is_permission_denied() => {
                     Err(ManifestError::ManifestLoadError(read_error).into())
                 }
-                Recheck::History(_) => Err(CommitError::OutcomeUnknown(format!(
-                    "the pointer write failed ({error}) and reading the pointer back failed too \
-                     ({read_error})"
-                ))),
+                Recheck::History(commit_token) => {
+                    Err(CommitError::OutcomeUnknown(UnknownOutcome::new(
+                        (pointer.manifest_id, commit_token),
+                        format!(
+                            "the pointer write failed ({error}) and reading the pointer back \
+                             failed too ({read_error})"
+                        ),
+                    )))
+                }
                 Recheck::Token | Recheck::ErrorStands => Err(error),
             };
         }
@@ -8576,10 +8586,11 @@ async fn settle_from_history(
     if found.manifest_id < landed.0 {
         return Err(error);
     }
-    let published = match read_lineage(storage, found.manifest_id, &found.manifest_uri).await? {
-        Some(current) => landed_list_published(storage, Some(current), landed).await?,
-        None => answer_past_reclaimed_list(storage, found.manifest_id, landed).await?,
-    };
+    let published =
+        match read_lineage(storage, landed, found.manifest_id, &found.manifest_uri).await? {
+            Some(current) => landed_list_published(storage, Some(current), landed).await?,
+            None => answer_past_reclaimed_list(storage, found.manifest_id, landed).await?,
+        };
     if published {
         warn!(
             manifest_id = landed.0,
@@ -18349,8 +18360,12 @@ mod tests {
         let parentless = walk().await;
         assert!(matches!(parentless, Ok(false)), "{parentless:?}");
         let unknown_at = |answer: Result<bool, CommitError>, id: u64| match answer {
-            Err(CommitError::OutcomeUnknown(message)) => {
-                assert!(message.contains(&format!("list {id}")), "{message}")
+            Err(CommitError::OutcomeUnknown(unknown)) => {
+                assert_eq!(unknown.list, landed());
+                assert!(
+                    unknown.to_string().contains(&format!("list {id}")),
+                    "{unknown}"
+                )
             }
             other => panic!("expected an unknown outcome at {id}, got {other:?}"),
         };
@@ -18398,9 +18413,11 @@ mod tests {
             )
             .await;
             match landed_list_published(faults.as_ref(), Some(current), landed()).await {
-                Err(CommitError::OutcomeUnknown(message)) => assert!(
-                    message.contains(&format!("list {BROKEN_ID}: its parent is not older")),
-                    "{case}: {message}"
+                Err(CommitError::OutcomeUnknown(unknown)) => assert!(
+                    unknown
+                        .to_string()
+                        .contains(&format!("list {BROKEN_ID}: its parent is not older")),
+                    "{case}: {unknown}"
                 ),
                 other => panic!("{case}: expected an unknown outcome, got {other:?}"),
             }
