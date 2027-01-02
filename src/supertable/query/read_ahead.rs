@@ -1511,13 +1511,9 @@ pub(crate) fn statistics_pruned(
 ) -> ParquetAccessPlan {
     let metrics = ParquetFileMetrics::new(0, location, &ExecutionPlanMetricsSet::new());
     let mut filter = RowGroupAccessPlanFilter::new(plan);
-    filter.prune_by_statistics(
-        file_schema,
-        meta.file_metadata().schema_descr(),
-        meta.row_groups(),
-        predicate,
-        &metrics,
-    );
+    // With the footer's column orders, as the opener prunes, so string
+    // bounds count too.
+    filter.prune_by_statistics_with_metadata(file_schema, meta, predicate, &metrics);
     filter.build()
 }
 
@@ -1933,7 +1929,7 @@ pub(crate) mod fixture {
     }
 
     /// A wide file: [`GROUPS`] row groups of `rows_per_group` rows, big enough
-    /// to cross the cache's blocks, `b` and `c` scrambled so they don't
+    /// to cross the cache's blocks, `b` and `c` mostly scrambled so they don't
     /// compress away, and pages of `page_rows` rows.
     pub(crate) fn wide_file(
         rows_per_group: usize,
@@ -1990,9 +1986,10 @@ pub(crate) mod fixture {
                     if wide {
                         // 64 characters, so `b` is wider than object_store's
                         // 1 MiB merge gap and a scan of `a` and `c` skips it.
+                        // It leads with `i`, so its min/max rule out row groups.
                         format!(
                             "{:016x}{:016x}{:016x}{:016x}",
-                            scramble(i),
+                            i,
                             scramble(-i),
                             scramble(i ^ 0x5555),
                             scramble(i ^ 0x2AAA)

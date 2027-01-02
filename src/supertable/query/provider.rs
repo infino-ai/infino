@@ -11718,6 +11718,24 @@ pub(crate) mod tests {
         top_k_from: Option<i64>,
     }
 
+    impl ScanShape {
+        /// A one-partition scan of every row and column, cold.
+        fn every(name: &'static str) -> Self {
+            Self {
+                name,
+                projection: None,
+                filter: None,
+                row_filter: false,
+                plan: None,
+                partitions: 1,
+                cached_row_groups: Vec::new(),
+                limit: None,
+                top_k: None,
+                top_k_from: None,
+            }
+        }
+    }
+
     /// What one scan returned and cost.
     #[derive(Debug)]
     struct ScanRun {
@@ -11804,6 +11822,8 @@ pub(crate) mod tests {
     /// groups keeps every row again: the file's last two are read after the
     /// jump.
     const TOP_K_FROM_ROW_GROUP: usize = fixture::GROUPS - 2;
+    /// Row groups whose `b` the text-statistics test's filter keeps.
+    const TEXT_KEPT_ROW_GROUPS: i64 = 3;
     /// Random shapes the randomized contract test checks.
     const RANDOM_SHAPES: u64 = 48;
     /// Rows per row group and per page of the random test's files: row groups
@@ -12025,18 +12045,7 @@ pub(crate) mod tests {
                 RowSelector::select(100),
             ]),
         );
-        let every = |name| ScanShape {
-            name,
-            projection: None,
-            filter: None,
-            row_filter: false,
-            plan: None,
-            partitions: 1,
-            cached_row_groups: Vec::new(),
-            limit: None,
-            top_k: None,
-            top_k_from: None,
-        };
+        let every = ScanShape::every;
         let shapes = [
             every("every column"),
             ScanShape {
@@ -12351,6 +12360,37 @@ pub(crate) mod tests {
             limit: None,
             top_k: None,
             top_k_from: None,
+        };
+        let (off, _) = scan_through_the_cache(false, &shape, &file, GET_LATENCY).await;
+        let (on, held) = scan_through_the_cache(true, &shape, &file, GET_LATENCY).await;
+        assert_eq!(
+            on.answer_and_bytes(),
+            off.answer_and_bytes(),
+            "same rows and bytes"
+        );
+        assert!(on.gets <= off.gets + GET_SLACK, "GETs: {on:?} vs {off:?}");
+        assert!(held > 0, "reads ahead");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_ahead_skips_the_row_groups_text_statistics_rule_out() {
+        // The filter is `(b < x OR a >= y) AND a < z`:
+        //  - x keeps row groups 0-2 by `b`'s min/max, y the last by `a`'s;
+        //  - the page index can't narrow an OR across columns;
+        //  - z narrows the last row group's pages.
+        // This test pins read-ahead downloading none of row groups 3-6.
+        let file = fixture::wide_file(WIDE_ROWS_PER_GROUP, WIDE_PAGE_ROWS);
+        let row_group = WIDE_ROWS_PER_GROUP as i64;
+        let last = (fixture::GROUPS - 1) as i64 * row_group;
+        let x = format!("{:016x}", TEXT_KEPT_ROW_GROUPS * row_group);
+        let shape = ScanShape {
+            filter: Some(
+                col("b")
+                    .lt(lit(x))
+                    .or(col("a").gt_eq(lit(last)))
+                    .and(col("a").lt(lit(last + row_group / 2))),
+            ),
+            ..ScanShape::every("an OR on text and int")
         };
         let (off, _) = scan_through_the_cache(false, &shape, &file, GET_LATENCY).await;
         let (on, held) = scan_through_the_cache(true, &shape, &file, GET_LATENCY).await;
