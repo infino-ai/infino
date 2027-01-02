@@ -46,7 +46,7 @@ use uuid::Uuid;
 #[cfg(test)]
 use crate::supertable::handle::PausePoint;
 use crate::{
-    config::{CompactionSettings, RecalibratePolicy, global},
+    config::{CompactionSettings, DEFAULT_STALE_SEAL_TIMEOUT_MS, RecalibratePolicy, global},
     runtime_bridge::{
         bridge_on_runtime, run_on_own_pool, run_on_pool, run_on_pool_unless_blocking,
     },
@@ -78,6 +78,7 @@ use crate::{
         wal::{
             Etag, OpKind, SealRecord, TombstoneOutcome, TombstonesSidecar, WalId, WalState,
             WalStateDoc, WalStore, WalStoreError,
+            pipeline::{DEFAULT_MAX_SEALED_RETRIES, sealed_retry_span_ms},
             tombstones_admin::{self, TombstonesAdminError},
         },
         writer::{
@@ -140,17 +141,42 @@ const COMMIT_RETRY_BUDGET: Duration = Duration::from_secs(60);
 #[cfg(test)]
 const COMMIT_RETRY_BUDGET: Duration = Duration::from_secs(2);
 
-/// How long a compaction commit keeps retrying, in all, while other commits
-/// keep landing. Losing to a table that keeps taking commits is no sign the
-/// commit cannot land, and the merge it would throw away may have taken
-/// hours to build; but the commit holds the pass's commit slot and its
+/// How long a compaction pass's commits keep retrying, in all, while other
+/// commits keep landing. Losing to a table that keeps taking commits is no
+/// sign the commit cannot land, and the merge it would throw away may have
+/// taken hours to build; but the commit holds the pass's commit slot and its
 /// inputs' seals while it retries, so it does not retry forever.
+///
+/// One budget for the whole pass: each commit that lost a race spends what
+/// it retried for out of it, and once it is spent a commit gives up on the
+/// old limit, `max_commit_retries` losses and [`COMMIT_RETRY_BUDGET`].
 #[cfg(not(test))]
 const PROGRESSING_COMMIT_RETRY_BUDGET: Duration = Duration::from_secs(10 * 60);
 /// [`PROGRESSING_COMMIT_RETRY_BUDGET`] under test, short so a test can
 /// outlast it.
 #[cfg(test)]
 const PROGRESSING_COMMIT_RETRY_BUDGET: Duration = Duration::from_secs(8);
+
+/// What a delete's sealed-retry budget keeps in hand past a retrying commit:
+/// the give-up and unseal after the commit's last attempt, and the delete's
+/// next round after that.
+const SEALED_WAIT_MARGIN_MS: u64 = 60_000;
+
+// A commit re-stamps its inputs' seals while it retries, so a delete waiting
+// on one of them cannot take it over and waits for the commit to end. It may
+// have waited up to the staleness threshold before the commit began
+// re-stamping, so its sealed-retry budget has to outlast that and the longest
+// a commit retries, or the delete fails with `SealedSidecarRetryExhausted` on
+// a table that is working. Shipped values only; see the ordering of the same
+// budget against the staleness threshold in `wal::pipeline`.
+const _: () = assert!(
+    sealed_retry_span_ms(DEFAULT_MAX_SEALED_RETRIES)
+        > DEFAULT_STALE_SEAL_TIMEOUT_MS
+            + PROGRESSING_COMMIT_RETRY_BUDGET.as_millis() as u64
+            + SEALED_WAIT_MARGIN_MS,
+    "a delete's sealed-retry budget must outlast a compaction commit that keeps \
+     re-stamping its seals while it retries"
+);
 
 /// Shortest and longest pause, in milliseconds, before a compaction commit
 /// retries. A lost race means another commit has just landed, which is the
@@ -1485,6 +1511,39 @@ impl Supertable {
     ///
     /// `jobs` is what this commit was handed and `committed` what survived, so
     /// a job whose inputs another compactor took shows as a gap between them.
+    pub(crate) async fn commit_compaction_batch(
+        &self,
+        batch: Vec<PreparedJob>,
+    ) -> Result<(), CompactionError> {
+        self.commit_compaction_batch_within(batch, PROGRESSING_COMMIT_RETRY_BUDGET)
+            .await
+            .0
+    }
+
+    /// [`Self::commit_compaction_batch`], retrying lost races on a table that
+    /// keeps taking commits for up to `retry_budget` in all (never less than
+    /// the old limit). Also hands back how long it ran if it lost any race,
+    /// which a pass takes out of the budget its later commits get.
+    async fn commit_compaction_batch_within(
+        &self,
+        batch: Vec<PreparedJob>,
+        retry_budget: Duration,
+    ) -> (Result<(), CompactionError>, Duration) {
+        let started = Instant::now();
+        let mut lost_any = false;
+        let result = self
+            .commit_compaction_batch_inner(batch, retry_budget, &mut lost_any)
+            .await;
+        let retried_for = if lost_any {
+            started.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        (result, retried_for)
+    }
+
+    /// The body of [`Self::commit_compaction_batch_within`]; sets `lost_any`
+    /// once an attempt loses a race.
     #[cfg_attr(
         feature = "detailed-tracing",
         tracing::instrument(
@@ -1498,13 +1557,18 @@ impl Supertable {
             )
         )
     )]
-    pub(crate) async fn commit_compaction_batch(
+    async fn commit_compaction_batch_inner(
         &self,
         mut batch: Vec<PreparedJob>,
+        retry_budget: Duration,
+        lost_any: &mut bool,
     ) -> Result<(), CompactionError> {
         if batch.is_empty() {
             return Ok(());
         }
+        // Spent or not, the budget never ends a commit sooner than the old
+        // limit did.
+        let retry_budget = retry_budget.max(COMMIT_RETRY_BUDGET);
         let inner = self.inner();
         let manifest = inner.manifest.load_full();
         let storage = manifest
@@ -1544,7 +1608,7 @@ impl Supertable {
         let started = Instant::now();
         // Lost races spend `max_commit_retries` and `COMMIT_RETRY_BUDGET` only
         // while the table looks stuck: no commit landed since the previous
-        // loss. `PROGRESSING_COMMIT_RETRY_BUDGET` bounds the retries in all.
+        // loss. `retry_budget` bounds the retries in all.
         let mut stalled: u32 = 0;
         let mut seen_at_last_loss = manifest.get_manifest_id();
         let mut last_progress = started;
@@ -1837,13 +1901,13 @@ impl Supertable {
                     | CommitError::InputsChanged { .. }
                     | CommitError::SweptObject { .. }),
                 ) => {
+                    *lost_any = true;
                     warn!(
                         jobs = batch.len(),
                         attempt,
-                        stalled,
                         max_retries,
                         error = %e,
-                        "compaction commit lost a race, retrying"
+                        "compaction commit lost a race"
                     );
                     // A sweep deleted an object the attempt named: the layer is built and
                     // written again rather than appended as stored.
@@ -1890,9 +1954,19 @@ impl Supertable {
                     // sooner than that limit did.
                     let stuck =
                         stalled >= max_retries && last_progress.elapsed() >= COMMIT_RETRY_BUDGET;
-                    let out_of_time = attempt + 1 >= max_retries
-                        && started.elapsed() >= PROGRESSING_COMMIT_RETRY_BUDGET;
+                    let out_of_time =
+                        attempt + 1 >= max_retries && started.elapsed() >= retry_budget;
                     if stuck || out_of_time {
+                        warn!(
+                            jobs = batch.len(),
+                            attempts = attempt + 1,
+                            stalled,
+                            stuck,
+                            out_of_time,
+                            secs = started.elapsed().as_secs_f64(),
+                            budget_secs = retry_budget.as_secs_f64(),
+                            "compaction commit gave up"
+                        );
                         inner.note_commit_error(&e);
                         unseal_batch(&wal_store, batch).await;
                         return Err(commit_failure(e));
@@ -2055,6 +2129,10 @@ impl Supertable {
         let mut fatal: Option<CompactionError> = None;
         // Merges and commits that failed since a batch last committed.
         let mut failures_in_a_row = 0usize;
+        // What is left of the time this pass's commits may keep retrying lost
+        // races on a table that keeps taking commits; see
+        // `PROGRESSING_COMMIT_RETRY_BUDGET`.
+        let mut retry_left = PROGRESSING_COMMIT_RETRY_BUDGET;
         let mut stop_admitting = false;
         let mut dropped = DroppedJobs::default();
         // When the next admission may be considered. A deadline rather than a
@@ -2098,7 +2176,7 @@ impl Supertable {
                     .into_iter()
                     .map(|(_, prepared)| prepared)
                     .collect();
-                committing.set(self.commit_and_refresh(batch).fuse());
+                committing.set(self.commit_and_refresh(batch, retry_left).fuse());
             }
 
             // Nothing running: start one without consulting the host. A table
@@ -2140,10 +2218,11 @@ impl Supertable {
                 // A settled commit first, so the next batch goes out without
                 // waiting and its outcome counts before anything is admitted.
                 biased;
-                (batch_jobs, commit, refreshed) = &mut committing, if is_committing => {
+                (batch_jobs, commit, retried_for, refreshed) = &mut committing, if is_committing => {
                     // Committed or dropped, the batch's outputs are no longer
                     // held, so its merges stop being charged.
                     charges.batch_done();
+                    retry_left = retry_left.saturating_sub(retried_for);
                     // Both failures leave by the same door: merges are still
                     // running, and returning here would drop their tasks with
                     // their seals placed and nothing to clear them until they
@@ -2255,11 +2334,17 @@ impl Supertable {
     }
 
     /// Commit one batch, then refresh, so the pass sees what landed.
-    async fn commit_and_refresh(&self, batch: Vec<PreparedJob>) -> CommitOutcome {
+    async fn commit_and_refresh(
+        &self,
+        batch: Vec<PreparedJob>,
+        retry_budget: Duration,
+    ) -> CommitOutcome {
         let jobs = batch.len();
-        let commit = self.commit_compaction_batch(batch).await;
+        let (commit, retried_for) = self
+            .commit_compaction_batch_within(batch, retry_budget)
+            .await;
         let refreshed = self.refresh().await.map(|_| ()).map_err(|e| e.to_string());
-        (jobs, commit, refreshed)
+        (jobs, commit, retried_for, refreshed)
     }
 
     /// Start one merge, tagged with its position in the plan.
@@ -2793,8 +2878,14 @@ fn collect_merge(
 }
 
 /// What one batch commit in a pass hands back: how many jobs it carried,
-/// how the commit went, and the refresh after it.
-type CommitOutcome = (usize, Result<(), CompactionError>, Result<(), String>);
+/// how the commit went, how long it retried lost races for, and the refresh
+/// after it.
+type CommitOutcome = (
+    usize,
+    Result<(), CompactionError>,
+    Duration,
+    Result<(), String>,
+);
 
 /// Jobs a pass dropped without committing, and the last reason why.
 #[derive(Default)]
@@ -6300,16 +6391,44 @@ mod tests {
         assert_eq!(listed.len(), 1, "one merged superfile: {listed:?}");
     }
 
-    /// A table with `TIGHT_COMMIT_RETRIES` and mergeable superfiles, its listed
-    /// rows, and a peer on the same store whose commits land before each of
-    /// the table's next `peer_wins` pointer swaps, `spacing` apart. The peer
-    /// writes through the raw store, so its own swaps run no hooks. The
-    /// counter is how many peer commits landed.
+    /// A table with `TIGHT_COMMIT_RETRIES` and mergeable superfiles, set up to
+    /// lose pointer swaps to a peer; see [`tight_st_losing_to_a_peer`].
+    struct LosingToAPeer {
+        st: Supertable,
+        /// The table's rows before the compaction.
+        rows: HashSet<i128>,
+        /// A handle on the same store, whose commits win the swaps.
+        peer: Supertable,
+        /// The table's store, to refuse further swaps.
+        faults: Arc<FaultStorage>,
+        /// When each peer commit landed, in order.
+        landed: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl LosingToAPeer {
+        fn peer_commits(&self) -> usize {
+            self.landed.lock().expect("landed").len()
+        }
+
+        fn last_peer_commit(&self) -> Instant {
+            *self
+                .landed
+                .lock()
+                .expect("landed")
+                .last()
+                .expect("a peer commit landed")
+        }
+    }
+
+    /// A table with `TIGHT_COMMIT_RETRIES` and mergeable superfiles, and a peer
+    /// on the same store whose commits land before each of the table's next
+    /// `peer_wins` pointer swaps, `spacing` apart. The peer writes through the
+    /// raw store, so its own swaps run no hooks.
     async fn tight_st_losing_to_a_peer(
         dir: &TempDir,
         peer_wins: usize,
         spacing: Duration,
-    ) -> (Supertable, HashSet<i128>, Supertable, Arc<AtomicUsize>) {
+    ) -> LosingToAPeer {
         let local: Arc<dyn StorageProvider> =
             Arc::new(LocalFsStorageProvider::new(dir.path()).expect("provider"));
         let faults = FaultStorage::wrap(Arc::clone(&local));
@@ -6324,19 +6443,25 @@ mod tests {
         let rows: HashSet<i128> = listed_row_ids(&st).await.into_iter().collect();
         let peer =
             Supertable::open(default_supertable_options().with_storage(local)).expect("open peer");
-        let peer_commits = Arc::new(AtomicUsize::new(0));
+        let landed = Arc::new(Mutex::new(Vec::new()));
         for i in 0..peer_wins {
-            let (peer, peer_commits) = (peer.clone(), Arc::clone(&peer_commits));
+            let (peer, landed) = (peer.clone(), Arc::clone(&landed));
             faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
                 thread::sleep(spacing);
                 let title = format!("peer {i}");
                 thread::spawn(move || commit_titles(&peer, &[title.as_str()]))
                     .join()
                     .expect("peer commit");
-                peer_commits.fetch_add(1, Ordering::SeqCst);
+                landed.lock().expect("landed").push(Instant::now());
             });
         }
-        (st, rows, peer, peer_commits)
+        LosingToAPeer {
+            st,
+            rows,
+            peer,
+            faults,
+            landed,
+        }
     }
 
     /// Peer commits that each win a pointer swap from the compaction in the
@@ -6351,15 +6476,15 @@ mod tests {
         // making progress, so none of these losses count: the merge lands once
         // the peers stop, instead of being thrown away.
         let dir = TempDir::new().expect("tempdir");
-        let (st, rows, peer, peer_commits) =
-            tight_st_losing_to_a_peer(&dir, PEER_WINS, COMMIT_RETRY_BUDGET / 4).await;
+        let losing = tight_st_losing_to_a_peer(&dir, PEER_WINS, COMMIT_RETRY_BUDGET / 4).await;
+        let (st, rows) = (&losing.st, &losing.rows);
         let started = Instant::now();
 
         st.compact_async(&small_compact_cfg())
             .await
             .expect("compact commits once the peers stop winning");
 
-        assert_eq!(peer_commits.load(Ordering::SeqCst), PEER_WINS);
+        assert_eq!(losing.peer_commits(), PEER_WINS);
         assert!(
             started.elapsed() > COMMIT_RETRY_BUDGET,
             "the losses outlasted the retry budget: {:?}",
@@ -6367,10 +6492,10 @@ mod tests {
         );
         assert_eq!(
             st.manifest_id(),
-            peer.manifest_id() + 1,
+            losing.peer.manifest_id() + 1,
             "the merge landed on the last peer commit"
         );
-        let listed = listed_row_ids(&st).await;
+        let listed = listed_row_ids(st).await;
         let distinct: HashSet<i128> = listed.iter().copied().collect();
         assert_eq!(distinct.len(), listed.len(), "no row listed twice");
         assert!(
@@ -6395,8 +6520,8 @@ mod tests {
         let spacing = COMMIT_RETRY_BUDGET / 4;
         assert!(spacing * PEERS_PAST_THE_CAP as u32 > PROGRESSING_COMMIT_RETRY_BUDGET * 2);
         let dir = TempDir::new().expect("tempdir");
-        let (st, rows, _peer, peer_commits) =
-            tight_st_losing_to_a_peer(&dir, PEERS_PAST_THE_CAP, spacing).await;
+        let losing = tight_st_losing_to_a_peer(&dir, PEERS_PAST_THE_CAP, spacing).await;
+        let (st, rows) = (&losing.st, &losing.rows);
         let superfiles_before = st.reader().expect("reader").n_superfiles();
         let started = Instant::now();
 
@@ -6405,7 +6530,7 @@ mod tests {
         let _ = st.compact_async(&small_compact_cfg()).await;
 
         let elapsed = started.elapsed();
-        let landed = peer_commits.load(Ordering::SeqCst);
+        let landed = losing.peer_commits();
         assert!(
             elapsed >= PROGRESSING_COMMIT_RETRY_BUDGET && landed < PEERS_PAST_THE_CAP,
             "gave up at the cap, with peers still to come: {elapsed:?}, {landed} landed"
@@ -6416,8 +6541,119 @@ mod tests {
             superfiles_before + landed,
             "no merge, only the peers' superfiles"
         );
-        let listed = listed_row_ids(&st).await;
+        let listed = listed_row_ids(st).await;
         assert_eq!(listed.len(), rows.len() + landed, "every row listed once");
+    }
+
+    /// Peer commits in the moved-then-stuck test, spaced so they span more
+    /// than [`COMMIT_RETRY_BUDGET`] on their own.
+    const PEER_WINS_BEFORE_STUCK: usize = 3;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_gives_up_on_a_table_that_moves_then_stays_stuck() {
+        // A few peer commits land, one before each of the merge's first pointer
+        // swaps, and from then on every swap is refused with nobody else
+        // committing. The table moved, so the stuck clock starts at the last
+        // peer commit: the commit gives up `COMMIT_RETRY_BUDGET` after it, not
+        // as soon as the budget has passed since the commit began, and well
+        // before the cap a table that keeps moving gets.
+        let spacing = COMMIT_RETRY_BUDGET / 2;
+        assert!(spacing * PEER_WINS_BEFORE_STUCK as u32 > COMMIT_RETRY_BUDGET);
+        assert!(
+            spacing * PEER_WINS_BEFORE_STUCK as u32 + COMMIT_RETRY_BUDGET * 2
+                < PROGRESSING_COMMIT_RETRY_BUDGET
+        );
+        let dir = TempDir::new().expect("tempdir");
+        let losing = tight_st_losing_to_a_peer(&dir, PEER_WINS_BEFORE_STUCK, spacing).await;
+        let (st, rows) = (&losing.st, &losing.rows);
+        // Armed after the peers' hooks, so each of the first swaps runs its
+        // peer commit first and is then refused, and every later one is
+        // refused with no commit before it.
+        losing.faults.fail_with(
+            FaultKind::Precondition,
+            FaultOp::PutIfMatch,
+            POINTER_PATH,
+            100_000,
+        );
+        let superfiles_before = st.reader().expect("reader").n_superfiles();
+        let started = Instant::now();
+
+        // The pass drops the batch it could not commit and ends; the table
+        // below shows the merge did not land.
+        let _ = st.compact_async(&small_compact_cfg()).await;
+
+        let elapsed = started.elapsed();
+        assert_eq!(losing.peer_commits(), PEER_WINS_BEFORE_STUCK);
+        let stuck_for = losing.last_peer_commit().elapsed();
+        assert!(
+            stuck_for >= COMMIT_RETRY_BUDGET,
+            "gave up only once the table had been stuck for the budget: {stuck_for:?}"
+        );
+        assert!(
+            elapsed < PROGRESSING_COMMIT_RETRY_BUDGET,
+            "gave up as stuck, not at the cap: {elapsed:?}"
+        );
+        st.refresh().await.expect("refresh");
+        assert_eq!(
+            st.reader().expect("reader").n_superfiles(),
+            superfiles_before + PEER_WINS_BEFORE_STUCK,
+            "no merge, only the peers' superfiles"
+        );
+        let listed = listed_row_ids(st).await;
+        assert_eq!(
+            listed.len(),
+            rows.len() + PEER_WINS_BEFORE_STUCK,
+            "every row listed once"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_with_its_pass_budget_spent_gives_up_on_the_old_limit() {
+        // Peers keep winning every swap, as in the progressing-retry test, but
+        // the pass has already spent its retry budget on earlier commits. This
+        // commit then gets only the old limit, `max_commit_retries` losses and
+        // `COMMIT_RETRY_BUDGET`, instead of retrying until the peers stop.
+        let dir = TempDir::new().expect("tempdir");
+        let losing = tight_st_losing_to_a_peer(&dir, PEER_WINS * 4, COMMIT_RETRY_BUDGET / 4).await;
+        let st = &losing.st;
+        let inputs = st.inner().manifest.load().get_all_superfiles().to_vec();
+        let prepared = st
+            .prepare_compaction_job(
+                CompactionJob {
+                    inputs: inputs.iter().map(|entry| entry.superfile_id).collect(),
+                    ..CompactionJob::default()
+                },
+                DEFAULT_STALE_SEAL_TIMEOUT,
+            )
+            .await
+            .expect("prepare");
+        let superfiles_before = st.reader().expect("reader").n_superfiles();
+        let started = Instant::now();
+
+        let (result, retried_for) = st
+            .commit_compaction_batch_within(vec![prepared], Duration::ZERO)
+            .await;
+
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(CompactionError::BatchDropped(_))),
+            "dropped: {result:?}"
+        );
+        assert!(
+            elapsed >= COMMIT_RETRY_BUDGET && elapsed < PROGRESSING_COMMIT_RETRY_BUDGET,
+            "gave up on the old limit, not the cap: {elapsed:?}"
+        );
+        assert!(
+            retried_for >= COMMIT_RETRY_BUDGET && retried_for <= elapsed,
+            "reports the time it retried for: {retried_for:?} of {elapsed:?}"
+        );
+        assert!(losing.peer_commits() < PEER_WINS * 4, "peers still to come");
+        st.refresh().await.expect("refresh");
+        assert_eq!(
+            st.reader().expect("reader").n_superfiles(),
+            superfiles_before + losing.peer_commits(),
+            "no merge, only the peers' superfiles"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
