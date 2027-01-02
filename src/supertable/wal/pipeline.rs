@@ -1645,8 +1645,11 @@ const LEASE_RENEW_FRACTION: i32 = 3;
 /// our re-resolve routes there. We bound it so a stuck
 /// supertable surfaces a typed error rather than hanging the
 /// test process. The budget is high enough that a healthy
-/// compactor never exhausts it under realistic loads.
-pub(crate) const DEFAULT_MAX_SEALED_RETRIES: u32 = 16;
+/// compactor never exhausts it under realistic loads: about 13 minutes of
+/// backoff, longer than a seal takes to go stale plus the longest a
+/// compaction commit keeps re-stamping its seals while it retries, an
+/// ordering the compaction module asserts.
+pub(crate) const DEFAULT_MAX_SEALED_RETRIES: u32 = 38;
 
 /// Whether a sealed-retry attempt earns its budget back.
 ///
@@ -1752,7 +1755,7 @@ const SEALED_RETRY_CAP_MS: u64 = 30_000;
 const SEALED_RETRY_MAX_SHIFT: u32 = 8;
 
 /// Total backoff a mutation spends before `retries` sealed attempts are up.
-const fn sealed_retry_span_ms(retries: u32) -> u64 {
+pub(in crate::supertable) const fn sealed_retry_span_ms(retries: u32) -> u64 {
     let mut total = 0;
     let mut attempt = 0;
     while attempt < retries {
@@ -3103,7 +3106,7 @@ mod tests {
         // A threshold raised for large targets, which its doc-comment invites.
         assert!(!budget_outlasts_seal(
             DEFAULT_MAX_SEALED_RETRIES,
-            Duration::from_secs(600)
+            Duration::from_secs(3600)
         ));
     }
 

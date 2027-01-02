@@ -826,7 +826,11 @@ pub struct SupertableOptions {
     /// manifest list already at the id (a writer still publishing, or one
     /// that crashed) are not counted between two publishes either. A commit
     /// that keeps losing to publishing writers still stops after 256 attempts
-    /// in all, about 2.7 minutes of backoff. Default `10`.
+    /// in all, about 2.7 minutes of backoff. A compaction's commit follows a
+    /// similar rule with its own limits: it gives up after this many lost
+    /// races in a row with no other commit landing between them and 60
+    /// seconds since one last landed, or after 10 minutes of retrying in all,
+    /// a budget its whole optimize pass shares. Default `10`.
     pub max_commit_retries: u32,
     /// How long the table remembers an idempotency token after the commit
     /// that recorded it. Past it the token's entry is dropped when the next
