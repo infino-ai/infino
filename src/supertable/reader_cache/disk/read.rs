@@ -269,9 +269,15 @@ impl DiskCacheStore {
     /// a vector hole serves the hole through a block source, possibly the very one asking, which
     /// would then ask here again and never return.
     pub(crate) fn whole_file_source(&self, uri: &SuperfileUri) -> Option<Arc<dyn LazyByteSource>> {
+        self.resident_reader(uri).map(|reader| reader.byte_source())
+    }
+
+    /// The reader of `uri`'s cached copy, if it holds the whole file fully
+    /// resident: one that serves any read with no request. Never fetches.
+    pub(crate) fn resident_reader(&self, uri: &SuperfileUri) -> Option<Arc<SuperfileReader>> {
         self.whole_file_in_memory(uri)
             .filter(|entry| entry.reader.is_fully_resident())
-            .map(|entry| entry.reader.byte_source())
+            .map(|entry| Arc::clone(&entry.reader))
     }
 
     /// Whether the cache holds a copy of `uri` that is not the whole file

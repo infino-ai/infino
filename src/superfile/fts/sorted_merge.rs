@@ -100,6 +100,25 @@ const KEEP_WORK_BYTES: usize = if cfg!(test) { 1 << 10 } else { 16 << 20 };
 /// fixed size per pass.
 const SORT_BYTES_PER_POSTING: usize = 2 * size_of::<u64>() + size_of::<u32>() + size_of::<usize>();
 
+/// A buffer grows by doubling, so it holds at most twice what it was
+/// filled with.
+const BUFFER_GROWTH: u64 = 2;
+
+/// What [`merge_column`] charges at the most beside its encodes and its
+/// workers' buffers, for a column whose inputs hold `input_rows` rows and
+/// `term_pairs` terms, each counted once per input holding it and
+/// `term_bytes` long: each input's packed remap, and every term walked. A
+/// later key range's walk runs on without bound, so all of a column's
+/// terms may be walked before its first is written. A batch's term and
+/// value buffers fill whole, but its term bytes may have grown past them.
+pub(crate) fn column_merge_bytes(input_rows: u64, term_pairs: u64, term_bytes: u64) -> u64 {
+    let walked = (size_of::<(usize, DictEntry)>() + size_of::<PendingTerm>()) as u64
+        + BUFFER_GROWTH * term_bytes;
+    input_rows
+        .saturating_mul(size_of::<u32>() as u64)
+        .saturating_add(term_pairs.saturating_mul(walked))
+}
+
 /// One merge input: a superfile and where its rows land in the output.
 pub(crate) struct SortedInput {
     pub(crate) reader: Arc<SuperfileReader>,
