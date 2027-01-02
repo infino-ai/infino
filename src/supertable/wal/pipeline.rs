@@ -2384,6 +2384,7 @@ async fn refresh_for_round(supertable: &Supertable) -> Result<RoundRefresh, Tomb
 /// 1. Persist the settled targets. A crash or lost write before this costs
 ///    their resolve work, not their durability — the sidecar bits are down,
 ///    and replay re-resolves entries still marked `Pending` idempotently.
+///    So it runs beside step 2 rather than before it.
 /// 2. Stamp the touched superfiles' tombstone seqs into the manifest, so
 ///    readers — this process's own cache included — learn the sidecars
 ///    changed. Re-stamping on a replay is harmless (one extra seq bump).
@@ -2405,7 +2406,6 @@ async fn finish_retired(
 ) -> Result<(WalStateDoc, Etag), TombstonePhaseError> {
     let mut doc = settled.clone();
     renew_lease(&mut doc, lease_span, Utc::now());
-    let mut etag = wal_store.update_with_etag(doc.wal_id, etag, &doc).await?;
 
     let touched: Vec<Uuid> = {
         let mut ids: Vec<Uuid> = doc
@@ -2427,11 +2427,26 @@ async fn finish_retired(
         OpKind::Delete => touched,
         OpKind::Update => update_stamps_owed(inner, &doc, &touched, landed_now),
     };
-    let stamped = match owed.is_empty() {
-        true => Vec::new(),
-        false => stamp_tombstone_seqs(inner, &owed)
-            .await
-            .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e)))?,
+    let stamp = async {
+        match owed.is_empty() {
+            true => Ok(Vec::new()),
+            false => stamp_tombstone_seqs(inner, &owed)
+                .await
+                .map_err(|e| TombstonePhaseError::ManifestStamp(Box::new(e))),
+        }
+    };
+    let (written, stamped) =
+        tokio::join!(wal_store.update_with_etag(doc.wal_id, etag, &doc), stamp);
+    // The stamp's failure first: a frozen table refused it, and its rows
+    // were then not retired, whatever became of the state write.
+    let stamped = stamped?;
+    let mut etag = match written {
+        Ok(etag) => etag,
+        Err(e) => {
+            // The stamp landed: this process's cache still has to learn it.
+            capture_stamped(inner, &stamped).await;
+            return Err(e.into());
+        }
     };
 
     // The sidecars are read for the stamped seqs beside the steps that

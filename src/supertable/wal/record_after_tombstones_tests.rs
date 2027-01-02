@@ -376,6 +376,7 @@ async fn a_delete_whose_record_loses_some_races_lands_it_and_reports_once() {
         contains_all(&hidden_deleted_set(&table), &targets),
         "the retired ids must be in the hidden deleted set"
     );
+    table.inner().unfinished_wals.removals_done().await;
     assert!(
         wal_docs(&faults).await.is_empty(),
         "a completed delete cleans its WAL up"
@@ -468,6 +469,7 @@ async fn an_update_whose_record_loses_some_races_replaces_its_rows_once() {
     assert_true_counts(&stats);
 
     assert!(contains_all(&hidden_deleted_set(&table), &targets));
+    table.inner().unfinished_wals.removals_done().await;
     assert!(wal_docs(&faults).await.is_empty());
     assert!(ids_matching(&table, titled(TARGET_TITLE)).is_empty());
     assert_eq!(
@@ -718,6 +720,7 @@ async fn a_record_catches_up_when_another_writer_moved_the_hidden_index() {
         contains_all(&deleted, &[PEER_RECORDED_ID, PEER_RECORDED_ID - 1, ours]),
         "every writer's record survives the others"
     );
+    table.inner().unfinished_wals.removals_done().await;
     assert!(wal_docs(&faults).await.is_empty());
 }
 
@@ -828,6 +831,7 @@ async fn deletes_under_a_concurrent_hidden_index_writer_report_their_rows() {
 
     // A delete whose finish lost every race in its budget left its WAL,
     // unowned and settled, for recovery; nothing else may be left.
+    table.inner().unfinished_wals.removals_done().await;
     let deferred = wal_docs(&faults).await;
     assert!(
         deferred
