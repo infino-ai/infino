@@ -8136,7 +8136,7 @@ impl ParquetFileReaderFactory for ScanReaderFactory {
     /// missing one is our bug.
     fn create_reader(
         &self,
-        _partition_index: usize,
+        partition_index: usize,
         partitioned_file: PartitionedFile,
         metadata_size_hint: Option<usize>,
         _metrics: &ExecutionPlanMetricsSet,
@@ -8146,6 +8146,7 @@ impl ParquetFileReaderFactory for ScanReaderFactory {
             let open = Arc::clone(deferred).open(location.clone()).boxed();
             return Ok(Box::new(DeferredFileReader {
                 read_ahead: Arc::clone(&self.read_ahead),
+                partition: partition_index,
                 pending: Some((partitioned_file, open)),
                 reader: None,
                 held: None,
@@ -8156,7 +8157,10 @@ impl ParquetFileReaderFactory for ScanReaderFactory {
             .get(location)
             .map(|footer| Arc::clone(&footer.meta));
         Ok(match footer {
-            Some(meta) => Box::new(self.read_ahead.reader(partitioned_file, meta)),
+            Some(meta) => Box::new(
+                self.read_ahead
+                    .reader(partition_index, partitioned_file, meta),
+            ),
             // No footer from open: read it like DataFusion's own reader does.
             // Without it there's no plan, so no read-ahead.
             None => Box::new(
@@ -8267,6 +8271,8 @@ struct DeferredFile {
 /// the partition first asks for anything, then reads it through read-ahead like any other.
 struct DeferredFileReader {
     read_ahead: Arc<ScanReadAhead>,
+    /// The scan partition that reads the file.
+    partition: usize,
     pending: Option<(PartitionedFile, BoxFuture<'static, DfResult<DeferredFile>>)>,
     // Declared before `held`: read-ahead goes before the hold on the file it reads.
     reader: Option<ReadAhead>,
@@ -8281,7 +8287,11 @@ impl DeferredFileReader {
             let opened = open.await;
             if let Some((file, _)) = self.pending.take() {
                 let held = opened.map_err(|error| ParquetError::External(Box::new(error)))?;
-                self.reader = Some(self.read_ahead.reader(file, Arc::clone(&held.footer)));
+                self.reader = Some(self.read_ahead.reader(
+                    self.partition,
+                    file,
+                    Arc::clone(&held.footer),
+                ));
                 self.held = Some(held);
             }
         }
@@ -9562,7 +9572,7 @@ pub(crate) mod tests {
                 column_cache::DecodedColumnCache,
                 covered_agg::prepare_aggregate_inputs,
                 read_ahead::{
-                    PAGE_READ_THROUGH_BYTES, file_pruning, fixture, parsed_file_schema,
+                    PAGE_READ_THROUGH_BYTES, ScanFilter, file_pruning, fixture, parsed_file_schema,
                     statistics_pruned,
                 },
                 sql::sql_session_context,
@@ -11802,6 +11812,24 @@ pub(crate) mod tests {
         top_k_from: Option<i64>,
     }
 
+    impl ScanShape {
+        /// A one-partition scan of every row and column, cold.
+        fn every(name: &'static str) -> Self {
+            Self {
+                name,
+                projection: None,
+                filter: None,
+                row_filter: false,
+                plan: None,
+                partitions: 1,
+                cached_row_groups: Vec::new(),
+                limit: None,
+                top_k: None,
+                top_k_from: None,
+            }
+        }
+    }
+
     /// What one scan returned and cost.
     #[derive(Debug)]
     struct ScanRun {
@@ -11888,6 +11916,8 @@ pub(crate) mod tests {
     /// groups keeps every row again: the file's last two are read after the
     /// jump.
     const TOP_K_FROM_ROW_GROUP: usize = fixture::GROUPS - 2;
+    /// Row groups whose `b` the text-statistics test's filter keeps.
+    const TEXT_KEPT_ROW_GROUPS: i64 = 3;
     /// Random shapes the randomized contract test checks.
     const RANDOM_SHAPES: u64 = 48;
     /// Rows per row group and per page of the random test's files: row groups
@@ -12007,7 +12037,12 @@ pub(crate) mod tests {
         };
         if let Some((predicate, row_filter)) = predicate {
             // The way the meter hands it over when the scan runs.
-            read_ahead_state.set_predicate(Arc::clone(&predicate), None);
+            let scan_filter = if row_filter {
+                ScanFilter::RowFilter
+            } else {
+                ScanFilter::PruneOnly
+            };
+            read_ahead_state.set_predicate(Arc::clone(&predicate), None, scan_filter);
             parquet = parquet
                 .with_predicate(predicate)
                 .with_pushdown_filters(row_filter)
@@ -12084,11 +12119,11 @@ pub(crate) mod tests {
     async fn read_ahead_fetches_only_what_the_scan_would_through_the_cache() {
         // Each shape below is scanned twice, read-ahead off and on, through
         // DataFusion's own opener and the real disk cache:
-        //  - the rows must match;
-        //  - the bytes downloaded must match, within the cache's own slack,
-        //    except that a LIMIT shape may fetch up to twice the bytes and
-        //    the top-k shape one cache window more;
-        //  - the GETs must not grow beyond `GET_SLACK`, or for a LIMIT shape
+        //  - The rows must match.
+        //  - The bytes downloaded must not exceed the scan's own, within the
+        //    cache's slack. A LIMIT shape may fetch up to twice the bytes, and
+        //    the top-k shape one cache window more.
+        //  - The GETs must not grow beyond `GET_SLACK`, or for a LIMIT shape
         //    beyond twice the GETs plus `GET_SLACK`.
         // This test pins that read-ahead downloads nothing the scan wouldn't,
         // except what a scan that stops early leaves unread.
@@ -12104,18 +12139,7 @@ pub(crate) mod tests {
                 RowSelector::select(100),
             ]),
         );
-        let every = |name| ScanShape {
-            name,
-            projection: None,
-            filter: None,
-            row_filter: false,
-            plan: None,
-            partitions: 1,
-            cached_row_groups: Vec::new(),
-            limit: None,
-            top_k: None,
-            top_k_from: None,
-        };
+        let every = ScanShape::every;
         let shapes = [
             every("every column"),
             ScanShape {
@@ -12205,10 +12229,12 @@ pub(crate) mod tests {
                         "{name}: GETs: {on:?} vs {off:?}"
                     );
                 }
+                // No more bytes than the scan alone, maybe fewer: its short
+                // reads of a narrowed row group each round up to a window.
                 (None, None) => {
                     assert!(
-                        on.fetched.abs_diff(off.fetched) <= partition_slack(shape.partitions),
-                        "{name}: same bytes from storage: {on:?} vs {off:?}"
+                        on.fetched <= off.fetched + partition_slack(shape.partitions),
+                        "{name}: no more bytes from storage: {on:?} vs {off:?}"
                     );
                     assert!(
                         on.gets <= off.gets + GET_SLACK,
@@ -12428,6 +12454,37 @@ pub(crate) mod tests {
             limit: None,
             top_k: None,
             top_k_from: None,
+        };
+        let (off, _) = scan_through_the_cache(false, &shape, &file, GET_LATENCY).await;
+        let (on, held) = scan_through_the_cache(true, &shape, &file, GET_LATENCY).await;
+        assert_eq!(
+            on.answer_and_bytes(),
+            off.answer_and_bytes(),
+            "same rows and bytes"
+        );
+        assert!(on.gets <= off.gets + GET_SLACK, "GETs: {on:?} vs {off:?}");
+        assert!(held > 0, "reads ahead");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_ahead_skips_the_row_groups_text_statistics_rule_out() {
+        // The filter is `(b < x OR a >= y) AND a < z`:
+        //  - x keeps row groups 0-2 by `b`'s min/max, y the last by `a`'s;
+        //  - the page index can't narrow an OR across columns;
+        //  - z narrows the last row group's pages.
+        // This test pins read-ahead downloading none of row groups 3-6.
+        let file = fixture::wide_file(WIDE_ROWS_PER_GROUP, WIDE_PAGE_ROWS);
+        let row_group = WIDE_ROWS_PER_GROUP as i64;
+        let last = (fixture::GROUPS - 1) as i64 * row_group;
+        let x = format!("{:016x}", TEXT_KEPT_ROW_GROUPS * row_group);
+        let shape = ScanShape {
+            filter: Some(
+                col("b")
+                    .lt(lit(x))
+                    .or(col("a").gt_eq(lit(last)))
+                    .and(col("a").lt(lit(last + row_group / 2))),
+            ),
+            ..ScanShape::every("an OR on text and int")
         };
         let (off, _) = scan_through_the_cache(false, &shape, &file, GET_LATENCY).await;
         let (on, held) = scan_through_the_cache(true, &shape, &file, GET_LATENCY).await;
