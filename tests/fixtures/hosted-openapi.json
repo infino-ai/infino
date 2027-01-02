@@ -1498,7 +1498,7 @@
         },
         "responses": {
           "200": {
-            "description": "Every join among the named tables, each as the two sides and the `ON` clause to write (`logs.instance_id = issues.instance_id`, `split_part(code.path, '/', 1) = issues.project`), with the share of the referencing side's values found on the other side and whether a statement counted it. The first call over a pair counts its joins on the data (the estimates from samples of the tables' values, and the joins the deployment's model proposes from the two cards, each measured by a statement) and records the verdict; later calls over the pair read it back while both tables stand as they were counted. `pairs` is the pairs the tables make, `counted` how many this call measured, `model_tokens` the tokens the proposing model used, the count this call's inference was billed on. What the inference was billed is in the `x-infino-inference-nanodollars` response header, 0 when no model ran.",
+            "description": "Every join among the named tables, each as the two sides and the `ON` clause to write (`logs.instance_id = issues.instance_id`, `split_part(code.path, '/', 1) = issues.project`), with the share of the referencing side's values found on the other side and whether a statement counted it. The first call over a pair counts its joins on the data (the estimates from samples of the tables' values, and the joins the deployment's model proposes from the two cards, each measured by a statement) and records the verdict; later calls over the pair read it back while both tables stand as they were counted. `pairs` is the pairs the tables make, `counted` how many this call measured, `unanswered` the pairs whose joins this call could not find because the proposing model failed on them (none of their joins is listed and nothing is recorded; call again later), `model_tokens` the tokens the proposing model used, the count this call's inference was billed on. What the inference was billed is in the `x-infino-inference-nanodollars` response header, 0 when no model ran.",
             "headers": {
               "x-infino-inference-nanodollars": {
                 "schema": {
@@ -2587,6 +2587,17 @@
             },
             "description": "The columns this vector column's embedding is made from: the text a\nsearch by meaning over it matches against. On a vector column only;\nabsent on a card built before the field, and on a vector column\nwith no record of its source."
           },
+          "family": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FamilyCard",
+                "description": "For a column a load folded from a family of header fields keyed by\nid (pages, features, an app's metadata) or kept whole as a map of\nflags: what it holds, the ids it is keyed by and how to read one.\nEach row's value is a JSON object, never text to quote, so the column\ncarries no statistics of its own. Absent on every other column."
+              }
+            ]
+          },
           "format": {
             "type": [
               "string",
@@ -2597,6 +2608,17 @@
           "index": {
             "type": "string",
             "description": "The index role: `scalar` (filter, group, aggregate in SQL), `fts` (a\ntext column that carries a BM25 index, searchable through the search\nfunctions), or `vector` (a fixed-size float list, the embedding column,\nreachable only through vector search). A text column without an index\nis a `scalar`, with statistics like any other."
+          },
+          "json_paths": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/JsonPathsCard",
+                "description": "For a column of JSON documents indexed by path: every field its\ndocuments hold, each with its type, the share of documents holding\nit, its least and greatest value, the SQL that reads it and the name\nthe search functions take for it. Each row's value is a whole\ndocument, so a field is read with the JSON functions, never by a\ncolumn of its own. Absent on every other column."
+              }
+            ]
           },
           "kinds": {
             "type": "array",
@@ -2630,6 +2652,13 @@
           "name": {
             "type": "string",
             "description": "The column name."
+          },
+          "read": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an entry that is a field of a column of JSON documents, not a\nstored column: the SQL that reads the field, used wherever a column\nname would go. The entry is named by the name the search functions\ntake for the field (`pollresponse.answer.comment`). Absent on a\nstored column."
           },
           "references": {
             "oneOf": [
@@ -2717,6 +2746,13 @@
           "kind": {
             "$ref": "#/components/schemas/SketchKind",
             "description": "What was sampled: the values, or an expression over them."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a field of a column of JSON documents, the field's path as its\ncard entry writes it: the values sampled are the field's `read`, not\nthe column's."
           }
         }
       },
@@ -3268,6 +3304,13 @@
           "description": {
             "type": "string",
             "description": "What system produces the data, what each row captures, what questions\nit answers: a few sentences grounded in the columns and samples."
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The dataset's rules this table is given, word for word: what its\ndata cannot say about itself (how its rows are counted, what its\nflags exclude, which columns are not what their names suggest).\nAttached when the card is served, from the table's documentation and\nthe deployment's own file; never stored."
           }
         }
       },
@@ -3399,6 +3442,36 @@
           }
         },
         "additionalProperties": false
+      },
+      "DocumentedRule": {
+        "type": "object",
+        "description": "A rule for counting a table right, read from the documentation that\nshipped with its data.",
+        "required": [
+          "topic",
+          "rule",
+          "quotes"
+        ],
+        "properties": {
+          "quotes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The passages of the documentation the rule rests on, each found there."
+          },
+          "rule": {
+            "type": "string",
+            "description": "What to do in a query."
+          },
+          "source": {
+            "type": "string",
+            "description": "The documentation file its first passage is found in, by the path the\nsource names it with; empty where no one file holds it whole."
+          },
+          "topic": {
+            "type": "string",
+            "description": "What the rule is about: `excluded`, `metrics`, `activity`,\n`duplicates`, `dates` or `states`. A deployment's rule of this id\ntakes the place of the documentation's."
+          }
+        }
       },
       "DropTableRequest": {
         "type": "object",
@@ -3556,6 +3629,93 @@
           "name",
           "query"
         ]
+      },
+      "FamilyCard": {
+        "type": "object",
+        "description": "What a folded column holds: a column's `family`.",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "counted_from": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When each id's `rows` were counted over a sample of the table rather\nthan the whole of it: how many rows the sample held. A table past the\ncard's exact-count ceiling is sampled, so its counts rank the ids\nrather than count them, and a flag map's ids are the ones the sample\nholds; a family with layouts still lists every id its layouts\ndeclare. Absent when the whole table was counted.",
+            "minimum": 0
+          },
+          "ids": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "How many distinct ids the column is keyed by. Absent on a layout\ncolumn; when the ids could not be read (the field-layout list or the\ncount failed); and for a flag map counted over a sample, which lists\nonly the ids the sample held. The column is still described and read\nas `query` says, and `query` says which of these it is, never a\nsubset passed off as all of the ids.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "`flags`: a JSON object of flags keyed by id, holding only the ids a\nrow sets (`true`) or leaves unknown (`null`). `values`: a JSON object\nof values keyed by id, then by field. `layout`: the id of the field\nlist a row's file declared under the family in `of`, internal to\ntelling a flag that was false from one the file did not have; never\na value to filter or group on. `mirrors`: a column of JSON documents\nwhose paths repeat header columns; `query` says which column holds a\nrepeated path, and the column is still profiled as JSON."
+          },
+          "layout_column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "On a family column, the column naming each row's field list; on a\nlayout column, the family column it belongs to."
+          },
+          "listed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FamilyId"
+            },
+            "description": "Every id, the most rows first: each one the layouts declare and each\none a row holds, none left out. The stored card carries them all; a\nprompt carries the count and reaches an id through the column\nlookup (`describe_columns` with `<column>/<id>`), which lists the\nids a pattern matches."
+          },
+          "query": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How to read one id, as SQL over this column: a flag set is\n`json_get_bool(<column>, '<id>') = true`; a value is\n`json_get_str(<column>, '<id>', '<field>')`. Absent on a layout\ncolumn. Whether a row's file left a flag unset is each listed id's\nown `not_set`."
+          }
+        }
+      },
+      "FamilyId": {
+        "type": "object",
+        "description": "One id of a folded column: an entry of its family's `listed`.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "In a family of values, the fields the layouts declare under the id\n(an app's `lastvisit`), each read as\n`json_get_str(<column>, '<id>', '<field>')`. Empty for a flag."
+          },
+          "id": {
+            "type": "string",
+            "description": "The id, as the row's JSON object keys it: a flag, or in a family of\nvalues, an app (`json_get_str(<column>, '<id>', '<field>')`)."
+          },
+          "not_set": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SQL true on the rows that could have set the flag and did not: for a\nfamily with layouts, the rows whose file declared the id (a row of a\nfile that did not declare it holds no key for it either, and is not\none of them); for a flag map, the rows holding the map. Absent for a\nfamily of values, an id no layout declares, and where the layouts\nthat declare the id are too many to name in a card. A false flag is never stored, so\n`json_get_bool(<column>, '<id>') = false` matches no row."
+          },
+          "rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Rows holding the id when the card was built - set, or for a flag a\nfile did not know, null - over the whole table, or over the sample\nthe family's `counted_from` names. 0 for an id a layout declares and\nno row of the whole table holds; absent for one the sample held no\nrow of, which rows past the sample may hold.",
+            "minimum": 0
+          }
+        }
       },
       "FindRequest": {
         "type": "object",
@@ -4136,6 +4296,13 @@
             "type": "boolean",
             "description": "Always `true`: a load that would not be accepted is answered with\nits refusal instead."
           },
+          "docs_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a documentation file the request names could not be read, as\nthe load's status would say it; the load is accepted without it."
+          },
           "job": {
             "type": "string",
             "description": "The name the load would have."
@@ -4246,6 +4413,33 @@
               "type": "string"
             },
             "description": "The text columns whose values are joined into the text that is\nembedded for each row."
+          }
+        },
+        "additionalProperties": false
+      },
+      "HydrateFoldFamilies": {
+        "type": "object",
+        "description": "Fold each ID-keyed family of a file's header fields (`Page/<id>`, `Feature/<id>`, `.auto_<app>.<field>`) into one JSON column, beside a column naming the family's field list; keep a `map` field of flags alone, and each nested map of flags named in `flag_maps`, as one JSON column; and promote a field of a `mirrors` column that a header column of the same kind of value repeats only in the rows whose header is null. On by default; `no_fold` turns it off.",
+        "properties": {
+          "flag_maps": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "Maps of flags nested in a JSON column, each as its path of keys from\nthe column's source name:\n`[[\"AgentTraceContent\", \"raw\", \"settings\", \"featureFlags\"]]`. Each is\nkept as one column, as a top-level map of flags is: a row's object\nwithout its false flags, with a `pattern` text index on the ids it\nholds, rather than a column per flag. A path the table already holds\ncolumns under keeps them. A path of one name (`[[\"SegmentFlags\"]]`)\nnames a top-level `map` field, kept whole even when the rows the load\nsamples hold none of its values, and opened only when one of them is\nnot a flag."
+          },
+          "mirrors": {
+            "type": "object",
+            "description": "JSON columns that repeat a family of header fields, by source name,\neach with the family's prefix: `{\"PollResponse\": \"property/\"}`. A\npath `k` of such a column (its keys joined with `/`) that the load's\nheader field `<prefix>k` repeats with the same kind of value (text,\nor the same type) is promoted only in the rows whose header is null,\nand gets no column when the header has it in every row: the whole\nfield is `COALESCE(<prefix>k column, <column>_k)`. Any other path is\npromoted as usual.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         },
         "additionalProperties": false
@@ -4394,6 +4588,14 @@
           "synced",
           "failed",
           "unknown"
+        ]
+      },
+      "HydrateJsonMode": {
+        "type": "string",
+        "description": "How a column of JSON documents is stored. `promote` (the default): every field the documents hold becomes a column of its own, beside the documents column. `paths`: the documents column is the only column of its documents; it is indexed by path, and each data file keeps the values of its most common paths typed, so `json_get_str`, `json_get_int`, `json_get_float`, `json_get_bool` and `json_contains` on it read the index or the typed values instead of parsing every document. A map of flags `fold_families` keeps whole is still its own column. A load into a table that stands stores documents as that table's load did; a `paths` load that brings documents into a table that promotes them is refused, and the table is dropped and loaded again to store them by path.",
+        "enum": [
+          "promote",
+          "paths"
         ]
       },
       "HydrateNotify": {
@@ -4717,6 +4919,17 @@
             "description": "Texts of the row group being embedded now that the embedding model\nhas answered for, not yet committed; zero at each commit. What moves\nbetween commits, so a load embedding long text for hours is seen to\nbe working.",
             "minimum": 0
           },
+          "fields_past_cap": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The fields of the source's documents the load read that got no\ncolumn of their own, by path: the table holds as many columns as its\ncap admits, so their values stay in the column they were read from,\nwhich is indexed and embedded whole. The parts' together, each once,\nthe first 64 by path; absent while every field fits."
+          },
+          "fields_past_cap_more": {
+            "type": "boolean",
+            "description": "Whether more fields are past the cap than `fields_past_cap` names."
+          },
           "incomplete_count": {
             "type": "integer",
             "description": "How many source files are incomplete, all of them.",
@@ -4841,7 +5054,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Documentation files to read for the table's context, beyond the ones\nfound under the source itself: object keys in the same root as the\nsource (the database's root for a `prefix` source, the bucket for a\n`bucket` one), each read whatever its name. For a data dictionary\nseveral tables share, kept beside their prefixes rather than copied\nunder each."
+            "description": "Documentation files to read for the table's context, beyond the ones\nfound under the source itself: object keys in the same root as the\nsource (the database's root for a `prefix` source, the bucket for a\n`bucket` one), each read whatever its name. For a data dictionary\nseveral tables share, kept beside their prefixes rather than copied\nunder each. One outside a bucket source's prefix is read with a\ncredential of its own, as the account's reader or on\nproof that the account owns a folder holding it. A file named here that cannot be read\ndoes not refuse the load: the table is described by the files that\nwere read, and the status names the file and why in `docs_error`.\nWith `sync`, each pass reads them again, so an edit reaches the table\nand a file that could not be read is picked up once it can."
           },
           "dry_run": {
             "type": "boolean",
@@ -4858,6 +5071,17 @@
               }
             ]
           },
+          "fold_families": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HydrateFoldFamilies",
+                "description": "Fold each family of a file's header fields whose names the\ndata makes - one field per id - into one column, rather than a column\nper field: `Page/<id>` and `Feature/<id>` (with anything below an id,\n`Page/<id>/parameter/<name>`), keyed by the name below the family,\nand `.auto_<app>.<field>`, folded into `.auto` as an object per app.\nA family's column holds each row's values that are not the default -\nfalse for a flag, null or an empty string for anything else - as a\nJSON object, read\nwith the JSON functions (`json_get_bool`, `json_get_str`, ...). A\nflag is in one of three states: set, `\"<id>\": true`\n(`json_get_bool(column, '<id>') = true`); null, `\"<id>\": null`; and\nfalse, left out of the object. Beside it, `<family>_layout` names the\nlist of the family's fields the row's file declared, which tells a\nflag that was false from one the file did not have. Every other field stays a\ncolumn of its own, however many share a prefix: properties and named\nmetadata are read by name. A `map` field whose values are flags alone\n(an object of booleans keyed by id) is kept as its one JSON column\ntoo, rather than opened into a column per key, its false flags left\nout. No embedding is inferred on a folded column or a flag map, and\nno text index on `.auto`. `Page`, `Feature` and each flag map get a\ntext index with the `pattern` analyzer (unless `no_fts`), whose words\nare the ids a row holds: find a flag's rows with a text match on its\nid, which narrows to the rows that set it or leave it null, then\n`json_get_bool(column, '<id>') = true` for the exact answer. The\nanalyzer lowercases, so ids that differ only in case match each\nother, and it splits an id at characters outside `[A-Za-z0-9_]`\n(`a-b` is `a`, `b`), so match every word of such an id: the exact\ncheck removes the extra rows either brings. The header families are\nread only from formats whose files carry such a header; `mirrors` and\n`flag_maps` from any format. On by default: absent, a load folds as\n`{}` asks, unless\n`no_fold` says otherwise. A load into a table that stands folds\nexactly when that table's load did, judged\nby the marks its schema carries, whatever the request says."
+              }
+            ]
+          },
           "format": {
             "$ref": "#/components/schemas/HydrateFormat",
             "description": "The format the source files are written in; `parquet` when left out."
@@ -4869,9 +5093,34 @@
             },
             "description": "The full-text indexes to build, one per column named. Absent, every\ntext column is indexed; `no_fts` builds none."
           },
+          "fts_add": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HydrateFts"
+            },
+            "description": "Full-text indexes to build beside the ones the load picks itself\n(by source or table name): a column the load would leave unindexed\nis indexed, and one it would index takes the analyzer named here.\nRefused with `fts` or `no_fts`, which settle the indexes whole, and\non a table that stands, whose indexes are its own."
+          },
+          "fts_skip": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Columns the load leaves unindexed although it would pick them\nitself (by source or table name). Refused with `fts` or `no_fts`,\nwith a column also in `fts_add`, and on a table that stands."
+          },
           "if_exists": {
             "$ref": "#/components/schemas/HydrateIfExists",
             "description": "What to do when the table already exists; `refuse` when absent."
+          },
+          "json_mode": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/HydrateJsonMode",
+                "description": "How a column of JSON documents is stored: `promote` (absent) gives\nevery field a column of its own; `paths` keeps the documents column\nalone, indexed by path and with its common paths typed, and read with\nthe JSON functions. A load into a table that stands stores documents\nas that table's load did, judged by the marks its schema carries; a\n`paths` load that brings documents into a table that promotes them\nis refused, and the table is dropped and loaded again to store them\nby path."
+              }
+            ]
           },
           "key_patterns": {
             "type": "array",
@@ -4883,6 +5132,10 @@
           "no_embed": {
             "type": "boolean",
             "description": "Build no embedding column even when a text column would take one."
+          },
+          "no_fold": {
+            "type": "boolean",
+            "description": "Fold nothing: every header field and every JSON key is a column of\nits own, as before folding existed. Refused beside `fold_families`."
           },
           "no_fts": {
             "type": "boolean",
@@ -5159,12 +5412,19 @@
           "updated_ms"
         ],
         "properties": {
+          "docs_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a documentation file the request names could not be read, at\nadmission or by the last sync pass. The load goes on without it and\nthe table is described by what was read. Absent once the files are\nread."
+          },
           "error": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Why the load failed or stopped, or what it is waiting for; absent\nwhen there is nothing to say."
+            "description": "Why the load failed or stopped, or what it is waiting for; absent\nwhen there is nothing to say. A documentation file that could not be\nread is not said here but in `docs_error`."
           },
           "host": {
             "$ref": "#/components/schemas/HydrateHostView",
@@ -5712,7 +5972,7 @@
         "properties": {
           "counted": {
             "type": "integer",
-            "description": "Pairs counted on the data by this call; the rest were read back from\nan earlier count.",
+            "description": "Pairs counted on the data by this call; the rest were read back from\nan earlier count, or are `unanswered`.",
             "minimum": 0
           },
           "joins": {
@@ -5731,6 +5991,110 @@
           "pairs": {
             "type": "integer",
             "description": "Pairs of tables the request spans.",
+            "minimum": 0
+          },
+          "unanswered": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "Pairs this call could not answer, each named by its two tables: the\nmodel that proposes joins failed on them, so none of their joins is\nlisted and nothing was recorded for them; a later call asks the model\nagain. Absent when every pair was answered."
+          }
+        }
+      },
+      "JsonPathCard": {
+        "type": "object",
+        "description": "One field of a column of JSON documents: an entry of its `listed`.",
+        "required": [
+          "path",
+          "type",
+          "share",
+          "read",
+          "search"
+        ],
+        "properties": {
+          "distinct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Distinct values at the field, exact or estimated as a column's are."
+          },
+          "examples": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The field's least and greatest value, as text, each cut to the\nlength a card quotes a value to: of its numbers for an `int` or a\n`float`, of its strings for a `str`. Empty for a `bool` and for\n`text`."
+          },
+          "path": {
+            "type": "string",
+            "description": "The field's path as the JSON functions take it after the column: its\nkeys, outermost first, as SQL string literals (`'answer', 'score'`)."
+          },
+          "read": {
+            "type": "string",
+            "description": "SQL reading the field's value: the getter of its type, and for\n`text` the string or any other value's JSON text."
+          },
+          "rows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows holding a value at the field, as a column's `count` is.",
+            "minimum": 0
+          },
+          "search": {
+            "type": "string",
+            "description": "The name `bm25_search`, `token_match` and `exact_match` take as the\ncolumn to search this field's words: the column, then the field's\npath as the path index writes it (`pollresponse.answer.comment`)."
+          },
+          "share": {
+            "type": "number",
+            "format": "double",
+            "description": "The share of the column's documents holding the field, 0 to 1."
+          },
+          "top_values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The field's most frequent values, most rows first, when it has no\nmore distinct values than a category, as a column's are."
+          },
+          "type": {
+            "type": "string",
+            "description": "The field's type, as a load that gives each field a column of its\nown types the column: `int`, `float` (numbers some of which have a\nfraction), `bool`, `str` (strings alone), or `text` (strings, arrays,\nor numbers and flags beside each other, each value read as its\ntext)."
+          }
+        }
+      },
+      "JsonPathsCard": {
+        "type": "object",
+        "description": "The fields of a column of JSON documents: a column's `json_paths`.",
+        "required": [
+          "documents",
+          "paths"
+        ],
+        "properties": {
+          "documents": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The column's rows holding a document. `share` is a share of these.",
+            "minimum": 0
+          },
+          "listed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JsonPathCard"
+            },
+            "description": "Every field, the most documents first."
+          },
+          "no_field_search": {
+            "type": "boolean",
+            "description": "Whether some of the column's superfiles keep no path dictionary the\nengine reads (written before it kept one, or not declared to keep\ntyped paths): their fields are listed from the path index, as text,\nand the engine searches no field of the column by its `search` name\nuntil those superfiles are rewritten. SQL reads each field by its\n`read` either way."
+          },
+          "paths": {
+            "type": "integer",
+            "description": "The distinct paths the documents hold: the fields `listed`, and the\npaths that are no field (an object's or a null's alone, a path\ninside an array, a path through a key of digits alone or of one\ncharacter).",
             "minimum": 0
           }
         }
@@ -6755,27 +7119,6 @@
         },
         "additionalProperties": false
       },
-      "SyncMark": {
-        "type": "object",
-        "description": "Where a synced table stood when its card was last found describing it:\nits live row count, and the highest file number its sync had given.",
-        "required": [
-          "rows",
-          "last_file_no"
-        ],
-        "properties": {
-          "last_file_no": {
-            "type": "integer",
-            "format": "int32",
-            "description": "The highest file number the table's sync had given at that time.",
-            "minimum": 0
-          },
-          "rows": {
-            "type": "integer",
-            "format": "int64",
-            "description": "The table's live row count at that time."
-          }
-        }
-      },
       "TableCard": {
         "type": "object",
         "description": "One table's card: what the table holds, described for a model about to\nquery it.",
@@ -6796,6 +7139,13 @@
                 "description": "What the table is about, written once by the enrichment model.\nAbsent on the lean tier."
               }
             ]
+          },
+          "documented_rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DocumentedRule"
+            },
+            "description": "The rules the table's own documentation gives for counting it right,\nwith the passages they rest on. On a card as it is served they are in\nthe data source's `rules` instead, with the ones written by hand."
           },
           "graph": {
             "oneOf": [
@@ -6821,6 +7171,20 @@
               "null"
             ],
             "description": "The column that says what kind of record each row is, when the\ntable mixes kinds: an event log's event name, a ledger's entry type.\nFound on the data: of the text columns that hold a short value in\nevery row and take few distinct ones, the one whose values best\npredict which of the table's other columns a row holds a value in.\nEach column's `kinds` counts its rows by this column's values.\nAbsent when no column predicts that, and on a table whose every\ncolumn holds a value in every row."
+          },
+          "link_column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The column holding each row's own link: a text column whose every\nvalue is an `http://` or `https://` address - a message's permalink,\na page's URL - a different one in each row, or, where a load split\neach item into numbered pieces, a different one for each item, shared\nby its pieces alone. An answer cites a row by it, as a link a reader\ncan follow, and the citation pass checks an answer's links against\nit. Found on the values, never the name. Absent when no column is\nthat."
+          },
+          "link_piece_column": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where an item's pieces share its link, the integer column numbering\nthem from 0, so the pieces of one link read in their order make up\nthe item. Absent when each row's link is its own, and when no column\nis the link column."
           },
           "rows": {
             "type": "integer",
@@ -6912,6 +7276,15 @@
             "description": "Reserved; always absent.",
             "minimum": 0
           },
+          "passes_read_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix epoch milliseconds when the latest sync pass that a later look\nlet the card stand on ended; absent until a look does. A pass that\nended by then is not counted again.",
+            "minimum": 0
+          },
           "scanned_ms": {
             "type": [
               "integer",
@@ -6937,17 +7310,6 @@
             "format": "int64",
             "description": "The table's footprint on storage in bytes when the card was built,\nindexes included. Not the bytes billed: that is the response's\n`logical_bytes`.",
             "minimum": 0
-          },
-          "sync_mark": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SyncMark",
-                "description": "Where the table's sync stood when this card was last found\ndescribing it: what the next sync pass is checked against to tell\nwhether it is the only change since. Absent for a table no sync\nkeeps, and on a record written before the field."
-              }
-            ]
           },
           "tier": {
             "$ref": "#/components/schemas/CardTier",
