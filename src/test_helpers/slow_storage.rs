@@ -33,7 +33,7 @@ use object_store::MultipartUpload;
 use tokio::{sync::watch, time::sleep};
 
 use crate::{
-    runtime_metrics::io::UsageMeter,
+    runtime_metrics::io::{UsageMeter, io_is_background},
     storage::{ObjectMeta, StorageError, StorageProvider},
 };
 
@@ -97,6 +97,23 @@ impl SlowStorage {
     /// Reads started so far, finished or not.
     pub fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    /// Reads the queries started so far, leaving out background downloads.
+    pub fn query_reads(&self) -> usize {
+        self.log()
+            .iter()
+            .filter(|event| event.started && !event.background)
+            .count()
+    }
+
+    /// The most background reads any one object had.
+    pub fn most_background_reads_of_an_object(&self) -> usize {
+        let mut reads: HashMap<String, usize> = HashMap::new();
+        for event in self.log().iter().filter(|event| event.background) {
+            *reads.entry(event.uri.clone()).or_default() += 1;
+        }
+        reads.into_values().max().unwrap_or(0)
     }
 
     /// Reads started so far on an object whose path contains `fragment`.
@@ -242,6 +259,7 @@ impl SlowStorage {
         self.log().push(ReadEvent {
             uri: uri.to_owned(),
             started: true,
+            background: io_is_background(),
             range,
         });
         self.reads.fetch_add(1, Ordering::SeqCst);
@@ -258,6 +276,8 @@ impl SlowStorage {
 struct ReadEvent {
     uri: String,
     started: bool,
+    /// Whether the read that started is a background download's, by the engine's own mark.
+    background: bool,
     /// The bytes a range read started for; `None` for a whole read and for a
     /// finish.
     range: Option<Range<u64>>,
@@ -275,6 +295,7 @@ impl Drop for InFlight<'_> {
         self.storage.log().push(ReadEvent {
             uri: mem::take(&mut self.uri),
             started: false,
+            background: false,
             range: None,
         });
     }

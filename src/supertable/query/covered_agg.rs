@@ -145,6 +145,9 @@ use crate::{
 /// as planned.
 pub(crate) const TERM_COUNTS_MIN_ROWS_PER_TERM: u64 = 16;
 
+/// The function that drops a list's repeated elements.
+const ARRAY_DISTINCT: &str = "array_distinct";
+
 /// The memory table a grouping answered from term counts reads.
 pub(crate) const TERM_COUNTS_TABLE: &str = "__term_counts";
 
@@ -294,6 +297,7 @@ pub(crate) async fn prepare_aggregate_inputs(
     // those, so only such a plan pays for the dry run below.
     let mut grouped: Vec<String> = Vec::new();
     let mut scanned: Vec<Arc<dyn TableSource>> = Vec::new();
+    let mut elements: Vec<(SupertableProvider, String)> = Vec::new();
     plan.apply_with_subqueries(|node| {
         if let Some(column) = single_grouped_column(node) {
             grouped.push(column.to_string());
@@ -302,6 +306,13 @@ pub(crate) async fn prepare_aggregate_inputs(
             && supertable_provider(&scan.source).is_some()
         {
             scanned.push(Arc::clone(&scan.source));
+        }
+        if let LogicalPlan::Aggregate(agg) = node
+            && let Some((scan, column)) = grouped_elements(agg)
+            && let Some(provider) = provider_of(scan)
+            && is_keyword_list(provider.manifest(), column)
+        {
+            elements.push((provider.share(), column.to_string()));
         }
         if let LogicalPlan::Aggregate(agg) = node
             && let Some(scan) = aggregated_scan(agg)
@@ -316,6 +327,9 @@ pub(crate) async fn prepare_aggregate_inputs(
         Ok(TreeNodeRecursion::Continue)
     })
     .map_err(QueryError::DataFusion)?;
+    for (provider, column) in elements {
+        keep_element_counts(&provider, &column).await;
+    }
     // The dry run costs about what a small grouping does, so it runs for
     // term counts only when a grouped `keyword` column would read them. Only
     // the grouped columns are looked up: a wide table holds hundreds of
@@ -518,6 +532,23 @@ async fn keep_term_counts(provider: &SupertableProvider, state: &SessionState, c
     }
 }
 
+/// [`keep_term_counts`] for a `keyword` column of lists, whose terms are the
+/// lists' elements (see [`grouped_elements`]).
+async fn keep_element_counts(provider: &SupertableProvider, column: &str) {
+    drop(provider.take_term_counts(column));
+    if !term_counts_worth_reading(provider.manifest(), column) {
+        return;
+    }
+    let Some(reader) = provider.reader() else {
+        return;
+    };
+    match reader.element_counts(provider, column).await {
+        Ok(Some(counts)) => provider.keep_term_counts(column, counts),
+        Ok(None) => debug!(column, "element counts declined: the lists are read"),
+        Err(error) => debug!(%error, column, "element counts unread: the lists are read"),
+    }
+}
+
 /// Whether a grouping of `column` would be answered from its term counts:
 /// the statistics do not answer it, and the counts cost less than a scan
 /// (see [`term_counts_worth_reading`]).
@@ -537,6 +568,101 @@ pub(crate) fn is_keyword_column(manifest: &ManifestSnapshot, column: &str) -> bo
         && schema
             .field_named(column)
             .is_some_and(|field| !is_string_list(&field.data_type))
+}
+
+/// Whether `column` is a list of strings indexed by the `keyword` analyzer,
+/// which holds each element as one term.
+pub(crate) fn is_keyword_list(manifest: &ManifestSnapshot, column: &str) -> bool {
+    let schema = manifest.table_schema();
+    schema.fts_analyzer_for(column) == Some(Analyzer::Keyword)
+        && schema
+            .field_named(column)
+            .is_some_and(|field| is_string_list(&field.data_type))
+}
+
+/// The superfiles whose terms count the rows holding each element of `column`,
+/// a `keyword` list, each with the column's name in it. `None` when the
+/// manifest is not fully loaded, a superfile may have deleted rows or does not
+/// say which columns it holds, or one that holds the column does not index it.
+pub(crate) fn element_count_files(
+    provider: &SupertableProvider,
+    column: &str,
+) -> Option<Vec<(Arc<SuperfileEntry>, String)>> {
+    let manifest = provider.manifest();
+    let superfiles = manifest.complete_flat_superfiles()?;
+    if !is_keyword_list(manifest, column)
+        || !counts_describe_column(manifest, column, superfiles)
+        || provider.may_have_deletes()
+    {
+        return None;
+    }
+    let id = manifest.field_id(column)?;
+    superfiles
+        .iter()
+        .filter(|entry| !file_lacks_column(entry, id))
+        .map(|entry| {
+            let stored = entry.physical_schema.as_ref()?.column_by_id(id)?;
+            entry.fts_summary.get(&id)?;
+            Some((Arc::clone(entry), stored.name.to_string()))
+        })
+        .collect()
+}
+
+/// The scan and the list column of `agg`, when it counts how many rows of a
+/// whole table hold each element of a list: `COUNT(*)` by the values of
+/// `unnest(array_distinct(column))`.
+///
+/// ```text
+/// Aggregate(group by element, COUNT(*))
+///   └─ [Projection | SubqueryAlias]*
+///        └─ Unnest(list), a null list giving no row
+///             └─ Projection(array_distinct(column) AS list)
+///                  └─ TableScan
+/// ```
+fn grouped_elements(agg: &Aggregate) -> Option<(&TableScan, &str)> {
+    if parse_aggregates(&agg.aggr_expr)?.as_slice() != [AggKind::CountStar] {
+        return None;
+    }
+    let mut node = agg.input.as_ref();
+    let mut at = node.schema().maybe_index_of_column(grouping_column(agg)?)?;
+    let unnest = loop {
+        node = match node {
+            LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
+            LogicalPlan::Projection(projection) => {
+                let Expr::Column(inner) = unaliased(&projection.expr[at]) else {
+                    return None;
+                };
+                at = projection.input.schema().maybe_index_of_column(inner)?;
+                projection.input.as_ref()
+            }
+            LogicalPlan::Unnest(unnest) => break unnest,
+            _ => return None,
+        };
+    };
+    let [(list, unnested)] = unnest.list_type_columns.as_slice() else {
+        return None;
+    };
+    if unnest.dependency_indices.get(at) != Some(list)
+        || unnested.depth != 1
+        || !unnest.struct_type_columns.is_empty()
+        || unnest.options.preserve_nulls()
+    {
+        return None;
+    }
+    let LogicalPlan::Projection(lists) = unnest.input.as_ref() else {
+        return None;
+    };
+    let Expr::ScalarFunction(call) = unaliased(&lists.expr[*list]) else {
+        return None;
+    };
+    let [Expr::Column(column)] = call.args.as_slice() else {
+        return None;
+    };
+    if call.func.name() != ARRAY_DISTINCT {
+        return None;
+    }
+    let scan = peel_unfiltered_scan(&lists.input)?;
+    Some((scan, column.name.as_str()))
 }
 
 /// The one column `node` groups by, as the statement is written, before
@@ -716,6 +842,15 @@ fn try_rewrite_wanting(
     };
     if let Some(rewritten) = rewrite_grouped_count_from_value_counts(agg, requests)? {
         return Ok(Some(rewritten));
+    }
+    if let Some((scan, column)) = grouped_elements(agg)
+        && !requests.quiet
+        && let Some(provider) = provider_of(scan)
+        && is_keyword_list(provider.manifest(), column)
+    {
+        // No element is null, or the counts would not have been kept.
+        let counts = provider.take_term_counts(column);
+        return grouping_from_terms(agg, provider, true, true, counts);
     }
     if let Some(rewritten) = rewrite_grouped_count_from_postings(agg)? {
         return Ok(Some(rewritten));
@@ -2629,8 +2764,18 @@ pub(crate) async fn term_count_inputs(
     state: &SessionState,
     column: &str,
 ) -> Option<TermCountInputs> {
+    let superfiles = provider.manifest().complete_flat_superfiles()?;
+    term_count_inputs_of(provider, state, column, superfiles).await
+}
+
+/// [`term_count_inputs`] of `superfiles` alone.
+pub(crate) async fn term_count_inputs_of(
+    provider: &SupertableProvider,
+    state: &SessionState,
+    column: &str,
+    superfiles: &[Arc<SuperfileEntry>],
+) -> Option<TermCountInputs> {
     let manifest = provider.manifest();
-    let superfiles = manifest.complete_flat_superfiles()?;
     if !counts_describe_column(manifest, column, superfiles) {
         return None;
     }

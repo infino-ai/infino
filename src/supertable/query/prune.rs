@@ -754,6 +754,19 @@ pub(crate) async fn select_superfiles_with(
     Ok(kept)
 }
 
+/// The ids of the columns whose statistics `leaves` test, as the prune collects them.
+pub(crate) fn filter_columns(manifest: &ManifestSnapshot, leaves: &[PruneLeaf]) -> Vec<FieldId> {
+    let mut columns: Vec<FieldId> = Vec::new();
+    statistics_columns(leaves, &mut |column| {
+        if let Some(id) = manifest.field_id(column) {
+            columns.push(id);
+        }
+    });
+    columns.sort_unstable();
+    columns.dedup();
+    columns
+}
+
 /// Every column whose per-superfile scalar statistics `leaves` test,
 /// handed to `found`, the branches of an `OR` included. Term and prefix
 /// leaves read the term index and the text summaries, not these.
@@ -1907,19 +1920,6 @@ mod tests {
         )
         .await?;
         Ok(survivors(&superfiles, mask))
-    }
-
-    /// The ids of the columns whose statistics `leaves` test, as the prune collects them.
-    fn filter_columns(manifest: &ManifestSnapshot, leaves: &[PruneLeaf]) -> Vec<FieldId> {
-        let mut columns: Vec<FieldId> = Vec::new();
-        statistics_columns(leaves, &mut |column| {
-            if let Some(id) = manifest.field_id(column) {
-                columns.push(id);
-            }
-        });
-        columns.sort_unstable();
-        columns.dedup();
-        columns
     }
 
     /// The ids of the superfiles `mask` keeps.

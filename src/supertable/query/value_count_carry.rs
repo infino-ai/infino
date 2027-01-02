@@ -74,6 +74,9 @@ enum Sum {
     /// Each value's count across the superfiles, at most
     /// [`MAX_TABLE_VALUE_COUNTS`] values.
     Counts(HashMap<ScalarValue, u64>),
+    /// The same as [`CarriedColumn::counts`] hands it out, until a superfile
+    /// joins or leaves: every statement that filters by the column asks for it.
+    Listed(ScalarValueCounts),
     /// No exact answer: the values ran past the limit, or a superfile holding
     /// values recorded no counts. More superfiles keep it so; one leaving
     /// starts the sum over, since nothing can be taken off an unknown sum.
@@ -81,9 +84,20 @@ enum Sum {
 }
 
 impl Sum {
+    /// The sum to change, `None` when it is unknown.
+    fn counts(&mut self) -> Option<&mut HashMap<ScalarValue, u64>> {
+        if let Sum::Listed(listed) = self {
+            *self = Sum::Counts(listed.entries().iter().cloned().collect());
+        }
+        match self {
+            Sum::Counts(sum) => Some(sum),
+            _ => None,
+        }
+    }
+
     /// Adds a superfile's `counts`; an unknown sum stays so.
     fn add(&mut self, counts: &FileCounts) {
-        let Sum::Counts(sum) = self else {
+        let Some(sum) = self.counts() else {
             return;
         };
         let known = match counts {
@@ -196,7 +210,7 @@ pub(crate) fn counts_of(
     }
     match sum {
         Sum::Counts(counts) => Some(counts),
-        Sum::Unknown => None,
+        _ => None,
     }
 }
 
@@ -350,7 +364,7 @@ impl CarriedColumn {
         // superfile's id, not its decoded counts.
         let counts = match self.sum {
             Sum::Unknown => FileCounts::Unrecorded,
-            Sum::Counts(_) => counts,
+            _ => counts,
         };
         self.sum.add(&counts);
         self.files.insert(superfile, counts);
@@ -360,7 +374,7 @@ impl CarriedColumn {
     /// they can't be: the sum is unknown, or holds less than a superfile
     /// recorded, which a carried sum never does. The sum then starts over.
     fn take_off(&mut self, gone: &[Uuid]) -> bool {
-        let Sum::Counts(sum) = &mut self.sum else {
+        let Some(sum) = self.sum.counts() else {
             return false;
         };
         for suid in gone {
@@ -382,24 +396,24 @@ impl CarriedColumn {
     }
 
     /// The sum as counts, ordered by value; `None` when it is unknown.
-    fn counts(&self) -> Option<ScalarValueCounts> {
-        let Sum::Counts(sum) = &self.sum else {
-            return None;
-        };
-        if sum.is_empty() {
-            return Some(ScalarValueCounts::empty());
+    fn counts(&mut self) -> Option<ScalarValueCounts> {
+        if let Sum::Counts(sum) = &mut self.sum {
+            let listed = match sum.is_empty() {
+                true => Some(ScalarValueCounts::empty()),
+                false => ScalarValueCounts::from_entries(mem::take(sum).into_iter().collect()),
+            };
+            self.sum = listed.map_or(Sum::Unknown, Sum::Listed);
         }
-        ScalarValueCounts::from_entries(
-            sum.iter()
-                .map(|(value, count)| (value.clone(), *count))
-                .collect(),
-        )
+        match &self.sum {
+            Sum::Listed(listed) => Some(listed.clone()),
+            _ => None,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Weak;
+    use std::{ptr, sync::Weak, thread};
 
     use arrow_array::{ArrayRef, Int64Array};
     use bytes::Bytes;
@@ -516,6 +530,52 @@ mod tests {
             superseded.upgrade().is_none(),
             "the carry keeps the first commit's summaries section alive"
         );
+    }
+
+    /// The counts are built once for a set of superfiles, and anew when one
+    /// joins or leaves.
+    #[test]
+    fn the_counts_are_built_once_for_a_set_of_superfiles() {
+        let first = superfile(vec![1, 2, 2]);
+        let second = superfile(vec![2, 3]);
+        let carry = ValueCountCarry::default();
+        let sum = |files: &[Arc<SuperfileEntry>]| {
+            carry
+                .sum(fid("n"), &DataType::Int64, files)
+                .expect("exact counts")
+        };
+
+        let one = [Arc::clone(&first)];
+        let both = [first, second];
+        let built = sum(&one);
+        assert!(ptr::eq(built.entries(), sum(&one).entries()));
+        assert_eq!(counts(&carry, &both), vec![(1, 1), (2, 3), (3, 1)]);
+        assert_eq!(counts(&carry, &one), vec![(1, 1), (2, 2)]);
+        assert_eq!(counts(&carry, &both[1..]), vec![(2, 1), (3, 1)]);
+    }
+
+    /// Readers of an older and a newer snapshot that ask together each get the
+    /// sum over their own superfiles.
+    #[test]
+    fn each_snapshot_gets_its_own_sum_while_another_is_summed() {
+        const TURNS: usize = 500;
+        let old = [superfile(vec![1, 2, 2]), superfile(vec![4])];
+        let new = [Arc::clone(&old[0]), superfile(vec![2, 3])];
+        let carry = ValueCountCarry::default();
+        thread::scope(|scope| {
+            for turn in 0..4 {
+                let (files, want) = match turn % 2 {
+                    0 => (&old, vec![(1, 1), (2, 2), (4, 1)]),
+                    _ => (&new, vec![(1, 1), (2, 3), (3, 1)]),
+                };
+                let carry = &carry;
+                scope.spawn(move || {
+                    for _ in 0..TURNS {
+                        assert_eq!(counts(carry, files), want);
+                    }
+                });
+            }
+        });
     }
 
     /// Once the sum is unknown, a superfile that comes is recorded by its id

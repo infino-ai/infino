@@ -85,7 +85,7 @@ use std::{
 };
 
 use arrow::record_batch::RecordBatch;
-use arrow_array::{Array, LargeStringArray};
+use arrow_array::{Array, LargeStringArray, RecordBatchOptions};
 use datafusion::{error::Result as DfResult, logical_expr::Expr};
 use futures::future::{join, join_all};
 use rayon::ThreadPool;
@@ -5007,7 +5007,18 @@ impl SupertableReader {
                 // superfile lives; the hit path memoises them under that
                 // key, and so does this.
                 let decoded = &shared.decoded_scalar_cache;
-                let batch = match decoded.get(entry.uri, schema_id, &locals, &refs) {
+                let kept = match refs.is_empty() {
+                    true => None,
+                    false => decoded.get(entry.uri, schema_id, &locals, &refs),
+                };
+                let batch = match kept {
+                    // Only the row count is asked for: nothing to read or keep.
+                    _ if refs.is_empty() => RecordBatch::try_new_with_options(
+                        out_schema,
+                        Vec::new(),
+                        &RecordBatchOptions::new().with_row_count(Some(locals.len())),
+                    )
+                    .map_err(QueryError::internal)?,
                     Some(batch) => batch,
                     None => {
                         let batch = take_file_columns(

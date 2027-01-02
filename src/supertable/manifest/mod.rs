@@ -6336,8 +6336,12 @@ impl ScalarStats {
 /// groups for `columns` are already kept, so a warm handle answers without
 /// starting a task.
 pub(crate) async fn warm_section_groups(entries: &[Arc<SuperfileEntry>], columns: &[FieldId]) {
-    let tasks = available_parallelism().map_or(1, NonZeroUsize::get);
     let unread = sections_to_warm(entries, columns);
+    if unread.is_empty() {
+        return;
+    }
+    // After the check: asking for the CPU count opens files on Linux.
+    let tasks = available_parallelism().map_or(1, NonZeroUsize::get);
     let stop = StopOnDrop::default();
     drop(hold_unread(unread, columns, tasks, Hold::Nothing, &stop).await);
 }

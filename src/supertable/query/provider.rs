@@ -57,7 +57,7 @@ use std::{
     mem,
     ops::Range,
     slice,
-    sync::{Arc, Mutex, OnceLock, PoisonError, atomic},
+    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, atomic},
     time::Instant,
 };
 
@@ -85,7 +85,7 @@ use datafusion::{
         source::DataSourceExec,
     },
     error::{DataFusionError, Result as DfResult},
-    execution::{context::ExecutionProps, object_store::ObjectStoreUrl},
+    execution::{SessionState, context::ExecutionProps, object_store::ObjectStoreUrl},
     logical_expr::{
         BinaryExpr, Expr, Like, Operator, TableProviderFilterPushDown, TableType,
         physical_planning_context::PhysicalPlanningContext,
@@ -147,6 +147,7 @@ use crate::{
             fuzzy_word::FuzzyWord,
             json_path::{
                 POSITIONS_REVISION, PathStep, UNINDEXED_TERM, any_element_term, encode_path,
+                listed_in_term_index,
             },
             reader::{
                 BoolMode, ContainsRows, MatchWork, POOL_MIN_POSTING_MASS, QueryDict, TermPattern,
@@ -157,7 +158,7 @@ use crate::{
         id_space::Admitted,
         json_paths_scan::PathStats,
         range::KeyKind,
-        reader::ScanShape,
+        reader::{ColumnShape, ScanShape},
     },
     supertable::{
         SuperfileEntry, SupertableReader,
@@ -176,7 +177,10 @@ use crate::{
                 distinct_by_key, exact_filter, exact_range, like_prune_leaves, lowercased_column,
                 negation_covered, range_covers, scalar_str, single_range,
             },
-            covered_agg::{LiveTermCounts, is_keyword_column, not_null_column},
+            covered_agg::{
+                LiveTermCounts, is_keyword_column, not_null_column, term_count_inputs_of,
+                term_counts_worth_reading,
+            },
             deleted_stats::DeletedStatsCache,
             df_object_store::{StreamedSource, SuperfileObjectStore},
             dispatch::tag_hits,
@@ -204,8 +208,8 @@ use crate::{
             read_ahead::{ReadAhead, ScanReadAhead},
             schema_adapter::TableExprAdapterFactory,
             skip::{ColumnTypeGuard, ScalarOp, ScalarPredicate},
-            sorted::by_key_then_id,
-            sql::{NamedColumns, StatementStores},
+            sorted::{MAX_WALKED_ROWS, by_key_then_id},
+            sql::{NamedColumns, SqlSchemas, StatementStores},
             superfile_reader::{
                 OpenTierCounts, superfile_reader_in_memory, superfile_reader_tiered,
             },
@@ -270,7 +274,7 @@ struct PreparedScanFile {
     reader: Arc<SuperfileReader>,
     path: ObjPath,
     size: u64,
-    /// Rows per row group, where the row groups end and pages per column: one copy per file,
+    /// Rows per row group, where the row groups end and each column's size: one copy per file,
     /// shared through its reader ([`SuperfileReader::scan_shape`]).
     shape: Arc<ScanShape>,
     /// The footer row-group and page pruning read: the file's own, without
@@ -285,6 +289,15 @@ struct PreparedScanFile {
 }
 
 impl PreparedScanFile {
+    /// The file's Arrow schema as its reader parsed it at open, for the scan to read the file by:
+    /// parsing a wide table's from the footer costs more than a small statement's rows. `None`
+    /// when the footer also lists typed JSON path columns, which only its own schema describes.
+    fn arrow_schema(&self) -> Option<SchemaRef> {
+        let stored = self.footer.file_metadata().schema().get_fields().len();
+        let schema = self.reader.schema();
+        (stored == schema.fields().len()).then(|| Arc::clone(schema))
+    }
+
     /// The decoded bytes this file keeps while a statement holds it: its page-indexed footer, and
     /// the scan footer when its reader keeps one apart, which is that footer less a few bounds and
     /// so counted at the same size. Read off the file's scan shape, so a statement over thousands
@@ -297,21 +310,10 @@ impl PreparedScanFile {
     /// The bytes `columns` take in this file before compression; `None` when the file stores one
     /// of them under another name, or not at all.
     fn stored_bytes(&self, columns: &HashSet<&str>) -> Option<u64> {
-        let mut found = HashSet::with_capacity(columns.len());
-        let leaves = self.footer.file_metadata().schema_descr().columns();
-        let mut bytes = 0;
-        for (leaf, leaf_bytes) in leaves.iter().zip(self.shape.leaf_bytes.iter()) {
-            if let Some(column) = leaf
-                .path()
-                .parts()
-                .first()
-                .and_then(|c| columns.get(c.as_str()))
-            {
-                found.insert(*column);
-                bytes += leaf_bytes;
-            }
-        }
-        (found.len() == columns.len()).then_some(bytes)
+        columns
+            .iter()
+            .map(|column| Some(self.shape.columns.get(*column)?.bytes))
+            .sum()
     }
 
     /// The average data pages of `columns` in this file; `None` when the
@@ -319,7 +321,7 @@ impl PreparedScanFile {
     fn pages_per_column(&self, columns: &[&str]) -> Option<u64> {
         let pages: Vec<u64> = columns
             .iter()
-            .filter_map(|column| self.shape.pages.get(*column).copied())
+            .filter_map(|column| self.shape.columns.get(*column)?.pages)
             .collect();
         (!pages.is_empty()).then(|| pages.iter().sum::<u64>() / pages.len() as u64)
     }
@@ -382,34 +384,18 @@ fn register_scan_file(
         prepared.path.clone(),
         Arc::new(ScanFooter::new(
             Arc::clone(&prepared.footer),
-            Arc::clone(&prepared.shape.leaf_bytes),
-            Arc::clone(&prepared.shape.leaf_row_group_bytes),
+            Arc::clone(&prepared.shape.columns),
         )),
     );
 }
 
 /// Work out what a scan needs from `parquet_meta`, the page-indexed footer of `reader`'s file:
-/// rows per row group, where the row groups end, data pages per column and bytes per column part.
+/// rows per row group, where the row groups end, and each column's size.
 fn scan_shape(reader: &SuperfileReader, parquet_meta: &ParquetMetaData) -> ScanShape {
-    let mut pages: HashMap<String, u64> = HashMap::new();
-    if let Some(index) = parquet_meta.page_index() {
-        let leaves = parquet_meta.file_metadata().schema_descr();
-        for row_group in 0..parquet_meta.num_row_groups() {
-            for leaf in 0..leaves.num_columns() {
-                if let Some(chunk) = index.page_locations(row_group, leaf)
-                    && let Some(name) = leaves.column(leaf).path().parts().first()
-                {
-                    *pages.entry(name.clone()).or_default() += chunk.len() as u64;
-                }
-            }
-        }
-    }
     ScanShape {
         row_counts: row_counts(parquet_meta),
         rows_end: rows_end(reader, parquet_meta),
-        pages,
-        leaf_bytes: leaf_bytes(parquet_meta),
-        leaf_row_group_bytes: leaf_row_group_bytes(parquet_meta),
+        columns: column_shapes(parquet_meta),
         footer_bytes: parquet_meta.memory_size() as u64,
     }
 }
@@ -422,39 +408,49 @@ fn row_counts(meta: &ParquetMetaData) -> Arc<[u32]> {
         .collect()
 }
 
-/// Bytes of each column part of `meta` before compression, summed over its row groups.
-fn leaf_bytes(meta: &ParquetMetaData) -> Arc<[u64]> {
-    let mut bytes = vec![0; meta.file_metadata().schema_descr().num_columns()];
-    for row_group in meta.row_groups() {
-        for (total, chunk) in bytes.iter_mut().zip(row_group.columns()) {
-            *total += chunk.uncompressed_size().max(0) as u64;
+/// The size of each column of `meta`, by name, summed over its parts and row groups.
+fn column_shapes(meta: &ParquetMetaData) -> Arc<HashMap<String, ColumnShape>> {
+    let mut columns: HashMap<String, ColumnShape> = HashMap::new();
+    for (leaf, descriptor) in meta
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .enumerate()
+    {
+        let Some(name) = descriptor.path().parts().first() else {
+            continue;
+        };
+        let column = columns.entry(name.clone()).or_default();
+        let mut largest = 0;
+        for (row_group, chunks) in meta.row_groups().iter().enumerate() {
+            column.bytes += chunks.column(leaf).uncompressed_size().max(0) as u64;
+            largest = largest.max(decoded_bytes(chunks.column(leaf), chunks.num_rows()));
+            if let Some(pages) = meta
+                .page_index()
+                .and_then(|index| index.page_locations(row_group, leaf))
+            {
+                *column.pages.get_or_insert_default() += pages.len() as u64;
+            }
         }
+        column.largest_row_group_bytes += largest;
     }
-    bytes.into()
+    Arc::new(columns)
 }
 
-/// An estimate of what each column part of `meta` takes decoded in the row
-/// group where it takes most: its bytes before compression, or what its values
-/// take as Arrow holds them if that is more, as it is for a dictionary column,
-/// which the cache holds as plain values. A string or binary column's values
-/// are their full length as the footer records it, and a file written without
-/// that keeps the estimate from its stored bytes. A string or binary column
-/// also takes a view's bytes a row.
-fn leaf_row_group_bytes(meta: &ParquetMetaData) -> Arc<[u64]> {
-    let mut bytes = vec![0; meta.file_metadata().schema_descr().num_columns()];
-    for row_group in meta.row_groups() {
-        let views = VIEW_BYTES_PER_ROW as u64 * row_group.num_rows().max(0) as u64;
-        for (largest, chunk) in bytes.iter_mut().zip(row_group.columns()) {
-            let (values, views) = if chunk.column_type() == PhysicalType::BYTE_ARRAY {
-                (chunk.unencoded_byte_array_data_bytes().unwrap_or(0), views)
-            } else {
-                (chunk.num_values() * fixed_width(chunk), 0)
-            };
-            let decoded = chunk.uncompressed_size().max(values).max(0) as u64;
-            *largest = (*largest).max(decoded + views);
-        }
-    }
-    bytes.into()
+/// An estimate of what `chunk`, one column part of a row group of `rows` rows, takes decoded: its
+/// bytes before compression, or what its values take as Arrow holds them if that is more, as it
+/// is for a dictionary column, which the cache holds as plain values. A string or binary column's
+/// values are their full length as the footer records it, and a file written without that keeps
+/// the estimate from its stored bytes. A string or binary column also takes a view's bytes a row.
+fn decoded_bytes(chunk: &ColumnChunkMetaData, rows: i64) -> u64 {
+    let (values, views) = if chunk.column_type() == PhysicalType::BYTE_ARRAY {
+        let views = VIEW_BYTES_PER_ROW as u64 * rows.max(0) as u64;
+        (chunk.unencoded_byte_array_data_bytes().unwrap_or(0), views)
+    } else {
+        (chunk.num_values() * fixed_width(chunk), 0)
+    };
+    chunk.uncompressed_size().max(values).max(0) as u64 + views
 }
 
 /// The bytes one value of `chunk` takes decoded when its Parquet type has a
@@ -837,6 +833,11 @@ struct LeftDeletes {
     tombstones: Arc<RoaringBitmap>,
 }
 
+/// A map a provider shares across threads, made on its first use: an empty
+/// one already allocates a lock for each of its shards, and a statement over
+/// few rows may use none.
+pub(crate) type LazyMap<K, V> = LazyLock<DashMap<K, V>>;
+
 /// Concurrent first-open coalescing for one immutable superfile.
 type PreparedScanCell = Arc<OnceCell<Arc<PreparedScanFile>>>;
 
@@ -844,7 +845,7 @@ type PreparedScanCell = Arc<OnceCell<Arc<PreparedScanFile>>>;
 /// statement holds none of their readers, so the cache drops what is over its metadata budget.
 struct PreparedFiles {
     /// The statement's prepared files, by superfile.
-    files: DashMap<Uuid, PreparedScanCell>,
+    files: LazyMap<Uuid, PreparedScanCell>,
     /// Set when a filtered scan prepared its files in a provider of its own (see `with_manifest`).
     /// That provider goes at planning, while the plan still holds them, so this one checks them.
     fallback_prepared: atomic::AtomicBool,
@@ -870,8 +871,11 @@ impl Drop for PreparedFiles {
     fn drop(&mut self) {
         // A provider that prepared no file held none, so nothing can have become free: no pass.
         // That also keeps one built and dropped under a table's session lock from starting one.
-        let held_files = !self.files.is_empty() || *self.fallback_prepared.get_mut();
-        self.files.clear();
+        let files = LazyLock::get(&self.files).filter(|files| !files.is_empty());
+        let held_files = files.is_some() || self.fallback_prepared.load(atomic::Ordering::Acquire);
+        if let Some(files) = files {
+            files.clear();
+        }
         if held_files && let Some(cache) = &self.disk_cache {
             cache.heap_budget().release_over_budget();
         }
@@ -974,6 +978,15 @@ const WORD_WALK_GATED_MIN_TERMS: u64 = 1 << 16;
 /// postings against 5 ms through the filter.
 const POSTINGS_MAX_ROW_SHARE: u64 = 16;
 
+/// Most rows [`SupertableProvider::keyword_rows`] finds for a walk, which checks them on one thread:
+/// past this, a statement's threads read a large table's rows sooner. A page that sorts them takes
+/// fewer.
+const MAX_INDEXED_ROWS: u64 = 64 * 1024;
+
+/// Rows [`SupertableProvider::keyword_rows_in`] checks against their text at a time, where
+/// postings leave some in doubt.
+const ROWS_CHECKED_AT_ONCE: usize = 8192;
+
 /// How many rows hold a `keyword` value, as the term index counts them
 /// before a statement is optimized (see
 /// [`SupertableProvider::read_value_frequencies`]).
@@ -1032,7 +1045,7 @@ pub(crate) struct SupertableProvider {
     /// Per-provider object-store registry key (see
     /// [`SUPERFILE_STORE_URL_PREFIX`]). Unique across providers so a
     /// multi-table query's registrations don't collide.
-    store_url: ObjectStoreUrl,
+    store_url: Arc<LazyLock<ObjectStoreUrl>>,
     /// Restriction to a segment subset, set only by the
     /// covered/residual aggregate rewrite (the residual scan reads
     /// boundary segments only; covered segments were answered from
@@ -1056,17 +1069,17 @@ pub(crate) struct SupertableProvider {
     scan_footers: Arc<ScanFooters>,
     /// Exact table-level low-cardinality frequencies, merged lazily per
     /// column from this provider's immutable manifest snapshot.
-    scalar_value_counts: Arc<DashMap<String, Option<Arc<ScalarValueCounts>>>>,
+    scalar_value_counts: Arc<LazyMap<String, Option<Arc<ScalarValueCounts>>>>,
     /// How many rows hold each `keyword` value an equality names, by
     /// column and value, read before a statement is optimized: what decides
     /// whether the equality is read from the postings (see
     /// [`Self::exact_filter`]). An entry, once in, never changes.
-    value_frequencies: Arc<DashMap<(String, String), ValueFrequency>>,
+    value_frequencies: Arc<LazyMap<(String, String), ValueFrequency>>,
     /// What a JSON function reads at a typed path over each superfile, from
     /// the typed column's statistics, by superfile and call: read before a
     /// statement is optimized, for the aggregates that answer from them (see
     /// [`typed_path_agg`]). `None` where the superfile does not answer it.
-    typed_path_stats: Arc<DashMap<(Uuid, TypedCall), Option<PathStats>>>,
+    typed_path_stats: Arc<LazyMap<(Uuid, TypedCall), Option<PathStats>>>,
     /// Whether every file of the snapshot holds the flag index: asked once, the
     /// first time a filter names a flag, as it walks every file.
     flags_indexed: Arc<OnceLock<bool>>,
@@ -1075,7 +1088,7 @@ pub(crate) struct SupertableProvider {
     /// them is answered from the index (see [`Self::exact_filter`]). An entry, once in, never
     /// changes, so the pushdown and the scan decide alike, even over a snapshot with statistics
     /// read in between.
-    dictionary_walks: Arc<DashMap<String, bool>>,
+    dictionary_walks: Arc<LazyMap<String, bool>>,
     /// The terms each `text_match` fuzzy word expands to over this snapshot,
     /// by column and fuzzy word, read before a scan builds its selection (see
     /// [`Self::prepare_fuzzies`]): what [`Self::exact_filter`] replaces the
@@ -1202,18 +1215,18 @@ impl SupertableProvider {
             statement: Arc::default(),
             tombstone_cache: reader.tombstone_cache.clone(),
             tombstones_read: None,
-            store_url: unique_store_url(),
+            store_url: Arc::new(LazyLock::new(unique_store_url)),
             segment_filter: None,
             scan_note: None,
             prepared_scan_files: Arc::new(PreparedFiles {
-                files: DashMap::new(),
+                files: LazyMap::default(),
                 fallback_prepared: atomic::AtomicBool::new(false),
                 planned_bytes: atomic::AtomicU64::new(0),
                 disk_cache: options.disk_cache.clone(),
             }),
             scan_store: Arc::new(SuperfileObjectStore::new()),
-            scan_footers: Arc::new(DashMap::new()),
-            scalar_value_counts: Arc::new(DashMap::new()),
+            scan_footers: Arc::default(),
+            scalar_value_counts: Arc::default(),
             value_frequencies: Arc::default(),
             typed_path_stats: Arc::default(),
             flags_indexed: Arc::default(),
@@ -1238,16 +1251,12 @@ impl SupertableProvider {
     /// checking, copying and merging a schema of a thousand columns is most
     /// of planning a small statement. The scan reads columns by name, so a
     /// narrower schema reads the same values for the columns it keeps.
-    pub(crate) fn narrowed(mut self, columns: &NamedColumns) -> Self {
+    ///
+    /// This provider plans over the scan schema of `schemas`, which finds each
+    /// named column without a walk over the table's.
+    pub(crate) fn narrowed(mut self, columns: &NamedColumns, schemas: &SqlSchemas) -> Self {
         let id_column = self.manifest.options.id_column.as_str();
-        let kept: Vec<usize> = self
-            .schema
-            .fields()
-            .iter()
-            .enumerate()
-            .filter(|(_, field)| field.name() == id_column || columns.may_name(field.name()))
-            .map(|(index, _)| index)
-            .collect();
+        let kept = schemas.scan_columns_named(columns.iter().chain([id_column]));
         if kept.len() < self.schema.fields().len() {
             self.schema = Arc::new(
                 self.schema
@@ -1261,8 +1270,8 @@ impl SupertableProvider {
     /// A copy of this provider [narrowed](Self::narrowed) to `columns`, for one statement of a
     /// session that outlives it. It scans through this provider's store registration, since a
     /// session never gives one back.
-    pub(crate) fn narrowed_copy(&self, columns: &NamedColumns) -> Self {
-        self.sibling_in_place().narrowed(columns)
+    pub(crate) fn narrowed_copy(&self, columns: &NamedColumns, schemas: &SqlSchemas) -> Self {
+        self.sibling_in_place().narrowed(columns, schemas)
     }
 
     /// This provider merging value counts through the table's `carry`, so
@@ -1548,18 +1557,18 @@ impl SupertableProvider {
     /// object-store registry key so the clone's scan registration cannot
     /// collide with the parent's.
     pub(crate) fn sibling(&self) -> Self {
-        self.sibling_at(unique_store_url())
+        self.sibling_at(Arc::new(LazyLock::new(unique_store_url)))
     }
 
     /// A [`Self::sibling`] that scans through this provider's own object-store
     /// registration, for a scan that runs in this one's place.
     fn sibling_in_place(&self) -> Self {
-        self.sibling_at(self.store_url.clone())
+        self.sibling_at(Arc::clone(&self.store_url))
     }
 
     /// A clone sharing this provider's snapshot and caches, whose scans
     /// register their object store under `store_url`.
-    fn sibling_at(&self, store_url: ObjectStoreUrl) -> Self {
+    fn sibling_at(&self, store_url: Arc<LazyLock<ObjectStoreUrl>>) -> Self {
         Self {
             schema: Arc::clone(&self.schema),
             manifest: Arc::clone(&self.manifest),
@@ -1603,7 +1612,7 @@ impl SupertableProvider {
             walk_reader: self.walk_reader.over(Arc::clone(&manifest)),
             manifest,
             prepared_scan_files: Arc::new(PreparedFiles {
-                files: DashMap::new(),
+                files: LazyMap::default(),
                 fallback_prepared: atomic::AtomicBool::new(false),
                 planned_bytes: atomic::AtomicU64::new(0),
                 disk_cache: None,
@@ -1677,18 +1686,30 @@ impl SupertableProvider {
         &self,
         filters: &[Expr],
     ) -> DfResult<Vec<Arc<SuperfileEntry>>> {
-        self.survivors_of(filters, &[]).await
+        self.survivors_over(&self.schema, filters).await
     }
 
-    /// [`Self::select_survivors`] for `routed` and `unrouted` conjuncts, the latter pruned by
+    /// [`Self::select_survivors`], with `schema` a schema of at least the
+    /// columns `filters` name: a caller that has a small one prunes a wide
+    /// table with it at the cost of a narrow one.
+    pub(crate) async fn survivors_over(
+        &self,
+        schema: &SchemaRef,
+        filters: &[Expr],
+    ) -> DfResult<Vec<Arc<SuperfileEntry>>> {
+        self.survivors_of(schema, filters, &[]).await
+    }
+
+    /// [`Self::survivors_over`] for `routed` and `unrouted` conjuncts, the latter pruned by
     /// the manifest's statistics alone and never routed through the term index.
     async fn survivors_of(
         &self,
+        schema: &SchemaRef,
         routed: &[Expr],
         unrouted: &[Expr],
     ) -> DfResult<Vec<Arc<SuperfileEntry>>> {
-        let leaves = prune_leaves_for_filters(&self.manifest, &self.schema, routed);
-        let unrouted = prune_leaves_for_filters(&self.manifest, &self.schema, unrouted);
+        let leaves = prune_leaves_for_filters(&self.manifest, schema, routed);
+        let unrouted = prune_leaves_for_filters(&self.manifest, schema, unrouted);
         let mut survivors =
             select_superfiles_with(self.manifest.as_ref(), &leaves, unrouted).await?;
 
@@ -3655,6 +3676,88 @@ impl SupertableProvider {
         Ok(plan)
     }
 
+    /// The rows of `survivors` that pass the `keyword` equalities among
+    /// `filters` holding few rows of the table each, by the term index's
+    /// counts: one in [`POSTINGS_MAX_ROW_SHARE`], up to [`MAX_INDEXED_ROWS`], or
+    /// [`MAX_WALKED_ROWS`] of a small table. `None`, before any file is opened, when no filter is one,
+    /// the index does not list every file, or `takes` refuses the most rows it
+    /// counts and the filters left to check on them.
+    pub(crate) async fn keyword_rows(
+        &self,
+        filters: &[Expr],
+        survivors: &[Arc<SuperfileEntry>],
+        takes: impl FnOnce(u64, &[Expr]) -> bool,
+    ) -> DfResult<Option<IndexedRows>> {
+        self.read_value_frequencies(filters, &[]).await;
+        let table_rows = self.manifest.n_docs_total();
+        let most =
+            (table_rows / POSTINGS_MAX_ROW_SHARE).clamp(MAX_WALKED_ROWS as u64, MAX_INDEXED_ROWS);
+        let df = |column: &str, value: &str| {
+            let key = (column.to_owned(), value.to_owned());
+            let frequency = *self.value_frequencies.get(&key)?.value();
+            (listed_in_term_index(value.as_bytes()) && frequency.out_of == table_rows)
+                .then_some(frequency.rows)
+        };
+        let fts_cols = self.fts_cols_set();
+        let (mut indexed, mut trees, mut left) = (Vec::new(), Vec::new(), Vec::new());
+        let mut fewest = most;
+        for filter in filters {
+            let tree = exact_filter_on(&self.manifest, &self.flags_indexed, filter, &fts_cols)
+                .filter(|tree| {
+                    tree.texts().is_empty()
+                        && tree.leaves().iter().all(|leaf| {
+                            leaf.whole() && is_keyword_column(&self.manifest, &leaf.column)
+                        })
+                })
+                .and_then(|tree| {
+                    let rows = rows_bound(&tree, &df).filter(|&rows| rows <= most)?;
+                    Some((tree, rows))
+                });
+            match tree {
+                Some((tree, rows)) => {
+                    fewest = fewest.min(rows);
+                    indexed.push(filter.clone());
+                    trees.push(tree);
+                }
+                None => left.push(filter.clone()),
+            }
+        }
+        let Some(check) = ExactCheck::compile(&indexed, trees, Vec::new(), &self.schema)? else {
+            return Ok(None);
+        };
+        if !takes(fewest, &left) {
+            return Ok(None);
+        }
+        let (plan, _) = self
+            .exact_plan_over(check, survivors.to_vec(), Vec::new())
+            .await?;
+        Ok(Some(IndexedRows { plan, left }))
+    }
+
+    /// The live rows of each of `files` that `indexed` found, in their order.
+    pub(crate) async fn keyword_rows_in(
+        &self,
+        indexed: &IndexedRows,
+        files: &[Arc<SuperfileEntry>],
+    ) -> DfResult<Vec<RoaringBitmap>> {
+        let plan = &indexed.plan;
+        let rows = files.iter().map(|entry| async move {
+            if !plan.may_select(entry.superfile_id) {
+                return Ok(RoaringBitmap::new());
+            }
+            let reader = self.plan_reader(plan, entry).await?;
+            let (_, selected) = self
+                .selection_in(plan, entry, reader, ROWS_CHECKED_AT_ONCE, true)
+                .await?;
+            Ok(selected.into_rows())
+        });
+        try_join_bounded(
+            rows.collect::<Vec<_>>(),
+            self.manifest.options.superfiles_in_flight,
+        )
+        .await
+    }
+
     /// [`Self::exact_plan`], with the locations of `also` (more terms, by column) beside it. Those
     /// on a column the selection's terms are not on are found in the same lookups as the
     /// selection's; the plan's own locations hold the selection's alone, so its files' memos
@@ -3835,6 +3938,16 @@ impl SupertableProvider {
     /// [`Self::count_from_term_index`] can, and no file is opened.
     async fn exact_count(&self, filters: &[Expr], batch_size: usize) -> DfResult<u64> {
         let (check, survivors) = self.exact_scope(filters, "a count").await?;
+        self.count_in(check, survivors, batch_size).await
+    }
+
+    /// [`Self::exact_count`] of the selection and files [`Self::exact_scope`] found.
+    async fn count_in(
+        &self,
+        check: ExactCheck,
+        survivors: Vec<Arc<SuperfileEntry>>,
+        batch_size: usize,
+    ) -> DfResult<u64> {
         if let Some(total) = self.count_from_term_index(&check, &survivors).await? {
             return Ok(total);
         }
@@ -3850,8 +3963,10 @@ impl SupertableProvider {
     ///
     /// The sum is the count only when all of these hold:
     ///
-    /// - **One whole term on one column, and nothing else.** A phrase needs positions, several
-    ///   terms the union or intersection of their documents, a `NOT` takes documents away, and a
+    /// - **One whole term on one column, and nothing else,** or an `OR` of different values of one
+    ///   `keyword` column, which holds one value a row, so no row counts twice. A phrase needs
+    ///   positions, other terms the union or intersection of their documents, a `NOT` takes
+    ///   documents away, and a
     ///   range conjunct, a pattern or a fuzzy word matches rows the term's count does not
     ///   describe; none of those is a sum.
     /// - **No file may have deleted rows.** A recorded frequency counts every document written,
@@ -3871,12 +3986,12 @@ impl SupertableProvider {
         check: &ExactCheck,
         survivors: &[Arc<SuperfileEntry>],
     ) -> DfResult<Option<u64>> {
-        let Some(leaf) = check.lone_whole_term() else {
+        let Some((column, terms)) = self.disjoint_terms(check) else {
             return Ok(None);
         };
         // The index lists a file written without the flag index with no flag terms, which says
         // nothing of its flags: the prune keeps such a file, and so must the count.
-        if leaf.column == FLAGS_COLUMN
+        if column == FLAGS_COLUMN
             && survivors
                 .iter()
                 .any(|entry| !entry.fts_summary.contains_key(&FieldId::FLAGS))
@@ -3890,30 +4005,234 @@ impl SupertableProvider {
         {
             return Ok(None);
         }
+        self.term_docs(column, terms, survivors).await
+    }
+
+    /// How many documents of `files` hold each of `terms` of `column`, added up, as the term
+    /// index records them; `None` when it does not for one of the files.
+    async fn term_docs(
+        &self,
+        column: String,
+        terms: Vec<String>,
+        files: &[Arc<SuperfileEntry>],
+    ) -> DfResult<Option<u64>> {
         let located = self
-            .located_terms(
-                vec![(leaf.column.clone(), vec![leaf.needle.clone()])],
-                &[],
-                survivors,
-            )
+            .located_terms(vec![(column.clone(), terms.clone())], &[], files)
             .await?;
-        let Some(terms) = located.get(&leaf.column) else {
+        let Some(located) = located.get(&column) else {
             return Ok(None);
         };
         let mut total: u64 = 0;
-        for entry in survivors {
-            let Some(df) = terms
-                .held(entry.superfile_id)
-                .and_then(|held| held.df(&leaf.needle))
-            else {
+        for entry in files {
+            let Some(rows) = located.held(entry.superfile_id).and_then(|held| {
+                terms
+                    .iter()
+                    .try_fold(0u64, |sum, term| sum.checked_add(held.df(term)?))
+            }) else {
                 return Ok(None);
             };
-            let Some(sum) = total.checked_add(df) else {
+            let Some(sum) = total.checked_add(rows) else {
                 return Ok(None);
             };
             total = sum;
         }
         Ok(Some(total))
+    }
+
+    /// The column and whole terms of a check that is one term, or an `OR` of values of one
+    /// `keyword` column, each once: no row holds two of them. `None` for any other shape.
+    fn disjoint_terms(&self, check: &ExactCheck) -> Option<(String, Vec<String>)> {
+        if let Some(leaf) = check.lone_whole_term() {
+            return Some((leaf.column.clone(), vec![leaf.needle.clone()]));
+        }
+        let leaves = check.ranges.is_empty().then(|| check.whole_or_leaves())??;
+        let column = &leaves.first()?.column;
+        let one_value_a_row = is_keyword_column(&self.manifest, column)
+            && leaves.iter().all(|leaf| leaf.column == *column);
+        one_value_a_row.then(|| {
+            let terms: BTreeSet<String> = leaves.iter().map(|leaf| leaf.needle.clone()).collect();
+            (column.clone(), terms.into_iter().collect())
+        })
+    }
+
+    /// The live rows of `survivors` that pass `filters`, when the postings answer every filter.
+    /// Values of a `keyword` column are counted by the term index alone where it can
+    /// ([`Self::count_from_term_index`]), however many rows hold them; anything else as
+    /// [`Self::exact_count`] counts it. `None` when a filter reads a column.
+    ///
+    /// Under `most`, any count that reaches it answers: the first files that do are read, as a
+    /// scan under a `LIMIT` reads them.
+    pub(crate) async fn count_from_postings(
+        &self,
+        filters: &[Expr],
+        survivors: &[Arc<SuperfileEntry>],
+        most: Option<u64>,
+    ) -> DfResult<Option<u64>> {
+        if let Some(check) = self.lone_filter_check(filters)?
+            && let Some(count) = self.count_from_term_index(&check, survivors).await?
+        {
+            return Ok(Some(count));
+        }
+        if let Some(most) = most
+            && self.live_rows_reach(filters, survivors, most).await?
+        {
+            return Ok(Some(most));
+        }
+        self.read_value_frequencies(filters, &[]).await;
+        let selection = self.exact_selection(filters)?;
+        let Some(check) = selection
+            .check
+            .filter(|_| selection.bounded.is_empty() && selection.every_exact)
+        else {
+            return Ok(None);
+        };
+        let survivors = survivors.to_vec();
+        let count = match most {
+            Some(most) => self.count_in_first(&check, survivors, most).await?,
+            None => {
+                self.count_in(check, survivors, ROWS_CHECKED_AT_ONCE)
+                    .await?
+            }
+        };
+        Ok(Some(count))
+    }
+
+    /// Whether the term index counts at least `most` live rows of `survivors` for the values of
+    /// a `keyword` column `filters` ask for, even had every deleted row held one.
+    async fn live_rows_reach(
+        &self,
+        filters: &[Expr],
+        survivors: &[Arc<SuperfileEntry>],
+        most: u64,
+    ) -> DfResult<bool> {
+        let Some((column, values)) = self.keyword_values(filters)? else {
+            return Ok(false);
+        };
+        let written = self.term_docs(column, values, survivors).await?;
+        let Some(spare) = written.and_then(|written| written.checked_sub(most)) else {
+            return Ok(false);
+        };
+        Ok(self.rows_deleted_of(survivors).await? <= spare)
+    }
+
+    /// The deleted rows of `files`, together.
+    async fn rows_deleted_of(&self, files: &[Arc<SuperfileEntry>]) -> DfResult<u64> {
+        let now = Instant::now();
+        self.prefetch_tombstones(files, now).await;
+        let mut deleted = 0;
+        for entry in files {
+            deleted += self.deleted_rows(entry.superfile_id, now)?.len();
+        }
+        Ok(deleted)
+    }
+
+    /// The live rows of `check` in the first of `survivors` that hold `most` of them, or in all.
+    async fn count_in_first(
+        &self,
+        check: &ExactCheck,
+        survivors: Vec<Arc<SuperfileEntry>>,
+        most: u64,
+    ) -> DfResult<u64> {
+        // The files are chosen and their rows counted by the same deletes.
+        let table = self.reading_tombstones_once();
+        let now = Instant::now();
+        table.prefetch_tombstones(&survivors, now).await;
+        let locations = table
+            .located_terms(check.whole_terms(), &check.phrase_terms(), &survivors)
+            .await?;
+        let (_, rows) = table
+            .first_exact_holding(
+                survivors,
+                check,
+                &locations,
+                most,
+                now,
+                ROWS_CHECKED_AT_ONCE,
+            )
+            .await?;
+        let mut live = 0;
+        for (id, found) in &rows {
+            let deleted = table.deleted_rows(*id, now)?;
+            live += found.len() - found.intersection_len(&deleted);
+        }
+        Ok(live.min(most))
+    }
+
+    /// Whether postings can answer any of `filters`, however many rows it keeps.
+    pub(crate) fn reads_postings(&self, filters: &[Expr]) -> bool {
+        let columns = self.fts_cols_set();
+        filters.iter().any(|filter| {
+            exact_filter_on(&self.manifest, &self.flags_indexed, filter, &columns).is_some()
+        })
+    }
+
+    /// `filters` compiled, when they are one filter the terms of an index answer, however many
+    /// rows hold them.
+    fn lone_filter_check(&self, filters: &[Expr]) -> DfResult<Option<ExactCheck>> {
+        let [filter] = filters else {
+            return Ok(None);
+        };
+        let columns = self.fts_cols_set();
+        exact_filter_on(&self.manifest, &self.flags_indexed, filter, &columns)
+            .filter(|tree| tree.texts().is_empty())
+            .map(|tree| ExactCheck::compile(filters, vec![tree], Vec::new(), &self.schema))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    /// The `keyword` column and the values of it that `filters` ask for, when they ask for
+    /// those alone.
+    pub(crate) fn keyword_values(
+        &self,
+        filters: &[Expr],
+    ) -> DfResult<Option<(String, Vec<String>)>> {
+        Ok(self
+            .lone_filter_check(filters)?
+            .and_then(|check| self.disjoint_terms(&check))
+            .filter(|(column, _)| is_keyword_column(&self.manifest, column)))
+    }
+
+    /// The live rows of `survivors` holding any of `values` of the `keyword` column `column`: the
+    /// term index's counts, less what the deleted rows held. `values` are in order. `None` when
+    /// the index does not count them, or the statistics do not say what the deleted rows held
+    /// ([`term_count_inputs_of`]), which is not asked of many deleted rows of mostly distinct
+    /// values. Nor when the rows written reach `most`: a statement ends at the first files that
+    /// hold as many.
+    pub(crate) async fn count_less_deleted(
+        &self,
+        column: String,
+        values: Vec<String>,
+        survivors: &[Arc<SuperfileEntry>],
+        most: Option<u64>,
+        state: &SessionState,
+    ) -> DfResult<Option<u64>> {
+        // Asked first, so deleted rows are not read for a count the index cannot give.
+        let counted = self
+            .term_docs(column.clone(), values.clone(), survivors)
+            .await?;
+        if counted.is_none_or(|counted| most.is_some_and(|most| counted >= most)) {
+            return Ok(None);
+        }
+        if self.rows_deleted_of(survivors).await? > MAX_WALKED_ROWS as u64
+            && !term_counts_worth_reading(&self.manifest, &column)
+        {
+            return Ok(None);
+        }
+        let Some(inputs) = term_count_inputs_of(self, state, &column, survivors).await else {
+            return Ok(None);
+        };
+        let deleted: u64 = inputs
+            .deleted
+            .iter()
+            .filter(|(value, _)| {
+                let held = value.try_as_str().flatten();
+                held.is_some_and(|held| values.binary_search_by(|v| v.as_str().cmp(held)).is_ok())
+            })
+            .map(|(_, rows)| rows)
+            .sum();
+        // A file with no live row left is in neither sum.
+        let written = self.term_docs(column, values, &inputs.files).await?;
+        Ok(written.and_then(|written| written.checked_sub(deleted)))
     }
 
     /// [`Self::exact_count`] of each superfile that may hold rows of the selection, by id; for
@@ -6229,6 +6548,13 @@ impl RowsWork for NoRowsWork {
     }
 }
 
+/// The rows [`SupertableProvider::keyword_rows`] finds.
+pub(crate) struct IndexedRows {
+    plan: ExactPlan,
+    /// The filters still to check on the rows.
+    pub(crate) left: Vec<Expr>,
+}
+
 struct ExactPlan {
     check: ExactCheck,
     survivors: Vec<Arc<SuperfileEntry>>,
@@ -6606,62 +6932,33 @@ fn full_walk_pays(terms: u64, bytes: u64) -> bool {
 }
 
 /// Footers of the files this table's scans have opened, by path.
-pub(crate) type ScanFooters = DashMap<ObjPath, Arc<ScanFooter>>;
+pub(crate) type ScanFooters = LazyMap<ObjPath, Arc<ScanFooter>>;
 
 /// A file's Parquet footer, and how many bytes each column takes in it.
 #[derive(Debug)]
 pub(crate) struct ScanFooter {
     meta: Arc<ParquetMetaData>,
-    /// Bytes per column before compression. Added up once per file and kept on
-    /// its reader, so planning a query doesn't have to.
-    leaf_bytes: Arc<[u64]>,
-    /// Per column, an estimate of its bytes decoded in its largest row group,
-    /// kept beside `leaf_bytes` for the same reason.
-    leaf_row_group_bytes: Arc<[u64]>,
+    /// Added up once per file and kept on its reader, so planning a query doesn't have to.
+    columns: Arc<HashMap<String, ColumnShape>>,
 }
 
 impl ScanFooter {
-    fn new(
-        meta: Arc<ParquetMetaData>,
-        leaf_bytes: Arc<[u64]>,
-        leaf_row_group_bytes: Arc<[u64]>,
-    ) -> Self {
-        Self {
-            meta,
-            leaf_bytes,
-            leaf_row_group_bytes,
-        }
+    fn new(meta: Arc<ParquetMetaData>, columns: Arc<HashMap<String, ColumnShape>>) -> Self {
+        Self { meta, columns }
     }
 
-    /// `(column name, bytes)` for each column in the file. A list or struct
-    /// column is stored in parts, and each part comes back under its name.
-    pub(crate) fn columns(&self) -> impl Iterator<Item = (&str, u64)> {
-        let leaves = self.meta.file_metadata().schema_descr().columns();
-        leaves
+    /// Bytes of `column` in this file before compression, or `None` if the file doesn't have it.
+    pub(crate) fn column_bytes(&self, column: &str) -> Option<u64> {
+        self.columns.get(column).map(|shape| shape.bytes)
+    }
+
+    /// An estimate of the most `columns` take decoded in one row group: the sum of each one's
+    /// largest, which is at least that.
+    pub(crate) fn largest_row_group_bytes(&self, columns: &[&str]) -> u64 {
+        columns
             .iter()
-            .zip(self.leaf_bytes.iter())
-            .filter_map(|(leaf, &bytes)| Some((leaf.path().parts().first()?.as_str(), bytes)))
-    }
-
-    /// Bytes of `column` in this file, or `None` if the file doesn't have it.
-    fn column_bytes(&self, column: &str) -> Option<u64> {
-        let mut leaves = self
-            .columns()
-            .filter(|(name, _)| *name == column)
-            .peekable();
-        leaves.peek()?;
-        Some(leaves.map(|(_, bytes)| bytes).sum())
-    }
-
-    /// An estimate of the most the columns `cached` picks out take decoded in
-    /// one row group: the sum of each one's largest, which is at least that.
-    pub(crate) fn largest_row_group_bytes(&self, cached: impl Fn(&str) -> bool) -> u64 {
-        let leaves = self.meta.file_metadata().schema_descr().columns();
-        leaves
-            .iter()
-            .zip(self.leaf_row_group_bytes.iter())
-            .filter(|(leaf, _)| leaf.path().parts().first().is_some_and(|c| cached(c)))
-            .map(|(_, &bytes)| bytes)
+            .filter_map(|column| self.columns.get(*column))
+            .map(|shape| shape.largest_row_group_bytes)
             .sum()
     }
 }
@@ -6911,7 +7208,7 @@ impl TableProvider for SupertableProvider {
                 let strip = |part: Vec<(usize, &Expr)>| -> Vec<Expr> {
                     part.into_iter().map(|(_, filter)| filter.clone()).collect()
                 };
-                self.survivors_of(&strip(routed), &strip(unrouted))
+                self.survivors_of(&self.schema, &strip(routed), &strip(unrouted))
                     .instrument(select_span.clone())
                     .await?
             }
@@ -7703,6 +8000,7 @@ impl TableProvider for SupertableProvider {
                 }
                 None => PartitionedFile::new(path, seg.prepared.size),
             };
+            file.arrow_schema = seg.prepared.arrow_schema();
             if let Some(plan) = access_plan {
                 // DataFusion 54 keys file extensions by concrete type and reads
                 // the access plan via `extensions.get::<ParquetAccessPlan>()`, so
@@ -7898,7 +8196,7 @@ impl TableProvider for SupertableProvider {
             .is_some()
             .then(|| scan_stats.clone().project(projection.as_ref()));
 
-        let url = self.store_url.clone();
+        let url = ObjectStoreUrl::clone(&self.store_url);
         state
             .runtime_env()
             .register_object_store(url.as_ref(), store);
@@ -9296,6 +9594,7 @@ pub(crate) mod walk_probe {
         walked: usize,
         exact_reads: usize,
         lookups: usize,
+        pages_pruned: usize,
         ordered_by_index: usize,
         negations_skipped: usize,
         text_checked: u64,
@@ -9330,6 +9629,16 @@ pub(crate) mod walk_probe {
     /// Count one round of term index lookups over the watched table.
     pub(crate) fn terms_located(files: &[Arc<SuperfileEntry>]) {
         with(files, |a| a.lookups += 1);
+    }
+
+    /// Count one direct page that prunes the table holding `files`.
+    pub(crate) fn page_pruned(files: &[Arc<SuperfileEntry>]) {
+        with(files, |a| a.pages_pruned += 1);
+    }
+
+    /// How many direct pages pruned the watched table.
+    pub(crate) fn pages_pruned(superfile: Uuid) -> usize {
+        watched(superfile, |a| a.pages_pruned).unwrap_or(0)
     }
 
     /// How many rounds of term index lookups ran over the watched table.
@@ -9503,8 +9812,8 @@ pub(crate) mod tests {
     };
     use arrow_array::{
         Array, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int64Array,
-        LargeStringArray, RecordBatch, RecordBatchIterator, StringArray, TimestampNanosecondArray,
-        TimestampSecondArray, cast::AsArray,
+        LargeStringArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
+        TimestampNanosecondArray, TimestampSecondArray, cast::AsArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use datafusion::{
@@ -9528,7 +9837,10 @@ pub(crate) mod tests {
             ArrowWriter,
             arrow_reader::{RowSelection, RowSelector},
         },
-        file::statistics::Statistics as ParquetStatistics,
+        file::{
+            metadata::RowGroupMetaData, properties::WriterProperties,
+            statistics::Statistics as ParquetStatistics,
+        },
     };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use rayon::ThreadPoolBuilder;
@@ -11441,7 +11753,10 @@ pub(crate) mod tests {
             .expect("page index");
         assert_eq!(*a.shape, scan_shape(&a.reader, &indexed));
         assert!(
-            !a.shape.pages.is_empty(),
+            a.shape
+                .columns
+                .values()
+                .all(|column| column.pages.is_some()),
             "the shape counts pages from the page index"
         );
 
@@ -11453,6 +11768,52 @@ pub(crate) mod tests {
             .block_on(third.prepared_scan_file(entry))
             .expect("third statement");
         assert!(Arc::ptr_eq(&a.shape, &c.shape));
+    }
+
+    /// A list or struct column's size is that of all its parts, over every row group, under the
+    /// column's own name; a part's name finds nothing. Its largest row group adds up each part's
+    /// largest.
+    #[test]
+    fn a_nested_column_is_sized_by_all_its_parts() {
+        const ROWS_PER_GROUP: usize = 100;
+        // The last row group is the smallest.
+        const ROWS: i64 = 250;
+        let part = |name: &str| Arc::new(Field::new(name, DataType::Int64, false));
+        let numbers = || Arc::new(Int64Array::from_iter_values(0..ROWS)) as ArrayRef;
+        let pair = StructArray::from(vec![(part("n"), numbers()), (part("other"), numbers())]);
+        let batch =
+            RecordBatch::try_from_iter([("n", numbers()), ("pair", Arc::new(pair) as ArrayRef)])
+                .expect("batch");
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(ROWS_PER_GROUP))
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(Vec::new(), batch.schema(), Some(properties)).expect("writer");
+        writer.write(&batch).expect("write");
+        let meta = writer.close().expect("close");
+        assert_eq!(meta.num_row_groups(), 3);
+
+        let stored = |leaves: Range<usize>| -> u64 {
+            meta.row_groups()
+                .iter()
+                .flat_map(|group| &group.columns()[leaves.clone()])
+                .map(|chunk| chunk.uncompressed_size() as u64)
+                .sum()
+        };
+        let largest = |leaves: Range<usize>| -> u64 {
+            let decoded = |group: &RowGroupMetaData, leaf| {
+                decoded_bytes(group.column(leaf), group.num_rows())
+            };
+            leaves
+                .filter_map(|leaf| meta.row_groups().iter().map(|g| decoded(g, leaf)).max())
+                .sum()
+        };
+        let footer = ScanFooter::new(Arc::new(meta.clone()), column_shapes(&meta));
+        assert_eq!(footer.largest_row_group_bytes(&["n"]), largest(0..1));
+        assert_eq!(footer.largest_row_group_bytes(&["pair"]), largest(1..3));
+        assert_eq!(footer.column_bytes("n"), Some(stored(0..1)));
+        assert_eq!(footer.column_bytes("pair"), Some(stored(1..3)));
+        assert_eq!(footer.column_bytes("other"), None);
     }
 
     // ---- Doc-id map on a cold SQL scan ---------------------------------
@@ -11953,14 +12314,10 @@ pub(crate) mod tests {
             (store, current().expect("a work stats scope"))
         });
         store.insert_source(path.clone(), source);
-        let footers: Arc<ScanFooters> = Arc::new(DashMap::new());
+        let footers: Arc<ScanFooters> = Arc::default();
         footers.insert(
             path.clone(),
-            Arc::new(ScanFooter::new(
-                Arc::clone(&meta),
-                leaf_bytes(&meta),
-                leaf_row_group_bytes(&meta),
-            )),
+            Arc::new(ScanFooter::new(Arc::clone(&meta), column_shapes(&meta))),
         );
         let schema = fixture::schema();
         let budget = ConnectionMemoryBudget::measured();
@@ -12637,7 +12994,7 @@ pub(crate) mod tests {
                 ConnectionMemoryBudget::measured(),
                 Arc::new(Schema::empty()),
             )),
-            footers: Arc::new(DashMap::new()),
+            footers: Arc::default(),
             deferred: None,
         };
         let file = PartitionedFile::new("t/missing.parquet", FOOTERLESS_FILE_BYTES);
@@ -12659,7 +13016,7 @@ pub(crate) mod tests {
                 ConnectionMemoryBudget::measured(),
                 Arc::new(Schema::empty()),
             )),
-            footers: Arc::new(DashMap::new()),
+            footers: Arc::default(),
             deferred: None,
         };
         let dbg = format!("{factory:?}");
@@ -17986,7 +18343,8 @@ pub(crate) mod tests {
             .expect("footer")
             .metadata()
             .clone();
-        let estimate = leaf_row_group_bytes(&meta);
+        let columns = column_shapes(&meta);
+        let estimate = ["i", "d", "s"].map(|name| columns[name].largest_row_group_bytes);
         let stored = |c: usize| meta.row_group(0).column(c).uncompressed_size() as u64;
         let per_row = |width: usize| (width * ESTIMATE_ROWS) as u64;
         assert!(

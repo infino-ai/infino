@@ -1463,6 +1463,35 @@ mod tests {
         }
     }
 
+    /// A match that reads no column gives its row counts and keeps no batch:
+    /// one counts as zero bytes, so the cache would keep any number of them.
+    #[test]
+    fn a_match_of_no_column_keeps_nothing() {
+        let st = two_bucket_superfiles();
+        let reader = st.reader().expect("reader");
+        let rows = |names: &[&str]| -> Vec<usize> {
+            reader
+                .block_on(reader.token_match_columns_collected(
+                    "title",
+                    "rust",
+                    BoolMode::Or,
+                    names,
+                    &[],
+                ))
+                .expect("match")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .collect()
+        };
+        let mut counted = rows(&[]);
+        assert_eq!(reader.decoded_scalar_cache().len(), 0, "nothing is kept");
+        let mut read = rows(&["title"]);
+        assert!(reader.decoded_scalar_cache().len() > 0, "a column is kept");
+        counted.sort_unstable();
+        read.sort_unstable();
+        assert_eq!(counted, read);
+    }
+
     /// Given the `WHERE`, every match kernel opens only the superfiles whose
     /// statistics can pass it: the hit walk, the column take and the exact
     /// match.
