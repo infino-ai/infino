@@ -141,6 +141,11 @@ pub struct UsageSnapshot {
     pub put_bytes: u64,
     pub list_count: u64,
     pub delete_count: u64,
+    /// Second requests sent beside a read whose headers were late. Kept
+    /// separate from `get_count` so GET counts reflect logical reads while
+    /// still surfacing the extra requests the object store bills.
+    #[serde(default)]
+    pub hedge_count: u64,
     pub get_by_class: [ClassIo; N_URI_CLASSES],
 }
 
@@ -166,6 +171,7 @@ impl UsageSnapshot {
             put_bytes: self.put_bytes.saturating_sub(earlier.put_bytes),
             list_count: self.list_count.saturating_sub(earlier.list_count),
             delete_count: self.delete_count.saturating_sub(earlier.delete_count),
+            hedge_count: self.hedge_count.saturating_sub(earlier.hedge_count),
             get_by_class,
         }
     }
@@ -218,8 +224,10 @@ pub struct UsageMeter {
     put_bytes: AtomicU64,
     list_count: AtomicU64,
     delete_count: AtomicU64,
-    /// Second requests sent beside a read whose headers were late. Kept out of the snapshot so its
-    /// GET counts mean reads; the store still bills each hedge as a request.
+    /// Second requests sent beside a read whose headers were late. Kept
+    /// separate from `get_count` so GET counts reflect logical reads and
+    /// exported via [`UsageSnapshot::hedge_count`]; the store still bills each
+    /// hedge as a request.
     hedge_count: AtomicU64,
     class_get_count: [AtomicU64; N_URI_CLASSES],
     class_get_bytes: [AtomicU64; N_URI_CLASSES],
@@ -280,6 +288,7 @@ impl UsageMeter {
             put_bytes: self.put_bytes.load(Ordering::Relaxed),
             list_count: self.list_count.load(Ordering::Relaxed),
             delete_count: self.delete_count.load(Ordering::Relaxed),
+            hedge_count: self.hedge_count.load(Ordering::Relaxed),
             get_by_class,
         }
     }
@@ -376,6 +385,8 @@ impl UsageMeter {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{from_str, to_string};
+
     use super::*;
 
     #[test]
@@ -418,14 +429,20 @@ mod tests {
         assert_eq!(labels.len(), all.len(), "labels must stay distinct");
     }
 
-    /// A hedge is counted as a hedge, never as a read or anything else the snapshot bills.
+    /// A hedge increments `UsageSnapshot::hedge_count` without altering GET counts or bytes.
     #[test]
-    fn a_hedge_leaves_the_snapshot_as_it_was() {
+    fn a_hedge_increments_only_hedge_count_in_snapshot() {
         let m = UsageMeter::new();
         m.record_get("u", None, 1);
         let before = m.snapshot();
         m.record_hedge();
-        assert_eq!(m.snapshot(), before);
+        assert_eq!(
+            m.snapshot(),
+            UsageSnapshot {
+                hedge_count: before.hedge_count + 1,
+                ..before
+            }
+        );
         assert_eq!(m.hedge_count(), 1);
     }
 
@@ -479,6 +496,7 @@ mod tests {
         let mut earlier = UsageSnapshot {
             get_count: 10,
             get_bytes: 100,
+            hedge_count: 2,
             ..Default::default()
         };
         earlier.get_by_class[UriClass::HiddenData.index()] = ClassIo {
@@ -488,6 +506,7 @@ mod tests {
         let mut later = UsageSnapshot {
             get_count: 25,
             get_bytes: 400,
+            hedge_count: 5,
             ..Default::default()
         };
         later.get_by_class[UriClass::HiddenData.index()] = ClassIo {
@@ -497,6 +516,7 @@ mod tests {
         let delta = later.since(&earlier);
         assert_eq!(delta.get_count, 15);
         assert_eq!(delta.get_bytes, 300);
+        assert_eq!(delta.hedge_count, 3);
         assert_eq!(
             delta.get_by_class[UriClass::HiddenData.index()],
             ClassIo {
@@ -504,6 +524,40 @@ mod tests {
                 get_bytes: 100,
             }
         );
+        assert_eq!(earlier.since(&later).hedge_count, 0);
+    }
+
+    #[test]
+    fn usage_snapshot_serde_defaults_missing_hedge_count() {
+        let snap = UsageSnapshot {
+            hedge_count: 3,
+            ..Default::default()
+        };
+        assert!(!snap.is_zero());
+        let json = to_string(&snap).expect("serialize snapshot");
+        let roundtrip: UsageSnapshot = from_str(&json).expect("deserialize snapshot");
+        assert_eq!(roundtrip, snap);
+
+        let legacy_json = r#"{
+            "head_count": 0,
+            "get_count": 0,
+            "get_bytes": 0,
+            "bg_get_count": 0,
+            "bg_get_bytes": 0,
+            "put_count": 0,
+            "put_bytes": 0,
+            "list_count": 0,
+            "delete_count": 0,
+            "get_by_class": [
+                {"get_count": 0, "get_bytes": 0},
+                {"get_count": 0, "get_bytes": 0},
+                {"get_count": 0, "get_bytes": 0},
+                {"get_count": 0, "get_bytes": 0}
+            ]
+        }"#;
+        let legacy: UsageSnapshot = from_str(legacy_json).expect("deserialize legacy snapshot");
+        assert_eq!(legacy.hedge_count, 0);
+        assert!(legacy.is_zero());
     }
 
     #[tokio::test]
