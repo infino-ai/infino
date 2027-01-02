@@ -54,7 +54,7 @@ use serde::{
 };
 
 use crate::{
-    runtime_metrics::rss::available_memory_bytes,
+    runtime_metrics::rss::{available_memory_bytes, total_memory_bytes},
     supertable::reader_cache::config::{
         DEFAULT_COLD_FETCH_CHUNK_BYTES, DEFAULT_PROMOTION_DEFER_TIMEOUT,
     },
@@ -700,6 +700,12 @@ const DEFAULT_VECTOR_USER_CELL_COUNT: usize = 256;
 const DEFAULT_VECTOR_HIDDEN_CELL_COUNT: usize = 256;
 /// Default [`VectorSettings::compaction_max_memory_mb`].
 const DEFAULT_VECTOR_COMPACTION_MAX_MEMORY_MB: u64 = 4096;
+/// Share of the machine's memory a drain's placement graph may hold when
+/// [`VectorSettings::compaction_max_memory_mb`] is left at its default, in
+/// divisor form (`total memory / this`).
+const PLACEMENT_GRAPH_MEMORY_DIVISOR: u64 = 2;
+/// Bytes per MiB, the unit memory settings are given in.
+const MIB: u64 = 1024 * 1024;
 
 /// How the writer aligns user-superfile vector clusters to the global
 /// cell grid. Selected by `vector.user_centroids`.
@@ -1128,8 +1134,32 @@ pub struct VectorSettings {
     pub hidden_cell_count: usize,
     /// Memory ceiling (MiB) of hidden vector-index maintenance: the input
     /// bytes of one merge whose inputs are held in memory, and what a drain or
-    /// a cell split may hold.
+    /// a cell split may hold. At its default the centroid graph a drain places
+    /// rows by may hold half the machine's memory instead; any other value
+    /// limits that graph too.
     pub compaction_max_memory_mb: u64,
+}
+
+impl VectorSettings {
+    /// Most bytes the centroid graph a drain places rows by may hold, `0` for
+    /// no limit.
+    pub(crate) fn placement_graph_limit_bytes(&self) -> u64 {
+        self.placement_graph_limit_for(total_memory_bytes())
+    }
+
+    /// [`placement_graph_limit_bytes`](Self::placement_graph_limit_bytes) on a
+    /// machine with `total_memory` bytes; `None` where it cannot be read, which
+    /// keeps the setting.
+    fn placement_graph_limit_for(&self, total_memory: Option<u64>) -> u64 {
+        match total_memory {
+            Some(total)
+                if self.compaction_max_memory_mb == DEFAULT_VECTOR_COMPACTION_MAX_MEMORY_MB =>
+            {
+                total / PLACEMENT_GRAPH_MEMORY_DIVISOR
+            }
+            _ => self.compaction_max_memory_mb.saturating_mul(MIB),
+        }
+    }
 }
 
 impl Default for VectorSettings {
@@ -2120,6 +2150,29 @@ mod tests {
     fn embedded_default_loads_with_expected_value() {
         let cfg = Config::defaults().expect("embedded default must parse");
         assert_eq!(cfg.supertable.commit_threshold_size_mb, 1024);
+    }
+
+    /// The placement graph may hold half the machine's memory by default, and
+    /// what the setting says once it is changed.
+    #[test]
+    fn placement_graph_limit_is_half_of_memory_unless_set() {
+        const TOTAL: u64 = 512 * 1024 * MIB;
+        let limit = |yaml: &str, total| {
+            Config::from_figment(
+                Figment::new()
+                    .merge(Yaml::string(EMBEDDED_DEFAULT))
+                    .merge(Yaml::string(yaml)),
+            )
+            .expect("config")
+            .vector
+            .placement_graph_limit_for(total)
+        };
+        assert_eq!(limit("", Some(TOTAL)), TOTAL / 2);
+        assert_eq!(limit("", None), 4096 * MIB);
+        let set = "vector:\n  compaction_max_memory_mb: 6144\n";
+        assert_eq!(limit(set, Some(TOTAL)), 6144 * MIB);
+        let unlimited = "vector:\n  compaction_max_memory_mb: 0\n";
+        assert_eq!(limit(unlimited, Some(TOTAL)), 0);
     }
 
     /// Drain graph-assign ships on, and the kill-switch parses to `false`.

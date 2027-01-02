@@ -9204,8 +9204,9 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
     // table's slow-state centroid section (loading the persisted graph topology
     // when present), never re-materializing the older superfiles, and built once
     // for the whole drain. `None` — placement toggled off, router not
-    // centroid_graph, first drain / no section, or a load failure — leaves the
-    // coarse cell-grid path in place, so it never fails the drain.
+    // centroid_graph, or no fine centroids yet — leaves the coarse cell-grid
+    // path in place. A graph that is over its memory limit or cannot be built
+    // fails the drain.
     let fine_router: Option<crate::supertable::query::vector::FineAssignRouter> = {
         let vcfg = &config::global().vector;
         let router_is_centroid_graph = drain_graph_assign
@@ -9223,25 +9224,11 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 }
                 _ => false,
             };
-        // Charge the router build against the compaction memory budget. The
-        // build materializes the full fine-centroid set as fp32 plus decode /
-        // copy amplification, which reaches GBs at billion scale; left
-        // unbudgeted it is the drain-OOM class. Estimate the footprint from the
-        // fine-cluster count and skip fine placement (drain coarse) when it
-        // would exceed the budget, rather than risk the OOM. A `0` budget means
-        // unlimited (the estimate is advisory only).
-        let n_fine =
-            crate::supertable::query::vector::total_fine_clusters(&hidden_manifest, &column);
-        // fp32 centroid set (n_fine * dim * 4) times a factor for the graph
-        // nodes and the decode-time copy that briefly coexists with the section.
-        const ROUTER_BUILD_BYTES_PER_CENTROID_FACTOR: u64 = 3;
-        let est_router_bytes = (n_fine as u64)
-            .saturating_mul(running_clusters.dim as u64)
-            .saturating_mul(4)
-            .saturating_mul(ROUTER_BUILD_BYTES_PER_CENTROID_FACTOR);
-        let budget_bytes = vcfg.compaction_max_memory_mb.saturating_mul(1024 * 1024);
-        let within_budget = budget_bytes == 0 || est_router_bytes <= budget_bytes;
-        if router_is_centroid_graph && within_budget {
+        // Rows of a table that has fine centroids are placed by them or not at
+        // all: the cell grid would put rows where the graph does not look.
+        if router_is_centroid_graph
+            && crate::supertable::query::vector::total_fine_clusters(&hidden_manifest, &column) > 0
+        {
             let reader = crate::supertable::handle::SupertableReader::from_inner_pinned(
                 Arc::clone(&hidden_inner),
                 Arc::clone(&hidden_manifest),
@@ -9251,16 +9238,12 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                 ),
                 None,
             );
-            reader.build_global_fine_assign_router(&column).await
+            Some(
+                reader
+                    .build_global_fine_assign_router(&column, vcfg.placement_graph_limit_bytes())
+                    .await?,
+            )
         } else {
-            if router_is_centroid_graph && !within_budget {
-                debug!(
-                    target: "infino::gfc",
-                    est_router_bytes,
-                    budget_bytes,
-                    "drain placement: coarse cell grid (fine router estimate exceeds the compaction memory budget)"
-                );
-            }
             None
         }
     };
@@ -9628,53 +9611,31 @@ pub(in crate::supertable) async fn drain_user_superfiles_to_hidden_cells(
                         // hidden table serves queries with), so placement
                         // matches routing. Dequantize the encoded row to fp32
                         // for the graph walk — the same reconstruction the
-                        // coarse graph path applies. A row the fine router
-                        // cannot place (no in-range, live cell survives its
-                        // bounds/superseded checks) falls back to the exact
-                        // shortlist assign for that row. The result type is
-                        // identical, so the spill/replica code below is
-                        // untouched.
+                        // coarse graph path applies.
                         let dim = clusters_ref.dim as usize;
-                        let admit_ctx = RabitqAdmitContext::new(dim, drain_rot_seed);
-                        let window =
-                            opann::assignment_shortlist_window(clusters_ref.n_cent as usize);
-                        // Count rows actually placed by the fine router vs. the
-                        // per-row coarse fallback, so a run can VERIFY placement
-                        // engaged (surfaced below, not via `tracing`, which the
-                        // Python binding drops) rather than inferring it from a
-                        // noisy recall delta.
-                        let fine_hits = std::sync::atomic::AtomicUsize::new(0);
-                        let out: Vec<opann::BoundaryAssignment> = drain_pool.install(|| {
+                        let placed: Vec<opann::BoundaryAssignment> = drain_pool.install(|| {
                             distinct_rows
                                 .par_iter()
                                 .map(|row| {
                                     let row_fp = opann::dequantize_row(&row.encoded, dim);
-                                    match fr.assign_row_to_cells(clusters_ref, metric, &row_fp) {
-                                        Some(a) => {
-                                            fine_hits
-                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                            a
-                                        }
-                                        None => opann::boundary_assignment_encoded(
-                                            clusters_ref,
-                                            metric,
-                                            &row.encoded,
-                                            &admit_ctx,
-                                            window,
-                                        ),
-                                    }
+                                    fr.assign_row_to_cells(clusters_ref, metric, &row_fp)
+                                        .ok_or_else(|| {
+                                            BuildError::PlacementGraph(format!(
+                                                "no cell of column '{column}' in the grid holds a \
+                                                 fine centroid to place rows by"
+                                            ))
+                                        })
                                 })
-                                .collect()
-                        });
+                                .collect::<Result<_, _>>()
+                        })?;
                         if drain_timers {
                             eprintln!(
-                                "[gfc-drain] batch {} fine placement engaged: {}/{} rows placed by nearest fine centroid (rest coarse fallback)",
+                                "[gfc-drain] batch {} placed {} rows by nearest fine centroid",
                                 batch_idx + 1,
-                                fine_hits.load(std::sync::atomic::Ordering::Relaxed),
-                                distinct_rows.len()
+                                placed.len()
                             );
                         }
-                        out
+                        placed
                     } else if use_graph_assign {
                         // Graph-routed assign over the COARSE cell centroids.
                         // Build the coarse centroid router ONCE for the drain,
@@ -19737,6 +19698,7 @@ mod tests {
     }
 
     use std::{
+        env,
         fmt::{Debug, Formatter},
         fs::{self, File, OpenOptions},
         future::pending,
@@ -25046,6 +25008,186 @@ mod tests {
     /// steps. The process-wide config is read once per process, from files only.
     const ROUTER_TEST_CONFIG: &str =
         "vector:\n  ivf_router: centroid_graph\n  centroid_graph_as_steps: true\n";
+
+    /// Set to the table's directory in the child a placement test drains it in
+    /// with the graph over its memory limit.
+    const PLACEMENT_OVER_LIMIT_CHILD: &str = "INFINO_PLACEMENT_OVER_LIMIT_CHILD";
+    /// Set in the child that drains the same table with room for the graph.
+    const PLACEMENT_WITHIN_LIMIT_CHILD: &str = "INFINO_PLACEMENT_WITHIN_LIMIT_CHILD";
+    /// Where a placement test's children find the table.
+    const PLACEMENT_TEST_STORE: &str = "INFINO_PLACEMENT_TEST_STORE";
+    /// Wide enough that the graph over [`PLACEMENT_TEST_CELLS`] centroids needs
+    /// more than 1 MiB.
+    const PLACEMENT_TEST_DIM: usize = 2048;
+    /// Cells of a placement test's grid: more than the fewest a drain places by
+    /// a graph.
+    const PLACEMENT_TEST_CELLS: usize = 96;
+    /// Rows of each commit of a placement test.
+    const PLACEMENT_TEST_ROWS: usize = 256;
+
+    /// A config directory whose tables route by the centroid graph with
+    /// `max_memory_mb` for hidden-index maintenance.
+    fn placement_config_home(max_memory_mb: u64) -> TempDir {
+        let home = TempDir::new().expect("config home");
+        let dir = home.path().join("infino");
+        fs::create_dir_all(&dir).expect("config dir");
+        fs::write(
+            dir.join("config.yaml"),
+            format!(
+                "vector:\n  ivf_router: centroid_graph\n  compaction_max_memory_mb: {max_memory_mb}\n"
+            ),
+        )
+        .expect("config");
+        home
+    }
+
+    fn placement_options(store: &Path) -> SupertableOptions {
+        options_title_emb_serial(PLACEMENT_TEST_DIM)
+            .with_storage(Arc::new(
+                LocalFsStorageProvider::new(store).expect("provider"),
+            ))
+            .with_vector_cell_counts(PLACEMENT_TEST_CELLS, PLACEMENT_TEST_CELLS)
+    }
+
+    fn commit_placement_rows(table: &Supertable) {
+        let mut writer = table.writer().expect("writer");
+        writer
+            .append(&build_axis_vector_batch(
+                PLACEMENT_TEST_ROWS,
+                PLACEMENT_TEST_DIM,
+            ))
+            .expect("append");
+        writer.commit().expect("commit");
+    }
+
+    /// Rows the hidden index of `table` holds.
+    fn drained_rows(table: &Supertable) -> u64 {
+        let hidden = table.inner().vector_index_table.as_ref().expect("hidden");
+        hidden.inner().manifest.load_full().n_docs_total()
+    }
+
+    /// A drain whose placement graph is over the memory limit fails, naming the
+    /// setting, and places nothing by the cell grid. An optimize with room for
+    /// the graph then drains the rows.
+    #[test]
+    fn a_placement_graph_over_its_limit_fails_the_drain_and_a_later_one_resumes() {
+        const TEST: &str = concat!(
+            module_path!(),
+            "::a_placement_graph_over_its_limit_fails_the_drain_and_a_later_one_resumes"
+        );
+        let store = || PathBuf::from(env::var_os(PLACEMENT_TEST_STORE).expect("store"));
+        let rows = PLACEMENT_TEST_ROWS as u64;
+        if env::var_os(PLACEMENT_OVER_LIMIT_CHILD).is_some() {
+            let table = Supertable::create(placement_options(&store())).expect("create");
+            commit_placement_rows(&table);
+            // The first drain has no centroids to place by.
+            table
+                .optimize(&OptimizeOptions::default())
+                .expect("first optimize");
+            assert_eq!(drained_rows(&table), rows);
+            commit_placement_rows(&table);
+            for _ in 0..2 {
+                let error = table
+                    .optimize(&OptimizeOptions::default())
+                    .expect_err("the graph is over its limit")
+                    .to_string();
+                assert!(error.contains("its limit is 1048576;"), "{error}");
+                assert!(error.contains("compaction_max_memory_mb"), "{error}");
+                assert_eq!(drained_rows(&table), rows, "no row was placed");
+            }
+            return;
+        }
+        if env::var_os(PLACEMENT_WITHIN_LIMIT_CHILD).is_some() {
+            let table = Supertable::open(placement_options(&store())).expect("open");
+            assert_eq!(drained_rows(&table), rows);
+            table
+                .optimize(&OptimizeOptions::default())
+                .expect("optimize");
+            assert_eq!(drained_rows(&table), 2 * rows);
+            return;
+        }
+        let directory = TempDir::new().expect("tempdir");
+        for (child, max_memory_mb) in [
+            (PLACEMENT_OVER_LIMIT_CHILD, 1),
+            (PLACEMENT_WITHIN_LIMIT_CHILD, 1024),
+        ] {
+            let config = placement_config_home(max_memory_mb);
+            in_child_process_with(
+                TEST,
+                child,
+                &[
+                    ("XDG_CONFIG_HOME", config.path()),
+                    (PLACEMENT_TEST_STORE, directory.path()),
+                ],
+            );
+        }
+    }
+
+    /// A drain that cannot read the centroids it places by is run again after
+    /// the merges, which store them anew, within the same optimize.
+    #[test]
+    fn a_drain_without_its_centroids_runs_again_after_the_merges() {
+        const TEST: &str = concat!(
+            module_path!(),
+            "::a_drain_without_its_centroids_runs_again_after_the_merges"
+        );
+        let config = placement_config_home(1024);
+        if !in_child_process_with(
+            TEST,
+            ROUTER_TEST_CHILD,
+            &[("XDG_CONFIG_HOME", config.path())],
+        ) {
+            return;
+        }
+        let directory = TempDir::new().expect("tempdir");
+        let hooked = Arc::new(StatePutHook {
+            inner: Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider")),
+            hook: Mutex::new(None),
+            after_put: Mutex::new(None),
+        });
+        let options = placement_options(directory.path())
+            .with_storage(Arc::clone(&hooked) as Arc<dyn StorageProvider>);
+        let table = Supertable::create(options).expect("create");
+        commit_placement_rows(&table);
+        table
+            .optimize(&OptimizeOptions::default())
+            .expect("first optimize");
+        commit_placement_rows(&table);
+
+        let hidden = table.inner().vector_index_table.clone().expect("hidden");
+        let manifest = hidden.inner().manifest.load_full();
+        let section = manifest
+            .slow_vector_state_centroids_blob()
+            .expect("centroid section");
+        let storage = hidden.inner().options.storage.clone().expect("storage");
+        Runtime::new().expect("runtime").block_on(async {
+            storage.delete(&section.uri).await.expect("delete");
+            *manifest.options.centroid_section_cache.lock().await = None;
+        });
+        // The drain's own checkpoint stores the section again; lose that too.
+        let uri = section.uri.clone();
+        *hooked.after_put.lock().expect("after-put slot") = Some((
+            uri.clone(),
+            Box::new(move |_| {
+                Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(storage.delete(&uri))
+                    .expect("delete");
+            }),
+        ));
+        let error = table
+            .drain_hidden_vector_cells_sync()
+            .expect_err("no centroids to place by");
+        assert!(matches!(error, BuildError::PlacementGraph(_)), "{error}");
+        assert_eq!(drained_rows(&table), PLACEMENT_TEST_ROWS as u64);
+
+        table
+            .optimize(&OptimizeOptions::default())
+            .expect("optimize");
+        assert_eq!(drained_rows(&table), 2 * PLACEMENT_TEST_ROWS as u64);
+    }
 
     /// Which object of a stored router graph a sweep deletes in
     /// [`router_object_swept_mid_stamp_is_stored_again`].

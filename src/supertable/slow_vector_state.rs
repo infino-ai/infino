@@ -466,40 +466,24 @@ impl CentroidSection {
         Ok(out)
     }
 
-    /// Every fine centroid the section holds for `column`, each tagged with
-    /// its owning `(superfile_id, cell_id)`. Reads the spilled section blob
-    /// ONLY — no superfile is opened — so a router built from this touches no
-    /// hidden-index data, keeping drain-time memory to the centroid set (small)
-    /// rather than the whole resident index. Centroids are cluster-major within
-    /// each cell (`n_cent × dim` fp32); an empty or unreadable cell is skipped.
-    pub(crate) fn fine_centroids_for_column(
+    /// Give `each` every fine centroid the section holds for `column`, with the
+    /// `(superfile_id, cell_id)` that owns it. One cell is in memory at a time.
+    pub(crate) fn for_each_fine_centroid(
         &self,
         column: FieldId,
-    ) -> Vec<(Uuid, Option<u32>, Vec<f32>)> {
-        let mut out = Vec::new();
-        for ((superfile_id, col), cells) in &self.cells {
-            if *col != column {
-                continue;
-            }
-            for cell in cells {
-                let dim = cell.dim as usize;
-                if dim == 0 || cell.n_cent == 0 {
-                    continue;
-                }
-                let Ok(Some(bytes)) = self.read_cell_bytes(*superfile_id, column, cell.cell_id)
-                else {
+        mut each: impl FnMut(Uuid, Option<u32>, Vec<f32>),
+    ) -> io::Result<()> {
+        for ((superfile_id, _), cells) in self.cells.iter().filter(|((_, c), _)| *c == column) {
+            for cell in cells.iter().filter(|cell| cell.dim > 0 && cell.n_cent > 0) {
+                let Some(centroids) = self.read_cell(*superfile_id, column, cell.cell_id)? else {
                     continue;
                 };
-                for chunk in bytes.chunks_exact(dim * 4) {
-                    let v: Vec<f32> = chunk
-                        .chunks_exact(4)
-                        .map(|b| f32::from_le_bytes(b.try_into().expect("chunks_exact(4)")))
-                        .collect();
-                    out.push((*superfile_id, cell.cell_id, v));
+                for centroid in centroids.chunks_exact(cell.dim as usize) {
+                    each(*superfile_id, cell.cell_id, centroid.to_vec());
                 }
             }
         }
-        out
+        Ok(())
     }
 
     /// Read one cell's fp32 fine centroids (cluster-major, `n_cent × dim`).

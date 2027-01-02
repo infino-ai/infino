@@ -555,7 +555,9 @@ vector:
   # the trigger on) has the cell split by a later pass.
   # compaction_max_memory_mb caps the input bytes of one merge whose inputs are
   # held in memory (merges that read them from local disk are bounded by free
-  # memory instead), and what a drain or a cell split may hold.
+  # memory instead), and what a drain or a cell split may hold. Left at 4096,
+  # the centroid graph a drain places rows by may hold half the machine's
+  # memory; any other value limits that graph too.
   compaction_max_memory_mb: 4096
 
 # Diagnostic and hardware-capability toggles. Each gates

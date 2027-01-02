@@ -113,7 +113,18 @@ impl Supertable {
         let phase_timers = crate::config::global().diagnostics.optimize_phase_timers;
         let mut __t = Instant::now();
         if opts.steps.drain_hidden_cells {
-            match self.drain_hidden_vector_cells_sync() {
+            let mut drained = self.drain_hidden_vector_cells_sync();
+            // Merges drop repeated and outgrown clusters and store the centroids
+            // anew, so a drain that could not place its rows gets one more try
+            // after them.
+            if let Err(BuildError::PlacementGraph(reason)) = &drained
+                && opts.steps.compact
+            {
+                tracing::warn!("{reason}; optimize merges the index first, then drains again");
+                self.compact(&opts.compaction)?;
+                drained = self.drain_hidden_vector_cells_sync();
+            }
+            match drained {
                 Ok(()) => {}
                 // A drain whose table's disk budget has no room for its temp
                 // files keeps what it has spilled and goes on in a later

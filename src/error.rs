@@ -748,6 +748,7 @@ impl From<SupertableBuildError> for InfinoError {
             // failing while the write ran, none of it the caller's to fix.
             SupertableBuildError::Store(_)
             | SupertableBuildError::ScratchFull(_)
+            | SupertableBuildError::PlacementGraph(_)
             | SupertableBuildError::ThreadPoolCreation(_)
             | SupertableBuildError::ReadAfterCommit(_)
             | SupertableBuildError::StorageConstruction(_)
