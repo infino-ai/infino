@@ -1849,12 +1849,13 @@ impl ManifestSnapshot {
         expected_prev_etag: Option<&str>,
         parts_to_write: &[(String, Bytes)],
         beside: impl Future<Output = Result<(), CommitError>>,
-        // Out: what the list PUT did.
+        // In: whether the commit adds superfiles. Out: what the list PUT did.
         list_put: Option<&mut ListPut>,
     ) -> Result<(), CommitError> {
         let Some(list_to_write) = self.list.as_ref() else {
             return beside.await;
         };
+        let adds_superfiles = list_put.as_ref().is_some_and(|put| put.adds_superfiles);
         // Step 1+2: parallel write of (list, parts, beside). `parts_to_write` is
         // every object the touched parts publish, by key: the parts, their
         // routing siblings, their summaries sections and rollups
@@ -1920,8 +1921,14 @@ impl ManifestSnapshot {
                 Err(CommitError::WriteContentionExhausted)
             }
             Err(error) => {
-                let tokened = list_to_write.idempotency.recorded_in(pointer.manifest_id);
-                settle_pointer_write(storage, &pointer, expected_prev_etag, tokened, error).await
+                let recheck = if list_to_write.idempotency.recorded_in(pointer.manifest_id) {
+                    Recheck::Token
+                } else if adds_superfiles {
+                    Recheck::History(list_to_write.commit_token)
+                } else {
+                    Recheck::ErrorStands
+                };
+                settle_pointer_write(storage, &pointer, expected_prev_etag, recheck, error).await
             }
         };
         published?;
@@ -4082,7 +4089,8 @@ impl ManifestSnapshot {
     }
 }
 
-/// What one commit attempt's list PUT did, for the commit's retry loop.
+/// One commit attempt's list PUT, for the commit's retry loop: what the
+/// commit adds, and what the PUT did.
 #[derive(Debug, Default)]
 pub(crate) struct ListPut {
     /// The PUT lost its conditional create: another list holds the id.
@@ -4091,6 +4099,9 @@ pub(crate) struct ListPut {
     /// Such a list is published if the pointer swap after it went through,
     /// whatever answer the swap returned.
     pub(crate) landed: Option<(u64, Uuid)>,
+    /// Set by the caller: the commit publishes new superfiles, so a retry
+    /// after an unanswered pointer swap could list rows twice.
+    pub(crate) adds_superfiles: bool,
 }
 
 /// Whether `landed`, the list a commit attempt wrote and saw land before its
@@ -4104,20 +4115,21 @@ pub(crate) struct ListPut {
 ///
 /// The walk follows the table's published history, the lists the pointer has
 /// named, back from `current` through each list's parent. `current` settles the
-/// usual cases with no read: it is `landed`, it was built on `landed`, it is
-/// older than `landed`, or it was built on a list older than `landed`, as when a
-/// peer's commit stepped over it. Otherwise each step reads one list and decodes
-/// only its id, parent and token. The walk ends at a list built on `landed`'s
-/// id, so published, or at a parent older than it, when the history stepped
-/// over it. A list built on `landed`'s id settles it without reading `landed`
-/// back: the pointer named the list at that id, and that list is `landed`, since
-/// the commit created it there and no commit takes an id a list already holds.
+/// usual cases with no read: it is `landed`, it is older than `landed`, or it was
+/// built on a list older than `landed`, as when a peer's commit stepped over it.
+/// Otherwise each step reads one list and decodes only its id, parent and token.
+/// The walk ends at `landed`, matched by id and commit token, or at a list or a
+/// parent older than it, when the history stepped over it. The id alone is not
+/// enough: a sweep may reclaim a list the pointer never named, and a later
+/// commit may then take its id. So the list at `landed`'s id is read. Another
+/// commit's list there answers no: `landed` was reclaimed unpublished.
 ///
-/// Where the table's own history ends first, at a list an older engine wrote
-/// without naming its parent or one a sweep has reclaimed, or where there is no
-/// list at all, the answer is no, and the commit retries as it did before lists
-/// named their parent. [`CommitError::OutcomeUnknown`] when storage fails a
-/// read: whether the commit published is then unknown.
+/// A list the walk needs may be gone, deleted by a later commit's reclaim
+/// ([`answer_past_reclaimed_list`]). A read storage fails is
+/// [`CommitError::OutcomeUnknown`]. Where the history ends at a list an older
+/// engine wrote without naming its parent, or where there is no list at all,
+/// the answer is no, and the commit retries as it did before lists named their
+/// parent.
 pub(crate) async fn landed_list_published(
     storage: &dyn StorageProvider,
     current: Option<ListLineage>,
@@ -4134,7 +4146,6 @@ pub(crate) async fn landed_list_published(
         let parent = match list.parent_manifest_id {
             _ if list.manifest_id < landed_id => return Ok(false),
             Some(parent) if parent < landed_id => return Ok(false),
-            Some(parent) if parent == landed_id => return Ok(true),
             // A list is built on an older one, so a healthy table never names
             // a parent at or past the list's own id; stop rather than loop.
             Some(parent) if parent < list.manifest_id => parent,
@@ -4144,29 +4155,74 @@ pub(crate) async fn landed_list_published(
                     &"its parent is not older",
                 ));
             }
-            None => return Ok(history_ends(list.manifest_id, &"it names no parent")),
-        };
-        let bytes = match storage.get(&manifest_uri(parent)).await {
-            Ok((bytes, _)) => bytes,
-            Err(StorageError::NotFound { .. }) => {
-                return Ok(history_ends(parent, &"it was reclaimed"));
+            None => {
+                warn!(
+                    manifest_id = list.manifest_id,
+                    "a commit's history check reached a list that names no parent; judging \
+                     it not published"
+                );
+                return Ok(false);
             }
-            Err(e) => return Err(outcome_unknown(parent, &e)),
         };
-        list = decode_lineage(&bytes).map_err(|e| outcome_unknown(parent, &e))?;
+        list = match read_lineage(storage, parent, &manifest_uri(parent)).await? {
+            Some(list) => list,
+            None => return answer_past_reclaimed_list(storage, parent, landed).await,
+        };
     }
 }
 
-/// A [`landed_list_published`] walk's answer where the history it follows ends
-/// at list `id` short of the landed list: not published, as a commit judged
-/// before lists named their parent.
-fn history_ends(id: u64, why: &dyn Display) -> bool {
-    warn!(
-        manifest_id = id,
-        %why,
-        "a commit's history check ended early; retrying as for a lost race"
-    );
-    false
+/// How a [`landed_list_published`] walk ends at list `missing`, which a
+/// reclaim deleted. A reclaim usually deletes a published list a few minutes
+/// after the commit built on it, older lists first, so `landed` still stored at
+/// its id was most likely never published: no, as a retry expects. Gone, or
+/// another commit's list in its place, is [`CommitError::OutcomeUnknown`]:
+/// `landed` may have been published and reclaimed. Rarer, a reclaim that never
+/// ran, as when its handle closed within the grace, or a writer that fell
+/// behind it and took a reclaimed id, can leave the rows listed twice.
+async fn answer_past_reclaimed_list(
+    storage: &dyn StorageProvider,
+    missing: u64,
+    landed: (u64, Uuid),
+) -> Result<bool, CommitError> {
+    let (landed_id, landed_token) = landed;
+    // The walk has just found `landed`'s id empty when it is the one missing.
+    let stored = if missing == landed_id {
+        None
+    } else {
+        read_lineage(storage, landed_id, &manifest_uri(landed_id)).await?
+    };
+    match stored {
+        Some(list) if list.commit_token == landed_token => {
+            warn!(
+                manifest_id = landed_id,
+                missing,
+                "a commit's history check found a list reclaimed and its own list still \
+                 stored; judging it not published"
+            );
+            Ok(false)
+        }
+        _ => Err(outcome_unknown(
+            missing,
+            &format!("it was reclaimed, and list {landed_id} is no longer this commit's"),
+        )),
+    }
+}
+
+/// The lineage of list `id`, read from `uri`; `None` when it is not in
+/// storage. [`CommitError::OutcomeUnknown`] when the read or the decode fails:
+/// the walk needing it cannot go on.
+async fn read_lineage(
+    storage: &dyn StorageProvider,
+    id: u64,
+    uri: &str,
+) -> Result<Option<ListLineage>, CommitError> {
+    match storage.get(uri).await {
+        Ok((bytes, _)) => decode_lineage(&bytes)
+            .map(Some)
+            .map_err(|e| outcome_unknown(id, &e)),
+        Err(StorageError::NotFound { .. }) => Ok(None),
+        Err(e) => Err(outcome_unknown(id, &e)),
+    }
 }
 
 /// The error a [`landed_list_published`] walk ends with when list `id` stops it.
@@ -8413,32 +8469,49 @@ impl ClusterCentroids {
     }
 }
 
+/// How a commit whose pointer write failed without an answer can tell
+/// whether the write landed after all.
+#[derive(Clone, Copy, Debug)]
+enum Recheck {
+    /// Its list records an idempotency token: the commit loop's retry reads
+    /// the token back, so a moved pointer is contention.
+    Token,
+    /// It adds superfiles, under this commit token: the table's history back
+    /// to its list tells, since a retry could list its rows twice.
+    History(Uuid),
+    /// Neither: a retry cannot list anything twice, so the error stands.
+    ErrorStands,
+}
+
 /// Settle a pointer write that failed with something other than lost
-/// contention: the request may have landed before the error reached us (a
-/// timeout, a dropped connection), so the pointer is read back to decide.
+/// contention, by reading the pointer back: the request may have landed
+/// before the error reached us.
 ///
-/// - The pointer names this commit's list: the commit landed, and it is
-///   reported as landed. An append that landed never returns an error,
-///   so a caller that retries on error cannot write the rows twice.
-/// - The pointer is where the commit found it (same etag, or still
-///   absent for a create): the write did not land, and `error` stands.
-/// - The pointer moved to another commit: this one lost the slot, or
-///   landed and was built on since. For a `tokened` commit, one whose list
-///   records an idempotency token, whose write failed with no answer (a
-///   timeout, a 5xx, a dropped connection, once retries ran out), that is
-///   reported as contention: the commit loop refreshes and the token in the
-///   list it reads settles which. A refusal, such as rejected credentials,
-///   cannot have landed and stands as itself, so the caller sees what to
-///   fix. For any other commit `error` stands, since a retry could not tell
-///   that it landed and might apply it twice.
-/// - The read-back fails too: nothing is known, and `error` stands.
+/// The pointer naming this commit's list means it landed, so an append that
+/// landed never returns an error a caller would retry. The pointer where the
+/// commit found it means it did not, and `error` stands. A pointer that moved
+/// is settled by `recheck`, which applies only to a write that got no answer
+/// (a timeout or a 5xx once retries ran out): an answered error, such as a
+/// refusal, cannot have landed and reaches the caller as itself. A history
+/// check whose reads fail, the read-back included, leaves the outcome
+/// unknown: [`CommitError::OutcomeUnknown`], or the read's own error when it
+/// was refused.
 async fn settle_pointer_write(
     storage: &dyn StorageProvider,
     pointer: &PointerFile,
     expected_prev_etag: Option<&str>,
-    tokened: bool,
+    recheck: Recheck,
     error: CommitError,
 ) -> Result<(), CommitError> {
+    let unanswered = matches!(
+        error,
+        CommitError::Storage(StorageError::TransientExhausted { .. })
+    );
+    let recheck = if unanswered {
+        recheck
+    } else {
+        Recheck::ErrorStands
+    };
     let current = match read_pointer(storage).await {
         Ok(current) => current,
         Err(read_error) => {
@@ -8448,7 +8521,16 @@ async fn settle_pointer_write(
                 %read_error,
                 "pointer write failed and the read-back failed too; the commit is uncertain"
             );
-            return Err(error);
+            return match recheck {
+                Recheck::History(_) if read_error.is_permission_denied() => {
+                    Err(ManifestError::ManifestLoadError(read_error).into())
+                }
+                Recheck::History(_) => Err(CommitError::OutcomeUnknown(format!(
+                    "the pointer write failed ({error}) and reading the pointer back failed too \
+                     ({read_error})"
+                ))),
+                Recheck::Token | Recheck::ErrorStands => Err(error),
+            };
         }
     };
     match current {
@@ -8466,17 +8548,47 @@ async fn settle_pointer_write(
         {
             Err(error)
         }
-        _ if tokened
-            && matches!(
-                error,
-                CommitError::Storage(StorageError::TransientExhausted { .. })
-            ) =>
-        {
-            record("lost", "pointer");
-            Err(CommitError::WriteContentionExhausted)
-        }
-        _ => Err(error),
+        moved => match (recheck, moved) {
+            (Recheck::Token, _) => {
+                record("lost", "pointer");
+                Err(CommitError::WriteContentionExhausted)
+            }
+            (Recheck::History(commit_token), Some((found, _))) => {
+                settle_from_history(storage, &found, (pointer.manifest_id, commit_token), error)
+                    .await
+            }
+            _ => Err(error),
+        },
     }
+}
+
+/// Whether the commit's `landed` list is in the history behind `found`, the
+/// list the pointer names now. `error` is what the pointer write returned.
+async fn settle_from_history(
+    storage: &dyn StorageProvider,
+    found: &PointerFile,
+    landed: (u64, Uuid),
+    error: CommitError,
+) -> Result<(), CommitError> {
+    // An older list cannot be built on the landed one. Settled before any
+    // read, so a failed read cannot turn a write that did not land into an
+    // unknown outcome.
+    if found.manifest_id < landed.0 {
+        return Err(error);
+    }
+    let published = match read_lineage(storage, found.manifest_id, &found.manifest_uri).await? {
+        Some(current) => landed_list_published(storage, Some(current), landed).await?,
+        None => answer_past_reclaimed_list(storage, found.manifest_id, landed).await?,
+    };
+    if published {
+        warn!(
+            manifest_id = landed.0,
+            %error,
+            "pointer write reported an error but landed and was built on; the commit stands"
+        );
+        return Ok(());
+    }
+    Err(error)
 }
 
 #[cfg(test)]
@@ -11179,8 +11291,11 @@ mod tests {
         // one this commit expected: it lost the slot, or landed and was
         // built on. A tokened commit whose write got no answer tells which
         // from the token on retry, so it is contention; a refusal, which
-        // cannot have landed, keeps its error, as does any other commit,
-        // since a retry could apply it twice.
+        // cannot have landed, keeps its error. A commit that adds superfiles
+        // reads the history to tell. Here the list the pointer names is gone,
+        // deleted by a later commit's reclaim, so the commit's own list is
+        // read: gone too, it cannot tell; still stored, it was never
+        // published, and the error stands.
         let (_dir, storage) = local_storage();
         let pointer = |manifest_id: u64| PointerFile {
             manifest_id,
@@ -11205,7 +11320,7 @@ mod tests {
             storage.as_ref(),
             &pointer(2),
             Some("seen"),
-            true,
+            Recheck::Token,
             no_answer(),
         )
         .await;
@@ -11213,9 +11328,14 @@ mod tests {
             matches!(tokened, Err(CommitError::WriteContentionExhausted)),
             "{tokened:?}"
         );
-        let tokened_refused =
-            settle_pointer_write(storage.as_ref(), &pointer(2), Some("seen"), true, refused())
-                .await;
+        let tokened_refused = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            Recheck::Token,
+            refused(),
+        )
+        .await;
         assert!(
             matches!(
                 tokened_refused,
@@ -11227,30 +11347,171 @@ mod tests {
             storage.as_ref(),
             &pointer(2),
             Some("seen"),
-            false,
+            Recheck::History(Uuid::nil()),
+            no_answer(),
+        )
+        .await;
+        assert!(
+            matches!(plain, Err(CommitError::OutcomeUnknown(_))),
+            "a reclaimed list the pointer names: {plain:?}"
+        );
+        write_manifest(
+            storage.as_ref(),
+            &lineage_list(2, Some(1), Uuid::nil().as_u128()),
+        )
+        .await
+        .expect("this commit's list, never published");
+        let unpublished = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            Recheck::History(Uuid::nil()),
             no_answer(),
         )
         .await;
         assert!(
             matches!(
-                plain,
+                unpublished,
                 Err(CommitError::Storage(
                     StorageError::TransientExhausted { .. }
                 ))
             ),
-            "{plain:?}"
+            "a reclaimed list the pointer names, this commit's list stored: {unpublished:?}"
+        );
+        // A write that was answered, here with a permanent fault, did not
+        // land, and a commit that adds no superfiles cannot list rows twice:
+        // neither reads the history, and the error stands.
+        let permanent = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            Recheck::History(Uuid::nil()),
+            CommitError::Storage(StorageError::Permanent {
+                uri: "the pointer write's own fault".into(),
+                source: "bad request".into(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                permanent,
+                Err(CommitError::Storage(StorageError::Permanent { .. }))
+            ),
+            "{permanent:?}"
+        );
+        let no_superfiles = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            Recheck::ErrorStands,
+            no_answer(),
+        )
+        .await;
+        assert!(
+            matches!(
+                no_superfiles,
+                Err(CommitError::Storage(
+                    StorageError::TransientExhausted { .. }
+                ))
+            ),
+            "{no_superfiles:?}"
         );
         let ours = settle_pointer_write(
             storage.as_ref(),
             &pointer(3),
             Some("seen"),
-            false,
+            Recheck::History(Uuid::nil()),
             no_answer(),
         )
         .await;
         assert!(
             ours.is_ok(),
             "the pointer names this commit: it landed: {ours:?}"
+        );
+        // A history that is there to read, the pointer naming a peer's list
+        // built on this commit's: a write that got no answer landed, while
+        // one that was answered with a permanent fault did not, and keeps its
+        // error without reading the history.
+        let (_dir, storage) = local_storage();
+        write_manifest(
+            storage.as_ref(),
+            &lineage_list(2, Some(1), Uuid::nil().as_u128()),
+        )
+        .await
+        .expect("this commit's list");
+        let peer = lineage_list(4, Some(2), PEER_TOKEN);
+        write_manifest(storage.as_ref(), &peer)
+            .await
+            .expect("the peer's list");
+        let built_on = PointerFile {
+            manifest_id: 4,
+            manifest_uri: manifest_uri(4),
+            content_hash: ContentHash::of(&4_u64.to_le_bytes()),
+        };
+        write_pointer(storage.as_ref(), &built_on, None)
+            .await
+            .expect("the peer's pointer");
+        let landed = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            Recheck::History(Uuid::nil()),
+            no_answer(),
+        )
+        .await;
+        assert!(landed.is_ok(), "built on, it landed: {landed:?}");
+        let answered = settle_pointer_write(
+            storage.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            Recheck::History(Uuid::nil()),
+            CommitError::Storage(StorageError::Permanent {
+                uri: "the pointer write's own fault".into(),
+                source: "bad request".into(),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                answered,
+                Err(CommitError::Storage(StorageError::Permanent { .. }))
+            ),
+            "an answered write did not land: {answered:?}"
+        );
+        // The pointer names a list older than this commit's, which a read
+        // cannot reach: the commit did not land, so the error stands rather
+        // than an unknown outcome that would drop a buffered writer's rows.
+        let (_dir, local) = local_storage();
+        let older = lineage_list(1, None, PEER_TOKEN);
+        write_manifest(local.as_ref(), &older)
+            .await
+            .expect("the older list");
+        let behind = PointerFile {
+            manifest_id: 1,
+            manifest_uri: manifest_uri(1),
+            content_hash: ContentHash::of(&1_u64.to_le_bytes()),
+        };
+        write_pointer(local.as_ref(), &behind, None)
+            .await
+            .expect("the older pointer");
+        let faults = FaultStorage::wrap(local);
+        faults.fail(FaultOp::Get, &manifest_uri(1), usize::MAX);
+        let unread = settle_pointer_write(
+            faults.as_ref(),
+            &pointer(2),
+            Some("seen"),
+            Recheck::History(Uuid::nil()),
+            no_answer(),
+        )
+        .await;
+        assert!(
+            matches!(
+                unread,
+                Err(CommitError::Storage(
+                    StorageError::TransientExhausted { .. }
+                ))
+            ),
+            "an older list settles without a read: {unread:?}"
         );
     }
 
@@ -17942,8 +18203,8 @@ mod tests {
     async fn the_walk_finds_the_landed_list_far_back_past_lists_off_the_history() {
         // Lists 6 and 20 landed but lost their swaps, so the history steps
         // over both. From the reloaded list at the head, the walk reaches the
-        // list built on the landed list at 5 reading one list per step on the
-        // history, and neither of those nor the landed list itself.
+        // landed list at 5 reading one list per step on the history, and
+        // neither of those.
         const ORPHANS: [u64; 2] = [LANDED_ID + 1, 20];
         let directory = TempDir::new().expect("tempdir");
         let (faults, meter, current) = stored_history(
@@ -17958,7 +18219,7 @@ mod tests {
             WALK_HISTORY_LISTS,
         )
         .await;
-        for unread in ORPHANS.into_iter().chain([LANDED_ID]) {
+        for unread in ORPHANS {
             faults.fail(FaultOp::Get, &manifest_uri(unread), usize::MAX);
         }
         assert!(
@@ -17966,12 +18227,8 @@ mod tests {
                 .await
                 .expect("the history is whole")
         );
-        assert_eq!(
-            faults.fired(),
-            0,
-            "no list off the history, nor the landed one, was read"
-        );
-        let expected: Vec<String> = (LANDED_ID + 1..WALK_HISTORY_LISTS)
+        assert_eq!(faults.fired(), 0, "no list off the history was read");
+        let expected: Vec<String> = (LANDED_ID..WALK_HISTORY_LISTS)
             .filter(|id| !ORPHANS.contains(id))
             .rev()
             .map(manifest_uri)
@@ -17982,13 +18239,12 @@ mod tests {
     #[tokio::test]
     async fn the_reloaded_list_settles_the_usual_cases_without_a_read() {
         // A reload holding no list, or one short of the landed list, means
-        // nothing was published; the landed list itself, or one built on it,
-        // means the commit's own swap went through; a list built on one older
-        // than the landed list means a peer stepped over it. None of these
-        // reads a list.
+        // nothing was published; the landed list itself means the commit's own
+        // swap went through; a list built on one older than the landed list
+        // means a peer stepped over it. None of these reads a list.
         let built_on_one_before = |id: u64| id.checked_sub(1);
         let peer_stepped_over = |id: u64| id.checked_sub(if id == LANDED_ID + 1 { 2 } else { 1 });
-        let cases: [(&str, &dyn Fn(u64) -> Option<u64>, Option<u64>, bool); 5] = [
+        let cases: [(&str, &dyn Fn(u64) -> Option<u64>, Option<u64>, bool); 4] = [
             ("no list loaded", &built_on_one_before, None, false),
             (
                 "loaded short of the landed list",
@@ -18000,12 +18256,6 @@ mod tests {
                 "loaded the landed list",
                 &built_on_one_before,
                 Some(LANDED_ID),
-                true,
-            ),
-            (
-                "built on the landed list",
-                &built_on_one_before,
-                Some(LANDED_ID + 1),
                 true,
             ),
             (
@@ -18034,12 +18284,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_walk_checks_the_token_of_the_list_at_the_landed_id() {
+        // A list built on the landed list's id is read back and its token
+        // checked: a sweep may have reclaimed the landed list, never published,
+        // and a peer's commit taken its id since. A landed list no longer
+        // stored at all may have been published and deleted by a later
+        // commit's reclaim, so the commit cannot tell (`None`).
+        for (case, token_at_landed, published) in [
+            ("the landed list", Some(OWN_TOKEN), Some(true)),
+            ("a peer's list at its id", Some(PEER_TOKEN), Some(false)),
+            ("nothing stored at its id", None, None),
+        ] {
+            let directory = TempDir::new().expect("tempdir");
+            let (faults, meter, current) = stored_history(
+                &directory,
+                |id| id.checked_sub(1),
+                |id| match token_at_landed {
+                    Some(token) if id == LANDED_ID => token,
+                    _ => PEER_TOKEN,
+                },
+                LANDED_ID + 1,
+            )
+            .await;
+            if token_at_landed.is_none() {
+                remove_file(directory.path().join(manifest_uri(LANDED_ID)))
+                    .expect("reclaim the landed list");
+            }
+            let answer = landed_list_published(faults.as_ref(), Some(current), landed()).await;
+            match (&answer, published) {
+                (Ok(answer), Some(published)) if *answer == published => {}
+                (Err(CommitError::OutcomeUnknown(_)), None) => {}
+                _ => panic!("{case}: expected {published:?}, got {answer:?}"),
+            }
+            let read: Vec<String> = token_at_landed
+                .map(|_| manifest_uri(LANDED_ID))
+                .into_iter()
+                .collect();
+            assert_eq!(reads(&meter), read, "{case}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_walk_answers_where_the_history_stops() {
-        // Where the table's history ends short of the landed list, at a list
-        // written before lists named their parent or at one a sweep reclaimed,
-        // the walk says not published, so the commit retries as it did before
-        // lists named their parent. Where storage fails a list read, the
-        // commit cannot tell.
+        // Where the table's history ends short of the landed list at a list
+        // written before lists named their parent, the walk says not
+        // published, so the commit retries as it did before lists named their
+        // parent. Where storage fails a list read, the commit cannot tell.
+        // Where a reclaim has deleted a list the walk needs, the landed list
+        // is read instead: still stored, it was never published, as a reclaim
+        // deletes older lists first; gone, or another writer's list in its
+        // place, the commit cannot tell.
         const PARENTLESS_ID: u64 = 30;
         const UNREADABLE_ID: u64 = 35;
         const RECLAIMED_ID: u64 = 38;
@@ -18047,30 +18341,40 @@ mod tests {
         let (faults, _meter, current) = stored_history(
             &directory,
             |id| (id != PARENTLESS_ID).then(|| id - 1),
-            |_| PEER_TOKEN,
+            peer_token_but_landed,
             WALK_HISTORY_LISTS,
         )
         .await;
         let walk = || landed_list_published(faults.as_ref(), Some(current), landed());
         let parentless = walk().await;
         assert!(matches!(parentless, Ok(false)), "{parentless:?}");
-        faults.fail(FaultOp::Get, &manifest_uri(UNREADABLE_ID), usize::MAX);
-        match walk().await {
+        let unknown_at = |answer: Result<bool, CommitError>, id: u64| match answer {
             Err(CommitError::OutcomeUnknown(message)) => {
-                assert!(
-                    message.contains(&format!("list {UNREADABLE_ID}")),
-                    "{message}"
-                )
+                assert!(message.contains(&format!("list {id}")), "{message}")
             }
-            other => panic!("expected an unknown outcome at {UNREADABLE_ID}, got {other:?}"),
-        }
+            other => panic!("expected an unknown outcome at {id}, got {other:?}"),
+        };
+        faults.fail(FaultOp::Get, &manifest_uri(UNREADABLE_ID), usize::MAX);
+        unknown_at(walk().await, UNREADABLE_ID);
         faults.clear();
         faults
             .delete(&manifest_uri(RECLAIMED_ID))
             .await
             .expect("reclaim a list");
-        let reclaimed = walk().await;
-        assert!(matches!(reclaimed, Ok(false)), "{reclaimed:?}");
+        let landed_stored = walk().await;
+        assert!(matches!(landed_stored, Ok(false)), "{landed_stored:?}");
+        faults
+            .delete(&manifest_uri(LANDED_ID))
+            .await
+            .expect("reclaim the landed list");
+        unknown_at(walk().await, LANDED_ID);
+        write_manifest(
+            faults.as_ref(),
+            &lineage_list(LANDED_ID, Some(LANDED_ID - 1), PEER_TOKEN),
+        )
+        .await
+        .expect("a writer retakes the landed id");
+        unknown_at(walk().await, LANDED_ID);
     }
 
     #[tokio::test]
