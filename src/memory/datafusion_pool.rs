@@ -278,6 +278,30 @@ fn budgeted_runtime(
     Ok(Arc::new(runtime))
 }
 
+/// Peak bytes queries and ingest held beside a merge, plus half for unmeasured
+/// shapes. Keeps one query's room when a quarter of the limit is less.
+const FOREGROUND_QUERY_BYTES: usize = 454 << 20;
+
+/// The floor is at least one part in this many of the limit.
+const FLOOR_SHARE_DIVISOR: usize = 4;
+
+/// One query's peak plus the sort reservation each default partition keeps.
+/// Grows with the host's cores, as partitions do.
+fn foreground_query_bytes() -> usize {
+    let config = SessionConfig::new();
+    let sorts =
+        config.target_partitions() * config.options().execution.sort_spill_reservation_bytes;
+    FOREGROUND_QUERY_BYTES + sorts
+}
+
+/// Bytes of `limit` merges are never admitted into: a quarter, or one query,
+/// whichever is larger, capped at the limit. Queries and ingest keep this room.
+pub(crate) fn foreground_floor(limit: usize) -> usize {
+    (limit / FLOOR_SHARE_DIVISOR)
+        .max(foreground_query_bytes())
+        .min(limit)
+}
+
 /// A `SessionContext` whose SQL allocations are gated by `budget` and whose
 /// operators spill through `spill` when the connection has one.
 pub(crate) fn budgeted_session_context(
@@ -449,6 +473,25 @@ mod tests {
 
     use super::*;
     use crate::{memory::tests::Holder, supertable::query::join_build_size::RIGHT_SIZED_BATCHES};
+
+    /// A limit far above one query's needs: the floor is its quarter.
+    const LARGE_LIMIT: usize = 64 << 30;
+    /// A limit below one query's needs: the floor is all of it.
+    const SMALL_LIMIT: usize = 100 << 20;
+
+    /// The floor is a quarter of a large limit, or one query where that is
+    /// more, and all of a limit below one query.
+    #[test]
+    fn the_floor_is_a_quarter_or_a_query_with_its_sorts() {
+        let query = foreground_query_bytes();
+        assert_eq!(
+            foreground_floor(LARGE_LIMIT),
+            (LARGE_LIMIT / FLOOR_SHARE_DIVISOR).max(query)
+        );
+        let middle = 2 * query;
+        assert_eq!(foreground_floor(middle), query);
+        assert_eq!(foreground_floor(SMALL_LIMIT), SMALL_LIMIT);
+    }
 
     /// Rows per input batch in the tests below: DataFusion's default batch
     /// size.

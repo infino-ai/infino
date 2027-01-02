@@ -178,7 +178,7 @@ pub(crate) const PARALLEL_MERGE_MAX_ROWS: usize = 16_000_000;
 
 /// Merges below this many surviving documents keep arrival order: a
 /// corpus this small has short gaps already and nothing to regroup.
-const REORDER_MIN_DOCS: usize = 4_096;
+pub(crate) const REORDER_MIN_DOCS: usize = 4_096;
 
 /// Batches a merge decodes ahead of the one it is encoding: enough to keep
 /// decoding through a row group's encode, which takes many batches at once.
@@ -188,14 +188,14 @@ const DECODED_BATCHES_AHEAD: usize = 64;
 /// measured: the decoder waits while the batches in flight hold this much,
 /// so a wide or long-valued table's merge keeps a few of its batches ahead
 /// rather than [`DECODED_BATCHES_AHEAD`].
-const DECODED_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const DECODED_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What one decoded batch of a merge input aims to decode to. A batch is
 /// cut by rows before it is decoded, so the rows are chosen from what the
 /// input's footer says a row decodes to ([`DecodeWindow::batch_rows`]): a row
 /// a few hundred kilobytes long decoded [`READ_BATCH_ROWS`] at a time
 /// would make every batch hundreds of megabytes.
-const DECODE_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const DECODE_BATCH_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Rows in a batch of ids alone: sixteen bytes each, so a large batch is
 /// still a small one.
@@ -272,7 +272,7 @@ impl DecodeWindow {
 ///
 /// It is the most a row group's rows hold, not the file's average, so a
 /// run of large rows in one row group is not averaged away over the rest.
-fn value_bytes_per_row(metadata: &ParquetMetaData) -> HashMap<String, u64> {
+pub(crate) fn value_bytes_per_row(metadata: &ParquetMetaData) -> HashMap<String, u64> {
     let mut most: HashMap<String, u64> = HashMap::new();
     for row_group in metadata.row_groups() {
         let rows = u64::try_from(row_group.num_rows()).unwrap_or(0).max(1);
@@ -304,7 +304,7 @@ fn value_bytes_per_row(metadata: &ParquetMetaData) -> HashMap<String, u64> {
 /// `schema`, read with the file's columns `columns` (all when `None`):
 /// [`null_row_bytes`], what any row costs however few columns it fills,
 /// plus those columns' `values` ([`value_bytes_per_row`]).
-fn decoded_row_bytes(
+pub(crate) fn decoded_row_bytes(
     values: &HashMap<String, u64>,
     schema: &Schema,
     columns: Option<&HashSet<&str>>,
@@ -566,7 +566,7 @@ const REORDER_FORWARD_INDEX_BUDGET_SHARE: u64 = 10;
 /// The budget still bounds the forward index. It bounds how many documents
 /// are reordered together, which is [`ReorderPlan::chunk_docs`], rather than
 /// how much of each one is read.
-const REORDER_TERMS_PER_DOC: usize = 16;
+pub(crate) const REORDER_TERMS_PER_DOC: usize = 16;
 
 /// Bytes the bisection's forward index may take.
 ///
@@ -893,6 +893,110 @@ impl<E: Fn(u32) -> bool + Sync> TermPicker<'_, E> {
 /// else: the order is a heuristic, the map records whatever it
 /// produces, and no posting can be made wrong by it.
 const REORDER_TERM_BUCKET_BITS: u32 = 22;
+
+/// Term buckets the document order counts terms in.
+const REORDER_TERM_BUCKETS: usize = 1 << REORDER_TERM_BUCKET_BITS;
+
+/// A table of 4 B a term bucket: the order's term document counts, and a
+/// run's dense renumbering of its terms.
+const TERM_BUCKET_TABLE_BYTES: usize = REORDER_TERM_BUCKETS * size_of::<u32>();
+
+/// Term slot arrays a run of the document order holds: the slots and, as
+/// many again, their document counts, whether or not the run's inputs
+/// interleave and need them.
+const SLOT_ARRAYS_PER_RUN: usize = 2;
+
+/// What one run of the document order holds beside the maps held
+/// throughout: `picks` row picks and `slots` term slots.
+fn run_slot_bytes(picks: usize, slots: usize) -> usize {
+    slots_and_picks_bytes(SLOT_ARRAYS_PER_RUN.saturating_mul(slots), picks)
+}
+
+/// `slots` term slots and `picks` row picks.
+fn slots_and_picks_bytes(slots: usize, picks: usize) -> usize {
+    slots
+        .saturating_mul(size_of::<u32>())
+        .saturating_add(picks.saturating_mul(size_of::<RowPick>()))
+}
+
+/// What one run of the document order holds while its forward index is
+/// built: its slots and picks once their counts are given back
+/// (`slots_and_picks`), its `docs` rows' slices of their terms, and the
+/// index's `index_bytes`.
+fn forward_index_held(slots_and_picks: usize, docs: usize, index_bytes: usize) -> usize {
+    slots_and_picks
+        .saturating_add(docs.saturating_mul(size_of::<&[u32]>()))
+        .saturating_add(index_bytes)
+}
+
+/// What choosing the document order holds throughout, beside each run:
+/// `input_rows` input rows' output rows, `term_buckets` term document
+/// counts, `row_lengths` output row lengths, `order` places in the order and
+/// `spans` inputs' row spans.
+fn order_held_bytes(
+    input_rows: usize,
+    term_buckets: usize,
+    row_lengths: usize,
+    order: usize,
+    spans: usize,
+) -> usize {
+    input_rows
+        .saturating_mul(size_of::<Option<RowId>>())
+        .saturating_add(
+            term_buckets
+                .saturating_add(row_lengths)
+                .saturating_add(order)
+                .saturating_mul(size_of::<u32>()),
+        )
+        .saturating_add(spans.saturating_mul(size_of::<Option<(usize, usize)>>()))
+}
+
+/// What one run of the document order holds while its forward index is
+/// built, `docs` rows `terms_per_doc` slots wide: the slots and picks, each
+/// row's slice of its terms, the index's terms and row starts, and the
+/// table its terms are renumbered through.
+fn run_forward_index_bytes(docs: usize, terms_per_doc: usize) -> usize {
+    let slots = docs.saturating_mul(terms_per_doc);
+    // A term for each slot and a start for each row, at the most.
+    let index = slots
+        .saturating_add(docs)
+        .saturating_mul(size_of::<u32>())
+        .saturating_add(TERM_BUCKET_TABLE_BYTES);
+    forward_index_held(slots_and_picks_bytes(slots, docs), docs, index)
+}
+
+/// What choosing the document order of a merge of `n_docs` rows charges at
+/// its peak, read from `inputs` files holding `input_rows` rows (deleted
+/// ones among them), its inputs' full-text columns carrying
+/// `eligible_postings` postings and the merge given `merge_input_mb`: the
+/// maps [`SuperfileBuilder::merge_doc_order`] holds throughout (each input
+/// row's output row, each output row's length and its place in the order,
+/// the term document counts and each input's row span) and the most one run
+/// holds. Zero for a merge too small to be reordered or with nothing to
+/// group by.
+pub(crate) fn reorder_choice_bytes(
+    n_docs: u64,
+    input_rows: u64,
+    inputs: usize,
+    eligible_postings: u64,
+    merge_input_mb: Option<u64>,
+) -> u64 {
+    let n = usize::try_from(n_docs).unwrap_or(usize::MAX);
+    if n <= REORDER_MIN_DOCS {
+        return 0;
+    }
+    let Some(plan) = reorder_plan(n, eligible_postings, merge_input_mb) else {
+        return 0;
+    };
+    let input_rows = usize::try_from(input_rows).unwrap_or(usize::MAX).max(n);
+    let held = order_held_bytes(input_rows, REORDER_TERM_BUCKETS, n, n, inputs);
+    let picking = run_slot_bytes(
+        plan.chunk_docs,
+        plan.chunk_docs.saturating_mul(plan.terms_per_doc),
+    );
+    let run = picking.max(run_forward_index_bytes(plan.chunk_docs, plan.terms_per_doc));
+    u64::try_from(held.saturating_add(run)).unwrap_or(u64::MAX)
+}
 
 /// The output row each of an input's documents becomes, `None` where a
 /// tombstone drops it, and how many survived.
@@ -3964,7 +4068,7 @@ impl SuperfileBuilder {
         // nothing, so this is what makes a term eligible, and among the
         // eligible it is what makes one more informative than another.
         let count_span = detail_span!("merge_order_count_terms").entered();
-        let n_buckets = 1usize << REORDER_TERM_BUCKET_BITS;
+        let n_buckets = REORDER_TERM_BUCKETS;
         let rows_by_blob: Vec<Vec<Option<RowId>>> = readers
             .iter()
             .zip(rows_of.iter())
@@ -4033,12 +4137,13 @@ impl SuperfileBuilder {
         let mut order: Vec<u32> = Vec::with_capacity(n);
         // What the choice holds throughout, charged with each run's slots
         // and picks while the run is chosen.
-        let held_throughout = rows_by_blob
-            .iter()
-            .map(|rows| rows.capacity() * size_of::<Option<RowId>>())
-            .sum::<usize>()
-            + (df.capacity() + row_lengths.capacity() + order.capacity()) * size_of::<u32>()
-            + span_of.capacity() * size_of::<Option<(usize, usize)>>();
+        let held_throughout = order_held_bytes(
+            rows_by_blob.iter().map(Vec::capacity).sum(),
+            df.capacity(),
+            row_lengths.capacity(),
+            order.capacity(),
+            span_of.capacity(),
+        );
         let mut held = Charge::on(budget);
         held.to(held_throughout);
         let mut grouped_any = false;
@@ -4048,10 +4153,7 @@ impl SuperfileBuilder {
             let run = past_row - first_row;
             let mut slots: Vec<u32> = vec![0; run * terms_per_doc];
             let mut picks: Vec<RowPick> = vec![RowPick::default(); run];
-            // With the slot counts, as many as the slots, whether or not the
-            // run's inputs interleave and need them.
-            let run_bytes =
-                2 * slots.capacity() * size_of::<u32>() + picks.capacity() * size_of::<RowPick>();
+            let run_bytes = run_slot_bytes(picks.capacity(), slots.capacity());
             held.to(held_throughout + run_bytes);
             let collect_span = detail_span!("merge_order_collect", docs = run).entered();
             let picker = TermPicker {
@@ -4152,10 +4254,9 @@ impl SuperfileBuilder {
                     )
                     .entered();
                     // The forward index is built while the run's slots, picks and docs are held.
-                    let run_held = held_throughout
-                        + slots.capacity() * size_of::<u32>()
-                        + picks.capacity() * size_of::<RowPick>()
-                        + docs.capacity() * size_of::<&[u32]>();
+                    let slots_and_picks = slots_and_picks_bytes(slots.capacity(), picks.capacity());
+                    let run_held =
+                        held_throughout + forward_index_held(slots_and_picks, docs.capacity(), 0);
                     let fwd = charged_forward_index(&docs, run_held, &mut held).renumbered();
                     // Held at peak through the bisection, over by the docs list and renumbering
                     // table (at most 16 MiB); the next run's `held.to` resets it.
@@ -12677,7 +12778,7 @@ mod tests {
         /// The reorder fixture indexes one text column.
         const N_FTS_COLUMNS: u32 = 1;
         let deleted: Vec<u32> = (0..2_600).step_by(7).collect();
-        let n_buckets = 1usize << REORDER_TERM_BUCKET_BITS;
+        let n_buckets = REORDER_TERM_BUCKETS;
         // Counted the slow way, over the documents `keep` admits.
         let counted = |inputs: &[(Arc<SuperfileReader>, Option<Arc<RoaringBitmap>>)],
                        keep: &dyn Fn(usize, u32) -> bool| {

@@ -3563,8 +3563,11 @@ mod tests {
         FieldClause, FieldPatch, Metric, OptimizeOptions, ReindexOptions, SchemaPatch, Stemmer,
         Stopwords,
         catalog::manifest::CATALOG_PATH,
-        memory::stop::{current as current_stop, stopping},
-        runtime_metrics::{io::UriClass, op_stats::with_op_stats},
+        memory::{
+            MergeChargeGroup,
+            stop::{current as current_stop, stopping},
+        },
+        runtime_metrics::{io::UriClass, op_stats::with_op_stats, rss::fmt_bytes},
         superfile::{
             builder::{FLAGS_COLUMN, PASS_FIELDS},
             fts::{fuzzy_term::MAX_EXPANSIONS, tokenize::MAX_TOKEN_CHARS},
@@ -14863,6 +14866,44 @@ mod tests {
         assert_eq!(
             n_rows(&conn.query_sql(HEAVY_GROUP_BY).expect("room again")),
             n
+        );
+    }
+
+    /// A query refused behind a running merge names what the merge holds, and
+    /// that retrying once it ends or raising the budget helps.
+    #[test]
+    fn a_query_refused_behind_a_merge_says_what_the_merge_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let uri = dir.path().to_str().expect("utf8 path").to_string();
+        append_titles(&connect(&uri).expect("writer connect"));
+        let conn = connect_with(
+            &uri,
+            ConnectOptions::new().with_connection_memory_budget_bytes(PAST_LIMIT_BUDGET_BYTES),
+        )
+        .expect("query connect");
+        let budget = &conn.inner.connection_memory_budget;
+        let limit = budget.limit().expect("bounded");
+        let _running = MergeChargeGroup::new(budget, 0);
+        let _merge = budget.charge(limit);
+
+        let err = conn
+            .query_sql(HEAVY_GROUP_BY)
+            .expect_err("the merge holds the whole budget");
+        let InfinoError::OverBudget(message) = &err else {
+            panic!("expected OverBudget, got {err:?}");
+        };
+        let limit = fmt_bytes(limit as u64);
+        assert!(
+            message.contains(&format!("of a {limit} limit")),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("{limit} of it held by 1 running merge;")),
+            "{message}"
+        );
+        assert!(
+            message.contains("retry once they finish, or raise"),
+            "{message}"
         );
     }
 
