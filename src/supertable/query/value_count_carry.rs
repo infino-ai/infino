@@ -189,6 +189,10 @@ pub(crate) fn counts_of(
     for entry in files {
         walk.enter(entry, &[column]);
         sum.add(&file_counts(entry, column));
+        // An unknown sum stays unknown, so the superfiles after it are not read.
+        if matches!(sum, Sum::Unknown) {
+            return None;
+        }
     }
     match sum {
         Sum::Counts(counts) => Some(counts),
@@ -428,7 +432,11 @@ mod tests {
 
     /// A superfile whose column `n` holds `values`, its statistics decoded.
     fn superfile(values: Vec<i64>) -> Arc<SuperfileEntry> {
-        let column: ArrayRef = Arc::new(Int64Array::from(values));
+        superfile_of(Arc::new(Int64Array::from(values)))
+    }
+
+    /// A superfile whose column `n` is `column`, its statistics decoded.
+    fn superfile_of(column: ArrayRef) -> Arc<SuperfileEntry> {
         let mut stats = HashMap::new();
         stats.insert(
             fid("n"),
@@ -665,31 +673,28 @@ mod tests {
     /// The superfiles a cold sum reads before its counts pass the table limit.
     const UNKNOWN_AFTER: usize = 2;
 
-    /// A cold sum stops reading a column's value tables once the counts it has read pass the
-    /// table limit: the sum is unknown then whatever the rest hold, so the superfiles after it
-    /// are not decoded at all.
-    #[test]
-    fn a_cold_sum_stops_reading_once_it_is_unknown() {
-        let sectioned: Vec<(Arc<SuperfileEntry>, Arc<SummariesSection>)> = (0..STOPPING_SUPERFILES)
+    /// The stopping test's superfiles, each its own section, cold, and the count of sections
+    /// whose groups have been decoded since.
+    fn stopping_superfiles() -> (Vec<Arc<SuperfileEntry>>, impl Fn() -> usize) {
+        let (entries, sections): (Vec<_>, Vec<_>) = (0..STOPPING_SUPERFILES)
             .map(|file| {
                 let first = (file * STOPPING_FILE_VALUES) as i64;
                 let values = (first..first + STOPPING_FILE_VALUES as i64).collect();
                 let (mut entries, section) = sectioned(&[superfile(values)]);
                 (entries.remove(0), section)
             })
-            .collect();
-        let entries: Vec<Arc<SuperfileEntry>> = sectioned
-            .iter()
-            .map(|(entry, _)| Arc::clone(entry))
-            .collect();
-        let decodes = || -> usize {
-            sectioned
-                .iter()
-                .map(|(_, section)| section.group_decodes())
-                .sum()
-        };
+            .unzip();
+        let decodes = move || sections.iter().map(|section| section.group_decodes()).sum();
         assert_eq!(decodes(), 0, "cold");
+        (entries, decodes)
+    }
 
+    /// A cold sum stops reading a column's value tables once the counts it has read pass the
+    /// table limit: the sum is unknown then whatever the rest hold, so the superfiles after it
+    /// are not decoded at all.
+    #[test]
+    fn a_cold_sum_stops_reading_once_it_is_unknown() {
+        let (entries, decodes) = stopping_superfiles();
         let carry = ValueCountCarry::default();
         assert!(
             carry.sum(fid("n"), &DataType::Int64, &entries).is_none(),
@@ -700,6 +705,44 @@ mod tests {
             "decoded {} superfiles' groups, not the {UNKNOWN_AFTER} it needed",
             decodes()
         );
+    }
+
+    /// `counts_of` stops the same way.
+    #[test]
+    fn counts_of_stops_reading_once_it_is_unknown() {
+        let (entries, decodes) = stopping_superfiles();
+        assert_eq!(counts_of(&entries, fid("n")), None);
+        assert!(
+            decodes() <= UNKNOWN_AFTER,
+            "decoded {} superfiles' groups, not the {UNKNOWN_AFTER} it needed",
+            decodes()
+        );
+    }
+
+    /// `counts_of` is exact up to the table limit, a superfile of nulls adding nothing and one
+    /// holding nulls adding only its values, and unknown one value past it.
+    #[test]
+    fn counts_of_is_exact_up_to_the_table_limit() {
+        let limit = MAX_TABLE_VALUE_COUNTS as i64;
+        let counts = |distinct: i64| {
+            let half = distinct / 2;
+            let files = [
+                superfile_of(Arc::new(Int64Array::from_iter(
+                    (0..half).map(Some).chain([None, None]),
+                ))),
+                superfile_of(Arc::new(Int64Array::from(vec![None; 3]))),
+                superfile((half - 1..distinct).collect()),
+            ];
+            let (entries, _section) = sectioned(&files);
+            counts_of(&entries, fid("n"))
+        };
+        for distinct in [limit - 1, limit] {
+            let counts = counts(distinct).expect("exact at or under the limit");
+            assert_eq!(counts.len(), distinct as usize);
+            assert_eq!(counts[&ScalarValue::Int64(Some(distinct / 2 - 1))], 2);
+            assert_eq!(counts.values().sum::<u64>(), distinct as u64 + 1);
+        }
+        assert_eq!(counts(limit + 1), None, "one value past the limit");
     }
 
     /// A superfile whose statistics group could not be read from storage gives no counts, and
