@@ -500,9 +500,10 @@ pub enum CommitError {
 
     /// The commit cannot tell whether it published: a list it wrote landed
     /// and the answer to its pointer swap was lost or was an error, and a
-    /// read of the table or its history failed before the commit could find
-    /// that list or rule it out. Its rows may be in the table, and committing
-    /// them again could list them twice, so the commit stops here.
+    /// read of the table or its history failed, or found that list reclaimed,
+    /// before the commit could find it in the history or rule it out. Its rows
+    /// may be in the table, and committing them again could list them twice,
+    /// so the commit stops here.
     #[error("commit outcome unknown: {0}")]
     OutcomeUnknown(String),
 }
