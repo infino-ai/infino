@@ -187,7 +187,7 @@ use crate::{
     supertable::{
         CommitError as SupertableCommitError, ManifestLoadError,
         build::{fanout_shards, fanout_shards_metered, fanout_within_memory},
-        error::{BuildError, ManifestError, QueryError},
+        error::{BuildError, ManifestError, QueryError, UnknownOutcome},
         gc::fence::PublishTicket,
         handle::{
             GLOBAL_VECTOR_KMEANS_ITERS, GLOBAL_VECTOR_KMEANS_SEED, Supertable, SupertableInner,
@@ -1511,7 +1511,11 @@ impl Supertable {
     /// often it is retried - a staged append staged through another handle,
     /// built under a schema the table has moved past, or with superfiles
     /// reclaimed meanwhile - and nothing in it was published: stage those
-    /// rows again.
+    /// rows again. One that fails as [`InfinoError::Unavailable`] may have
+    /// landed, and a retry checks. Where the table no longer holds what would
+    /// tell, every retry fails so, and so does every commit that holds it with
+    /// other staged appends, so commit those apart: the rows may be in the
+    /// table, and staging them again may list them twice.
     pub fn commit_staged(&self, staged: &[StagedAppend]) -> Result<(), InfinoError> {
         self.commit_staged_idempotent(staged, None)
     }
@@ -3041,9 +3045,9 @@ impl SupertableWriter {
                     // as published, and so does a manifest that cannot be
                     // read to tell: the caller was told the write may have
                     // landed, and recovery finishes the update either way.
-                    // Driving it finds its rows by their superfile, so one a
-                    // merge has since folded away is published again, at
-                    // the next open as here.
+                    // Driving it finds its rows by the ids the WAL minted for
+                    // them, so a merge that has since folded their superfile
+                    // away does not publish them again.
                     let published = cause.is_outcome_unknown()
                         || pipeline::manifest_contains(
                             &supertable.inner().manifest.load_full(),
@@ -4438,6 +4442,7 @@ impl SupertableWriter {
                 staged_on: self.inner.handle_id,
                 staged_after,
                 state: AtomicU8::new(STAGED_FREE),
+                unsettled_list: Mutex::new(None),
             }),
             Err(error) => {
                 self.pending_stem = stem;
@@ -4572,10 +4577,20 @@ impl SupertableWriter {
     ///
     /// A commit that fails once its publish began may still have landed:
     /// the pointer write went through and only its answer was lost. The
-    /// next commit of any of those appends reads the pointer first and
-    /// passes over each append the table lists already. The listing is what
-    /// shows it, so a merge that folds those superfiles into others before
-    /// the retry leaves nothing to find, and the retry lists the rows again.
+    /// next commit of any of those appends reads the pointer first. A token
+    /// the table records settles them all as committed. Otherwise it
+    /// passes over each append the table lists already, or whose failed
+    /// commit's list the table's history shows, as it still does after a
+    /// merge folded those superfiles into others. Where a reclaim has since
+    /// deleted lists the history needs, the failed commit's own list settles
+    /// it: still stored, it was most likely never published, and the rows are
+    /// published now; a reclaim that never ran can leave them listed twice.
+    /// Reclaimed too, the retry cannot tell and fails as
+    /// [`BuildError::OutcomeUnknown`] again, as every later retry will, with
+    /// every staged append committed beside it: the rows may be in the table,
+    /// and staging them again may list them twice.
+    /// Where the table's lists name no parent, the retry lists merged rows
+    /// again.
     ///
     /// Refused as [`BuildError::Unsupported`], with nothing published, when
     /// a staged append was staged through another handle (another table,
@@ -4637,21 +4652,52 @@ impl SupertableWriter {
                 .map(|one| one.staged_after)
                 .min()
                 .map_or(PartScope::Every, PartScope::WrittenAfter);
-            let listed = bridge_on_runtime(
-                async move {
-                    inner.refresh().await?;
-                    inner.manifest.load_full().listed_of(held, scope).await
-                },
-                &inner.query_runtime(),
-            )
-            .map_err(|error| match error {
+            let appends = &claim.held;
+            let load_error = |error| match error {
                 ManifestLoadError::PointerVanished => BuildError::TableGone,
                 error => {
                     SupertableCommitError::ManifestError(ManifestError::ManifestLoadError(error))
                         .into()
                 }
-            })?;
-            claim.pass_over_listed(&listed);
+            };
+            let token = self.idempotency_token.as_ref();
+            let Some((listed, published)) = bridge_on_runtime(
+                async move {
+                    inner.refresh().await.map_err(load_error)?;
+                    let current = inner.manifest.load_full();
+                    // The token the table now records settles every append,
+                    // without the history.
+                    // A token refused, as a fence a later writer took over
+                    // is, is left to the listing and the commit: the failed
+                    // commit may have landed before the takeover.
+                    if let Some(token) = token
+                        && matches!(current.holds_idempotency_token(token), Ok(true))
+                    {
+                        return Ok(None);
+                    }
+                    let listed = current.listed_of(held, scope).await.map_err(load_error)?;
+                    // The history is read only for appends the listing does
+                    // not settle: each walk reads a list per step back.
+                    let unsettled: FxHashSet<(u64, Uuid)> = appends
+                        .iter()
+                        .filter(|one| !one.listed_in(&listed))
+                        .filter_map(|one| *one.unsettled_list())
+                        .collect();
+                    let mut published = FxHashSet::default();
+                    for list in unsettled {
+                        if landed_list_published(storage.as_ref(), current.lineage(), list).await? {
+                            published.insert(list);
+                        }
+                    }
+                    Ok::<_, BuildError>(Some((listed, published)))
+                },
+                &inner.query_runtime(),
+            )?
+            else {
+                claim.keep();
+                return Ok(());
+            };
+            claim.pass_over_published(&listed, &published);
         }
         let staged = claim.held.clone();
         if staged.is_empty() {
@@ -4690,6 +4736,10 @@ impl SupertableWriter {
             if refused.load(Ordering::Acquire) {
                 claim.not_published();
             }
+            claim.unsettled(match &error {
+                BuildError::OutcomeUnknown(unknown) => Some(unknown.list),
+                _ => None,
+            });
             match error {
                 BuildError::SchemaMoved { expected, current } => BuildError::Unsupported(format!(
                     "the table's schema moved from {expected} to {current} while the staged \
@@ -6623,6 +6673,11 @@ pub struct StagedAppend {
     /// after a commit that may have landed, so the batch's superfiles are
     /// listed once.
     state: AtomicU8,
+    /// The id and commit token of the list its last commit wrote, when that
+    /// commit could not tell whether the list was published: when the listing
+    /// does not show the superfiles, the next commit looks for it in the
+    /// table's history, which still shows it after a merge took them off.
+    unsettled_list: Mutex<Option<(u64, Uuid)>>,
 }
 
 /// A staged append no commit holds.
@@ -6645,6 +6700,22 @@ impl StagedAppend {
     /// Whether nothing was staged (the batch had no rows).
     pub fn is_empty(&self) -> bool {
         self.batch.new_entries.is_empty()
+    }
+
+    /// Whether `listed`, the ids the table lists of the superfiles staged,
+    /// holds this append's: one commit lists them all, so any one of them
+    /// listed means all were.
+    fn listed_in(&self, listed: &FxHashSet<Uuid>) -> bool {
+        self.batch
+            .new_entries
+            .iter()
+            .any(|e| listed.contains(&e.superfile_id))
+    }
+
+    fn unsettled_list(&self) -> MutexGuard<'_, Option<(u64, Uuid)>> {
+        self.unsettled_list
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -6712,31 +6783,41 @@ impl<'a> StagedClaim<'a> {
         Ok(claim)
     }
 
-    /// Pass over each held append whose superfiles are among `listed`, the
-    /// ids the table lists now: a commit that failed published it anyway. It
-    /// is committed, and this call publishes the rest. An append's
-    /// superfiles are listed by one commit, so any one of them listed means
-    /// all were. The rest are settled as not published, so a failure before
-    /// this call's own publish releases them free.
-    fn pass_over_listed(&mut self, listed: &FxHashSet<Uuid>) {
+    /// Pass over each held append a commit that failed published anyway: one
+    /// of its superfiles is among `listed`, the ids the table lists now, or
+    /// its unsettled list is among `published`, the lists found in the
+    /// table's history. It is committed, and this call publishes the rest. The
+    /// rest are settled as not published, so a failure before this call's own
+    /// publish releases them free.
+    fn pass_over_published(
+        &mut self,
+        listed: &FxHashSet<Uuid>,
+        published: &FxHashSet<(u64, Uuid)>,
+    ) {
         self.held.retain(|one| {
-            let Some(superfile_id) = one
-                .batch
-                .new_entries
-                .iter()
-                .map(|e| e.superfile_id)
-                .find(|id| listed.contains(id))
-            else {
+            let in_history = one
+                .unsettled_list()
+                .is_some_and(|list| published.contains(&list));
+            if !in_history && !one.listed_in(listed) {
                 return true;
-            };
+            }
             warn!(
-                %superfile_id,
+                rows = one.ingest.rows,
+                in_history,
                 "staged append already published by a commit that failed; not committing it again"
             );
             one.state.store(STAGED_COMMITTED, Ordering::Release);
             false
         });
         self.uncertain = false;
+    }
+
+    /// The publish failed, and `list` is the list it wrote whose publish it
+    /// could not settle, if any.
+    fn unsettled(&self, list: Option<(u64, Uuid)>) {
+        for one in &self.held {
+            *one.unsettled_list() = list;
+        }
     }
 
     /// The publish begins: from here a failure may have landed.
@@ -18003,13 +18084,20 @@ async fn persist_commit_with_layer_async(
                             Ok(floor) => floor,
                             // After a swap that may have landed, a failed read leaves
                             // the outcome open: the rows may be in the table.
-                            Err(error) if landed.is_some() && !error.is_permission_denied() => {
-                                return Err(SupertableCommitError::OutcomeUnknown(format!(
-                                    "the table could not be read back after a pointer swap \
-                                     whose answer was lost: {error}"
-                                )));
-                            }
-                            Err(error) => return Err(error),
+                            Err(error) => match landed {
+                                Some(list) if !error.is_permission_denied() => {
+                                    return Err(SupertableCommitError::OutcomeUnknown(
+                                        UnknownOutcome::new(
+                                            list,
+                                            format!(
+                                                "the table could not be read back after a \
+                                                 pointer swap whose answer was lost: {error}"
+                                            ),
+                                        ),
+                                    ));
+                                }
+                                _ => return Err(error),
+                            },
                         };
                     next_id_floor = next_id_floor.max(floor);
                     // Progress since the last lost race, not since this
@@ -19764,7 +19852,7 @@ mod tests {
         fmt::{Debug, Formatter},
         fs::{self, File, OpenOptions},
         future::pending,
-        io::Write,
+        io::{ErrorKind, Write},
         panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
         sync::{
             Arc, Barrier,
@@ -26680,13 +26768,12 @@ mod tests {
     }
 
     /// Arm the next pointer write to land and lose its response, and the
-    /// pointer read that follows it to wait for a handle on `local` to merge
-    /// every superfile the table lists, the one the write published among
-    /// them, then run `after_merge` on `local`.
-    fn merge_after_lost_pointer_response(
+    /// pointer read that follows it to wait for `on_local` to run on
+    /// `local`, on another thread, as another handle would.
+    fn after_lost_pointer_response(
         faults: &Arc<FaultStorage>,
         local: &Arc<dyn StorageProvider>,
-        after_merge: impl FnOnce(Arc<dyn StorageProvider>) + Send + 'static,
+        on_local: impl FnOnce(Arc<dyn StorageProvider>) + Send + 'static,
     ) {
         faults.fail_with(
             FaultKind::ResponseLost,
@@ -26698,20 +26785,31 @@ mod tests {
         let local = Arc::clone(local);
         faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
             after_landing.before(FaultOp::Get, POINTER_PATH, move || {
-                thread::spawn(move || {
-                    Supertable::open(part_per_commit_over(Arc::clone(&local)))
-                        .expect("open the compactor")
-                        .optimize(&OptimizeOptions::compact(CompactionSettings {
-                            min_fill_percent: 1,
-                            min_superfiles_for_merge: 2,
-                            ..CompactionSettings::default()
-                        }))
-                        .expect("the compactor merges");
-                    after_merge(local);
-                })
-                .join()
-                .expect("compactor thread");
+                thread::spawn(move || on_local(local))
+                    .join()
+                    .expect("the other handle's thread");
             });
+        });
+    }
+
+    /// As [`after_lost_pointer_response`], where the other handle merges
+    /// every superfile the table lists, the one the write published among
+    /// them, then runs `after_merge` on `local`.
+    fn merge_after_lost_pointer_response(
+        faults: &Arc<FaultStorage>,
+        local: &Arc<dyn StorageProvider>,
+        after_merge: impl FnOnce(Arc<dyn StorageProvider>) + Send + 'static,
+    ) {
+        after_lost_pointer_response(faults, local, |local| {
+            Supertable::open(part_per_commit_over(Arc::clone(&local)))
+                .expect("open the compactor")
+                .optimize(&OptimizeOptions::compact(CompactionSettings {
+                    min_fill_percent: 1,
+                    min_superfiles_for_merge: 2,
+                    ..CompactionSettings::default()
+                }))
+                .expect("the compactor merges");
+            after_merge(local);
         });
     }
 
@@ -26810,6 +26908,259 @@ mod tests {
         assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
         let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
         assert_lists_superfiles_once_holding(&reopened, 4 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_staged_retry_after_a_merge_took_its_superfile_commits_nothing_again() {
+        // As above for two appends staged and committed together, whose one
+        // failed read lets the first call settle nothing. The merge took their
+        // superfiles off the list, so only the history shows the commit
+        // landed. A retry whose read of the history fails again cannot tell
+        // either; the next one finds the commit there and lists the rows once.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        let staged: Vec<StagedAppend> = (0..2)
+            .map(|_| {
+                st.stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                    .expect("stage")
+            })
+            .collect();
+        let merge_list = manifest_uri(st.inner().manifest.load().get_next_manifest_id() + 1);
+        let unreadable = Arc::clone(&faults);
+        let first_read = merge_list.clone();
+        merge_after_lost_pointer_response(&faults, &local, move |local| {
+            Supertable::open(part_per_commit_over(local))
+                .expect("open the peer")
+                .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                .expect("the peer appends");
+            unreadable.fail(FaultOp::Get, &first_read, 1);
+        });
+        let unknown = |attempt: &str| {
+            let err = st
+                .commit_staged(&staged)
+                .expect_err("the commit cannot tell whether it landed");
+            assert!(
+                matches!(err, InfinoError::Unavailable(_)),
+                "{attempt}: {err:?}"
+            );
+        };
+        unknown("first");
+        faults.fail(FaultOp::Get, &merge_list, 1);
+        unknown("retry");
+
+        st.commit_staged(&staged)
+            .expect("the next retry finds the commit landed");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 5 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_staged_retry_publishes_rows_whose_unsettled_commit_did_not_land() {
+        // The pointer write fails without landing and the read-back fails, so
+        // the commit cannot tell. Its list is not in the history, so the
+        // retry publishes the rows rather than pass over them.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        let storage: Arc<dyn StorageProvider> = Arc::<FaultStorage>::clone(&faults);
+        let st =
+            Supertable::create(options_id_title_serial().with_storage(storage)).expect("create");
+        let staged = [st
+            .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("stage")];
+        faults.fail_with(FaultKind::Transient, FaultOp::PutIfMatch, POINTER_PATH, 1);
+        let armed = Arc::clone(&faults);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            armed.fail_with(FaultKind::Transient, FaultOp::Get, POINTER_PATH, 1);
+        });
+        let err = st
+            .commit_staged(&staged)
+            .expect_err("the commit cannot tell whether it landed");
+        assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
+
+        st.commit_staged(&staged).expect("the retry publishes");
+        assert_lists_superfiles_once_holding(&st, LOST_RESPONSE_ROWS, "retried");
+    }
+
+    #[test]
+    fn a_staged_retry_the_listing_settles_reads_no_history() {
+        // The pointer PUT lands and its response is lost, a peer commits on
+        // the landed list, and the commit's read of the table fails once, so
+        // it cannot tell. Its superfiles are still listed, so the retry passes
+        // over the append without reading the history, where the landed list
+        // cannot be read, and the rows are listed once.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        let staged = [st
+            .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("stage")];
+        let landed = st.inner().manifest.load().get_next_manifest_id();
+        let unreadable = Arc::clone(&faults);
+        after_lost_pointer_response(&faults, &local, move |local| {
+            Supertable::open(part_per_commit_over(local))
+                .expect("open the peer")
+                .append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                .expect("the peer appends");
+            unreadable.fail(FaultOp::Get, &manifest_uri(landed + 1), 1);
+        });
+        faults.fail(FaultOp::Get, &manifest_uri(landed), usize::MAX);
+        let err = st
+            .commit_staged(&staged)
+            .expect_err("the commit cannot tell whether it landed");
+        assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
+
+        st.commit_staged(&staged)
+            .expect("the listing settles the retry");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 4 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_keyed_staged_retry_the_table_records_reads_no_history() {
+        // The keyed commit lands and its response is lost, a merge takes its
+        // superfiles off the list, and the commit's read of the list the
+        // pointer names now fails, so it cannot tell. A reclaim then deletes
+        // the commit's own list, so the history cannot tell either, but the
+        // table records the token: the retry reports Ok and commits nothing
+        // again.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        let staged = [st
+            .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("stage")];
+        let landed = st.inner().manifest.load().get_next_manifest_id();
+        let unreadable = Arc::clone(&faults);
+        merge_after_lost_pointer_response(&faults, &local, move |local| {
+            let current = Supertable::open(part_per_commit_over(local))
+                .expect("open the peer")
+                .inner()
+                .manifest
+                .load()
+                .get_manifest_id();
+            unreadable.fail(FaultOp::Get, &manifest_uri(current), usize::MAX);
+        });
+        let key = Some(IdempotencyToken::Key("staged"));
+        let err = st
+            .commit_staged_idempotent(&staged, key)
+            .expect_err("the commit cannot tell whether it landed");
+        assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
+        faults.clear();
+        fs::remove_file(directory.path().join(manifest_uri(landed))).expect("reclaim");
+
+        st.commit_staged_idempotent(&staged, key)
+            .expect("the token settles the retry");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_fenced_staged_retry_whose_commit_landed_reports_ok() {
+        // The fenced commit lands and its response is lost, a later writer
+        // takes the scope over, and the commit's read of the list the pointer
+        // names now fails, so it cannot tell. The retry finds its superfiles
+        // listed and reports Ok: fenced would say nothing was published.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        let staged = [st
+            .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("stage")];
+        let fence = |epoch| {
+            Some(IdempotencyToken::Fence {
+                scope: "staged",
+                epoch,
+                seq: 1,
+            })
+        };
+        let unreadable = Arc::clone(&faults);
+        after_lost_pointer_response(&faults, &local, move |local| {
+            let later =
+                Supertable::open(part_per_commit_over(local)).expect("open the later writer");
+            later
+                .commit_staged_idempotent(&[], fence(2))
+                .expect("the later writer takes the scope over");
+            let current = later.inner().manifest.load().get_manifest_id();
+            unreadable.fail(FaultOp::Get, &manifest_uri(current), usize::MAX);
+        });
+        let err = st
+            .commit_staged_idempotent(&staged, fence(1))
+            .expect_err("the commit cannot tell whether it landed");
+        assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
+        faults.clear();
+
+        st.commit_staged_idempotent(&staged, fence(1))
+            .expect("the listing settles the retry");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 3 * LOST_RESPONSE_ROWS, "reopened");
+    }
+
+    #[test]
+    fn a_staged_retry_after_a_reclaim_took_the_history_publishes_rows_that_never_landed() {
+        // The pointer PUT does not land and the read-back fails, so the commit
+        // cannot tell. Peers publish, and a reclaim deletes the lists they
+        // built on, as it does every base a few minutes on. The walk back
+        // cannot reach the commit's own list, which is still stored, so it
+        // was never published: the retry publishes the rows, once.
+        let directory = TempDir::new().expect("tempdir");
+        let local: Arc<dyn StorageProvider> =
+            Arc::new(LocalFsStorageProvider::new(directory.path()).expect("provider"));
+        let faults = FaultStorage::wrap(Arc::clone(&local));
+        part_per_commit_table(&faults);
+        let st = Supertable::open(part_per_commit_over(Arc::<FaultStorage>::clone(&faults)))
+            .expect("open");
+        let staged = [st
+            .stage(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+            .expect("stage")];
+        let own = st.inner().manifest.load().get_next_manifest_id();
+        faults.fail_with(FaultKind::Transient, FaultOp::PutIfMatch, POINTER_PATH, 1);
+        let read_back = Arc::clone(&faults);
+        faults.before(FaultOp::PutIfMatch, POINTER_PATH, move || {
+            read_back.fail(FaultOp::Get, POINTER_PATH, usize::MAX);
+        });
+        let err = st
+            .commit_staged(&staged)
+            .expect_err("the commit cannot tell whether it landed");
+        assert!(matches!(err, InfinoError::Unavailable(_)), "{err:?}");
+        faults.clear();
+
+        let peer =
+            Supertable::open(part_per_commit_over(Arc::clone(&local))).expect("open the peer");
+        for _ in 0..3 {
+            peer.append(&build_simple_batch(0, LOST_RESPONSE_ROWS))
+                .expect("the peer appends");
+        }
+        let current = peer.inner().manifest.load().get_manifest_id();
+        for id in (0..current).filter(|&id| id != own) {
+            match fs::remove_file(directory.path().join(manifest_uri(id))) {
+                Err(e) if e.kind() != ErrorKind::NotFound => panic!("reclaim {id}: {e}"),
+                _ => {}
+            }
+        }
+
+        st.commit_staged(&staged)
+            .expect("the retry publishes the rows that never landed");
+        let reopened = Supertable::open(part_per_commit_over(local)).expect("reopen");
+        assert_lists_superfiles_once_holding(&reopened, 6 * LOST_RESPONSE_ROWS, "reopened");
     }
 
     /// What an append reports when its pointer PUT lands, the response is
@@ -32523,9 +32874,10 @@ supertable:
         ));
         // A follower's rows rode in the leader's publish, so they may have
         // landed just as the leader's did.
+        let list = (7, Uuid::from_u128(7));
         assert!(matches!(
-            BuildError::OutcomeUnknown("unknown".into()).for_follower(),
-            BuildError::OutcomeUnknown(message) if message == "unknown"
+            BuildError::OutcomeUnknown(UnknownOutcome::new(list, "unknown".into())).for_follower(),
+            BuildError::OutcomeUnknown(unknown) if unknown.list == list
         ));
         assert!(matches!(
             BuildError::NoDocsToBuild.for_follower(),
